@@ -30,7 +30,7 @@ for (const file of files) {
 for (const excluded of ['library', 'overview', 'specifications', 'tutorials', 'design', 'examples', 'context']) assert(!existsSync(path.join(DIST, excluded)), `Excluded docs route must not be published on the website: ${excluded}`);
 const statusFile = path.join(DIST, 'reference/16-support-and-roadmap/index.html');
 const status = page(statusFile).text.join('');
-for (const label of ['Coming soon', 'Partial', 'API only', 'Rust compiler']) assert(status.includes(label), label);
+for (const label of ['Coming soon', 'Partial', 'API only', 'Rust seed compiler']) assert(status.includes(label), label);
 assert(readText(statusFile).includes('support-tag--planned'));
 for (const file of ['learn/01-first-program/index.html', 'reference/15-ffi-layout-and-attributes/index.html']) assert(readText(path.join(DIST, file)).includes('data-language="cinch"'), 'Cinch examples must render as highlighted code');
 assert(existsSync(path.join(DIST, 'packages/stdlib/index.html')), 'Missing stdlib package overview page');
@@ -39,6 +39,14 @@ assert(existsSync(path.join(DIST, 'stdlib-search-index.json')), 'Missing Hoogle 
 const sources = readJson(path.join(SITE, 'src/data/library-sources.json')).modules;
 for (const entry of sources) {
   for (const file of [`packages/stdlib/${entry.module}/index.html`, `packages/stdlib/${entry.module}/source/index.html`, `reference-sources/${entry.module}.cinch`]) assert(existsSync(path.join(DIST, file)), entry.module);
+}
+// A retired dotted name and its source view must forward to a built page.
+for (const [retired, module] of Object.entries(readJson(path.join(SITE, 'src/data/stdlib-redirects.json')))) {
+  if (process.platform !== 'linux' && retired.toLowerCase() === module) continue;
+  for (const view of ['', 'source/']) {
+    const file = path.join(DIST, 'packages/stdlib', retired, view, 'index.html');
+    assert(existsSync(file) && readText(file).includes(`url=/packages/stdlib/${module}/${view}"`), `Missing redirect: ${retired}/${view}`);
+  }
 }
 if (errors.length) {
   for (const error of errors.slice(0, 40)) console.log(error);

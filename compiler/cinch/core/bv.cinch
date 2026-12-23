@@ -1,0 +1,65 @@
+-- Pure bitvector comparison helpers for core proof reduction.
+
+import cinch/bit-vector-proof (
+  BvCompare, BvComparison, BvConstant, BvExpr, BvNot, BvResize, BvSignedLess, BvUnsignedLess,
+  expression-width
+)
+import cinch/body-contract (body-types-equal)
+import cinch/core/ops (CBNumber, CBPromotedWord, CBWord, CoreBytesValue)
+import cinch/proof (AInteger)
+import cinch/type/syntax (integer-literal-valid)
+
+export bv-order-rel, bv-flip-rel, bv-compare-ints, bv-compare-static
+
+bv-order-rel: String -> Bool -> BvExpr -> BvExpr -> Option BvExpr
+bv-order-rel rel signed a b =
+  if rel == "<" then Some (BvComparison (if signed then BvSignedLess else BvUnsignedLess) a b)
+  else if rel == ">" then Some (BvComparison (if signed then BvSignedLess else BvUnsignedLess) b a)
+  else if rel == "<=" then Some (BvNot 1 (BvComparison (if signed then BvSignedLess else BvUnsignedLess) b a))
+  else if rel == ">=" then Some (BvNot 1 (BvComparison (if signed then BvSignedLess else BvUnsignedLess) a b))
+  else None
+
+bv-flip-rel: String -> String
+bv-flip-rel rel =
+  if rel == "<" then ">"
+  else if rel == ">" then "<"
+  else if rel == "<=" then ">="
+  else if rel == ">=" then "<="
+  else rel
+
+bv-compare-ints: String -> Int -> Int -> Option BvExpr
+bv-compare-ints rel a b =
+  if rel == "<" then Some (BvConstant 1 (if a < b then 1 else 0))
+  else if rel == "<=" then Some (BvConstant 1 (if a <= b then 1 else 0))
+  else if rel == ">" then Some (BvConstant 1 (if a > b then 1 else 0))
+  else if rel == ">=" then Some (BvConstant 1 (if a >= b then 1 else 0))
+  else None
+
+bv-widen-pair: String -> Bool -> BvExpr -> Bool -> BvExpr -> Option BvExpr
+bv-widen-pair rel sa wa sb wb =
+  let m = if expression-width wa > expression-width wb then expression-width wa else expression-width wb in
+  bv-order-rel rel True (BvResize (2 + m) sa wa) (BvResize (2 + m) sb wb)
+
+bv-compare-word-lit: String -> Bool -> BvExpr -> Int -> Option BvExpr
+bv-compare-word-lit rel signed wexpr n =
+  let w = 2 + (if expression-width wexpr > 64 then expression-width wexpr else 64) in
+  bv-order-rel rel True (BvResize w signed wexpr) (BvConstant w n)
+
+bv-compare-static: String -> CoreBytesValue -> CoreBytesValue -> Option BvExpr
+bv-compare-static rel first second = case (first, second) of
+  (CBNumber _ (AInteger a), CBNumber _ (AInteger b)) -> bv-compare-ints rel a b
+  (CBWord ca wa, CBWord cb wb) ->
+    if body-types-equal ca cb && expression-width wa == expression-width wb then
+      bv-order-rel rel (integer-literal-valid ca (-1)) wa wb
+    else bv-widen-pair rel (integer-literal-valid ca (-1)) wa (integer-literal-valid cb (-1)) wb
+  (CBPromotedWord ca wa, CBPromotedWord cb wb) ->
+    bv-widen-pair rel (integer-literal-valid ca (-1)) wa (integer-literal-valid cb (-1)) wb
+  (CBPromotedWord ca wa, CBWord cb wb) ->
+    bv-widen-pair rel (integer-literal-valid ca (-1)) wa (integer-literal-valid cb (-1)) wb
+  (CBWord ca wa, CBPromotedWord cb wb) ->
+    bv-widen-pair rel (integer-literal-valid ca (-1)) wa (integer-literal-valid cb (-1)) wb
+  (CBWord ca wa, CBNumber _ (AInteger n)) -> bv-compare-word-lit rel (integer-literal-valid ca (-1)) wa n
+  (CBPromotedWord ca wa, CBNumber _ (AInteger n)) -> bv-compare-word-lit rel (integer-literal-valid ca (-1)) wa n
+  (CBNumber _ (AInteger n), CBWord cb wb) -> bv-compare-word-lit (bv-flip-rel rel) (integer-literal-valid cb (-1)) wb n
+  (CBNumber _ (AInteger n), CBPromotedWord cb wb) -> bv-compare-word-lit (bv-flip-rel rel) (integer-literal-valid cb (-1)) wb n
+  _ -> None

@@ -43,7 +43,7 @@ impl Op {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Expr {
     /// A lexical slot: parameters first, then strict-let binders in scope.
     Local(usize),
@@ -87,6 +87,7 @@ enum BodyStorage {
 }
 
 impl Default for CheckedGraph {
+    #[crate::grows_stack]
     fn default() -> Self {
         Self { storage: BodyStorage::Owned { definitions: Arc::default(), projected_root: None } }
     }
@@ -110,6 +111,7 @@ impl PartialOrd for CheckedGraph {
     }
 }
 impl Ord for CheckedGraph {
+    #[crate::grows_stack]
     fn cmp(&self, other: &Self) -> Ordering {
         self.owned().cmp(other.owned())
     }
@@ -122,6 +124,7 @@ struct CheckedDefinition {
 }
 
 impl CheckedDefinition {
+    #[crate::grows_stack]
     fn new(definition: Definition) -> Self {
         let mut calls = BTreeSet::new();
         dependencies(&definition.body, &mut calls);
@@ -136,6 +139,7 @@ struct BodyScope<'a> {
 }
 
 impl BodyScope<'_> {
+    #[crate::grows_stack]
     fn get(&self, slot: usize) -> Option<Sort> {
         match slot.checked_sub(self.parameters.len()) {
             Some(local) => self.locals.get(local).copied(),
@@ -171,6 +175,7 @@ impl CheckedGraph {
         Self { storage: BodyStorage::Owned { definitions: Arc::new(definitions), projected_root: None } }
     }
 
+    #[crate::grows_stack]
     fn owned(&self) -> &Definitions {
         match &self.storage {
             BodyStorage::Owned { definitions, .. } => definitions,
@@ -190,6 +195,7 @@ impl CheckedGraph {
         Arc::make_mut(definitions)
     }
 
+    #[crate::grows_stack]
     pub(crate) fn signature(&self, name: &str) -> Option<(&[Sort], Sort)> {
         match &self.storage {
             BodyStorage::Packed(closure) => closure.signature(name),
@@ -273,6 +279,24 @@ impl CheckedGraph {
         }
         graph
     }
+    /// Closed graphs can share definitions but cannot disagree on them.
+    /// Check the intersection before changing membership: identical shared
+    /// definitions keep both closures intact, including their outgoing edges.
+    pub(crate) fn merge(&mut self, other: &Self) -> Result<(), Invalid> {
+        for definition in other.definitions() {
+            if self.get(&definition.identity).is_some_and(|old| old != definition) {
+                return Err(Invalid(format!("conflicting total bodies for {}", definition.identity)));
+            }
+        }
+        let definitions = self.owned_mut();
+        for (id, entry) in other.owned().iter() {
+            if !definitions.contains_key(id) {
+                definitions.insert(Arc::clone(id), Arc::clone(entry));
+            }
+        }
+        Ok(())
+    }
+
     /// Add a body only after all its callees. Inference uses checked existing
     /// definitions; a self/forward reference has no authority in this graph.
     pub fn define(&mut self, identity: String, parameters: Vec<Sort>, body: Expr) -> Result<(), Invalid> {
@@ -287,6 +311,7 @@ impl CheckedGraph {
     /// Project only the requested definitions and their complete dependencies.
     /// The caller must choose roots from the owning package's checked exports;
     /// this operation proves closure, not ownership or a declared refinement.
+    #[crate::grows_stack]
     pub fn closure<'a>(&'a self, roots: impl IntoIterator<Item = &'a str>) -> Result<Self, Invalid> {
         if let BodyStorage::Packed(closure) = &self.storage {
             return closure.closure(roots).map(Self::from_packed);
@@ -318,6 +343,7 @@ impl CheckedGraph {
     }
     /// Check whether every definition belongs to this root's closure.
     /// This walks an already checked graph without copying any of its bodies.
+    #[crate::grows_stack]
     pub(crate) fn closure_is_whole(&self, identity: &str) -> Result<bool, Invalid> {
         let definitions = match &self.storage {
             BodyStorage::Packed(closure) => return closure.closure_is_whole(identity),
@@ -340,6 +366,7 @@ impl CheckedGraph {
     pub fn definitions(&self) -> impl Iterator<Item = &Definition> {
         self.owned().values().map(|entry| &entry.definition)
     }
+    #[crate::grows_stack]
     pub fn get(&self, identity: &str) -> Option<&Definition> {
         self.owned().get(identity).map(|entry| &entry.definition)
     }
@@ -347,6 +374,7 @@ impl CheckedGraph {
         self.infer_in(expression, &mut BodyScope { parameters, locals: Vec::new() })
     }
 
+    #[crate::grows_stack]
     fn infer_in(&self, expression: &Expr, scope: &mut BodyScope<'_>) -> Result<Sort, Invalid> {
         let fail = || Invalid("ill-scoped or ill-sorted total body".into());
         match expression {
@@ -376,6 +404,7 @@ impl CheckedGraph {
             }
         }
     }
+    #[crate::grows_stack]
     fn arguments(&self, arguments: &[Expr], parameters: &[Sort], scope: &mut BodyScope<'_>) -> Result<(), Invalid> {
         if arguments.len() != parameters.len() { return Err(Invalid("total call/primitive arity mismatch".into())) }
         for (argument, expected) in arguments.iter().zip(parameters) {
@@ -449,6 +478,7 @@ impl CheckedGraph {
     }
 }
 
+#[crate::grows_stack]
 fn dependencies<'a>(expression: &'a Expr, out: &mut BTreeSet<&'a str>) {
     match expression {
         Expr::Call { target, arguments } => { out.insert(target); for arg in arguments { dependencies(arg, out) } }
@@ -468,7 +498,7 @@ pub(crate) struct PendingDefinition {
     pub result: Sort,
     pub body: PendingExpr,
 }
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub(crate) enum PendingExpr {
     Local(usize), Number(Sort, String), Bool(bool),
     Primitive(Op, Vec<PendingExpr>),

@@ -3,17 +3,17 @@
  *
  * Supports:
  * - Type signature queries: `(a -> b) -> List a -> List b`, `Result e a -> Option a`,
- *   `Ord a => List a -> List a`, `Bytes -> Result`, `->{IO r}`
- * - Combined queries: `map :: (a -> b) -> List a -> List b`
+ *   `Ord a => List a -> List a`, `Bytes -> Result`, `Path -> [IO] Bytes`
+ * - Combined queries: `map: (a -> b) -> List a -> List b`
  * - Name & text queries: `partition-results`, `base64 decode`
- * - Module scoping: `+Data.List`, `module:Text.Json`, `-Crypto`
+ * - Module scoping: `+data/list`, `module:text/json`, `-crypto`
  * - Kind filters: `is:type`, `is:value`, `is:class`, `is:method`, `is:ctor`, `is:instance`
  */
 
 export type IndexKindCode = 't' | 'k' | 'c' | 'm' | 'v' | 'i';
 
 export type CompactSearchEntry = {
-  /** Module name, e.g. `Data.Result` */
+  /** Module name, e.g. `data/result` */
   m: string;
   /** Symbol name, e.g. `either` */
   n: string;
@@ -27,8 +27,10 @@ export type CompactSearchEntry = {
   h: string;
   /** Source line number (0 if unknown) */
   l: number;
-  /** Source module if different from `m` (e.g. `Data.Core`) */
+  /** Source module if different from `m` (e.g. `data/core`) */
   sm?: string;
+  /** Identities of the short type names in `s` that several modules declare */
+  t?: Record<string, string>;
 };
 
 export type SearchIndexPayload = {
@@ -52,7 +54,8 @@ export type SearchHit = {
 export type TypeExpr =
   | { tag: 'forall'; body: TypeExpr }
   | { tag: 'qual'; constraints: TypeExpr[]; body: TypeExpr }
-  | { tag: 'arrow'; from: TypeExpr; to: TypeExpr; effects?: string }
+  | { tag: 'arrow'; from: TypeExpr; to: TypeExpr }
+  | { tag: 'effect'; row: string; body: TypeExpr }
   | { tag: 'tuple'; elems: TypeExpr[] }
   | { tag: 'app'; elems: TypeExpr[] }
   | { tag: 'con'; name: string }
@@ -60,98 +63,43 @@ export type TypeExpr =
   | { tag: 'raw'; text: string };
 
 type Tok =
-  | { t: '(' | ')' | ',' | '.' | '::' | '=>' | 'forall' | 'using' | 'Sigma' | 'refine' | 'with' }
-  | { t: '->'; effects?: string }
-  | { t: 'mult'; v: string }
-  | { t: 'ident'; v: string }
-  | { t: 'other'; v: string };
+  | { t: '(' | ')' | '{' | '}' | ',' | '.' | ':' | '|' | '->' | '=>' }
+  | { t: 'binder' | 'row' | 'mult' | 'ident' | 'other'; v: string };
 
+/** The unqualified part of `data/core.List` or `list/List`. */
 export function shortName(name: string): string {
-  const idx = name.lastIndexOf('.');
-  return idx >= 0 ? name.slice(idx + 1) : name;
+  return name.replace(/^(?:[a-z][\w-]*\/)*(?:[a-z][\w-]*[./])(?=[A-Za-z_])/, '');
 }
+
+/** An operator is written in parentheses wherever its type follows it. */
+export function declaredName(name: string): string {
+  return /^[A-Za-z_]/.test(name) ? name : `(${name})`;
+}
+
+const LEXEME = new RegExp(
+  [
+    '(?<space>\\s+)',
+    '(?<row>\\[[^\\]]*\\]?)',
+    "(?<ident>(?:[a-z][\\w-]*/)*(?:[a-z][\\w-]*\\.(?=[A-Za-z]))?[A-Za-z_](?:[\\w'!?]|-(?=\\w))*)",
+    '(?<mult>%\\w+)',
+    '(?<mark>->|=>|[(){},.]|[:|](?![^\\w\\s(){}\\[\\]]))',
+    '(?<other>-?\\d+|"[^"]*"?|[^\\w\\s(){},\\[\\]]+)',
+  ].join('|'),
+  'y',
+);
 
 function tokenizeType(input: string): Tok[] {
   const out: Tok[] = [];
-  const len = input.length;
-  let i = 0;
-
-  while (i < len) {
-    const ch = input[i]!;
-    if (/\s/.test(ch)) {
-      i++;
-      continue;
-    }
-    if (ch === '(' || ch === ')' || ch === ',' || ch === '.') {
-      out.push({ t: ch });
-      i++;
-      continue;
-    }
-    if (ch === ':' && input[i + 1] === ':') {
-      out.push({ t: '::' });
-      i += 2;
-      continue;
-    }
-    if (ch === '=' && input[i + 1] === '>') {
-      out.push({ t: '=>' });
-      i += 2;
-      continue;
-    }
-    if (ch === '-' && input[i + 1] === '>') {
-      i += 2;
-      if (input[i] === '{') {
-        const start = i + 1;
-        let depth = 1;
-        i++;
-        while (i < len && depth > 0) {
-          if (input[i] === '{') depth++;
-          else if (input[i] === '}') depth--;
-          i++;
-        }
-        const end = depth === 0 ? i - 1 : i;
-        out.push({ t: '->', effects: input.slice(start, end).trim() });
-      } else {
-        out.push({ t: '->' });
-      }
-      continue;
-    }
-    if (ch === '%') {
-      const start = i++;
-      while (i < len && /[A-Za-z0-9_]/.test(input[i]!)) i++;
-      out.push({ t: 'mult', v: input.slice(start, i) });
-      continue;
-    }
-    if (/[A-Za-z_]/.test(ch)) {
-      const start = i++;
-      const startsUpper = /[A-Z]/.test(ch);
-      while (i < len) {
-        const c = input[i]!;
-        if (/[A-Za-z0-9_']/.test(c)) {
-          i++;
-        } else if (c === '-' && i + 1 < len && /[A-Za-z0-9_]/.test(input[i + 1]!)) {
-          i++;
-        } else if (startsUpper && c === '.' && i + 1 < len && /[A-Za-z_]/.test(input[i + 1]!)) {
-          i++;
-        } else {
-          break;
-        }
-      }
-      const word = input.slice(start, i);
-      if (word === 'forall' || word === 'using' || word === 'Sigma' || word === 'refine' || word === 'with') {
-        out.push({ t: word });
-      } else {
-        out.push({ t: 'ident', v: word });
-      }
-      continue;
-    }
-    const start = i++;
-    while (i < len && !/[\s(),.{}\[\]A-Za-z_]/.test(input[i]!)) {
-      if ((input[i] === '-' && input[i + 1] === '>') || (input[i] === '=' && input[i + 1] === '>') || (input[i] === ':' && input[i + 1] === ':')) {
-        break;
-      }
-      i++;
-    }
-    out.push({ t: 'other', v: input.slice(start, i) });
+  LEXEME.lastIndex = 0;
+  while (LEXEME.lastIndex < input.length) {
+    const groups = LEXEME.exec(input)?.groups;
+    if (!groups) return [];
+    const { row, ident, mult, mark, other } = groups;
+    if (row !== undefined) out.push({ t: 'row', v: row.replace(/^\[|\]$/g, '').trim() });
+    else if (ident !== undefined) out.push({ t: ident === 'forall' || ident === 'Sigma' ? 'binder' : 'ident', v: ident });
+    else if (mult !== undefined) out.push({ t: 'mult', v: mult });
+    else if (mark !== undefined) out.push({ t: mark } as Tok);
+    else if (other !== undefined) out.push({ t: 'other', v: other });
   }
   return out;
 }
@@ -163,215 +111,105 @@ class TypeParser {
     this.tokens = tokens;
   }
 
-  private peek(offset = 0): Tok | undefined {
-    return this.tokens[this.pos + offset];
+  private at(kind: Tok['t'], offset = 0): boolean {
+    return this.tokens[this.pos + offset]?.t === kind;
   }
 
-  private next(): Tok | undefined {
-    return this.tokens[this.pos++];
+  private skip(kind: Tok['t']): boolean {
+    if (!this.at(kind)) return false;
+    this.pos++;
+    return true;
+  }
+
+  private text(): string {
+    const token = this.tokens[this.pos++]!;
+    return 'v' in token ? token.v : token.t;
   }
 
   parse(): TypeExpr | null {
     const res = this.parseType();
-    if (!res || this.pos < this.tokens.length) return null;
-    return res;
+    return res && this.pos === this.tokens.length ? res : null;
   }
 
   private parseType(): TypeExpr | null {
-    const p = this.peek();
-    if (!p) return null;
-    if (p.t === 'forall') return this.parseForall();
-    if (p.t === 'using') return this.parseUsing();
-    if (p.t === 'Sigma') return this.parseSigma();
-    if (p.t === 'refine') return this.parseRefine();
-    return this.parseQualOrArrow();
-  }
-
-  private parseForall(): TypeExpr | null {
-    this.next();
-    while (this.peek()) {
-      const p = this.peek()!;
-      if (p.t === '.') {
-        this.next();
-        break;
-      }
-      if (p.t === '(') {
-        let depth = 1;
-        this.next();
-        while (this.peek() && depth > 0) {
-          const t = this.next()!;
-          if (t.t === '(') depth++;
-          else if (t.t === ')') depth--;
-        }
-        continue;
-      }
-      if (p.t === 'ident') {
-        this.next();
-        continue;
-      }
-      break;
-    }
-    const body = this.parseType();
-    return body ? { tag: 'forall', body } : null;
-  }
-
-  private parseUsing(): TypeExpr | null {
-    this.next();
-    const constraints: TypeExpr[] = [];
-    if (this.peek()?.t === '(') {
-      this.next();
-      while (this.peek() && this.peek()!.t !== ')') {
-        const p0 = this.peek(0);
-        const p1 = this.peek(1);
-        if (p0?.t === 'ident' && p1?.t === '::') {
-          this.next();
-          this.next();
-        }
-        const ty = this.parseType();
-        if (ty) constraints.push(ty);
-        if (this.peek()?.t === ',') this.next();
-        else break;
-      }
-      if (this.peek()?.t === ')') this.next();
-    }
-    if (this.peek()?.t === '=>') this.next();
-    const body = this.parseType();
-    if (!body) return null;
-    return constraints.length ? { tag: 'qual', constraints, body } : body;
-  }
-
-  private parseSigma(): TypeExpr | null {
-    this.next();
-    if (this.peek()?.t === '(') {
-      let depth = 1;
-      this.next();
-      while (this.peek() && depth > 0) {
-        const t = this.next()!;
-        if (t.t === '(') depth++;
-        else if (t.t === ')') depth--;
-      }
-    }
-    if (this.peek()?.t === '.') this.next();
-    return this.parseType();
-  }
-
-  private parseRefine(): TypeExpr | null {
-    this.next();
-    let carrier: TypeExpr | null = null;
-    if (this.peek()?.t === '(') {
-      this.next();
-      if (this.peek()?.t === 'ident' && this.peek(1)?.t === '::') {
-        this.next();
-        this.next();
-      }
-      carrier = this.parseType();
-      if (this.peek()?.t === ')') this.next();
-    }
-    // Skip `with <predicate>` until end or enclosing `)`
-    if (this.peek()?.t === 'with') {
-      this.next();
-      let depth = 0;
-      while (this.peek()) {
-        const t = this.peek()!;
-        if (depth === 0 && (t.t === ')' || t.t === ',')) break;
-        this.next();
-        if (t.t === '(') depth++;
-        else if (t.t === ')') depth = Math.max(0, depth - 1);
-      }
-    }
-    return carrier ?? { tag: 'var', name: 'a' };
-  }
-
-  private parseQualOrArrow(): TypeExpr | null {
-    // Handle dependent `(x :: T) -> ...`
-    if (this.peek()?.t === '(' && this.peek(1)?.t === 'ident' && this.peek(2)?.t === '::') {
-      const save = this.pos;
-      this.next();
-      this.next();
-      this.next();
-      const from = this.parseType();
-      if (from && this.peek()?.t === ')') {
-        this.next();
-        if (this.peek()?.t === 'mult') this.next();
-        const arr = this.peek();
-        if (arr?.t === '->') {
-          this.next();
-          const to = this.parseType();
-          if (to) return { tag: 'arrow', from, to, effects: arr.effects };
-        }
-      }
-      this.pos = save;
-    }
-
-    const lhs = this.parseApp();
-    if (!lhs) return null;
-
-    if (this.peek()?.t === '=>') {
-      this.next();
+    if (this.skip('binder')) {
+      while (this.pos < this.tokens.length && !this.skip('.')) this.pos++;
       const body = this.parseType();
-      if (!body) return null;
-      const constraints = lhs.tag === 'tuple' ? lhs.elems : [lhs];
-      return { tag: 'qual', constraints, body };
+      return body && { tag: 'forall', body };
     }
-
-    if (this.peek()?.t === 'mult') this.next();
-
-    const arr = this.peek();
-    if (arr?.t === '->') {
-      this.next();
-      const rhs = this.parseType();
-      if (!rhs) return null;
-      return { tag: 'arrow', from: lhs, to: rhs, effects: arr.effects };
+    const lhs = this.parseOperators();
+    if (!lhs) return null;
+    if (this.skip('=>')) {
+      const body = this.parseType();
+      return body && { tag: 'qual', constraints: lhs.tag === 'tuple' ? lhs.elems : [lhs], body };
+    }
+    this.skip('mult');
+    if (this.skip('->')) {
+      const to = this.parseType();
+      return to && { tag: 'arrow', from: lhs, to };
     }
     return lhs;
   }
 
-  private parseApp(): TypeExpr | null {
-    const items: TypeExpr[] = [];
-    while (true) {
-      const atom = this.parseAtom();
-      if (!atom) break;
-      items.push(atom);
+  /** Propositions such as `len xs == n` compare by their operators and operands. */
+  private parseOperators(): TypeExpr | null {
+    const first = this.parseApp();
+    if (!first || !this.at('other')) return first;
+    const elems = [first];
+    while (this.at('other')) {
+      elems.push({ tag: 'raw', text: this.text() });
+      const next = this.parseApp();
+      if (!next) return null;
+      elems.push(next);
     }
-    if (items.length === 0) return null;
-    if (items.length === 1) return items[0]!;
-    return { tag: 'app', elems: items };
+    return { tag: 'app', elems };
+  }
+
+  private parseApp(): TypeExpr | null {
+    const row = this.at('row') ? this.text() : null;
+    const items: TypeExpr[] = [];
+    for (let atom = this.parseAtom(); atom; atom = this.parseAtom()) items.push(atom);
+    const body: TypeExpr | null = items.length > 1 ? { tag: 'app', elems: items } : (items[0] ?? null);
+    if (row === null) return body;
+    return body ? { tag: 'effect', row, body } : { tag: 'raw', text: `[${row}]` };
   }
 
   private parseAtom(): TypeExpr | null {
-    const p = this.peek();
-    if (!p) return null;
-    if (p.t === '(') {
-      this.next();
-      if (this.peek()?.t === ')') {
-        this.next();
-        return { tag: 'con', name: 'Unit' };
+    if (this.skip('(')) {
+      if (this.skip(')')) return { tag: 'con', name: 'Unit' };
+      if (this.at('->') && this.at(')', 1)) {
+        this.pos += 2;
+        return { tag: 'raw', text: '->' };
       }
-      const first = this.parseType();
-      if (!first) return null;
-      if (this.peek()?.t === ',') {
-        const elems = [first];
-        while (this.peek()?.t === ',') {
-          this.next();
-          const next = this.parseType();
-          if (!next) return null;
-          elems.push(next);
-        }
-        if (this.peek()?.t === ')') this.next();
-        return { tag: 'tuple', elems };
-      }
-      if (this.peek()?.t === ')') this.next();
-      return first;
+      const elems: TypeExpr[] = [];
+      do {
+        this.skipName();
+        const elem = this.parseType();
+        if (!elem) return null;
+        elems.push(elem);
+      } while (this.skip(','));
+      if (!this.skip(')')) return null;
+      return elems.length > 1 ? { tag: 'tuple', elems } : elems[0]!;
     }
-    if (p.t === 'ident') {
-      this.next();
-      return /^[A-Z]/.test(p.v) ? { tag: 'con', name: p.v } : { tag: 'var', name: p.v };
+    // A refinement `{ n: Nat | n > 0 }` is found by its carrier type.
+    if (this.skip('{')) {
+      this.skipName();
+      const carrier = this.parseType();
+      while (this.pos < this.tokens.length && !this.skip('}')) this.pos++;
+      return carrier;
     }
-    if (p.t === 'other') {
-      this.next();
-      return { tag: 'raw', text: p.v };
+    if (this.at('ident')) {
+      const name = this.text();
+      return /^[A-Z]/.test(shortName(name)) ? { tag: 'con', name } : { tag: 'var', name };
+    }
+    if (this.at('row') || (this.at('other') && /^-?\d|^"/.test((this.tokens[this.pos] as { v: string }).v))) {
+      return { tag: 'raw', text: this.text() };
     }
     return null;
+  }
+
+  private skipName(): void {
+    if (this.at('ident') && this.at(':', 1)) this.pos += 2;
   }
 }
 
@@ -401,13 +239,10 @@ function flattenType(expr: TypeExpr): Flattened {
       cur = cur.body;
     } else if (cur.tag === 'arrow') {
       args.push(cur.from);
-      if (cur.effects) {
-        for (const piece of cur.effects.split(/[,|]/)) {
-          const trimmed = piece.trim();
-          if (trimmed) effects.push(trimmed);
-        }
-      }
       cur = cur.to;
+    } else if (cur.tag === 'effect') {
+      effects.push(...cur.row.split(',').map((piece) => piece.trim()).filter(Boolean));
+      cur = cur.body;
     } else {
       break;
     }
@@ -439,7 +274,7 @@ function keyOf(e: TypeExpr): string {
     case 'arrow':
       return `${keyOf(e.from)}->${keyOf(e.to)}`;
     case 'forall':
-      return keyOf(e.body);
+    case 'effect':
     case 'qual':
       return keyOf(e.body);
   }
@@ -448,6 +283,8 @@ function keyOf(e: TypeExpr): string {
 function typeDistance(q: TypeExpr, c: TypeExpr, env: MatchEnv): number | null {
   if (q.tag === 'forall') return typeDistance(q.body, c, env);
   if (c.tag === 'forall') return typeDistance(q, c.body, env);
+  if (q.tag === 'effect') return typeDistance(q.body, c, env);
+  if (c.tag === 'effect') return typeDistance(q, c.body, env);
 
   if (q.tag === 'var' && c.tag === 'var') {
     const qb = env.qToC.get(q.name);
@@ -670,9 +507,9 @@ function looksLikeTypeQuery(s: string): boolean {
     t.includes('->') ||
     t.includes('=>') ||
     t.startsWith('forall ') ||
-    t.startsWith('using ') ||
     t.startsWith('Sigma ') ||
-    t.startsWith('refine ') ||
+    t.startsWith('{') ||
+    t.startsWith('[') ||
     (t.startsWith('(') && t.includes(','))
   ) {
     return true;
@@ -697,12 +534,12 @@ function scoreNameMatch(query: string, entry: CompactSearchEntry): number | null
   const n = entry.n;
   const nlc = n.toLowerCase();
   const mlc = entry.m.toLowerCase();
-  const idlc = `${mlc}.${nlc}`;
+  const idlc = `${mlc}/${nlc}`;
   const dlc = entry.d.toLowerCase();
 
   let score: number;
   if (n === raw) score = 1000;
-  else if (`${entry.m}.${n}` === raw) score = 980;
+  else if (`${entry.m}/${n}` === raw) score = 980;
   else if (nlc === q) score = 950;
   else if (idlc === q) score = 930;
   else if (nlc.startsWith(q)) score = 860 - Math.min(60, nlc.length - q.length);
@@ -720,26 +557,21 @@ function scoreNameMatch(query: string, entry: CompactSearchEntry): number | null
     }
   }
 
-  if (entry.m === 'Prelude') score += 12;
-  else if (entry.m !== 'Data.Core' && !entry.m.includes('.Internal')) score += 6;
+  if (entry.m !== 'data/core' && !entry.m.includes('/internal')) score += 6;
   return score;
 }
 
-function stripLeadingName(sig: string): string {
-  const idx = sig.indexOf('::');
-  if (idx < 0) return sig;
-  const lhs = sig.slice(0, idx).trim();
-  if (lhs && !lhs.includes(' ') && !lhs.startsWith('forall') && !lhs.startsWith('using')) {
-    return sig.slice(idx + 2).trim();
-  }
-  return sig;
+/** The type in an index signature, without the `name:` in front of it. */
+export function signatureType(entry: CompactSearchEntry): string {
+  const lead = `${declaredName(entry.n)}: `;
+  return entry.s.startsWith(lead) ? entry.s.slice(lead.length) : entry.s;
 }
 
 const parsedCache = new WeakMap<CompactSearchEntry, TypeExpr | null>();
 
 function entryTypeAst(entry: CompactSearchEntry): TypeExpr | null {
   if (parsedCache.has(entry)) return parsedCache.get(entry) ?? null;
-  const ast = parseTypeExpr(stripLeadingName(entry.s));
+  const ast = parseTypeExpr(signatureType(entry));
   parsedCache.set(entry, ast);
   return ast;
 }
@@ -779,12 +611,11 @@ export function runHoogleSearch(
   let nameQuery: string | null = null;
   let typeQuery: TypeExpr | null = null;
 
-  const colonIdx = remainder.indexOf('::');
-  if (colonIdx >= 0) {
-    const lhs = remainder.slice(0, colonIdx).trim();
-    const rhs = remainder.slice(colonIdx + 2).trim();
-    if (lhs) nameQuery = lhs;
-    if (rhs) typeQuery = parseTypeExpr(rhs);
+  // `map: a -> b` and `(<>): a -> a` give a name and a type.
+  const named = /^(?:([A-Za-z_][^\s:]*)|\(([^\w\s()]+)\))\s*:(?:\s+(.*))?$/.exec(remainder);
+  if (named) {
+    nameQuery = named[1] ?? named[2]!;
+    if (named[3]) typeQuery = parseTypeExpr(named[3]);
   } else if (looksLikeTypeQuery(remainder)) {
     const parsed = parseTypeExpr(remainder);
     if (parsed) typeQuery = parsed;
@@ -802,10 +633,12 @@ export function runHoogleSearch(
 
   for (const entry of entries) {
     const mlc = entry.m.toLowerCase();
-    if (includeModules.length > 0 && !includeModules.some((m) => mlc === m || mlc.startsWith(`${m}.`) || mlc.includes(m))) {
+    // Module names are paths (`data/list`), so a prefix filter matches a
+    // whole segment: `+data` covers `data/list` and `data/mutable/vec`.
+    if (includeModules.length > 0 && !includeModules.some((m) => mlc === m || mlc.startsWith(`${m}/`) || mlc.includes(m))) {
       continue;
     }
-    if (excludeModules.some((m) => mlc === m || mlc.startsWith(`${m}.`))) {
+    if (excludeModules.some((m) => mlc === m || mlc.startsWith(`${m}/`))) {
       continue;
     }
     if (kindFilters.length > 0 && !kindFilters.includes(entry.k)) {

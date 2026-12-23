@@ -1,0 +1,458 @@
+-- Prim.Sys.Bsd: direct inline-assembly syscalls for FreeBSD, NetBSD, and
+-- DragonFlyBSD (`freebsd`, `netbsd`, `dragonfly`).
+--
+-- Mirrors `Prim.Sys.Linux` with zero libc dependency in the syscall path:
+--   * x86_64 (FreeBSD, NetBSD, DragonFlyBSD): `syscall` with number in `rax`,
+--     args in `rdi/rsi/rdx/r10`, Carry Flag (CF=1) error -> `neg rax`.
+--   * aarch64 (FreeBSD): `svc #0` with number in `x8`, args in `x0..x3`,
+--     Carry Flag (C=1) error -> `neg x0, x0`.
+--   * aarch64 (NetBSD): `svc #0` (`SYS_syscall`) with number in `x0`, args in
+--     `x1..x4`, Carry Flag (C=1) error -> `neg x0, x0`.
+--   * i386 (FreeBSD, NetBSD): `int $0x80` with number in `eax`, stack args,
+--     Carry Flag (CF=1) error -> `negl %eax`.
+--   * armv7 (FreeBSD `{r7}`, NetBSD `{r12}`): `svc #0`, Carry Flag error ->
+--     `rsbcs r0, r0, #0`.
+--
+-- Note: OpenBSD 7.5+ enforces `pinsyscalls(2)` / `msyscall`, terminating any
+-- process that executes a raw syscall instruction outside `libc.so`, so
+-- OpenBSD intentionally routes through `Prim.Sys.Posix` (just as Darwin routes
+-- through `Prim.Sys.Darwin` / `libSystem`).
+
+import algebra/arithmetic
+import data/bytes hiding (new)
+import data/bytes as bytes
+import data/machine
+import data/nat
+import data/result
+import data/string hiding (
+  compare, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, load-le64-at,
+  load-u128-at, sb-len, sb-new
+)
+
+export Error, NotFound, PermissionDenied, AlreadyExists
+export NotADirectory, IsADirectory, InvalidName, IoError
+export error-of
+export cpath, open-read, create, read, write
+export close, lseek, seek-set, seek-end, o-rdonly
+export rename, mkdir, unlink, fsync, fstat-into
+export getpid
+
+data Error
+  | NotFound: Error
+  | PermissionDenied: Error
+  | AlreadyExists: Error
+  | NotADirectory: Error
+  | IsADirectory: Error
+  | InvalidName: Error
+  | IoError: Error
+
+-- Per-BSD syscall numbers (`<sys/syscall.h>`).
+-- Common across FreeBSD, NetBSD, DragonFlyBSD:
+--   read=3, write=4, close=6, unlink=10, getpid=20, fsync=95, rename=128, mkdir=136
+nr-read: I64
+nr-read = 3
+
+nr-write: I64
+nr-write = 4
+
+nr-close: I64
+nr-close = 6
+
+nr-unlink: I64
+nr-unlink = 10
+
+nr-getpid: I64
+nr-getpid = 20
+
+nr-fsync: I64
+nr-fsync = 95
+
+nr-rename: I64
+nr-rename = 128
+
+nr-mkdir: I64
+nr-mkdir = 136
+
+-- `lseek`: FreeBSD=478, NetBSD/DragonFlyBSD=199.
+#[when(target/os == Freebsd)]
+nr-lseek: I64
+#[when(target/os == Freebsd)]
+nr-lseek = 478
+#[when(!(target/os == Freebsd))]
+nr-lseek: I64
+#[when(!(target/os == Freebsd))]
+nr-lseek = 199
+
+-- `openat`: FreeBSD/DragonFlyBSD=499, NetBSD=468.
+#[when(target/os == Netbsd)]
+nr-openat: I64
+#[when(target/os == Netbsd)]
+nr-openat = 468
+#[when(!(target/os == Netbsd))]
+nr-openat: I64
+#[when(!(target/os == Netbsd))]
+nr-openat = 499
+
+-- `unlinkat`: FreeBSD/DragonFlyBSD=503, NetBSD=471.
+#[when(target/os == Netbsd)]
+nr-unlinkat: I64
+#[when(target/os == Netbsd)]
+nr-unlinkat = 471
+#[when(!(target/os == Netbsd))]
+nr-unlinkat: I64
+#[when(!(target/os == Netbsd))]
+nr-unlinkat = 503
+
+-- `fstatat`: FreeBSD=552, NetBSD=466, DragonFlyBSD=493.
+#[when(target/os == Freebsd)]
+nr-fstatat: I64
+#[when(target/os == Freebsd)]
+nr-fstatat = 552
+#[when(target/os == Netbsd)]
+nr-fstatat: I64
+#[when(target/os == Netbsd)]
+nr-fstatat = 466
+#[when(target/os == Dragonfly)]
+nr-fstatat: I64
+#[when(target/os == Dragonfly)]
+nr-fstatat = 493
+#[when(!(target/os == Freebsd) && !(target/os == Netbsd) && !(target/os == Dragonfly))]
+nr-fstatat: I64
+#[when(!(target/os == Freebsd) && !(target/os == Netbsd) && !(target/os == Dragonfly))]
+nr-fstatat = 552
+
+-- `AT_FDCWD`: FreeBSD/NetBSD=-100, DragonFlyBSD=0xfffafdcd (4294639053 / -328243).
+#[when(target/os == Dragonfly)]
+sys-at-fdcwd: I64
+#[when(target/os == Dragonfly)]
+sys-at-fdcwd = -328243
+#[when(!(target/os == Dragonfly))]
+sys-at-fdcwd: I64
+#[when(!(target/os == Dragonfly))]
+sys-at-fdcwd = -100
+
+o-rdonly: I64
+o-rdonly = 0
+
+-- `O_WRONLY | O_CREAT | O_TRUNC` = 0x0001 | 0x0200 | 0x0400 = 1537 on all BSDs.
+sys-o-create: I64
+sys-o-create = 1537
+
+sys-create-mode: I64
+sys-create-mode = 438
+
+seek-set: I64
+seek-set = 0
+
+seek-end: I64
+seek-end = 2
+
+-- ------------------------------------------------------------------
+-- Generic direct BSD syscall primitives (0..4 args)
+-- ------------------------------------------------------------------
+
+prim bsd-syscall0: I64 -> I64
+  unsafe llvm {
+    %r = call i64 asm sideeffect inteldialect "syscall\0A jnc 1f\0A neg rax\0A 1:", "={rax},{rax},~{rcx},~{r11},~{flags},~{memory}"(i64 %0)
+    ret i64 %r
+  } when arch x86_64
+  unsafe llvm {
+    %r = call i64 asm sideeffect "svc #0\0A b.cc 1f\0A neg x0, x0\0A 1:", "={x0},{x8},~{cc},~{memory}"(i64 %0)
+    ret i64 %r
+  } when os freebsd when arch aarch64
+  unsafe llvm {
+    %r = call i64 asm sideeffect "svc #0\0A b.cc 1f\0A neg x0, x0\0A 1:", "={x0},{x0},~{cc},~{memory}"(i64 %0)
+    ret i64 %r
+  } when os netbsd when arch aarch64
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %r32 = call i32 asm sideeffect "int $$0x80\0A jnc 1f\0A negl %eax\0A 1:", "={eax},{eax},~{edx},~{ecx},~{cc},~{memory}"(i32 %n)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when arch i386
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %r32 = call i32 asm sideeffect "svc #0\0A rsbcs r0, r0, #0", "={r0},{r7},~{cc},~{memory}"(i32 %n)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when os freebsd when arch armv7
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %r32 = call i32 asm sideeffect "svc #0\0A rsbcs r0, r0, #0", "={r0},{r12},~{cc},~{memory}"(i32 %n)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when os netbsd when arch armv7
+  llvm {
+    ret i64 -78
+  }
+
+prim bsd-syscall1: I64 -> I64 -> I64
+  unsafe llvm {
+    %r = call i64 asm sideeffect inteldialect "syscall\0A jnc 1f\0A neg rax\0A 1:", "={rax},{rax},{rdi},~{rcx},~{r11},~{flags},~{memory}"(i64 %0, i64 %1)
+    ret i64 %r
+  } when arch x86_64
+  unsafe llvm {
+    %r = call i64 asm sideeffect "svc #0\0A b.cc 1f\0A neg x0, x0\0A 1:", "={x0},{x8},{x0},~{cc},~{memory}"(i64 %0, i64 %1)
+    ret i64 %r
+  } when os freebsd when arch aarch64
+  unsafe llvm {
+    %r = call i64 asm sideeffect "svc #0\0A b.cc 1f\0A neg x0, x0\0A 1:", "={x0},{x0},{x1},~{cc},~{memory}"(i64 %0, i64 %1)
+    ret i64 %r
+  } when os netbsd when arch aarch64
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %a0 = trunc i64 %1 to i32
+    %r32 = call i32 asm sideeffect "pushl %ebx\0A pushl $$0\0A int $$0x80\0A addl $$8, %esp\0A jnc 1f\0A negl %eax\0A 1:", "={eax},{eax},{ebx},~{edx},~{cc},~{memory}"(i32 %n, i32 %a0)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when arch i386
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %a0 = trunc i64 %1 to i32
+    %r32 = call i32 asm sideeffect "svc #0\0A rsbcs r0, r0, #0", "={r0},{r7},{r0},~{cc},~{memory}"(i32 %n, i32 %a0)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when os freebsd when arch armv7
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %a0 = trunc i64 %1 to i32
+    %r32 = call i32 asm sideeffect "svc #0\0A rsbcs r0, r0, #0", "={r0},{r12},{r0},~{cc},~{memory}"(i32 %n, i32 %a0)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when os netbsd when arch armv7
+  llvm {
+    ret i64 -78
+  }
+
+prim bsd-syscall2: I64 -> I64 -> I64 -> I64
+  unsafe llvm {
+    %r = call i64 asm sideeffect inteldialect "syscall\0A jnc 1f\0A neg rax\0A 1:", "={rax},{rax},{rdi},{rsi},~{rcx},~{r11},~{flags},~{memory}"(i64 %0, i64 %1, i64 %2)
+    ret i64 %r
+  } when arch x86_64
+  unsafe llvm {
+    %r = call i64 asm sideeffect "svc #0\0A b.cc 1f\0A neg x0, x0\0A 1:", "={x0},{x8},{x0},{x1},~{cc},~{memory}"(i64 %0, i64 %1, i64 %2)
+    ret i64 %r
+  } when os freebsd when arch aarch64
+  unsafe llvm {
+    %r = call i64 asm sideeffect "svc #0\0A b.cc 1f\0A neg x0, x0\0A 1:", "={x0},{x0},{x1},{x2},~{cc},~{memory}"(i64 %0, i64 %1, i64 %2)
+    ret i64 %r
+  } when os netbsd when arch aarch64
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %a0 = trunc i64 %1 to i32
+    %a1 = trunc i64 %2 to i32
+    %r32 = call i32 asm sideeffect "pushl %ecx\0A pushl %ebx\0A pushl $$0\0A int $$0x80\0A addl $$12, %esp\0A jnc 1f\0A negl %eax\0A 1:", "={eax},{eax},{ebx},{ecx},~{edx},~{cc},~{memory}"(i32 %n, i32 %a0, i32 %a1)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when arch i386
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %a0 = trunc i64 %1 to i32
+    %a1 = trunc i64 %2 to i32
+    %r32 = call i32 asm sideeffect "svc #0\0A rsbcs r0, r0, #0", "={r0},{r7},{r0},{r1},~{cc},~{memory}"(i32 %n, i32 %a0, i32 %a1)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when os freebsd when arch armv7
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %a0 = trunc i64 %1 to i32
+    %a1 = trunc i64 %2 to i32
+    %r32 = call i32 asm sideeffect "svc #0\0A rsbcs r0, r0, #0", "={r0},{r12},{r0},{r1},~{cc},~{memory}"(i32 %n, i32 %a0, i32 %a1)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when os netbsd when arch armv7
+  llvm {
+    ret i64 -78
+  }
+
+prim bsd-syscall3: I64 -> I64 -> I64 -> I64 -> I64
+  unsafe llvm {
+    %r = call i64 asm sideeffect inteldialect "syscall\0A jnc 1f\0A neg rax\0A 1:", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{flags},~{memory}"(i64 %0, i64 %1, i64 %2, i64 %3)
+    ret i64 %r
+  } when arch x86_64
+  unsafe llvm {
+    %r = call i64 asm sideeffect "svc #0\0A b.cc 1f\0A neg x0, x0\0A 1:", "={x0},{x8},{x0},{x1},{x2},~{cc},~{memory}"(i64 %0, i64 %1, i64 %2, i64 %3)
+    ret i64 %r
+  } when os freebsd when arch aarch64
+  unsafe llvm {
+    %r = call i64 asm sideeffect "svc #0\0A b.cc 1f\0A neg x0, x0\0A 1:", "={x0},{x0},{x1},{x2},{x3},~{cc},~{memory}"(i64 %0, i64 %1, i64 %2, i64 %3)
+    ret i64 %r
+  } when os netbsd when arch aarch64
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %a0 = trunc i64 %1 to i32
+    %a1 = trunc i64 %2 to i32
+    %a2 = trunc i64 %3 to i32
+    %r32 = call i32 asm sideeffect "pushl %edx\0A pushl %ecx\0A pushl %ebx\0A pushl $$0\0A int $$0x80\0A addl $$16, %esp\0A jnc 1f\0A negl %eax\0A 1:", "={eax},{eax},{ebx},{ecx},{edx},~{cc},~{memory}"(i32 %n, i32 %a0, i32 %a1, i32 %a2)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when arch i386
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %a0 = trunc i64 %1 to i32
+    %a1 = trunc i64 %2 to i32
+    %a2 = trunc i64 %3 to i32
+    %r32 = call i32 asm sideeffect "svc #0\0A rsbcs r0, r0, #0", "={r0},{r7},{r0},{r1},{r2},~{cc},~{memory}"(i32 %n, i32 %a0, i32 %a1, i32 %a2)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when os freebsd when arch armv7
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %a0 = trunc i64 %1 to i32
+    %a1 = trunc i64 %2 to i32
+    %a2 = trunc i64 %3 to i32
+    %r32 = call i32 asm sideeffect "svc #0\0A rsbcs r0, r0, #0", "={r0},{r12},{r0},{r1},{r2},~{cc},~{memory}"(i32 %n, i32 %a0, i32 %a1, i32 %a2)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when os netbsd when arch armv7
+  llvm {
+    ret i64 -78
+  }
+
+prim bsd-syscall4: I64 -> I64 -> I64 -> I64 -> I64 -> I64
+  unsafe llvm {
+    %r = call i64 asm sideeffect inteldialect "syscall\0A jnc 1f\0A neg rax\0A 1:", "={rax},{rax},{rdi},{rsi},{rdx},{r10},~{rcx},~{r11},~{flags},~{memory}"(i64 %0, i64 %1, i64 %2, i64 %3, i64 %4)
+    ret i64 %r
+  } when arch x86_64
+  unsafe llvm {
+    %r = call i64 asm sideeffect "svc #0\0A b.cc 1f\0A neg x0, x0\0A 1:", "={x0},{x8},{x0},{x1},{x2},{x3},~{cc},~{memory}"(i64 %0, i64 %1, i64 %2, i64 %3, i64 %4)
+    ret i64 %r
+  } when os freebsd when arch aarch64
+  unsafe llvm {
+    %r = call i64 asm sideeffect "svc #0\0A b.cc 1f\0A neg x0, x0\0A 1:", "={x0},{x0},{x1},{x2},{x3},{x4},~{cc},~{memory}"(i64 %0, i64 %1, i64 %2, i64 %3, i64 %4)
+    ret i64 %r
+  } when os netbsd when arch aarch64
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %a0 = trunc i64 %1 to i32
+    %a1 = trunc i64 %2 to i32
+    %a2 = trunc i64 %3 to i32
+    %a3 = trunc i64 %4 to i32
+    %r32 = call i32 asm sideeffect "pushl %esi\0A pushl %edx\0A pushl %ecx\0A pushl %ebx\0A pushl $$0\0A int $$0x80\0A addl $$20, %esp\0A jnc 1f\0A negl %eax\0A 1:", "={eax},{eax},{ebx},{ecx},{edx},{esi},~{cc},~{memory}"(i32 %n, i32 %a0, i32 %a1, i32 %a2, i32 %a3)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when arch i386
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %a0 = trunc i64 %1 to i32
+    %a1 = trunc i64 %2 to i32
+    %a2 = trunc i64 %3 to i32
+    %a3 = trunc i64 %4 to i32
+    %r32 = call i32 asm sideeffect "svc #0\0A rsbcs r0, r0, #0", "={r0},{r7},{r0},{r1},{r2},{r3},~{cc},~{memory}"(i32 %n, i32 %a0, i32 %a1, i32 %a2, i32 %a3)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when os freebsd when arch armv7
+  unsafe llvm {
+    %n = trunc i64 %0 to i32
+    %a0 = trunc i64 %1 to i32
+    %a1 = trunc i64 %2 to i32
+    %a2 = trunc i64 %3 to i32
+    %a3 = trunc i64 %4 to i32
+    %r32 = call i32 asm sideeffect "svc #0\0A rsbcs r0, r0, #0", "={r0},{r12},{r0},{r1},{r2},{r3},~{cc},~{memory}"(i32 %n, i32 %a0, i32 %a1, i32 %a2, i32 %a3)
+    %r = sext i32 %r32 to i64
+    ret i64 %r
+  } when os netbsd when arch armv7
+  llvm {
+    ret i64 -78
+  }
+
+error-of: I64 -> Error
+error-of e = case e == 2 of
+  True -> NotFound
+  False -> case e == 13 of
+    True -> PermissionDenied
+    False -> case e == 17 of
+      True -> AlreadyExists
+      False -> case e == 20 of
+        True -> NotADirectory
+        False -> case e == 21 of
+          True -> IsADirectory
+          False -> case e == 22 of
+            True -> InvalidName
+            False -> IoError
+
+bsd-result: I64 -> Result Error I64
+bsd-result r = case lt-i64 r 0 of
+  True -> Err (error-of (wrapping-neg-i64 r))
+  False -> Ok r
+
+cpath: String -> Bytes
+cpath s =
+  let src = to-bytes s in
+  let out = bytes/new (len src + 1) in
+  let copied = copy-range out src 0 0 (len src) in
+  case set out (len src) 0 of
+    _ -> out
+
+foreign import ccall "cinch.runtime.keepAlive" sys-keep-alive: forall a. a -> Unit
+
+sys-held: forall a. Bytes -> a -> a
+sys-held b x = case sys-keep-alive b of
+  _ -> x
+
+open-read: String -> [IO] Result Error I64
+open-read path =
+  let b = cpath path in
+  bsd-result (sys-held b (bsd-syscall4 nr-openat sys-at-fdcwd (bytes-data b) o-rdonly 0))
+
+create: String -> [IO] Result Error I64
+create path =
+  let b = cpath path in
+  bsd-result (sys-held b (bsd-syscall4 nr-openat sys-at-fdcwd (bytes-data b) sys-o-create sys-create-mode))
+
+read: I64 -> Bytes -> I64 -> I64 -> [IO] Result Error I64
+read fd buf at count =
+  let addr = wrapping-add-i64 (bytes-data buf) at in
+  bsd-result (sys-held buf (bsd-syscall3 nr-read fd addr count))
+
+write: I64 -> Bytes -> I64 -> I64 -> [IO] Result Error I64
+write fd buf at count =
+  let addr = wrapping-add-i64 (bytes-data buf) at in
+  bsd-result (sys-held buf (bsd-syscall3 nr-write fd addr count))
+
+close: I64 -> [IO] Result Error Unit
+close fd = case bsd-result (bsd-syscall1 nr-close fd) of
+  Err e -> Err e
+  Ok _ -> Ok ()
+
+lseek: I64 -> I64 -> I64 -> [IO] Result Error I64
+lseek fd offset whence = bsd-result (bsd-syscall3 nr-lseek fd offset whence)
+
+rename: String -> String -> [IO] Result Error Unit
+rename old new =
+  let ob = cpath old in
+  let nb = cpath new in
+  let r = sys-held ob (sys-held nb (bsd-syscall2 nr-rename (bytes-data ob) (bytes-data nb))) in
+  case bsd-result r of
+    Err e -> Err e
+    Ok _ -> Ok ()
+
+mkdir: String -> I64 -> [IO] Result Error Unit
+mkdir path mode =
+  let b = cpath path in
+  case bsd-result (sys-held b (bsd-syscall2 nr-mkdir (bytes-data b) mode)) of
+    Err e -> Err e
+    Ok _ -> Ok ()
+
+unlink: String -> I64 -> [IO] Result Error Unit
+unlink path flags =
+  let b = cpath path in
+  case bsd-result (sys-held b (bsd-syscall3 nr-unlinkat sys-at-fdcwd (bytes-data b) flags)) of
+    Err e -> Err e
+    Ok _ -> Ok ()
+
+fsync: I64 -> [IO] Result Error Unit
+fsync fd = case bsd-result (bsd-syscall1 nr-fsync fd) of
+  Err e -> Err e
+  Ok _ -> Ok ()
+
+fstat-into: String -> Bytes -> I64 -> [IO] Result Error Unit
+fstat-into path buf flags =
+  let b = cpath path in
+  let r = sys-held b (sys-held buf (bsd-syscall4 nr-fstatat sys-at-fdcwd (bytes-data b) (bytes-data buf) flags)) in
+  case bsd-result r of
+    Err e -> Err e
+    Ok _ -> Ok ()
+
+getpid: [IO] I64
+getpid = bsd-syscall0 nr-getpid

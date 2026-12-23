@@ -1,0 +1,342 @@
+-- Effect.Evolution: first-class runtime hotpatching, live state migration,
+-- versioned bundle dispatch, and authorized rollback (runtime evolution
+-- specification sections 1-13).
+
+import data/bytes
+import data/nat (from-i64)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (
+  compare, find-byte-from, find-substring-from, from-i64, get-u8-at, load-le64-at, load-u128-at,
+  sb-len, sb-new
+)
+
+export Module (..), Version (..), Update (..), Frame (..)
+export Strategy, Coexist, Drain, Checkpoint
+export Error, NoHandle, IncompleteUpdateSet, TargetUnavailable
+export OldOverNewState, InvalidUpdate, RetainedCode, UnsafeDeopt
+export BundleLoadFailed, ManifestInvalid, MigrationFailed
+export NoRollback, QuiescenceRequired, UnknownError
+export error-from-code, error-message
+export evo-module-new, evo-version-new, bundle-load
+export bundle-sym, current-sym
+export current-version, epoch
+export state-seed, state-repr, state-payload, state-set-payload, state-generation
+export feature-avail
+export update-begin, add-replacement, add-dependent, require-feature
+export set-strategy, set-migration, set-migration-fn, mark-complete
+export activate, rollback, drain-retired
+export frame-enter, frame-exit, frame-version, evo-frame-resume
+export version-live, version-retired, version-resident, version-try-drop
+export call0, call1, call2, call3, call4, call-state
+export watch-poll, last-error
+
+data Module
+  | Module: I64 -> Module
+
+data Version
+  | Version: I64 -> Version
+
+data Update
+  | Update: I64 -> Update
+
+data Frame
+  | Frame: I64 -> Frame
+
+data Strategy
+  | Coexist: Strategy
+  | Drain: Strategy
+  | Checkpoint: Strategy
+
+data Error
+  | NoHandle: Error
+  | IncompleteUpdateSet: Error
+  | TargetUnavailable: Error
+  | OldOverNewState: Error
+  | InvalidUpdate: Error
+  | RetainedCode: Error
+  | UnsafeDeopt: Error
+  | BundleLoadFailed: Error
+  | ManifestInvalid: Error
+  | MigrationFailed: Error
+  | NoRollback: Error
+  | QuiescenceRequired: Error
+  | UnknownError: I64 -> Error
+
+error-from-code: I64 -> Error
+error-from-code c =
+  if eq-i64 c -1 then NoHandle
+  else if eq-i64 c -2 then IncompleteUpdateSet
+  else if eq-i64 c -3 then TargetUnavailable
+  else if eq-i64 c -4 then OldOverNewState
+  else if eq-i64 c -5 then InvalidUpdate
+  else if eq-i64 c -6 then RetainedCode
+  else if eq-i64 c -7 then UnsafeDeopt
+  else if eq-i64 c -8 then BundleLoadFailed
+  else if eq-i64 c -9 then ManifestInvalid
+  else if eq-i64 c -10 then MigrationFailed
+  else if eq-i64 c -11 then NoRollback
+  else if eq-i64 c -12 then QuiescenceRequired
+  else UnknownError c
+
+error-message: Error -> String
+error-message e = case e of
+  NoHandle -> "no such evolution handle"
+  IncompleteUpdateSet -> "incomplete update set"
+  TargetUnavailable -> "target feature unavailable"
+  OldOverNewState -> "old code cannot resume over new state without authorized reverse transition"
+  InvalidUpdate -> "invalid update set or state representation mismatch"
+  RetainedCode -> "code version still retained by live frames"
+  UnsafeDeopt -> "deoptimization is not consumption-safe"
+  BundleLoadFailed -> "failed to load shared library bundle or resolve symbol"
+  ManifestInvalid -> "invalid or unreadable .hotpatch.json manifest"
+  MigrationFailed -> "live state migration failed or missing"
+  NoRollback -> "no authorized rollback target available"
+  QuiescenceRequired -> "drain strategy requires zero live frames before activation"
+  UnknownError _ -> "unknown evolution runtime error"
+
+strategy-code: Strategy -> I64
+strategy-code s = case s of
+  Coexist -> 0
+  Drain -> 1
+  Checkpoint -> 2
+
+module-raw: Module -> I64
+module-raw m = case m of Module h -> h
+
+version-raw: Version -> I64
+version-raw v = case v of Version h -> h
+
+update-raw: Update -> I64
+update-raw u = case u of Update h -> h
+
+frame-raw: Frame -> I64
+frame-raw f = case f of Frame h -> h
+
+foreign import ccall "cinch_evo_module_named" raw-module-named: I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_version_new" raw-version-new: I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_bundle_load" raw-bundle-load: I64 -> I64 -> I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_bundle_sym" raw-bundle-sym: I64 -> I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_current_sym" raw-current-sym: I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_current_version" raw-current-version: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_epoch" raw-epoch: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_state_seed" raw-state-seed: I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_state_repr" raw-state-repr: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_state_payload" raw-state-payload: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_state_set_payload" raw-state-set-payload: I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_state_generation" raw-state-generation: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_feature_avail" raw-feature-avail: I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_update_begin" raw-update-begin: I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_add_replacement" raw-add-replacement: I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_add_dependent" raw-add-dependent: I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_require_feature" raw-require-feature: I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_set_strategy" raw-set-strategy: I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_set_migration" raw-set-migration: I64 -> I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_set_migration_fn" raw-set-migration-fn: I64 -> I64 -> I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_mark_complete" raw-mark-complete: I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_activate" raw-activate: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_rollback" raw-rollback: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_drain_retired" raw-drain-retired: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_frame_enter" raw-frame-enter: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_frame_exit" raw-frame-exit: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_frame_version" raw-frame-version: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_frame_resume" raw-frame-resume: I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_version_live" raw-version-live: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_version_retired" raw-version-retired: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_version_resident" raw-version-resident: I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_version_try_drop" raw-version-try-drop: I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_call0" raw-call0: I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_call1" raw-call1: I64 -> I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_call2" raw-call2: I64 -> I64 -> I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_call3" raw-call3: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_call4" raw-call4: I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_call_state" raw-call-state: I64 -> I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_watch_poll" raw-watch-poll: I64 -> I64 -> I64 -> [Global, IO] I64
+foreign import ccall "cinch_evo_last_error_into" raw-last-error-into: I64 -> I64 -> I64 -> [Global, IO] I64
+
+check-unit: I64 -> Result Error Unit
+check-unit rc = if lt-i64 rc 0 then Err (error-from-code rc) else Ok ()
+
+check-i64: I64 -> Result Error I64
+check-i64 rc = if lt-i64 rc 0 then Err (error-from-code rc) else Ok rc
+
+-- Keep `b` alive until `x` has been evaluated across a `bytes-data` FFI call.
+#[inline(never)]
+hold-bytes: forall a. Bytes -> a -> a
+hold-bytes b x = case len b of
+  _ -> x
+
+evo-module-new: String -> [Global, IO] Module
+evo-module-new name =
+  let bs = to-bytes name in
+  Module (hold-bytes bs (raw-module-named (bytes-data bs) (len-i64 bs)))
+
+evo-version-new: Module -> I64 -> I64 -> [Global, IO] Result Error Version
+evo-version-new m repr mask = do
+  rc <- raw-version-new (module-raw m) repr mask
+  if lt-i64 rc 0 then Err (error-from-code rc) else Ok (Version rc)
+
+bundle-load: Module -> String -> I64 -> I64 -> [Global, IO] Result Error Version
+bundle-load m path repr mask = do
+  let bs = to-bytes path
+  rc <- hold-bytes bs (raw-bundle-load (module-raw m) (bytes-data bs) (len-i64 bs) repr mask)
+  if lt-i64 rc 0 then Err (error-from-code rc) else Ok (Version rc)
+
+bundle-sym: Module -> Version -> String -> [Global, IO] Result Error I64
+bundle-sym m v sym =
+  let bs = to-bytes sym in
+  check-i64 (hold-bytes bs (raw-bundle-sym (module-raw m) (version-raw v) (bytes-data bs) (len-i64 bs)))
+
+current-sym: Module -> String -> [Global, IO] Result Error I64
+current-sym m sym =
+  let bs = to-bytes sym in
+  check-i64 (hold-bytes bs (raw-current-sym (module-raw m) (bytes-data bs) (len-i64 bs)))
+
+current-version: Module -> [Global, IO] Option Version
+current-version m = do
+  v <- raw-current-version (module-raw m)
+  if lt-i64 v 0 then None else Some (Version v)
+
+epoch: Module -> [Global, IO] I64
+epoch m = raw-epoch (module-raw m)
+
+state-seed: Module -> I64 -> I64 -> [Global, IO] Result Error Unit
+state-seed m repr payload = check-unit (raw-state-seed (module-raw m) repr payload)
+
+state-repr: Module -> [Global, IO] I64
+state-repr m = raw-state-repr (module-raw m)
+
+state-payload: Module -> [Global, IO] I64
+state-payload m = raw-state-payload (module-raw m)
+
+state-set-payload: Module -> I64 -> [Global, IO] Result Error Unit
+state-set-payload m payload = check-unit (raw-state-set-payload (module-raw m) payload)
+
+state-generation: Module -> [Global, IO] I64
+state-generation m = raw-state-generation (module-raw m)
+
+feature-avail: I64 -> Bool -> [Global, IO] Result Error Unit
+feature-avail bit avail = check-unit (raw-feature-avail bit (if avail then 1 else 0))
+
+update-begin: Module -> Version -> [Global, IO] Result Error Update
+update-begin m ver = do
+  rc <- raw-update-begin (module-raw m) (version-raw ver)
+  if lt-i64 rc 0 then Err (error-from-code rc) else Ok (Update rc)
+
+add-replacement: Update -> I64 -> Version -> [Global, IO] Result Error Unit
+add-replacement u sym repl = check-unit (raw-add-replacement (update-raw u) sym (version-raw repl))
+
+add-dependent: Update -> I64 -> [Global, IO] Result Error Unit
+add-dependent u dep = check-unit (raw-add-dependent (update-raw u) dep)
+
+require-feature: Update -> I64 -> [Global, IO] Result Error Unit
+require-feature u bit = check-unit (raw-require-feature (update-raw u) bit)
+
+set-strategy: Update -> Strategy -> [Global, IO] Result Error Unit
+set-strategy u strat = check-unit (raw-set-strategy (update-raw u) (strategy-code strat))
+
+set-migration: Update -> I64 -> I64 -> Bool -> [Global, IO] Result Error Unit
+set-migration u from-r to-r rev =
+  check-unit (raw-set-migration (update-raw u) from-r to-r (if rev then 1 else 0))
+
+set-migration-fn: Update -> I64 -> I64 -> I64 -> I64 -> [Global, IO] Result Error Unit
+set-migration-fn u from-r to-r mig-fn rev-fn =
+  check-unit (raw-set-migration-fn (update-raw u) from-r to-r mig-fn rev-fn)
+
+mark-complete: Update -> I64 -> I64 -> [Global, IO] Result Error Unit
+mark-complete u changed deps = check-unit (raw-mark-complete (update-raw u) changed deps)
+
+activate: Update -> [Global, IO] Result Error I64
+activate u = check-i64 (raw-activate (update-raw u))
+
+rollback: Module -> [Global, IO] Result Error I64
+rollback m = check-i64 (raw-rollback (module-raw m))
+
+drain-retired: Module -> [Global, IO] Result Error I64
+drain-retired m = check-i64 (raw-drain-retired (module-raw m))
+
+frame-enter: Module -> [Global, IO] Result Error Frame
+frame-enter m = do
+  rc <- raw-frame-enter (module-raw m)
+  if lt-i64 rc 0 then Err (error-from-code rc) else Ok (Frame rc)
+
+frame-exit: Frame -> [Global, IO] Result Error Unit
+frame-exit f = check-unit (raw-frame-exit (frame-raw f))
+
+frame-version: Frame -> [Global, IO] Option Version
+frame-version f = do
+  v <- raw-frame-version (frame-raw f)
+  if lt-i64 v 0 then None else Some (Version v)
+
+evo-frame-resume: Frame -> I64 -> [Global, IO] Result Error Unit
+evo-frame-resume f over-repr = check-unit (raw-frame-resume (frame-raw f) over-repr)
+
+version-live: Version -> [Global, IO] I64
+version-live v = raw-version-live (version-raw v)
+
+version-retired: Version -> [Global, IO] Bool
+version-retired v = eq-i64 (raw-version-retired (version-raw v)) 1
+
+version-resident: Version -> [Global, IO] Bool
+version-resident v = eq-i64 (raw-version-resident (version-raw v)) 1
+
+version-try-drop: Module -> Version -> [Global, IO] Result Error Bool
+version-try-drop m v = do
+  rc <- raw-version-try-drop (module-raw m) (version-raw v)
+  if lt-i64 rc 0 then Err (error-from-code rc) else Ok (eq-i64 rc 1)
+
+call0: Module -> String -> [Global, IO] I64
+call0 m sym =
+  let bs = to-bytes sym in
+  hold-bytes bs (raw-call0 (module-raw m) (bytes-data bs) (len-i64 bs))
+
+call1: Module -> String -> I64 -> [Global, IO] I64
+call1 m sym a0 =
+  let bs = to-bytes sym in
+  hold-bytes bs (raw-call1 (module-raw m) (bytes-data bs) (len-i64 bs) a0)
+
+call2: Module -> String -> I64 -> I64 -> [Global, IO] I64
+call2 m sym a0 a1 =
+  let bs = to-bytes sym in
+  hold-bytes bs (raw-call2 (module-raw m) (bytes-data bs) (len-i64 bs) a0 a1)
+
+call3: Module -> String -> I64 -> I64 -> I64 -> [Global, IO] I64
+call3 m sym a0 a1 a2 =
+  let bs = to-bytes sym in
+  hold-bytes bs (raw-call3 (module-raw m) (bytes-data bs) (len-i64 bs) a0 a1 a2)
+
+call4: Module -> String -> I64 -> I64 -> I64 -> I64 -> [Global, IO] I64
+call4 m sym a0 a1 a2 a3 =
+  let bs = to-bytes sym in
+  hold-bytes bs (raw-call4 (module-raw m) (bytes-data bs) (len-i64 bs) a0 a1 a2 a3)
+
+call-state: Module -> String -> I64 -> [Global, IO] I64
+call-state m sym arg =
+  let bs = to-bytes sym in
+  hold-bytes bs (raw-call-state (module-raw m) (bytes-data bs) (len-i64 bs) arg)
+
+-- Poll an atomically updated `.hotpatch.json` manifest.
+-- Returns `Ok None` if unchanged, `Ok (Some newEpoch)` on activation,
+-- or `Err EvoError` if rejected.
+watch-poll: Module -> String -> [Global, IO] Result Error (Option I64)
+watch-poll m manifest-path = do
+  let bs = to-bytes manifest-path
+  rc <- hold-bytes bs (raw-watch-poll (module-raw m) (bytes-data bs) (len-i64 bs))
+  case lt-i64 rc 0 of
+    True -> Err (error-from-code rc)
+    False -> if eq-i64 rc 0 then Ok None else Ok (Some rc)
+
+last-error: Module -> [Global, IO] String
+last-error m = do
+  needed <- raw-last-error-into (module-raw m) 0 0
+  case eq-i64 needed 0 of
+    True -> ""
+    False -> case decide (0 <= needed) of
+      No _ -> ""
+      Yes _ -> do
+        let n = from-i64 needed
+        let buf = new n
+        _ <- hold-bytes buf (raw-last-error-into (module-raw m) (bytes-data buf) needed)
+        case from-bytes buf of
+          Some s -> s
+          None -> ""

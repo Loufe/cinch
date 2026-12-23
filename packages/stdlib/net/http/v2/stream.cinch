@@ -1,0 +1,1013 @@
+-- | RFC 9113 §5.1 Flat DMA-Backed HTTP/2 Stream Table & Flow-Control Engine.
+--
+-- Memory & performance contract:
+--   * `H2StreamTable` is a 24-byte `#[repr(C, value)]` POD handle backed by a
+--     single 4 KiB-aligned DMA slab (`engine-dma-alloc` / `engine-dma-free`).
+--   * Flat array of fixed 64-byte cache-line stream records + open-addressed
+--     linear-probing `U32 -> slot` hash index with Knuth Algorithm R
+--     backward-shift deletion (zero tombstones, O(1) lookup forever across
+--     millions of open/close cycles, zero heap allocation).
+--   * Signed `I64` per-stream send/recv flow-control windows supporting
+--     `SETTINGS_INITIAL_WINDOW_SIZE` decreases per RFC 9113 §6.9.2 while
+--     strictly rejecting overflow `> 0x7FFFFFFF` with `FLOW_CONTROL_ERROR`.
+--   * Stores RFC 9218 `StreamPriority` (`urgency`, `incremental`) and
+--     header/body/outbound-TX span metadata in each 64-byte slot.
+
+import data/bool
+import data/core
+import data/machine
+import engine/types
+import net/http/priority
+import net/http/v2/frame
+import prim/atomic
+
+-- Stream state codes & auto-niched enum (RFC 9113 §5.1)
+export st-idle, st-open, st-half-closed-local
+export st-half-closed-remote, st-closed, st-invalid
+export State, Idle, Open, HalfClosedLocal, HalfClosedRemote, Closed
+export state-to-u8, state-from-u8, state-eq
+
+-- Stream transition event codes & pure RFC 9113 §5.1 transition function
+export sev-recv-headers, sev-recv-headers-es, sev-recv-end-stream
+export sev-send-headers, sev-send-headers-es, sev-send-end-stream, sev-rst
+export stream-transition
+
+-- Stream flag bits
+export sflag-headers-recv, sflag-end-stream-recv, sflag-end-stream-sent
+export sflag-rst-recv, sflag-sched-queued
+
+-- Sentinel & table handle
+export slot-none, Table (..)
+export table-empty, table-new, table-destroy
+export table-valid, table-active-count, table-capacity
+export table-total-opened, table-total-closed
+
+-- O(1) #[no-alloc] open / lookup / close
+export stream-open, stream-lookup, stream-close
+
+-- Per-slot accessors & mutators (`#[no-alloc]`)
+export stream-slot-id, stream-slot-state, stream-slot-set-state
+export stream-slot-flags, stream-slot-set-flags
+export stream-slot-priority, stream-slot-set-priority
+export stream-slot-send-window, stream-slot-set-send-window
+export stream-slot-recv-window, stream-slot-set-recv-window
+export stream-slot-recv-consumed, stream-slot-set-recv-consumed
+export stream-slot-hdr-off, stream-slot-hdr-len, stream-slot-set-hdr-span
+export stream-slot-body-off, stream-slot-body-len, stream-slot-set-body-span
+export stream-slot-tx-addr, stream-slot-tx-rem, stream-slot-set-tx-pending
+export stream-slot-error, stream-slot-set-error
+
+-- RFC 9113 §6.9 Flow-Control Window Operations (`#[no-alloc]`)
+export stream-add-send-window, stream-consume-send-window
+export stream-consume-recv-window, stream-credit-recv-window
+export stream-adjust-all-send-windows
+
+-- =========================================================================
+-- 0. Internal #[no-alloc] helpers & layout offsets
+-- =========================================================================
+
+#[inline(always)]
+#[no-alloc]
+b-true: Bool
+b-true = eq-u32 0 0
+
+#[inline(always)]
+#[no-alloc]
+b-false: Bool
+b-false = eq-u32 0 1
+
+#[inline(always)]
+#[no-alloc]
+both: Bool -> Bool -> Bool
+both a b = if a then b else b-false
+
+#[inline(always)]
+#[no-alloc]
+slot-none: U32
+slot-none = 4294967295
+
+#[inline(always)]
+#[no-alloc]
+h2-max-window-i64: I64
+h2-max-window-i64 = 2147483647
+
+-- Stream states (`U8`)
+#[inline(always)]
+#[no-alloc]
+st-idle: U8
+st-idle = 0
+
+#[inline(always)]
+#[no-alloc]
+st-open: U8
+st-open = 1
+
+#[inline(always)]
+#[no-alloc]
+st-half-closed-local: U8
+st-half-closed-local = 2
+
+#[inline(always)]
+#[no-alloc]
+st-half-closed-remote: U8
+st-half-closed-remote = 3
+
+#[inline(always)]
+#[no-alloc]
+st-closed: U8
+st-closed = 4
+
+#[inline(always)]
+#[no-alloc]
+st-invalid: U8
+st-invalid = 255
+
+-- | Auto-niched single-word RFC 9113 §5.1 stream state enum.
+data State
+  | Idle: State
+  | Open: State
+  | HalfClosedLocal: State
+  | HalfClosedRemote: State
+  | Closed: State
+
+#[no-alloc]
+state-to-u8: State -> U8
+state-to-u8 st = case st of
+  Idle -> st-idle
+  Open -> st-open
+  HalfClosedLocal -> st-half-closed-local
+  HalfClosedRemote -> st-half-closed-remote
+  Closed -> st-closed
+
+state-from-u8: U8 -> State
+state-from-u8 c =
+  if eq-u8 c 0 then Idle
+  else if eq-u8 c 1 then Open
+  else if eq-u8 c 2 then HalfClosedLocal
+  else if eq-u8 c 3 then HalfClosedRemote
+  else Closed
+
+#[inline(always)]
+#[no-alloc]
+state-eq: State -> State -> Bool
+state-eq a b = eq-u8 (state-to-u8 a) (state-to-u8 b)
+
+-- Transition event codes
+#[inline(always)]
+#[no-alloc]
+sev-recv-headers: U8
+sev-recv-headers = 0
+
+#[inline(always)]
+#[no-alloc]
+sev-recv-headers-es: U8
+sev-recv-headers-es = 1
+
+#[inline(always)]
+#[no-alloc]
+sev-recv-end-stream: U8
+sev-recv-end-stream = 2
+
+#[inline(always)]
+#[no-alloc]
+sev-send-headers: U8
+sev-send-headers = 3
+
+#[inline(always)]
+#[no-alloc]
+sev-send-headers-es: U8
+sev-send-headers-es = 4
+
+#[inline(always)]
+#[no-alloc]
+sev-send-end-stream: U8
+sev-send-end-stream = 5
+
+#[inline(always)]
+#[no-alloc]
+sev-rst: U8
+sev-rst = 6
+
+-- | Pure RFC 9113 §5.1 stream state transition table.
+-- Returns the next state `U8` or `h2-st-invalid` (255) if illegal.
+#[no-alloc]
+stream-transition: U8 -> U8 -> U8
+stream-transition st ev =
+  if eq-u8 st st-idle then
+    if eq-u8 ev sev-recv-headers then st-open
+    else if eq-u8 ev sev-recv-headers-es then st-half-closed-remote
+    else if eq-u8 ev sev-send-headers then st-open
+    else if eq-u8 ev sev-send-headers-es then st-half-closed-local
+    else st-invalid
+  else if eq-u8 st st-open then
+    if eq-u8 ev sev-recv-end-stream then st-half-closed-remote
+    else if eq-u8 ev sev-send-end-stream then st-half-closed-local
+    else if eq-u8 ev sev-rst then st-closed
+    else st-invalid
+  else if eq-u8 st st-half-closed-local then
+    if eq-u8 ev sev-recv-end-stream then st-closed
+    else if eq-u8 ev sev-rst then st-closed
+    else st-invalid
+  else if eq-u8 st st-half-closed-remote then
+    if eq-u8 ev sev-send-end-stream then st-closed
+    else if eq-u8 ev sev-rst then st-closed
+    else st-invalid
+  else
+    -- Closed is strictly absorbing: no reopening!
+    st-invalid
+
+-- Stream slot flags
+#[inline(always)]
+#[no-alloc]
+sflag-headers-recv: U8
+sflag-headers-recv = 1
+
+#[inline(always)]
+#[no-alloc]
+sflag-end-stream-recv: U8
+sflag-end-stream-recv = 2
+
+#[inline(always)]
+#[no-alloc]
+sflag-end-stream-sent: U8
+sflag-end-stream-sent = 4
+
+#[inline(always)]
+#[no-alloc]
+sflag-rst-recv: U8
+sflag-rst-recv = 8
+
+#[inline(always)]
+#[no-alloc]
+sflag-sched-queued: U8
+sflag-sched-queued = 16
+
+-- Header slab layout (64 bytes, cache line 0):
+--   +0  : max-streams  :: U32
+--   +4  : hash-cap     :: U32 (power-of-two >= 2 * max-streams)
+--   +8  : hash-mask    :: U32 (hash-cap - 1)
+--   +12 : active-count :: U32
+--   +16 : free-head    :: U32
+--   +20 : hash-off     :: U32
+--   +24 : free-off     :: U32
+--   +28 : slots-off    :: U32
+--   +32 : total-opened :: U64
+--   +40 : total-closed :: U64
+--   +48 : slab-bytes   :: U64
+--
+-- Per-stream 64-byte slot layout:
+--   +0  : stream-id        :: U32 (0 when free)
+--   +4  : state            :: U8
+--   +5  : prio-urgency     :: U8  (0..7, default 3)
+--   +6  : prio-incremental :: U8  (0 or 1, default 0)
+--   +7  : flags            :: U8
+--   +8  : send-window      :: I64
+--   +16 : recv-window      :: I64
+--   +24 : recv-consumed    :: U32
+--   +28 : error-code       :: U32
+--   +32 : hdr-off          :: U32
+--   +36 : hdr-len          :: U32
+--   +40 : body-off         :: U32
+--   +44 : body-len         :: U32
+--   +48 : tx-addr          :: I64 (pointer to pending outbound body bytes)
+--   +56 : tx-rem           :: U32 (remaining outbound body bytes)
+--   +60 : reserved         :: U32
+
+#[inline(always)]
+#[no-alloc]
+st-off-max-streams: I64
+st-off-max-streams = 0
+
+#[inline(always)]
+#[no-alloc]
+st-off-hash-cap: I64
+st-off-hash-cap = 4
+
+#[inline(always)]
+#[no-alloc]
+st-off-hash-mask: I64
+st-off-hash-mask = 8
+
+#[inline(always)]
+#[no-alloc]
+st-off-active-count: I64
+st-off-active-count = 12
+
+#[inline(always)]
+#[no-alloc]
+st-off-free-head: I64
+st-off-free-head = 16
+
+#[inline(always)]
+#[no-alloc]
+st-off-hash-off: I64
+st-off-hash-off = 20
+
+#[inline(always)]
+#[no-alloc]
+st-off-free-off: I64
+st-off-free-off = 24
+
+#[inline(always)]
+#[no-alloc]
+st-off-slots-off: I64
+st-off-slots-off = 28
+
+#[inline(always)]
+#[no-alloc]
+st-off-total-opened: I64
+st-off-total-opened = 32
+
+#[inline(always)]
+#[no-alloc]
+st-off-total-closed: I64
+st-off-total-closed = 40
+
+#[inline(always)]
+#[no-alloc]
+st-off-slab-bytes: I64
+st-off-slab-bytes = 48
+
+-- =========================================================================
+-- 1. H2StreamTable POD Handle & Allocation / Destruction
+-- =========================================================================
+
+-- | 24-byte POD handle to a flat DMA-backed HTTP/2 stream table.
+#[repr(C, value)]
+data Table = {
+  slab-addr: U64,
+  slab-bytes: U64,
+  max-streams: U32,
+  hash-cap: U32,
+}
+#[inline(always)]
+#[no-alloc]
+table-empty: Unit -> Table
+table-empty _ = Table 0 0 0 0
+
+#[inline(always)]
+#[no-alloc]
+table-valid: Table -> Bool
+table-valid tbl =
+  both (ne-u64 tbl.slab-addr 0) (gt-u32 tbl.max-streams 0)
+
+#[no-alloc]
+#[diverges]
+next-pow2-u32: U32 -> U32 -> U32
+next-pow2-u32 goal cur =
+  if ge-u32 cur goal then cur
+  else if ge-u32 cur 1073741824 then 2147483648
+  else next-pow2-u32 goal (wrapping-shl-u32 cur 1)
+
+#[inline(always)]
+#[no-alloc]
+align-up64: U64 -> U64 -> U64
+align-up64 v align =
+  let mask = wrapping-sub-u64 align 1 in
+  bit-and-u64 (wrapping-add-u64 v mask) (bit-not-u64 mask)
+
+#[inline(always)]
+#[no-alloc]
+bucket-addr: I64 -> U32 -> U32 -> I64
+bucket-addr base hash-off bidx =
+  wrapping-add-i64 (wrapping-add-i64 base (u32-to-i64 hash-off)) (wrapping-shl-i64 (u32-to-i64 bidx) 3)
+
+#[inline(always)]
+#[no-alloc]
+free-addr: I64 -> U32 -> U32 -> I64
+free-addr base free-off slot =
+  wrapping-add-i64 (wrapping-add-i64 base (u32-to-i64 free-off)) (wrapping-shl-i64 (u32-to-i64 slot) 2)
+
+#[inline(always)]
+#[no-alloc]
+slot-base: I64 -> U32 -> U32 -> I64
+slot-base base slots-off slot =
+  wrapping-add-i64 (wrapping-add-i64 base (u32-to-i64 slots-off)) (wrapping-shl-i64 (u32-to-i64 slot) 6)
+
+#[inline(always)]
+#[no-alloc]
+hash-sid: U32 -> U32 -> U32
+hash-sid sid mask =
+  let x0 = bit-xor-u32 sid (wrapping-shr-u32 sid 16) in
+  let x1 = wrapping-mul-u32 x0 2654435761 in
+  bit-and-u32 (bit-xor-u32 x1 (wrapping-shr-u32 x1 16)) mask
+
+#[no-alloc]
+init-freelist: I64 -> U32 -> U32 -> U32 -> [MVar] Unit
+init-freelist base free-off i cap =
+  if ge-u32 i cap then ()
+  else do
+    let nxt = wrapping-add-u32 i 1
+    let v = if ge-u32 nxt cap then slot-none else nxt
+    _ <- raw-store-u32 (free-addr base free-off i) v
+    init-freelist base free-off nxt cap
+
+-- | Allocate a flat DMA-backed HTTP/2 stream table supporting up to
+-- `max-streams` concurrent active streams (`1 .. 65536`).
+-- Check validity with `h2-stream-table-valid`.
+table-new: U32 -> [IO, MVar] Table
+table-new max-streams =
+  if eq-u32 max-streams 0 then table-empty ()
+  else if gt-u32 max-streams 65536 then table-empty ()
+  else do
+    let hash-cap = next-pow2-u32 (wrapping-shl-u32 max-streams 1) 16
+    let hash-off = 64
+    let hash-bytes = wrapping-shl-u64 (u32-to-u64 hash-cap) 3
+    let free-off-u64 = align-up64 (wrapping-add-u64 64 hash-bytes) 64
+    let free-bytes = wrapping-shl-u64 (u32-to-u64 max-streams) 2
+    let slots-off-u64 = align-up64 (wrapping-add-u64 free-off-u64 free-bytes) 64
+    let slots-bytes = wrapping-shl-u64 (u32-to-u64 max-streams) 6
+    let total-bytes = align-up64 (wrapping-add-u64 slots-off-u64 slots-bytes) 4096
+    slab-u64 <- engine-dma-alloc total-bytes 4096
+    case eq-u64 slab-u64 0 of
+      True -> table-empty ()
+      False -> do
+        let base = wrapping-u64-to-i64 slab-u64
+        let free-off = wrapping-u64-to-u32 free-off-u64
+        let slots-off = wrapping-u64-to-u32 slots-off-u64
+        _ <- raw-store-u32 (wrapping-add-i64 base st-off-max-streams) max-streams
+        _ <- raw-store-u32 (wrapping-add-i64 base st-off-hash-cap) hash-cap
+        _ <- raw-store-u32 (wrapping-add-i64 base st-off-hash-mask) (wrapping-sub-u32 hash-cap 1)
+        _ <- raw-store-u32 (wrapping-add-i64 base st-off-active-count) 0
+        _ <- raw-store-u32 (wrapping-add-i64 base st-off-free-head) 0
+        _ <- raw-store-u32 (wrapping-add-i64 base st-off-hash-off) hash-off
+        _ <- raw-store-u32 (wrapping-add-i64 base st-off-free-off) free-off
+        _ <- raw-store-u32 (wrapping-add-i64 base st-off-slots-off) slots-off
+        _ <- raw-store-u64 (wrapping-add-i64 base st-off-total-opened) 0
+        _ <- raw-store-u64 (wrapping-add-i64 base st-off-total-closed) 0
+        _ <- raw-store-u64 (wrapping-add-i64 base st-off-slab-bytes) total-bytes
+        _ <- init-freelist base free-off 0 max-streams
+        Table slab-u64 total-bytes max-streams hash-cap
+
+-- | Destroy and unmap the DMA slab backing `tbl`.
+table-destroy: Table -> [IO, MVar] Unit
+table-destroy tbl =
+  if eq-u64 tbl.slab-addr 0 then ()
+  else do
+    _ <- engine-dma-free tbl.slab-addr tbl.slab-bytes
+    ()
+
+#[inline(always)]
+#[no-alloc]
+table-active-count: Table -> [MVar] U32
+table-active-count tbl =
+  if table-valid tbl then
+    raw-load-u32 (wrapping-add-i64 (wrapping-u64-to-i64 tbl.slab-addr) st-off-active-count)
+  else 0
+
+#[inline(always)]
+#[no-alloc]
+table-capacity: Table -> U32
+table-capacity tbl = tbl.max-streams
+
+#[inline(always)]
+#[no-alloc]
+table-total-opened: Table -> [MVar] U64
+table-total-opened tbl =
+  if table-valid tbl then
+    raw-load-u64 (wrapping-add-i64 (wrapping-u64-to-i64 tbl.slab-addr) st-off-total-opened)
+  else 0
+
+#[inline(always)]
+#[no-alloc]
+table-total-closed: Table -> [MVar] U64
+table-total-closed tbl =
+  if table-valid tbl then
+    raw-load-u64 (wrapping-add-i64 (wrapping-u64-to-i64 tbl.slab-addr) st-off-total-closed)
+  else 0
+
+-- =========================================================================
+-- 2. Open-Addressed Hash Index with Backward-Shift Deletion (Zero Tombstones)
+-- =========================================================================
+
+#[no-alloc]
+#[diverges]
+hash-lookup-loop: I64 -> U32 -> U32 -> U32 -> U32 -> U32 -> [MVar] U32
+hash-lookup-loop base hash-off mask sid idx steps =
+  if gt-u32 steps mask then slot-none
+  else do
+    let ba = bucket-addr base hash-off idx
+    k <- raw-load-u32 ba
+    case eq-u32 k 0 of
+      True -> slot-none
+      False ->
+        if eq-u32 k sid then raw-load-u32 (wrapping-add-i64 ba 4)
+        else hash-lookup-loop base hash-off mask sid (bit-and-u32 (wrapping-add-u32 idx 1) mask) (wrapping-add-u32 steps 1)
+
+#[no-alloc]
+#[diverges]
+hash-insert-loop: I64 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> [MVar] Bool
+hash-insert-loop base hash-off mask sid slot idx steps =
+  if gt-u32 steps mask then b-false
+  else do
+    let ba = bucket-addr base hash-off idx
+    k <- raw-load-u32 ba
+    case eq-u32 k 0 of
+      True -> do
+        _ <- raw-store-u32 ba sid
+        _ <- raw-store-u32 (wrapping-add-i64 ba 4) slot
+        b-true
+      False ->
+        if eq-u32 k sid then do
+          _ <- raw-store-u32 (wrapping-add-i64 ba 4) slot
+          b-true
+        else hash-insert-loop base hash-off mask sid slot (bit-and-u32 (wrapping-add-u32 idx 1) mask) (wrapping-add-u32 steps 1)
+
+-- Knuth Algorithm R backward-shift deletion: preserves probe chains with 0 tombstones.
+#[no-alloc]
+#[diverges]
+hash-backshift-loop: I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] Unit
+hash-backshift-loop base hash-off mask hole cur = do
+  let ba = bucket-addr base hash-off cur
+  k <- raw-load-u32 ba
+  case eq-u32 k 0 of
+    True -> do
+      let ha = bucket-addr base hash-off hole
+      _ <- raw-store-u32 ha 0
+      raw-store-u32 (wrapping-add-i64 ha 4) slot-none
+    False ->
+      let home = hash-sid k mask in
+      let d-hole = bit-and-u32 (wrapping-sub-u32 hole home) mask in
+      let d-cur = bit-and-u32 (wrapping-sub-u32 cur home) mask in
+      let nxt = bit-and-u32 (wrapping-add-u32 cur 1) mask in
+      if lt-u32 d-hole d-cur then do
+        slot <- raw-load-u32 (wrapping-add-i64 ba 4)
+        let ha = bucket-addr base hash-off hole
+        _ <- raw-store-u32 ha k
+        _ <- raw-store-u32 (wrapping-add-i64 ha 4) slot
+        hash-backshift-loop base hash-off mask cur nxt
+      else
+        hash-backshift-loop base hash-off mask hole nxt
+
+#[no-alloc]
+#[diverges]
+hash-delete-find: I64 -> U32 -> U32 -> U32 -> U32 -> U32 -> [MVar] U32
+hash-delete-find base hash-off mask sid idx steps =
+  if gt-u32 steps mask then slot-none
+  else do
+    let ba = bucket-addr base hash-off idx
+    k <- raw-load-u32 ba
+    case eq-u32 k 0 of
+      True -> slot-none
+      False ->
+        if eq-u32 k sid then do
+          slot <- raw-load-u32 (wrapping-add-i64 ba 4)
+          let nxt = bit-and-u32 (wrapping-add-u32 idx 1) mask
+          _ <- hash-backshift-loop base hash-off mask idx nxt
+          slot
+        else hash-delete-find base hash-off mask sid (bit-and-u32 (wrapping-add-u32 idx 1) mask) (wrapping-add-u32 steps 1)
+
+-- | O(1) lookup of active stream `sid`, returning its slot index `0..cap-1`
+-- or `h2-slot-none` if not currently active (`#[no-alloc]`).
+#[no-alloc]
+stream-lookup: Table -> U32 -> [MVar] U32
+stream-lookup tbl sid =
+  if eq-u32 sid 0 then slot-none
+  else if table-valid tbl then do
+    let base = wrapping-u64-to-i64 tbl.slab-addr
+    hash-off <- raw-load-u32 (wrapping-add-i64 base st-off-hash-off)
+    mask <- raw-load-u32 (wrapping-add-i64 base st-off-hash-mask)
+    let start = hash-sid sid mask
+    hash-lookup-loop base hash-off mask sid start 0
+  else slot-none
+
+-- | Open a new stream `sid` in O(1) with zero heap allocation, initialized
+-- to `H2Open` with `send-win`, `recv-win`, and default RFC 9218 priority
+-- (`u=3, i=?0`). Returns slot index `0..cap-1`, or `h2-slot-none` if full,
+-- `sid == 0`, or already active.
+#[no-alloc]
+stream-open: Table -> U32 -> I64 -> I64 -> [MVar] U32
+stream-open tbl sid send-win recv-win =
+  if eq-u32 sid 0 then slot-none
+  else if table-valid tbl then do
+    let base = wrapping-u64-to-i64 tbl.slab-addr
+    hash-off <- raw-load-u32 (wrapping-add-i64 base st-off-hash-off)
+    mask <- raw-load-u32 (wrapping-add-i64 base st-off-hash-mask)
+    existing <- hash-lookup-loop base hash-off mask sid (hash-sid sid mask) 0
+    case ne-u32 existing slot-none of
+      True -> slot-none
+      False -> do
+        slot <- raw-load-u32 (wrapping-add-i64 base st-off-free-head)
+        case ge-u32 slot tbl.max-streams of
+          True -> slot-none
+          False -> do
+            free-off <- raw-load-u32 (wrapping-add-i64 base st-off-free-off)
+            slots-off <- raw-load-u32 (wrapping-add-i64 base st-off-slots-off)
+            next-free <- raw-load-u32 (free-addr base free-off slot)
+            ok <- hash-insert-loop base hash-off mask sid slot (hash-sid sid mask) 0
+            case ok of
+              True -> do
+                _ <- raw-store-u32 (wrapping-add-i64 base st-off-free-head) next-free
+                act <- raw-load-u32 (wrapping-add-i64 base st-off-active-count)
+                _ <- raw-store-u32 (wrapping-add-i64 base st-off-active-count) (wrapping-add-u32 act 1)
+                opened <- raw-load-u64 (wrapping-add-i64 base st-off-total-opened)
+                _ <- raw-store-u64 (wrapping-add-i64 base st-off-total-opened) (wrapping-add-u64 opened 1)
+                let sb = slot-base base slots-off slot
+                _ <- raw-store-u32 sb sid
+                _ <- raw-store-u8 (wrapping-add-i64 sb 4) st-open
+                _ <- raw-store-u8 (wrapping-add-i64 sb 5) 3
+                _ <- raw-store-u8 (wrapping-add-i64 sb 6) 0
+                _ <- raw-store-u8 (wrapping-add-i64 sb 7) 0
+                _ <- raw-store-i64 (wrapping-add-i64 sb 8) send-win
+                _ <- raw-store-i64 (wrapping-add-i64 sb 16) recv-win
+                _ <- raw-store-u32 (wrapping-add-i64 sb 24) 0
+                _ <- raw-store-u32 (wrapping-add-i64 sb 28) 0
+                _ <- raw-store-u32 (wrapping-add-i64 sb 32) 0
+                _ <- raw-store-u32 (wrapping-add-i64 sb 36) 0
+                _ <- raw-store-u32 (wrapping-add-i64 sb 40) 0
+                _ <- raw-store-u32 (wrapping-add-i64 sb 44) 0
+                _ <- raw-store-i64 (wrapping-add-i64 sb 48) 0
+                _ <- raw-store-u32 (wrapping-add-i64 sb 56) 0
+                _ <- raw-store-u32 (wrapping-add-i64 sb 60) 0
+                slot
+              False -> slot-none
+  else slot-none
+
+-- | Close and reclaim active stream `sid` in O(1) (`#[no-alloc]`), removing
+-- it from the hash index via backward-shift deletion and pushing its slot
+-- back onto the intrusive freelist.
+#[no-alloc]
+stream-close: Table -> U32 -> [MVar] Bool
+stream-close tbl sid =
+  if eq-u32 sid 0 then b-false
+  else if table-valid tbl then do
+    let base = wrapping-u64-to-i64 tbl.slab-addr
+    hash-off <- raw-load-u32 (wrapping-add-i64 base st-off-hash-off)
+    mask <- raw-load-u32 (wrapping-add-i64 base st-off-hash-mask)
+    slot <- hash-delete-find base hash-off mask sid (hash-sid sid mask) 0
+    case eq-u32 slot slot-none of
+      True -> b-false
+      False -> do
+        free-off <- raw-load-u32 (wrapping-add-i64 base st-off-free-off)
+        slots-off <- raw-load-u32 (wrapping-add-i64 base st-off-slots-off)
+        let sb = slot-base base slots-off slot
+        _ <- raw-store-u32 sb 0
+        _ <- raw-store-u8 (wrapping-add-i64 sb 4) st-closed
+        old-head <- raw-load-u32 (wrapping-add-i64 base st-off-free-head)
+        _ <- raw-store-u32 (free-addr base free-off slot) old-head
+        _ <- raw-store-u32 (wrapping-add-i64 base st-off-free-head) slot
+        act <- raw-load-u32 (wrapping-add-i64 base st-off-active-count)
+        _ <- raw-store-u32 (wrapping-add-i64 base st-off-active-count) (saturating-sub-u32 act 1)
+        closed <- raw-load-u64 (wrapping-add-i64 base st-off-total-closed)
+        _ <- raw-store-u64 (wrapping-add-i64 base st-off-total-closed) (wrapping-add-u64 closed 1)
+        b-true
+  else b-false
+
+-- =========================================================================
+-- 3. Per-Slot Field Accessors & Mutators (`#[no-alloc]`)
+-- =========================================================================
+
+#[inline(always)]
+#[no-alloc]
+slot-ptr: Table -> U32 -> [MVar] I64
+slot-ptr tbl slot =
+  if both (table-valid tbl) (lt-u32 slot tbl.max-streams) then do
+    let base = wrapping-u64-to-i64 tbl.slab-addr
+    slots-off <- raw-load-u32 (wrapping-add-i64 base st-off-slots-off)
+    slot-base base slots-off slot
+  else 0
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-id: Table -> U32 -> [MVar] U32
+stream-slot-id tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> 0
+    False -> raw-load-u32 sb
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-state: Table -> U32 -> [MVar] U8
+stream-slot-state tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> st-closed
+    False -> raw-load-u8 (wrapping-add-i64 sb 4)
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-set-state: Table -> U32 -> U8 -> [MVar] Unit
+stream-slot-set-state tbl slot st = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> ()
+    False -> raw-store-u8 (wrapping-add-i64 sb 4) st
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-flags: Table -> U32 -> [MVar] U8
+stream-slot-flags tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> 0
+    False -> raw-load-u8 (wrapping-add-i64 sb 7)
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-set-flags: Table -> U32 -> U8 -> [MVar] Unit
+stream-slot-set-flags tbl slot fl = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> ()
+    False -> raw-store-u8 (wrapping-add-i64 sb 7) fl
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-priority: Table -> U32 -> [MVar] StreamPriority
+stream-slot-priority tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> stream-priority-default ()
+    False -> do
+      u <- raw-load-u8 (wrapping-add-i64 sb 5)
+      i <- raw-load-u8 (wrapping-add-i64 sb 6)
+      stream-priority-make-raw u i
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-set-priority: Table -> U32 -> StreamPriority -> [MVar] Unit
+stream-slot-set-priority tbl slot p = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> ()
+    False -> do
+      _ <- raw-store-u8 (wrapping-add-i64 sb 5) p.urgency
+      raw-store-u8 (wrapping-add-i64 sb 6) p.incremental
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-send-window: Table -> U32 -> [MVar] I64
+stream-slot-send-window tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> 0
+    False -> raw-load-i64 (wrapping-add-i64 sb 8)
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-set-send-window: Table -> U32 -> I64 -> [MVar] Unit
+stream-slot-set-send-window tbl slot win = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> ()
+    False -> raw-store-i64 (wrapping-add-i64 sb 8) win
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-recv-window: Table -> U32 -> [MVar] I64
+stream-slot-recv-window tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> 0
+    False -> raw-load-i64 (wrapping-add-i64 sb 16)
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-set-recv-window: Table -> U32 -> I64 -> [MVar] Unit
+stream-slot-set-recv-window tbl slot win = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> ()
+    False -> raw-store-i64 (wrapping-add-i64 sb 16) win
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-recv-consumed: Table -> U32 -> [MVar] U32
+stream-slot-recv-consumed tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> 0
+    False -> raw-load-u32 (wrapping-add-i64 sb 24)
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-set-recv-consumed: Table -> U32 -> U32 -> [MVar] Unit
+stream-slot-set-recv-consumed tbl slot c = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> ()
+    False -> raw-store-u32 (wrapping-add-i64 sb 24) c
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-error: Table -> U32 -> [MVar] U32
+stream-slot-error tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> 0
+    False -> raw-load-u32 (wrapping-add-i64 sb 28)
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-set-error: Table -> U32 -> U32 -> [MVar] Unit
+stream-slot-set-error tbl slot err = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> ()
+    False -> raw-store-u32 (wrapping-add-i64 sb 28) err
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-hdr-off: Table -> U32 -> [MVar] U32
+stream-slot-hdr-off tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> 0
+    False -> raw-load-u32 (wrapping-add-i64 sb 32)
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-hdr-len: Table -> U32 -> [MVar] U32
+stream-slot-hdr-len tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> 0
+    False -> raw-load-u32 (wrapping-add-i64 sb 36)
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-set-hdr-span: Table -> U32 -> U32 -> U32 -> [MVar] Unit
+stream-slot-set-hdr-span tbl slot off len = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> ()
+    False -> do
+      _ <- raw-store-u32 (wrapping-add-i64 sb 32) off
+      raw-store-u32 (wrapping-add-i64 sb 36) len
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-body-off: Table -> U32 -> [MVar] U32
+stream-slot-body-off tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> 0
+    False -> raw-load-u32 (wrapping-add-i64 sb 40)
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-body-len: Table -> U32 -> [MVar] U32
+stream-slot-body-len tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> 0
+    False -> raw-load-u32 (wrapping-add-i64 sb 44)
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-set-body-span: Table -> U32 -> U32 -> U32 -> [MVar] Unit
+stream-slot-set-body-span tbl slot off len = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> ()
+    False -> do
+      _ <- raw-store-u32 (wrapping-add-i64 sb 40) off
+      raw-store-u32 (wrapping-add-i64 sb 44) len
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-tx-addr: Table -> U32 -> [MVar] I64
+stream-slot-tx-addr tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> 0
+    False -> raw-load-i64 (wrapping-add-i64 sb 48)
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-tx-rem: Table -> U32 -> [MVar] U32
+stream-slot-tx-rem tbl slot = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> 0
+    False -> raw-load-u32 (wrapping-add-i64 sb 56)
+
+#[inline(always)]
+#[no-alloc]
+stream-slot-set-tx-pending: Table -> U32 -> I64 -> U32 -> [MVar] Unit
+stream-slot-set-tx-pending tbl slot addr rem = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> ()
+    False -> do
+      _ <- raw-store-i64 (wrapping-add-i64 sb 48) addr
+      raw-store-u32 (wrapping-add-i64 sb 56) rem
+
+-- =========================================================================
+-- 4. RFC 9113 §6.9 Flow-Control Window Operations (`#[no-alloc]`)
+-- =========================================================================
+
+-- | Apply a `WINDOW_UPDATE` increment to stream `slot`'s send window.
+-- Rejects `inc == 0` with `PROTOCOL_ERROR` and overflow `> 0x7FFFFFFF`
+-- with `FLOW_CONTROL_ERROR`.
+#[no-alloc]
+stream-add-send-window: Table -> U32 -> U32 -> [MVar] U32
+stream-add-send-window tbl slot inc =
+  if eq-u32 inc 0 then err-protocol-error
+  else do
+    sb <- slot-ptr tbl slot
+    case eq-i64 sb 0 of
+      True -> err-stream-closed
+      False -> do
+        cur <- raw-load-i64 (wrapping-add-i64 sb 8)
+        let next = wrapping-add-i64 cur (u32-to-i64 inc)
+        case gt-i64 next h2-max-window-i64 of
+          True -> err-flow-control-error
+          False -> do
+            _ <- raw-store-i64 (wrapping-add-i64 sb 8) next
+            err-no-error
+
+-- | Consume `bytes` from stream `slot`'s send window before transmitting DATA.
+-- Returns `FLOW_CONTROL_ERROR` if `send-window < bytes`.
+#[no-alloc]
+stream-consume-send-window: Table -> U32 -> U32 -> [MVar] U32
+stream-consume-send-window tbl slot bytes = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> err-stream-closed
+    False -> do
+      cur <- raw-load-i64 (wrapping-add-i64 sb 8)
+      let need = u32-to-i64 bytes
+      case lt-i64 cur need of
+        True -> err-flow-control-error
+        False -> do
+          _ <- raw-store-i64 (wrapping-add-i64 sb 8) (wrapping-sub-i64 cur need)
+          err-no-error
+
+-- | Consume `bytes` from stream `slot`'s recv window upon receiving DATA,
+-- accumulating `recv-consumed` for `WINDOW_UPDATE` auto-tuning.
+-- Returns `FLOW_CONTROL_ERROR` if `bytes > recv-window`.
+#[no-alloc]
+stream-consume-recv-window: Table -> U32 -> U32 -> [MVar] U32
+stream-consume-recv-window tbl slot bytes = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> err-stream-closed
+    False -> do
+      cur <- raw-load-i64 (wrapping-add-i64 sb 16)
+      let need = u32-to-i64 bytes
+      case lt-i64 cur need of
+        True -> err-flow-control-error
+        False -> do
+          _ <- raw-store-i64 (wrapping-add-i64 sb 16) (wrapping-sub-i64 cur need)
+          cons <- raw-load-u32 (wrapping-add-i64 sb 24)
+          _ <- raw-store-u32 (wrapping-add-i64 sb 24) (wrapping-add-u32 cons bytes)
+          err-no-error
+
+-- | Replenish stream `slot`'s recv window after emitting `WINDOW_UPDATE` and
+-- reset its `recv-consumed` counter.
+#[no-alloc]
+stream-credit-recv-window: Table -> U32 -> U32 -> [MVar] U32
+stream-credit-recv-window tbl slot inc = do
+  sb <- slot-ptr tbl slot
+  case eq-i64 sb 0 of
+    True -> err-stream-closed
+    False -> do
+      cur <- raw-load-i64 (wrapping-add-i64 sb 16)
+      let next = wrapping-add-i64 cur (u32-to-i64 inc)
+      case gt-i64 next h2-max-window-i64 of
+        True -> err-flow-control-error
+        False -> do
+          _ <- raw-store-i64 (wrapping-add-i64 sb 16) next
+          _ <- raw-store-u32 (wrapping-add-i64 sb 24) 0
+          err-no-error
+
+-- Apply `delta` (`new_initial - old_initial`) to every active stream's send
+-- window per RFC 9113 §6.9.2. Rejects any resulting window `> 0x7FFFFFFF`
+-- with `h2-err-flow-control-error`. Signed `I64` permits temporary negative
+-- send windows when `SETTINGS_INITIAL_WINDOW_SIZE` decreases.
+#[no-alloc]
+adjust-all-loop: I64 -> U32 -> U32 -> U32 -> I64 -> [MVar] U32
+adjust-all-loop base slots-off i cap delta =
+  if ge-u32 i cap then err-no-error
+  else do
+    let sb = slot-base base slots-off i
+    sid <- raw-load-u32 sb
+    case eq-u32 sid 0 of
+      True -> adjust-all-loop base slots-off (wrapping-add-u32 i 1) cap delta
+      False -> do
+        st <- raw-load-u8 (wrapping-add-i64 sb 4)
+        case both (ne-u8 st st-open) (ne-u8 st st-half-closed-remote) of
+          True -> adjust-all-loop base slots-off (wrapping-add-u32 i 1) cap delta
+          False -> do
+            cur <- raw-load-i64 (wrapping-add-i64 sb 8)
+            let next = wrapping-add-i64 cur delta
+            case gt-i64 next h2-max-window-i64 of
+              True -> err-flow-control-error
+              False -> do
+                _ <- raw-store-i64 (wrapping-add-i64 sb 8) next
+                adjust-all-loop base slots-off (wrapping-add-u32 i 1) cap delta
+
+-- | Adjust all active streams' send windows by `delta` upon receiving a new
+-- peer `SETTINGS_INITIAL_WINDOW_SIZE` (RFC 9113 §6.9.2).
+#[no-alloc]
+stream-adjust-all-send-windows: Table -> I64 -> [MVar] U32
+stream-adjust-all-send-windows tbl delta =
+  if table-valid tbl then
+    if eq-i64 delta 0 then err-no-error
+    else do
+      let base = wrapping-u64-to-i64 tbl.slab-addr
+      slots-off <- raw-load-u32 (wrapping-add-i64 base st-off-slots-off)
+      adjust-all-loop base slots-off 0 tbl.max-streams delta
+  else err-internal-error

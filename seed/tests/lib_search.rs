@@ -4,8 +4,8 @@ mod common;
 #[test]
 fn binary_search_boundaries_duplicates_and_callback_effects() {
     let dir = common::project("index_search", &[
-        ("Data.Search.cinch", include_str!("../prelude/Data/Search.cinch")),
-        ("Data.Mutable.Var.cinch", include_str!("../prelude/Data/Mutable/Var.cinch")),
+        ("data/search.cinch", include_str!("../../packages/stdlib/data/search.cinch")),
+        ("data/mutable/var.cinch", include_str!("../../packages/stdlib/data/mutable/var.cinch")),
         ("Main.cinch", include_str!("fixtures/search-consumer.cinch")),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 0);
@@ -15,11 +15,11 @@ fn binary_search_boundaries_duplicates_and_callback_effects() {
 #[test]
 fn array_search_uses_element_order_and_short_circuits_callbacks() {
     let dir = common::project("array_search", &[
-        ("Data.Search.cinch", include_str!("../prelude/Data/Search.cinch")),
-        ("Data.Array.cinch", include_str!("../prelude/Data/Array.cinch")),
-        ("Data.Array.Search.cinch", include_str!("../prelude/Data/Array/Search.cinch")),
-        ("Data.Compare.cinch", include_str!("../prelude/Data/Compare.cinch")),
-        ("Data.Mutable.Var.cinch", include_str!("../prelude/Data/Mutable/Var.cinch")),
+        ("data/search.cinch", include_str!("../../packages/stdlib/data/search.cinch")),
+        ("data/array.cinch", include_str!("../../packages/stdlib/data/array.cinch")),
+        ("data/array/search.cinch", include_str!("../../packages/stdlib/data/array/search.cinch")),
+        ("data/compare.cinch", include_str!("../../packages/stdlib/data/compare.cinch")),
+        ("data/mutable/var.cinch", include_str!("../../packages/stdlib/data/mutable/var.cinch")),
         ("Main.cinch", include_str!("fixtures/array-search-consumer.cinch")),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 0);

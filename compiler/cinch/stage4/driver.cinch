@@ -1,0 +1,49 @@
+-- | Stage 4 native single-process 18-core + Metal GPU compiler bridge.
+--
+-- Used by the self-hosted `Run.Pipeline` CLI (`cinch stage4 ...`) to invoke
+-- the native single-process 18-core + Metal GPU `cinch-stage4` engine.
+
+import data/list (Cons, List, Nil)
+import data/machine (eq-u64)
+import data/option (None, Option, Some)
+import data/path (Path, from-string)
+import data/result (Err, Ok, Result)
+import data/string (from-bytes)
+import effect/fs (metadata)
+import effect/process (command, run)
+
+export find-stage4-binary, run-stage4-cli
+
+candidate-paths: List String
+candidate-paths =
+  ["tools/cinch-stage4/target/release/cinch-stage4"
+  , "./tools/cinch-stage4/target/release/cinch-stage4"
+  , "build/cinch-stage4"
+  ]
+
+first-existing: List String -> [IO] Option String
+first-existing paths = case paths of
+  [] -> None
+  p : rest -> case metadata (from-string p) of
+    Ok _ -> Some p
+    Err _ -> first-existing rest
+
+find-stage4-binary: [IO] Option String
+find-stage4-binary = first-existing candidate-paths
+
+-- | Run `cinch stage4 <args...>` via the native single-process 18-core + Metal
+-- GPU engine, returning `(exit-ok, stdout)`.
+#[diverges]
+run-stage4-cli: List String -> [IO] (Bool, String)
+run-stage4-cli args = case find-stage4-binary of
+  None ->
+    (False, "cinch stage4: native engine binary not found (build tools/cinch-stage4/target/release/cinch-stage4)\n")
+  Some bin ->
+    case run (command (from-string bin) args) "" of
+      Err _ -> (False, "cinch stage4: failed to launch native engine\n")
+      Ok (code, stdout-bytes) ->
+        let
+          out = case from-bytes stdout-bytes of
+            Some s -> s
+            None -> ""
+        in (eq-u64 code 0, out)

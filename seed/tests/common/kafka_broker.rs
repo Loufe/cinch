@@ -1,5 +1,5 @@
 //! Native test broker transport. Kafka decoding, controls, errors and all
-//! persistent state live in MockBroker.cinch; Rust only moves opaque frames.
+//! persistent state live in mock-broker.cinch; Rust only moves opaque frames.
 
 use cinch::check::StageMode;
 use cinch::core::TargetProfile;
@@ -44,11 +44,11 @@ pub fn project(tag: &str, extra: &[(&str, &str)]) -> Result<PathBuf, String> {
             return Err(format!("explicit Mock source digest mismatch for {}: expected {expected}, got {actual}", path.display()));
         }
         let source = String::from_utf8(bytes).map_err(|error| format!("Mock source UTF-8: {error}"))?;
-        sources.insert("Kafka.Client.Mock.Cluster.cinch".into(), source);
+        sources.insert("kafka/client/mock/cluster.cinch".into(), source);
     } else if std::env::var_os("CINCH_KAFKA_MOCK_SOURCE_SHA256").is_some() {
         return Err("CINCH_KAFKA_MOCK_SOURCE_SHA256 requires CINCH_KAFKA_MOCK_SOURCE".into());
     }
-    for name in ["MockBroker", "MockControl"] {
+    for name in ["mock-broker", "mock-control"] {
         let path = root.join(format!("packages/kafka-client/tests/{name}.cinch"));
         sources.insert(format!("{name}.cinch"), std::fs::read_to_string(&path)
             .map_err(|error| format!("read {}: {error}", path.display()))?);
@@ -68,10 +68,12 @@ pub fn project(tag: &str, extra: &[(&str, &str)]) -> Result<PathBuf, String> {
 fn load_package(directory: &Path, visited: &mut HashSet<PathBuf>, sources: &mut BTreeMap<String, String>) -> Result<(), String> {
     let directory = directory.canonicalize().map_err(|error| format!("package {}: {error}", directory.display()))?;
     if !visited.insert(directory.clone()) { return Ok(()); }
-    let manifest_path = directory.join(".cinchpkg");
-    let manifest: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&manifest_path)
-        .map_err(|error| format!("read {}: {error}", manifest_path.display()))?)
-        .map_err(|error| format!("parse {}: {error}", manifest_path.display()))?;
+    let manifest_path = directory.join("package.toml");
+    let manifest: serde_json::Value = cinch::manifest::parse_manifest_json(
+        &std::fs::read_to_string(&manifest_path)
+            .map_err(|error| format!("read {}: {error}", manifest_path.display()))?,
+    )
+    .map_err(|error| format!("parse {}: {error}", manifest_path.display()))?;
     if let Some(dependencies) = manifest["dependencies"].as_array() {
         for dependency in dependencies {
             if dependency["source"].as_str() != Some("path") {
@@ -82,10 +84,15 @@ fn load_package(directory: &Path, visited: &mut HashSet<PathBuf>, sources: &mut 
         }
     }
     for module in manifest["modules"].as_array().ok_or("package has no modules array")? {
-        let name = module["name"].as_str().ok_or("module has no name")?;
-        // Formal entry modules have their own proof tests, never runtime imports.
-        if matches!(name, "Kafka.Client.Spec" | "Kafka.Streams.Spec" | "Kafka.Streams.AssignorSpec") { continue; }
         let relative = module["path"].as_str().ok_or("module has no path")?;
+        // A manifest entry names its module only to override the name its
+        // path derives (`kafka/errors.cinch` is `kafka/errors`).
+        let name = match module["name"].as_str() {
+            Some(name) => name,
+            None => relative.strip_suffix(".cinch").ok_or_else(|| format!("module path {relative} is not a .cinch source"))?,
+        };
+        // Formal entry modules have their own proof tests, never runtime imports.
+        if matches!(name, "kafka/client/spec" | "kafka/streams/spec" | "kafka/streams/assignor-spec") { continue; }
         let path = directory.join(relative);
         let source = std::fs::read_to_string(&path).map_err(|error| format!("read {}: {error}", path.display()))?;
         if sources.insert(format!("{name}.cinch"), source).is_some() {

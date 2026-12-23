@@ -14,6 +14,7 @@ struct BindingRegion<'a> {
     scope: Vec<(LocalId, &'a Class)>,
 }
 
+#[crate::grows_stack]
 fn find_binding_regions<'a>(
     term: &'a Core, wanted: LocalId, scope: &mut Vec<(LocalId, &'a Class)>,
     found: &mut Vec<BindingRegion<'a>>,
@@ -196,10 +197,10 @@ pub fn build_core_binding_obligation_with_context(
 
     let program = context.program();
     let all_fns: HashMap<_, _> = program.fns.iter().filter(|function| function.ctor.is_none())
-        .map(|function| (function.id.0.clone(), function)).collect();
+        .map(|function| (function.id.to_string(), function)).collect();
     let primitives = collect_program_prim_bodies(program);
     let tags: HashMap<_, _> = program.fns.iter().filter_map(|function| match function.ctor {
-        Some((tag, 0)) => Some((function.id.0.clone(), tag as u64)),
+        Some((tag, 0)) => Some((function.id.to_string(), tag as u64)),
         _ => None,
     }).collect();
     let pod = PodContext { layouts: &program.value_layouts, ctor_tags: &tags,
@@ -241,7 +242,7 @@ pub fn build_core_binding_obligation_with_context(
     uf.implementation_names = Some(BTreeSet::new());
     let mut memory = DmaMem::default();
     let reach = graph.bool_const(true);
-    let mut visiting = HashSet::from([request.owner.0.clone()]);
+    let mut visiting = HashSet::from([request.owner.to_string()]);
     let signatures = HashMap::new();
     let inlinable = HashSet::new();
     for (local, rhs) in selected {
@@ -290,7 +291,7 @@ pub fn build_core_binding_obligation_with_context(
         if used.contains(&primitive.unit) { write!(identity, "{:?}\0", primitive).expect("infallible hash writer"); }
     }
     let digest = format!("{:x}", identity.0.finalize());
-    Ok(Obligation::new(format!("{}::actual-binding-region", request.owner.0),
+    Ok(Obligation::new(format!("{}::actual-binding-region", request.owner.symbol()),
         format!("checked-core-borrowed-binding@1+{CORE_TV_SEMANTICS_ID}+{LLVM_SEMANTICS_ID}:{digest}"),
         ObligationKind::Refinement { description: "universal nonobserving original Core binding region".into() },
         params, graph, goal))

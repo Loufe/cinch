@@ -1,0 +1,59 @@
+-- | Inspectable SHA-3 and SHAKE hashing sinks and bounded reader-to-digest copying.
+-- The immutable digest state is the sink handle. Writes accept every byte and
+-- never retain input buffers. Copying returns the advanced reader and the last
+-- valid digest on failure, and never closes a borrowed source. Extendable-output
+-- readers adapt to the generic reader protocol as unbounded sources.
+
+import data/bytes
+import data/machine (checked-add-u64, eq-u64, max-bound-u64, wrapping-i64-to-u64)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import effect/stream (
+  ByteReader, ByteWriter, InvalidChunkSize, InvalidCount, StreamError, read, writer
+)
+import effect/stream as stream
+import text/sha3
+
+export write, hashing-writer, copy, shake-byte-reader
+
+-- | Byte buffer length as an unsigned 64-bit word.
+bytes-len-u64: Bytes -> U64
+bytes-len-u64 b = wrapping-i64-to-u64 (len-i64 b)
+
+-- | Hash a whole chunk, returning its accepted count and the advanced immutable state.
+write: State -> Bytes -> [IO] (U64, State)
+write state input = (bytes-len-u64 input, state-update state input)
+
+-- | Adapt a digest state to the generic byte-writer protocol.
+-- Use the explicit state or sha3-copy when the advanced digest must be inspected.
+#[diverges]
+hashing-writer: State -> ByteWriter
+hashing-writer state = writer (\input -> case write state input of
+  (count, next) -> (Ok count, hashing-writer next))
+
+-- | Hash successful reader chunks through EOF, preserving both advanced handles on errors.
+-- A zero chunk size is rejected before reading. Invalid source counts do not enter the digest.
+copy: U64 -> ByteReader -> State -> [IO] (Result StreamError U64, (ByteReader, State))
+copy chunk source state =
+  if eq-u64 chunk 0 then (Err InvalidChunkSize, (source, state))
+  else copy-from chunk source state 0
+
+-- | Carry only the opaque digest state and accepted byte count through the bounded copying loop.
+#[diverges]
+copy-from: U64 -> ByteReader -> State -> U64 -> [IO] (Result StreamError U64, (ByteReader, State))
+copy-from chunk source state count = case read source chunk of
+  (Err error, next) -> (Err error, (next, state))
+  (Ok input, next) ->
+    let n = bytes-len-u64 input in
+    if eq-u64 n 0 then (Ok count, (next, state))
+    else case checked-add-u64 count n of
+      None -> (Err (InvalidCount max-bound-u64 count), (next, state))
+      Some next-count -> copy-from chunk next (state-update state input) next-count
+
+-- | Adapt a squeezing sponge to the generic reader protocol: every read returns exactly the
+-- requested number of output bytes, so the source never reaches end of input. Bound it with
+-- reader-limit when a finite stream is required.
+#[diverges]
+shake-byte-reader: ShakeReader -> ByteReader
+shake-byte-reader reader = stream/reader (\count -> case shake-reader-read reader count of
+  (out, next) -> (Ok out, shake-byte-reader next))

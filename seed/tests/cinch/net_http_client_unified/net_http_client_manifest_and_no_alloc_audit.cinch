@@ -1,0 +1,71 @@
+
+import net/http/client as client
+import data/bool
+import data/machine
+import engine/types
+import net/http/client (
+  err-ok, Client, stats, origin-find-or-register, pool-acquire, pool-attach-fd, pool-release-h1,
+  pool-evict-expired, pool-backend-metrics, alt-svc-parse-h3-port, alt-svc-record, alt-svc-clear,
+  alt-svc-lookup, h1-prepare-request-dma, h1-process-response-dma, h1-finish-slot-dma, H2Conn,
+  h2-send-request, h2-feed-dma, h2-stream-result, h3-send-datagram, h3-recv-datagram,
+  ws-build-upgrade-dma, ws-verify-accept, ws-verify-accept-raw, ws-mask-frame-dma,
+  ws-decode-server-frame-dma)
+import net/http/proxy/pool as pool
+import net/http/types (method-code-get)
+import net/http/v1/conn
+import net/http/v3/conn as v3-conn
+import net/http/web-socket/frame
+import net/quic/conn as quic-conn
+
+#[no-alloc]
+audit-client-tier1-hot: Client -> H2Conn -> v3-conn/Conn -> quic-conn/Conn
+  -> I64 -> I64 -> I64 -> I64 -> I64
+  -> [MVar] U32
+audit-client-tier1-hot hc h2c h3 q buf1 buf2 buf3 buf4 scratch =
+  let ok = client/valid hc in
+  let bid = origin-find-or-register hc 0x7F000001 8080 0 client/proto-h1 in
+  let acq = pool-acquire hc bid 1000 in
+  let _att = pool-attach-fd hc bid acq.slot (fd-invalid ()) pool/proto-h1 in
+  let c0 = client-conn-init 8 1048576 in
+  let _rel = pool-release-h1 hc bid acq.slot c0 2000 in
+  let _ev = pool-evict-expired hc bid 3000 in
+  let _bm = pool-backend-metrics hc bid 3000 in
+  let asp = alt-svc-parse-h3-port buf1 20 8080 in
+  let _ar = alt-svc-record hc 0x7F000001 8080 8443 9999999 in
+  let ase = alt-svc-lookup hc 0x7F000001 8080 5000 in
+  let _ac = alt-svc-clear hc 0x7F000001 8080 in
+  let hl = h1-prepare-request-dma hc 0x7F000001 8080 0 buf1 3 buf2 1 buf3 9 0 0 0 0 in
+  let pr = h1-process-response-dma hc 0x7F000001 8080 5000 buf4 64 scratch 64 in
+  let _fn = h1-finish-slot-dma hc bid acq.slot err-ok 200 1000 6000 in
+  let sid = h2-send-request hc h2c method-code-get buf1 4 buf2 9 buf3 1 0 0 0 0 0 0 in
+  let fed = h2-feed-dma hc h2c buf4 0 32 in
+  let sr = h2-stream-result h2c sid in
+  let _dg1 = h3-send-datagram h3 q 0 buf1 8 in
+  let dg2 = h3-recv-datagram h3 q scratch 32 in
+  let wsu = ws-build-upgrade-dma scratch 0 256 buf1 3 buf2 9 8080 buf3 24 in
+  let wsv1 = ws-verify-accept-raw buf3 24 buf4 28 scratch in
+  let wsv2 = ws-verify-accept hc buf4 64 buf3 24 in
+  let wsm = ws-mask-frame-dma scratch 256 (eq-u32 0 0) op-text 0x11223344 buf1 8 in
+  let wsd = ws-decode-server-frame-dma (parser-init-client default-max-frame-size) buf4 0 16 in
+  let st = stats hc in
+  let b0 = if ok then (1: U32) else 0 in
+  let b1 = if wsv1 then (1: U32) else 0 in
+  let b2 = if wsv2 then (1: U32) else 0 in
+  wrapping-add-u32 b0
+    (wrapping-add-u32 b1
+      (wrapping-add-u32 b2
+        (wrapping-add-u32 (u8-to-u32 asp.ok)
+          (wrapping-add-u32 (u16-to-u32 ase.h3-port)
+            (wrapping-add-u32 hl
+              (wrapping-add-u32 (u16-to-u32 pr.status)
+                (wrapping-add-u32 sid
+                  (wrapping-add-u32 fed
+                    (wrapping-add-u32 (u16-to-u32 sr.h2sr-status)
+                      (wrapping-add-u32 dg2.h3dg-payload-len
+                        (wrapping-add-u32 wsu
+                          (wrapping-add-u32 wsm
+                            (wrapping-add-u32 wsd.consumed
+                              (wrapping-u64-to-u32 st.requests-total))))))))))))))
+
+main: Int
+main = 0

@@ -1,0 +1,778 @@
+-- | TerminalUi.Kit: Modern TUI application kit — FocusRing (Tab/Shift+Tab
+-- focus orchestration), PaletteModel (Ctrl+K fuzzy command palette modal),
+-- ToastManager (Harmonica-animated stacked notifications), and DiffViewModel
+-- (LCS line diff with unified and side-by-side colorized rendering).
+
+import algebra/arithmetic
+import data/array (set)
+import data/array as array
+import data/bool
+import data/char
+import data/list
+import data/machine
+import data/nat hiding (rem)
+import data/option hiding (map)
+import data/string hiding (concat, from-i64, from-int, length, sb-is-empty, slice)
+import data/string as string
+import relation/eq
+import relation/ord
+import terminal-ui/ansi (pad-left, split-lines)
+import terminal-ui/border (rounded)
+import terminal-ui/buffer
+import terminal-ui/color (Color, ansi256, hex-or)
+import terminal-ui/event
+import terminal-ui/layout (Rect, rect-centered, rect-new, rect-right)
+import terminal-ui/list (fuzzy-match-positions)
+import terminal-ui/spring (Spring, fps-delta)
+import terminal-ui/spring as spring
+import terminal-ui/style (Style, bg, bold, fg, italic)
+import terminal-ui/style as style
+import terminal-ui/widgets
+import terminal-ui/width
+import text/show
+
+export FocusRing (..), focus-ring-new, focus-ring-ids, focus-ring-current, focus-ring-index
+export focus-ring-is, focus-ring-next, focus-ring-prev, focus-ring-set, focus-ring-update
+export PaletteAction (..), palette-action
+export PaletteModel (..), palette-new, palette-open, palette-close, palette-toggle
+export palette-is-open, palette-query, palette-filtered, palette-selected
+export palette-update, palette-draw
+export ToastLevel, Info, Success, Warn, Error
+export Toast (..), ToastManager (..), toast-manager-new, toast-push, toast-tick
+export toast-active-count, toast-list, toast-draw
+export DiffKind, Equal, Add, Del, diff-kind-eq
+export DiffLine (..), diff-compute
+export DiffViewModel (..), diff-view-new, diff-view-side-by-side, diff-view-lines
+export diff-view-update, diff-view-render, diff-view-draw
+
+-- ------------------------------------------------------------------
+-- Helpers
+-- ------------------------------------------------------------------
+
+kit-min: Nat -> Nat -> Nat
+kit-min a b = if a <= b then a else b
+
+kit-max: Nat -> Nat -> Nat
+kit-max a b = if a >= b then a else b
+
+kit-nth: forall a. Nat -> List a -> Option a
+kit-nth n xs = case xs of
+  Nil -> None
+  Cons x rest -> if n == 0 then Some x else kit-nth (saturating-sub n 1) rest
+
+kit-drop: forall a. Nat -> List a -> List a
+kit-drop n xs =
+  if n == 0 then xs
+  else case xs of
+    Nil -> Nil
+    Cons _ rest -> kit-drop (saturating-sub n 1) rest
+
+kit-take: forall a. Nat -> List a -> List a
+kit-take n xs =
+  if n == 0 then Nil
+  else case xs of
+    Nil -> Nil
+    Cons x rest -> Cons x (kit-take (saturating-sub n 1) rest)
+
+kit-find-idx: String -> List String -> Nat -> Option Nat
+kit-find-idx needle xs idx = case xs of
+  Nil -> None
+  Cons x rest -> if x == needle then Some idx else kit-find-idx needle rest (idx + 1)
+
+-- ==================================================================
+-- 1. FocusRing (Tab / Shift+Tab focus orchestration)
+-- ==================================================================
+
+data FocusRing = {
+  ids: List String,
+  index: Nat,
+}
+focus-ring-new: List String -> FocusRing
+focus-ring-new ids = FocusRing { ids = ids, index = 0 }
+
+focus-ring-ids: FocusRing -> List String
+focus-ring-ids fr = fr.ids
+
+focus-ring-index: FocusRing -> Nat
+focus-ring-index fr = fr.index
+
+focus-ring-current: FocusRing -> String
+focus-ring-current fr = case kit-nth fr.index fr.ids of
+  Some s -> s
+  None -> ""
+
+focus-ring-is: String -> FocusRing -> Bool
+focus-ring-is pane-id fr = focus-ring-current fr == pane-id
+
+focus-ring-next: FocusRing -> FocusRing
+focus-ring-next fr =
+  let n = length-nat fr.ids in
+  if n == 0 then fr
+  else
+    let next = if fr.index + 1 >= n then 0 else fr.index + 1 in
+    FocusRing { ids = fr.ids, index = next }
+
+focus-ring-prev: FocusRing -> FocusRing
+focus-ring-prev fr =
+  let n = length-nat fr.ids in
+  if n == 0 then fr
+  else
+    let prev = if fr.index == 0 then saturating-sub n 1 else saturating-sub fr.index 1 in
+    FocusRing { ids = fr.ids, index = prev }
+
+focus-ring-set: String -> FocusRing -> FocusRing
+focus-ring-set pane-id fr = case kit-find-idx pane-id fr.ids 0 of
+  Some idx -> FocusRing { ids = fr.ids, index = idx }
+  None -> fr
+
+-- | Handle `Tab` (next) and `BackTab` / `Shift+Tab` (prev). Ignores key releases.
+focus-ring-update: Event -> FocusRing -> FocusRing
+focus-ring-update ev fr = case ev of
+  Key ke ->
+    if key-is-release ke then fr
+    else case ke.code of
+      KeyTab ->
+        if ke.mods.shift then focus-ring-prev fr else focus-ring-next fr
+      KeyBackTab -> focus-ring-prev fr
+      _ -> fr
+  _ -> fr
+
+-- ==================================================================
+-- 2. Command Palette (Ctrl+K fuzzy-searchable modal overlay)
+-- ==================================================================
+
+data PaletteAction = {
+  id: String,
+  title: String,
+  category: String,
+  shortcut: String,
+}
+palette-action: String -> String -> String -> String -> PaletteAction
+palette-action aid title category shortcut = PaletteAction
+  { id = aid
+  , title = title
+  , category = category
+  , shortcut = shortcut
+  }
+
+data PaletteModel = {
+  open: Bool,
+  title: String,
+  query: String,
+  actions: List PaletteAction,
+  cursor: Nat,
+  max-visible: Nat,
+  border-style: Style,
+  selected-style: Style,
+  category-style: Style,
+  shortcut-style: Style,
+}
+palette-new: String -> List PaletteAction -> PaletteModel
+palette-new title actions = PaletteModel
+  { open = False
+  , title = title
+  , query = ""
+  , actions = actions
+  , cursor = 0
+  , max-visible = 8
+  , border-style = style/new |> fg (hex-or "#7D56F4") |> bold True
+  , selected-style = style/new |> bg (hex-or "#3C3268") |> fg (hex-or "#FAFAFA") |> bold True
+  , category-style = style/new |> fg (ansi256 244)
+  , shortcut-style = style/new |> fg (hex-or "#04B575")
+  }
+
+palette-open: PaletteModel -> PaletteModel
+palette-open pm = PaletteModel
+  { open = True, title = pm.title, query = "", actions = pm.actions
+  , cursor = 0, max-visible = pm.max-visible, border-style = pm.border-style
+  , selected-style = pm.selected-style, category-style = pm.category-style
+  , shortcut-style = pm.shortcut-style
+  }
+
+palette-close: PaletteModel -> PaletteModel
+palette-close pm = PaletteModel
+  { open = False, title = pm.title, query = "", actions = pm.actions
+  , cursor = 0, max-visible = pm.max-visible, border-style = pm.border-style
+  , selected-style = pm.selected-style, category-style = pm.category-style
+  , shortcut-style = pm.shortcut-style
+  }
+
+palette-toggle: PaletteModel -> PaletteModel
+palette-toggle pm = if pm.open then palette-close pm else palette-open pm
+
+palette-is-open: PaletteModel -> Bool
+palette-is-open pm = pm.open
+
+palette-query: PaletteModel -> String
+palette-query pm = pm.query
+
+palette-matches-query: String -> PaletteAction -> Bool
+palette-matches-query q act =
+  if byte-length q == 0 then True
+  else
+    let hay = concat-all [act.category, " ", act.title] in
+    case fuzzy-match-positions q hay of
+      Some _ -> True
+      None -> False
+
+palette-filter-loop: String -> List PaletteAction -> List PaletteAction -> List PaletteAction
+palette-filter-loop q xs acc = case xs of
+  Nil -> reverse acc
+  Cons a rest ->
+    if palette-matches-query q a then
+      palette-filter-loop q rest (Cons a acc)
+    else
+      palette-filter-loop q rest acc
+
+-- | Return the actions matching the current fuzzy query.
+palette-filtered: PaletteModel -> List PaletteAction
+palette-filtered pm = palette-filter-loop pm.query pm.actions Nil
+
+palette-selected: PaletteModel -> Option PaletteAction
+palette-selected pm = kit-nth pm.cursor (palette-filtered pm)
+
+palette-drop-last-char: String -> String
+palette-drop-last-char s =
+  let n = grapheme-count s in
+  if n == 0 then ""
+  else grapheme-take (saturating-sub n 1) s
+
+palette-set-query: String -> PaletteModel -> PaletteModel
+palette-set-query q pm = PaletteModel
+  { open = pm.open, title = pm.title, query = q, actions = pm.actions
+  , cursor = 0, max-visible = pm.max-visible, border-style = pm.border-style
+  , selected-style = pm.selected-style, category-style = pm.category-style
+  , shortcut-style = pm.shortcut-style
+  }
+
+palette-set-cursor: Nat -> PaletteModel -> PaletteModel
+palette-set-cursor cur pm = PaletteModel
+  { open = pm.open, title = pm.title, query = pm.query, actions = pm.actions
+  , cursor = cur, max-visible = pm.max-visible, border-style = pm.border-style
+  , selected-style = pm.selected-style, category-style = pm.category-style
+  , shortcut-style = pm.shortcut-style
+  }
+
+-- | Update the command palette with an input event. Returns `(next-model, triggered-action)`.
+-- `Ctrl+K` opens/closes the palette; while open, typing filters via fuzzy search,
+-- `Up`/`Down`/`Ctrl+P`/`Ctrl+N` navigate, `Enter` invokes & closes, `Esc` dismisses.
+palette-update: Event -> PaletteModel -> (PaletteModel, Option PaletteAction)
+palette-update ev pm = case ev of
+  Key ke ->
+    if key-is-release ke then (pm, None)
+    else if ke.mods.ctrl && key-code-eq ke.code (KeyChar 'k') then
+      (palette-toggle pm, None)
+    else if not pm.open then
+      (pm, None)
+    else
+      let filtered = palette-filtered pm in
+      let n = length-nat filtered in
+      case ke.code of
+        KeyEsc -> (palette-close pm, None)
+        KeyEnter ->
+          case kit-nth pm.cursor filtered of
+            Some act -> (palette-close pm, Some act)
+            None -> (palette-close pm, None)
+        KeyUp ->
+          let cur = if pm.cursor == 0 then (if n == 0 then 0 else saturating-sub n 1) else saturating-sub pm.cursor 1 in
+          (palette-set-cursor cur pm, None)
+        KeyDown ->
+          let cur = if n == 0 || pm.cursor + 1 >= n then 0 else pm.cursor + 1 in
+          (palette-set-cursor cur pm, None)
+        KeyBackspace ->
+          (palette-set-query (palette-drop-last-char pm.query) pm, None)
+        KeySpace ->
+          (palette-set-query (string/concat pm.query " ") pm, None)
+        KeyChar c ->
+          if ke.mods.ctrl && eq c 'p' then
+            let cur = if pm.cursor == 0 then (if n == 0 then 0 else saturating-sub n 1) else saturating-sub pm.cursor 1 in
+            (palette-set-cursor cur pm, None)
+          else if ke.mods.ctrl && eq c 'n' then
+            let cur = if n == 0 || pm.cursor + 1 >= n then 0 else pm.cursor + 1 in
+            (palette-set-cursor cur pm, None)
+          else if ke.mods.ctrl && eq c 'u' then
+            (palette-set-query "" pm, None)
+          else if ke.mods.ctrl || ke.mods.alt then
+            (pm, None)
+          else
+            (palette-set-query (string/concat pm.query (char-string c)) pm, None)
+        _ -> (pm, None)
+  _ -> (pm, None)
+
+palette-draw-rows: PaletteModel -> Rect -> Nat -> Nat -> Nat -> List PaletteAction -> Buffer -> Buffer
+palette-draw-rows pm inner y idx vis-left rows buf =
+  if vis-left == 0 then buf
+  else case rows of
+    Nil -> buf
+    Cons act rest ->
+      let is-sel = idx == pm.cursor in
+      let row-r = rect-new inner.x y inner.width 1 in
+      let b1 = if is-sel then buf-fill row-r " " pm.selected-style buf else buf in
+      let base-st = if is-sel then pm.selected-style else style/new in
+      let cat-st = if is-sel then pm.selected-style else pm.category-style in
+      let sc-st = if is-sel then pm.selected-style else pm.shortcut-style in
+      let prefix = if is-sel then "> " else "  " in
+      let b2 = buf-set-stringn inner.x y inner.width prefix base-st b1 in
+      let cat-part = if byte-length act.category > 0 then string/concat act.category ": " else "" in
+      let cat-w = string cat-part in
+      let b3 = buf-set-stringn (inner.x + 2) y (saturating-sub inner.width 2) cat-part cat-st b2 in
+      let sc-w = string act.shortcut in
+      let title-avail = saturating-sub inner.width (2 + cat-w + sc-w + 2) in
+      let b4 = buf-set-stringn (inner.x + 2 + cat-w) y title-avail act.title base-st b3 in
+      let b5 =
+            if sc-w > 0 && inner.width > sc-w + 1 then
+              buf-set-stringn (inner.x + saturating-sub inner.width sc-w) y sc-w act.shortcut sc-st b4
+            else b4
+      in
+      palette-draw-rows pm inner (y + 1) (idx + 1) (saturating-sub vis-left 1) rest b5
+
+-- | Draw the command palette centered over `area` when open (no-op when closed).
+palette-draw: Rect -> PaletteModel -> Buffer -> Buffer
+palette-draw area pm buf =
+  if not pm.open || area.width < 12 || area.height < 6 then buf
+  else
+    let filtered = palette-filtered pm in
+    let n = length-nat filtered in
+    let vis = kit-min pm.max-visible (kit-max 1 n) in
+    let modal-w = kit-min 64 (saturating-sub area.width 4) in
+    let modal-h = kit-min (vis + 5) (saturating-sub area.height 2) in
+    let box-r = rect-centered modal-w modal-h area in
+    let b1 = buf-clear-rect box-r buf in
+    let blk = block-new |> block-title pm.title |> block-border rounded |> block-border-style pm.border-style in
+    let b2 = block-draw box-r blk b1 in
+    let inner = block-inner blk box-r in
+    if inner.width < 4 || inner.height < 2 then b2
+    else
+      let prompt = concat-all ["> ", pm.query, "_"] in
+      let b3 = buf-set-stringn inner.x inner.y inner.width prompt (style/new |> bold True) b2 in
+      let sep = repeat inner.width "─" in
+      let b4 = buf-set-stringn inner.x (inner.y + 1) inner.width sep (style/new |> fg (ansi256 238)) b3 in
+      let rows-avail = saturating-sub inner.height 2 in
+      if n == 0 then
+        buf-set-stringn inner.x (inner.y + 2) inner.width "  No matching commands" (style/new |> fg (ansi256 244) |> italic True) b4
+      else
+        let start-idx = if pm.cursor >= rows-avail then saturating-sub (pm.cursor + 1) rows-avail else 0 in
+        let slice = kit-drop start-idx filtered in
+        palette-draw-rows pm inner (inner.y + 2) start-idx rows-avail slice b4
+
+-- ==================================================================
+-- 3. Toast Notifications (Harmonica-animated corner stack)
+-- ==================================================================
+
+data ToastLevel
+  | Info: ToastLevel
+  | Success: ToastLevel
+  | Warn: ToastLevel
+  | Error: ToastLevel
+
+data Toast = {
+  id: Nat,
+  level: ToastLevel,
+  message: String,
+  remaining-ms: Nat,
+  slide-pos: F64,
+  slide-vel: F64,
+}
+data ToastManager = {
+  next-id: Nat,
+  toasts: List Toast,
+  max-visible: Nat,
+  spring: Spring,
+}
+toast-manager-new: ToastManager
+toast-manager-new = ToastManager
+  { next-id = 1
+  , toasts = Nil
+  , max-visible = 4
+  , spring = spring/new (fps-delta 60) (i64-to-f64 16) (i64-to-f64 1)
+  }
+
+-- | Push a new toast notification lasting `duration-ms` milliseconds.
+toast-push: ToastLevel -> String -> Nat -> ToastManager -> ToastManager
+toast-push lvl msg duration-ms tm =
+  let t = Toast
+        { id = tm.next-id
+        , level = lvl
+        , message = msg
+        , remaining-ms = duration-ms
+        , slide-pos = i64-to-f64 1
+        , slide-vel = i64-to-f64 0
+        }
+  in
+  ToastManager
+    { next-id = tm.next-id + 1
+    , toasts = Cons t tm.toasts
+    , max-visible = tm.max-visible
+    , spring = tm.spring
+    }
+
+toast-tick-list: Spring -> Nat -> List Toast -> List Toast -> List Toast
+toast-tick-list spr dt-ms xs acc = case xs of
+  Nil -> reverse acc
+  Cons t rest ->
+    if t.remaining-ms <= dt-ms then
+      toast-tick-list spr dt-ms rest acc
+    else
+      let rem = saturating-sub t.remaining-ms dt-ms in
+      case spring/update spr t.slide-pos t.slide-vel (i64-to-f64 0) of
+        (np, nv) ->
+          let clamped = if flt-f64 np (i64-to-f64 0) then i64-to-f64 0 else np in
+          let t2 = Toast
+                { id = t.id, level = t.level, message = t.message
+                , remaining-ms = rem, slide-pos = clamped, slide-vel = nv
+                }
+          in
+          toast-tick-list spr dt-ms rest (Cons t2 acc)
+
+-- | Advance all toasts by `dt-ms` milliseconds, animating slide-in and pruning expired entries.
+toast-tick: Nat -> ToastManager -> ToastManager
+toast-tick dt-ms tm = ToastManager
+  { next-id = tm.next-id
+  , toasts = toast-tick-list tm.spring dt-ms tm.toasts Nil
+  , max-visible = tm.max-visible
+  , spring = tm.spring
+  }
+
+toast-active-count: ToastManager -> Nat
+toast-active-count tm = length-nat tm.toasts
+
+toast-list: ToastManager -> List Toast
+toast-list tm = tm.toasts
+
+toast-level-color: ToastLevel -> Color
+toast-level-color lvl = case lvl of
+  Info -> hex-or "#38BDF8"
+  Success -> hex-or "#04B575"
+  Warn -> hex-or "#F59E0B"
+  Error -> hex-or "#F43F5E"
+
+toast-level-icon: ToastLevel -> String
+toast-level-icon lvl = case lvl of
+  Info -> "ℹ "
+  Success -> "✓ "
+  Warn -> "⚠ "
+  Error -> "✕ "
+
+toast-slide-cols: F64 -> Nat -> Nat
+toast-slide-cols pos max-w =
+  let fi = case checked-to-i64 max-w of Some v -> v; None -> 0 in
+  let scaled = saturating-f64-to-i64 (round-f64 (mul-f64 pos (i64-to-f64 fi))) in
+  case checked-from-i64 scaled of
+    Some n -> kit-min n max-w
+    None -> 0
+
+toast-draw-stack: Rect -> Nat -> Nat -> List Toast -> Buffer -> Buffer
+toast-draw-stack area y-off left-vis xs buf =
+  if left-vis == 0 || y-off + 3 > area.height then buf
+  else case xs of
+    Nil -> buf
+    Cons t rest ->
+      let msg-line = string/concat (toast-level-icon t.level) t.message in
+      let box-w = kit-min (kit-max 20 (string msg-line + 4)) (kit-min 44 area.width) in
+      let slide = toast-slide-cols t.slide-pos (box-w / 2) in
+      let bx = area.x + saturating-sub area.width box-w + slide in
+      let vis-w = saturating-sub (rect-right area) bx in
+      let b2 =
+            if vis-w >= 6 then
+              let r = rect-new bx (area.y + y-off) vis-w 3 in
+              let col = toast-level-color t.level in
+              let blk = block-new |> block-border rounded |> block-border-style (style/new |> fg col) in
+              let b0 = buf-clear-rect r buf in
+              let b1 = block-draw r blk b0 in
+              let inner = block-inner blk r in
+              buf-set-stringn inner.x inner.y inner.width msg-line (style/new |> fg col |> bold True) b1
+            else buf
+      in
+      toast-draw-stack area (y-off + 3) (saturating-sub left-vis 1) rest b2
+
+-- | Draw active toasts stacked in the top-right corner of `area`.
+toast-draw: Rect -> ToastManager -> Buffer -> Buffer
+toast-draw area tm buf =
+  if area.width < 12 || area.height < 3 then buf
+  else toast-draw-stack area 0 tm.max-visible tm.toasts buf
+
+-- ==================================================================
+-- 4. Diff Viewer (LCS line diff + Unified & Side-by-Side views)
+-- ==================================================================
+
+data DiffKind
+  | Equal: DiffKind
+  | Add: DiffKind
+  | Del: DiffKind
+
+diff-kind-eq: DiffKind -> DiffKind -> Bool
+diff-kind-eq a b = case a of
+  Equal -> case b of Equal -> True; _ -> False
+  Add -> case b of Add -> True; _ -> False
+  Del -> case b of Del -> True; _ -> False
+
+instance Eq_DiffKind: Eq DiffKind
+  (==) a b = diff-kind-eq a b
+  (/=) a b = not (diff-kind-eq a b)
+
+data DiffLine = {
+  kind: DiffKind,
+  old-num: Option Nat,
+  new-num: Option Nat,
+  text: String,
+}
+-- Helper: split non-empty text into lines (empty text -> empty list).
+diff-split: String -> List String
+diff-split s =
+  if byte-length s == 0 then Nil
+  else split-lines s
+
+diff-list-to-array-loop: List String -> Nat -> Array String -> Array String
+diff-list-to-array-loop xs idx arr = case xs of
+  Nil -> arr
+  Cons s rest ->
+    let arr2 = case set arr idx s of Some a -> a; None -> arr in
+    diff-list-to-array-loop rest (idx + 1) arr2
+
+diff-list-to-array: List String -> Array String
+diff-list-to-array xs =
+  let n = length-nat xs in
+  diff-list-to-array-loop xs 0 (array/replicate n "")
+
+dp-get: Array (Array Nat) -> Nat -> Nat -> Nat
+dp-get tbl r c = case array/get tbl r of
+  None -> 0
+  Some row -> case array/get row c of
+    None -> 0
+    Some v -> v
+
+dp-set: Array (Array Nat) -> Nat -> Nat -> Nat -> Array (Array Nat)
+dp-set tbl r c v = case array/get tbl r of
+  None -> tbl
+  Some row -> case set row c v of
+    None -> tbl
+    Some row2 -> case set tbl r row2 of
+      None -> tbl
+      Some tbl2 -> tbl2
+
+-- Fill row `i` (from right to left, `j = n-1 .. 0`) of bottom-up suffix LCS table.
+lcs-fill-cols: Array String -> Array String -> Nat -> Nat -> Nat -> Array (Array Nat) -> Array (Array Nat)
+lcs-fill-cols a b i j-rem m tbl =
+  if j-rem == 0 then tbl
+  else
+    let j = saturating-sub j-rem 1 in
+    let sa = case array/get a i of Some s -> s; None -> "" in
+    let sb = case array/get b j of Some s -> s; None -> "" in
+    let v =
+          if sa == sb then 1 + dp-get tbl (i + 1) (j + 1)
+          else kit-max (dp-get tbl (i + 1) j) (dp-get tbl i (j + 1))
+    in
+    let tbl2 = dp-set tbl i j v in
+    lcs-fill-cols a b i j m tbl2
+
+lcs-fill-rows: Array String -> Array String -> Nat -> Nat -> Array (Array Nat) -> Array (Array Nat)
+lcs-fill-rows a b i-rem n tbl =
+  if i-rem == 0 then tbl
+  else
+    let i = saturating-sub i-rem 1 in
+    let tbl2 = lcs-fill-cols a b i n (array/length a) tbl in
+    lcs-fill-rows a b i n tbl2
+
+lcs-backtrack: Array String -> Array String -> Array (Array Nat) -> Nat -> Nat -> Nat -> Nat -> List DiffLine -> List DiffLine
+lcs-backtrack a b tbl i j m n acc =
+  if i >= m && j >= n then reverse acc
+  else if i >= m then
+    let sb = case array/get b j of Some s -> s; None -> "" in
+    let dl = DiffLine { kind = Add, old-num = None, new-num = Some (j + 1), text = sb } in
+    lcs-backtrack a b tbl i (j + 1) m n (Cons dl acc)
+  else if j >= n then
+    let sa = case array/get a i of Some s -> s; None -> "" in
+    let dl = DiffLine { kind = Del, old-num = Some (i + 1), new-num = None, text = sa } in
+    lcs-backtrack a b tbl (i + 1) j m n (Cons dl acc)
+  else
+    let sa = case array/get a i of Some s -> s; None -> "" in
+    let sb = case array/get b j of Some s -> s; None -> "" in
+    if sa == sb then
+      let dl = DiffLine { kind = Equal, old-num = Some (i + 1), new-num = Some (j + 1), text = sa } in
+      lcs-backtrack a b tbl (i + 1) (j + 1) m n (Cons dl acc)
+    else if dp-get tbl (i + 1) j >= dp-get tbl i (j + 1) then
+      let dl = DiffLine { kind = Del, old-num = Some (i + 1), new-num = None, text = sa } in
+      lcs-backtrack a b tbl (i + 1) j m n (Cons dl acc)
+    else
+      let dl = DiffLine { kind = Add, old-num = None, new-num = Some (j + 1), text = sb } in
+      lcs-backtrack a b tbl i (j + 1) m n (Cons dl acc)
+
+diff-fallback-dels: List String -> Nat -> List DiffLine -> List DiffLine
+diff-fallback-dels xs idx acc = case xs of
+  Nil -> acc
+  Cons s rest ->
+    let dl = DiffLine { kind = Del, old-num = Some idx, new-num = None, text = s } in
+    diff-fallback-dels rest (idx + 1) (Cons dl acc)
+
+diff-fallback-adds: List String -> Nat -> List DiffLine -> List DiffLine
+diff-fallback-adds xs idx acc = case xs of
+  Nil -> reverse acc
+  Cons s rest ->
+    let dl = DiffLine { kind = Add, old-num = None, new-num = Some idx, text = s } in
+    diff-fallback-adds rest (idx + 1) (Cons dl acc)
+
+-- | Compute a line-by-line diff between `old-text` and `new-text` via LCS DP.
+diff-compute: String -> String -> List DiffLine
+diff-compute old-text new-text =
+  let a-list = diff-split old-text in
+  let b-list = diff-split new-text in
+  let m = length-nat a-list in
+  let n = length-nat b-list in
+  if m * n > 200000 then
+    -- Fallback for very large inputs to avoid excessive DP memory
+    diff-fallback-adds b-list 1 (diff-fallback-dels a-list 1 Nil)
+  else
+    let a = diff-list-to-array a-list in
+    let b = diff-list-to-array b-list in
+    let empty-row = array/replicate (n + 1) 0 in
+    let tbl0 = array/replicate (m + 1) empty-row in
+    let tbl = lcs-fill-rows a b m n tbl0 in
+    lcs-backtrack a b tbl 0 0 m n Nil
+
+data DiffViewModel = {
+  dv-title: String,
+  dv-lines: List DiffLine,
+  dv-side-by-side: Bool,
+  dv-scroll-y: Nat,
+  dv-add-style: Style,
+  dv-del-style: Style,
+  dv-ctx-style: Style,
+  dv-num-style: Style,
+}
+diff-view-new: String -> String -> String -> DiffViewModel
+diff-view-new title old-text new-text = DiffViewModel
+  { dv-title = title
+  , dv-lines = diff-compute old-text new-text
+  , dv-side-by-side = False
+  , dv-scroll-y = 0
+  , dv-add-style = style/new |> fg (hex-or "#4ADE80") |> bg (hex-or "#132A1C")
+  , dv-del-style = style/new |> fg (hex-or "#FB7185") |> bg (hex-or "#33141B")
+  , dv-ctx-style = style/new |> fg (ansi256 250)
+  , dv-num-style = style/new |> fg (ansi256 242)
+  }
+
+diff-view-side-by-side: Bool -> DiffViewModel -> DiffViewModel
+diff-view-side-by-side sbs dv = DiffViewModel
+  { dv-title = dv.dv-title, dv-lines = dv.dv-lines, dv-side-by-side = sbs
+  , dv-scroll-y = dv.dv-scroll-y, dv-add-style = dv.dv-add-style
+  , dv-del-style = dv.dv-del-style, dv-ctx-style = dv.dv-ctx-style
+  , dv-num-style = dv.dv-num-style
+  }
+
+diff-view-lines: DiffViewModel -> List DiffLine
+diff-view-lines dv = dv.dv-lines
+
+diff-view-set-scroll: Nat -> DiffViewModel -> DiffViewModel
+diff-view-set-scroll sy dv =
+  let max-s = saturating-sub (length-nat dv.dv-lines) 1 in
+  let clamped = kit-min sy max-s in
+  DiffViewModel
+    { dv-title = dv.dv-title, dv-lines = dv.dv-lines, dv-side-by-side = dv.dv-side-by-side
+    , dv-scroll-y = clamped, dv-add-style = dv.dv-add-style
+    , dv-del-style = dv.dv-del-style, dv-ctx-style = dv.dv-ctx-style
+    , dv-num-style = dv.dv-num-style
+    }
+
+-- | Handle scrolling (`Up`/`k`, `Down`/`j`, `PageUp`/`PageDown`, `g`/`G`)
+-- and toggling unified vs side-by-side (`s`). Ignores key releases.
+diff-view-update: Event -> DiffViewModel -> DiffViewModel
+diff-view-update ev dv = case ev of
+  Key ke ->
+    if key-is-release ke then dv
+    else case ke.code of
+      KeyUp -> diff-view-set-scroll (saturating-sub dv.dv-scroll-y 1) dv
+      KeyDown -> diff-view-set-scroll (dv.dv-scroll-y + 1) dv
+      KeyPageUp -> diff-view-set-scroll (saturating-sub dv.dv-scroll-y 10) dv
+      KeyPageDown -> diff-view-set-scroll (dv.dv-scroll-y + 10) dv
+      KeyChar c ->
+        if eq c 'k' then diff-view-set-scroll (saturating-sub dv.dv-scroll-y 1) dv
+        else if eq c 'j' then diff-view-set-scroll (dv.dv-scroll-y + 1) dv
+        else if eq c 'g' then diff-view-set-scroll 0 dv
+        else if eq c 'G' then diff-view-set-scroll (length-nat dv.dv-lines) dv
+        else if eq c 's' then diff-view-side-by-side (not dv.dv-side-by-side) dv
+        else dv
+      _ -> dv
+  _ -> dv
+
+fmt-line-num: Option Nat -> String
+fmt-line-num opt = case opt of
+  None -> "   "
+  Some n -> pad-left 3 (nat-to-string n)
+
+diff-draw-unified-rows: DiffViewModel -> Rect -> Nat -> Nat -> List DiffLine -> Buffer -> Buffer
+diff-draw-unified-rows dv inner y rows-left xs buf =
+  if rows-left == 0 then buf
+  else case xs of
+    Nil -> buf
+    Cons dl rest ->
+      let st = case dl.kind of
+            Add -> dv.dv-add-style
+            Del -> dv.dv-del-style
+            Equal -> dv.dv-ctx-style
+      in
+      let marker = case dl.kind of
+            Add -> "+ "
+            Del -> "- "
+            Equal -> "  "
+      in
+      let row-r = rect-new inner.x y inner.width 1 in
+      let b1 = buf-fill row-r " " st buf in
+      let gutter = concat-all [fmt-line-num dl.old-num, " ", fmt-line-num dl.new-num, " "] in
+      let b2 = buf-set-stringn inner.x y (kit-min 8 inner.width) gutter dv.dv-num-style b1 in
+      let body = string/concat marker dl.text in
+      let b3 =
+            if inner.width > 8 then
+              buf-set-stringn (inner.x + 8) y (saturating-sub inner.width 8) body st b2
+            else b2
+      in
+      diff-draw-unified-rows dv inner (y + 1) (saturating-sub rows-left 1) rest b3
+
+diff-draw-sbs-rows: DiffViewModel -> Rect -> Nat -> Nat -> Nat -> List DiffLine -> Buffer -> Buffer
+diff-draw-sbs-rows dv inner y rows-left half-w xs buf =
+  if rows-left == 0 then buf
+  else case xs of
+    Nil -> buf
+    Cons dl rest ->
+      let right-x = inner.x + half-w + 1 in
+      let right-w = saturating-sub inner.width (half-w + 1) in
+      let b-sep = buf-set-stringn (inner.x + half-w) y 1 "│" dv.dv-num-style buf in
+      let b-next = case dl.kind of
+            Equal ->
+              let l-txt = concat-all [fmt-line-num dl.old-num, " ", dl.text] in
+              let r-txt = concat-all [fmt-line-num dl.new-num, " ", dl.text] in
+              let b1 = buf-set-stringn inner.x y half-w l-txt dv.dv-ctx-style b-sep in
+              buf-set-stringn right-x y right-w r-txt dv.dv-ctx-style b1
+            Del ->
+              let l-txt = concat-all [fmt-line-num dl.old-num, "-", dl.text] in
+              let b1 = buf-fill (rect-new inner.x y half-w 1) " " dv.dv-del-style b-sep in
+              buf-set-stringn inner.x y half-w l-txt dv.dv-del-style b1
+            Add ->
+              let r-txt = concat-all [fmt-line-num dl.new-num, "+", dl.text] in
+              let b1 = buf-fill (rect-new right-x y right-w 1) " " dv.dv-add-style b-sep in
+              buf-set-stringn right-x y right-w r-txt dv.dv-add-style b1
+      in
+      diff-draw-sbs-rows dv inner (y + 1) (saturating-sub rows-left 1) half-w rest b-next
+
+-- | Draw the diff viewer into `area` of `buf`.
+diff-view-draw: Rect -> DiffViewModel -> Buffer -> Buffer
+diff-view-draw area dv buf =
+  if area.width < 10 || area.height < 3 then buf
+  else
+    let mode-tag = if dv.dv-side-by-side then " [side-by-side]" else " [unified]" in
+    let title = string/concat dv.dv-title mode-tag in
+    let blk = block-new |> block-title title |> block-border rounded in
+    let b1 = block-draw area blk buf in
+    let inner = block-inner blk area in
+    let vis-lines = kit-drop dv.dv-scroll-y dv.dv-lines in
+    if dv.dv-side-by-side && inner.width >= 16 then
+      let half-w = saturating-sub inner.width 1 / 2 in
+      diff-draw-sbs-rows dv inner inner.y inner.height half-w vis-lines b1
+    else
+      diff-draw-unified-rows dv inner inner.y inner.height vis-lines b1
+
+-- | Render the diff viewer to a multi-line ANSI string of dimensions `w x h`.
+diff-view-render: Nat -> Nat -> DiffViewModel -> String
+diff-view-render w h dv =
+  let area = rect-new 0 0 w h in
+  let b = diff-view-draw area dv (buf-new w h) in
+  buf-to-plain b

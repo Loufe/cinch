@@ -1,0 +1,50 @@
+-- Shared static semantics for textual and packed checked bodies.
+
+import data/bool as bool
+import data/bytes (get, len)
+import data/list (elem)
+import data/list as list
+import data/string (to-bytes)
+
+export valid-sort, decimal-number, operation-type
+
+valid-sort: String -> Bool
+valid-sort name = elem name ["Nat", "Int", "Bool", "Bytes", "I64"]
+-- Admission validates the spelling without materializing an arbitrary
+-- precision integer. For I64, stop before a multiply could overflow and
+-- compare the last digit against the signed limit. Leading zeros are free.
+decimal-digits: Bytes -> Nat -> Bool -> Nat -> Nat -> Bool
+decimal-digits bs i bounded last-digit magnitude =
+  if i >= len bs then True else
+    let code = get bs i in
+    if code < 48 || code > 57 then False
+    else if bool/not bounded then decimal-digits bs (i + 1) False last-digit 0
+    else if magnitude < 922337203685477580 then
+      decimal-digits bs (i + 1) True last-digit (magnitude * 10 + (code - 48))
+    else magnitude == 922337203685477580 && code - 48 <= last-digit && i + 1 == len bs
+
+decimal-number: String -> String -> Bool
+decimal-number sort value =
+  let bs = to-bytes value in
+  if len bs == 0 then False else
+    let negative = get bs 0 == 45
+        start = if negative then 1 else 0
+        bounded = sort == "I64"
+    in (bounded || sort == "Int" || (sort == "Nat" && bool/not negative))
+      && start < len bs
+      && decimal-digits bs start bounded (if negative then 8 else 7) 0
+
+operation-type: String -> Option (list/List String, String)
+operation-type name =
+  if elem name ["NatAdd", "NatMul"] then Some (["Nat", "Nat"], "Nat")
+  else if name == "NatCmp" then Some (["Nat", "Nat"], "I64")
+  else if elem name ["IntAdd", "IntSub", "IntMul"] then Some (["Int", "Int"], "Int")
+  else if name == "IntNeg" then Some (["Int"], "Int")
+  else if name == "IntCmp" then Some (["Int", "Int"], "I64")
+  else if name == "IntFromNat" then Some (["Nat"], "Int")
+  else if name == "IntFromI64" then Some (["I64"], "Int")
+  else if elem name ["I64Eq", "I64Ne", "I64Lt", "I64Le", "I64Gt", "I64Ge"] then Some (["I64", "I64"], "Bool")
+  else if elem name ["BoolEq", "BoolNe", "BoolAnd", "BoolOr"] then Some (["Bool", "Bool"], "Bool")
+  else if name == "BoolNot" then Some (["Bool"], "Bool")
+  else if name == "BytesLen" then Some (["Bytes"], "Nat")
+  else None

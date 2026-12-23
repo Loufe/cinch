@@ -1,0 +1,292 @@
+-- | Self-hosted Cinch Stage 4 flat SoA Typeclass Resolution, Coherence &
+-- Overlap Checking, Functional Dependencies, Associated Types / Type Families,
+-- and Zero-Cost `Represent` Coercion Closure.
+--
+-- Mirrors `tools/cinch-stage4/src/classes.rs` using idiomatic `ArenaIndex`,
+-- `DenseCol`, and `Foldable` combinators with zero pointer-chasing graphs.
+
+import cinch/soa/storable (
+  ArenaIndex, DenseCol, dcol-empty, dcol-foldl, dcol-get, dcol-length, dcol-push, idx-to-u64,
+  u64-to-idx
+)
+import data/bool (not)
+import data/machine (
+  bit-and-u32, eq-u32, eq-u64, eq-u8, lt-u64, ne-u64, wrapping-add-u64, wrapping-shl-u32
+)
+import data/option (None, Option, Some)
+import data/string (from-u64)
+import relation/eq (Eq)
+import text/show (Show, show)
+
+export ClassId (..), class-id-raw, InstId (..), inst-id-raw
+export ClassEntry (..), FundepEntry (..), InstEntry (..), TypeFamilyEqEntry (..),
+  RepresentEntry (..)
+export CoherenceStatus, CoherenceOk, OverlapConflict, FundepViolation, TypeFamilyConflict
+export ClassSlab (..), class-slab-empty
+export class-slab-add-class, class-slab-add-fundep, class-slab-add-instance
+export class-slab-add-tf-eq, class-slab-add-represent
+export class-slab-check-coherence, class-slab-reduce-tf, class-slab-can-coerce
+export class-slab-resolve-instance
+
+-- ------------------------------------------------------------------
+-- Typed zero-cost arena handles
+-- ------------------------------------------------------------------
+
+#[repr(unboxed)]
+data ClassId
+  | ClassId: U64 -> ClassId
+
+class-id-raw: ClassId -> U64
+class-id-raw (ClassId w) = w
+
+instance Eq_ClassId: Eq ClassId
+  (==) (ClassId a) (ClassId b) = eq-u64 a b
+  (/=) (ClassId a) (ClassId b) = ne-u64 a b
+
+instance Show_ClassId: Show ClassId
+  show (ClassId w) = from-u64 w
+
+instance ArenaIndex_ClassId: ArenaIndex ClassId
+  idx-to-u64 (ClassId w) = w
+  u64-to-idx w = ClassId w
+
+#[repr(unboxed)]
+data InstId
+  | InstId: U64 -> InstId
+
+inst-id-raw: InstId -> U64
+inst-id-raw (InstId w) = w
+
+instance Eq_InstId: Eq InstId
+  (==) (InstId a) (InstId b) = eq-u64 a b
+  (/=) (InstId a) (InstId b) = ne-u64 a b
+
+instance Show_InstId: Show InstId
+  show (InstId w) = from-u64 w
+
+instance ArenaIndex_InstId: ArenaIndex InstId
+  idx-to-u64 (InstId w) = w
+  u64-to-idx w = InstId w
+
+-- ------------------------------------------------------------------
+-- Flat SoA typeclass, fundep, type-family & Represent records
+-- ------------------------------------------------------------------
+
+data ClassEntry = {
+  class-name-hash: U64,
+  class-arity: U8,
+  method-count: U8,
+}
+
+data FundepEntry = {
+  fd-class: ClassId,
+  fd-det-mask: U32,
+  fd-dep-mask: U32,
+}
+
+data InstEntry = {
+  inst-class: ClassId,
+  inst-head0: U64,
+  inst-head1: U64,
+  inst-arity: U8,
+  inst-var-mask: U8,
+  inst-impl-hash: U64,
+}
+
+data TypeFamilyEqEntry = {
+  tf-fam-hash: U64,
+  tf-arg0: U64,
+  tf-rhs-hash: U64,
+}
+
+data RepresentEntry = {
+  rep-src: U64,
+  rep-dst: U64,
+  rep-is-newtype: Bool,
+}
+
+data CoherenceStatus
+  | CoherenceOk: CoherenceStatus
+  | OverlapConflict: U64 -> CoherenceStatus
+  | FundepViolation: U64 -> CoherenceStatus
+  | TypeFamilyConflict: U64 -> CoherenceStatus
+
+data ClassSlab = {
+  classes: DenseCol ClassId ClassEntry,
+  fundeps: DenseCol ClassId FundepEntry,
+  instances: DenseCol InstId InstEntry,
+  tf-eqs: DenseCol ClassId TypeFamilyEqEntry,
+  represents: DenseCol ClassId RepresentEntry,
+}
+
+class-slab-empty: ClassSlab
+class-slab-empty = ClassSlab {
+  classes = dcol-empty,
+  fundeps = dcol-empty,
+  instances = dcol-empty,
+  tf-eqs = dcol-empty,
+  represents = dcol-empty,
+}
+
+class-slab-add-class: ClassSlab -> U64 -> U8 -> U8 -> (ClassSlab, ClassId)
+class-slab-add-class s name-h arity methods =
+  let (cs, cid) = dcol-push s.classes (ClassEntry name-h arity methods) in
+  (ClassSlab cs s.fundeps s.instances s.tf-eqs s.represents, cid)
+
+class-slab-add-fundep: ClassSlab -> ClassId -> U32 -> U32 -> ClassSlab
+class-slab-add-fundep s cid det dep =
+  let (fds, _) = dcol-push s.fundeps (FundepEntry cid det dep) in
+  ClassSlab s.classes fds s.instances s.tf-eqs s.represents
+
+class-slab-add-instance: ClassSlab -> ClassId -> U64 -> U64 -> U8 -> U8 -> U64 -> (ClassSlab, InstId)
+class-slab-add-instance s cid h0 h1 arity vmask impl-h =
+  let (is, iid) = dcol-push s.instances (InstEntry cid h0 h1 arity vmask impl-h) in
+  (ClassSlab s.classes s.fundeps is s.tf-eqs s.represents, iid)
+
+class-slab-add-tf-eq: ClassSlab -> U64 -> U64 -> U64 -> ClassSlab
+class-slab-add-tf-eq s fam arg0 rhs =
+  let (eqs, _) = dcol-push s.tf-eqs (TypeFamilyEqEntry fam arg0 rhs) in
+  ClassSlab s.classes s.fundeps s.instances eqs s.represents
+
+class-slab-add-represent: ClassSlab -> U64 -> U64 -> Bool -> ClassSlab
+class-slab-add-represent s src dst is-nt =
+  let (rs, _) = dcol-push s.represents (RepresentEntry src dst is-nt) in
+  ClassSlab s.classes s.fundeps s.instances s.tf-eqs rs
+
+-- ------------------------------------------------------------------
+-- O(N) Type-family reduction & Represent reflexive/symmetric/transitive closure
+-- ------------------------------------------------------------------
+
+class-slab-reduce-tf: ClassSlab -> U64 -> U64 -> Option U64
+class-slab-reduce-tf s fam arg0 =
+  dcol-foldl (\acc eq -> case acc of
+    Some r -> Some r
+    None ->
+      if eq-u64 eq.tf-fam-hash fam && eq-u64 eq.tf-arg0 arg0 then Some eq.tf-rhs-hash
+      else None
+  ) None s.tf-eqs
+
+direct-rep-step: ClassSlab -> U64 -> U64 -> Bool
+direct-rep-step s a b =
+  eq-u64 a b ||
+  dcol-foldl (\acc r -> acc ||
+    (eq-u64 r.rep-src a && eq-u64 r.rep-dst b) ||
+    (eq-u64 r.rep-dst a && eq-u64 r.rep-src b)
+  ) False s.represents
+
+-- | Reflexive, symmetric, and 2-hop transitive `Represent` zero-cost coercion check.
+class-slab-can-coerce: ClassSlab -> U64 -> U64 -> Bool
+class-slab-can-coerce s src dst =
+  direct-rep-step s src dst ||
+  dcol-foldl (\acc r -> acc ||
+    (eq-u64 r.rep-src src && direct-rep-step s r.rep-dst dst) ||
+    (eq-u64 r.rep-dst src && direct-rep-step s r.rep-src dst)
+  ) False s.represents
+
+-- ------------------------------------------------------------------
+-- Instance resolution (supports polymorphic heads & concrete specificity)
+-- ------------------------------------------------------------------
+
+head-arg-matches: U64 -> Bool -> U64 -> Bool
+head-arg-matches inst-h is-var query-h = is-var || eq-u64 inst-h query-h
+
+class-slab-resolve-instance: ClassSlab -> ClassId -> U64 -> U64 -> Option U64
+class-slab-resolve-instance s cid q0 q1 =
+  dcol-foldl (\acc inst -> case acc of
+    Some r -> Some r
+    None ->
+      if inst.inst-class == cid then
+        let
+          v0 = not (eq-u8 (inst.inst-var-mask) 0) && eq-u8 (inst.inst-var-mask) 1
+          m0 = head-arg-matches inst.inst-head0 v0 q0
+          m1 = eq-u8 inst.inst-arity 1 || eq-u64 inst.inst-head1 q1
+        in if m0 && m1 then Some inst.inst-impl-hash else None
+      else None
+  ) None s.instances
+
+-- ------------------------------------------------------------------
+-- Coherence checker: overlapping concrete instances, fundeps, and type families
+-- ------------------------------------------------------------------
+
+mask-has-bit: U32 -> U32 -> Bool
+mask-has-bit mask bit = not (eq-u32 (bit-and-u32 mask (wrapping-shl-u32 1 bit)) 0)
+
+inst-arg-at: InstEntry -> U32 -> U64
+inst-arg-at inst pos = if eq-u32 pos 0 then inst.inst-head0 else inst.inst-head1
+
+check-pair-fundeps: ClassSlab -> InstEntry -> InstEntry -> CoherenceStatus
+check-pair-fundeps s ia ib =
+  dcol-foldl (\acc fd -> case acc of
+    CoherenceOk ->
+      if fd.fd-class == ia.inst-class then
+        let
+          det0 = not (mask-has-bit fd.fd-det-mask 0) || eq-u64 (inst-arg-at ia 0) (inst-arg-at ib 0)
+          det1 = not (mask-has-bit fd.fd-det-mask 1) || eq-u64 (inst-arg-at ia 1) (inst-arg-at ib 1)
+          dep0 = not (mask-has-bit fd.fd-dep-mask 0) || eq-u64 (inst-arg-at ia 0) (inst-arg-at ib 0)
+          dep1 = not (mask-has-bit fd.fd-dep-mask 1) || eq-u64 (inst-arg-at ia 1) (inst-arg-at ib 1)
+        in if det0 && det1 && not (dep0 && dep1) then
+             FundepViolation (class-id-raw ia.inst-class)
+           else CoherenceOk
+      else CoherenceOk
+    err -> err
+  ) CoherenceOk s.fundeps
+
+check-inst-pair: ClassSlab -> InstEntry -> InstEntry -> CoherenceStatus
+check-inst-pair s ia ib =
+  if not (ia.inst-class == ib.inst-class) then CoherenceOk
+  else if eq-u8 ia.inst-var-mask 0 && eq-u8 ib.inst-var-mask 0 &&
+          eq-u8 ia.inst-arity ib.inst-arity &&
+          eq-u64 ia.inst-head0 ib.inst-head0 &&
+          (eq-u8 ia.inst-arity 1 || eq-u64 ia.inst-head1 ib.inst-head1)
+  then OverlapConflict (class-id-raw ia.inst-class)
+  else check-pair-fundeps s ia ib
+
+check-inst-against: ClassSlab -> InstEntry -> U64 -> U64 -> CoherenceStatus
+check-inst-against s ia j n =
+  if lt-u64 j n then
+    case dcol-get s.instances (InstId j) of
+      None -> CoherenceOk
+      Some ib -> case check-inst-pair s ia ib of
+        CoherenceOk -> check-inst-against s ia (wrapping-add-u64 j 1) n
+        err -> err
+  else CoherenceOk
+
+check-inst-loop: ClassSlab -> U64 -> U64 -> CoherenceStatus
+check-inst-loop s i n =
+  if lt-u64 i n then
+    case dcol-get s.instances (InstId i) of
+      None -> CoherenceOk
+      Some ia -> case check-inst-against s ia (wrapping-add-u64 i 1) n of
+        CoherenceOk -> check-inst-loop s (wrapping-add-u64 i 1) n
+        err -> err
+  else CoherenceOk
+
+check-tf-against: ClassSlab -> TypeFamilyEqEntry -> U64 -> U64 -> CoherenceStatus
+check-tf-against s ea j n =
+  if lt-u64 j n then
+    case dcol-get s.tf-eqs (ClassId j) of
+      None -> CoherenceOk
+      Some eb ->
+        if eq-u64 ea.tf-fam-hash eb.tf-fam-hash &&
+           eq-u64 ea.tf-arg0 eb.tf-arg0 &&
+           ne-u64 ea.tf-rhs-hash eb.tf-rhs-hash
+        then TypeFamilyConflict ea.tf-fam-hash
+        else check-tf-against s ea (wrapping-add-u64 j 1) n
+  else CoherenceOk
+
+check-tf-loop: ClassSlab -> U64 -> U64 -> CoherenceStatus
+check-tf-loop s i n =
+  if lt-u64 i n then
+    case dcol-get s.tf-eqs (ClassId i) of
+      None -> CoherenceOk
+      Some ea -> case check-tf-against s ea (wrapping-add-u64 i 1) n of
+        CoherenceOk -> check-tf-loop s (wrapping-add-u64 i 1) n
+        err -> err
+  else CoherenceOk
+
+class-slab-check-coherence: ClassSlab -> CoherenceStatus
+class-slab-check-coherence s =
+  let ni = dcol-length s.instances in
+  case check-inst-loop s 0 ni of
+    CoherenceOk -> check-tf-loop s 0 (dcol-length s.tf-eqs)
+    err -> err

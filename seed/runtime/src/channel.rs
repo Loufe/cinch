@@ -70,7 +70,7 @@ fn next_select_start(n: usize) -> usize {
     })
 }
 
-/// One owned ABI word with its scan format (`SCAN_RAW`, `SCAN_OBJ`, `SCAN_TOBJ`).
+/// One owned ABI word with its scan format (`SCAN_RAW`, `SCAN_OBJ`, `SCAN_TOBJ`, `SCAN_UNIQUE`).
 /// Stored inside channels and select arms; `Drop` releases counted values.
 struct Value {
     word: i64,
@@ -79,7 +79,10 @@ struct Value {
 
 impl Value {
     unsafe fn owned(word: i64, format: i64) -> Self {
-        if format != block::SCAN_RAW as i64 && rc::reclaiming() {
+        if format != block::SCAN_RAW as i64
+            && format != block::SCAN_UNIQUE as i64
+            && rc::reclaiming()
+        {
             unsafe { rc::cinch_mark_mt(word) };
         }
         Self { word, format }
@@ -479,7 +482,7 @@ fn wait_for_token(token: &SelectToken, mode: i64, deadline: Option<Instant>) -> 
 /// and payload scan code `format`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_channel_new(capacity: i64, format: i64) -> i64 {
-    if !(block::SCAN_RAW as i64..=block::SCAN_TOBJ as i64).contains(&format) {
+    if !(block::SCAN_RAW as i64..=block::SCAN_UNIQUE as i64).contains(&format) {
         abi::panic_exit(b"compiler bug: invalid Channel value format");
     }
     let cap = if capacity <= 0 { 0 } else { capacity as usize };
@@ -599,6 +602,57 @@ pub unsafe extern "C" fn cinch_channel_recv(word: i64, out: *mut i64) -> i64 {
         }
         TokenOutcome::Arm { closed: true, .. } => 0,
         _ => abi::panic_exit(b"compiler bug: unexpected outcome on blocking channel recv"),
+    }
+}
+
+/// Cancellable channel receive (`recv-or-cancel`).
+/// Returns `1` and writes the owned received word to `out` on success.
+/// Returns `0` (`None`, `out` untouched) when closed and drained, or when
+/// cooperative cancellation is requested before a message is committed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cinch_channel_recv_or_cancel(word: i64, out: *mut i64) -> i64 {
+    let ch = unsafe { channel_cell(word) };
+    let slot: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
+    let token = {
+        let mut state = ch.state.lock();
+        match state.try_recv() {
+            Ok(Some(val)) => {
+                unsafe { out.write(val.into_word()) };
+                return 1;
+            }
+            Ok(None) => return 0,
+            Err(()) => {
+                if cancelled() {
+                    return 0;
+                }
+                let token = SelectToken::new();
+                state.receivers.push_back(WaiterEntry {
+                    token: Arc::clone(&token),
+                    arm: 0,
+                    slot: Arc::clone(&slot),
+                });
+                token
+            }
+        }
+    };
+    let outcome = wait_for_token(&token, MODE_CANCEL, None);
+    match outcome {
+        TokenOutcome::Arm { closed: false, .. } => {
+            let val = lock(&slot)
+                .take()
+                .expect("compiler bug: completed recv_or_cancel missing value");
+            unsafe { out.write(val.into_word()) };
+            1
+        }
+        TokenOutcome::Arm { closed: true, .. } => 0,
+        TokenOutcome::Cancelled => {
+            let mut state = ch.state.lock();
+            state.withdraw(&token);
+            0
+        }
+        TokenOutcome::TimedOut => {
+            abi::panic_exit(b"compiler bug: unexpected timeout on recv_or_cancel")
+        }
     }
 }
 
@@ -1143,8 +1197,12 @@ mod tests {
             // across four threads: address-ordered locking prevents AB-BA deadlock,
             // every message is either delivered once or returned once, and zero
             // stale waiters remain afterwards.
+            rc::cinch_reclaim_enable();
             let c1 = cinch_channel_new(0, block::SCAN_RAW as i64);
             let c2 = cinch_channel_new(0, block::SCAN_RAW as i64);
+            // These native test threads bypass Cinch's task publication path.
+            rc::cinch_mark_mt(c1);
+            rc::cinch_mark_mt(c2);
             let received_sum = Arc::new(AtomicI64::new(0));
             let returned_sum = Arc::new(AtomicI64::new(0));
 

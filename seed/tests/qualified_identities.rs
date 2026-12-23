@@ -4,7 +4,7 @@
 //! The bug these tests hold shut: a base type was identified by its bare
 //! spelling while that spelling was unique across the embedded family, so
 //! a second declaration of the same spelling anywhere in the family
-//! silently renamed the first. `Data.Producer.Step` lost the identity
+//! silently renamed the first. `data/producer.Step` lost the identity
 //! `Step` to a private `data Step` in an unrelated base module, and the
 //! builtin `vecStreamStep`, which is typed at the producer's step form,
 //! then failed to typecheck against its own prelude.
@@ -21,14 +21,14 @@ mod common;
 /// The embedded family with one module appended after its last one: a
 /// source provider that declares the producer library's own type
 /// spelling (`Step`) privately.
+fn extra_producer_src() -> &'static str {
+    common::cinch_corpus::source("qualified_identities", "extra_producer")
+}
+
 fn family_with_second_step() -> Vec<ast::Module> {
     let prelude = parse_prelude(&[]).expect("the embedded family parses");
     let extra = parse_source(
-        "module Extra.Producer where\n\
-         \x20 data Step where\n\
-         \x20   ExtraDone :: Step\n\
-         \x20 data Done where\n\
-         \x20   Done :: Done\n",
+        extra_producer_src(),
         "Extra.Producer.cinch",
         &prelude.base,
         &prelude.exported_fixities,
@@ -65,31 +65,18 @@ fn check(family: &[ast::Module], user: &[ast::Module]) -> Result<Vec<Iface>, Str
 
 /// The producer pipeline (`prod-fold`, `prod-map`) beside the vector
 /// producer, which is the builtin `vecStreamStep` typed at the step form.
-const PRODUCER_PROGRAM: &str = "module Main where\n\
-     \x20 step3 :: Nat -> Step Nat Nat\n\
-     \x20 step3 k = case k of\n\
-     \x20   0 -> Yield 3 1\n\
-     \x20   1 -> Yield 5 2\n\
-     \x20   _ -> Done\n\
-     \x20 srcP :: Producer Nat Nat\n\
-     \x20 srcP = Producer step3 0\n\
-     \x20 doubleN :: Nat -> Nat\n\
-     \x20 doubleN x = nat-add x x\n\
-     \x20 summed :: Nat\n\
-     \x20 summed = prod-fold 0 nat-add (prod-map doubleN srcP)\n\
-     \x20 streamed :: forall n region. Ref region (Vec n U32) -> U32\n\
-     \x20 streamed xs = scalar-sum-wrap32 xs\n\
-     \x20 main :: Int\n\
-     \x20 main = if summed == 16 then 0 else 1\n";
+fn producer_program_src() -> &'static str {
+    common::cinch_corpus::source("qualified_identities", "producer_program")
+}
 
 #[test]
 fn a_base_type_keeps_its_identity_beside_a_second_declaration() {
     let family = family_with_second_step();
-    let ifaces = check(&family, &parse_user(PRODUCER_PROGRAM)).expect("the program checks");
+    let ifaces = check(&family, &parse_user(producer_program_src())).expect("the program checks");
     let producer = ifaces
         .iter()
-        .find(|iface| iface.module == "Data.Producer")
-        .expect("Data.Producer");
+        .find(|iface| iface.module == "data/producer")
+        .expect("data/producer");
     let steps: Vec<&str> = producer
         .exports
         .types
@@ -97,7 +84,7 @@ fn a_base_type_keeps_its_identity_beside_a_second_declaration() {
         .filter(|export| export.name == "Step")
         .map(|export| export.identity.as_str())
         .collect();
-    assert_eq!(steps, ["Data.Producer.Step"]);
+    assert_eq!(steps, ["data/producer.Step"]);
     let extra = ifaces
         .iter()
         .find(|iface| iface.module == "Extra.Producer")
@@ -115,7 +102,7 @@ fn a_base_type_keeps_its_identity_beside_a_second_declaration() {
 #[test]
 fn a_second_step_changes_no_interface_of_any_other_module() {
     let family = family_with_second_step();
-    let user = parse_user(PRODUCER_PROGRAM);
+    let user = parse_user(producer_program_src());
     let with_second = check(&family, &user).expect("the program checks beside a second step");
     let family = parse_prelude(&[]).expect("the embedded family parses").modules;
     let without = check(&family, &user).expect("the program checks alone");
@@ -135,24 +122,14 @@ fn two_declarations_with_one_bare_name_both_print_qualified() {
         "qualified_diagnostic",
         &[(
             "Main.cinch",
-            r#"module Steps where
-  data Step where
-    Done :: Step
-    More :: Int -> Step
-module Main where
-  import Steps as S
-  wrong :: S.Step -> Step Nat Nat
-  wrong s = s
-  main :: Int
-  main = 0
-"#,
+            common::cinch_corpus::source("qualified_identities", "two_declarations_with_one_bare_name_both_print_qualified"),
         )],
     );
     let message = common::check(&dir, "Main.cinch").expect_err("the mismatch is refused");
     common::cleanup(&dir);
     assert!(
-        message.contains("expected Steps.Step, got Data.Producer.Step Nat Nat")
-            || message.contains("expected Data.Producer.Step Nat Nat, found Steps.Step"),
+        message.contains("expected Steps.Step, got data/producer.Step Nat Nat")
+            || message.contains("expected data/producer.Step Nat Nat, found Steps.Step"),
         "two declarations share the bare name, so both print qualified: {message}"
     );
 }
@@ -160,7 +137,7 @@ module Main where
 /// The reported bug, on disk and end to end: a project loads a module
 /// that declares `Step` and `Done` privately, and its own producer
 /// program must still check and run. Before the change the loaded
-/// declaration renamed `Data.Producer.Step` to `Step`, and the builtin
+/// declaration renamed `data/producer.Step` to `Step`, and the builtin
 /// `vecStreamStep` no longer matched the prelude it was typed against.
 #[test]
 fn a_loaded_module_declaring_step_and_done_changes_nothing() {
@@ -169,29 +146,11 @@ fn a_loaded_module_declaring_step_and_done_changes_nothing() {
         &[
             (
                 "Extra.Producer.cinch",
-                "module Extra.Producer where\n\
-                 \x20 data Step where\n\
-                 \x20   ExtraDone :: Step\n\
-                 \x20 data Done where\n\
-                 \x20   Done :: Done\n",
+                extra_producer_src(),
             ),
             (
                 "Main.cinch",
-                "module Main where\n\
-                 \x20 import Extra.Producer as X\n\
-                 \x20 step3 :: Nat -> Step Nat Nat\n\
-                 \x20 step3 k = case k of\n\
-                 \x20   0 -> Yield 3 1\n\
-                 \x20   1 -> Yield 5 2\n\
-                 \x20   _ -> Done\n\
-                 \x20 srcP :: Producer Nat Nat\n\
-                 \x20 srcP = Producer step3 0\n\
-                 \x20 doubleN :: Nat -> Nat\n\
-                 \x20 doubleN x = nat-add x x\n\
-                 \x20 summed :: Nat\n\
-                 \x20 summed = prod-fold 0 nat-add (prod-map doubleN srcP)\n\
-                 \x20 main :: Int\n\
-                 \x20 main = if summed == 16 then 0 else 1\n",
+                common::cinch_corpus::source("qualified_identities", "a_loaded_module_declaring_step_and_done_changes_nothing_2"),
             ),
         ],
     );
@@ -206,7 +165,7 @@ fn a_loaded_module_declaring_step_and_done_changes_nothing() {
             .map(|export| export.identity.clone())
             .unwrap_or_else(|| panic!("{module} exports no `Step`"))
     };
-    assert_eq!(identity("Data.Producer"), "Data.Producer.Step");
+    assert_eq!(identity("data/producer"), "data/producer.Step");
     assert_eq!(identity("Extra.Producer"), "Extra.Producer.Step");
     common::cleanup(&dir);
 }
@@ -217,15 +176,7 @@ fn an_unambiguous_name_prints_bare() {
         "qualified_bare_diagnostic",
         &[(
             "Main.cinch",
-            r#"module Main where
-  data Tree where
-    Leaf :: Tree
-    Node :: Tree -> Int -> Tree -> Tree
-  find :: Int -> Tree -> Option Tree
-  find x t = t
-  main :: Int
-  main = 0
-"#,
+            common::cinch_corpus::source("qualified_identities", "an_unambiguous_name_prints_bare"),
         )],
     );
     let message = common::check(&dir, "Main.cinch").expect_err("the mismatch is refused");

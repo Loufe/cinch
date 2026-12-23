@@ -1,0 +1,131 @@
+-- | Per-partition record batch accumulator and batch splitting for producers.
+
+import data/bool
+import data/bytes
+import data/core
+import data/list hiding (Cons, List, Nil)
+import data/list as list
+import data/machine
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, get-u8-at, length, load-le64-at,
+  load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import kafka/common
+import kafka/protocol/compression/types (Codec)
+import kafka/protocol/record-batch (
+  Attributes, CreateTime, Header, Record, RecordBatch, mk-record-batch, no-partition-leader-epoch
+)
+
+export PendingRecord (..), PartitionBatch (..), BatchAccumulator
+export new, append, drain-all, is-empty
+export to-build-record-batch, split-records-by-size
+export batches, remove-partition
+
+data PendingRecord = {
+  key: Option Bytes,
+  val: Option Bytes,
+  headers: list/List Header,
+  timestamp: I64,
+}
+data PartitionBatch = {
+  tp: TopicPartition,
+  records: list/List PendingRecord,
+  approx-bytes: I32,
+}
+data BatchAccumulator
+  | MkAccumulator: I32 -> list/List PartitionBatch -> BatchAccumulator
+
+new: I32 -> BatchAccumulator
+new max-batch-bytes = MkAccumulator max-batch-bytes list/Nil
+
+estimate-record-bytes: PendingRecord -> I32
+estimate-record-bytes pr =
+  let ksz = case pr.key of None -> (0: I32); Some b -> wrapping-i64-to-i32 (len-i64 b) in
+  let vsz = case pr.val of None -> (0: I32); Some b -> wrapping-i64-to-i32 (len-i64 b) in
+  wrapping-add-i32 24 (wrapping-add-i32 ksz vsz)
+
+insert-pending: TopicPartition -> PendingRecord -> I32 -> list/List PartitionBatch -> list/List PartitionBatch
+insert-pending target-tp pr rsz xs = case xs of
+  list/Nil -> [PartitionBatch { tp = target-tp, records = [pr], approx-bytes = rsz }]
+  list/Cons pb rest ->
+    if topic-partition-eq pb.tp target-tp then
+      list/Cons (PartitionBatch {
+        tp = pb.tp,
+        records = list-append pb.records [pr],
+        approx-bytes = wrapping-add-i32 pb.approx-bytes rsz
+      }) rest
+    else
+      list/Cons pb (insert-pending target-tp pr rsz rest)
+
+append: BatchAccumulator -> TopicPartition -> PendingRecord -> BatchAccumulator
+append acc target-tp pr = case acc of
+  MkAccumulator max-b batches ->
+    MkAccumulator max-b (insert-pending target-tp pr (estimate-record-bytes pr) batches)
+
+drain-all: BatchAccumulator -> (list/List PartitionBatch, BatchAccumulator)
+drain-all acc = case acc of
+  MkAccumulator max-b batches -> (batches, MkAccumulator max-b list/Nil)
+
+batches: BatchAccumulator -> list/List PartitionBatch
+batches acc = case acc of
+  MkAccumulator _ batches -> batches
+
+remove-partition-batch: TopicPartition -> list/List PartitionBatch -> list/List PartitionBatch
+remove-partition-batch tp batches = case batches of
+  list/Nil -> list/Nil
+  list/Cons batch rest ->
+    if topic-partition-eq tp batch.tp then rest
+    else list/Cons batch (remove-partition-batch tp rest)
+
+remove-partition: TopicPartition -> BatchAccumulator -> BatchAccumulator
+remove-partition tp acc = case acc of
+  MkAccumulator max-b batches -> MkAccumulator max-b (remove-partition-batch tp batches)
+
+is-empty: BatchAccumulator -> Bool
+is-empty acc = case acc of
+  MkAccumulator _ batches -> case batches of list/Nil -> True; list/Cons _ _ -> False
+
+pending-to-records: I64 -> I32 -> list/List PendingRecord -> list/List Record
+pending-to-records base-ts idx xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons pr rest ->
+    let ts-delta = wrapping-sub-i64 pr.timestamp base-ts in
+    let rec = Record {
+      timestamp-delta = ts-delta,
+      offset-delta = idx,
+      key = pr.key,
+      val = pr.val,
+      headers = pr.headers
+    } in
+    list/Cons rec (pending-to-records base-ts (wrapping-add-i32 idx 1) rest)
+
+to-build-record-batch: Codec -> Bool -> I64 -> I16 -> I32 -> list/List PendingRecord -> RecordBatch
+to-build-record-batch codec is-tx pid pepoch bseq prs =
+  let base-ts = case prs of list/Nil -> 0; list/Cons first _ -> first.timestamp in
+  let attrs = Attributes {
+    compression = codec,
+    timestamp-type = CreateTime,
+    is-transactional = is-tx,
+    is-control = False,
+    has-delete-horizon = False
+  } in
+  mk-record-batch 0 no-partition-leader-epoch attrs base-ts pid pepoch bseq (pending-to-records base-ts 0 prs)
+
+split-loop: I32 -> list/List PendingRecord -> list/List PendingRecord -> I32 -> list/List (list/List PendingRecord) -> list/List (list/List PendingRecord)
+split-loop max-bytes rem cur cur-sz acc = case rem of
+  list/Nil ->
+    case cur of
+      list/Nil -> reverse acc
+      _ -> reverse (list/Cons (reverse cur) acc)
+  list/Cons pr rest ->
+    let rsz = estimate-record-bytes pr in
+    let next-sz = wrapping-add-i32 cur-sz rsz in
+    if gt-i32 next-sz max-bytes && (case cur of list/Nil -> False; _ -> True) then
+      split-loop max-bytes rest [pr] rsz (list/Cons (reverse cur) acc)
+    else
+      split-loop max-bytes rest (list/Cons pr cur) next-sz acc
+
+split-records-by-size: I32 -> list/List PendingRecord -> list/List (list/List PendingRecord)
+split-records-by-size max-bytes prs = split-loop max-bytes prs list/Nil 0 list/Nil

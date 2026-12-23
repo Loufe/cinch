@@ -1,0 +1,67 @@
+-- | Reference text-protocol vector consumers.
+import data/bytes as bytes
+import data/list as list
+import data/bool as bool
+import text/text-proto as text-proto
+import text/text-proto (
+  MimeHeader, mime-header, header-add, header-set, header-get, header-values, header-delete,
+  header-keys, canonical-header-key, trim-bytes, read-mime-header, read-code-line, read-response,
+  read-dot-bytes, render-header)
+import text/hex (encode, decode)
+-- | Parse recorded bytes.
+input: String -> Bytes
+input t = case decode t of Ok b -> b; Err e -> bytes/new 0
+-- | Hex of bytes.
+hex: Bytes -> String
+hex b = encode b
+-- | Canonical key.
+canonical-case: String -> String -> Bool
+canonical-case key expected = hex (canonical-header-key (input key)) == expected
+-- | Header block: success with exactly the expected fields (any order) and remaining bytes, or failure.
+header-case: String -> Bool -> list/List (String, list/List String) -> String -> Bool
+header-case block ok fields rest = case read-mime-header (input block) 0 of
+  Err e -> bool/not ok
+  Ok (header, next) -> ok && length-nat (header-keys header) == length-nat fields && all-fields header fields
+    && hex (suffix (input block) next) == rest
+-- | Every expected field has exactly its values.
+all-fields: MimeHeader -> list/List (String, list/List String) -> Bool
+all-fields header fields = case fields of
+  list/Nil -> True
+  list/Cons field rest -> case field of (key, values) -> same-values (header-values header (input key)) values && all-fields header rest
+-- | Value lists equal in order.
+same-values: list/List Bytes -> list/List String -> Bool
+same-values actual expected = case (actual, expected) of
+  (list/Nil, list/Nil) -> True
+  (list/Cons a more, list/Cons e es) -> hex a == e && same-values more es
+  other -> False
+-- | Bytes from an offset.
+suffix: Bytes -> Nat -> Bytes
+suffix b i = if i <= bytes/len b then let out = bytes/new (bytes/len b - i) in let c = copy-range out b 0 i (bytes/len b - i) in out else bytes/new 0
+-- | Status line or response.
+code-case: String -> Nat -> Bool -> Bool -> Nat -> String -> Bool
+code-case text expected multi ok code message =
+  case (if multi then read-response (input text) 0 expected else read-code-line (input text) 0 expected) of
+    Ok (c, m, next) -> ok && c == code && hex m == message
+    Err e -> bool/not ok
+-- | Dot decoding.
+dot-read-case: String -> Bool -> String -> Bool
+dot-read-case text ok output = case read-dot-bytes (input text) 0 of
+  Ok (body, next) -> ok && hex body == output
+  Err e -> bool/not ok
+-- | Header construction, lookup, replacement, deletion and rendering.
+header-api: Unit -> Bool
+header-api unit =
+  let h0 = header-add (header-add (header-add mime-header (to-bytes "content-type") (to-bytes "a")) (to-bytes "X-Id") (to-bytes "1")) (to-bytes "CONTENT-TYPE") (to-bytes "b") in
+  let h1 = header-set h0 (to-bytes "x-id") (to-bytes "2") in
+  let h2 = header-delete h1 (to-bytes "Content-Type") in
+  length-nat (header-values h0 (to-bytes "Content-Type")) == 2
+    && (case header-get h1 (to-bytes "X-ID") of Some v -> text v == "2"; None -> False)
+    && length-nat (header-keys h2) == 1
+    && text (render-header h0) == "Content-Type: a\r\nContent-Type: b\r\nX-Id: 1\r\n\r\n"
+    && text (trim-bytes (to-bytes " \t x y \r\n")) == "x y"
+-- | Bytes as text, or empty text for invalid UTF-8.
+text: Bytes -> String
+text b = case from-bytes b of Some t -> t; None -> ""
+-- | Index of the first failing check, or 200 when all pass.
+first: list/List Bool -> Int -> Int
+first values i = case values of list/Nil -> 200; list/Cons x rest -> if x then first rest (i + 1) else i

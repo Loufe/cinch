@@ -39,6 +39,7 @@ impl<'a> Spelling<'a> {
     }
 
     /// Write the nominal `identity` of a type or a class.
+    #[crate::grows_stack]
     pub fn nominal(self, f: &mut fmt::Formatter<'_>, identity: &str) -> fmt::Result {
         match self {
             Spelling::Identity => f.write_str(identity),
@@ -54,12 +55,14 @@ pub trait Spell {
 }
 
 impl<T: Spell + ?Sized> Spell for &T {
+    #[crate::grows_stack]
     fn spell(&self, f: &mut fmt::Formatter<'_>, spelling: Spelling<'_>) -> fmt::Result {
         (**self).spell(f, spelling)
     }
 }
 
 impl<T: Spell + ?Sized> Spell for Box<T> {
+    #[crate::grows_stack]
     fn spell(&self, f: &mut fmt::Formatter<'_>, spelling: Spelling<'_>) -> fmt::Result {
         (**self).spell(f, spelling)
     }
@@ -69,6 +72,7 @@ impl<T: Spell + ?Sized> Spell for Box<T> {
 macro_rules! plain {
     ($($ty:ty),* $(,)?) => {
         $(impl Spell for $ty {
+            #[crate::grows_stack]
             fn spell(&self, f: &mut fmt::Formatter<'_>, _: Spelling<'_>) -> fmt::Result {
                 fmt::Display::fmt(self, f)
             }
@@ -78,7 +82,7 @@ macro_rules! plain {
 
 plain!(
     str, String, char, bool, usize, u8, u16, u32, u64, i32, i64,
-    crate::intern::Interned, crate::lexer::Span, crate::core::GlobalId,
+    crate::intern::Interned, crate::lexer::Span, crate::core::GlobalId, crate::core::InternedStr,
     crate::types::Scalar, crate::types::Mult, crate::types::EffRow, crate::types::EffLabel,
     crate::types::Sort, crate::types::IdxCmp, crate::types::IdxOp, crate::types::PredFn,
     crate::types::PtrRole,
@@ -88,6 +92,7 @@ plain!(
 pub struct Spelled<'a, T: ?Sized>(&'a T, Spelling<'a>);
 
 impl<T: Spell + ?Sized> fmt::Display for Spelled<'_, T> {
+    #[crate::grows_stack]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.spell(f, self.1)
     }
@@ -98,6 +103,7 @@ impl<T: Spell + ?Sized> fmt::Display for Spelled<'_, T> {
 pub struct Nominal<'a>(pub &'a str);
 
 impl Spell for Nominal<'_> {
+    #[crate::grows_stack]
     fn spell(&self, f: &mut fmt::Formatter<'_>, spelling: Spelling<'_>) -> fmt::Result {
         spelling.nominal(f, self.0)
     }
@@ -108,6 +114,7 @@ impl Spell for Nominal<'_> {
 pub struct Listed<'a, T>(pub &'a [T], pub &'a str);
 
 impl<T: Spell> Spell for Listed<'_, T> {
+    #[crate::grows_stack]
     fn spell(&self, f: &mut fmt::Formatter<'_>, spelling: Spelling<'_>) -> fmt::Result {
         for (index, item) in self.0.iter().enumerate() {
             if index > 0 {
@@ -134,6 +141,7 @@ pub struct Facts<'a> {
 }
 
 impl Spell for Facts<'_> {
+    #[crate::grows_stack]
     fn spell(&self, f: &mut fmt::Formatter<'_>, spelling: Spelling<'_>) -> fmt::Result {
         for (index, (name, proposition, _, _)) in self.items.iter().enumerate() {
             if index > 0 {
@@ -167,6 +175,7 @@ pub struct Names {
 impl Names {
     /// Record `identity` and answer how it is written: bare while it is
     /// the only identity recorded under its bare name.
+    #[crate::grows_stack]
     fn spell<'a>(&self, identity: &'a str) -> &'a str {
         let bare = bare_name(identity);
         let mut seen = self.seen.borrow_mut();
@@ -235,7 +244,7 @@ mod tests {
         let local = adt("Main.Step", Vec::new());
         assert_eq!(
             diagnostic!("type mismatch: expected {}, got {}", base, local),
-            "type mismatch: expected Data.Producer.Step Nat Nat, got Main.Step"
+            "type mismatch: expected data/producer.Step Nat Nat, got Main.Step"
         );
         // The same identity twice is one name, and stays bare.
         assert_eq!(
@@ -257,7 +266,7 @@ mod tests {
         let other = ClassApp { class: "Main.Eq".into(), args: vec![Ty::Int] };
         assert_eq!(
             diagnostic!("{} is not {}", class, other),
-            "Relation.Eq.Eq Tree is not Main.Eq Int"
+            "relation/eq.Eq Tree is not Main.Eq Int"
         );
     }
 
@@ -271,7 +280,7 @@ mod tests {
     #[test]
     fn display_keeps_the_identity() {
         let list = adt(crate::known::LIST, vec![adt("Main.Tree", Vec::new())]);
-        assert_eq!(list.to_string(), "Data.Core.List Main.Tree");
+        assert_eq!(list.to_string(), "data/core.List Main.Tree");
     }
 
     #[test]

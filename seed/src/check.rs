@@ -9,14 +9,14 @@
 
 use crate::ast;
 use crate::repr::Class;
-use crate::core::{ArithMode, ArithOp, BytesOp, CAlt, CBranch, CPat, CmpOp, ConcOp, Core, FieldAccess, FieldShape, FnDef, GlobalId, InstanceDef, IntOp, LocalId, NatOp, PrimOp, Program, ProjField, SymOp};
+use crate::core::{ArithMode, BytesOp, CAlt, CBranch, CPat, CmpOp, ConcOp, Core, FieldAccess, FieldShape, FnDef, GlobalId, InstanceDef, IntOp, LocalId, NatOp, PrimOp, Program, ProjField, SymOp};
 use crate::core::{WHEN_VOCABULARY, WhenAtom, WhenCond, WhenKind};
-use crate::types::{BYTE_LENGTH_INDEX, ClassApp, EffLabel, EffRow, EitherMeta, IntSort, IxParam, IndexHead, IndexInstantiation, IndexArgument, IndexEvidence, ITerm, IdxCmp, IdxOp, MetaId, Mult, PTerm, PredFn, PropOblig, PtrRole, RowTail, Scalar, Scheme, Sort, Sorts, Ty, Unifier, c_abi_scalar, collect_row_names, default_mult, float_pred_conjuncts, linear_entails, pred_alpha_eq, pred_binder, pred_conjuncts, pred_entails, pred_entails_for_base, pred_has_float_pred, pred_implies, pred_implies_for_base};
+use crate::types::{BYTE_LENGTH_INDEX, ClassApp, EffLabel, EffRow, EitherMeta, IntSort, IxParam, IndexHead, IndexInstantiation, IndexArgument, IndexEvidence, ITerm, IdxCmp, IdxOp, MetaId, Mult, PTerm, PredFn, PropOblig, PtrRole, QuantParam, QuantSlot, RowTail, Scalar, Scheme, Sort, Sorts, Specificity, Ty, Unifier, c_abi_scalar, collect_row_names, default_mult, float_pred_conjuncts, linear_entails, pred_alpha_eq, pred_binder, pred_conjuncts, pred_entails, pred_entails_for_base, pred_has_float_pred, pred_implies, pred_implies_for_base};
 use crate::{Error, Result};
 use SolveOutcome::{Solved, Ambiguous};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------- elaboration IR
 
@@ -44,8 +44,8 @@ pub(crate) fn literal_wide(s: Scalar, digits: &str, span: ast::Span) -> Result<u
     Ok(if negative { m.wrapping_neg() } else { m })
 }
 
-#[derive(Clone, Debug)]
-enum ECore {
+#[derive(crate::StackClone, Debug)]
+pub(crate) enum ECore {
     /// A raw `i64` word constant (machine scalar values).
     Int(i64),
     /// A wide scalar constant (`I128`/`U128`): the value's 128-bit two's
@@ -64,7 +64,7 @@ enum ECore {
         ctor: crate::core::GlobalId,
         bytes: Vec<u8>,
     },
-    /// A constant `Sym`: the interned name of a tick literal
+    /// A constant `Symbol`: the interned name of a tick literal
     /// ([`crate::core::Core::ConstSym`] is its target form).
     ConstSym(String),
     /// A collection literal's class desugar awaiting its compile-time
@@ -75,6 +75,9 @@ enum ECore {
     LitFold { idx: usize, body: Box<ECore> },
     /// A lexically scoped representation selection (`with (T via Inst) in body`).
     WithRepr { target_key: String, inst: String, body: Box<ECore>, result_ty: Ty },
+    /// Demand-gated AST source span wrapper (`step3_demand.any_core()` only).
+    /// Transparent to lowering (`Core` / `FnDef` / fingerprints are unchanged).
+    At(ast::Span, Box<ECore>),
     /// A deferred integer literal ([`Checker::literal_pends`]): its
     /// constant form is fixed once the literal's type is determined, then
     /// it lowers to `Int` or `ConstBig`.
@@ -175,6 +178,12 @@ enum ECore {
         /// The retained elaboration of the template in closed
         /// runtime-side scope: the reified program `eval` runs.
         body: Box<ECore>,
+        /// The [`PendingQuote`] that will decide this quotation's kind, for
+        /// a `quote-value` its uses had not decided when it was elaborated.
+        /// The reified body is `Unit` until that decision fills it
+        /// ([`Checker::decide_pending_quote`]); a decided quotation carries
+        /// `None`, and reaching lowering still marked is an internal error.
+        deferred: Option<usize>,
     },
     /// A `quoteDecls` template under construction (modules specification
     /// section 8). `name_holes` marks the holes that fill declaration
@@ -212,9 +221,17 @@ enum ECore {
     /// Potentially-yielding effectful call expression (lowered with cooperative
     /// `cinch_ev_is_yielding()` bubble check).
     EffCheck(Box<ECore>, Ty),
+    /// A potentially-yielding expression paired with the cleanup calls to
+    /// run before propagating a cooperative abort. Each pair is a resource
+    /// local and its close-function local, in LIFO order.
+    AbortCleanup {
+        cleanups: Vec<(LocalId, LocalId, ast::Span)>,
+        body: Box<ECore>,
+        ret_ty: Ty,
+    },
 }
 
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 enum DictExpr<B = LocalId> {
     Binder(B),
     /// An instance dictionary: the instance, its sub-dictionaries, and
@@ -223,6 +240,14 @@ enum DictExpr<B = LocalId> {
     /// Structural evidence for the compiler-known `Copy` class: a marker
     /// class has no methods, so its dictionary is a plain unit word.
     Marker,
+    /// Compiler-solved `HasField "f" r a` evidence for the record type
+    /// `r` (the obligation's span locates the projection). An access
+    /// applied to its operand projects directly; elsewhere the evidence
+    /// becomes the field's getter ([`Checker::fill_evidence`]).
+    Field(Ty, String, ast::Span),
+    /// `Field` evidence lowered to its getter function `r -> a`, the
+    /// `HasField` dictionary a constrained function takes.
+    Getter(Box<ECore>),
 }
 
 /// One want's resolution: determined now, or several instances still match
@@ -248,12 +273,25 @@ fn dictionary_parameter(name: &str) -> IndexEvidence {
 }
 
 impl<B> DictExpr<B> {
+    #[crate::grows_stack]
+    /// Whether compiler-solved `HasField` evidence occurs in this
+    /// dictionary.
+    fn holds_field(&self) -> bool {
+        match self {
+            Self::Field(..) => true,
+            Self::Instance(_, subs, _) => subs.iter().any(Self::holds_field),
+            Self::Binder(_) | Self::Marker | Self::Getter(_) => false,
+        }
+    }
+
     fn index_with(&self, uni: &Unifier, binder: &dyn Fn(&B) -> ITerm) -> ITerm {
         let (head, types, dictionaries) = match self {
             Self::Binder(binding) => return binder(binding),
-            Self::Instance(head, dictionaries, types) => (IndexHead::Dictionary(head.0.clone()),
+            Self::Instance(head, dictionaries, types) => (IndexHead::Dictionary(head.to_string()),
                 types.iter().map(|ty| uni.zonk(ty)).collect(), dictionaries.iter().map(|dictionary| dictionary.index_with(uni, binder)).collect()),
-            Self::Marker => (IndexHead::Marker, Vec::new(), Vec::new()),
+            Self::Marker | Self::Getter(_) => (IndexHead::Marker, Vec::new(), Vec::new()),
+            Self::Field(record, field, _) => (IndexHead::Dictionary(format!("HasField.{field}")),
+                vec![uni.zonk(record)], Vec::new()),
         };
         ITerm::Inst(Box::new(IndexInstantiation { head, types, dictionaries, arguments: Vec::new() }))
     }
@@ -308,20 +346,24 @@ impl Drop for UniRollbackGuard<'_> {
 struct CheckerUnifier(RefCell<Unifier>);
 
 impl Default for CheckerUnifier {
+    #[crate::grows_stack]
     fn default() -> Self {
         Self(RefCell::new(Unifier::new()))
     }
 }
 
 impl CheckerUnifier {
+    #[crate::grows_stack]
     fn new() -> Self {
         Self::default()
     }
 
+    #[crate::grows_stack]
     fn borrow(&self) -> std::cell::Ref<'_, Unifier> {
         self.0.borrow()
     }
 
+    #[crate::grows_stack]
     fn borrow_mut(&self) -> std::cell::RefMut<'_, Unifier> {
         self.0.borrow_mut()
     }
@@ -330,6 +372,7 @@ impl CheckerUnifier {
         self.0.borrow().clone()
     }
 
+    #[crate::grows_stack]
     fn take(&self) -> Unifier {
         std::mem::take(&mut *self.0.borrow_mut())
     }
@@ -338,8 +381,14 @@ impl CheckerUnifier {
         *self.0.borrow_mut() = uni;
     }
 
+    #[crate::grows_stack]
     fn watermarks(&self) -> crate::types::MetaWatermarks {
         self.0.borrow().watermarks()
+    }
+
+    #[crate::grows_stack]
+    fn reclaim_to(&self, wm: &crate::types::MetaWatermarks) {
+        self.0.borrow_mut().reclaim_to(wm);
     }
 
     fn enter_snapshot(&self) -> (crate::types::MetaWatermarks, UniRollbackGuard<'_>) {
@@ -363,65 +412,143 @@ impl CheckerUnifier {
         f(&mut uni)
     }
 
+    #[crate::grows_stack]
     fn snapshot(&self) -> crate::types::Snapshot { self.0.borrow_mut().snapshot() }
+    #[crate::grows_stack]
     fn rollback_to(&self, snapshot: crate::types::Snapshot) { self.0.borrow_mut().rollback_to(snapshot); }
+    #[crate::grows_stack]
     fn commit(&self, snapshot: crate::types::Snapshot) { self.0.borrow_mut().commit(snapshot); }
+    #[crate::grows_stack]
     fn type_meta_watermark(&self) -> usize { self.0.borrow().type_meta_watermark() }
+    #[crate::grows_stack]
     fn type_meta_is_owned(&self, id: MetaId, owned: &[std::ops::Range<usize>]) -> bool { self.0.borrow().type_meta_is_owned(id, owned) }
+    #[crate::grows_stack]
     fn snapshot_changes_confined(&self, snapshot: &crate::types::Snapshot, owned: &[std::ops::Range<usize>], type_watermark: usize, evidence_index: Option<usize>) -> bool {
         self.0.borrow().snapshot_changes_confined(snapshot, owned, type_watermark, evidence_index)
     }
+    #[crate::grows_stack]
     fn provisional_declarations(&self, enabled: bool) { self.0.borrow_mut().provisional_declarations(enabled); }
+    #[crate::grows_stack]
     fn has_declaration_pending(&self) -> bool { self.0.borrow().has_declaration_pending() }
+    #[crate::grows_stack]
     fn fresh(&self) -> Ty { self.0.borrow_mut().fresh() }
+    #[crate::grows_stack]
     fn fresh_idx(&self) -> Ty { self.0.borrow_mut().fresh_idx() }
+    #[crate::grows_stack]
     fn fresh_prop(&self) -> Ty { self.0.borrow_mut().fresh_prop() }
+    #[crate::grows_stack]
     fn fresh_idx_term(&self) -> ITerm { self.0.borrow_mut().fresh_idx_term() }
+    #[crate::grows_stack]
     fn fresh_row(&self) -> EffRow { self.0.borrow_mut().fresh_row() }
+    #[crate::grows_stack]
     fn note_flex_region(&self, name: impl Into<crate::intern::Interned>) { self.0.borrow_mut().note_flex_region(name); }
+    #[crate::grows_stack]
     fn is_flex_region(&self, name: impl Into<crate::intern::Interned>) -> bool { self.0.borrow().is_flex_region(name) }
+    #[crate::grows_stack]
     fn resolve_region(&self, r: impl Into<crate::intern::Interned>) -> crate::intern::Interned { self.0.borrow().resolve_region(r) }
+    #[crate::grows_stack]
     fn unify_regions(&self, a: impl Into<crate::intern::Interned>, b: impl Into<crate::intern::Interned>) -> std::result::Result<(), String> { self.0.borrow_mut().unify_regions(a, b) }
+    #[crate::grows_stack]
     fn register_type_family(&self, set: crate::types::TypeFamilyRuleSet) { self.0.borrow_mut().register_type_family(set); }
+    #[crate::grows_stack]
     fn add_type_family_rule(&self, identity: &str, rule: crate::types::TypeFamilyRule) -> std::result::Result<(), String> {
         self.0.borrow_mut().add_type_family_rule(identity, rule)
     }
+    #[crate::grows_stack]
     fn is_type_family(&self, identity: &str) -> bool { self.0.borrow().is_type_family(identity) }
+    fn has_type_families(&self) -> bool { self.0.borrow().has_type_families() }
+    #[crate::grows_stack]
+    fn is_stuck_family_ty(&self, ty: &Ty) -> bool { self.0.borrow().is_stuck_family_ty(ty) }
+    fn defer_stuck_families(&self) -> bool { self.0.borrow().defer_stuck_families() }
+    fn set_defer_stuck_families(&self, enabled: bool) { self.0.borrow_mut().set_defer_stuck_families(enabled); }
+    #[crate::grows_stack]
+    fn family_eq_span(&self) -> Option<crate::lexer::Span> { self.0.borrow().family_eq_span() }
+    #[crate::grows_stack]
+    fn set_family_eq_span(&self, span: Option<crate::lexer::Span>) -> Option<crate::lexer::Span> {
+        self.0.borrow_mut().set_family_eq_span(span)
+    }
+    #[crate::grows_stack]
+    fn take_pending_family_eqs(&self) -> Vec<(Ty, Ty, Option<crate::lexer::Span>)> { self.0.borrow_mut().take_pending_family_eqs() }
+    #[crate::grows_stack]
+    fn pending_family_eqs_empty(&self) -> bool { self.0.borrow().pending_family_eqs_empty() }
+    #[crate::grows_stack]
+    fn set_pending_family_eqs(&self, eqs: Vec<(Ty, Ty, Option<crate::lexer::Span>)>) { self.0.borrow_mut().set_pending_family_eqs(eqs); }
     fn register_promoted_fn(&self, func: crate::promote::PromotedFn) { self.0.borrow_mut().register_promoted_fn(func); }
+    #[crate::grows_stack]
+    fn unregister_promoted_fn(&self, identity: &str) { self.0.borrow_mut().unregister_promoted_fn(identity); }
     fn promoted_fn_cloned(&self, identity: &str) -> Option<crate::promote::PromotedFn> { self.0.borrow().promoted_fn(identity).cloned() }
     fn has_promoted_fn(&self, identity: &str) -> bool { self.0.borrow().promoted_fn(identity).is_some() }
     fn promoted_env_cloned(&self) -> crate::promote::PromotedEnv { self.0.borrow().promoted_env().clone() }
+    #[crate::grows_stack]
     fn eval_pvals_to_iterm(&self, id: &str, args: Vec<crate::promote::PVal>) -> Option<ITerm> {
         self.0.borrow().promoted_env().eval_pvals_to_iterm(id, args)
     }
+    #[crate::grows_stack]
     fn eval_pvals_to_ty(&self, id: &str, args: Vec<crate::promote::PVal>) -> Option<Ty> {
         self.0.borrow().promoted_env().eval_pvals_to_ty(id, args)
     }
+    #[crate::grows_stack]
     fn resolve_idx(&self, t: &ITerm) -> ITerm { self.0.borrow().resolve_idx(t) }
+    #[crate::grows_stack]
     fn resolve_prop(&self, p: &PTerm) -> PTerm { self.0.borrow().resolve_prop(p) }
+    #[crate::grows_stack]
     fn bind_idx(&self, id: usize, t: ITerm) -> std::result::Result<(), String> { self.0.borrow_mut().bind_idx(id, t) }
+    #[crate::grows_stack]
     fn bind_prop(&self, id: usize, p: PTerm) -> std::result::Result<(), String> { self.0.borrow_mut().bind_prop(id, p) }
+    #[crate::grows_stack]
     fn unify_idx(&self, a: &ITerm, b: &ITerm) -> std::result::Result<(), String> { self.0.borrow_mut().unify_idx(a, b) }
+    #[crate::grows_stack]
     fn unify_prop(&self, a: &PTerm, b: &PTerm) -> std::result::Result<(), String> { self.0.borrow_mut().unify_prop(a, b) }
+    #[crate::grows_stack]
     fn conv_eq(&self, a: &Ty, b: &Ty) -> bool { self.0.borrow().conv_eq(a, b) }
     fn resolve_row(&self, row: &EffRow) -> EffRow { self.0.borrow().resolve_row(row) }
+    fn split_rows(&self, ra: &EffRow, rb: &EffRow) -> (Vec<EffLabel>, Vec<EffLabel>) { self.0.borrow_mut().split_rows(ra, rb) }
+    #[crate::grows_stack]
     fn union_rows(&self, a: &EffRow, b: &EffRow) -> std::result::Result<EffRow, String> { self.0.borrow_mut().union_rows(a, b) }
+    #[crate::grows_stack]
     fn require_lacks(&self, row: &EffRow, label: EffLabel) -> std::result::Result<(), String> { self.0.borrow_mut().require_lacks(row, label) }
-    fn owns_type_metas(&self, ty: &Ty) -> bool { self.0.borrow().owns_type_metas(ty) }
+    #[crate::grows_stack]
     fn owns_all_metas(&self, ty: &Ty) -> bool { self.0.borrow().owns_all_metas(ty) }
+    #[crate::grows_stack]
     fn owns_type_metas_before(&self, ty: &Ty, wm: &crate::types::MetaWatermarks) -> bool { self.0.borrow().owns_type_metas_before(ty, wm) }
+    #[crate::grows_stack]
     fn owns_all_metas_before(&self, ty: &Ty, wm: &crate::types::MetaWatermarks) -> bool { self.0.borrow().owns_all_metas_before(ty, wm) }
+    #[crate::grows_stack]
     fn zonk(&self, ty: &Ty) -> Ty { self.0.borrow().zonk(ty) }
+    #[crate::grows_stack]
     fn zonk_arrow_head(&self, ty: Ty) -> Ty { self.0.borrow().zonk_arrow_head(ty) }
     fn zonk_class(&self, c: &ClassApp) -> ClassApp { self.0.borrow().zonk_class(c) }
+    fn zonk_row(&self, r: &EffRow) -> EffRow { self.0.borrow().zonk_row(r) }
+    #[crate::grows_stack]
     fn generalize(&self, ty: &Ty, metas: &[EitherMeta]) -> (Ty, Vec<String>, Vec<String>) { self.0.borrow().generalize(ty, metas) }
+    #[crate::grows_stack]
+    fn generalize_quantified(&self, ty: &Ty, metas: &[EitherMeta]) -> (Ty, Vec<String>, Vec<String>, Vec<QuantParam>) {
+        self.0.borrow().generalize_quantified(ty, metas)
+    }
+    #[crate::grows_stack]
     fn generalize_for_code(&self, ty: &Ty) -> (Ty, Vec<String>, Vec<String>) { self.0.borrow().generalize_for_code(ty) }
+    #[crate::grows_stack]
     fn subst_metas(&self, ty: &Ty, map: &HashMap<MetaId, Ty>) -> Ty { self.0.borrow().subst_metas(ty, map) }
+    #[crate::grows_stack]
     fn free_metas(&self, ty: &Ty) -> Vec<EitherMeta> { self.0.borrow().free_metas(ty) }
+    #[crate::grows_stack]
+    fn free_metas_ordered(&self, ty: &Ty) -> Vec<EitherMeta> { self.0.borrow().free_metas_ordered(ty) }
+    #[crate::grows_stack]
     fn unify(&self, a: &Ty, b: &Ty) -> std::result::Result<(), String> { self.0.borrow_mut().unify(a, b) }
     fn unify_rows(&self, a: &EffRow, b: &EffRow) -> std::result::Result<(), String> { self.0.borrow_mut().unify_rows(a, b) }
+    #[crate::grows_stack]
     fn enter_skolems(&self, names: Vec<String>) -> usize { self.0.borrow_mut().enter_skolems(names) }
+    #[crate::grows_stack]
     fn exit_skolems(&self, mark: usize) { self.0.borrow_mut().exit_skolems(mark); }
+    fn take_closed_skolem_scopes(&self) -> Vec<crate::types::SkolemScope> {
+        self.0.borrow_mut().take_closed_skolem_scopes()
+    }
+    fn restore_closed_skolem_scopes(&self, prev: Vec<crate::types::SkolemScope>) {
+        self.0.borrow_mut().restore_closed_skolem_scopes(prev);
+    }
+    fn check_closed_skolem_escapes(&self) -> std::result::Result<(), String> {
+        self.0.borrow_mut().check_closed_skolem_escapes()
+    }
 }
 
 struct IndexInference<'a> {
@@ -437,6 +564,7 @@ struct IndexInference<'a> {
 impl<'a> IndexInference<'a> {
     /// Speculative index inference opens a snapshot on the checker's unifier
     /// and rolls back on drop; only fully resolved results leave the scope.
+    #[crate::grows_stack]
     fn new(uni: &'a CheckerUnifier) -> Self {
         let (watermarks, _guard) = uni.enter_snapshot();
         Self { uni, watermarks, _guard, dictionaries: Vec::new(), proofs: Vec::new(), transfers: Vec::new(), regions: Vec::new() }
@@ -450,6 +578,19 @@ struct InstantiatedConstraint {
     witness: ITerm,
 }
 
+/// Whether a type is the `refined` former's head. The parser spells it like
+/// a value name, so it arrives as `Type::Var`; a qualified `Con` spelling is
+/// accepted too. The auto-binder scan must not generalize the former's own
+/// refined value (its implicit binder), and must skip the names a predicate
+/// over it introduces.
+pub(crate) fn is_refined_former_head(ty: &ast::Type) -> bool {
+    match ty {
+        ast::Type::Con(path, _) => path.parts().as_slice() == ["refined"],
+        ast::Type::Var(name, _) => name.text == "refined",
+        _ => false,
+    }
+}
+
 /// The instance-solver's hint when a wanted class mentions an unresolved
 /// type: the likeliest cause is a literal nothing has typed yet (primitive
 /// types specification, section 7).
@@ -458,6 +599,90 @@ fn undetermined_hint(uni: &Unifier, wanted: &ClassApp) -> &'static str {
         " (a literal's type is not determined by context; add a type annotation)"
     } else {
         ""
+    }
+}
+
+/// Fill the reified body of every decided `quote-value` node in `e` and
+/// clear its decision marker: a let-generalized binding's copies share the
+/// marker, and each keeps its own holes, so the checked body is cloned into
+/// every copy. An undecided node's marker is cleared without a body.
+fn fill_pending_quote_bodies(e: &mut ECore, decided: &HashMap<usize, ECore>) {
+    let mut pending = vec![e];
+    while let Some(node) = pending.pop() {
+        {
+            if let ECore::Quote { body, deferred, .. } = node {
+                if let Some(id) = *deferred {
+                    if let Some(checked) = decided.get(&id) {
+                        **body = checked.clone();
+                    }
+                    *deferred = None;
+                }
+            }
+        }
+        push_ecore_children(node, &mut pending);
+    }
+}
+
+/// Push `node`'s immediate subterms onto `pending`, last child first, so a
+/// worklist visits a tree in source order without recursion.
+fn push_ecore_children<'a>(node: &'a mut ECore, pending: &mut Vec<&'a mut ECore>) {
+    match node {
+        ECore::LitFold { body, .. }
+        | ECore::WithRepr { body, .. }
+        | ECore::At(_, body)
+        | ECore::Lam { body, .. }
+        | ECore::PolyIntro { body, .. }
+        | ECore::DictProj(body, ..)
+        | ECore::Proj(body, ..)
+        | ECore::Demand(body, ..)
+        | ECore::LazyInit(_, body)
+        | ECore::BoxInit(_, body, _)
+        | ECore::BoxGet(body, _)
+        | ECore::BoxClear(body, _)
+        | ECore::RefSet(_, body, _)
+        | ECore::EffCheck(body, _)
+        | ECore::AbortCleanup { body, .. } => pending.push(body),
+        ECore::HandleEvidence { handler, body, .. } => {
+            pending.push(body);
+            pending.push(handler);
+        }
+        ECore::Quote { holes, body, .. } => {
+            pending.push(body);
+            pending.extend(holes.iter_mut().rev());
+        }
+        ECore::DeclsQuote { holes, .. }
+        | ECore::MkClos { env: holes, .. }
+        | ECore::InstDict(_, holes, ..)
+        | ECore::Perform { args: holes, .. } => pending.extend(holes.iter_mut().rev()),
+        ECore::App(head, args) => {
+            pending.extend(args.iter_mut().rev());
+            pending.push(head);
+        }
+        ECore::Let(_, value, body) => {
+            pending.push(body);
+            pending.push(value);
+        }
+        ECore::Join { body, rest, .. } => {
+            pending.push(rest);
+            pending.push(body);
+        }
+        ECore::Jump { args, .. } => pending.extend(args.iter_mut().rev()),
+        ECore::If(cond, yes, no) => {
+            pending.push(&mut no.body);
+            pending.push(&mut yes.body);
+            pending.push(cond);
+        }
+        ECore::Case { scrut, alts } => {
+            pending.extend(alts.iter_mut().rev().map(|alt| alt.body.as_mut()));
+            pending.push(scrut);
+        }
+        ECore::Int(_) | ECore::Wide(_) | ECore::ConstBig { .. }
+        | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_)
+        | ECore::Lit(_) | ECore::Bool(_) | ECore::Unit | ECore::Var(_)
+        | ECore::Global(..) | ECore::Ctor(..) | ECore::Prim(_) | ECore::Foreign(_)
+        | ECore::QuoteHole(_) | ECore::IdxPending(_) | ECore::Fault
+        | ECore::SyntaxLit(..) | ECore::StrLit(_) | ECore::BoxAlloc | ECore::LazyAlloc
+        | ECore::Hole(_) => {}
     }
 }
 
@@ -471,6 +696,8 @@ fn dict_expr_ecore(d: &DictExpr) -> ECore {
             false,
         ),
         DictExpr::Marker => ECore::Unit,
+        DictExpr::Getter(getter) => (**getter).clone(),
+        DictExpr::Field(..) => unreachable!("`fill_evidence` lowers field evidence before holes fill"),
     }
 }
 
@@ -491,6 +718,9 @@ fn method_site(s: &Scheme, ptys: &[Ty]) -> Option<(String, Vec<Ty>)> {
     Some((class.class.clone(), own))
 }
 
+/// The counts of a `String`: they read its length, never its bytes.
+const STRING_COUNTS: [&str; 3] = ["data/string.length", "data/string.byte-length", "data/string.byte-length-i64"];
+
 impl Checker {
     fn resolution_instances(&self) -> &[InstanceInfo] {
         self.declaration_seed.as_deref().map_or(&self.instance_list, |seed| &seed.instances)
@@ -509,9 +739,19 @@ impl Checker {
     }
 }
 
+#[crate::grows_stack]
 fn free_locals(e: &ECore, bound: &mut Vec<LocalId>, out: &mut Vec<LocalId>) {
     match e {
-        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } => free_locals(body, bound, out),
+        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+            free_locals(body, bound, out)
+        }
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            for (resource, close, _) in cleanups {
+                if !bound.contains(resource) && !out.contains(resource) { out.push(*resource); }
+                if !bound.contains(close) && !out.contains(close) { out.push(*close); }
+            }
+            free_locals(body, bound, out);
+        }
         ECore::Var(l) => {
             if !bound.contains(l) && !out.contains(l) {
                 out.push(*l);
@@ -629,9 +869,9 @@ pub(crate) fn poly_family_of(k: usize) -> String {
 /// (`Main.f.poly3` is built by `Main.f.inst3`). Neither name is a prefix of
 /// the other's artifacts, so symbol attribution stays exact.
 pub(crate) fn poly_instance_id(method: &GlobalId) -> GlobalId {
-    match method.0.rsplit_once(".poly") {
-        Some((base, n)) => GlobalId(format!("{base}.inst{n}")),
-        None => GlobalId(format!("{}.inst", method.0)),
+    match method.symbol().rsplit_once(".poly") {
+        Some((base, n)) => GlobalId::new(format!("{base}.inst{n}")),
+        None => GlobalId::from_interned(format!("{}.inst", method.symbol()).into()),
     }
 }
 
@@ -660,14 +900,27 @@ struct HoistedFn {
 
 /// Administrative naming does not change the returned checked value.
 fn identity_let_value(mut expression: &ECore) -> &ECore {
-    while let ECore::Let(local, value, body) = expression {
-        if !matches!(&**body, ECore::Var(result) if result == local) { break; }
-        expression = value;
+    loop {
+        match expression {
+            ECore::At(_, inner) => expression = inner,
+            ECore::Let(local, value, body) => {
+                let mut b: &ECore = body;
+                while let ECore::At(_, inner) = b {
+                    b = inner;
+                }
+                if !matches!(b, ECore::Var(result) if result == local) {
+                    break;
+                }
+                expression = value;
+            }
+            _ => break,
+        }
     }
     expression
 }
 
 /// Follow only the actual value returned by a hoisted expression.
+#[crate::grows_stack]
 fn hoisted_result_unit(expression: &ECore) -> Option<&GlobalId> {
     match expression {
         ECore::MkClos { fn_id, .. } => Some(fn_id),
@@ -688,9 +941,15 @@ fn hoist_lambdas(e: &mut ECore, hint: &str, counter: &mut usize, fns: &mut Vec<H
 /// the method unit of an anonymous instance of its family, built by an
 /// `InstDict` over its captured locals at the enclosing unit's identity
 /// vector (design/rank-n-polymorphism.md section 4).
+#[crate::grows_stack]
 fn hoist_lambdas_in(e: &mut ECore, hint: &str, counter: &mut usize, fns: &mut Vec<HoistedFn>, tparams: &[String], scope: &mut Vec<String>) {
     match e {
-        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } => hoist_lambdas_in(body, hint, counter, fns, tparams, scope),
+        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+            hoist_lambdas_in(body, hint, counter, fns, tparams, scope)
+        }
+        ECore::AbortCleanup { body, .. } => {
+            hoist_lambdas_in(body, hint, counter, fns, tparams, scope)
+        }
         ECore::Int(_) | ECore::Wide(_)
         | ECore::ConstBig { .. } | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_)
         | ECore::Lit(_)
@@ -782,7 +1041,7 @@ fn hoist_lambdas_in(e: &mut ECore, hint: &str, counter: &mut usize, fns: &mut Ve
             env.sort_by_key(|l| l.0);
             let mut fn_params = env.clone();
             fn_params.extend(params.iter().copied());
-            let id = GlobalId(format!("{hint}.lam{}", *counter));
+            let id = GlobalId::from_interned(format!("{hint}.lam{}", *counter).into());
             *counter += 1;
             fns.push(HoistedFn {
                 id: id.clone(),
@@ -828,7 +1087,7 @@ fn hoist_lambdas_in(e: &mut ECore, hint: &str, counter: &mut usize, fns: &mut Ve
             fn_params.extend(lam_params.iter().copied());
             let n = *counter;
             *counter += 1;
-            let id = GlobalId(format!("{hint}.poly{n}"));
+            let id = GlobalId::new(format!("{hint}.poly{n}"));
             fns.push(HoistedFn {
                 id: id.clone(),
                 params: fn_params,
@@ -870,9 +1129,19 @@ fn note_local(l: LocalId, map: &mut HashMap<LocalId, LocalId>, next: &mut usize)
     });
 }
 
+#[crate::grows_stack]
 fn assign_locals(e: &ECore, map: &mut HashMap<LocalId, LocalId>, next: &mut usize) {
     match e {
-        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } => assign_locals(body, map, next),
+        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+            assign_locals(body, map, next)
+        }
+        ECore::AbortCleanup { cleanups, body, .. } => {
+            for (resource, close, _) in cleanups {
+                note_local(*resource, map, next);
+                note_local(*close, map, next);
+            }
+            assign_locals(body, map, next);
+        }
         ECore::Var(l) => note_local(*l, map, next),
         ECore::Int(_) | ECore::Wide(_) | ECore::ConstBig { .. } | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_) | ECore::Lit(_) | ECore::Bool(_) | ECore::Unit | ECore::Global(..)
         | ECore::Ctor(..) | ECore::Prim(_) | ECore::Foreign(_) | ECore::Hole(_) | ECore::QuoteHole(_) | ECore::IdxPending(_) | ECore::Fault
@@ -1069,6 +1338,7 @@ impl Remap<'_> {
     }
 }
 
+#[crate::grows_stack]
 fn remap_ecore(e: &ECore, r: &Remap) -> ECore {
     let map = r.locals;
     let m = |l: &LocalId| *map.get(l).unwrap_or(l);
@@ -1082,6 +1352,12 @@ fn remap_ecore(e: &ECore, r: &Remap) -> ECore {
             inst: inst.clone(),
             body: Box::new(remap_ecore(body, r)),
             result_ty: result_ty.clone(),
+        },
+        ECore::At(sp, body) => ECore::At(*sp, Box::new(remap_ecore(body, r))),
+        ECore::AbortCleanup { cleanups, body, ret_ty } => ECore::AbortCleanup {
+            cleanups: cleanups.iter().map(|(resource, close, span)| (m(resource), m(close), *span)).collect(),
+            body: Box::new(remap_ecore(body, r)),
+            ret_ty: r.ty(ret_ty),
         },
         ECore::Var(l) => ECore::Var(m(l)),
         ECore::Int(v) => ECore::Int(*v),
@@ -1139,7 +1415,7 @@ fn remap_ecore(e: &ECore, r: &Remap) -> ECore {
         ECore::EffCheck(inner, ty) => ECore::EffCheck(Box::new(remap_ecore(inner, r)), r.ty(ty)),
         ECore::SyntaxLit(toks, scope) => ECore::SyntaxLit(toks.clone(), scope.clone()),
         ECore::StrLit(s) => ECore::StrLit(s.clone()),
-        ECore::Quote { template, holes, body } => ECore::Quote {
+        ECore::Quote { template, holes, body, deferred } => ECore::Quote {
             template: {
                 let mut template = template.clone();
                 template.visit_types_mut(&mut |annotation| r.annotation(annotation));
@@ -1147,6 +1423,7 @@ fn remap_ecore(e: &ECore, r: &Remap) -> ECore {
             },
             holes: holes.iter().map(|h| remap_ecore(h, r)).collect(),
             body: Box::new(remap_ecore(body, r)),
+            deferred: *deferred,
         },
         ECore::DeclsQuote { template, holes, name_holes } => ECore::DeclsQuote {
             template: template.iter().map(|declaration| {
@@ -1204,14 +1481,14 @@ fn remap_ecore(e: &ECore, r: &Remap) -> ECore {
         },
         ECore::If(c, t, f) => ECore::If(
             Box::new(remap_ecore(c, r)),
-            CBranch {
+            CBranch(Box::new(crate::core::CBranchInner {
                 weight: t.weight,
                 body: Box::new(remap_ecore(&t.body, r)),
-            },
-            CBranch {
+            })),
+            CBranch(Box::new(crate::core::CBranchInner {
                 weight: f.weight,
                 body: Box::new(remap_ecore(&f.body, r)),
-            },
+            })),
         ),
         ECore::Demand(d, t) => ECore::Demand(Box::new(remap_ecore(d, r)), r.ty(t)),
         ECore::LazyAlloc => ECore::LazyAlloc,
@@ -1268,6 +1545,7 @@ struct CopyDeferred {
     joins: HashMap<crate::core::JoinId, crate::core::JoinId>,
 }
 
+#[crate::grows_stack]
 fn def_parts(e: &ECore, parts: &mut CopyParts) {
     match e {
         ECore::Int(_) | ECore::Wide(_) | ECore::ConstBig { .. } | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_)
@@ -1277,7 +1555,10 @@ fn def_parts(e: &ECore, parts: &mut CopyParts) {
         ECore::Hole(want) => { parts.wants.insert(*want); }
         ECore::IdxPending(index) => { parts.indices.insert(*index); }
         ECore::Global(g, _) => parts.units.push(g.clone()),
-        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } => def_parts(body, parts),
+        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+            def_parts(body, parts)
+        }
+        ECore::AbortCleanup { body, .. } => def_parts(body, parts),
         ECore::Quote { holes, body, .. } => {
             for h in holes {
                 def_parts(h, parts);
@@ -1357,9 +1638,13 @@ fn def_parts(e: &ECore, parts: &mut CopyParts) {
 }
 
 /// Replace deferred literal nodes by their resolved constants.
+#[crate::grows_stack]
 fn resolve_lit_words(e: &mut ECore, lits: &[ECore]) {
     match e {
-        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } => resolve_lit_words(body, lits),
+        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+            resolve_lit_words(body, lits)
+        }
+        ECore::AbortCleanup { body, .. } => resolve_lit_words(body, lits),
         ECore::Lit(i) => *e = lits[*i].clone(),
         ECore::Int(_) | ECore::Wide(_) | ECore::ConstBig { .. } | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_) | ECore::Bool(_) | ECore::Unit | ECore::Var(_)
         | ECore::Global(..)
@@ -1432,9 +1717,13 @@ fn resolve_lit_words(e: &mut ECore, lits: &[ECore]) {
 
 /// Replace resolved implicit index arguments (parallel to
 /// [`resolve_lit_words`]).
+#[crate::grows_stack]
 fn resolve_idx_words(e: &mut ECore, vals: &[ECore]) {
     match e {
-        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } => resolve_idx_words(body, vals),
+        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+            resolve_idx_words(body, vals)
+        }
+        ECore::AbortCleanup { body, .. } => resolve_idx_words(body, vals),
         ECore::IdxPending(i) => *e = vals[*i].clone(),
         ECore::Int(_) | ECore::Wide(_)
         | ECore::ConstBig { .. } | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_)
@@ -1525,6 +1814,7 @@ fn resolve_idx_words(e: &mut ECore, vals: &[ECore]) {
 /// immutable `String` value (the `string_ctor` representation) reifies
 /// to the shared constant: its content is its identity, so a computed
 /// string folds to the same constant form a literal takes.
+#[crate::grows_stack]
 fn reify_value(v: &crate::core::Value, string_ctor: &str) -> Option<ECore> {
     use crate::core::Value;
     Some(match v {
@@ -1544,7 +1834,7 @@ fn reify_value(v: &crate::core::Value, string_ctor: &str) -> Option<ECore> {
             if ctor == string_ctor {
                 return match fields.as_slice() {
                     [Value::Bytes(b)] => Some(ECore::ConstString {
-                        ctor: GlobalId(ctor.clone()),
+                        ctor: GlobalId::from_interned(ctor.clone().into()),
                         bytes: b.borrow().clone(),
                     }),
                     _ => None,
@@ -1552,7 +1842,7 @@ fn reify_value(v: &crate::core::Value, string_ctor: &str) -> Option<ECore> {
             }
             // A compile-time value carries no types: its constructor's
             // instantiation is unrecorded.
-            let mut core = ECore::Ctor(GlobalId(ctor.clone()), Vec::new());
+            let mut core = ECore::Ctor(GlobalId::from_interned(ctor.clone().into()), Vec::new());
             for f in fields {
                 core = app_spine(core, vec![reify_value(f, string_ctor)?]);
             }
@@ -1566,6 +1856,7 @@ fn reify_value(v: &crate::core::Value, string_ctor: &str) -> Option<ECore> {
 /// (foreign code, lazy and fixpoint machinery, the fault path, quotation
 /// machinery, compile-time-only values, or an unresolved placeholder): a
 /// collection literal around one keeps its runtime class call.
+#[crate::grows_stack]
 fn fold_blocked(e: &ECore) -> bool {
     match e {
         ECore::Int(_) | ECore::Wide(_)
@@ -1596,8 +1887,11 @@ fn fold_blocked(e: &ECore) -> bool {
         | ECore::DeclsQuote { .. }
         | ECore::HandleEvidence { .. }
         | ECore::Perform { .. }
-        | ECore::EffCheck(..) => true,
-        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } => fold_blocked(body),
+        | ECore::EffCheck(..)
+        | ECore::AbortCleanup { .. } => true,
+        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+            fold_blocked(body)
+        }
         ECore::DictProj(d, ..) | ECore::Proj(d, ..) => fold_blocked(d),
         ECore::InstDict(_, args, _, _) | ECore::MkClos { env: args, .. } => {
             args.iter().any(fold_blocked)
@@ -1651,6 +1945,7 @@ pub(crate) struct LowerCx<'a> {
 }
 
 impl<'a> LowerCx<'a> {
+    #[crate::grows_stack]
     pub(crate) fn new(ck: &'a Checker, tparams: &'a [String], own: &'a HashSet<GlobalId>) -> Self {
         LowerCx {
             ck,
@@ -1694,7 +1989,7 @@ impl<'a> LowerCx<'a> {
 
     /// A context for code that only runs at compile time (a fold, a
     /// probe): its classes are never read.
-    pub(crate) fn compile_time(ck: &'a Checker, tparams: &'a [String], own: &'a HashSet<GlobalId>) -> Self {
+    fn compile_time(ck: &'a Checker, tparams: &'a [String], own: &'a HashSet<GlobalId>) -> Self {
         LowerCx { runtime: false, ..LowerCx::new(ck, tparams, own) }
     }
 
@@ -1706,6 +2001,7 @@ impl<'a> LowerCx<'a> {
 
     /// What lowering refused (compiler bugs, and representation
     /// conflicts it cannot compile), as one error.
+    #[crate::grows_stack]
     pub(crate) fn finish(&self) -> Result<()> {
         let bugs = self.bugs.borrow();
         match bugs.first() {
@@ -1728,7 +2024,7 @@ impl<'a> LowerCx<'a> {
     }
 
     fn unit_name(&self) -> String {
-        self.unit.as_ref().map_or_else(|| "a closed expression".to_string(), |u| u.0.clone())
+        self.unit.as_ref().map_or_else(|| "a closed expression".to_string(), |u| u.to_string())
     }
 
     /// The class of a type at lowering. A metavariable still unbound here
@@ -1738,6 +2034,7 @@ impl<'a> LowerCx<'a> {
     /// each use runs its own copy of the definition, typed at that use's
     /// instantiation ([`Checker::gen_copy`]), and the definition itself is
     /// never run at them.
+    #[crate::grows_stack]
     fn class(&self, ty: &Ty) -> crate::repr::Class {
         use crate::repr::Class;
         let z = self.ck.uni.zonk(ty);
@@ -1764,6 +2061,20 @@ impl<'a> LowerCx<'a> {
 
     fn classes(&self, tys: &[Ty]) -> Vec<crate::repr::Class> {
         tys.iter().map(|t| self.class(t)).collect()
+    }
+
+    /// A constructor's class vector at the type arguments `tys`: their
+    /// classes, then the class of each of its data type's family slots
+    /// ([`Checker::ctor_family_slots`]) reduced at `tys`.
+    fn ctor_classes(&self, g: &GlobalId, tys: &[Ty]) -> Vec<crate::repr::Class> {
+        let mut classes = self.classes(tys);
+        if let Some((params, slots)) = self.ck.ctor_family_slots(g) {
+            if params.len() == tys.len() {
+                let map: HashMap<String, Ty> = params.into_iter().zip(tys.iter().cloned()).collect();
+                classes.extend(slots.iter().map(|s| self.class(&Checker::subst_ty(s, &map))));
+            }
+        }
+        classes
     }
 
     /// A binder's recorded class, if the checker recorded its type or
@@ -1804,12 +2115,14 @@ impl<'a> LowerCx<'a> {
     /// the elaboration introduced without one (match compilation's
     /// scrutinee temporaries, desugaring's intermediates), the class of
     /// the word it is bound to.
+    #[crate::grows_stack]
     fn let_class(&self, l: LocalId, v: &ECore) -> crate::repr::Class {
         self.known(l).or_else(|| self.expr_class(v)).unwrap_or_else(|| self.missing(l))
     }
 
     /// The class of an elaborated expression's word, where its shape
     /// shows it.
+    #[crate::grows_stack]
     fn expr_class(&self, e: &ECore) -> Option<crate::repr::Class> {
         use crate::repr::Class;
         match e {
@@ -1818,7 +2131,9 @@ impl<'a> LowerCx<'a> {
                 ECore::Var(y) if y == x => Some(self.let_class(*x, v)),
                 _ => self.expr_class(b),
             },
-            ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } => self.expr_class(body),
+            ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+                self.expr_class(body)
+            }
             ECore::Join { rest, .. } => self.expr_class(rest),
             // A jump produces no word here: its destination supplies the
             // surrounding result class, just as in verified Core.
@@ -1850,7 +2165,7 @@ impl<'a> LowerCx<'a> {
             ECore::Int(_) | ECore::Wide(_) | ECore::Bool(_) | ECore::Unit | ECore::ConstSym(_) | ECore::LazyInit(..)
             | ECore::RefSet(..) | ECore::BoxClear(..) => Some(Class::Raw),
             ECore::App(f, args) => match &**f {
-                ECore::Global(id, _) if id.0.starts_with("$poly_niche_scrut$") && args.len() == 1 => {
+                ECore::Global(id, _) if id.as_str().starts_with("$poly_niche_scrut$") && args.len() == 1 => {
                     self.expr_class(&args[0])
                 }
                 ECore::Ctor(id, tys) => {
@@ -1888,7 +2203,7 @@ impl<'a> LowerCx<'a> {
                     }
                     // Fallback for forward / mutually-recursive functions not yet in `self.ck.fns`:
                     // inspect the declared value scheme's return type after peeling `args.len()` arrows.
-                    if let Some((mod_name, val_name)) = id.0.rsplit_once('.') {
+                    if let Some((mod_name, val_name)) = id.parts() {
                         if let Some(vs) = self.ck.values.get(val_name) {
                             if let Some(v) = vs.iter().find(|v| v.module == mod_name) {
                                 let mut t = v.scheme.ty.clone();
@@ -1943,9 +2258,9 @@ impl<'a> LowerCx<'a> {
 }
 
 /// Whether an effect row can perform a user algebraic effect (which may abort
-/// and cooperatively bubble up the call stack). Pure rows (`->{}`) and rows
-/// containing only non-handler builtin effects (`IO`, `Mut`, `Async`, `Cancel`,
-/// `Eval`, `Diverge`, `Blocking`, `STM`, `MVar`, `Foreign`) never yield and pay
+/// and cooperatively bubble up the call stack). Pure rows (`[]`) and rows
+/// containing only non-handler builtin effects (`IO`, `Fs`, `Net`, `Clock`, `Mut`, `State`,
+/// `Async`, `Cancel`, `Eval`, `Blocking`, `STM`, `MVar`, `Foreign`) never yield and pay
 /// zero cooperative-bubbling overhead.
 pub(crate) fn row_can_yield(row: &EffRow) -> bool {
     if !matches!(row.tail, RowTail::Closed) {
@@ -1954,7 +2269,7 @@ pub(crate) fn row_can_yield(row: &EffRow) -> bool {
     row.labels.iter().any(|l| {
         !matches!(
             l.head.as_str(),
-            "IO" | "Mut" | "Async" | "Cancel" | "Eval" | "Diverge" | "Blocking" | "STM" | "MVar" | "Channel" | "Foreign" | "Global" | "ThreadAffine" | "Fail" | "Reentrant"
+            "IO" | "Fs" | "Net" | "Clock" | "Mut" | "State" | "Async" | "Cancel" | "Eval" | "Blocking" | "STM" | "MVar" | "Channel" | "Foreign" | "Global" | "ThreadAffine" | "Fail" | "Reentrant"
         )
     })
 }
@@ -1962,10 +2277,13 @@ pub(crate) fn row_can_yield(row: &EffRow) -> bool {
 /// Whether `e` contains any evidence-passing effect node (`HandleEvidence`,
 /// `Perform`, `EffCheck`) within the current function frame (not crossing into
 /// a nested lambda/closure/quote).
+#[crate::grows_stack]
 fn ecore_has_ev(e: &ECore) -> bool {
     match e {
         ECore::HandleEvidence { .. } | ECore::Perform { .. } | ECore::EffCheck(..) => true,
-        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } => ecore_has_ev(body),
+        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+            ecore_has_ev(body)
+        }
         ECore::DictProj(d, ..) | ECore::Proj(d, ..) | ECore::Demand(d, _)
         | ECore::BoxGet(d, _) | ECore::BoxClear(d, _) => ecore_has_ev(d),
         ECore::LazyInit(_, v) | ECore::BoxInit(_, v, _) | ECore::RefSet(_, v, _) => ecore_has_ev(v),
@@ -1976,14 +2294,17 @@ fn ecore_has_ev(e: &ECore) -> bool {
         ECore::Jump { args, .. } => args.iter().any(ecore_has_ev),
         ECore::If(c, t, f) => ecore_has_ev(c) || ecore_has_ev(&t.body) || ecore_has_ev(&f.body),
         ECore::Case { scrut, alts } => ecore_has_ev(scrut) || alts.iter().any(|a| ecore_has_ev(&a.body)),
-        ECore::Quote { holes, .. } | ECore::DeclsQuote { holes, .. } => holes.iter().any(ecore_has_ev),
+        ECore::Quote { holes, body, .. } => holes.iter().any(ecore_has_ev) || ecore_has_ev(body),
+        ECore::DeclsQuote { holes, .. } => holes.iter().any(ecore_has_ev),
+        ECore::AbortCleanup { body, .. } => ecore_has_ev(body),
         _ => false,
     }
 }
 
 /// Whether `e` (or a transitive call to `poly_defs`) contains a type-parameterized
 /// effect label mentioning one of `tparams`.
-fn ecore_uses_poly_ev(e: &ECore, tparams: &[String], poly_defs: &HashMap<GlobalId, EvPolyDef>, uni: &Unifier) -> bool {
+#[crate::grows_stack]
+fn ecore_uses_poly_ev(e: &ECore, tparams: &[String], poly_defs: &HashMap<GlobalId, Arc<EvPolyDef>>, uni: &Unifier) -> bool {
     let label_poly = |l: &EffLabel| {
         l.ty_arg.as_ref().is_some_and(|t| tparams.iter().any(|p| uni.zonk(t).mentions_param(p)))
     };
@@ -2001,8 +2322,10 @@ fn ecore_uses_poly_ev(e: &ECore, tparams: &[String], poly_defs: &HashMap<GlobalI
                 && tys.iter().any(|t| tparams.iter().any(|p| uni.zonk(t).mentions_param(p)))
         }
         ECore::EffCheck(inner, _)
+        | ECore::AbortCleanup { body: inner, .. }
         | ECore::LitFold { body: inner, .. }
-        | ECore::WithRepr { body: inner, .. } => {
+        | ECore::WithRepr { body: inner, .. }
+        | ECore::At(_, inner) => {
             ecore_uses_poly_ev(inner, tparams, poly_defs, uni)
         }
         ECore::DictProj(d, ..) | ECore::Proj(d, ..) | ECore::Demand(d, _)
@@ -2036,6 +2359,13 @@ fn ecore_uses_poly_ev(e: &ECore, tparams: &[String], poly_defs: &HashMap<GlobalI
         ECore::Lam { body, .. } | ECore::PolyIntro { body, .. } => {
             ecore_uses_poly_ev(body, tparams, poly_defs, uni)
         }
+        ECore::Quote { holes, body, .. } => {
+            holes.iter().any(|h| ecore_uses_poly_ev(h, tparams, poly_defs, uni))
+                || ecore_uses_poly_ev(body, tparams, poly_defs, uni)
+        }
+        ECore::DeclsQuote { holes, .. } => {
+            holes.iter().any(|h| ecore_uses_poly_ev(h, tparams, poly_defs, uni))
+        }
         _ => false,
     }
 }
@@ -2051,17 +2381,18 @@ fn effect_decl_is_type_param(eff: &ast::EffectDecl) -> bool {
     if let Some(Some(kind)) = eff.param_kinds.first() {
         return kind == "Type";
     }
+    #[crate::grows_stack]
     fn mentions_var_as_type(ty: &ast::Type, name: &str) -> bool {
         match ty {
             ast::Type::Var(n, _) => n.text == name,
             ast::Type::App(f, a, _) | ast::Type::IndexAnnotated(f, a, _) => {
                 mentions_var_as_type(f, name) || mentions_var_as_type(a, name)
             }
-            ast::Type::AppRow(f, _, _) => mentions_var_as_type(f, name),
             ast::Type::Fun { arg, res, .. } => {
                 mentions_var_as_type(arg, name) || mentions_var_as_type(res, name)
             }
-            ast::Type::DepFun(_, arg, _, _, res, _) | ast::Type::Sigma(_, arg, res, _) => {
+            ast::Type::Comp(_, res, _) => mentions_var_as_type(res, name),
+            ast::Type::DepFun(_, arg, _, res, _) | ast::Type::Sigma(_, arg, res, _) => {
                 mentions_var_as_type(arg, name) || mentions_var_as_type(res, name)
             }
             ast::Type::Tuple(items, _) => items.iter().any(|t| mentions_var_as_type(t, name)),
@@ -2072,7 +2403,7 @@ fn effect_decl_is_type_param(eff: &ast::EffectDecl) -> bool {
                     mentions_var_as_type(body, name)
                 }
             }
-            ast::Type::Using(obligs, body, _) => {
+            ast::Type::Constraint(obligs, body, _) => {
                 obligs.iter().any(|o| match o {
                     ast::Oblig::Class(c) => c.args.iter().any(|a| mentions_var_as_type(a, name)),
                     _ => false,
@@ -2085,6 +2416,7 @@ fn effect_decl_is_type_param(eff: &ast::EffectDecl) -> bool {
     eff.ops.iter().any(|(_, ty)| mentions_var_as_type(ty, &param.text))
 }
 
+#[crate::grows_stack]
 fn subst_ev_ecore(
     e: &ECore,
     map: &HashMap<String, Ty>,
@@ -2141,6 +2473,7 @@ fn subst_ev_ecore(
             body: Box::new(go(body)),
             result_ty: st(result_ty),
         },
+        ECore::At(sp, body) => ECore::At(*sp, Box::new(go(body))),
         ECore::DictProj(d, i, site, ty) => ECore::DictProj(
             Box::new(go(d)),
             *i,
@@ -2153,8 +2486,9 @@ fn subst_ev_ecore(
             st(ty),
             before.iter().map(st).collect(),
         ),
+        // A generalisation site's anonymous instance follows its unit.
         ECore::InstDict(g, args, tys, ex) => ECore::InstDict(
-            g.clone(),
+            rename_units.get(g).cloned().unwrap_or_else(|| g.clone()),
             args.iter().map(go).collect(),
             tys.iter().map(st).collect(),
             *ex,
@@ -2176,8 +2510,8 @@ fn subst_ev_ecore(
         ECore::Jump { id, args } => ECore::Jump { id: *id, args: args.iter().map(go).collect() },
         ECore::If(c, t, f) => ECore::If(
             Box::new(go(c)),
-            CBranch { weight: t.weight, body: Box::new(go(&t.body)) },
-            CBranch { weight: f.weight, body: Box::new(go(&f.body)) },
+            CBranch(Box::new(crate::core::CBranchInner { weight: t.weight, body: Box::new(go(&t.body)) })),
+            CBranch(Box::new(crate::core::CBranchInner { weight: f.weight, body: Box::new(go(&f.body)) })),
         ),
         ECore::Case { scrut, alts } => ECore::Case {
             scrut: Box::new(go(scrut)),
@@ -2192,10 +2526,11 @@ fn subst_ev_ecore(
         ECore::RefSet(l, v, ty) => ECore::RefSet(*l, Box::new(go(v)), st(ty)),
         ECore::BoxGet(v, ty) => ECore::BoxGet(Box::new(go(v)), st(ty)),
         ECore::BoxClear(v, ty) => ECore::BoxClear(Box::new(go(v)), st(ty)),
-        ECore::Quote { template, holes, body } => ECore::Quote {
+        ECore::Quote { template, holes, body, deferred } => ECore::Quote {
             template: template.clone(),
             holes: holes.iter().map(go).collect(),
             body: Box::new(go(body)),
+            deferred: *deferred,
         },
         ECore::DeclsQuote { template, holes, name_holes } => ECore::DeclsQuote {
             template: template.clone(),
@@ -2206,6 +2541,340 @@ fn subst_ev_ecore(
     }
 }
 
+#[crate::grows_stack]
+fn collect_ecore_locals(e: &ECore, out: &mut HashSet<LocalId>) {
+    match e {
+        ECore::Var(l) => { out.insert(*l); }
+        ECore::Let(l, v, b) => {
+            out.insert(*l);
+            collect_ecore_locals(v, out);
+            collect_ecore_locals(b, out);
+        }
+        ECore::Lam { params, body } => {
+            out.extend(params.iter().copied());
+            collect_ecore_locals(body, out);
+        }
+        ECore::PolyIntro { body, .. } => collect_ecore_locals(body, out),
+        ECore::Join { params, body, rest, .. } => {
+            out.extend(params.iter().map(|(l, _)| *l));
+            collect_ecore_locals(body, out);
+            collect_ecore_locals(rest, out);
+        }
+        ECore::Jump { args, .. } => {
+            for a in args { collect_ecore_locals(a, out); }
+        }
+        ECore::LazyInit(l, v) | ECore::BoxInit(l, v, _) | ECore::RefSet(l, v, _) => {
+            out.insert(*l);
+            collect_ecore_locals(v, out);
+        }
+        ECore::DictProj(d, ..) | ECore::Proj(d, ..) | ECore::Demand(d, _)
+        | ECore::BoxGet(d, _) | ECore::BoxClear(d, _) | ECore::EffCheck(d, _)
+        | ECore::LitFold { body: d, .. }
+        | ECore::WithRepr { body: d, .. }
+        | ECore::At(_, d) => collect_ecore_locals(d, out),
+        ECore::InstDict(_, args, _, _) | ECore::MkClos { env: args, .. } | ECore::Perform { args, .. } => {
+            for a in args { collect_ecore_locals(a, out); }
+        }
+        ECore::App(f, args) => {
+            collect_ecore_locals(f, out);
+            for a in args { collect_ecore_locals(a, out); }
+        }
+        ECore::HandleEvidence { handler, body, .. } => {
+            collect_ecore_locals(handler, out);
+            collect_ecore_locals(body, out);
+        }
+        ECore::If(c, t, f) => {
+            collect_ecore_locals(c, out);
+            collect_ecore_locals(&t.body, out);
+            collect_ecore_locals(&f.body, out);
+        }
+        ECore::Case { scrut, alts } => {
+            collect_ecore_locals(scrut, out);
+            for a in alts {
+                match &a.pat {
+                    CPat::Var(l, _) => { out.insert(*l); }
+                    CPat::Con { fields, .. } => { out.extend(fields.iter().copied()); }
+                    CPat::Wild => {}
+                }
+                collect_ecore_locals(&a.body, out);
+            }
+        }
+        ECore::Quote { holes, body, .. } => {
+            for h in holes { collect_ecore_locals(h, out); }
+            collect_ecore_locals(body, out);
+        }
+        ECore::DeclsQuote { holes, .. } => {
+            for h in holes { collect_ecore_locals(h, out); }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `t` names no type parameter or metavariable: the types a
+/// family-layout dependent definition is specialized at.
+#[crate::grows_stack]
+pub(crate) fn ty_is_closed(t: &Ty) -> bool {
+    match t {
+        Ty::Param(_) | Ty::Meta(_) => false,
+        _ => {
+            let mut closed = true;
+            t.visit_shallow(&mut |s| closed &= ty_is_closed(s));
+            closed
+        }
+    }
+}
+
+/// A node or an embedded type that [`ecore_walk`] meets.
+pub(crate) enum ESeen<'a> {
+    Node(&'a ECore),
+    Type(&'a Ty),
+}
+
+/// Every node of `e` and every type embedded in one, outermost first: the
+/// types [`zonk_ecore`] resolves.
+#[crate::grows_stack]
+pub(crate) fn ecore_walk<'a>(e: &'a ECore, seen: &mut dyn FnMut(ESeen<'a>)) {
+    seen(ESeen::Node(e));
+    let ty = |t: &'a Ty, seen: &mut dyn FnMut(ESeen<'a>)| seen(ESeen::Type(t));
+    match e {
+        ECore::Global(_, tys) | ECore::Ctor(_, tys) => {
+            for t in tys { ty(t, seen); }
+        }
+        ECore::MkClos { env, .. } => {
+            for a in env { ecore_walk(a, seen); }
+        }
+        ECore::HandleEvidence { label, dispatch_slots, handler, body, body_ty, out_ty, .. } => {
+            if let Some(t) = label.ty_arg.as_deref() { ty(t, seen); }
+            for (_, tys, _) in dispatch_slots {
+                for t in tys { ty(t, seen); }
+            }
+            ecore_walk(handler, seen);
+            ecore_walk(body, seen);
+            ty(body_ty, seen);
+            ty(out_ty, seen);
+        }
+        ECore::Perform { label, args, arg_tys, ret_ty, .. } => {
+            if let Some(t) = label.ty_arg.as_deref() { ty(t, seen); }
+            for a in args { ecore_walk(a, seen); }
+            for t in arg_tys { ty(t, seen); }
+            ty(ret_ty, seen);
+        }
+        ECore::EffCheck(inner, t) | ECore::Demand(inner, t) | ECore::BoxGet(inner, t) | ECore::BoxClear(inner, t) => {
+            ecore_walk(inner, seen);
+            ty(t, seen);
+        }
+        ECore::LitFold { body, .. } | ECore::At(_, body) => ecore_walk(body, seen),
+        ECore::WithRepr { body, result_ty, .. } => {
+            ecore_walk(body, seen);
+            ty(result_ty, seen);
+        }
+        ECore::DictProj(d, _, site, t) => {
+            ecore_walk(d, seen);
+            if let Some((_, own)) = site {
+                for o in own { ty(o, seen); }
+            }
+            ty(t, seen);
+        }
+        ECore::Proj(d, _, t, before) => {
+            ecore_walk(d, seen);
+            ty(t, seen);
+            for b in before { ty(b, seen); }
+        }
+        ECore::InstDict(_, args, tys, _) => {
+            for a in args { ecore_walk(a, seen); }
+            for t in tys { ty(t, seen); }
+        }
+        ECore::App(f, args) => {
+            ecore_walk(f, seen);
+            for a in args { ecore_walk(a, seen); }
+        }
+        ECore::Lam { body, .. } => ecore_walk(body, seen),
+        ECore::PolyIntro { body, ty: t, .. } => {
+            ecore_walk(body, seen);
+            ty(t, seen);
+        }
+        ECore::Let(_, v, b) => {
+            ecore_walk(v, seen);
+            ecore_walk(b, seen);
+        }
+        ECore::Join { params, body, rest, .. } => {
+            for (_, t) in params { ty(t, seen); }
+            ecore_walk(body, seen);
+            ecore_walk(rest, seen);
+        }
+        ECore::Jump { args, .. } => {
+            for a in args { ecore_walk(a, seen); }
+        }
+        ECore::If(c, t, f) => {
+            ecore_walk(c, seen);
+            ecore_walk(&t.body, seen);
+            ecore_walk(&f.body, seen);
+        }
+        ECore::Case { scrut, alts } => {
+            ecore_walk(scrut, seen);
+            for a in alts { ecore_walk(&a.body, seen); }
+        }
+        ECore::LazyInit(_, v) => ecore_walk(v, seen),
+        ECore::BoxInit(_, v, t) | ECore::RefSet(_, v, t) => {
+            ecore_walk(v, seen);
+            ty(t, seen);
+        }
+        ECore::Quote { holes, body, .. } => {
+            for h in holes { ecore_walk(h, seen); }
+            ecore_walk(body, seen);
+        }
+        ECore::DeclsQuote { holes, .. } => {
+            for h in holes { ecore_walk(h, seen); }
+        }
+        _ => {}
+    }
+}
+
+/// The direct subterms of `e`: the nodes [`ecore_walk`] recurses into.
+pub(crate) fn ecore_each_child<'a>(e: &'a ECore, child: &mut dyn FnMut(&'a ECore)) {
+    match e {
+        ECore::MkClos { env, .. } => env.iter().for_each(|a| child(a)),
+        ECore::HandleEvidence { handler, body, .. } => {
+            child(handler);
+            child(body);
+        }
+        ECore::Perform { args, .. } | ECore::Jump { args, .. } => args.iter().for_each(|a| child(a)),
+        ECore::EffCheck(inner, _) | ECore::Demand(inner, _) | ECore::BoxGet(inner, _) | ECore::BoxClear(inner, _) => child(inner),
+        ECore::LitFold { body, .. } | ECore::At(_, body) | ECore::WithRepr { body, .. }
+            | ECore::Lam { body, .. } | ECore::PolyIntro { body, .. } => child(body),
+        ECore::DictProj(d, ..) | ECore::Proj(d, ..) => child(d),
+        ECore::InstDict(_, args, ..) => args.iter().for_each(|a| child(a)),
+        ECore::App(f, args) => {
+            child(f);
+            args.iter().for_each(|a| child(a));
+        }
+        ECore::Let(_, v, b) => {
+            child(v);
+            child(b);
+        }
+        ECore::Join { body, rest, .. } => {
+            child(body);
+            child(rest);
+        }
+        ECore::If(c, t, f) => {
+            child(c);
+            child(&t.body);
+            child(&f.body);
+        }
+        ECore::Case { scrut, alts } => {
+            child(scrut);
+            alts.iter().for_each(|a| child(&a.body));
+        }
+        ECore::LazyInit(_, v) | ECore::BoxInit(_, v, _) | ECore::RefSet(_, v, _) => child(v),
+        ECore::Quote { holes, body, .. } => {
+            holes.iter().for_each(|h| child(h));
+            child(body);
+        }
+        ECore::DeclsQuote { holes, .. } => holes.iter().for_each(|h| child(h)),
+        _ => {}
+    }
+}
+
+#[crate::grows_stack]
+fn zonk_ecore(e: &mut ECore, uni: &Unifier) {
+    match e {
+        ECore::Global(_, tys) | ECore::Ctor(_, tys) => {
+            for t in tys { *t = uni.zonk(t); }
+        }
+        ECore::MkClos { env, .. } => {
+            for a in env { zonk_ecore(a, uni); }
+        }
+        ECore::HandleEvidence { label, dispatch_slots, handler, body, body_ty, out_ty, .. } => {
+            if let Some(t) = label.ty_arg.as_mut() { **t = uni.zonk(t); }
+            for (_, tys, _) in dispatch_slots {
+                for t in tys { *t = uni.zonk(t); }
+            }
+            zonk_ecore(handler, uni);
+            zonk_ecore(body, uni);
+            *body_ty = uni.zonk(body_ty);
+            *out_ty = uni.zonk(out_ty);
+        }
+        ECore::Perform { label, args, arg_tys, ret_ty, .. } => {
+            if let Some(t) = label.ty_arg.as_mut() { **t = uni.zonk(t); }
+            for a in args { zonk_ecore(a, uni); }
+            for t in arg_tys { *t = uni.zonk(t); }
+            *ret_ty = uni.zonk(ret_ty);
+        }
+        ECore::EffCheck(inner, ty)
+        | ECore::Demand(inner, ty)
+        | ECore::BoxGet(inner, ty)
+        | ECore::BoxClear(inner, ty) => {
+            zonk_ecore(inner, uni);
+            *ty = uni.zonk(ty);
+        }
+        ECore::LitFold { body, .. } | ECore::At(_, body) => zonk_ecore(body, uni),
+        ECore::WithRepr { body, result_ty, .. } => {
+            zonk_ecore(body, uni);
+            *result_ty = uni.zonk(result_ty);
+        }
+        ECore::DictProj(d, _, site, ty) => {
+            zonk_ecore(d, uni);
+            if let Some((_, own)) = site {
+                for t in own { *t = uni.zonk(t); }
+            }
+            *ty = uni.zonk(ty);
+        }
+        ECore::Proj(d, _, ty, before) => {
+            zonk_ecore(d, uni);
+            *ty = uni.zonk(ty);
+            for t in before { *t = uni.zonk(t); }
+        }
+        ECore::InstDict(_, args, tys, _) => {
+            for a in args { zonk_ecore(a, uni); }
+            for t in tys { *t = uni.zonk(t); }
+        }
+        ECore::App(f, args) => {
+            zonk_ecore(f, uni);
+            for a in args { zonk_ecore(a, uni); }
+        }
+        ECore::Lam { body, .. } => zonk_ecore(body, uni),
+        ECore::PolyIntro { body, ty, .. } => {
+            zonk_ecore(body, uni);
+            *ty = uni.zonk(ty);
+        }
+        ECore::Let(_, v, b) => {
+            zonk_ecore(v, uni);
+            zonk_ecore(b, uni);
+        }
+        ECore::Join { params, body, rest, .. } => {
+            for (_, ty) in params { *ty = uni.zonk(ty); }
+            zonk_ecore(body, uni);
+            zonk_ecore(rest, uni);
+        }
+        ECore::Jump { args, .. } => {
+            for a in args { zonk_ecore(a, uni); }
+        }
+        ECore::If(c, t, f) => {
+            zonk_ecore(c, uni);
+            zonk_ecore(&mut t.body, uni);
+            zonk_ecore(&mut f.body, uni);
+        }
+        ECore::Case { scrut, alts } => {
+            zonk_ecore(scrut, uni);
+            for a in alts { zonk_ecore(&mut a.body, uni); }
+        }
+        ECore::LazyInit(_, t) => zonk_ecore(t, uni),
+        ECore::BoxInit(_, v, ty) | ECore::RefSet(_, v, ty) => {
+            zonk_ecore(v, uni);
+            *ty = uni.zonk(ty);
+        }
+        ECore::Quote { holes, body, .. } => {
+            for h in holes { zonk_ecore(h, uni); }
+            zonk_ecore(body, uni);
+        }
+        ECore::DeclsQuote { holes, .. } => {
+            for h in holes { zonk_ecore(h, uni); }
+        }
+        _ => {}
+    }
+}
+
+#[crate::grows_stack]
 fn max_local_in_ecore(e: &ECore, acc: &mut usize) {
     fn note(l: LocalId, acc: &mut usize) {
         if l.0 >= *acc {
@@ -2234,7 +2903,8 @@ fn max_local_in_ecore(e: &ECore, acc: &mut usize) {
         ECore::DictProj(d, ..) | ECore::Proj(d, ..) | ECore::Demand(d, _)
         | ECore::BoxGet(d, _) | ECore::BoxClear(d, _) | ECore::EffCheck(d, _)
         | ECore::LitFold { body: d, .. }
-        | ECore::WithRepr { body: d, .. } => max_local_in_ecore(d, acc),
+        | ECore::WithRepr { body: d, .. }
+        | ECore::At(_, d) => max_local_in_ecore(d, acc),
         ECore::InstDict(_, args, _, _) | ECore::MkClos { env: args, .. } | ECore::Perform { args, .. } => {
             for a in args { max_local_in_ecore(a, acc); }
         }
@@ -2296,6 +2966,7 @@ pub(crate) struct PackedField {
 
 /// Per-constructor lowering plan inside a niche-fused sum or bit-packed product.
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub(crate) enum NicheCtorPlan {
     Nullary { sentinel: i64 },
     Payload {
@@ -2339,6 +3010,33 @@ pub(crate) struct NichePlan {
     pub(crate) by_tag: Vec<(usize, String, NicheCtorPlan)>,
     pub(crate) nullary_sentinels: Vec<i64>,
     pub(crate) occupied: NicheDomain,
+}
+
+impl NichePlan {
+    /// Storage in POD aggregates only. The standalone calling convention
+    /// stays a word. Include every sentinel in the occupied range.
+    fn pod_scalar(&self) -> Option<crate::core::ValueLayout> {
+        if self.carrier != Class::Raw { return None; }
+        let (size, signed) = match self.occupied {
+            NicheDomain::UnsignedRange { hi, .. } => {
+                let size = if hi <= 255 { 1 } else if hi <= 65535 { 2 }
+                    else if hi <= u32::MAX as u128 { 4 } else { 8 };
+                (size, false)
+            }
+            NicheDomain::SignedRange { lo, hi, .. } => {
+                let size = if i8::try_from(lo).is_ok() && i8::try_from(hi).is_ok() { 1 }
+                    else if i16::try_from(lo).is_ok() && i16::try_from(hi).is_ok() { 2 }
+                    else if i32::try_from(lo).is_ok() && i32::try_from(hi).is_ok() { 4 }
+                    else { 8 };
+                (size, true)
+            }
+            _ => return None,
+        };
+        Some(crate::core::ValueLayout {
+            size, align: size,
+            kind: crate::core::ValueLayoutKind::Scalar { signed, is_ptr: false, is_float: false },
+        })
+    }
 }
 
 impl crate::repr::TypeReprs for Checker {
@@ -2653,6 +3351,7 @@ fn materialize_source_calls(captures: &HashMap<GlobalId, SourceCapture>,
     let owner = source.owner.as_ref().and_then(|owner| captures.get(owner)).unwrap_or(source);
     let calls = owner.primitive_calls.borrow();
     let Some(calls) = calls.as_ref() else { return };
+    #[crate::grows_stack]
     fn visit(expression: &mut crate::check::ECore, calls: &HashMap<LocalId, SourcePrimitiveCall>) {
         use crate::check::ECore as E;
         match expression {
@@ -2669,8 +3368,9 @@ fn materialize_source_calls(captures: &HashMap<GlobalId, SourceCapture>,
             | E::Jump { args: arguments, .. } | E::Perform { args: arguments, .. } => {
                 for argument in arguments { visit(argument, calls); }
             }
-            E::LitFold { body, .. } | E::WithRepr { body, .. } | E::Lam { body, .. } | E::PolyIntro { body, .. }
+            E::LitFold { body, .. } | E::WithRepr { body, .. } | E::At(_, body) | E::Lam { body, .. } | E::PolyIntro { body, .. }
             | E::DictProj(body, ..) | E::Proj(body, ..) | E::EffCheck(body, _)
+            | E::AbortCleanup { body, .. }
             | E::Demand(body, _) | E::LazyInit(_, body) | E::BoxInit(_, body, _)
             | E::RefSet(_, body, _) | E::BoxGet(body, _) | E::BoxClear(body, _) => visit(body, calls),
             E::Join { body, rest, .. } | E::HandleEvidence { handler: body, body: rest, .. } => {
@@ -2700,6 +3400,175 @@ fn materialize_source_calls(captures: &HashMap<GlobalId, SourceCapture>,
     }
     visit(expression, calls);
 }
+enum SpanTree {
+    Node(ast::Span, Vec<SpanTree>),
+    Transparent(ast::Span, Vec<SpanTree>),
+}
+
+impl SpanTree {
+    fn span(&self) -> ast::Span {
+        match self {
+            Self::Node(s, _) | Self::Transparent(s, _) => *s,
+        }
+    }
+    fn child(&self, idx: usize) -> Option<&SpanTree> {
+        match self {
+            Self::Node(_, ch) | Self::Transparent(_, ch) => ch.get(idx),
+        }
+    }
+}
+
+#[crate::grows_stack]
+fn build_span_tree(e: &ECore, cx: &LowerCx, cur_sp: ast::Span) -> SpanTree {
+    match e {
+        ECore::At(sp, inner) => build_span_tree(inner, cx, *sp),
+        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } => {
+            build_span_tree(body, cx, cur_sp)
+        }
+        ECore::App(f, args) => {
+            if let ECore::Ctor(g, _) = &**f {
+                if let Some((_, cplan)) = cx.ck.niche_ctors.get(g) {
+                    if args.len() == niche_ctor_arity(cplan) {
+                        return SpanTree::Node(
+                            cur_sp,
+                            args.iter().map(|a| build_span_tree(a, cx, cur_sp)).collect(),
+                        );
+                    }
+                }
+            }
+            let mut ch = Vec::with_capacity(args.len() + 1);
+            ch.push(build_span_tree(f, cx, cur_sp));
+            for a in args {
+                ch.push(build_span_tree(a, cx, cur_sp));
+            }
+            SpanTree::Node(cur_sp, ch)
+        }
+        ECore::Let(_, v, body) => SpanTree::Transparent(
+            cur_sp,
+            vec![
+                build_span_tree(v, cx, cur_sp),
+                build_span_tree(body, cx, cur_sp),
+            ],
+        ),
+        ECore::Join { body, rest, .. } => SpanTree::Transparent(
+            cur_sp,
+            vec![
+                build_span_tree(rest, cx, cur_sp),
+                build_span_tree(body, cx, cur_sp),
+            ],
+        ),
+        ECore::Jump { args, .. } | ECore::MkClos { env: args, .. } => SpanTree::Node(
+            cur_sp,
+            args.iter().map(|a| build_span_tree(a, cx, cur_sp)).collect(),
+        ),
+        ECore::If(c, t, f) => SpanTree::Node(
+            cur_sp,
+            vec![
+                build_span_tree(c, cx, cur_sp),
+                build_span_tree(&t.body, cx, cur_sp),
+                build_span_tree(&f.body, cx, cur_sp),
+            ],
+        ),
+        ECore::Case { scrut, alts } => {
+            let mut ch = Vec::with_capacity(alts.len() + 1);
+            ch.push(build_span_tree(scrut, cx, cur_sp));
+            for a in alts {
+                ch.push(build_span_tree(&a.body, cx, cur_sp));
+            }
+            SpanTree::Node(cur_sp, ch)
+        }
+        ECore::Proj(d, ..)
+        | ECore::BoxGet(d, _)
+        | ECore::Demand(d, _)
+        | ECore::RefSet(_, d, _)
+        | ECore::BoxInit(_, d, _)
+        | ECore::LazyInit(_, d) => SpanTree::Node(cur_sp, vec![build_span_tree(d, cx, cur_sp)]),
+        ECore::EffCheck(inner, _) => {
+            SpanTree::Transparent(cur_sp, vec![build_span_tree(inner, cx, cur_sp)])
+        }
+        _ => SpanTree::Node(cur_sp, Vec::new()),
+    }
+}
+
+#[crate::grows_stack]
+fn flatten_spans_for_core_facts(
+    c: &crate::core::Core,
+    st: Option<&SpanTree>,
+    fallback: ast::Span,
+    out: &mut Vec<ast::Span>,
+) {
+    use crate::core::Core;
+    let sp = st.map_or(fallback, SpanTree::span);
+    match c {
+        Core::Let(_, _, rhs, body) => {
+            flatten_spans_for_core_facts(rhs, st.and_then(|t| t.child(0)), sp, out);
+            flatten_spans_for_core_facts(body, st.and_then(|t| t.child(1)), sp, out);
+        }
+        Core::Dup(_, _, body) | Core::Drop(_, _, body) => {
+            flatten_spans_for_core_facts(body, st, sp, out);
+        }
+        Core::Release(rel) => {
+            flatten_spans_for_core_facts(&rel.body, st, sp, out);
+        }
+        Core::Join { body, rest, .. } => {
+            flatten_spans_for_core_facts(rest, st.and_then(|t| t.child(0)), sp, out);
+            flatten_spans_for_core_facts(body, st.and_then(|t| t.child(1)), sp, out);
+        }
+        Core::Jump { args, .. } => {
+            out.push(sp);
+            for (i, a) in args.iter().enumerate() {
+                flatten_spans_for_core_facts(a, st.and_then(|t| t.child(i)), sp, out);
+            }
+        }
+        Core::Reuse { args, .. } => {
+            out.push(sp);
+            for (i, a) in args.iter().enumerate() {
+                flatten_spans_for_core_facts(a, st.and_then(|t| t.child(i)), sp, out);
+            }
+        }
+        Core::Proj(base, _)
+        | Core::ClosureEnv { closure: base, .. }
+        | Core::BoxGet(base, _)
+        | Core::Demand(base, _)
+        | Core::RefSet(_, base, _)
+        | Core::BoxInit(_, base, _)
+        | Core::LazyInit(_, base) => {
+            out.push(sp);
+            flatten_spans_for_core_facts(base, st.and_then(|t| t.child(0)), sp, out);
+        }
+        Core::Lam { env, .. } => {
+            out.push(sp);
+            for (i, e) in env.iter().enumerate() {
+                flatten_spans_for_core_facts(e, st.and_then(|t| t.child(i)), sp, out);
+            }
+        }
+        Core::App(head, args) => {
+            out.push(sp);
+            flatten_spans_for_core_facts(head, st.and_then(|t| t.child(0)), sp, out);
+            for (i, a) in args.iter().enumerate() {
+                flatten_spans_for_core_facts(a, st.and_then(|t| t.child(i + 1)), sp, out);
+            }
+        }
+        Core::If(cond, t, f) => {
+            out.push(sp);
+            flatten_spans_for_core_facts(cond, st.and_then(|t| t.child(0)), sp, out);
+            flatten_spans_for_core_facts(&t.body, st.and_then(|t| t.child(1)), sp, out);
+            flatten_spans_for_core_facts(&f.body, st.and_then(|t| t.child(2)), sp, out);
+        }
+        Core::Case { scrut, alts } => {
+            out.push(sp);
+            flatten_spans_for_core_facts(scrut, st.and_then(|t| t.child(0)), sp, out);
+            for (i, a) in alts.iter().enumerate() {
+                flatten_spans_for_core_facts(&a.body, st.and_then(|t| t.child(i + 1)), sp, out);
+            }
+        }
+        _ => {
+            out.push(sp);
+        }
+    }
+}
+
+#[crate::grows_stack]
 fn finalize_fn(
     id: GlobalId,
     params: Vec<LocalId>,
@@ -2722,8 +3591,43 @@ fn finalize_fn(
     for (i, c) in param_classes.iter().enumerate() {
         cx.inferred.borrow_mut().insert(LocalId(i), *c);
     }
+    let span_tree = if cx.ck.step3_demand.any_core() {
+        let def_sp = cx
+            .ck
+            .core_fn_def_spans
+            .get(id.as_str())
+            .copied()
+            .unwrap_or_else(|| ast::Span::new(1, 1));
+        Some((def_sp, build_span_tree(&body, cx, def_sp)))
+    } else {
+        None
+    };
     let body = lower(&body, cx);
     cx.finish()?;
+    {
+        let mut tu = std::collections::BTreeSet::new();
+        for (new_l, orig_l) in &cx.orig {
+            if let Some(ty) = cx.ck.local_tys.get(orig_l) {
+                if cx.ck.is_unique_ty(ty) {
+                    if new_l.0 < params.len() && !meta.unique_params.contains(&new_l.0) {
+                        meta.unique_params.push(new_l.0);
+                    }
+                    tu.insert(new_l.0);
+                }
+            }
+        }
+        if !tu.is_empty() {
+            cx.ck.type_unique_locals_acc.borrow_mut().insert(id.to_string(), tu);
+        }
+    }
+    if let Some((def_sp, ref tree)) = span_tree {
+        let mut per_eid = Vec::new();
+        flatten_spans_for_core_facts(&body, Some(tree), def_sp, &mut per_eid);
+        cx.ck
+            .core_fn_spans
+            .borrow_mut()
+            .insert(id.to_string(), per_eid);
+    }
     let mut hints = hints;
     if has_ev && hints.inline != Some(crate::core::InlineHint::Never) {
         hints.inline = Some(crate::core::InlineHint::Never);
@@ -2750,6 +3654,65 @@ fn finalize_fn(
     Ok(definition)
 }
 
+/// Expose a saturated self call to ownership analysis and loop lowering.
+/// Only the bare propagation path is redundant. A handler, cleanup,
+/// attachment or other continuation must still run after the call.
+#[crate::grows_stack]
+pub(crate) fn expose_traced_self_calls(body: &mut crate::core::Core, unit: &GlobalId, arity: usize) {
+    use crate::core::{Core as C, EvOp};
+    fn tail_marker(result: LocalId, rest: &C) -> Option<(LocalId, C)> {
+        let C::Let(status, _, query, branch) = rest else { return None };
+        let C::App(head, _) = query.as_ref() else { return None };
+        if !matches!(head.as_ref(), C::Prim(PrimOp::Ev { op: EvOp::IsYielding, .. })) { return None; }
+        let C::If(cond, abort, ok) = branch.as_ref() else { return None };
+        let C::App(cmp, operands) = cond.as_ref() else { return None };
+        if !matches!(cmp.as_ref(), C::Prim(PrimOp::Cmp { op: crate::core::CmpOp::Ne, .. }))
+            || !matches!(operands.as_slice(), [C::Var(id), C::Int(0)] if id == status)
+            || !matches!(ok.body.as_ref(), C::Var(id) if *id == result)
+        {
+            return None;
+        }
+        let C::Let(marker, _, site, exit) = abort.body.as_ref() else { return None };
+        let C::App(push, location) = site.as_ref() else { return None };
+        if !matches!(exit.as_ref(), C::Bubble)
+            || !matches!(push.as_ref(), C::Prim(PrimOp::Ev { op: EvOp::TraceSite, .. }))
+        {
+            return None;
+        }
+        Some((*marker, ev_prim_call(EvOp::TraceTail, Class::Raw, location.clone())))
+    }
+
+    match body {
+        C::Let(result, _, call, rest) => {
+            let marker = match call.as_ref() {
+                C::App(head, args) if args.len() == arity && matches!(head.as_ref(), C::Global(g, _) if g == unit) =>
+                    tail_marker(*result, rest),
+                _ => None,
+            };
+            if let Some((marker, trip)) = marker {
+                let call = std::mem::replace(call, Box::new(C::Bubble));
+                *body = C::Let(marker, Class::Raw, Box::new(trip), call);
+            } else {
+                expose_traced_self_calls(rest, unit, arity);
+            }
+        }
+        C::If(_, yes, no) => {
+            expose_traced_self_calls(&mut yes.body, unit, arity);
+            expose_traced_self_calls(&mut no.body, unit, arity);
+        }
+        C::Case { alts, .. } => {
+            for alt in alts.iter_mut() {
+                expose_traced_self_calls(&mut alt.body, unit, arity);
+            }
+        }
+        C::Join { body, rest, .. } => {
+            expose_traced_self_calls(body, unit, arity);
+            expose_traced_self_calls(rest, unit, arity);
+        }
+        _ => {}
+    }
+}
+
 /// Lower an elaborated body to [`Core`], attaching the class of every
 /// binder and the class vector of every instantiation.
 fn lower(e: &ECore, cx: &LowerCx) -> crate::core::Core {
@@ -2766,6 +3729,7 @@ fn ev_prim_call(op: crate::core::EvOp, class: crate::repr::Class, args: Vec<crat
 }
 
 fn ev_yield_guard(
+    next_id: &mut usize,
     bubble: &crate::core::Core,
     rest: crate::core::Core,
 ) -> crate::core::Core {
@@ -2775,7 +3739,7 @@ fn ev_yield_guard(
             ev_prim_call(crate::core::EvOp::IsYielding, crate::repr::Class::Raw, vec![crate::core::Core::Int(0)]),
             crate::core::Core::Int(0),
         )),
-        CBranch::new(bubble.clone()),
+        CBranch::new(copy_exit(bubble, next_id)),
         CBranch::new(rest),
     )
 }
@@ -2788,6 +3752,7 @@ fn ev_cmp_i64(op: crate::core::CmpOp, a: crate::core::Core, b: crate::core::Core
 }
 
 /// Collect all free `LocalId` references in a lowered `Core` tree.
+#[crate::grows_stack]
 fn free_locals_core(e: &crate::core::Core, bound: &mut HashSet<LocalId>, out: &mut Vec<LocalId>) {
     use crate::core::Core as C;
     match e {
@@ -2805,12 +3770,17 @@ fn free_locals_core(e: &crate::core::Core, bound: &mut HashSet<LocalId>, out: &m
             }
             free_locals_core(v, bound, out);
         }
-        C::InstDict(_, args, _) | C::Lam { env: args, .. } | C::Jump { args, .. } | C::Reuse { args, .. } => {
+        C::InstDict(_, args, _) | C::Lam { env: args, .. } | C::Reuse { args, .. } => {
             if let C::Reuse { token, .. } = e {
                 if !bound.contains(token) {
                     out.push(*token);
                 }
             }
+            for a in args {
+                free_locals_core(a, bound, out);
+            }
+        }
+        C::Jump { args, .. } => {
             for a in args {
                 free_locals_core(a, bound, out);
             }
@@ -2878,7 +3848,8 @@ fn free_locals_core(e: &crate::core::Core, bound: &mut HashSet<LocalId>, out: &m
             }
             free_locals_core(b, bound, out);
         }
-        C::Release { block, moved, rest, token, body } => {
+        C::Release(rel) => {
+            let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
             if !bound.contains(block) {
                 out.push(*block);
             }
@@ -2913,7 +3884,22 @@ fn free_locals_core(e: &crate::core::Core, bound: &mut HashSet<LocalId>, out: &m
 /// Renumber a `Core` tree into fresh dense `LocalId`s starting with
 /// `params[0..params.len()]` mapped to `LocalId(0)..LocalId(params.len())`.
 fn renumber_core(e: &crate::core::Core, params: &[LocalId]) -> crate::core::Core {
+    let mut next = params.len();
+    copy_core(e, params, &mut next)
+}
+
+// An abort continuation can appear at several exits. Give its local
+// binders distinct ids at each use, leaving captured variables intact.
+fn copy_exit(exit: &crate::core::Core, next: &mut usize) -> crate::core::Core {
+    match exit {
+        crate::core::Core::Bubble | crate::core::Core::Zero(_) => exit.clone(),
+        _ => copy_core(exit, &[], next),
+    }
+}
+
+fn copy_core(e: &crate::core::Core, params: &[LocalId], next: &mut usize) -> crate::core::Core {
     use crate::core::Core as C;
+    #[crate::grows_stack]
     fn go(e: &C, env: &mut HashMap<LocalId, LocalId>, next: &mut usize) -> C {
         let lookup = |l: LocalId, env: &HashMap<LocalId, LocalId>| -> LocalId {
             *env.get(&l).unwrap_or(&l)
@@ -2969,15 +3955,15 @@ fn renumber_core(e: &crate::core::Core, params: &[LocalId]) -> crate::core::Core
                     }
                 }
                 let nr = go(rest, env, next);
-                C::Join { id: *id, params: nparams, body: Box::new(nb), rest: Box::new(nr) }
+                C::Join { id: *id, params: (nparams).into(), body: Box::new(nb), rest: Box::new(nr) }
             }
             C::Jump { id, args } => {
                 C::Jump { id: *id, args: args.iter().map(|a| go(a, env, next)).collect() }
             }
             C::If(c, t, f) => C::If(
                 Box::new(go(c, env, next)),
-                CBranch { weight: t.weight, body: Box::new(go(&t.body, env, next)) },
-                CBranch { weight: f.weight, body: Box::new(go(&f.body, env, next)) },
+                CBranch(Box::new(crate::core::CBranchInner { weight: t.weight, body: Box::new(go(&t.body, env, next)) })),
+                CBranch(Box::new(crate::core::CBranchInner { weight: f.weight, body: Box::new(go(&f.body, env, next)) })),
             ),
             C::Case { scrut, alts } => {
                 let ns = go(scrut, env, next);
@@ -2998,7 +3984,7 @@ fn renumber_core(e: &crate::core::Core, params: &[LocalId]) -> crate::core::Core
                                 saved.push((*f, env.insert(*f, nf)));
                                 nfields.push(nf);
                             }
-                            (CPat::Con { tag: *tag, fields: nfields, classes: classes.clone() }, saved)
+                            (CPat::Con { tag: *tag, fields: (nfields).into(), classes: classes.clone() }, saved)
                         }
                         CPat::Wild => (CPat::Wild, Vec::new()),
                     };
@@ -3015,7 +4001,8 @@ fn renumber_core(e: &crate::core::Core, params: &[LocalId]) -> crate::core::Core
             }
             C::Dup(l, c, b) => C::Dup(lookup(*l, env), *c, Box::new(go(b, env, next))),
             C::Drop(l, c, b) => C::Drop(lookup(*l, env), *c, Box::new(go(b, env, next))),
-            C::Release { block, moved, rest, token, body } => {
+            C::Release(rel) => {
+                let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
                 let nblock = lookup(*block, env);
                 let nmoved = moved.iter().map(|(l, c)| (lookup(*l, env), *c)).collect();
                 let nrest = rest.iter().map(|(l, c)| (lookup(*l, env), *c)).collect();
@@ -3034,7 +4021,7 @@ fn renumber_core(e: &crate::core::Core, params: &[LocalId]) -> crate::core::Core
                         None => { env.remove(&t); }
                     }
                 }
-                C::Release { block: nblock, moved: nmoved, rest: nrest, token: ntok, body: Box::new(nb) }
+                C::Release(Box::new(crate::core::CoreRelease { block: nblock, moved: nmoved, rest: nrest, token: ntok, body: Box::new(nb) }))
             }
             C::Reuse { token, ctor, args, already_set } => C::Reuse {
                 token: lookup(*token, env),
@@ -3059,8 +4046,7 @@ fn renumber_core(e: &crate::core::Core, params: &[LocalId]) -> crate::core::Core
     for (i, p) in params.iter().enumerate() {
         env.insert(*p, LocalId(i));
     }
-    let mut next = params.len();
-    go(e, &mut env, &mut next)
+    go(e, &mut env, next)
 }
 
 /// Look up the representation class of a lowered local in `LowerCx`.
@@ -3074,7 +4060,7 @@ fn ev_local_class(cx: &LowerCx, l: LocalId) -> Class {
 /// Hoist an outlined continuation `FnDef` for `body` taking `(fvs..., param_l)`.
 fn outline_ev_cont(
     cx: &LowerCx,
-    body: crate::core::Core,
+    body: &crate::core::Core,
     param_l: LocalId,
     param_c: Class,
     ret_class: Option<Class>,
@@ -3082,7 +4068,7 @@ fn outline_ev_cont(
     let mut bound = HashSet::new();
     bound.insert(param_l);
     let mut fvs = Vec::new();
-    free_locals_core(&body, &mut bound, &mut fvs);
+    free_locals_core(body, &mut bound, &mut fvs);
     fvs.sort_by_key(|l| l.0);
     fvs.dedup();
     let mut all_params = fvs.clone();
@@ -3091,9 +4077,9 @@ fn outline_ev_cont(
     param_classes.push(param_c);
     let idx = cx.ev_counter.get();
     cx.ev_counter.set(idx + 1);
-    let base = cx.unit.as_ref().map(|g| g.0.as_str()).unwrap_or("ev");
-    let cont_id = GlobalId(format!("{base}$evk{idx}"));
-    let body_renum = renumber_core(&body, &all_params);
+    let base = cx.unit.as_ref().map(|g| g.as_str()).unwrap_or("ev");
+    let cont_id = GlobalId::new(format!("{base}$evk{idx}"));
+    let body_renum = renumber_core(body, &all_params);
     let mut hints = crate::core::FnHints::default();
     hints.inline = Some(crate::core::InlineHint::Never);
     let def = FnDef {
@@ -3103,7 +4089,10 @@ fn outline_ev_cont(
         prim: None,
         ctor: None,
         hints,
-        meta: crate::core::FnMeta::default(),
+        meta: crate::core::FnMeta {
+            ev_continuation: true,
+            ..Default::default()
+        },
         repr: crate::core::UnitRepr {
             tparams: cx.tparams.len(),
             params: param_classes,
@@ -3129,6 +4118,7 @@ fn ev_bind_yielding(
     lb: crate::core::Core,
     ret_class: Option<Class>,
     bubble: &crate::core::Core,
+    abort_site: Option<crate::core::Core>,
 ) -> crate::core::Core {
     use crate::core::{CmpOp, Core as C, EvOp};
     let fresh = |n: &mut usize| -> LocalId {
@@ -3136,21 +4126,49 @@ fn ev_bind_yielding(
         *n += 1;
         id
     };
-    let (cont_id, fvs) = outline_ev_cont(cx, lb, l, c, ret_class);
+    let (cont_id, fvs) = outline_ev_cont(cx, &lb, l, c, ret_class);
     let identity = crate::repr::identity(cx.tparams.len());
-    let mut direct_args: Vec<C> = fvs.iter().map(|fv| C::Var(*fv)).collect();
-    direct_args.push(C::Var(l));
-    let direct_call = C::App(
-        Box::new(C::Global(cont_id.clone(), identity.clone())),
-        direct_args,
-    );
+    // On ordinary return the continuation is applied to precisely the
+    // locals already in scope. Keep a direct self edge visible to guarded
+    // tail lowering, including its original status check. Capture still
+    // uses the outlined copy. Only open a single call, never a sequence
+    // of further yielding binds (which would duplicate their suffixes).
+    // A trace site on the abort edge still propagates immediately. Keep
+    // the whole guard in lb so later tail lowering can count these calls.
+    let propagates = |exit: &C| match exit {
+        C::Bubble => true,
+        C::Let(_, Class::Raw, site, rest) if matches!(rest.as_ref(), C::Bubble) =>
+            matches!(site.as_ref(), C::App(head, _)
+                if matches!(head.as_ref(), C::Prim(PrimOp::Ev { op: EvOp::TraceSite, .. }))),
+        _ => false,
+    };
+    let call = match &lb {
+        C::Let(result, _, rhs, guard)
+            if matches!(guard.as_ref(), C::Let(_, Class::Raw, _, branch)
+                if matches!(branch.as_ref(), C::If(_, yes, no)
+                    if propagates(&yes.body)
+                        && matches!(no.body.as_ref(), C::Var(v) if v == result))) =>
+        {
+            rhs.as_ref()
+        }
+        other => other,
+    };
+    let recursive = matches!(call, C::App(head, _)
+        if matches!(head.as_ref(), C::Global(id, _) if Some(id) == cx.unit.as_ref()));
+    let direct_call = if recursive {
+        lb
+    } else {
+        let mut args: Vec<C> = fvs.iter().map(|fv| C::Var(*fv)).collect();
+        args.push(C::Var(l));
+        C::App(Box::new(C::Global(cont_id.clone(), identity.clone())), args)
+    };
     let st_l = fresh(next_id);
     let k_clo_l = fresh(next_id);
     let ext_l = fresh(next_id);
     let k_clo = C::Lam {
         fn_id: cont_id,
         env: fvs.iter().map(|fv| C::Var(*fv)).collect(),
-        classes: identity,
+        classes: identity.into(),
     };
     let capture_branch = C::Let(
         k_clo_l,
@@ -3160,12 +4178,16 @@ fn ev_bind_yielding(
             ext_l,
             Class::Raw,
             Box::new(ev_prim_call(EvOp::YieldExtend, Class::Raw, vec![C::Var(k_clo_l)])),
-            Box::new(bubble.clone()),
+            Box::new(copy_exit(bubble, next_id)),
         )),
     );
+    let mut abort = copy_exit(bubble, next_id);
+    if let Some(site) = abort_site {
+        abort = C::Let(fresh(next_id), Class::Raw, Box::new(site), Box::new(abort));
+    }
     let yield_branch = C::If(
         Box::new(ev_cmp_i64(CmpOp::Eq, C::Var(st_l), C::Int(1))),
-        CBranch::new(bubble.clone()),
+        CBranch::new(abort),
         CBranch::new(capture_branch),
     );
     let check_yield = C::Let(
@@ -3213,13 +4235,13 @@ fn hoist_ev_dispatch(
         let take_arg = ev_prim_call(EvOp::TakeYieldArg, arg_class, vec![C::Int(0)]);
         let op_clo = C::Proj(
             Box::new(C::Var(h_l)),
-            crate::core::ProjField {
+            Box::new(crate::core::ProjField {
                 slot: *slot,
                 access: None,
                 class: Class::Obj,
-                before: vec![Class::Obj; *slot],
+                before: vec![Class::Obj; *slot].into(),
                 mutable: false,
-            },
+            }),
         );
         let invoke = if n_args == 0 {
             C::App(Box::new(C::Var(clo_local)), vec![C::Var(k_l)])
@@ -3235,10 +4257,10 @@ fn hoist_ev_dispatch(
             let mut inner_body = C::App(Box::new(C::Var(clo_local)), call_args);
             for (i, fl) in field_locals.iter().enumerate().rev() {
                 let fc = cx.class(&arg_tys[i]);
-                let before: Vec<Class> = arg_tys[..i].iter().map(|t| cx.class(t)).collect();
+                let before: crate::core::CompactVec<Class> = arg_tys[..i].iter().map(|t| cx.class(t)).collect();
                 let proj = C::Proj(
                     Box::new(C::Var(arg_local)),
-                    crate::core::ProjField { slot: i, access: None, class: fc, before, mutable: false },
+                    Box::new(crate::core::ProjField { slot: i, access: None, class: fc, before, mutable: false }),
                 );
                 inner_body = C::Let(*fl, fc, Box::new(proj), Box::new(inner_body));
             }
@@ -3264,8 +4286,8 @@ fn hoist_ev_dispatch(
     }
     let idx = cx.ev_counter.get();
     cx.ev_counter.set(idx + 1);
-    let base = cx.unit.as_ref().map(|g| g.0.as_str()).unwrap_or("ev");
-    let dispatch_id = GlobalId(format!("{base}$evd{idx}"));
+    let base = cx.unit.as_ref().map(|g| g.as_str()).unwrap_or("ev");
+    let dispatch_id = GlobalId::new(format!("{base}$evd{idx}"));
     let mut hints = crate::core::FnHints::default();
     hints.inline = Some(crate::core::InlineHint::Never);
     let def = FnDef {
@@ -3290,6 +4312,7 @@ fn hoist_ev_dispatch(
 
 /// Lower an ECore expression containing evidence-passing effect handlers,
 /// cross-call performs, or potentially-yielding calls.
+#[crate::grows_stack]
 fn lower_ev(
     e: &ECore,
     cx: &LowerCx,
@@ -3306,7 +4329,65 @@ fn lower_ev(
     if !ecore_has_ev(e) {
         return lower_plain(e, cx);
     }
+    let site_call = |op, span: &ast::Span| {
+        // Minimal programs without the prelude have no String representation
+        // or Trace consumer. They still need cooperative effect bubbling.
+        let (module, name) = crate::known::split(crate::known::STRING_BUFFER);
+        if !cx.ck.qualified.contains_key(&(module.into(), name.into())) {
+            return C::Int(0);
+        }
+        let frame = C::ConstString {
+            ctor: cx.ck.string_ctor_id(),
+            bytes: cx.unit_name().into_bytes(),
+        };
+        ev_prim_call(op, Class::Raw, vec![
+            frame, C::Int(i64::from(span.line())), C::Int(i64::from(span.col())),
+        ])
+    };
+    // ev_bind_yielding checks the status itself. Transfer the source
+    // site to that guard instead of checking twice around a single call.
+    // Keep cleanup scopes and other continuations inside the argument.
+    let lower_input = |arg: &ECore, class, next: &mut usize| {
+        let (inner, site) = match arg {
+            ECore::At(span, checked) => match checked.as_ref() {
+                ECore::EffCheck(inner, _) => (inner.as_ref(), Some(site_call(EvOp::TraceSite, span))),
+                _ => (arg, None),
+            },
+            ECore::EffCheck(inner, _) => (inner.as_ref(), None),
+            _ => (arg, None),
+        };
+        (lower_ev(inner, cx, next, &C::Zero(class)), site)
+    };
     match e {
+        ECore::AbortCleanup { cleanups, body, ret_ty } => {
+            let mut cleanup_bubble = bubble.clone();
+            for (resource, close, span) in cleanups.iter().rev() {
+                let unit_l = fresh(next_id);
+                cx.inferred.borrow_mut().insert(unit_l, Class::Raw);
+                let close_call = C::App(
+                    Box::new(C::Var(*close)),
+                    vec![C::Var(*resource)],
+                );
+                let receipt = site_call(EvOp::CleanupSite, span);
+                // A captured continuation still owns its resources. Only an
+                // abort exits this scope. Hide it while Direct code executes,
+                // or an internal yield check can short-circuit the disposer.
+                let begin = ev_prim_call(EvOp::BeginAttachment, Class::Raw, vec![C::Int(0)]);
+                let finish = ev_prim_call(EvOp::EndCleanup, Class::Raw, vec![C::Int(0)]);
+                let completed = C::Let(fresh(next_id), Class::Raw, Box::new(finish), Box::new(receipt));
+                let cleanup = C::Let(unit_l, Class::Raw, Box::new(close_call), Box::new(completed));
+                let guarded = C::If(
+                    Box::new(ev_cmp_i64(CmpOp::Eq, begin, C::Int(1))),
+                    CBranch::new(cleanup),
+                    CBranch::new(C::Int(0)),
+                );
+                cleanup_bubble = C::Let(
+                    fresh(next_id), Class::Raw, Box::new(guarded), Box::new(cleanup_bubble),
+                );
+            }
+            let _ = ret_ty;
+            lower_ev(body, cx, next_id, &cleanup_bubble)
+        }
         ECore::EffCheck(inner, ret_ty) => {
             // In tail position of the current continuation: run `inner` directly.
             // If `inner` yields, it already set `yielding` and returned zero;
@@ -3326,7 +4407,7 @@ fn lower_ev(
                     Box::new(ev_prim_call(EvOp::IsYielding, Class::Raw, vec![C::Int(0)])),
                     Box::new(C::If(
                         Box::new(ev_cmp_i64(CmpOp::Ne, C::Var(st_l), C::Int(0))),
-                        CBranch::new(bubble.clone()),
+                        CBranch::new(copy_exit(bubble, next_id)),
                         CBranch::new(C::Var(res_l)),
                     )),
                 )),
@@ -3371,7 +4452,7 @@ fn lower_ev(
             // Normal return branch: invoke slot 0 (return clause) on res_local.
             let ret_clo = C::Proj(
                 Box::new(C::Var(h_local)),
-                crate::core::ProjField::slot(0, Class::Obj),
+                Box::new(crate::core::ProjField::slot(0, Class::Obj)),
             );
             let normal_branch = C::App(Box::new(ret_clo), vec![C::Var(res_local)]);
 
@@ -3383,8 +4464,8 @@ fn lower_ev(
                 let dclo_expr = match &dispatch_id {
                     Some(did) => C::Lam {
                         fn_id: did.clone(),
-                        env: vec![C::Var(h_local)],
-                        classes: identity.clone(),
+                        env: vec![C::Var(h_local)].into(),
+                        classes: identity.clone().into(),
                     },
                     None => ev_prim_call(EvOp::IdClosure, Class::Obj, vec![C::Int(0)]),
                 };
@@ -3406,13 +4487,13 @@ fn lower_ev(
                                 C::Int(*capture_mask as i64),
                             ],
                         )),
-                        Box::new(bubble.clone()),
+                        Box::new(copy_exit(bubble, next_id)),
                     )),
                 );
                 C::If(
                     Box::new(ev_cmp_i64(CmpOp::Eq, C::Var(st_local), C::Int(2))),
                     CBranch::new(rehandle_branch),
-                    CBranch::new(bubble.clone()),
+                    CBranch::new(copy_exit(bubble, next_id)),
                 )
             };
 
@@ -3428,8 +4509,8 @@ fn lower_ev(
                         Class::Obj,
                         Box::new(C::Lam {
                             fn_id: did.clone(),
-                            env: vec![C::Var(h_local)],
-                            classes: identity.clone(),
+                            env: vec![C::Var(h_local)].into(),
+                            classes: identity.clone().into(),
                         }),
                         Box::new(C::Let(
                             k_l,
@@ -3545,7 +4626,7 @@ fn lower_ev(
             );
             if ecore_has_ev(handler) {
                 let h_val = lower_ev(handler, cx, next_id, &C::Zero(Class::Obj));
-                ev_bind_yielding(cx, next_id, h_local, Class::Obj, h_val, push_and_run, Some(out_class), bubble)
+                ev_bind_yielding(cx, next_id, h_local, Class::Obj, h_val, push_and_run, Some(out_class), bubble, None)
             } else {
                 let h_val = lower_plain(handler, cx);
                 C::Let(h_local, Class::Obj, Box::new(h_val), Box::new(push_and_run))
@@ -3592,7 +4673,7 @@ fn lower_ev(
                         payload_class,
                         vec![C::Var(marker_local), C::Int(*slot as i64), payload_word],
                     )),
-                    Box::new(bubble.clone()),
+                    Box::new(copy_exit(bubble, next_id)),
                 );
                 if let Some((tl, tapp)) = pack_bind {
                     body = C::Let(tl, Class::Obj, Box::new(tapp), Box::new(body));
@@ -3661,7 +4742,7 @@ fn lower_ev(
                 let ac = cx.class(&arg_tys[i]);
                 if ecore_has_ev(&args[i]) {
                     let av = lower_ev(&args[i], cx, next_id, &C::Zero(ac));
-                    core = ev_bind_yielding(cx, next_id, al, ac, av, core, Some(ret_class), bubble);
+                    core = ev_bind_yielding(cx, next_id, al, ac, av, core, Some(ret_class), bubble, None);
                 } else {
                     let av = lower_plain(&args[i], cx);
                     core = C::Let(al, ac, Box::new(av), Box::new(core));
@@ -3670,18 +4751,42 @@ fn lower_ev(
             core
         }
         ECore::Let(l, v, body) => {
+            // Prompt markers are cold-only. The ordinary return from an
+            // entered arm leaves explicitly; an abort bypasses that let.
+            let mut scoped = None;
+            if let ECore::App(head, _) = v.as_ref() {
+                if let ECore::Prim(PrimOp::Ev { op, .. }) = head.as_ref() {
+                    let on_exit = |op, id| C::Let(id, Class::Raw,
+                        Box::new(ev_prim_call(op, Class::Raw, vec![C::Int(0)])), Box::new(bubble.clone()));
+                    match op {
+                        EvOp::TracePrompt => {
+                            let marked = on_exit(EvOp::TracePrompt, fresh(next_id));
+                            return lower_ev(body, cx, next_id, &marked);
+                        }
+                        EvOp::Attach => {
+                            let begin = ev_prim_call(EvOp::BeginAttachment, Class::Raw, vec![C::Int(0)]);
+                            let attach = C::If(
+                                Box::new(ev_cmp_i64(CmpOp::Eq, begin, C::Int(1))),
+                                CBranch::new(lower_ev(v, cx, next_id, &C::Zero(Class::Raw))),
+                                CBranch::new(C::Int(0)),
+                            );
+                            let marked = C::Let(*l, Class::Raw, Box::new(attach), Box::new(bubble.clone()));
+                            return lower_ev(body, cx, next_id, &marked);
+                        }
+                        EvOp::EnterCause => scoped = Some(on_exit(EvOp::LeaveCause, fresh(next_id))),
+                        _ => {}
+                    }
+                }
+            }
+            let bubble = scoped.as_ref().unwrap_or(bubble);
             let c = cx.let_class(*l, v);
             cx.inferred.borrow_mut().insert(*l, c);
             let lb = lower_ev(body, cx, next_id, bubble);
             if ecore_has_ev(v) {
-                let v_unwrapped = match v.as_ref() {
-                    ECore::EffCheck(inner, _) => inner.as_ref(),
-                    other => other,
-                };
-                let lv = lower_ev(v_unwrapped, cx, next_id, &C::Zero(c));
+                let (lv, trace) = lower_input(v.as_ref(), c, next_id);
                 cx.record_source_binding(*l, &lv);
                 let ret_c = cx.expr_class(body);
-                ev_bind_yielding(cx, next_id, *l, c, lv, lb, ret_c, bubble)
+                ev_bind_yielding(cx, next_id, *l, c, lv, lb, ret_c, bubble, trace)
             } else {
                 let lv = lower_plain(v, cx);
                 cx.record_source_binding(*l, &lv);
@@ -3696,7 +4801,7 @@ fn lower_ev(
             for (local, _) in &params { cx.inferred.borrow_mut().remove(local); }
             let rest = lower_ev(rest, cx, next_id, bubble);
             cx.join_params.borrow_mut().remove(id);
-            C::Join { id: *id, params, body: Box::new(body), rest: Box::new(rest) }
+            C::Join { id: *id, params: params.into(), body: Box::new(body), rest: Box::new(rest) }
         }
         ECore::Jump { id, args } => {
             let mut values = Vec::with_capacity(args.len());
@@ -3710,7 +4815,7 @@ fn lower_ev(
             }
             let mut jump = C::Jump { id: *id, args: values.iter().map(|(local, ..)| C::Var(*local)).collect() };
             for (local, class, value, yielding) in values.into_iter().rev() {
-                let rest = if yielding { ev_yield_guard(bubble, jump) } else { jump };
+                let rest = if yielding { ev_yield_guard(next_id, bubble, jump) } else { jump };
                 jump = C::Let(local, class, Box::new(value), Box::new(rest));
             }
             jump
@@ -3721,24 +4826,20 @@ fn lower_ev(
             if ecore_has_ev(c) {
                 let cl = fresh(next_id);
                 cx.inferred.borrow_mut().insert(cl, Class::Raw);
-                let c_unwrapped = match c.as_ref() {
-                    ECore::EffCheck(inner, _) => inner.as_ref(),
-                    other => other,
-                };
-                let cv = lower_ev(c_unwrapped, cx, next_id, &C::Zero(Class::Raw));
+                let (cv, trace) = lower_input(c.as_ref(), Class::Raw, next_id);
                 let br = C::If(
                     Box::new(C::Var(cl)),
-                    CBranch { weight: t.weight, body: Box::new(tb) },
-                    CBranch { weight: f.weight, body: Box::new(fb) },
+                    CBranch(Box::new(crate::core::CBranchInner { weight: t.weight, body: Box::new(tb) })),
+                    CBranch(Box::new(crate::core::CBranchInner { weight: f.weight, body: Box::new(fb) })),
                 );
                 let ret_c = cx.expr_class(&t.body).or_else(|| cx.expr_class(&f.body));
-                ev_bind_yielding(cx, next_id, cl, Class::Raw, cv, br, ret_c, bubble)
+                ev_bind_yielding(cx, next_id, cl, Class::Raw, cv, br, ret_c, bubble, trace)
             } else {
                 let cv = lower_plain(c, cx);
                 C::If(
                     Box::new(cv),
-                    CBranch { weight: t.weight, body: Box::new(tb) },
-                    CBranch { weight: f.weight, body: Box::new(fb) },
+                    CBranch(Box::new(crate::core::CBranchInner { weight: t.weight, body: Box::new(tb) })),
+                    CBranch(Box::new(crate::core::CBranchInner { weight: f.weight, body: Box::new(fb) })),
                 )
             }
         }
@@ -3764,7 +4865,7 @@ fn lower_ev(
                             CPat::Con {
                                 tag: *tag,
                                 fields: fields.clone(),
-                                classes,
+                                classes: classes.into(),
                             }
                         }
                         CPat::Wild => CPat::Wild,
@@ -3780,14 +4881,10 @@ fn lower_ev(
                 let sl = fresh(next_id);
                 let sc = cx.expr_class(scrut).unwrap_or(Class::Obj);
                 cx.inferred.borrow_mut().insert(sl, sc);
-                let s_unwrapped = match scrut.as_ref() {
-                    ECore::EffCheck(inner, _) => inner.as_ref(),
-                    other => other,
-                };
-                let sv = lower_ev(s_unwrapped, cx, next_id, &C::Zero(sc));
+                let (sv, trace) = lower_input(scrut.as_ref(), sc, next_id);
                 let case_node = C::Case { scrut: Box::new(C::Var(sl)), alts: lowered_alts };
                 let ret_c = alts.iter().find_map(|a| cx.expr_class(&a.body));
-                ev_bind_yielding(cx, next_id, sl, sc, sv, case_node, ret_c, bubble)
+                ev_bind_yielding(cx, next_id, sl, sc, sv, case_node, ret_c, bubble, trace)
             } else {
                 let sv = lower_plain(scrut, cx);
                 C::Case { scrut: Box::new(sv), alts: lowered_alts }
@@ -3821,25 +4918,26 @@ fn lower_ev(
             let mut core = C::App(Box::new(f_core), arg_cores);
             let ret_c = cx.expr_class(e);
             for (l, c, expr) in lifts.into_iter().rev() {
-                let unwrapped = match expr {
-                    ECore::EffCheck(inner, _) => inner.as_ref(),
-                    other => other,
-                };
-                let lv = lower_ev(unwrapped, cx, next_id, &C::Zero(c));
-                core = ev_bind_yielding(cx, next_id, l, c, lv, core, ret_c, bubble);
+                let (lv, trace) = lower_input(expr, c, next_id);
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, ret_c, bubble, trace);
             }
             core
         }
-        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } => lower_ev(body, cx, next_id, bubble),
+        ECore::At(span, body) if matches!(body.as_ref(), ECore::Perform { .. } | ECore::EffCheck(..)) => {
+            // No trace operation on the normal edge. A capture follows the
+            // same edge as an abort; only the latter records a frame.
+            let site = site_call(EvOp::TraceSite, span);
+            let traced = C::Let(fresh(next_id), Class::Raw, Box::new(site), Box::new(bubble.clone()));
+            lower_ev(body, cx, next_id, &traced)
+        }
+        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+            lower_ev(body, cx, next_id, bubble)
+        }
         ECore::DictProj(d, i, site, ty) => {
             let dc = cx.expr_class(d).unwrap_or(Class::Obj);
             let dl = fresh(next_id);
             cx.inferred.borrow_mut().insert(dl, dc);
-            let d_unwrapped = match d.as_ref() {
-                ECore::EffCheck(inner, _) => inner.as_ref(),
-                other => other,
-            };
-            let dv = lower_ev(d_unwrapped, cx, next_id, &C::Zero(dc));
+            let (dv, trace) = lower_input(d.as_ref(), dc, next_id);
             let res_c = cx.class(ty);
             let proj = C::DictProj(
                 Box::new(C::Var(dl)),
@@ -3849,68 +4947,64 @@ fn lower_ev(
                 }),
                 res_c,
             );
-            ev_bind_yielding(cx, next_id, dl, dc, dv, proj, Some(res_c), bubble)
+            ev_bind_yielding(cx, next_id, dl, dc, dv, proj, Some(res_c), bubble, trace)
         }
         ECore::Proj(d, f, ty, before) => {
             let dc = cx.expr_class(d).unwrap_or(Class::Obj);
             let dl = fresh(next_id);
             cx.inferred.borrow_mut().insert(dl, dc);
-            let d_unwrapped = match d.as_ref() {
-                ECore::EffCheck(inner, _) => inner.as_ref(),
-                other => other,
-            };
-            let dv = lower_ev(d_unwrapped, cx, next_id, &C::Zero(dc));
+            let (dv, trace) = lower_input(d.as_ref(), dc, next_id);
             let res_c = cx.class(ty);
             let proj = C::Proj(
                 Box::new(C::Var(dl)),
-                crate::core::ProjField {
+                Box::new(crate::core::ProjField {
                     class: res_c,
                     before: before.iter().map(|t| cx.class(t)).collect(),
                     ..f.clone()
-                },
+                }),
             );
-            ev_bind_yielding(cx, next_id, dl, dc, dv, proj, Some(res_c), bubble)
+            ev_bind_yielding(cx, next_id, dl, dc, dv, proj, Some(res_c), bubble, trace)
         }
         ECore::Demand(d, ty) => {
             let dl = fresh(next_id);
             cx.inferred.borrow_mut().insert(dl, Class::Obj);
             let dv = lower_ev(d, cx, next_id, &C::Zero(Class::Obj));
             let res_c = cx.class(ty);
-            ev_bind_yielding(cx, next_id, dl, Class::Obj, dv, C::Demand(Box::new(C::Var(dl)), res_c), Some(res_c), bubble)
+            ev_bind_yielding(cx, next_id, dl, Class::Obj, dv, C::Demand(Box::new(C::Var(dl)), res_c), Some(res_c), bubble, None)
         }
         ECore::LazyInit(l, t) => {
             let tl = fresh(next_id);
             cx.inferred.borrow_mut().insert(tl, Class::Obj);
             let tv = lower_ev(t, cx, next_id, &C::Zero(Class::Obj));
-            ev_bind_yielding(cx, next_id, tl, Class::Obj, tv, C::LazyInit(*l, Box::new(C::Var(tl))), Some(Class::Raw), bubble)
+            ev_bind_yielding(cx, next_id, tl, Class::Obj, tv, C::LazyInit(*l, Box::new(C::Var(tl))), Some(Class::Raw), bubble, None)
         }
         ECore::BoxInit(l, v, ty) => {
             let vc = cx.class(ty);
             let vl = fresh(next_id);
             cx.inferred.borrow_mut().insert(vl, vc);
             let vv = lower_ev(v, cx, next_id, &C::Zero(vc));
-            ev_bind_yielding(cx, next_id, vl, vc, vv, C::BoxInit(*l, Box::new(C::Var(vl)), vc), Some(vc), bubble)
+            ev_bind_yielding(cx, next_id, vl, vc, vv, C::BoxInit(*l, Box::new(C::Var(vl)), vc), Some(vc), bubble, None)
         }
         ECore::RefSet(l, v, ty) => {
             let vc = cx.class(ty);
             let vl = fresh(next_id);
             cx.inferred.borrow_mut().insert(vl, vc);
             let vv = lower_ev(v, cx, next_id, &C::Zero(vc));
-            ev_bind_yielding(cx, next_id, vl, vc, vv, C::RefSet(*l, Box::new(C::Var(vl)), vc), Some(Class::Raw), bubble)
+            ev_bind_yielding(cx, next_id, vl, vc, vv, C::RefSet(*l, Box::new(C::Var(vl)), vc), Some(Class::Raw), bubble, None)
         }
         ECore::BoxGet(v, ty) => {
             let vl = fresh(next_id);
             cx.inferred.borrow_mut().insert(vl, Class::Obj);
             let vv = lower_ev(v, cx, next_id, &C::Zero(Class::Obj));
             let res_c = cx.class(ty);
-            ev_bind_yielding(cx, next_id, vl, Class::Obj, vv, C::BoxGet(Box::new(C::Var(vl)), res_c), Some(res_c), bubble)
+            ev_bind_yielding(cx, next_id, vl, Class::Obj, vv, C::BoxGet(Box::new(C::Var(vl)), res_c), Some(res_c), bubble, None)
         }
         ECore::BoxClear(v, ty) => {
             let vl = fresh(next_id);
             cx.inferred.borrow_mut().insert(vl, Class::Obj);
             let vv = lower_ev(v, cx, next_id, &C::Zero(Class::Obj));
             let vc = cx.class(ty);
-            ev_bind_yielding(cx, next_id, vl, Class::Obj, vv, C::BoxClear(Box::new(C::Var(vl)), vc), Some(Class::Raw), bubble)
+            ev_bind_yielding(cx, next_id, vl, Class::Obj, vv, C::BoxClear(Box::new(C::Var(vl)), vc), Some(Class::Raw), bubble, None)
         }
         ECore::MkClos { fn_id, env } => {
             let mut lifts = Vec::new();
@@ -3928,12 +5022,12 @@ fn lower_ev(
             }
             let mut core = C::Lam {
                 fn_id: fn_id.clone(),
-                env: env_cores,
-                classes: crate::repr::identity(cx.tparams.len()),
+                env: env_cores.into(),
+                classes: crate::repr::identity(cx.tparams.len()).into(),
             };
             for (l, c, expr) in lifts.into_iter().rev() {
                 let lv = lower_ev(expr, cx, next_id, &C::Zero(c));
-                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble);
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble, None);
             }
             core
         }
@@ -3944,7 +5038,7 @@ fn lower_ev(
                     && tys.iter().enumerate().all(|(i, ty)| matches!(cx.ck.uni.zonk(ty), Ty::Param(ref n) if cx.tparams.get(i).is_some_and(|t| t.as_str() == n.as_str())))
                     && args.iter().enumerate().all(|(i, arg)| matches!(arg, ECore::Var(LocalId(j)) if *j == i) || matches!(arg, ECore::Unit))
             });
-            let symbol = if is_self { GlobalId(format!("{}#self", g.0)) } else { g.clone() };
+            let symbol = if is_self { GlobalId::from_interned(format!("{}#self", g.symbol()).into()) } else { g.clone() };
             let mut lifts = Vec::new();
             let mut arg_cores = Vec::with_capacity(args.len());
             for a in args {
@@ -3958,10 +5052,69 @@ fn lower_ev(
                     arg_cores.push(lower_plain(a, cx));
                 }
             }
-            let mut core = C::InstDict(symbol, arg_cores, cx.classes(tys));
+            let mut core = C::InstDict(symbol, arg_cores.into(), cx.classes(tys).into());
             for (l, c, expr) in lifts.into_iter().rev() {
                 let lv = lower_ev(expr, cx, next_id, &C::Zero(c));
-                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble);
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble, None);
+            }
+            core
+        }
+        ECore::Quote { template, holes, body, deferred } => {
+            assert!(
+                deferred.is_none(),
+                "internal error: a quotation whose kind its uses left undecided reached lowering"
+            );
+            let mut lifts = Vec::new();
+            let mut hole_cores = Vec::with_capacity(holes.len());
+            for h in holes {
+                if ecore_has_ev(h) {
+                    let hl = fresh(next_id);
+                    let hc = cx.expr_class(h).unwrap_or(Class::Obj);
+                    cx.inferred.borrow_mut().insert(hl, hc);
+                    lifts.push((hl, hc, h));
+                    hole_cores.push(C::Var(hl));
+                } else {
+                    hole_cores.push(lower_plain(h, cx));
+                }
+            }
+            let body_core = if ecore_has_ev(body) {
+                lower_ev(body, cx, next_id, &C::Bubble)
+            } else {
+                lower_plain(body, cx)
+            };
+            let mut core = C::Quote {
+                template: cx.ck.lower_code_expectation(template),
+                holes: hole_cores.into(),
+                body: Some(Box::new(body_core)),
+            };
+            for (l, c, expr) in lifts.into_iter().rev() {
+                let lv = lower_ev(expr, cx, next_id, &C::Zero(c));
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble, None);
+            }
+            core
+        }
+        ECore::DeclsQuote { template, holes, name_holes } => {
+            let mut lifts = Vec::new();
+            let mut hole_cores = Vec::with_capacity(holes.len());
+            for h in holes {
+                if ecore_has_ev(h) {
+                    let hl = fresh(next_id);
+                    let hc = cx.expr_class(h).unwrap_or(Class::Obj);
+                    cx.inferred.borrow_mut().insert(hl, hc);
+                    lifts.push((hl, hc, h));
+                    hole_cores.push(C::Var(hl));
+                } else {
+                    hole_cores.push(lower_plain(h, cx));
+                }
+            }
+            let mut core = C::DeclsQuote {
+                template: template.clone().into(),
+                holes: hole_cores.into(),
+                name_holes: name_holes.clone().into(),
+            };
+            for (l, c, expr) in lifts.into_iter().rev() {
+                let lv = lower_ev(expr, cx, next_id, &C::Zero(c));
+                core = ev_bind_yielding(cx, next_id, l, c, lv, core, Some(Class::Obj), bubble, None);
             }
             core
         }
@@ -3969,12 +5122,13 @@ fn lower_ev(
     }
 }
 
+#[crate::grows_stack]
 fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
     use crate::core::Core as C;
     let low = |x: &ECore| lower_plain(x, cx);
     match e {
         ECore::Int(v) => C::Int(*v),
-        ECore::Wide(v) => C::Wide(*v),
+        ECore::Wide(v) => C::Wide(Box::new(*v)),
         ECore::ConstBig { nat, digits } => C::ConstBig {
             nat: *nat,
             digits: digits.clone(),
@@ -3985,7 +5139,10 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
             bytes: bytes.clone(),
         },
         ECore::ConstSym(s) => C::ConstSym(s.clone()),
-        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } => low(body),
+        ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+            low(body)
+        }
+        ECore::AbortCleanup { body, .. } => low(body),
         ECore::Lit(_) => {
             unreachable!("deferred literals are resolved before lowering")
         }
@@ -4008,6 +5165,7 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
                         PrimOp::RwLock { .. } => Some("an `RwLock` cell"),
                         PrimOp::Channel { .. } => Some("a `Channel` cell"),
                         PrimOp::Slots { .. } => Some("a uniform slot table"),
+                        PrimOp::Managed { .. } => Some("a finalized resource"),
                         PrimOp::Par { .. } => Some("a parallel task payload"),
                         PrimOp::Array { packed: None, .. } => Some("a uniform `Array` element slot"),
                         _ => None,
@@ -4019,6 +5177,89 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
                     }
                 }
             }
+            if let Some(elem_ty) = tys.first() {
+                if matches!(v.first(), Some(Class::Obj | Class::TObj)) && cx.ck.is_deep_unique_ty(elem_ty) {
+                    let is_rt_chan_new = cx
+                        .ck
+                        .fns
+                        .iter()
+                        .find(|f| f.id == *g)
+                        .and_then(|f| f.prim)
+                        .is_some_and(|p| matches!(p, PrimOp::Channel { op: crate::sync_prim::ChannelOp::New, .. }));
+                    if is_rt_chan_new {
+                        let unit_name = format!("$channelNewUnique${:?}", v[0]);
+                        let uid = GlobalId::from_interned(unit_name.into());
+                        let mut extra = cx.extra_fns.borrow_mut();
+                        if !extra.iter().any(|f| f.id == uid) && !cx.ck.fns.iter().any(|f| f.id == uid) {
+                            let prim = PrimOp::Channel {
+                                op: crate::sync_prim::ChannelOp::NewUnique,
+                                classes: [v[0], Class::Raw],
+                            };
+                            extra.push(FnDef {
+                                id: uid.clone(),
+                                params: vec!["cap".into()].into(),
+                                body: C::App(Box::new(C::Prim(prim)), vec![C::Var(LocalId(0))]),
+                                prim: Some(prim),
+                                ctor: None,
+                                hints: Default::default(),
+                                meta: Default::default(),
+                                repr: crate::core::UnitRepr {
+                                    params: vec![Class::Raw].into(),
+                                    result: Some(Class::Obj),
+                                    ..Default::default()
+                                },
+                            });
+                        }
+                        return C::Global(uid, Vec::new());
+                    }
+                    if g.as_str() == "effect/channel.new" {
+                        let unit_name = format!("$stdlibChannelNewUnique${:?}", v[0]);
+                        let uid = GlobalId::from_interned(unit_name.into());
+                        let mut extra = cx.extra_fns.borrow_mut();
+                        if !extra.iter().any(|f| f.id == uid) && !cx.ck.fns.iter().any(|f| f.id == uid) {
+                            let prim = PrimOp::Channel {
+                                op: crate::sync_prim::ChannelOp::NewUnique,
+                                classes: [v[0], Class::Raw],
+                            };
+                            let prim_uid = GlobalId::from_interned(format!("$channelNewUniquePrim${:?}", v[0]).into());
+                            extra.push(FnDef {
+                                id: prim_uid.clone(),
+                                params: vec!["cap".into()].into(),
+                                body: C::App(Box::new(C::Prim(prim)), vec![C::Var(LocalId(0))]),
+                                prim: Some(prim),
+                                ctor: None,
+                                hints: Default::default(),
+                                meta: Default::default(),
+                                repr: crate::core::UnitRepr {
+                                    params: vec![Class::Raw].into(),
+                                    result: Some(Class::Obj),
+                                    ..Default::default()
+                                },
+                            });
+                            let to_i64 = GlobalId::new("effect/channel.u64-to-rt-i64");
+                            let mk_chan = GlobalId::new("effect/channel.MkChannel");
+                            let i64_cap = C::App(Box::new(C::Global(to_i64, Vec::new())), vec![C::Var(LocalId(0))]);
+                            let cell = C::App(Box::new(C::Global(prim_uid, Vec::new())), vec![i64_cap]);
+                            let body = C::App(Box::new(C::Ctor(mk_chan, vec![v[0]])), vec![C::Var(LocalId(0)), cell]);
+                            extra.push(FnDef {
+                                id: uid.clone(),
+                                params: vec!["cap".into()].into(),
+                                body,
+                                prim: None,
+                                ctor: None,
+                                hints: Default::default(),
+                                meta: Default::default(),
+                                repr: crate::core::UnitRepr {
+                                    params: vec![Class::Raw].into(),
+                                    result: Some(Class::Obj),
+                                    ..Default::default()
+                                },
+                            });
+                        }
+                        return C::Global(uid, Vec::new());
+                    }
+                }
+            }
             C::Global(g.clone(), v)
         }
         ECore::Ctor(g, _) if matches!(cx.ck.niche_ctors.get(g), Some((_, NicheCtorPlan::Nullary { .. }))) => {
@@ -4026,7 +5267,7 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
             C::Int(*sentinel)
         }
         ECore::Ctor(g, tys) if cx.ck.has_constructor_body(g) => C::Global(g.clone(), cx.classes(tys)),
-        ECore::Ctor(g, tys) => C::Ctor(g.clone(), cx.classes(tys)),
+        ECore::Ctor(g, tys) => C::Ctor(g.clone(), cx.ctor_classes(g, tys)),
         ECore::Prim(p) => C::Prim(*p),
         ECore::Foreign(n) => C::Foreign(n.clone()),
         ECore::DictProj(d, i, site, ty) => {
@@ -4048,11 +5289,11 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
         }
         ECore::Proj(d, f, ty, before) => C::Proj(
             Box::new(low(d)),
-            crate::core::ProjField {
+            Box::new(crate::core::ProjField {
                 class: cx.class(ty),
                 before: before.iter().map(|t| cx.class(t)).collect(),
                 ..f.clone()
-            },
+            }),
         ),
         ECore::InstDict(g, args, tys, explicit) => {
             let own = cx.ck.self_instance.and_then(|index| cx.ck.instance_list.get(index));
@@ -4061,8 +5302,8 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
                     && tys.iter().enumerate().all(|(i, ty)| matches!(cx.ck.uni.zonk(ty), Ty::Param(ref n) if cx.tparams.get(i).is_some_and(|t| t.as_str() == n.as_str())))
                     && args.iter().enumerate().all(|(i, arg)| matches!(arg, ECore::Var(LocalId(j)) if *j == i) || matches!(arg, ECore::Unit))
             });
-            let symbol = if is_self { GlobalId(format!("{}#self", g.0)) } else { g.clone() };
-            C::InstDict(symbol, args.iter().map(low).collect(), cx.classes(tys))
+            let symbol = if is_self { GlobalId::from_interned(format!("{}#self", g.symbol()).into()) } else { g.clone() };
+            C::InstDict(symbol, args.iter().map(low).collect(), cx.classes(tys).into())
         }
         ECore::App(f, args) => {
             if let ECore::Ctor(g, _) = &**f {
@@ -4082,15 +5323,24 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
             unreachable!("evidence-passing nodes are lowered by lower_ev")
         }
         ECore::QuoteHole(idx) => C::SpliceVal(*idx),
-        ECore::Quote { template, holes, body } => C::Quote {
-            template: cx.ck.lower_code_expectation(template),
-            holes: holes.iter().map(low).collect(),
-            body: Some(Box::new(low(body))),
-        },
+        ECore::Quote { template, holes, body, deferred } => {
+            // Every quotation's kind is decided before its definition
+            // lowers (`Checker::check_pending_splices`), so a marker here
+            // would emit a code value with no program.
+            assert!(
+                deferred.is_none(),
+                "internal error: a quotation whose kind its uses left undecided reached lowering"
+            );
+            C::Quote {
+                template: cx.ck.lower_code_expectation(template),
+                holes: holes.iter().map(low).collect(),
+                body: Some(Box::new(low(body))),
+            }
+        }
         ECore::DeclsQuote { template, holes, name_holes } => C::DeclsQuote {
-            template: template.clone(),
+            template: template.clone().into(),
             holes: holes.iter().map(low).collect(),
-            name_holes: name_holes.clone(),
+            name_holes: name_holes.clone().into(),
         },
         ECore::SyntaxLit(toks, scope) => C::SyntaxLit(toks.clone(), scope.clone()),
         ECore::StrLit(s) => C::StrLit(s.clone()),
@@ -4100,7 +5350,7 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
             env: env.iter().map(low).collect(),
             // A closure's unit is the definition's own hoisted lambda or
             // `letrec` member: it shares the definition's parameters.
-            classes: crate::repr::identity(cx.tparams.len()),
+            classes: crate::repr::identity(cx.tparams.len()).into(),
         },
         ECore::Let(l, v, body) => {
             let c = cx.let_class(*l, v);
@@ -4114,19 +5364,19 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
             for (local, class) in &params { cx.inferred.borrow_mut().insert(*local, *class); }
             let body = low(body);
             for (local, _) in &params { cx.inferred.borrow_mut().remove(local); }
-            C::Join { id: *id, params, body: Box::new(body), rest: Box::new(low(rest)) }
+            C::Join { id: *id, params: params.into(), body: Box::new(body), rest: Box::new(low(rest)) }
         }
         ECore::Jump { id, args } => C::Jump { id: *id, args: args.iter().map(low).collect() },
         ECore::If(c, t, f) => C::If(
             Box::new(low(c)),
-            CBranch {
+            CBranch(Box::new(crate::core::CBranchInner {
                 weight: t.weight,
                 body: Box::new(low(&t.body)),
-            },
-            CBranch {
+            })),
+            CBranch(Box::new(crate::core::CBranchInner {
                 weight: f.weight,
                 body: Box::new(low(&f.body)),
-            },
+            })),
         ),
         ECore::Demand(d, ty) => {
             let cls = cx.class(ty);
@@ -4210,6 +5460,21 @@ fn lower_plain(e: &ECore, cx: &LowerCx) -> crate::core::Core {
 /// A computational %0 binder creates a call boundary but takes no word.
 /// Group adjacent runtime binders so ordinary saturated calls keep their
 /// existing ABI. The erased stage itself is a zero-parameter lambda.
+#[crate::grows_stack]
+fn erased_parameter_stage_count(mut parameters: &[Option<LocalId>]) -> usize {
+    let mut stages = 0;
+    while let Some((first, rest)) = parameters.split_first() {
+        stages += 1;
+        parameters = if first.is_some() {
+            let k = rest.iter().take_while(|parameter| parameter.is_some()).count();
+            &rest[k..]
+        } else {
+            rest
+        };
+    }
+    stages
+}
+
 fn erased_parameter_stages(parameters: &[Option<LocalId>], body: ECore) -> ECore {
     match parameters.split_first() {
         None => body,
@@ -4252,6 +5517,17 @@ fn former_of(name: &str) -> Option<crate::types::Former> {
     None
 }
 
+/// Whether a single-segment type spelling is read by the checker itself
+/// (`conv_raw`, `conv_spine`, `binder_kind`, `former_of`) rather than
+/// looked up in scope: universes and kinds, kernel scalars and the
+/// type formers that must be fully applied.
+pub(crate) fn intrinsic_type_spelling(name: &str) -> bool {
+    former_of(name).is_some() || matches!(name,
+        "Nat" | "Int" | "Bool" | "Unit" | "Bytes" | "Symbol" | "Type" | "Prop" | "Region" | "Row"
+        | "True" | "False" | "Not" | "CVoid" | "Thunk" | "Lazy" | "Later" | "Ref" | "Mut" | "RawPtr" | "Borrowed"
+        | "Retained" | "Owned" | "Out" | "MaybeNull" | "Sing" | "Same" | "Task" | "Scope" | "Runtime")
+}
+
 // ---------------------------------------------------------------- info tables
 
 /// A declared parameter's kind: a type parameter, an index value with its
@@ -4262,6 +5538,8 @@ pub enum ParamKind {
     Type,
     /// A scoped runtime identity, erased from value and representation arguments.
     Region,
+    /// An effect row (`[E, ..e]`).
+    Row,
     Val(Ty),
     /// A promoted data kind (`List (Nat, Type)`, `List Nat`, `Layout`, `String`,
     /// `(Nat, Type)`, ...): erased at runtime like `Type`, inhabited by promoted
@@ -4309,7 +5587,7 @@ enum ValueKind {
     /// A real `foreign import ccall` binding: its synthesized marshalling
     /// wrapper unit and parameter count (foreign function interface
     /// specification section 2).
-    Foreign { unit: String, arity: usize },
+    Foreign { unit: String, #[allow(dead_code)] arity: usize },
     /// Class method at position `idx` of its signature.
     Method { idx: usize },
     /// A `law` declaration on a `signature` (primitive operations and
@@ -4374,7 +5652,7 @@ enum ValueKind {
 struct ValueInfo {
     module: String,
     name: String,
-    scheme: Scheme,
+    scheme: Arc<Scheme>,
     kind: ValueKind,
 }
 
@@ -4466,7 +5744,9 @@ struct MatchCand {
     idx: usize,
     sub: HashMap<String, Ty>,
     fresh: HashMap<String, Ty>,
-    fresh_before: (usize, usize),
+    fresh_rows: HashMap<String, RowTail>,
+    fresh_regs: HashMap<String, String>,
+    fresh_before: (usize, usize, usize, usize),
     cond: Option<PTerm>,
     generic_head: bool,
 }
@@ -4504,7 +5784,7 @@ struct PropCall {
 /// means to the linear procedure), and the predicates of refined
 /// locals, stated of the local (they hold of every value of the type,
 /// so they never go stale).
-#[derive(Clone, Debug, Default)]
+#[derive(crate::StackClone, Debug, Default)]
 pub(crate) struct Evidence {
     /// Strict evaluation point, retained even for obligations discharged
     /// after dictionary/region solving.
@@ -4527,6 +5807,10 @@ include!("check_native_proofs.rs");
 /// Bytes aliases have no borrow region. This internal footprint denotes
 /// their logical contents, not object identity, allocation or permission.
 const BYTE_CONTENT_EPOCH: &str = "$byte-content";
+
+/// How deep a footprint scan unfolds defined propositions inside one
+/// another; a proposition nested deeper counts as an observer.
+const EV_PROP_UNFOLDS: usize = 16;
 
 /// One refinement transfer recorded at a resolved want (refinement
 /// types design, "composability"): the instance serving a refined point
@@ -4646,11 +5930,12 @@ pub struct CheckedValueDeclaration<'a> {
 
 impl<'a> CheckedValueDeclaration<'a> {
     pub fn identity(&self) -> GlobalId {
-        GlobalId(format!("{}.{}", self.value.module, self.value.name))
+        GlobalId::from_parts(&self.value.module, &self.value.name)
     }
     pub fn module(&self) -> &'a str { &self.value.module }
     pub fn name(&self) -> &'a str { &self.value.name }
     pub fn scheme(&self) -> &'a Scheme { &self.value.scheme }
+    #[crate::grows_stack]
     pub fn is_exported(&self) -> Result<bool> {
         self.declarations.is_exported(&self.identity())
     }
@@ -4698,6 +5983,7 @@ pub struct CheckedConstructor<'a> {
 }
 
 impl<'a> CheckedConstructor<'a> {
+    #[crate::grows_stack]
     pub fn definition(&self) -> &'a FnDef { self.definition }
     pub fn scheme(&self) -> &'a Scheme { &self.value.scheme }
     pub fn runtime_field_type(&self, slot: usize) -> Result<&'a Ty> {
@@ -4743,7 +6029,7 @@ impl SourceDeclarations {
     }
 
     pub(crate) fn is_exported(&self, identity: &GlobalId) -> Result<bool> {
-        let (module, name) = identity.0.rsplit_once('.')
+        let (module, name) = identity.parts()
             .ok_or_else(|| Error::plain("source visibility requires a declaration-qualified identity"))?;
         if !self.values.contains_key(&(module.to_owned(), name.to_owned()))
             && !self.types.contains_key(&(module.to_owned(), name.to_owned())) {
@@ -4774,6 +6060,32 @@ impl SourceDeclarations {
             .ok_or_else(|| Error::plain(format!("datatype `{identity}` has no actual checked declaration")))?;
         Ok(CheckedDatatype { kind })
     }
+    pub(crate) fn value_record(&self, identity: &str) -> Result<(u32, Vec<&Ty>)> {
+        let (module, name) = identity.rsplit_once('.')
+            .ok_or_else(|| Error::plain("value record identity is not declaration-qualified"))?;
+        let layout_id = self.value_records.iter()
+            .find(|((declaring_module, declaration), _)|
+                declaring_module == module && declaration == name)
+            .map(|(_, layout)| *layout)
+            .ok_or_else(|| Error::plain(format!("value record `{identity}` has no retained layout")))?;
+        let _datatype = self.datatype(identity)?;
+        let value = self.values.get(&(module.to_owned(), name.to_owned()))
+            .filter(|value| value.module == module && value.name == name)
+            .or_else(|| self.visible_values.values().flatten().find(|value|
+                value.module == module && value.name == name))
+            .ok_or_else(|| Error::plain(format!("value record `{identity}` constructor has no actual checked source value")))?;
+        let ValueKind::Ctor { arity, runtime_arity, field_tys, field_erased, refine, .. } = &value.kind else {
+            return Err(Error::plain(format!("value record `{identity}` constructor is not a checked constructor")));
+        };
+        if refine.is_some() || field_tys.len() != *arity || field_erased.len() != *arity
+            || field_erased.iter().filter(|erased| !**erased).count() != *runtime_arity {
+            return Err(Error::plain(format!("value record `{identity}` constructor fields do not have the ordinary runtime ABI")));
+        }
+        let runtime_field_tys = field_tys.iter().zip(field_erased)
+            .filter_map(|(ty, erased)| (!erased).then_some(ty))
+            .collect();
+        Ok((layout_id, runtime_field_tys))
+    }
     pub(crate) fn constructor<'a>(&'a self, program: &'a Program, identity: &GlobalId)
         -> Result<CheckedConstructor<'a>> {
         let definition = program.fns.iter().find(|function| function.id == *identity)
@@ -4786,7 +6098,7 @@ impl SourceDeclarations {
 
     pub(crate) fn constructor_definition<'a>(&'a self, identity: &GlobalId,
         definition: &'a FnDef) -> Result<CheckedConstructor<'a>> {
-        let (module, name) = identity.0.rsplit_once('.')
+        let (module, name) = identity.parts()
             .ok_or_else(|| Error::plain("constructor identity is not declaration-qualified"))?;
         let value = self.values.get(&(module.to_owned(), name.to_owned()))
             .filter(|value| value.module == module && value.name == name)
@@ -4860,6 +6172,10 @@ struct InstanceInfo {
     module: String,
     name: String,
     params: Vec<String>,
+    val_params: Vec<(String, Ty)>,
+    prop_params: Vec<String>,
+    row_params: Vec<String>,
+    region_params: Vec<String>,
     ctx: Vec<InstCtx>,
     target: ClassApp,
     /// The dictionary construction unit for this instance.
@@ -4880,6 +6196,23 @@ struct InstanceInfo {
     method_obligs: Vec<(usize, String, Vec<PTerm>)>,
     /// Checked per-method signatures retained for interface proof contracts.
     method_contracts: Vec<(usize, String, Scheme)>,
+    /// Ordered `resolve instance` ladder membership and clause rank.
+    resolve_ladder: Option<String>,
+    resolve_rank: usize,
+}
+
+struct ResolvedInstanceHeader {
+    binders: Vec<ast::TypeBinder>,
+    params: Vec<String>,
+    con_params: Vec<(String, usize)>,
+    val_params: Vec<(String, Ty)>,
+    prop_params: Vec<String>,
+    row_params: Vec<String>,
+    region_params: Vec<String>,
+    quantifiers: Vec<QuantParam>,
+    ctx: Vec<InstCtx>,
+    class: String,
+    args: Vec<Ty>,
 }
 
 struct DeclarationInstanceSeed {
@@ -4888,6 +6221,7 @@ struct DeclarationInstanceSeed {
 }
 
 impl DeclarationInstanceSeed {
+    #[crate::grows_stack]
     fn new(instances: Vec<InstanceInfo>) -> Self {
         let mut classes = HashMap::<String, Vec<usize>>::new();
         for (index, instance) in instances.iter().enumerate() {
@@ -4985,9 +6319,16 @@ struct Want {
     /// A method call's dictionary want (its instance's per-argument
     /// refinement obligations discharge at the call's arguments).
     method: bool,
+    /// For a method want, the method's index in its class: the dictionary
+    /// slot, which names the selected instance's own unit.
+    method_slot: Option<usize>,
     evidence_index: Option<ITerm>,
     /// A closed dictionary already selected once at its original producer.
     solved: Option<DictExpr>,
+    /// M1.2c: captured inside a cancellable scope (`spawn`/`with-background`/`timeout`/`race`).
+    in_cancellable_scope: bool,
+    /// M1.2c: captured inside a `#[diverges]` body without a preceding `Cancel` checkpoint.
+    unguarded_in_diverges: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5009,6 +6350,33 @@ struct PendLit {
     value: String,
     span: ast::Span,
     kind: LitKind,
+}
+
+/// A template splice whose expression's type was not yet known where the
+/// template was elaborated (a lambda's parameter, `\x -> quote-value {
+/// $(x) }`, before the call it is passed to fixes the parameter's type).
+/// The splice fills `slot` in the template; once the definition's
+/// unification is complete, [`Checker::check_pending_splices`] checks
+/// `ty` as a splice and joins the type it fills with `slot`.
+struct PendingSplice {
+    ty: Ty,
+    slot: Ty,
+    span: ast::Span,
+}
+
+/// A `quote-value` in a meta function elaborated with no expected type
+/// (bound by a `let` without a signature): its uses decide whether it is
+/// untyped syntax (`ExprAst`, ...) or typed code (`Code t`), and
+/// [`Checker::check_pending_splices`] checks it as typed code unless
+/// they made it syntax.
+struct PendingQuote {
+    /// The `deferred` marker of the [`ECore::Quote`] node this decision
+    /// fills, so the decided body lands in exactly that node.
+    id: usize,
+    template: ast::Term,
+    hole_tys: Vec<Ty>,
+    ty: Ty,
+    span: ast::Span,
 }
 
 /// A deferred implicit index argument (insert-and-solve, dependent core
@@ -5064,10 +6432,18 @@ pub(crate) struct EvWrite {
     pub value: Option<ITerm>,
     /// The callee's identity and its index arguments at a call's
     /// potential write.
+    #[allow(dead_code)]
     pub call: Option<(GlobalId, Vec<Option<ITerm>>)>,
+    /// Tentative deferred write from a collection literal (`LitFold`)
+    /// whose container type / dictionary was not settled yet; ignored once
+    /// resolved to a clean `List` or clean `FromList` method.
+    pub lit_fold: Option<(usize, bool, Option<(usize, usize)>)>,
+    /// Marked true when a tentative `LitFold` write resolves to a clean
+    /// container (such as `List` / `FromList_List`) or a dropped template.
+    pub inactive: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(crate::StackClone, Default)]
 struct Env {
     locals: Vec<(String, LocalId, Scheme)>,
     dicts: Vec<(LocalId, ClassApp)>,
@@ -5139,6 +6515,9 @@ struct EffectInfo {
     ops: Vec<(String, Scheme)>,
     /// Per-operation `#[multishot]` flags aligned with `ops`.
     op_multishot: Vec<bool>,
+    /// True iff the effect declaration carried `#[direct]` (every handler
+    /// is statically verified tail-resumptive).
+    is_direct: bool,
 }
 
 /// Saved ECore definition for a function whose body performs or handles a
@@ -5153,6 +6532,9 @@ struct EvPolyDef {
     hints: crate::core::FnHints,
     meta: crate::core::FnMeta,
     local_tys: HashMap<LocalId, Ty>,
+    /// The classes of the binders recorded without a type (dictionaries,
+    /// evidence), which the checker reclaims once the definition lowers.
+    local_cls: HashMap<LocalId, crate::repr::Class>,
 }
 
 /// How often a continuation closure's body runs. A continuation runs at
@@ -5189,11 +6571,12 @@ struct ContFrame {
 /// (`ContFrame` at index `frame` recorded its body), whose parameter has
 /// type `ty`. Continuation-passing elaboration flows every computed value
 /// into it.
-#[derive(Clone)]
+#[derive(crate::StackClone)]
 struct Cont {
     kv: LocalId,
     ty: Ty,
     frame: usize,
+    synth: Option<Arc<Mutex<Option<Ty>>>>,
 }
 
 /// The handler extent of one `handle e with h` elaboration: operation
@@ -5214,6 +6597,20 @@ struct HandlerExtent {
     memo: usize,
 }
 
+/// An inline evidence handler around the body being checked. An operation
+/// performed directly in that body runs one of its clauses before the
+/// code after the perform resumes, so the perform is a byte write unless
+/// every clause, up to its tail resumption, touches no byte content.
+struct HandlerBytes {
+    label: crate::types::EffLabel,
+    byte_free: bool,
+    /// Whether a clause writes a `Mut` region: a perform answered here
+    /// runs that write at the perform point.
+    writes_region: bool,
+    lam: usize,
+    memo: usize,
+}
+
 /// Compiler-known sequencing provider class heads, as class keys
 /// ([`Checker::signature_key`]): the three of the embedded family through
 /// the registry, and the transaction provider at its defining module,
@@ -5222,18 +6619,18 @@ const SEQ_CLASSES: [&str; 4] = [
     crate::known::DIRECT_SEQUENCING,
     crate::known::RESULT_SEQUENCING,
     crate::known::OPTION_SEQUENCING,
-    STM_SEQUENCING,
+    crate::known::STM_SEQUENCING,
 ];
 
-/// The class key of `Effect.Stm`'s `do` provider.
-const STM_SEQUENCING: &str = "Effect.Stm.StmSequencing";
-
-/// The maximum `let`/`letrec` nesting the elaborator recurses into.
-/// A deeper nesting gets the named let-nesting depth-limit diagnostic
-/// (`in_let`) instead of a stack overflow or a silent pass: the limit
-/// is the hardening, wide test stacks remain how deep-but-legal
-/// programs run.
-const LET_DEPTH_LIMIT: usize = 128;
+/// Resolved sequencing mode for a `do` block (`surface-syntax-v2-proposal.md` §7.8).
+#[derive(crate::StackClone, Debug)]
+enum DoMode {
+    Plain,
+    FlatResult,
+    FlatOption,
+    Class(ClassApp),
+    Ambient,
+}
 
 /// The selected sequencing provider of the definition being checked
 /// (`design/effects-capabilities-sequencing.md` section 5): the nearest
@@ -5254,15 +6651,16 @@ fn select_provider(binders: &[ClassApp], span: ast::Span) -> Result<ClassApp> {
     }
 }
 
-/// Is this class head a runtime capability? `Io r` is runtime evidence for
-/// which implementation executes a computation (decision D21); every
-/// other head is compile-time class evidence.
+/// Is this class head a runtime capability? `Runtime r` is runtime evidence for
+/// which implementation executes a computation; every other head is compile-time
+/// class evidence or compiler-checked row property.
 fn is_capability_class(class: &str) -> bool {
-    class == "Io"
+    class == "Runtime"
 }
 
 /// Is this expression a syntactic value? Let-generalization is restricted
 /// to these (the value restriction).
+#[crate::grows_stack]
 fn is_syntactic_value(t: &ast::Term) -> bool {
     match t {
         ast::Term::Lam(_, _, _)
@@ -5270,10 +6668,16 @@ fn is_syntactic_value(t: &ast::Term) -> bool {
         | ast::Term::Con(_)
         | ast::Term::Int(_, _)
         | ast::Term::Float(_, _)
-        | ast::Term::Unit(_) => true,
+        | ast::Term::Unit(_)
+        | ast::Term::Optic(_, _) => true,
         ast::Term::Tuple(items, _) | ast::Term::List(items, _) => {
             items.iter().all(is_syntactic_value)
         }
+        ast::Term::Record { spread: None, fields, .. } => fields.iter().all(|f| match f {
+            ast::RecordFieldInit::Field { value: Some(v), .. } => is_syntactic_value(v),
+            ast::RecordFieldInit::Field { value: None, .. } => true,
+            ast::RecordFieldInit::Splice(..) => false,
+        }),
         _ => false,
     }
 }
@@ -5305,6 +6709,7 @@ fn env_free_metas(uni: &Unifier, env: &Env) -> Vec<EitherMeta> {
 /// expectation would re-evaluate a producer when the stored object is used.
 /// Function bodies may produce fresh Code on each invocation, so arrows stop
 /// this walk; containers of already-created Code do not.
+#[crate::grows_stack]
 fn stored_code_metas(ty: &Ty, out: &mut Vec<EitherMeta>) {
     match ty {
         Ty::Adt(name, _) if name == "Code" => ty.free_metas(out),
@@ -5392,13 +6797,15 @@ impl Count {
 /// places fuse into one consumption of the root (a split of the value);
 /// repeated or nested places are separate consumptions (ownership and
 /// usage design, section 2).
-#[derive(Clone, Debug, Default)]
+#[derive(crate::StackClone, Debug, Default)]
 struct UseNode {
     occ: Count,
     kids: Vec<(String, UseNode)>,
+    loans: Option<Box<Vec<LoanNode>>>,
 }
 
 impl UseNode {
+    #[crate::grows_stack]
     fn add(&mut self, path: &[String], c: Count) {
         if path.is_empty() {
             self.occ = self.occ.seq(c);
@@ -5415,6 +6822,7 @@ impl UseNode {
     }
 
     /// Sequential composition along one path.
+    #[crate::grows_stack]
     fn seq_add(&mut self, other: &UseNode) {
         self.occ = self.occ.seq(other.occ);
         for (n, k) in &other.kids {
@@ -5423,10 +6831,16 @@ impl UseNode {
                 None => self.kids.push((n.clone(), k.clone())),
             }
         }
+        if let Some(other_loans) = &other.loans {
+            self.loans
+                .get_or_insert_with(Default::default)
+                .extend(other_loans.iter().cloned());
+        }
     }
 
     /// Branch composition: each path takes one side; a place absent from
     /// one side counts zero there.
+    #[crate::grows_stack]
     fn join(&mut self, other: &UseNode) {
         self.occ = self.occ.join(other.occ);
         let mut names: Vec<String> = self.kids.iter().map(|(n, _)| n.clone()).collect();
@@ -5453,6 +6867,7 @@ impl UseNode {
     /// The consumptions of the root this subtree implies: the root's own
     /// occurrences, plus one split per path fusing the disjoint places
     /// below it.
+    #[crate::grows_stack]
     fn consumptions(&self) -> Count {
         let mut fused: Option<Count> = None;
         for (_, k) in &self.kids {
@@ -5470,6 +6885,14 @@ impl UseNode {
 }
 
 /// A binder's usage obligation (ownership and usage design, section 2).
+#[derive(Clone, Debug)]
+pub(crate) struct UsingGuard {
+    pub span: ast::Span,
+    pub resource: LocalId,
+    pub close: LocalId,
+    pub lam: usize,
+}
+
 pub(crate) struct Obligation {
     name: String,
     /// The declared multiplicity; `None` means the type-directed default
@@ -5495,6 +6918,7 @@ pub struct CheckedLocalBinding<'a> {
 }
 
 impl<'a> CheckedLocalBinding<'a> {
+    #[crate::grows_stack]
     pub(crate) fn new(original: LocalId, obligation: &'a Obligation) -> Self {
         Self { original, obligation }
     }
@@ -5587,8 +7011,252 @@ enum StructuralUsage {
     Transfer,
 }
 
+/// The row variables a context constrains `Concurrent` (or `ParSafe`,
+/// which implies it): a computation whose row ends in one of them may be
+/// sent to another task (surface syntax v2 section 7.5).
+fn concurrent_rows<'a>(ctx: impl IntoIterator<Item = &'a ClassApp>) -> Vec<crate::intern::Interned> {
+    ctx.into_iter()
+        .filter(|class| matches!(class.class.as_str(), "Concurrent" | "ParSafe"))
+        .filter_map(|class| match class.args.as_slice() {
+            [Ty::Row(EffRow { labels, tail: RowTail::Rigid(name) })] if labels.is_empty() => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a type mentions a computation (a function, a thunk, or a type
+/// applied to a row) whose row ends in one of `rows`: a value of it may
+/// carry a closure its signature promises can cross a task boundary.
+#[crate::grows_stack]
+fn mentions_concurrent_row(ty: &Ty, rows: &[crate::intern::Interned]) -> bool {
+    let concurrent = |row: &EffRow| matches!(&row.tail, RowTail::Rigid(name) if rows.contains(name));
+    match ty {
+        Ty::Fun(dom, _, eff, cod) | Ty::Pi { dom, eff, cod, .. } =>
+            concurrent(eff) || mentions_concurrent_row(dom, rows) || mentions_concurrent_row(cod, rows),
+        Ty::Thunk { eff, inner } | Ty::Lazy { eff, inner, .. } => concurrent(eff) || mentions_concurrent_row(inner, rows),
+        Ty::Row(row) => concurrent(row),
+        Ty::Adt(_, args) | Ty::Tuple(args) | Ty::App(_, args) => args.iter().any(|arg| mentions_concurrent_row(arg, rows)),
+        Ty::Via(inner, _) | Ty::Ref(_, inner) | Ty::Mut(_, inner) | Ty::Later { inner, .. } => mentions_concurrent_row(inner, rows),
+        Ty::Sigma { dom, cod, .. } => mentions_concurrent_row(dom, rows) || mentions_concurrent_row(cod, rows),
+        _ => false,
+    }
+}
+
+/// The argument positions of a scheme whose parameter carries a
+/// `Concurrent` computation: a caller checks the captures of what it
+/// passes there, because the definition may send it to another task.
+fn concurrent_positions(scheme: &Scheme) -> Vec<usize> {
+    let rows = concurrent_rows(scheme.ctx.iter().map(|(_, class)| class));
+    let mut positions = Vec::new();
+    if rows.is_empty() {
+        return positions;
+    }
+    let mut rest = &scheme.ty;
+    let mut position = 0;
+    while let Ty::Fun(dom, _, _, cod) | Ty::Pi { dom, cod, .. } = rest {
+        if mentions_concurrent_row(dom, &rows) {
+            positions.push(position);
+        }
+        position += 1;
+        rest = cod;
+    }
+    positions
+}
+
+/// How one use of a `%1` computation parameter appears in checked Core.
+#[derive(Clone, Debug)]
+pub(crate) enum CoreParamUse {
+    /// The scrutinee of a `case`: a direct force, exactly once.
+    Force,
+    /// The argument of a global application: the callee's identity, the
+    /// argument's index in the flattened spine (implicit arguments
+    /// included), and the spine's length. The visible parameter position
+    /// follows once the callee's implicit count is known.
+    Global { callee: String, index: usize, spine: usize },
+    /// The argument of a task builtin that runs the computation once and
+    /// joins it.
+    TaskBuiltin,
+    /// Anything else: an alias, a tuple element, a projection, a partial
+    /// application, a call to a local. Nothing preserves the promise.
+    Opaque,
+}
+
+/// The uses of `local` in `core`, as checked Core records them. A callee is
+/// an `ECore::Global` (an unambiguous identity); a `Var` head is a local and
+/// refuses. A value under a lambda body or a nested task body is a capture
+/// of that closure, not a use of the computation itself, so it is opaque.
+fn core_one_shot_uses(core: &ECore, local: LocalId) -> Vec<CoreParamUse> {
+    let mut uses = Vec::new();
+    core_one_shot_uses_in(core, local, &mut uses);
+    uses
+}
+
+fn core_one_shot_uses_in(core: &ECore, local: LocalId, out: &mut Vec<CoreParamUse>) {
+    let opaque_below = |c: &ECore, out: &mut Vec<CoreParamUse>| {
+        if core_mentions_local(c, local) {
+            out.push(CoreParamUse::Opaque);
+        }
+    };
+    match core {
+        ECore::Var(l) => {
+            if *l == local {
+                out.push(CoreParamUse::Opaque);
+            }
+        }
+        ECore::App(head, args)
+            if matches!(&**head, ECore::Prim(PrimOp::Conc(ConcOp::WithScope))) =>
+        {
+            // `withScope` runs its scope body exactly once and joins it, so
+            // the body is a one-shot position, not a closure capture: look
+            // inside it, entering its lambda.
+            for a in args {
+                core_one_shot_uses_in_oneshot(a, local, out);
+            }
+        }
+        ECore::App(head, args) => {
+            // A callee identity, and the visible parameter position the
+            // value occupies, are read from the flattened spine.
+            let mut flat: Vec<&ECore> = args.iter().collect();
+            let mut head = &**head;
+            while let ECore::App(inner, more) = head {
+                flat.splice(0..0, more.iter());
+                head = inner;
+            }
+            let value_at = flat.iter().position(|a| matches!(a, ECore::Var(l) if *l == local));
+            match head {
+                ECore::Global(id, _) => {
+                    if let Some(index) = value_at {
+                        out.push(CoreParamUse::Global {
+                            callee: id.to_string(),
+                            index,
+                            spine: flat.len(),
+                        });
+                    } else {
+                        for a in &flat {
+                            core_one_shot_uses_in(a, local, out);
+                        }
+                    }
+                }
+                ECore::Prim(PrimOp::Force)
+                    if matches!(flat.as_slice(), [ECore::Var(l)] if *l == local) =>
+                {
+                    out.push(CoreParamUse::Force);
+                }
+                ECore::Prim(PrimOp::Conc(
+                    ConcOp::Spawn
+                        | ConcOp::WithBackground
+                        | ConcOp::Timeout
+                        | ConcOp::Race
+                        | ConcOp::RunBlocking
+                        | ConcOp::RunBlockingWithCancel,
+                )) => {
+                    // A task runs its computation once. A direct `Var c`
+                    // argument is the computation itself, so the task forces
+                    // it exactly once (the prelude's `spawn s f`). Any other
+                    // argument builds the computation, and how it *uses* the
+                    // parameter inside is what decides: walk it as a one-shot
+                    // body (`spawn s (worker-body work)` reaches
+                    // `worker-body`, `spawn s (Ok (both c))` reaches `both`).
+                    for a in &flat {
+                        if matches!(a, ECore::Var(l) if *l == local) {
+                            out.push(CoreParamUse::TaskBuiltin);
+                        } else {
+                            core_one_shot_uses_in_oneshot(a, local, out);
+                        }
+                    }
+                }
+                _ => opaque_below(core, out),
+            }
+        }
+        ECore::Case { scrut, alts } => {
+            if matches!(**scrut, ECore::Var(l) if l == local) {
+                // A `case` on a *function* value aliases it; the domain check
+                // at the definition site only records thunks, so a scrutinee
+                // here is a forced thunk. The arms bind its result, but a
+                // second occurrence of the parameter inside one is still a
+                // use, so walk them too.
+                out.push(CoreParamUse::Force);
+            } else {
+                core_one_shot_uses_in(scrut, local, out);
+            }
+            for alt in alts {
+                core_one_shot_uses_in(&alt.body, local, out);
+            }
+        }
+        ECore::At(_, inner)
+        | ECore::WithRepr { body: inner, .. }
+        | ECore::PolyIntro { body: inner, .. }
+        | ECore::BoxGet(inner, _)
+        | ECore::BoxClear(inner, _)
+        | ECore::EffCheck(inner, _)
+        | ECore::Demand(inner, _) => core_one_shot_uses_in(inner, local, out),
+        ECore::Let(bound, value, body) => {
+            core_one_shot_uses_in(value, local, out);
+            core_one_shot_uses_in(body, local, out);
+            let _ = bound;
+        }
+        ECore::If(cond, yes, no) => {
+            core_one_shot_uses_in(cond, local, out);
+            core_one_shot_uses_in(&yes.body, local, out);
+            core_one_shot_uses_in(&no.body, local, out);
+        }
+        // A closure body is a capture of the closure, not a use of the
+        // computation at this point.
+        ECore::Lam { .. } => opaque_below(core, out),
+        _ => opaque_below(core, out),
+    }
+}
+
+/// Like [`core_one_shot_uses_in`], but a lambda here is a body that runs
+/// exactly once (the argument of a one-shot builtin), so its body is walked.
+fn core_one_shot_uses_in_oneshot(core: &ECore, local: LocalId, out: &mut Vec<CoreParamUse>) {
+    match core {
+        ECore::Lam { body, .. } => core_one_shot_uses_in_oneshot(body, local, out),
+        // `delay (\() -> e)` builds the thunk a one-shot position forces
+        // once, so its body is walked as a one-shot body too.
+        ECore::App(head, args) if matches!(&**head, ECore::Prim(PrimOp::Delay)) => {
+            for a in args {
+                core_one_shot_uses_in_oneshot(a, local, out);
+            }
+        }
+        ECore::At(_, inner) | ECore::EffCheck(inner, _) => core_one_shot_uses_in_oneshot(inner, local, out),
+        ECore::Let(_, value, body) => {
+            core_one_shot_uses_in_oneshot(value, local, out);
+            core_one_shot_uses_in_oneshot(body, local, out);
+        }
+        other => core_one_shot_uses_in(other, local, out),
+    }
+}
+
+/// Whether `local` occurs free in `core`.
+fn core_mentions_local(core: &ECore, local: LocalId) -> bool {
+    let mut free = Vec::new();
+    free_locals(core, &mut Vec::new(), &mut free);
+    free.contains(&local)
+}
+
+/// Whether what a definition of `arity` visible parameters returns
+/// carries a `Concurrent` computation: the definition checks the captures
+/// of the value it returns, so its callers may send the result to another
+/// task.
+fn concurrent_result(scheme: &Scheme, arity: usize) -> bool {
+    let rows = concurrent_rows(scheme.ctx.iter().map(|(_, class)| class));
+    if rows.is_empty() {
+        return false;
+    }
+    let mut rest = &scheme.ty;
+    for _ in 0..arity {
+        match rest {
+            Ty::Fun(_, _, _, cod) | Ty::Pi { cod, .. } => rest = cod,
+            _ => return false,
+        }
+    }
+    mentions_concurrent_row(rest, &rows)
+}
+
 /// Region names a type mentions in `Ref`/`Mut` borrow positions, with
 /// whether each is an exclusive borrow.
+#[crate::grows_stack]
 fn borrow_regions(ty: &Ty, out: &mut Vec<(String, bool)>) {
     match ty {
         Ty::Ref(r, inner) => {
@@ -5599,16 +7267,31 @@ fn borrow_regions(ty: &Ty, out: &mut Vec<(String, bool)>) {
             out.push((r.clone().to_string(), true));
             borrow_regions(inner, out);
         }
-        Ty::Fun(a, _, _, b) => {
+        Ty::Fun(a, _, _, b) | Ty::Pi { dom: a, cod: b, .. } | Ty::Sigma { dom: a, cod: b, .. } => {
             borrow_regions(a, out);
             borrow_regions(b, out);
+        }
+        Ty::Handler { input, output, .. } => {
+            borrow_regions(input, out);
+            borrow_regions(output, out);
+        }
+        Ty::App(head, args) => {
+            borrow_regions(head, out);
+            for a in args {
+                borrow_regions(a, out);
+            }
         }
         Ty::Adt(_, args) | Ty::Tuple(args) => {
             for a in args {
                 borrow_regions(a, out);
             }
         }
-        Ty::Thunk { inner, .. } | Ty::Later { inner, .. } | Ty::Lazy { inner, .. } => borrow_regions(inner, out),
+        Ty::Thunk { inner, .. }
+        | Ty::Later { inner, .. }
+        | Ty::Lazy { inner, .. }
+        | Ty::Via(inner, _)
+        | Ty::Qual(_, inner) => borrow_regions(inner, out),
+        Ty::Forall(sc) => borrow_regions(&sc.ty, out),
         _ => {}
     }
 }
@@ -5616,10 +7299,18 @@ fn borrow_regions(ty: &Ty, out: &mut Vec<(String, bool)>) {
 /// Every region name a type mentions: `Ref`/`Mut`/`Lazy` region fields and
 /// effect label arguments (`Eval r`). A value whose type mentions a region
 /// cannot outlive that region (ownership and usage design, section 4).
+#[crate::grows_stack]
 fn escape_regions(ty: &Ty, out: &mut Vec<String>) {
     let note = |r: &str, out: &mut Vec<String>| {
         if !out.iter().any(|x| x == r) {
             out.push(r.to_string());
+        }
+    };
+    let note_row = |e: &EffRow, out: &mut Vec<String>| {
+        for l in &e.labels {
+            if let Some(a) = &l.arg {
+                note(a, out);
+            }
         }
     };
     match ty {
@@ -5629,41 +7320,50 @@ fn escape_regions(ty: &Ty, out: &mut Vec<String>) {
         }
         Ty::Lazy { eff, region, inner } => {
             note(region, out);
-            for l in &eff.labels {
-                if let Some(a) = &l.arg {
-                    note(a, out);
-                }
-            }
+            note_row(eff, out);
             escape_regions(inner, out);
         }
-        Ty::Fun(a, _, e, b) => {
-            for l in &e.labels {
-                if let Some(a2) = &l.arg {
-                    note(a2, out);
-                }
-            }
+        Ty::Fun(a, _, e, b) | Ty::Pi { dom: a, eff: e, cod: b, .. } => {
+            note_row(e, out);
             escape_regions(a, out);
             escape_regions(b, out);
         }
-        Ty::Thunk { eff, inner } => {
-            for l in &eff.labels {
-                if let Some(a) = &l.arg {
-                    note(a, out);
-                }
+        Ty::Sigma { dom, cod, .. } => {
+            escape_regions(dom, out);
+            escape_regions(cod, out);
+        }
+        Ty::Handler { label, input, output, eff, .. } => {
+            if let Some(a) = &label.arg {
+                note(a, out);
             }
+            note_row(eff, out);
+            escape_regions(input, out);
+            escape_regions(output, out);
+        }
+        Ty::Thunk { eff, inner } => {
+            note_row(eff, out);
             escape_regions(inner, out);
         }
+        Ty::Row(eff) => note_row(eff, out),
         Ty::Later { clock, inner } => {
             if let Some(k) = clock {
                 note(k, out);
             }
             escape_regions(inner, out);
         }
+        Ty::App(head, args) => {
+            escape_regions(head, out);
+            for a in args {
+                escape_regions(a, out);
+            }
+        }
         Ty::Adt(_, args) | Ty::Tuple(args) => {
             for a in args {
                 escape_regions(a, out);
             }
         }
+        Ty::Via(inner, _) | Ty::Qual(_, inner) => escape_regions(inner, out),
+        Ty::Forall(sc) => escape_regions(&sc.ty, out),
         _ => {}
     }
 }
@@ -5680,6 +7380,7 @@ fn collect_idx_reads(t: &ITerm, out: &mut Vec<String>) {
 /// primitive over an actual Bytes carrier: a measure atom over a non-numeric container reads the
 /// binder's value through the measure, never bare and never through a
 /// source function a shadowing module could lie with.
+#[crate::grows_stack]
 fn measure_covers(t: &ITerm, binder: &str, byte_length: bool) -> bool {
     match t {
         ITerm::Var(n) => n != binder,
@@ -5704,6 +7405,7 @@ fn is_binder(t: &ITerm, binder: &str) -> bool {
 }
 
 /// The value variables a proposition reads across all its index terms.
+#[crate::grows_stack]
 fn collect_prop_reads(p: &PTerm, out: &mut Vec<String>) {
     match p {
         PTerm::Cmp(_, a, b) | PTerm::Eq(a, b) | PTerm::Bisim(_, a, b) => {
@@ -5734,7 +7436,7 @@ fn collect_prop_reads(p: &PTerm, out: &mut Vec<String>) {
 fn write_effect_head(head: &str) -> bool {
     !matches!(
         head,
-        "Async" | "Cancel" | "Eval" | "Diverge" | "Fail" | "ThreadAffine" | "Foreign" | "Blocking"
+        "Async" | "Cancel" | "Eval" | "Fail" | "ThreadAffine" | "Foreign" | "Blocking"
     )
 }
 
@@ -5764,6 +7466,7 @@ fn callee_writes_opaque(core: &ECore) -> bool {
                     | crate::core::BytesOp::New
                     | crate::core::BytesOp::Data
                     | crate::core::BytesOp::Compare
+                    | crate::core::BytesOp::Eq
             )
         }
         // The platform ops mutate the filesystem and the process table:
@@ -5778,6 +7481,7 @@ fn callee_writes_opaque(core: &ECore) -> bool {
 /// definition. A temporal contract's own recursion discharges its step by
 /// the inductive hypothesis; anything else has no contract to discharge
 /// against.
+#[crate::grows_stack]
 fn call_step(
     checker: &Checker,
     callee: &ECore,
@@ -5798,6 +7502,7 @@ fn call_step(
 /// structured-scope regions (`Io r`, `Scope r s`, `Task s x a`) that
 /// [`escape_regions`] deliberately skips. Used for task-handle and scope
 /// confinement (concurrency specification, section 2).
+#[crate::grows_stack]
 fn all_regions(ty: &Ty, out: &mut Vec<String>) {
     let note = |r: &str, out: &mut Vec<String>| {
         if !out.iter().any(|x| x == r) {
@@ -5816,6 +7521,9 @@ fn all_regions(ty: &Ty, out: &mut Vec<String>) {
                 if let Some(a) = &l.arg {
                     note(a, out);
                 }
+                if let Some(t) = &l.ty_arg {
+                    all_regions(t, out);
+                }
             }
             all_regions(inner, out);
         }
@@ -5823,6 +7531,9 @@ fn all_regions(ty: &Ty, out: &mut Vec<String>) {
             for l in &e.labels {
                 if let Some(a2) = &l.arg {
                     note(a2, out);
+                }
+                if let Some(t) = &l.ty_arg {
+                    all_regions(t, out);
                 }
             }
             all_regions(a, out);
@@ -5832,7 +7543,20 @@ fn all_regions(ty: &Ty, out: &mut Vec<String>) {
             all_regions(dom, out);
             all_regions(cod, out);
         }
-        Ty::Forall(scheme) => all_regions(&scheme.ty, out),
+        Ty::Forall(scheme) => {
+            let mut inner = Vec::new();
+            for (_, c) in &scheme.ctx {
+                for a in &c.args {
+                    all_regions(a, &mut inner);
+                }
+            }
+            all_regions(&scheme.ty, &mut inner);
+            for r in inner {
+                if !scheme.region_params.iter().any(|bound| bound == &r) {
+                    note(&r, out);
+                }
+            }
+        }
         Ty::Qual(ctx, body) => {
             for (_, c) in ctx { for a in &c.args { all_regions(a, out); } }
             all_regions(body, out);
@@ -5841,6 +7565,9 @@ fn all_regions(ty: &Ty, out: &mut Vec<String>) {
             for l in &eff.labels {
                 if let Some(a) = &l.arg {
                     note(a, out);
+                }
+                if let Some(t) = &l.ty_arg {
+                    all_regions(t, out);
                 }
             }
             all_regions(inner, out);
@@ -5851,6 +7578,23 @@ fn all_regions(ty: &Ty, out: &mut Vec<String>) {
             }
             all_regions(inner, out);
         }
+        Ty::App(h, args) => {
+            all_regions(h, out);
+            for a in args {
+                all_regions(a, out);
+            }
+        }
+        Ty::Row(eff) => {
+            for l in &eff.labels {
+                if let Some(a) = &l.arg {
+                    note(a, out);
+                }
+                if let Some(t) = &l.ty_arg {
+                    all_regions(t, out);
+                }
+            }
+        }
+        Ty::Via(inner, _) => all_regions(inner, out),
         Ty::Adt(_, args) | Ty::Tuple(args) => {
             for a in args {
                 all_regions(a, out);
@@ -5861,14 +7605,22 @@ fn all_regions(ty: &Ty, out: &mut Vec<String>) {
             if let Some(a) = &label.arg {
                 note(a, out);
             }
+            if let Some(t) = &label.ty_arg {
+                all_regions(t, out);
+            }
             for l in &eff.labels {
                 if let Some(a) = &l.arg {
                     note(a, out);
+                }
+                if let Some(t) = &l.ty_arg {
+                    all_regions(t, out);
                 }
             }
             all_regions(input, out);
             all_regions(output, out);
         }
+        Ty::Idx(term) => term.visit_types(&mut |t| all_regions(t, out)),
+        Ty::Prp(prop) => prop.visit_types(&mut |t| all_regions(t, out)),
         _ => {}
     }
 }
@@ -5876,10 +7628,6 @@ fn all_regions(ty: &Ty, out: &mut Vec<String>) {
 /// The concurrency API's builtin type shapes (concurrency specification
 /// section 2), shared by the builtin schemes and the special application
 /// elaboration.
-pub(crate) fn conc_io_ty(r: &str) -> Ty {
-    Ty::Adt("Io".into(), vec![Ty::Region(r.into())])
-}
-
 /// `Scope r s`: a structured scope of runtime identity `r`, bounding the
 /// tasks of scope region `s`.
 pub(crate) fn conc_scope_ty(r: &str, s: &str) -> Ty {
@@ -5988,6 +7736,7 @@ struct PresObligation {
     /// `{refine}.preserve-{method}`).
     method: String,
     /// The method's unit.
+    #[allow(dead_code)]
     method_gid: crate::core::GlobalId,
     /// The refinement whose predicate the method must preserve.
     refine: String,
@@ -6006,6 +7755,275 @@ struct PresObligation {
     span: ast::Span,
 }
 
+/// One outgoing call site from a checked `logical` definition to another
+/// `logical` definition, recorded for mutual-SCC size-change termination.
+/// One dictionary parameter a definition dispatches through: the binder, its
+/// position in the definition's signature order, the class it is a dictionary
+/// for, and per dispatched method slot the *actual* structural origins of the
+/// arguments passed at the dispatch site (in the definition's own parameter
+/// columns). A caller composes those with the origins it supplies; an identity
+/// relation is never assumed, so a helper that rebuilds, permutes, drops or
+/// duplicates its arguments is read as it actually behaves.
+#[derive(Clone, Debug)]
+pub(crate) struct ParamDispatch {
+    pub binder: LocalId,
+    /// The binder's index in the definition's signature parameter order
+    /// (`param_dictionary_order`), which is the position a caller's actual
+    /// list is indexed by.
+    pub position: usize,
+    pub class: String,
+    /// Per dispatched call site `(slot, args)` where each entry in `args` is
+    /// `(erased, origins)` in the definition's own parameter columns.
+    pub slots: Vec<(usize, Vec<(bool, Vec<(usize, crate::sct::SizeRel)>)>)>,
+}
+
+/// One dictionary a call passes at a parameterized position: a concrete
+/// instance, or a binder the caller forwards from its own parameter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum DictActual {
+    Instance(crate::core::GlobalId, Vec<DictActual>),
+    /// A dictionary forwarded from the caller's own parameter local.
+    Binder(LocalId),
+    /// A computed or `with`-bound non-syntactic dictionary value whose target
+    /// instance could not be statically extracted; carries the class name so
+    /// solve-time dispatch can fail closed across all instances of that class.
+    Opaque(String),
+    /// Positional placeholder for non-dictionary or unresolved arguments so
+    /// sub-dictionary / parameter positions never shift.
+    Unknown,
+}
+
+impl DictActual {
+    /// The instance this actual names, if it is concrete.
+    pub(crate) fn instance(&self) -> Option<&crate::core::GlobalId> {
+        match self {
+            DictActual::Instance(id, _) => Some(id),
+            DictActual::Binder(_) | DictActual::Opaque(_) | DictActual::Unknown => None,
+        }
+    }
+    /// The sub-dictionaries this actual passes to the instance's own
+    /// parameters, in the instance's signature order.
+    pub(crate) fn subs(&self) -> &[DictActual] {
+        match self {
+            DictActual::Instance(_, subs) => subs,
+            DictActual::Binder(_) | DictActual::Opaque(_) | DictActual::Unknown => &[],
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct LogicalCallSite {
+    callee: (String, String),
+    /// For each argument in the flattened `App` spine:
+    /// `(is_trivial_erased_prefix_arg, structural_origins_in_caller)`.
+    args: Vec<(bool, Vec<(usize, crate::sct::SizeRel)>)>,
+    /// The dictionary this call passes at each parameterized position of the
+    /// callee, in the callee's signature order: a concrete instance, or a
+    /// binder forwarded from the caller's own parameter, so a chain of
+    /// forwarding definitions can be followed.
+    dict_actuals: Vec<DictActual>,
+    /// `(dict_position, want_id)` for dictionary holes resolved directly
+    /// against `solutions` so span mismatches (`emit-ir`/`At`) never drop wants.
+    dict_wants: Vec<(usize, usize)>,
+    /// The source span of the call's head. A resolved dictionary want is
+    /// attached to the one site whose span is its own, so two calls to the
+    /// same callee in one definition do not exchange dictionaries.
+    span: Option<ast::Span>,
+    /// Span of the enclosing cancellable scope (`spawn`/`with-background`/`timeout`/`race`),
+    /// if this call occurs inside one.
+    in_cancellable_scope: Option<ast::Span>,
+}
+
+#[derive(Clone, Debug)]
+struct TypeAliasInfo {
+    module: String,
+    name: String,
+    identity: String,
+    params: Vec<String>,
+    param_kinds: Vec<ParamKind>,
+    return_kind: Option<ParamKind>,
+    rhs_ast: ast::Type,
+    span: ast::Span,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OpticSegmentFact {
+    pub seg_text: String,
+    pub span: ast::Span,
+    #[allow(dead_code)]
+    pub prev_kind: &'static str,
+    pub new_kind: &'static str,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OpticTypeChangeFact {
+    pub seg_text: String,
+    pub record_or_adt: String,
+    pub type_param: String,
+    pub shared_member: String,
+}
+
+#[derive(Clone, Debug)]
+struct PendingOptic {
+    #[allow(dead_code)]
+    id: usize,
+    synth_name: String,
+    segs: Vec<ast::OpticSeg>,
+    /// Pre-checked `.[k]` key expressions `(local_id, key_ty, span)` evaluated in source order.
+    ix_keys: Vec<(LocalId, Ty, ast::Span)>,
+    s_ty: Ty,
+    t_ty: Ty,
+    a_ty: Ty,
+    b_ty: Ty,
+    kind_ty: Ty,
+    is_ty: Ty,
+    /// When `true`, elaborates directly to a function `s -> a` requiring `Is k K_Getter`.
+    as_getter_fn: bool,
+    span: ast::Span,
+}
+
+#[derive(Clone, Debug)]
+struct PendingOpticCombinator {
+    synth_name: String,
+    op_name: String,
+    args: Vec<LocalId>,
+    arg_tys: Vec<Ty>,
+    res_ty: Ty,
+    wants: Vec<(usize, ClassApp)>,
+    mapped_a: Option<Ty>,
+    mapped_b: Option<Ty>,
+    span: ast::Span,
+}
+
+/// One `#[invariant(M)]` / `#[deadlock-free(M)]` / `#[stable(M)]` /
+/// `#[liveness(M, ...)]` / `#[recurrence(...)]` / `#[refines(A)]` +
+/// `#[measure(g)]` attachment awaiting verification. A predicate or view
+/// function's body is the predicate itself (the surface retired the redundant
+/// `from = ...` spelling), so the record carries the function's name and the
+/// attribute's own arguments.
+struct PendingTemporalAttr {
+    module: String,
+    /// The annotated function (the predicate, or the refinement view).
+    function: String,
+    /// The machine the attribute names, as written.
+    target: String,
+    kind: TemporalAttrKind,
+    span: ast::Span,
+}
+
+#[derive(Clone, Debug)]
+enum TemporalAttrKind {
+    /// `#[invariant(M)]`.
+    Invariant,
+    /// `#[deadlock-free(M)]`.
+    DeadlockFree,
+    /// `#[stable(M)]`: `<>[] P`, once the predicate holds it survives every
+    /// fair step.
+    Stable,
+    /// `#[liveness(M)]`: `eventually P`, or `P ~> Q` when `to` is given.
+    Liveness {
+        to: Option<ast::Term>,
+        assume: Option<ast::Term>,
+        fair: Vec<ast::Name>,
+        strong_fair: Vec<ast::Name>,
+        fair_each: Vec<ast::Name>,
+        strong_fair_each: Vec<ast::Name>,
+    },
+    /// `#[recurrence(M, assume = A, fair = [...])]`: `[]<> P`, `P` recurs
+    /// infinitely often on every fair run. The same shape as `#[liveness]`
+    /// with an always-true antecedent, but a distinct temporal kind with its
+    /// own refusal (a `P` no reachable state satisfies is vacuous), and, on a
+    /// recursive definition rather than a machine, the structural-recursion
+    /// cycle check of the retired `contract recurrence ... recur (P)`.
+    Recurrence {
+        assume: Option<ast::Term>,
+        fair: Vec<ast::Name>,
+        strong_fair: Vec<ast::Name>,
+        fair_each: Vec<ast::Name>,
+        strong_fair_each: Vec<ast::Name>,
+    },
+    /// `#[refines(A)]`, with the measure from `#[measure(g)]` when present.
+    Refines { measure: Option<ast::Term> },
+}
+
+impl TemporalAttrKind {
+    /// The attribute spelling this record came from, for diagnostics.
+    fn attr_name(&self) -> &'static str {
+        match self {
+            TemporalAttrKind::Invariant => "invariant",
+            TemporalAttrKind::DeadlockFree => "deadlock-free",
+            TemporalAttrKind::Stable => "stable",
+            TemporalAttrKind::Liveness { .. } => "liveness",
+            TemporalAttrKind::Recurrence { .. } => "recurrence",
+            TemporalAttrKind::Refines { .. } => "refines",
+        }
+    }
+
+    /// Whether two records claim the same contract slot on one function: a
+    /// signature and its equation each carry the declaration's attributes,
+    /// so the same attachment is recorded twice and kept once.
+    fn same_slot(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (TemporalAttrKind::Invariant, TemporalAttrKind::Invariant)
+                | (TemporalAttrKind::DeadlockFree, TemporalAttrKind::DeadlockFree)
+                | (TemporalAttrKind::Stable, TemporalAttrKind::Stable)
+                | (TemporalAttrKind::Liveness { .. }, TemporalAttrKind::Liveness { .. })
+                | (TemporalAttrKind::Recurrence { .. }, TemporalAttrKind::Recurrence { .. })
+                | (TemporalAttrKind::Refines { .. }, TemporalAttrKind::Refines { .. })
+        )
+    }
+}
+
+/// One `#[recurrence(f)]` claim on a recursive *definition* `f`: the
+/// definition-recursion form of the retired `contract recurrence ... for f`
+/// (core specification section 10). The predicate is the annotated function's
+/// own body, read over `f`'s parameters (positionally); `f`'s cycles must
+/// re-establish it. Prepared where `f`'s parameter scope exists and checked in
+/// `finish_fn`, against the resolved per-step write log.
+struct DefinitionRecurrenceClaim {
+    /// The annotated predicate function.
+    predicate: String,
+    span: ast::Span,
+    /// The contracted definition (`Module.name`), for diagnostics and rows.
+    display: String,
+    /// The definition's parameter names, positionally (the spelling the write
+    /// log and the subject resolution speak).
+    param_names: Vec<String>,
+    /// The predicate's parameters bound at the definition's domains, in
+    /// position order.
+    params: Vec<(String, Ty)>,
+    /// The definition's equations (the cycle walk).
+    eqs: Vec<ast::Equation>,
+    /// The predicate's single equation (its patterns and body).
+    pred: ast::Equation,
+    def_span: ast::Span,
+}
+
+#[derive(Default)]
+struct EvCallClosures {
+    writes: Option<std::sync::Arc<HashMap<GlobalId, bool>>>,
+    closure_writes: Option<std::sync::Arc<HashMap<GlobalId, bool>>>,
+    post_write_formals: Option<std::sync::Arc<HashMap<GlobalId, std::collections::HashSet<usize>>>>,
+    post_param_calls: Option<std::sync::Arc<HashMap<GlobalId, Vec<(usize, usize)>>>>,
+}
+
+/// Candidate `#[diverges]` definition recorded during `check_fn_body` for
+/// post-SCC / post-propagation `redundant-diverges` warning analysis.
+#[derive(Clone, Debug)]
+struct RedundantDivergesCandidate {
+    key: String,
+    unit_key: (String, String),
+    module: String,
+    name: String,
+    span: ast::Span,
+    deny_warnings: bool,
+    self_ok: bool,
+    arity: usize,
+    calls: Option<Vec<LogicalCallSite>>,
+}
+
 struct Checker {
     uni: CheckerUnifier,
     values: HashMap<String, Vec<ValueInfo>>,
@@ -6015,6 +8033,9 @@ struct Checker {
     qualified_by_prim_unit: HashMap<String, Vec<(String, String)>>,
     types: HashMap<String, Vec<TypeKind>>,
     qualified_types: HashMap<(String, String), TypeKind>,
+    type_aliases: HashMap<String, Vec<TypeAliasInfo>>,
+    qualified_type_aliases: HashMap<(String, String), TypeAliasInfo>,
+    expanded_type_aliases: RefCell<HashMap<(String, String), (Ty, Vec<ParamKind>)>>,
     sigs: HashMap<String, Vec<SigInfo>>,
     /// Semantic dictionary families use the declaring signature identity.
     /// The bare-name registry above is only for lexical name lookup.
@@ -6038,6 +8059,22 @@ struct Checker {
     // source AST, never as provisional checked types or evidence.
     defer_generated_headers: bool,
     deferred_headers: HashMap<(String, String), (ast::Decl, Vec<ast::Attribute>)>,
+    /// Whether every module's export surface has been refreshed once
+    /// (`refresh_module_surfaces`); after that a refresh revisits only the
+    /// modules in `surface_stale` and the modules their surfaces reach.
+    surfaces_settled: bool,
+    /// Modules whose declarations changed since the last surface refresh:
+    /// collected, given generated declarations, or given a deferred header.
+    surface_stale: std::collections::BTreeSet<String>,
+    /// Each module's declared names, built once per surface refresh so a
+    /// module importing another without an export list reads them without
+    /// a scan of every declaration table.
+    surface_names_index: Option<HashMap<String, Vec<String>>>,
+    /// Value headers whose scheme Step 2 pre-registered so `signature`
+    /// method schemes could resolve them in index position. Step 3
+    /// replaces each and removes its row; the row never outlives its
+    /// module's collection.
+    pre_registered_headers: HashSet<(String, String)>,
     declaration_bindings: HashMap<(ast::LocalBinding, ast::RefKind), (String, String)>,
     /// The strongly connected group of data declarations a positivity check
     /// covers, by `(module, name)` (core specification section 2, mutual
@@ -6056,18 +8093,23 @@ struct Checker {
     /// Defining module for each `data instance` constructor `(family_identity, ctor_name) -> defining_module`.
     data_family_ctor_modules: HashMap<(String, String), String>,
     /// Registered `data instance` LHS patterns per data family identity (for non-overlap checks).
+    #[allow(dead_code)]
     data_instance_patterns: HashMap<String, Vec<(Vec<String>, Vec<Ty>)>>,
     /// Constructors defined by `data instance` per defining module: `module -> Vec<(family_identity, ctor_name, tag)>`.
     data_instance_ctors: HashMap<String, Vec<(String, String, usize)>>,
-    /// Constructor-local type parameters for `data instance` constructors: `(ctor_module, ctor_name) -> Vec<String>`.
-    ctor_local_ty_params: HashMap<(String, String), Vec<String>>,
     /// Counter for fresh branch-local rigid type/index parameters introduced by GADT / data-family pattern refinement.
     gadt_skolem_counter: usize,
     provisional_declarations: bool,
     declaration_needs_headers: Cell<bool>,
     declaration_pending: Cell<usize>,
     fns: Vec<FnDef>,
-    lam_counter: usize,
+    /// The next index per generated-name stem (`Main.f` for `Main.f.lam3`,
+    /// `Main.letrec#` for `Main.letrec#0`). A stem always contains the
+    /// definition or module that owns the name, so a generated name never
+    /// depends on how many names another module generated: checking a
+    /// dependency from its interface instead of its source leaves this
+    /// program's names unchanged.
+    name_counters: HashMap<String, usize>,
     /// `letrec` member lambdas awaiting their code generation unit:
     /// elaborated with their final unit id already chosen, finalized in
     /// `finish_fn` beside the enclosing definition's hoisted lambdas
@@ -6081,6 +8123,54 @@ struct Checker {
     forall_binder_counter: Cell<usize>,
     want_counter: usize,
     wants: Vec<Want>,
+    /// Per module, each method occurrence's source span and the instance
+    /// dictionary its want resolved to (`record_method_dispatch`).
+    method_dispatch: HashMap<String, Vec<(ast::Span, Option<GlobalId>)>>,
+    /// The named instance a `with` supply binds to each local (`with (sub
+    /// = WrappingSubI64) in ...`), by its dictionary's unit.
+    supplied_dicts: HashMap<LocalId, DictActual>,
+    /// For each definition, the method slots it dispatches through a
+    /// dictionary *parameter* (a `Run a =>` context binder or a `with`-bound
+    /// parameter), keyed by that parameter's local and by the class it is a
+    /// dictionary for. A caller that supplies a concrete instance at such a
+    /// parameter reaches that instance's methods through this summary, which
+    /// `propagate_param_dispatches` turns into real edges at each resolved
+    /// call. Interior mutability because the termination collector reads the
+    /// body with `&self`.
+    /// Per definition, per dictionary parameter: the class, the method slots
+    /// dispatched through it, and for each slot the *actual* structural origins
+    /// of the arguments passed at the dispatch site (column -> relation in the
+    /// definition's own parameter space). A caller composes these with its own
+    /// origins; an identity relation is never assumed.
+    param_dispatch: std::cell::RefCell<
+        HashMap<(String, String), Vec<ParamDispatch>>,
+    >,
+    /// The method wants the termination walk resolved to a concrete instance
+    /// unit (it recorded the call with its arguments). Solve time must not add
+    /// a second, descent-less site for these, but must add one for every other
+    /// method want: deduping by callee would drop a descent-less edge whenever
+    /// another call to the same unit was resolved with descent.
+    walk_resolved_wants: std::cell::RefCell<std::collections::HashSet<usize>>,
+    /// The resolution tree each applied dictionary argument transports, keyed
+    /// by the supplying definition and then by the callee it supplies. A
+    /// `fill_evidence`-solved dictionary argument becomes an `InstDict` in the
+    /// core, but the tree (including sub-dictionaries and forwarded binders)
+    /// is what a callee that dispatches through the parameter needs, so it is
+    /// carried here from resolution, not re-derived from the lowered shape.
+    ///
+    /// Recorded independently of `runtime_call_sites`: a supplier with no row
+    /// (`#[decreases]`, `corec`, `$`) still has a checked call and still
+    /// supplies its dictionary, and its callee's dispatch edges must be found.
+    applied_dict_actuals: HashMap<(String, String), Vec<((String, String), Option<ast::Span>, usize, DictActual)>>,
+    /// Each definition's parameter dictionaries in signature order: the local,
+    /// the class it is a dictionary for, and its position in the definition's
+    /// leading argument list (the erased dictionary arguments a call passes
+    /// before the value arguments).
+    param_dictionary_order: HashMap<(String, String), Vec<(LocalId, String)>>,
+    /// Parameter arities of imported dispatchers (`(module, name) -> arity`),
+    /// so propagated edges originating from a source-removed imported helper
+    /// carry an accurate SCT source column count.
+    imported_dispatch_arity: HashMap<(String, String), usize>,
     /// Module currently being checked, used for unqualified resolution.
     current_module: String,
     /// Modules whose exports are in scope unqualified.
@@ -6095,18 +8185,28 @@ struct Checker {
     module_views: HashMap<String, Vec<ImportView>>,
     /// Each module's `export` items; a module with none exports its
     /// declared names as before.
+    /// Export lists as written, known for every module before any is
+    /// collected, so that they do not depend on source order.
+    written_exports: HashMap<String, Vec<ast::ExportItem>>,
     module_exports: HashMap<String, Vec<ast::ExportItem>>,
-    /// Each module's `import data` bindings, in declaration order.
-    module_data_imports: HashMap<String, Vec<ast::ImportData>>,
-    /// The `import data` bindings' provenance (converter identity and
-    /// file content hash), for the artifact manifest.
+    /// The `import data` / snapshot bindings' provenance, for the artifact manifest.
     data_imports: Vec<DataImport>,
     /// Each module's export surface: the name as its importers see it to
     /// the definition it names (a re-export names another module's
     /// definition).
     module_surface: HashMap<String, HashMap<String, SurfaceName>>,
+    /// Syntactic declaration names per module collected in Pass 1 so export
+    /// surfaces can resolve before Pass 2/3 types, signatures, and values are built.
+    declared_surface_names: HashMap<String, HashSet<String>>,
+    /// The type names each module declares syntactically in Pass 1, so a
+    /// `(..)` export can tell a type from a value before Pass 2/3 build
+    /// the type table.
+    declared_type_names: HashMap<String, HashSet<String>>,
+    /// Each declared type's constructor names, in declaration order, by
+    /// `(module, type)`: what `export T (..)` exports beside `T`.
+    declared_type_ctors: HashMap<(String, String), Vec<String>>,
     /// Top-level signature schemes, keyed by `(module, name)`.
-    top_schemes: HashMap<(String, String), Scheme>,
+    top_schemes: HashMap<(String, String), Arc<Scheme>>,
     /// Parameter identity captured at this check's actual lowering boundary.
     source_captures: HashMap<GlobalId, crate::source_carriers::SourceCapture>,
     source_primitive_calls: Option<HashMap<LocalId, crate::source_carriers::SourcePrimitiveCall>>,
@@ -6118,6 +8218,25 @@ struct Checker {
     syntax_context_values: HashMap<(String, String), Vec<ast::Name>>,
     /// Top-level equations in declaration order, with positions stable across macro expansion.
     top_eqs: Vec<(String, String, Arc<ast::Equation>)>,
+    /// Each definition's visible parameter count, recorded when its
+    /// equations are registered. A checked module's equations are
+    /// replaced by a placeholder once its bodies are done, so the
+    /// equation no longer carries its patterns; the arity must not be
+    /// read from the released equation.
+    top_visible_arity: HashMap<String, usize>,
+    /// Which `(module, name, position)` `%1` `Concurrent` parameters are
+    /// used exactly once in a form that preserves the caller's one-shot
+    /// promise. A caller's `%1` capture may move into such a position and
+    /// nowhere else.
+    concurrent_param_oneshot: HashMap<String, bool>,
+    /// Per definition unit, its `%1` computation parameters and how the
+    /// checked Core uses each one: the uses recorded at the definition's
+    /// end, before any caller is judged. Resolved to a least fixed point by
+    /// [`Checker::resolve_concurrent_param_oneshot`].
+    core_param_uses: HashMap<(String, usize), Vec<CoreParamUse>>,
+    /// The number of `core_param_uses` entries the last resolution saw, so a
+    /// later caller re-resolves once new definitions have recorded facts.
+    concurrent_param_resolved_facts: usize,
     top_eqs_by_module: HashMap<String, ModuleEquations>,
     /// Built only if index reduction needs the source equations for a symbol.
     top_eqs_by_symbol: std::cell::OnceCell<HashMap<String, Vec<usize>>>,
@@ -6126,18 +8245,27 @@ struct Checker {
     instance_defs: Vec<InstanceDef>,
     /// Instances awaiting body checking, keyed by module.
     instance_defs_pending: HashMap<String, Vec<ast::InstDecl>>,
+    /// World-sensitive dictionary slots by defining module and method
+    /// unit. An empty group selects the signature's own default.
+    world_methods: HashMap<String, crate::native_wire::WorldMethods>,
     /// Instance heads awaiting conversion, in declaration order: an
     /// instance head names a class and a target type, and both may live
     /// in modules collected later (the prelude split's family), so the
     /// heads convert once every module is collected (the pass before
     /// `finish_module_params` and again after staging).
     pending_instance_heads: Vec<(String, ast::InstDecl)>,
+    resolve_ladders: HashMap<String, ast::ResolveDecl>,
     /// The embedded prelude family's collected modules: their instance
     /// heads drop (with their bodies) when a shadowing source module
     /// replaced the class's home without declaring the class, because
     /// such a program never had those instances (the source module IS
     /// the program's version of that home).
     embedded_modules: std::collections::HashSet<String>,
+    /// Modules checked against a dependency package's compiled interface
+    /// (design/interface-checking.md section 4.1): their headers come from
+    /// the package's declaration table, they have no bodies here, and they
+    /// publish the package's own interface.
+    pub(crate) imported_modules: std::collections::HashSet<String>,
     /// Family modules an explicit source module shadowed: such a
     /// program's version of a home can lack the names the family's
     /// instance bodies expect (a stub replacing a class module), and a
@@ -6167,13 +8295,27 @@ struct Checker {
     /// arity.
     /// Integer literals awaiting type determination, in creation order.
     literal_pends: Vec<PendLit>,
+    /// Template splices awaiting the type of their expression.
+    pending_splices: Vec<PendingSplice>,
+    /// Quotations awaiting the kind their uses give them.
+    pending_quotes: Vec<PendingQuote>,
+    /// The next [`PendingQuote`] id, never reused, so a decided
+    /// quotation's body lands in the node its marker came from.
+    pending_quote_counter: usize,
+    /// Optic literals whose source type was still unconstrained when visited (e.g. `map .name users`).
+    pending_optics: Vec<PendingOptic>,
+    pending_optic_combinators: Vec<PendingOpticCombinator>,
+    pending_optic_counter: usize,
+    /// Domain-diagnostic provenance attached to optic wants/spans.
+    optic_provenances: HashMap<usize, (Vec<OpticSegmentFact>, Option<OpticTypeChangeFact>)>,
+    optic_span_provenances: HashMap<(u32, u32), (Vec<OpticSegmentFact>, Option<OpticTypeChangeFact>)>,
     /// Collection literals' fold boundaries, in creation order (surface
     /// grammar local amendments section 10): the `LitFold` nodes index
     /// it, and the fold pass fills each record.
     literal_folds: Vec<LitFold>,
     /// The staging context the literal fold evaluates in (the D92
     /// evaluator's file and replay inputs).
-    fold_scx: Option<StagingCx>,
+    fold_scx: Option<std::sync::Arc<StagingCx>>,
     /// Implicit index arguments awaiting their solved values, in creation
     /// order (insert-and-solve, dependent core kernel design, section 2).
     idx_pends: Vec<IdxPend>,
@@ -6191,6 +8333,8 @@ struct Checker {
     /// total fragment, checked for termination and never emitted
     /// (core specification sections 3 and 8).
     logical: std::collections::HashSet<(String, String)>,
+    /// Only explicit `spec` definitions can supply primitive equations.
+    specification_functions: HashSet<(String, String)>,
     /// `corec` declarations: definitions whose recursion must be
     /// productive (core language specification section 9).
     corec: std::collections::HashSet<(String, String)>,
@@ -6215,15 +8359,34 @@ struct Checker {
     current_logical: Option<(String, String)>,
     /// Logical references recorded while checking one definition.
     pending_refs: Vec<(String, String)>,
+    /// Every unit a definition referenced, kept per definition so a rowless
+    /// supplier's callees are known when its dictionary actuals are recorded
+    /// (the same list `pending_refs` becomes after the body is checked).
+    definition_refs: HashMap<(String, String), Vec<(String, String)>>,
     /// Each logical definition's logical references, for the mutual
     /// recursion check (a looping function must not inhabit a `Prop`).
     logical_refs: HashMap<(String, String), Vec<(String, String)>>,
+    /// Per-definition arity and outgoing logical call-site origins for
+    /// mutual-SCC size-change termination (SCT) verification.
+    logical_call_sites: HashMap<(String, String), (usize, Vec<LogicalCallSite>)>,
     /// Set whenever a body adds or replaces edges. Modules with no new
     /// logical bodies can reuse the previous cycle check.
     logical_refs_dirty: bool,
     /// Checked bodies retained for termination checks of computations inside
     /// erased evidence. A pure arrow alone grants no termination authority.
     erasure_bodies: HashMap<GlobalId, (Vec<LocalId>, ECore)>,
+    /// Checked pure units whose body was not retained but was scanned at
+    /// definition time and observes no byte contents (the same
+    /// `native_core_effect` scan a retained body gets at each query).
+    /// Without it a released user body reads as a byte observer. The value
+    /// is the unit's runtime parameter count (dictionaries and implicit
+    /// values included), as a retained body's parameter list counts them:
+    /// the verdict covers no more arguments.
+    byte_free_units: HashMap<GlobalId, usize>,
+    /// When false (no user module uses proofs, refinements, rewrites, machines,
+    /// contracts, or mutation laws), large non-prelude user functions skip
+    /// retaining full `ECore` clones in `erasure_bodies`.
+    retain_all_user_erasure_bodies: bool,
     /// Actual pending evidence uses which crossed a write. Ordinary queries
     /// allocate no per-program metadata and cannot themselves create debts.
     native_no_byte_debts: RefCell<Vec<NativeNoByteDebt>>,
@@ -6241,6 +8404,9 @@ struct Checker {
     mutation_plugin_ids: HashSet<GlobalId>,
     comparison_facts: HashMap<LocalId, Vec<ComparisonCertificate>>,
     used_comparisons: RefCell<Vec<(ComparisonCertificate, ast::Span, String)>>,
+    /// Set by a comparison reading that reached a `prim` whose plan is not
+    /// validated yet; `checked_comparison_method` then defers to finish.
+    comparison_awaits_prim: Cell<bool>,
     pending_erasure_checks: Vec<(String, ast::Span, ECore)>,
     erasure_checks: HashMap<String, Vec<(ast::Span, ECore)>>,
     /// Top-level bindings recorded for the eager-reference-cycle check
@@ -6267,8 +8433,11 @@ struct Checker {
     /// module parameters as module arguments): their values are reached
     /// only through instantiation units.
     param_modules: std::collections::HashSet<String>,
-    /// The parameter declarations as parsed, by module; converted by
-    /// [`Checker::finish_module_params`] once every name is collected.
+    /// Each module's own declared parameter block (`m.params`), without
+    /// inherited ancestor parameters.
+    own_mod_param_asts: HashMap<String, Vec<ast::ParamDecl>>,
+    /// The parameter declarations as parsed (inherited + own), by module;
+    /// converted by [`Checker::finish_module_params`] once every name is collected.
     mod_param_asts: HashMap<String, Vec<ast::ParamDecl>>,
     /// Converted module parameters, by module.
     module_params: HashMap<String, Vec<ModParam>>,
@@ -6286,6 +8455,10 @@ struct Checker {
     unit_names: std::collections::HashSet<String>,
     /// Every collected module name, for unit-name collision checks.
     module_names: std::collections::HashSet<String>,
+    /// Nested module parent links (`child_full -> parent_full`).
+    parent_module: HashMap<String, String>,
+    /// Direct nested children per module (`parent_full -> {child_short_name}`).
+    nested_children: HashMap<String, HashSet<String>>,
     /// Instance dictionary units of parameterized modules' instances, by
     /// `(module, instance name)`: the wrappers' method forwarding reads
     /// them at unit emission.
@@ -6295,6 +8468,11 @@ struct Checker {
     /// Source binders retain declaration order and implicitness for
     /// interface kind metadata; the converted TypeKind supplies kinds.
     interface_binders: HashMap<(String, String), Vec<ast::TypeBinder>>,
+    /// Portable contracts by declaring type, and source modules which need
+    /// positional expansion again when encoding native declarations.
+    structural_aliases: HashMap<String, Vec<crate::interface::JsonValue>>,
+    slot_contracts: HashMap<(String, String), crate::interface::JsonValue>,
+    slot_sources: HashSet<String>,
     /// Captured while checking each source signature: the contract text
     /// keeps the binders and references the source wrote, which the
     /// checked scheme alone does not carry.
@@ -6327,14 +8505,34 @@ struct Checker {
     proof_pattern_values: HashSet<LocalId>,
     /// Runtime forall parameters already represented by identity in types.
     quantified_value_locals: HashSet<LocalId>,
+    /// Locals holding deferred code (a memo cell, a `delay`ed thunk, a
+    /// codata literal) whose bodies the byte scan found touch no byte
+    /// content, so running it cannot write a buffer (`note_deferred_run`).
+    byte_free_deferred: HashSet<LocalId>,
+    /// Memo cells whose cached value can hold byte evidence: their body
+    /// runs once, at the first demand, so the value it derives is dated
+    /// there and every later demand reuses that age (`note_memo_demand`).
+    memo_cells: HashSet<LocalId>,
+    /// Deferred bodies (a memo body, a `delay` thunk) that write a `Mut`
+    /// region: running one is an opaque write, which invalidates region
+    /// evidence even though the body's own write was journaled where it
+    /// was checked.
+    region_writing_deferred: HashSet<LocalId>,
+    /// Locals bound to a lambda whose body touches no byte content, with
+    /// its parameter count: a saturated call of one writes nothing.
+    byte_free_closures: HashMap<LocalId, usize>,
+    /// The inline evidence handlers around the body being checked,
+    /// innermost last.
+    handler_bytes: Vec<HandlerBytes>,
+    /// Set while a `decide` is elaborated, so only the outermost one
+    /// attaches the origin of its evaluation (`infer_builtin_app`).
+    decide_origin_pending: bool,
     /// Binders whose class is fixed without a type: dictionaries,
     /// capability evidence and markers.
     local_cls: HashMap<LocalId, crate::repr::Class>,
     /// Canonical keys of lexical capability types (`#[capability]` data/record
     /// declarations, in addition to the builtin `Io` capability).
     capability_types: HashSet<String>,
-    /// Where the elaboration created each binder (debug builds only), so
-    /// a binder lowering finds untyped names its source.
     local_origin: HashMap<LocalId, &'static std::panic::Location<'static>>,
     /// The rigid names of the type parameters of the definition being
     /// checked, in class-vector order (its hoisted lambdas and `letrec`
@@ -6361,11 +8559,18 @@ struct Checker {
     /// so every copy has one concrete representation and the local can
     /// run at a raw type at one use and a counted one at another.
     gen_defs: HashMap<LocalId, ECore>,
+    /// The wants of the definitions in `gen_defs`. Those definitions are
+    /// never emitted (each use is a copy with its own wants), so their
+    /// wants are templates for the copies, not obligations: the solver
+    /// sets them aside instead of reporting them unsolved.
+    template_wants: HashSet<usize>,
     /// Use counts accumulated for the definition being checked.
     uses: HashMap<LocalId, UseNode>,
     /// Enclosing branch `uses` frames saved by `isolate` so abort linearity
     /// checks see already-consumed linear binders along the current path.
     uses_stack: Vec<HashMap<LocalId, UseNode>>,
+    /// Active pattern-matrix row indices reached during `compile_rows`.
+    pattern_reached_stack: Vec<HashSet<usize>>,
     /// Effect labels handled by an enclosing aborting `HandleEvidence`.
     active_abort_labels: Vec<EffLabel>,
     /// Effect labels handled by an enclosing inline handler that resumes every
@@ -6376,13 +8581,15 @@ struct Checker {
     app_expected: Option<Ty>,
     /// Usage obligations of the definition's binders.
     obligations: HashMap<LocalId, Obligation>,
+    /// Active `using` guards in acquisition order.
+    using_guards: Vec<UsingGuard>,
+    /// Locals introduced by `using` binders; their cleanup consumes them on
+    /// exits where the body leaves them live.
+    using_resources: HashSet<LocalId>,
     /// Lazy-position nesting: lambda and thunk bodies.
     lam_depth: usize,
     /// Lazy-position nesting: memo cell bodies.
     memo_depth: usize,
-    /// `let`/`letrec` nesting being elaborated, bounded by
-    /// [`LET_DEPTH_LIMIT`] (`in_let`).
-    let_depth: usize,
     /// Memo-group regions currently in scope (region escape checking).
     active_regions: Vec<String>,
     /// One-shot frames: task bodies and `withScope` bodies being
@@ -6405,10 +8612,20 @@ struct Checker {
     body_tparams: Vec<String>,
     /// Free locals of known closures before local aliases erase their shape.
     local_closure_captures: HashMap<LocalId, Vec<LocalId>>,
-    /// Source definitions whose entire body directly forwards its parameters
-    /// to the task kernel. The call site checks their capture obligation.
-    task_forwarders: HashSet<GlobalId>,
-    checking_task_forwarder: bool,
+    /// What a let-bound value reaches when it is not a plain closure: a
+    /// thunk's captures, a constructor's or tuple's fields, a partial
+    /// application's arguments. A value whose construction is not visible
+    /// (a call result, a mutable constant) has no entry, so the task capture
+    /// rule falls back to its type (concurrency specification, section 3).
+    local_value_parts: HashMap<LocalId, Vec<LocalId>>,
+    /// The scrutinee each constructor or tuple field was matched out of:
+    /// a field reaches nothing its scrutinee does not.
+    pattern_parents: HashMap<LocalId, LocalId>,
+    /// The parameters of the definition being checked whose types carry a
+    /// computation with a `Concurrent` row. Every caller checked the
+    /// captures of what it passed there (surface syntax v2 section 7.5), so
+    /// they may cross a task boundary without further evidence.
+    concurrent_params: HashSet<LocalId>,
     /// Record-projection path accumulated for a `Proj` operand place.
     place_path: Vec<String>,
     /// User-declared effects by name (`effect L where ...`).
@@ -6416,15 +8633,49 @@ struct Checker {
     /// Effect heads declared with a `Type`-kinded parameter (`effect Throw e`).
     type_param_effects: HashSet<String>,
     /// Saved polymorphic ECore definitions performing/handling a type-parameterized effect.
-    ev_poly_defs: HashMap<GlobalId, EvPolyDef>,
+    ev_poly_defs: HashMap<GlobalId, Arc<EvPolyDef>>,
+    handler_loops: HashMap<GlobalId, Arc<HandlerLoopBody>>,
     /// Specialized `$ev_<hash>` units already emitted for `ev_poly_defs`.
     ev_poly_emitted: HashSet<GlobalId>,
+    /// A closed-type copy belongs to the module which requested it, not
+    /// the module whose name prefixes its linker symbol.
+    specialization_owners: HashMap<GlobalId, String>,
+    /// Generic definitions (and their hoisted units) whose code needs the
+    /// layout of a type family application their type parameters leave
+    /// unreduced, with the reason ([`Checker::family_layout_dependence`]).
+    /// Such a unit runs only as a copy specialized at types that reduce it.
+    family_layout_defs: HashMap<GlobalId, String>,
+    /// Instances with a method in `family_layout_defs`, with the reason
+    /// naming that method. Their dictionaries run as copies specialized at
+    /// the closed types of each construction
+    /// ([`Checker::specialize_family_instance`]).
+    family_layout_instances: HashMap<GlobalId, String>,
+    /// The checked bodies of the instance methods a specialized dictionary
+    /// may copy: the family-layout dependent ones and those that reach
+    /// their own instance's dictionary, by method unit.
+    family_method_defs: HashMap<GlobalId, Arc<EvPolyDef>>,
+    /// Specialized `$fl_<hash>` instances already emitted.
+    family_instances_emitted: HashSet<GlobalId>,
     /// Definition sites, independent of their public spelling and row label.
     effect_bindings: HashMap<(String, String), String>,
     /// Codata types by `(module, type name)` (codata and guardedness
     /// design, section 2): a record of delayed observations, built only by
     /// its observed construction form and eliminated only by observation.
     codata_types: HashSet<(String, String)>,
+    /// Declared base multiplicity (`%1` or `%aff`) of nominal types by `(module, type name)`.
+    type_mults: HashMap<(String, String), Mult>,
+    /// Modules declaring at least one `opaque data`, whose default export surface hides private constructors.
+    opaque_data_modules: HashSet<String>,
+    /// Module-private constructors introduced by `opaque data`, keyed by `(module, ctor_name)`.
+    opaque_data_ctors: HashSet<(String, String)>,
+    /// Monomorphic single-constructor `%1`/`%aff` wrappers eligible for automatic headerless unboxing.
+    auto_unbox_candidates: Vec<(String, String, ast::Span)>,
+    /// Per lowered unit, local IDs whose static type is `%1` or `%aff`.
+    type_unique_locals_acc: RefCell< std::collections::BTreeMap<String, std::collections::BTreeSet<usize>> >,
+    /// Lifted `spawn` closure worker units whose counted captures are all `DeepUnique`.
+    deep_unique_spawn_closures_acc: RefCell<std::collections::BTreeSet<String>>,
+    /// Memoized 0-ary nominal `type_mult` results keyed by `(types.len(), type_mults.len())`.
+    type_mult_0ary_cache: RefCell<(usize, usize, HashMap<(String, String), Mult>)>,
     /// Effect operations by `(module, name)`, for the dispatch gate.
     effect_ops: HashMap<(String, String), ()>,
     /// Continuation closures currently being elaborated (usage counting).
@@ -6440,6 +8691,9 @@ struct Checker {
     /// `using` binder with a provider class head selects the provider for
     /// its `do` blocks.
     seq_binders: Vec<ClassApp>,
+    /// Active local `do (Provider)` sequencing mode scoped by `lam_depth` so
+    /// nested lambdas/helpers never inherit a local `do` provider.
+    local_seq_mode: Option<(DoMode, usize)>,
     /// Continuation currently being elaborated at each continuation
     /// position, for `CpsWrap` nodes.
     current_cont: Vec<Cont>,
@@ -6458,6 +8712,11 @@ struct Checker {
     prop_param_locals: HashSet<LocalId>,
     editor_references: RefCell<Option<Vec<CheckedReference>>>,
     editor_modules: HashSet<String>,
+    /// Only enabled for incremental-session checks that consume `instance_searches`.
+    record_instance_searches: bool,
+    /// Modules whose function bodies the evaluator requested while
+    /// checking an incremental slice, including transitive calls.
+    staged_body_reads: HashSet<String>,
     /// The instance-search buckets the checks so far consulted, as
     /// `(declaration, class, head symbol)` (design/compilation-speed.md
     /// section 3, "negative lookups are dependencies"). A row is recorded
@@ -6465,8 +8724,11 @@ struct Checker {
     /// dependency that has to invalidate when a matching instance is
     /// added, and it is the only place that fact exists.
     instance_searches: RefCell<Vec<(String, String, String)>>,
-    /// The declaration whose check is running, for the rows above.
     current_declaration: String,
+    /// Active function symbol (`Module.fn`) during `check_equations`, used when `record_call_spans_demand` is true.
+    current_check_fn: String,
+    record_call_spans_demand: bool,
+    meta_call_spans: RefCell<HashMap<(String, String), std::collections::VecDeque<ast::Span>>>,
     scoped_type_env: RefCell<Vec<Env>>,
     /// Checked source-header value binders, before runtime locals exist.
     /// Captured references use their authoritative Env path instead.
@@ -6517,6 +8779,7 @@ struct Checker {
     checking_definitions: Vec<GlobalId>,
     /// Staging: the captured inputs of the build (file and subprocess
     /// reads), recorded for the artifact manifest's build identity.
+    #[allow(dead_code)]
     stage_inputs: Vec<StageInput>,
     /// Staging: declarations emitted by executed generators, keyed by the
     /// module they belong to.
@@ -6560,6 +8823,7 @@ struct Checker {
     represent_instances: HashMap<String, RepresentInfo>,
     /// Coherent `implicit instance ... :: Represent T C` map (`target_key -> inst_id`).
     implicit_reprs: HashMap<String, String>,
+    carrier_paths: CarrierPaths,
     /// Lexical `with (T via Inst) in body` override stack.
     repr_scope_stack: Vec<(String, String)>,
     /// Target key currently being implemented inside a `Represent` instance (or `"*"` during raw ADT ctor emission).
@@ -6595,6 +8859,27 @@ struct Checker {
     /// P20: the safety assertion set recorded per definition (attribute
     /// annotations specification section 10).
     safety_attrs: HashMap<String, SafetySet>,
+    /// `#[no-instrument]` units (function or module scope): excluded from
+    /// `Observe`/`Around` pointcuts (relational AOP proposal section 5).
+    wrap_no_instrument: HashSet<String>,
+    /// `#[allow-wrap]` units: `Around` wrapping permitted on a verified
+    /// kernel action or rewrite lemma.
+    wrap_allow: HashSet<String>,
+    /// `#[wrappable]` units: their exported body stays interceptable
+    /// across separate compilation.
+    wrap_wrappable: HashSet<String>,
+    /// `#[constant-time]` units: no `Observe` telemetry wrapper.
+    wrap_constant_time: HashSet<String>,
+    /// Modules carrying `#![test-only]`, so a `MockReplace` row written in
+    /// one is confined to a test build.
+    test_only_modules: HashSet<String>,
+    /// Validated `compiler/WrapFn` and `compiler/WrapOrder` rows awaiting
+    /// package-scope lowering (design/relational-aop-and-instrumentation-proposal.md).
+    pending_wrap_rows: Vec<crate::wrap_fn::WrapRow>,
+    pending_wrap_orders: Vec<crate::wrap_fn::WrapOrderRow>,
+    /// Whether this compilation is a test target: `cinch test` or a module
+    /// carrying `#![test-only]` (relational AOP proposal section 3).
+    wrap_test_build: bool,
     /// P20: module-scope safety state (`#[profile "jpl"]`,
     /// `#[deny-warnings]`, `#[global-allocator(...)]` on the module header).
     module_safety: HashMap<String, ModuleSafety>,
@@ -6626,33 +8911,34 @@ struct Checker {
     pending_simp_proofs: HashSet<(String, String)>,
     /// `proof` declarations whose bodies have passed full proof checking.
     checked_proofs: HashSet<(String, String)>,
+    /// May be cited explicitly under the existing assumption, but cannot
+    /// authorize an optimizer rule or a checked seal.
+    assumed_proofs: HashSet<(String, String)>,
     /// Sound, verified `#[simp]` lemma rules collected per module.
     simp_lemmas: HashMap<String, Vec<crate::simp::LemmaRule>>,
     /// P20: the user modules (the profiled program; the prelude family
     /// is not flight code).
     jpl_user_modules: HashSet<String>,
-    /// Temporal contracts awaiting the named definition's elaboration
-    /// (core specification section 10), keyed by `Module.name`: collected
-    /// at declaration time and verified with the definition.
-    pending_contracts: HashMap<(String, String), Vec<ast::ContractDecl>>,
     /// The verified temporal contract facts per definition, for the
     /// interface's contract rows (like the P20 assertion facts).
     contract_facts: HashMap<String, Vec<crate::interface::ContractFact>>,
+    /// Machine claims belong to the declaring predicate's module, not
+    /// to a same-named value or to a machine in another package.
+    machine_contracts: HashMap<String, Vec<crate::interface::ContractFact>>,
     /// The verified temporal contract rows for the artifact manifest
     /// (core specification section 10).
     temporal_rows: Vec<TemporalRow>,
+    /// The `#[recurrence]` claims on the definition whose body is being
+    /// elaborated: prepared where its parameter scope exists (the predicate's
+    /// own names bound at the definition's domains) and checked in
+    /// [`Checker::finish_fn`], where the per-step write log's regions have
+    /// resolved.
+    cur_definition_recurrences: Vec<DefinitionRecurrenceClaim>,
     /// Explored state-machine summaries retained for CLI (`cinch model`),
     /// REPL (`:machines`/`:explore`/`:trace`), and LSP hover.
     machine_reports: Vec<MachineReport>,
     /// Optional predicate trace result for `cinch model trace --where`.
     machine_trace_result: Option<(usize, String)>,
-    /// The temporal contracts pending on the definition being elaborated:
-    /// prepared before its body checks (the parameter scope) and verified
-    /// after constraint solving (the write log's regions resolve there).
-    cur_temporal: Option<TemporalPending>,
-    /// Rewrite declarations awaiting checking, in source order (modules
-    /// and compilation specification section 5).
-    pending_rewrites: Vec<(String, ast::RewriteDecl)>,
     /// `prim` declarations awaiting their deferred pass (primitive
     /// operations and inline target IR specification sections 2-6):
     /// capability conditions, justifications and body selection need
@@ -6660,11 +8946,15 @@ struct Checker {
     pending_prims: Vec<(String, ast::PrimDecl, Scheme)>,
     /// Source equations captured per `(module, name)` so `prim ... spec <fn>`
     /// can lower source specifications directly into `prim_verify::sem::SemGraph`.
-    spec_equations: HashMap<(String, String), ast::Equation>,
+    spec_equations: HashMap<(String, String), Arc<ast::Equation>>,
     /// Checked `prim` plans in declaration order (core specification
     /// section 11's manifest).
     prims: Vec<crate::core::PrimPlan>,
     prims_by_unit: HashMap<String, usize>,
+    /// Proof artifacts keyed by defining module and exact semantic goal.
+    /// They never grant authority by themselves: import replays each one
+    /// with the target's checker and trust policy.
+    prim_evidence: RefCell<HashMap<String, std::collections::BTreeMap<String, crate::interface::JsonValue>>>,
     /// The compile target profile: every atom of a `prim` body's `when`
     /// condition is read off this profile, never off the build host
     /// (primitive operations and inline target IR specification
@@ -6688,14 +8978,16 @@ struct Checker {
     /// The class law check rows for the artifact manifest: the honest
     /// record of what the sample-wise check decided.
     law_rows: Vec<crate::core::LawRow>,
-    /// Upgrade declarations awaiting checking, in source order (runtime
-    /// evolution specification section 3): the migration field checking
-    /// runs after every module's records and functions are known.
-    pending_upgrades: Vec<(String, ast::UpgradeDecl)>,
-    /// Explicit-state temporal machines (`machine Name where ...`) awaiting exploration.
+    /// Explicit-state temporal machines (`machine Name ...`) awaiting exploration.
     pending_machines: Vec<(String, ast::MachineDecl)>,
-    /// Checked stuttering refinements (`refines Concrete Abstract where ...`).
-    pending_refines: Vec<(String, ast::RefinesDecl)>,
+    /// Direct checked value dependencies of each module's machines.
+    machine_refs: HashMap<String, Vec<(String, String)>>,
+    /// Temporal attribute attachments (`#[invariant]`, `#[deadlock-free]`,
+    /// `#[liveness]`, `#[refines]` + `#[measure]`) awaiting verification
+    /// against the machine each names, in declaration order.
+    pending_temporal_attrs: Vec<PendingTemporalAttr>,
+    /// Machines marked `#[critical]` (uncapped exploration enforced unconditionally).
+    critical_machines: HashSet<String>,
     /// Schema compatibility evidence from checked upgrades, for the
     /// module's interface (runtime evolution specification section 11),
     /// keyed by module.
@@ -6715,6 +9007,77 @@ struct Checker {
     /// length at its derivation and the derivation span (the site an
     /// invalidation error names).
     ev_derivs: HashMap<LocalId, (usize, ast::Span)>,
+    /// The mutable locations a carrier's evidence is about: the regions a
+    /// `Dec (copyOut m < 5)` or a refined value observes, plus the global
+    /// byte-content epoch when it reads buffer content. A use of the
+    /// carrier is invalidated by a write to any of them. Absent means the
+    /// byte-content epoch alone, the conservative default.
+    ev_footprints: HashMap<LocalId, Vec<String>>,
+    /// Call-result origin markers inserted by `age_call_result`: `ev_oldest_in`
+    /// stops at these markers rather than walking into the callee head.
+    ev_call_origins: HashSet<LocalId>,
+    /// For locals bound directly to constructor/tuple/record applications (or
+    /// aliases thereof), maps `(local, runtime_slot_index)` to the carrier
+    /// local for that specific runtime field so fresh fields are not tainted
+    /// by stale sibling fields.
+    local_field_carriers: HashMap<(LocalId, usize), LocalId>,
+    /// Per definition, the formal parameter indices used after a write in
+    /// its checked body (directly, or by being forwarded at a callee formal
+    /// that is itself used after a write). A call passes an argument at such
+    /// an index to code that reads it after the write, so the argument's
+    /// evidence is stale there (tv1).
+    /// Current top-level definition being checked (`None` outside equation checks).
+    cur_def_id: Option<GlobalId>,
+    /// Maps each local in the current definition to the visible formal
+    /// parameter indices (`0..n_pats`) whose value/evidence it carries or aliases.
+    formal_origins: HashMap<LocalId, Vec<usize>>,
+    /// Per-runtime-field formal origins for constructor/tuple/record bindings.
+    local_field_formal_origins: HashMap<(LocalId, usize), Vec<usize>>,
+    /// Call-head identity `(callee_id, visible_args_applied, has_dirty_closure_arg)`
+    /// for locals bound to functions or partial applications.
+    call_head_origins: HashMap<LocalId, (GlobalId, usize, bool)>,
+    /// Per-runtime-field call-head origins for records/tuples/constructors.
+    local_field_call_origins: HashMap<(LocalId, usize), (GlobalId, usize, bool)>,
+    /// Transient call-head identity returned by `infer_inner` for partial apps.
+    recent_call_head: Option<(GlobalId, usize, bool)>,
+    /// Transient per-field call-head identities returned by record/tuple literals.
+    recent_field_call_heads: Vec<(usize, (GlobalId, usize, bool))>,
+    /// Formal/proof local reads recorded during elaboration alongside `ev_writes.len()`.
+    ev_formal_reads: RefCell<Vec<(LocalId, usize)>>,
+    /// Forwarding edges recorded directly at `Term::App` in the current definition:
+    /// `(callee_id, callee_visible_pos, caller_formal)`.
+    cur_def_formal_edges: Vec<(GlobalId, usize, usize)>,
+    pending_fn_formals: HashMap<GlobalId, (HashMap<LocalId, Vec<usize>>, Vec<(LocalId, usize)>, Vec<(GlobalId, usize, usize)>, usize)>,
+    /// Visible parameter count (`value_params.len()`) recorded per checked definition.
+    def_visible_arity: HashMap<GlobalId, usize>,
+    /// Per definition, whether its checked body may directly write memory (or call an unknown closure).
+    def_direct_write: HashMap<GlobalId, bool>,
+    /// Per definition, all `GlobalId`s called directly in its body.
+    def_calls: HashMap<GlobalId, Vec<GlobalId>>,
+    /// Per definition, `(callee_id, caller_formal)` pairs read after calling `callee_id`.
+    def_post_call_formals: HashMap<GlobalId, Vec<(GlobalId, usize)>>,
+    /// Per definition, `(closure_param, used_formal)` pairs where `used_formal`
+    /// is passed to or read after calling closure parameter `closure_param`.
+    def_post_param_calls: HashMap<GlobalId, Vec<(usize, usize)>>,
+    /// Per definition, whether its body (including nested lambdas) may write directly.
+    def_closure_direct_write: HashMap<GlobalId, bool>,
+    /// Per definition, all `GlobalId`s referenced inside its body or nested lambdas.
+    def_closure_callees: HashMap<GlobalId, Vec<GlobalId>>,
+    def_post_write_formals: HashMap<GlobalId, std::collections::HashSet<usize>>,
+    /// Per definition, its recorded forwarding edges `(callee, callee_pos, caller_formal)`.
+    /// Drives the forwarding fixpoint for `def_post_write_formals`.
+    def_formal_edges: HashMap<GlobalId, Vec<(GlobalId, usize, usize)>>,
+    /// Reverse adjacency indexes for edges recorded in `def_calls`,
+    /// `def_closure_callees`, `def_formal_edges`, and `def_post_call_formals`
+    /// so `record_def_ev_summary` can propagate monotone updates in
+    /// `ev_closure_cache` incrementally without scanning all definitions.
+    ev_rev_calls: HashMap<GlobalId, Vec<GlobalId>>,
+    ev_rev_closure_callees: HashMap<GlobalId, Vec<GlobalId>>,
+    ev_rev_formal_edges: HashMap<GlobalId, Vec<(GlobalId, usize, usize)>>,
+    ev_rev_post_call_formals: HashMap<GlobalId, Vec<(GlobalId, usize)>>,
+    /// Per-function memoized fixpoints for the `def_*` tables above,
+    /// incrementally maintained when definitions finish (`finish_fn`).
+    ev_closure_cache: RefCell<EvCallClosures>,
     /// Evidence uses recorded during elaboration (a stale check is deferred
     /// until regions unify, since a call's effect-row region may only
     /// resolve during constraint solving). Each is the evidence local, the
@@ -6728,9 +9091,21 @@ struct Checker {
     /// Proof-only value elaboration does not execute runtime calls.
     ev_erased_depth: usize,
     native_source_cohort: HashSet<GlobalId>,
+    /// Every checked `prim` unit's source shape: its `(module, name)`
+    /// key, scheme and parameter types. A unit that joins the native source
+    /// proof cohort after it was checked (a program proof reaching a
+    /// cached base primitive) takes its capture from here, exactly as
+    /// `check_prims_for` would have recorded it.
+    prim_source_shapes: HashMap<GlobalId, ((String, String), Arc<Scheme>, Vec<Ty>)>,
     native_source_proofs: NativeSourceProofs,
     native_pending_locals: HashMap<LocalId, usize>,
     native_live_evidence_types: HashSet<String>,
+    /// Data types none of whose fields can hold evidence or a closure,
+    /// their type arguments aside (`ty_may_hold_evidence`).
+    evidence_free_types: HashSet<String>,
+    /// Data types none of whose fields can hold a closure, their type
+    /// arguments aside (`ty_may_hold_closure`).
+    closure_free_types: HashSet<String>,
     /// Nested suffix checks observing whether ambient proof/refinement scope
     /// was consulted. This records dependencies, never proof decisions.
     pattern_scope_reads: RefCell<Vec<bool>>,
@@ -6780,6 +9155,145 @@ struct Checker {
     /// result refinement naming parameter `i` (positional `$a{i}`) reads
     /// over the name each row gives it (`row_result`).
     result_params: Vec<LocalId>,
+    /// M1.2c: canonical `Module.name` of `#[diverges]` functions (local and imported).
+    diverges_defs: HashSet<String>,
+    /// M1.2c: `#[diverges]` functions whose unbounded cycles all pass a `Cancel` checkpoint.
+    diverges_has_cancel: HashSet<String>,
+    /// Imported definitions an interface records as reaching a diverging
+    /// definition only past a cancellation checkpoint (`diverges:reached`):
+    /// roots of the viral reading and nothing else.
+    diverges_reached: HashSet<String>,
+    /// M1.2c: functions whose call graph reaches a `#[diverges]` function without a `Cancel` checkpoint.
+    reaches_uncancellable_diverges: HashSet<String>,
+    /// M1.2c: `#[decreases(expr, ...)]` attributes attached per `Module.name`.
+    decreases_attrs: HashMap<String, (Vec<ast::Term>, ast::Span)>,
+    /// Measures the checker found for a mutual recursion cycle whose members
+    /// carry no `#[decreases(...)]` of their own and have no size-change
+    /// descent. Each was proved by `verify_decreases_attribute` exactly as a
+    /// written measure is; a peer call reads its callee's measure from here.
+    synth_decreases: HashMap<String, (Vec<ast::Term>, ast::Span)>,
+    /// M1.2c: modules carrying `#![profile "jpl"]`.
+    #[allow(dead_code)]
+    profile_jpl_modules: HashSet<String>,
+    /// M1.2c: per-body `Cancel r` checkpoint tracking along current control-flow path.
+    branch_has_cancel_checkpoint: bool,
+    /// M1.2c: true while checking the `[Blocking, ..e] a` work thunk inside `run-blocking*`.
+    in_blocking_discharge: bool,
+    /// M1.2c: spans of self/mutual-SCC recursive calls in the current body without a `Cancel` checkpoint.
+    cur_unguarded_cancel_calls: Vec<ast::Span>,
+    /// M1.2c: whether the current body reached any uncancellable `#[diverges]` callee.
+    cur_reaches_uncancellable_diverges: bool,
+    /// M1.2c: spans of raw `[Blocking]` calls in the current body (not discharged via `run-blocking*`).
+    cur_raw_blocking_sites: Vec<ast::Span>,
+    /// M1.2c: spans of `run-blocking` (pool offload without cancel) calls in the current body.
+    cur_run_blocking_sites: Vec<ast::Span>,
+    /// M1.2c: spans of `run-blocking-or-abandon` calls in the current body.
+    cur_run_blocking_abandon_sites: Vec<ast::Span>,
+    /// M1.2c: nesting depth of cancellable structured concurrency scopes (`spawn`/`with-background`/`timeout`/`race`).
+    cancellable_scope_depth: usize,
+    /// M1.2c: true on direct lambda entry of a `spawn` body so outer lambda isn't detached.
+    in_spawn_body_lam: bool,
+    /// M1.2c: span of `#[diverges]` attribute on the definition currently being checked.
+    cur_def_diverges_span: Option<ast::Span>,
+    /// M1.2c: mutual recursion SCC peers (`Module.name`) for the definition currently being checked.
+    cur_scc_peers: HashSet<String>,
+    /// M1.2c: recorded calls inside the current body `(callee_id, call_args, call_span)` for `#[decreases]`.
+    cur_decreases_calls: Vec<(String, Vec<ast::Term>, ast::Span)>,
+    /// M1.2c: parameter `(name, local_id, ty)` of the current equation (for `#[decreases]`).
+    #[allow(dead_code)]
+    cur_eq_param_names: Vec<(String, LocalId, Ty)>,
+    /// M1.2c: runtime call graph & SCT call sites for mutual recursion totality checking.
+    runtime_refs: HashMap<(String, String), Vec<(String, String)>>,
+    runtime_call_sites: HashMap<(String, String), (usize, Vec<LogicalCallSite>)>,
+    runtime_refs_dirty: bool,
+    /// `#[diverges]` definitions probed non-fatally for `redundant-diverges`.
+    redundant_diverges_candidates: Vec<RedundantDivergesCandidate>,
+    /// M1.2c: entry module names for host `main` root authority gating.
+    entry_modules: HashSet<String>,
+    /// M1.2c: callees invoked inside cancellable scopes (`spawn`/`with-background`/`timeout`/`race`)
+    /// checked post-propagation against `reaches_uncancellable_diverges`: `(span, callee_id, scope_kind)`.
+    cancellable_scope_callees: Vec<(ast::Span, String, &'static str)>,
+    /// M1.2c: whether any `Cancel` checkpoint (`poll-cancel`/`sleep-or-cancel`/`recv-or-cancel`/`run-blocking-with-cancel`)
+    /// appeared in the current definition body (across any branch).
+    cur_def_saw_cancel_checkpoint: bool,
+    /// M1.2c: definitions whose body contained at least one `Cancel` checkpoint.
+    defs_with_cancel_checkpoint: HashSet<String>,
+    /// M1.2c: call edges originating from a `#[diverges]` body without a preceding `Cancel` checkpoint.
+    unguarded_div_refs: HashSet<((String, String), (String, String))>,
+    /// Round 18: unguarded `Target::Param` dictionary dispatches `(caller_key, dict_pos, slot)`
+    /// inside a `#[diverges]` body, propagated across `Binder` forwarding.
+    unguarded_param_dispatches: HashSet<((String, String), usize, usize)>,
+    /// Round 18: runtime and logical units that received a self-edge `(u, u)` from
+    /// `propagate_param_dispatches` (must run through SCT/cancellability as 1-node SCCs).
+    propagated_self_cycles: HashSet<(String, String)>,
+    propagated_logical_self_cycles: HashSet<(String, String)>,
+    /// Round 18: propagated shortcut edges `(caller, method_unit)` guarded by either
+    /// caller's preceding cancel checkpoint or callee's unconditional checkpoint.
+    guarded_propagated_edges: HashSet<((String, String), (String, String))>,
+    /// M1.2c: class-wide opaque dispatches inside cancellable scopes: `(span, class, slot)`.
+    cancellable_scope_classes: Vec<(ast::Span, String, Option<usize>)>,
+    /// M1.2c: dictionary parameters of a caller forwarded into a cancellable scope: `(dict_pos, span)`.
+    cancellable_param_dispatches: HashMap<(String, String), Vec<(usize, ast::Span)>>,
+    /// M1.2c / Round 5: call sites reached inside cancellable scopes (including
+    /// `let`-bound closures/thunks, hoisted primitive args, and `#[diverges]` callers).
+    cancellable_call_sites: HashMap<(String, String), Vec<LogicalCallSite>>,
+    /// M1.2c / Round 5: opaque class dispatches inside cancellable scopes per caller:
+    /// `(class, slot, span)`, persisted via `.iface` assertions.
+    cancellable_opaque_classes: HashMap<(String, String), Vec<(String, Option<usize>, ast::Span)>>,
+    /// Round 11: Flow IR bodies and provenance for bounded polyvariant
+    /// cancellable-scope verification and `.iface` `"cancellable-flow="` export.
+    cancel_fns: HashMap<String, crate::cancellable::CFn>,
+    cancel_spans: HashMap<String, ast::Span>,
+    cancel_poly_instances: HashMap<String, String>,
+    cancel_owned_fns: HashSet<String>,
+    cancel_suspended_fns: HashSet<String>,
+    cancel_imported_inst_methods: HashMap<String, Vec<String>>,
+    unit_wrappers_emitted: bool,
+    /// Boxes synthesized by `laterFix` (guarded under `Delay` + clocked `Later k`).
+    later_fix_boxes: HashSet<LocalId>,
+    /// M1.3a: relational metaprogramming collected declarations, tables, sinks, and provenance.
+    meta_state: crate::meta_driver::MetaState,
+    /// M1.3b: v11 per-module exported meta payloads & Step 3 lemma/proof/call-summary facts.
+    frozen_meta_inputs: crate::meta_driver::FrozenInputs,
+    meta_exported_schemas: HashMap<String, Vec<crate::interface::MetaSchemaExport>>,
+    meta_exported_facts: HashMap<String, Vec<crate::interface::MetaFactExport>>,
+    meta_exported_rules: HashMap<String, Vec<crate::interface::MetaRuleExport>>,
+    meta_open_variants: HashMap<String, Vec<crate::interface::OpenVariantExport>>,
+    meta_call_summaries: HashMap<String, crate::interface::CallSummaryExport>,
+    #[allow(dead_code)]
+    meta_opt_hints_pending: Vec<crate::meta_driver::AppliedOptHint>,
+    #[allow(dead_code)]
+    lemma_records: HashMap<String, Vec<(String, String, bool, bool, String, ast::Span)>>,
+    #[allow(dead_code)]
+    proof_records: HashMap<String, Vec<(String, String, bool, String, ast::Span)>>,
+    /// M1.3c Area 1: demand-driven Step 3 extraction & elab-info recording.
+    elab_info_enabled: bool,
+    elab_info_records: Vec<crate::core_facts::ElabInfoRecord>,
+    step3_demand: crate::core_facts::Step3Demand,
+    core_fn_def_spans: HashMap<String, ast::Span>,
+    core_fn_spans: std::cell::RefCell<HashMap<String, Vec<ast::Span>>>,
+    /// M1.3c Area 4: open data scope registry & world-scope enforcement.
+    open_type_scopes: HashMap<String, crate::ast::OpenScope>,
+    static_open_ctors: HashSet<(String, String)>,
+    in_world_root_scope: bool,
+    #[allow(dead_code)]
+    used_world_meta_in_sig: bool,
+    allow_world_root_scope: bool,
+    open_world_ctors_meta: std::collections::BTreeMap<String, crate::core::OpenWorldCtorMeta>,
+    open_world_sealed_defs: Vec<crate::core::OpenWorldCtorMeta>,
+    open_world_seal_module: Option<String>,
+    /// M1.3c Area 3: `#[rewrite]` annotations and auto-harvested `signature` laws.
+    pending_rewrite_attrs: Vec<(String, String, Option<String>, ast::Span)>,
+    pending_law_rewrites: Vec<crate::core::RewriteRule>,
+    /// M1.3c Area 2: named instance method ASTs for parameterized `meta` modules.
+    named_instance_methods: HashMap<String, HashMap<String, (Vec<String>, ast::Term)>>,
+    ifds_dataflow_specs: Vec<crate::meta_dataflow::DataflowInstanceSpec>,
+    dep_flow_summaries: HashMap<String, Vec<crate::interface::FlowEdgeExport>>,
+    /// M1.3c R2: deferred `GuardMutation`/`NegativeMutation` `compiler/Test` entries executed post-Step-3/4.
+    pending_negative_tests: Vec<(String, String, String, ast::Span)>,
+    /// Tabled dictionary resolution cache (Selsam, Ullrich, de Moura 2020)
+    /// across wants and definitions within a stable module/instance epoch.
+    dict_table: RefCell<CheckerDictTable>,
 }
 
 /// A `generate do` block collected for compile-time execution (staging).
@@ -6791,6 +9305,7 @@ struct GenBlock {
 
 /// A `macro` definition's compile-time metadata (staging).
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 struct MacroInfo {
     /// Parameter count: the token-tree groups a call must supply.
     arity: usize,
@@ -6817,7 +9332,7 @@ pub struct DataImport {
 
 /// One import as the importing module sees it (surface grammar local
 /// amendments section 11).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct ImportView {
     /// The imported module's real name.
     target: String,
@@ -6879,7 +9394,7 @@ struct SurfaceName {
 /// constant values and which stayed runtime `from-list`/`from-map`
 /// calls. The list is the compiler report item; the artifact manifest
 /// records it beside the staging identity.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub struct LitFold {
     /// The code generation unit the literal lives in (the enclosing
     /// definition, filled when the fold runs).
@@ -6925,7 +9440,7 @@ pub struct StageInput {
 }
 
 fn fn_id(module: &str, name: &str) -> GlobalId {
-    GlobalId(format!("{module}.{name}"))
+    GlobalId::from_parts(module, name)
 }
 
 /// Two checked declarations of the same primitive denote the same index
@@ -6933,7 +9448,7 @@ fn fn_id(module: &str, name: &str) -> GlobalId {
 fn value_index_id(value: &ValueInfo) -> String {
     match value.kind {
         ValueKind::Prim(PrimOp::Bytes(BytesOp::Len | BytesOp::LenI64)) => BYTE_LENGTH_INDEX.to_string(),
-        _ => fn_id(&value.module, &value.name).0,
+        _ => fn_id(&value.module, &value.name).to_string(),
     }
 }
 
@@ -6958,11 +9473,12 @@ fn value_names_head(value: &ValueInfo, head: &str) -> bool {
 fn index_value_label(value: &ValueInfo) -> String {
     match value.kind {
         ValueKind::Prim(PrimOp::Bytes(BytesOp::Len)) => "byte-length".into(),
-        _ => fn_id(&value.module, &value.name).0,
+        _ => fn_id(&value.module, &value.name).to_string(),
     }
 }
 
 /// Collect checked function heads and arities without copying the index term.
+#[crate::grows_stack]
 fn index_term_heads(t: &ITerm, out: &mut Vec<(String, usize)>) {
     let mut push = |h: &str, k: usize| {
         if !out.iter().any(|(g, j)| g == h && *j == k) {
@@ -7001,6 +9517,7 @@ fn index_term_heads(t: &ITerm, out: &mut Vec<(String, usize)>) {
 }
 
 /// The named functions a proposition's index terms apply.
+#[crate::grows_stack]
 fn index_heads(p: &PTerm, out: &mut Vec<(String, usize)>) {
     match p {
         PTerm::Cmp(_, a, b) | PTerm::Eq(a, b) | PTerm::Bisim(_, a, b) => {
@@ -7023,7 +9540,16 @@ fn index_heads(p: &PTerm, out: &mut Vec<(String, usize)>) {
     }
 }
 
-/// Substitute row variables (by tail), region names, and type arguments inside an effect row.
+/// Explicit quantifier argument passed at `@T` / `@{ x = T }`.
+#[derive(Clone, Debug)]
+pub(crate) enum ExplicitQuantArg {
+    Type(Ty),
+    Row(EffRow),
+    Region(String),
+}
+
+/// Substitution of row variables (by tail or full row expression), region
+/// names, and type arguments inside an effect row.
 fn subst_row(
     r: &EffRow,
     rows: &HashMap<String, RowTail>,
@@ -7039,24 +9565,47 @@ fn subst_row_full(
     regions: &HashMap<String, String>,
     evidence: &HashMap<IndexEvidence, ITerm>,
 ) -> EffRow {
-    EffRow {
-        labels: r
-            .labels
-            .iter()
-            .map(|l| EffLabel {
-                head: l.head.clone(),
-                arg: l.arg.as_ref().map(|a| regions.get(a.as_str()).cloned().unwrap_or_else(|| a.to_string()).into()),
-                ty_arg: l.ty_arg.as_ref().map(|t| Box::new(Checker::subst_namespaces(t, types, rows, regions, evidence))),
-            })
-            .collect(),
-        tail: match &r.tail {
-            RowTail::Rigid(t) => rows.get(t.as_str()).cloned().unwrap_or(RowTail::Rigid(*t)),
-            other => other.clone(),
-        },
-    }
+    subst_row_exprs(r, types, rows, &HashMap::new(), regions, evidence)
+}
+
+#[crate::grows_stack]
+fn subst_row_exprs(
+    r: &EffRow,
+    types: &HashMap<String, Ty>,
+    rows: &HashMap<String, RowTail>,
+    row_exprs: &HashMap<String, EffRow>,
+    regions: &HashMap<String, String>,
+    evidence: &HashMap<IndexEvidence, ITerm>,
+) -> EffRow {
+    let mut labels: Vec<EffLabel> = r
+        .labels
+        .iter()
+        .map(|l| EffLabel {
+            head: l.head.clone(),
+            arg: l.arg.as_ref().map(|a| regions.get(a.as_str()).cloned().unwrap_or_else(|| a.to_string()).into()),
+            ty_arg: l.ty_arg.as_ref().map(|t| Box::new(Checker::subst_namespaces_rows(t, types, rows, row_exprs, regions, evidence))),
+        })
+        .collect();
+    let tail = RowTail::join(r.tail.parts().iter().map(|part| match part {
+        RowTail::Rigid(t) => {
+            if let Some(rep) = row_exprs.get(t.as_str()) {
+                for l in &rep.labels {
+                    if !labels.contains(l) {
+                        labels.push(l.clone());
+                    }
+                }
+                rep.tail.clone()
+            } else {
+                rows.get(t.as_str()).cloned().unwrap_or(RowTail::Rigid(*t))
+            }
+        }
+        other => other.clone(),
+    }));
+    EffRow { labels, tail }
 }
 
 impl Checker {
+    #[crate::grows_stack]
     fn new() -> Self {
         Checker {
             uni: CheckerUnifier::new(),
@@ -7067,6 +9616,9 @@ impl Checker {
             qualified_by_prim_unit: HashMap::new(),
             types: HashMap::new(),
             qualified_types: HashMap::new(),
+            type_aliases: HashMap::new(),
+            qualified_type_aliases: HashMap::new(),
+            expanded_type_aliases: RefCell::new(HashMap::new()),
             sigs: HashMap::new(),
             class_sigs: HashMap::new(),
             qualified_sigs: HashMap::new(),
@@ -7083,6 +9635,10 @@ impl Checker {
             collecting_declarations: false,
             defer_generated_headers: false,
             deferred_headers: HashMap::new(),
+            surfaces_settled: false,
+            surface_stale: std::collections::BTreeSet::new(),
+            surface_names_index: None,
+            pre_registered_headers: HashSet::new(),
             declaration_bindings: HashMap::new(),
             data_groups: HashMap::new(),
             open_data_families: std::collections::HashSet::new(),
@@ -7093,27 +9649,36 @@ impl Checker {
             data_family_ctor_modules: HashMap::new(),
             data_instance_patterns: HashMap::new(),
             data_instance_ctors: HashMap::new(),
-            ctor_local_ty_params: HashMap::new(),
             gadt_skolem_counter: 0,
             provisional_declarations: false,
             declaration_needs_headers: Cell::new(false),
             declaration_pending: Cell::new(0),
             fns: Vec::new(),
-            lam_counter: 0,
+            name_counters: HashMap::new(),
             pending_rec: Vec::new(),
             next_local: 0,
             param_counter: 0,
             forall_binder_counter: Cell::new(0),
             want_counter: 0,
             wants: Vec::new(),
+            method_dispatch: HashMap::new(),
+            supplied_dicts: HashMap::new(),
+            param_dispatch: std::cell::RefCell::new(HashMap::new()),
+            walk_resolved_wants: std::cell::RefCell::new(std::collections::HashSet::new()),
+            applied_dict_actuals: HashMap::new(),
+            param_dictionary_order: HashMap::new(),
+            imported_dispatch_arity: HashMap::new(),
             current_module: String::new(),
             visible: Vec::new(),
             scope_views: Vec::new(),
             module_views: HashMap::new(),
+            written_exports: HashMap::new(),
             module_exports: HashMap::new(),
-            module_data_imports: HashMap::new(),
             data_imports: Vec::new(),
             module_surface: HashMap::new(),
+            declared_surface_names: HashMap::new(),
+            declared_type_names: HashMap::new(),
+            declared_type_ctors: HashMap::new(),
             top_schemes: HashMap::new(),
             source_captures: HashMap::new(),
             source_primitive_calls: None,
@@ -7122,13 +9687,20 @@ impl Checker {
             syntax_implicit_values: HashMap::new(),
             syntax_context_values: HashMap::new(),
             top_eqs: Vec::new(),
+            top_visible_arity: HashMap::new(),
+            concurrent_param_oneshot: HashMap::new(),
+            core_param_uses: HashMap::new(),
+            concurrent_param_resolved_facts: 0,
             top_eqs_by_module: HashMap::new(),
             top_eqs_by_symbol: std::cell::OnceCell::new(),
             top_recursion_groups: RefCell::new(HashMap::new()),
             instance_defs: Vec::new(),
             instance_defs_pending: HashMap::new(),
+            world_methods: HashMap::new(),
             pending_instance_heads: Vec::new(),
+            resolve_ladders: HashMap::new(),
             embedded_modules: std::collections::HashSet::new(),
+            imported_modules: std::collections::HashSet::new(),
             shadowed_modules: std::collections::HashSet::new(),
             self_instance: None,
             perf: EffRow::pure(),
@@ -7137,6 +9709,14 @@ impl Checker {
             prelude_default: String::new(),
             module_preludes: std::collections::HashMap::new(),
             literal_pends: Vec::new(),
+            pending_splices: Vec::new(),
+            pending_quotes: Vec::new(),
+            pending_quote_counter: 0,
+            pending_optics: Vec::new(),
+            pending_optic_combinators: Vec::new(),
+            pending_optic_counter: 0,
+            optic_provenances: HashMap::new(),
+            optic_span_provenances: HashMap::new(),
             literal_folds: Vec::new(),
             fold_scx: None,
             idx_pends: Vec::new(),
@@ -7144,6 +9724,7 @@ impl Checker {
             declared_parameter_kinds: RefCell::new(Vec::new()),
             in_kind_annotation: Cell::new(false),
             logical: std::collections::HashSet::new(),
+            specification_functions: HashSet::new(),
             corec: std::collections::HashSet::new(),
             corec_proofs: std::collections::HashSet::new(),
             allow_eval: true,
@@ -7152,9 +9733,13 @@ impl Checker {
             wit_adapters: Vec::new(),
             current_logical: None,
             pending_refs: Vec::new(),
+            definition_refs: HashMap::new(),
             logical_refs: HashMap::new(),
+            logical_call_sites: HashMap::new(),
             logical_refs_dirty: false,
             erasure_bodies: HashMap::new(),
+            byte_free_units: HashMap::new(),
+            retain_all_user_erasure_bodies: true,
             native_no_byte_debts: RefCell::new(Vec::new()),
             erasure_type_params: HashMap::new(),
             pending_runtime_arithmetic: RefCell::new(Vec::new()),
@@ -7168,6 +9753,7 @@ impl Checker {
             mutation_plugin_ids: HashSet::new(),
             comparison_facts: HashMap::new(),
             used_comparisons: RefCell::new(Vec::new()),
+            comparison_awaits_prim: Cell::new(false),
             pending_erasure_checks: Vec::new(),
             erasure_checks: HashMap::new(),
             top_binds: Vec::new(),
@@ -7176,6 +9762,7 @@ impl Checker {
             smaller: HashMap::new(),
             module_imports: HashMap::new(),
             param_modules: std::collections::HashSet::new(),
+            own_mod_param_asts: HashMap::new(),
             mod_param_asts: HashMap::new(),
             module_params: HashMap::new(),
             cur_mod_params: Vec::new(),
@@ -7183,8 +9770,13 @@ impl Checker {
             units: Vec::new(),
             unit_names: std::collections::HashSet::new(),
             module_names: std::collections::HashSet::new(),
+            parent_module: HashMap::new(),
+            nested_children: HashMap::new(),
             param_inst_defs: HashMap::new(),
             module_fixities: Vec::new(),
+            structural_aliases: HashMap::new(),
+            slot_contracts: HashMap::new(),
+            slot_sources: HashSet::new(),
             interface_binders: HashMap::new(),
             interface_source_schemes: HashMap::new(),
             interface_method_schemes: HashMap::new(),
@@ -7200,6 +9792,12 @@ impl Checker {
             proof_pattern_equalities: HashMap::new(),
             proof_pattern_values: HashSet::new(),
             quantified_value_locals: HashSet::new(),
+            byte_free_deferred: HashSet::new(),
+            memo_cells: HashSet::new(),
+            region_writing_deferred: HashSet::new(),
+            byte_free_closures: HashMap::new(),
+            handler_bytes: Vec::new(),
+            decide_origin_pending: false,
             local_cls: HashMap::new(),
             capability_types: HashSet::new(),
             local_origin: HashMap::new(),
@@ -7208,15 +9806,18 @@ impl Checker {
             method_tparams: None,
             gen_locals: HashMap::new(),
             gen_defs: HashMap::new(),
+            template_wants: HashSet::new(),
             uses: HashMap::new(),
             uses_stack: Vec::new(),
+            pattern_reached_stack: Vec::new(),
             active_abort_labels: Vec::new(),
             active_exact_labels: Vec::new(),
             app_expected: None,
             obligations: HashMap::new(),
+            using_guards: Vec::new(),
+            using_resources: HashSet::new(),
             lam_depth: 0,
             memo_depth: 0,
-            let_depth: 0,
             active_regions: Vec::new(),
             oneshot_frames: Vec::new(),
             scope_frames: Vec::new(),
@@ -7225,20 +9826,35 @@ impl Checker {
             arena_checks: Vec::new(),
             body_tparams: Vec::new(),
             local_closure_captures: HashMap::new(),
-            task_forwarders: HashSet::new(),
-            checking_task_forwarder: false,
+            local_value_parts: HashMap::new(),
+            pattern_parents: HashMap::new(),
+            concurrent_params: HashSet::new(),
             place_path: Vec::new(),
             effects: HashMap::new(),
             type_param_effects: HashSet::new(),
             ev_poly_defs: HashMap::new(),
+            handler_loops: HashMap::new(),
             ev_poly_emitted: HashSet::new(),
+            specialization_owners: HashMap::new(),
+            family_layout_defs: HashMap::new(),
+            family_layout_instances: HashMap::new(),
+            family_method_defs: HashMap::new(),
+            family_instances_emitted: HashSet::new(),
             effect_bindings: HashMap::new(),
             codata_types: HashSet::new(),
+            type_mults: HashMap::new(),
+            opaque_data_modules: HashSet::new(),
+            opaque_data_ctors: HashSet::new(),
+            auto_unbox_candidates: Vec::new(),
+            type_unique_locals_acc: RefCell::new(Default::default()),
+            deep_unique_spawn_closures_acc: RefCell::new(Default::default()),
+            type_mult_0ary_cache: RefCell::new(Default::default()),
             effect_ops: HashMap::new(),
             conts: Vec::new(),
             cont_depth: 0,
             extents: Vec::new(),
             seq_binders: Vec::new(),
+            local_seq_mode: None,
             current_cont: Vec::new(),
             compile_time: false,
             record_quote_bindings: false,
@@ -7246,8 +9862,13 @@ impl Checker {
             prop_param_locals: HashSet::new(),
             editor_references: RefCell::new(None),
             editor_modules: HashSet::new(),
+            record_instance_searches: false,
+            staged_body_reads: HashSet::new(),
             instance_searches: RefCell::new(Vec::new()),
             current_declaration: String::new(),
+            current_check_fn: String::new(),
+            record_call_spans_demand: false,
+            meta_call_spans: RefCell::new(HashMap::new()),
             scoped_type_env: RefCell::new(Vec::new()),
             index_carriers: RefCell::new(Vec::new()),
             index_lambda_binders: RefCell::new(Vec::new()),
@@ -7288,6 +9909,7 @@ impl Checker {
             layout_recipes: HashMap::new(),
             represent_instances: HashMap::new(),
             implicit_reprs: HashMap::new(),
+            carrier_paths: CarrierPaths::default(),
             repr_scope_stack: Vec::new(),
             in_repr_impl: None,
             poly_repr_templates: HashMap::new(),
@@ -7305,16 +9927,24 @@ impl Checker {
             pending_statics: Vec::new(),
             static_names: HashSet::new(),
             safety_attrs: HashMap::new(),
+            wrap_no_instrument: HashSet::new(),
+            wrap_allow: HashSet::new(),
+            wrap_wrappable: HashSet::new(),
+            wrap_constant_time: HashSet::new(),
+            test_only_modules: HashSet::new(),
+            pending_wrap_rows: Vec::new(),
+            pending_wrap_orders: Vec::new(),
+            wrap_test_build: false,
             module_safety: HashMap::new(),
             global_alloc_hooks: Vec::new(),
             safety_records: Vec::new(),
             safety_facts: HashMap::new(),
-            pending_contracts: HashMap::new(),
             contract_facts: HashMap::new(),
+            machine_contracts: HashMap::new(),
             temporal_rows: Vec::new(),
+            cur_definition_recurrences: Vec::new(),
             machine_reports: Vec::new(),
             machine_trace_result: None,
-            cur_temporal: None,
             cur_runtime_decides: Vec::new(),
             cur_constructor_allocations: Vec::new(),
             cur_def_deny: false,
@@ -7324,33 +9954,65 @@ impl Checker {
             proof_todos: Vec::new(),
             pending_simp_proofs: HashSet::new(),
             checked_proofs: HashSet::new(),
+            assumed_proofs: HashSet::new(),
             simp_lemmas: HashMap::new(),
             jpl_user_modules: HashSet::new(),
-            pending_rewrites: Vec::new(),
             pending_prims: Vec::new(),
             spec_equations: HashMap::new(),
             prims: Vec::new(),
             prims_by_unit: HashMap::new(),
+            prim_evidence: RefCell::new(HashMap::new()),
             target: None,
             build: None,
             law_obligations: Vec::new(),
             pres_obligations: Vec::new(),
             law_rows: Vec::new(),
-            pending_upgrades: Vec::new(),
             pending_machines: Vec::new(),
-            pending_refines: Vec::new(),
+            machine_refs: HashMap::new(),
+            pending_temporal_attrs: Vec::new(),
+            critical_machines: HashSet::new(),
             upgrade_evidence: Vec::new(),
             hotpatch_entries: Vec::new(),
             rewrites: Vec::new(),
             ev_writes: Vec::new(),
             ev_derivs: HashMap::new(),
+            ev_footprints: HashMap::new(),
+            ev_call_origins: HashSet::new(),
+            local_field_carriers: HashMap::new(),
+            cur_def_id: None,
+            formal_origins: HashMap::new(),
+            local_field_formal_origins: HashMap::new(),
+            call_head_origins: HashMap::new(),
+            local_field_call_origins: HashMap::new(),
+            recent_call_head: None,
+            recent_field_call_heads: Vec::new(),
+            ev_formal_reads: RefCell::new(Vec::new()),
+            cur_def_formal_edges: Vec::new(),
+            pending_fn_formals: HashMap::new(),
+            def_visible_arity: HashMap::new(),
+            def_direct_write: HashMap::new(),
+            def_calls: HashMap::new(),
+            def_post_call_formals: HashMap::new(),
+            def_post_param_calls: HashMap::new(),
+            def_closure_direct_write: HashMap::new(),
+            def_closure_callees: HashMap::new(),
+            def_post_write_formals: HashMap::new(),
+            def_formal_edges: HashMap::new(),
+            ev_rev_calls: HashMap::new(),
+            ev_rev_closure_callees: HashMap::new(),
+            ev_rev_formal_edges: HashMap::new(),
+            ev_rev_post_call_formals: HashMap::new(),
+            ev_closure_cache: RefCell::new(EvCallClosures::default()),
             ev_uses: RefCell::new(Vec::new()),
             tactic_memo: RefCell::new(HashMap::new()),
             ev_erased_depth: 0,
             native_source_cohort: HashSet::new(),
+            prim_source_shapes: HashMap::new(),
             native_source_proofs: NativeSourceProofs::default(),
             native_pending_locals: HashMap::new(),
             native_live_evidence_types: HashSet::new(),
+            evidence_free_types: HashSet::new(),
+            closure_free_types: HashSet::new(),
             pattern_scope_reads: RefCell::new(Vec::new()),
             declaration_trace: checker_phase_clock(),
             ev_pre: HashMap::new(),
@@ -7362,6 +10024,81 @@ impl Checker {
             app_callee_depth: 0,
             param_facts: Vec::new(),
             result_params: Vec::new(),
+            diverges_defs: HashSet::new(),
+            diverges_has_cancel: HashSet::new(),
+            diverges_reached: HashSet::new(),
+            reaches_uncancellable_diverges: HashSet::new(),
+            decreases_attrs: HashMap::new(),
+            synth_decreases: HashMap::new(),
+            profile_jpl_modules: HashSet::new(),
+            branch_has_cancel_checkpoint: false,
+            in_blocking_discharge: false,
+            cur_unguarded_cancel_calls: Vec::new(),
+            cur_reaches_uncancellable_diverges: false,
+            cur_raw_blocking_sites: Vec::new(),
+            cur_run_blocking_sites: Vec::new(),
+            cur_run_blocking_abandon_sites: Vec::new(),
+            cancellable_scope_depth: 0,
+            in_spawn_body_lam: false,
+            cur_def_diverges_span: None,
+            cur_scc_peers: HashSet::new(),
+            cur_decreases_calls: Vec::new(),
+            cur_eq_param_names: Vec::new(),
+            runtime_refs: HashMap::new(),
+            runtime_call_sites: HashMap::new(),
+            runtime_refs_dirty: false,
+            redundant_diverges_candidates: Vec::new(),
+            entry_modules: HashSet::new(),
+            cancellable_scope_callees: Vec::new(),
+            cur_def_saw_cancel_checkpoint: false,
+            defs_with_cancel_checkpoint: HashSet::new(),
+            unguarded_div_refs: HashSet::new(),
+            unguarded_param_dispatches: HashSet::new(),
+            propagated_self_cycles: HashSet::new(),
+            propagated_logical_self_cycles: HashSet::new(),
+            guarded_propagated_edges: HashSet::new(),
+            cancellable_scope_classes: Vec::new(),
+            cancellable_param_dispatches: HashMap::new(),
+            cancellable_call_sites: HashMap::new(),
+            cancellable_opaque_classes: HashMap::new(),
+            cancel_fns: HashMap::new(),
+            cancel_spans: HashMap::new(),
+            cancel_poly_instances: HashMap::new(),
+            cancel_owned_fns: HashSet::new(),
+            cancel_suspended_fns: HashSet::new(),
+            cancel_imported_inst_methods: HashMap::new(),
+            unit_wrappers_emitted: false,
+            later_fix_boxes: HashSet::new(),
+            meta_state: crate::meta_driver::MetaState::default(),
+            frozen_meta_inputs: HashMap::new(),
+            meta_exported_schemas: HashMap::new(),
+            meta_exported_facts: HashMap::new(),
+            meta_exported_rules: HashMap::new(),
+            meta_open_variants: HashMap::new(),
+            meta_call_summaries: HashMap::new(),
+            meta_opt_hints_pending: Vec::new(),
+            lemma_records: HashMap::new(),
+            proof_records: HashMap::new(),
+            elab_info_enabled: false,
+            elab_info_records: Vec::new(),
+            step3_demand: crate::core_facts::Step3Demand::default(),
+            core_fn_def_spans: HashMap::new(),
+            core_fn_spans: std::cell::RefCell::new(HashMap::new()),
+            open_type_scopes: HashMap::new(),
+            static_open_ctors: HashSet::new(),
+            in_world_root_scope: false,
+            used_world_meta_in_sig: false,
+            allow_world_root_scope: true,
+            open_world_ctors_meta: std::collections::BTreeMap::new(),
+            open_world_sealed_defs: Vec::new(),
+            open_world_seal_module: None,
+            pending_rewrite_attrs: Vec::new(),
+            pending_law_rewrites: Vec::new(),
+            named_instance_methods: HashMap::new(),
+            ifds_dataflow_specs: Vec::new(),
+            dep_flow_summaries: HashMap::new(),
+            pending_negative_tests: Vec::new(),
+            dict_table: RefCell::new(CheckerDictTable::default()),
         }
     }
 
@@ -7401,10 +10138,545 @@ impl Checker {
         format!("r#{n}")
     }
 
+    /// The next index for a generated name with this stem (see
+    /// `name_counters`).
+    fn next_name_index(&mut self, stem: &str) -> usize {
+        if let Some(slot) = self.name_counters.get_mut(stem) {
+            let index = *slot;
+            *slot += 1;
+            return index;
+        }
+        self.name_counters.insert(stem.to_string(), 1);
+        0
+    }
+
+    /// The counter for lambdas hoisted out of the definition `hint`.
+    fn hoist_counter(&mut self, hint: &str) -> &mut usize {
+        if !self.name_counters.contains_key(hint) {
+            self.name_counters.insert(hint.to_string(), 0);
+        }
+        self.name_counters.get_mut(hint).expect("inserted above")
+    }
+
+    /// The unit identity of a `letrec` member of the module being checked.
+    fn letrec_unit_id(&mut self) -> GlobalId {
+        let stem = format!("{}.letrec#", self.current_module);
+        let index = self.next_name_index(&stem);
+        GlobalId::new(format!("{stem}{index}"))
+    }
+
+    /// The unit identity of a helper an optic in the current definition
+    /// lowers to: `{definition}$optic_{kind}_{n}`, numbered per definition.
+    pub(crate) fn optic_unit_id(&mut self, kind: &str) -> GlobalId {
+        let stem = format!("{}$optic", self.cur_def_name);
+        let index = self.next_name_index(&stem);
+        GlobalId::from_interned(format!("{}$optic_{kind}_{index}", self.cur_def_name).into())
+    }
+
+    /// The unit identity of a refinement test the module being checked
+    /// installs: `<builtin>.refine-{kind}-{module}#{n}`.
+    fn refinement_test_unit_id(&mut self, kind: &str) -> GlobalId {
+        let stem = format!("<builtin>.refine-{kind}-{}#", self.current_module);
+        let index = self.next_name_index(&stem);
+        GlobalId::new(format!("{stem}{index}"))
+    }
+
+    pub(crate) fn is_opaque_diverging_id(&self, id: &str) -> bool {
+        self.diverges_defs.contains(id) || self.reaches_uncancellable_diverges.contains(id)
+    }
+
+    fn opaque_divergence_name<'a>(&'a self, id: &'a str) -> &'a str {
+        id.rsplit_once('.').map(|(_, n)| n).unwrap_or(id)
+    }
+
+    #[crate::grows_stack]
+    fn validate_iterm_opacity(&self, it: &ITerm, context: &str) -> Result<()> {
+        match it {
+            ITerm::Fn(h) => {
+                if self.is_opaque_diverging_id(h.as_str()) {
+                    let short = self.opaque_divergence_name(h.as_str());
+                    return Err(Error::plain(format!(
+                        "`{short}` is `#[diverges]` (or reaches uncancellable divergence) and is opaque in {context}"
+                    )));
+                }
+            }
+            ITerm::Inst(call) => {
+                if let IndexHead::Function(head) = &call.head {
+                    if self.is_opaque_diverging_id(head.as_str()) {
+                        let short = self.opaque_divergence_name(head.as_str());
+                        return Err(Error::plain(format!(
+                            "`{short}` is `#[diverges]` (or reaches uncancellable divergence) and is opaque in {context}"
+                        )));
+                    }
+                }
+                for t in &call.types {
+                    self.validate_ty_opacity(t, context)?;
+                }
+                for d in &call.dictionaries {
+                    self.validate_iterm_opacity(d, context)?;
+                }
+                for a in &call.arguments {
+                    match a {
+                        crate::types::IndexArgument::Value { value, carrier, .. } => {
+                            self.validate_iterm_opacity(value, context)?;
+                            self.validate_ty_opacity(carrier, context)?;
+                        }
+                        crate::types::IndexArgument::Proposition(p) => {
+                            self.validate_pterm_opacity(p, context)?;
+                        }
+                        crate::types::IndexArgument::Row(r) => {
+                            self.validate_eff_row_opacity(r, context)?;
+                        }
+                        crate::types::IndexArgument::Evidence(ev) => {
+                            self.validate_iterm_opacity(ev, context)?;
+                        }
+                        crate::types::IndexArgument::Region(_) => {}
+                    }
+                }
+            }
+            ITerm::App(f, args) => {
+                self.validate_iterm_opacity(f, context)?;
+                for a in args {
+                    self.validate_iterm_opacity(a, context)?;
+                }
+            }
+            ITerm::Bin(_, a, b) => {
+                self.validate_iterm_opacity(a, context)?;
+                self.validate_iterm_opacity(b, context)?;
+            }
+            ITerm::Lam(_, b) | ITerm::Proj(b, _) | ITerm::Force(b) | ITerm::Delay(b) => {
+                self.validate_iterm_opacity(b, context)?;
+            }
+            ITerm::Codata(_, fields) => {
+                for (_, v) in fields {
+                    self.validate_iterm_opacity(v, context)?;
+                }
+            }
+            ITerm::TyFamily(_, args) => {
+                for t in args {
+                    self.validate_ty_opacity(t, context)?;
+                }
+            }
+            ITerm::Var(_) | ITerm::LocalValue(_) | ITerm::Evidence(_) | ITerm::Num(_) | ITerm::MVar(_) => {}
+        }
+        Ok(())
+    }
+
+    #[crate::grows_stack]
+    fn validate_pterm_opacity(&self, pt: &PTerm, context: &str) -> Result<()> {
+        match pt {
+            PTerm::Cmp(_, a, b) | PTerm::Eq(a, b) => {
+                self.validate_iterm_opacity(a, context)?;
+                self.validate_iterm_opacity(b, context)?;
+            }
+            PTerm::Bisim(ty, a, b) => {
+                self.validate_ty_opacity(ty, context)?;
+                self.validate_iterm_opacity(a, context)?;
+                self.validate_iterm_opacity(b, context)?;
+            }
+            PTerm::Not(q) => self.validate_pterm_opacity(q, context)?,
+            PTerm::And(a, b) | PTerm::Or(a, b) | PTerm::Implies(a, b) | PTerm::Iff(a, b) => {
+                self.validate_pterm_opacity(a, context)?;
+                self.validate_pterm_opacity(b, context)?;
+            }
+            PTerm::Forall(_, dom, body) | PTerm::Exists(_, dom, body) => {
+                self.validate_ty_opacity(dom, context)?;
+                self.validate_pterm_opacity(body, context)?;
+            }
+            PTerm::App(head, args) => {
+                if self.is_opaque_diverging_id(head.as_str()) {
+                    let short = self.opaque_divergence_name(head.as_str());
+                    return Err(Error::plain(format!(
+                        "`{short}` is `#[diverges]` (or reaches uncancellable divergence) and is opaque in {context}"
+                    )));
+                }
+                for a in args {
+                    self.validate_iterm_opacity(a, context)?;
+                }
+            }
+            PTerm::Pred(_, a) => self.validate_iterm_opacity(a, context)?,
+            PTerm::Lit(_) | PTerm::Var(_) | PTerm::MVar(_) => {}
+        }
+        Ok(())
+    }
+
+    #[crate::grows_stack]
+    fn validate_eff_row_opacity(&self, row: &EffRow, context: &str) -> Result<()> {
+        for l in &row.labels {
+            if let Some(ty_arg) = &l.ty_arg {
+                self.validate_ty_opacity(ty_arg, context)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[crate::grows_stack]
+    fn validate_ty_opacity(&self, ty: &Ty, context: &str) -> Result<()> {
+        match ty {
+            Ty::Idx(it) => self.validate_iterm_opacity(it, context)?,
+            Ty::Prp(pt) => self.validate_pterm_opacity(pt, context)?,
+            Ty::Fun(dom, _, eff, cod) | Ty::Pi { dom, eff, cod, .. } => {
+                self.validate_ty_opacity(dom, context)?;
+                self.validate_eff_row_opacity(eff, context)?;
+                self.validate_ty_opacity(cod, context)?;
+            }
+            Ty::Sigma { dom, cod, .. } => {
+                self.validate_ty_opacity(dom, context)?;
+                self.validate_ty_opacity(cod, context)?;
+            }
+            Ty::Adt(_, args) | Ty::Tuple(args) => {
+                for a in args {
+                    self.validate_ty_opacity(a, context)?;
+                }
+            }
+            Ty::App(f, args) => {
+                self.validate_ty_opacity(f, context)?;
+                for a in args {
+                    self.validate_ty_opacity(a, context)?;
+                }
+            }
+            Ty::Thunk { eff, inner } | Ty::Lazy { eff, inner, .. } => {
+                self.validate_eff_row_opacity(eff, context)?;
+                self.validate_ty_opacity(inner, context)?;
+            }
+            Ty::Later { inner, .. }
+            | Ty::Ref(_, inner)
+            | Ty::Mut(_, inner)
+            | Ty::Ptr { pointee: inner, .. }
+            | Ty::Via(inner, _) => self.validate_ty_opacity(inner, context)?,
+            Ty::Row(eff) => self.validate_eff_row_opacity(eff, context)?,
+            Ty::Handler { label, input, output, eff, .. } => {
+                if let Some(ty_arg) = &label.ty_arg {
+                    self.validate_ty_opacity(ty_arg, context)?;
+                }
+                self.validate_ty_opacity(input, context)?;
+                self.validate_ty_opacity(output, context)?;
+                self.validate_eff_row_opacity(eff, context)?;
+            }
+            Ty::Forall(scheme) => self.validate_scheme_opacity(scheme, context)?,
+            Ty::Qual(ctx, inner) => {
+                for (_, c) in ctx {
+                    for a in &c.args {
+                        self.validate_ty_opacity(a, context)?;
+                    }
+                }
+                self.validate_ty_opacity(inner, context)?;
+            }
+            Ty::Int
+            | Ty::Nat
+            | Ty::Bool
+            | Ty::Unit
+            | Ty::Bytes
+            | Ty::Sym
+            | Ty::Prim(_)
+            | Ty::Param(_)
+            | Ty::Region(_)
+            | Ty::Meta(_)
+            | Ty::Sort(_)
+            | Ty::Former(_) => {}
+        }
+        Ok(())
+    }
+
+    #[crate::grows_stack]
+    fn validate_scheme_opacity(&self, scheme: &Scheme, context: &str) -> Result<()> {
+        for (_, c) in &scheme.ctx {
+            for a in &c.args {
+                self.validate_ty_opacity(a, context)?;
+            }
+        }
+        for p in &scheme.obligs {
+            match p {
+                crate::types::PropOblig::Pred(pt)
+                | crate::types::PropOblig::Preserves { pred: pt, .. } => {
+                    self.validate_pterm_opacity(pt, context)?;
+                }
+            }
+        }
+        self.validate_ty_opacity(&scheme.ty, context)
+    }
+
+    /// Post-declaration & post-body opacity sweep: guarantees `#[diverges]` and
+    /// `reaches_uncancellable_diverges` functions can never reduce or appear in
+    /// `proof`/`spec` signatures, type-level indices, `Prop` defs, or `refined`
+    /// predicates (even when forward-declared).
+    pub(crate) fn validate_scheme_and_type_opacity(&self) -> Result<()> {
+        let mut keys: Vec<&(String, String)> = self.top_schemes.keys().collect();
+        keys.sort();
+        for key in keys {
+            if self.embedded_modules.contains(&key.0) {
+                continue;
+            }
+            let scheme = &self.top_schemes[key];
+            let ctx = format!("signature of `{}.{}`", key.0, key.1);
+            self.validate_scheme_opacity(scheme, &ctx)
+                .map_err(|e| in_named_module(&self.module_files, &key.0, e))?;
+        }
+        let mut type_keys: Vec<&(String, String)> = self.qualified_types.keys().collect();
+        type_keys.sort();
+        for key in type_keys {
+            if self.embedded_modules.contains(&key.0) {
+                continue;
+            }
+            let tk = &self.qualified_types[key];
+            if let Some(ref ref_info) = tk.refine {
+                let ctx = format!("refinement predicate of `{}.{}`", key.0, key.1);
+                self.validate_ty_opacity(&ref_info.base, &ctx)
+                    .map_err(|e| in_named_module(&self.module_files, &key.0, e))?;
+                self.validate_pterm_opacity(&ref_info.pred, &ctx)
+                    .map_err(|e| in_named_module(&self.module_files, &key.0, e))?;
+            }
+            for (cname, _) in &tk.ctors {
+                if let Some(v) = self.qualified.get(&(key.0.clone(), cname.clone())) {
+                    let ctx = format!("constructor `{}.{}`", key.0, cname);
+                    self.validate_scheme_opacity(&v.scheme, &ctx)
+                        .map_err(|e| in_named_module(&self.module_files, &key.0, e))?;
+                }
+            }
+        }
+        let mut prop_keys: Vec<&String> = self.prop_defs_by_id.keys().collect();
+        prop_keys.sort();
+        for key in prop_keys {
+            let pinfo = &self.prop_defs_by_id[key];
+            if self.embedded_modules.contains(&pinfo.module) {
+                continue;
+            }
+            let ctx = format!("proposition `{}.{}`", pinfo.module, pinfo.name);
+            for (_, pty) in &pinfo.params {
+                self.validate_ty_opacity(pty, &ctx)
+                    .map_err(|e| in_named_module(&self.module_files, &pinfo.module, e))?;
+            }
+            self.validate_pterm_opacity(&pinfo.body, &ctx)
+                .map_err(|e| in_named_module(&self.module_files, &pinfo.module, e))?;
+        }
+        Ok(())
+    }
+
+    /// Execute `f` inside a full transactional snapshot of per-body elaboration
+    /// state. If `f` returns `Ok(None)` or `Err(_)`, every mutable accumulator
+    /// (`uni`, `uses`, `perf`, `wants`, `obligations`, `local_*`, `ev_*`, etc.)
+    /// is rolled back cleanly before returning.
+    fn speculate_check<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
+        let uni_snap = self.uni.snapshot();
+        let saved_perf = self.perf.clone();
+        let saved_uses = self.uses.clone();
+        let saved_uses_stack = self.uses_stack.clone();
+        let saved_wants_len = self.wants.len();
+        let saved_dispatch_len = self.method_dispatch.get(&self.current_module).map_or(0, Vec::len);
+        let saved_want_counter = self.want_counter;
+        let saved_next_local = self.next_local;
+        let saved_param_counter = self.param_counter;
+        let saved_literal_pends_len = self.literal_pends.len();
+        let saved_pending_splices_len = self.pending_splices.len();
+        let saved_pending_quotes_len = self.pending_quotes.len();
+        let saved_pending_optics_len = self.pending_optics.len();
+        let saved_pending_optic_combinators_len = self.pending_optic_combinators.len();
+        let saved_pending_optic_counter = self.pending_optic_counter;
+        let saved_optic_provenances = self.optic_provenances.clone();
+        let saved_optic_span_provenances = self.optic_span_provenances.clone();
+        let saved_literal_folds_len = self.literal_folds.len();
+        let saved_idx_pends_len = self.idx_pends.len();
+        let saved_prop_calls_len = self.prop_calls.len();
+        let saved_runtime_index_readings_len = self.runtime_index_readings.len();
+        let saved_ev_writes_len = self.ev_writes.len();
+        let saved_ev_uses_len = self.ev_uses.borrow().len();
+        let saved_ev_formal_reads_len = self.ev_formal_reads.borrow().len();
+        let saved_cur_def_edges_len = self.cur_def_formal_edges.len();
+        let saved_recent_call_head = self.recent_call_head.clone();
+        let saved_recent_field_call_heads = self.recent_field_call_heads.clone();
+        let saved_ev_derivs = self.ev_derivs.clone();
+        let saved_ev_footprints = self.ev_footprints.clone();
+        let saved_ev_pre = self.ev_pre.clone();
+        let saved_task_captures_len = self.task_captures.len();
+        let saved_par_captures_len = self.par_captures.len();
+        let saved_arena_checks_len = self.arena_checks.len();
+        let saved_pending_refs_len = self.pending_refs.len();
+        let saved_diags_len = self.diags.len();
+        let saved_proof_todos_len = self.proof_todos.len();
+        let saved_transfer_obligs_len = self.transfer_obligs.borrow().len();
+        let saved_transfer_seen = self.transfer_seen.borrow().clone();
+        let saved_branch_cancel = self.branch_has_cancel_checkpoint;
+        let saved_def_saw_cancel = self.cur_def_saw_cancel_checkpoint;
+        let saved_cur_reaches = self.cur_reaches_uncancellable_diverges;
+        let saved_spawn_lam = self.in_spawn_body_lam;
+        let saved_unguarded_len = self.cur_unguarded_cancel_calls.len();
+        let saved_raw_blocking_len = self.cur_raw_blocking_sites.len();
+        let saved_run_blocking_len = self.cur_run_blocking_sites.len();
+        let saved_run_abandon_len = self.cur_run_blocking_abandon_sites.len();
+        let saved_runtime_decides_len = self.cur_runtime_decides.len();
+        let saved_ctor_allocs_len = self.cur_constructor_allocations.len();
+        let saved_decreases_calls_len = self.cur_decreases_calls.len();
+        let saved_cancellable_callees_len = self.cancellable_scope_callees.len();
+        let saved_cancellable_classes_len = self.cancellable_scope_classes.len();
+        let saved_proof_value_scopes = self.proof_value_scopes.clone();
+        let saved_comparison_facts = self.comparison_facts.clone();
+        let saved_col_readings = self.col_readings.clone();
+        let saved_inline_cols = self.inline_cols.clone();
+        let saved_native_live_evidence_types = self.native_live_evidence_types.clone();
+        let saved_tactic_memo = self.tactic_memo.borrow().clone();
+        let saved_pending_erasure_len = self.pending_erasure_checks.len();
+        let saved_pending_arith_len = self.pending_runtime_arithmetic.borrow().len();
+        let saved_used_arith_len = self.used_runtime_arithmetic.borrow().len();
+        let saved_used_cmp_len = self.used_comparisons.borrow().len();
+        let saved_no_byte_debts_len = self.native_no_byte_debts.borrow().len();
+        let saved_pending_via_len = self.pending_via_checks.borrow().len();
+        let saved_inst_searches_len = self.instance_searches.borrow().len();
+        let saved_editor_refs_len = self.editor_references.borrow().as_ref().map(Vec::len);
+        let cur_key = self
+            .cur_def_name
+            .rsplit_once('.')
+            .map(|(m, n)| (m.to_string(), n.to_string()));
+        let saved_runtime_refs_len = cur_key
+            .as_ref()
+            .and_then(|k| self.runtime_refs.get(k).map(Vec::len));
+        let saved_logical_refs_len = cur_key
+            .as_ref()
+            .and_then(|k| self.logical_refs.get(k).map(Vec::len));
+        let saved_runtime_refs_dirty = self.runtime_refs_dirty;
+        let saved_logical_refs_dirty = self.logical_refs_dirty;
+
+        let res = f(self);
+        if matches!(res, Ok(Some(_))) {
+            self.uni.commit(uni_snap);
+            return res;
+        }
+
+        self.uni.rollback_to(uni_snap);
+        self.perf = saved_perf;
+        self.uses = saved_uses;
+        self.uses_stack = saved_uses_stack;
+        self.wants.truncate(saved_wants_len);
+        if let Some(sites) = self.method_dispatch.get_mut(&self.current_module) {
+            sites.truncate(saved_dispatch_len);
+        }
+        self.supplied_dicts.retain(|k, _| k.0 < saved_next_local);
+        self.want_counter = saved_want_counter;
+        self.next_local = saved_next_local;
+        self.param_counter = saved_param_counter;
+        self.obligations.retain(|k, _| k.0 < saved_next_local);
+        self.local_tys.retain(|k, _| k.0 < saved_next_local);
+        self.local_cls.retain(|k, _| k.0 < saved_next_local);
+        self.local_origin.retain(|k, _| k.0 < saved_next_local);
+        self.value_aliases.retain(|k, _| k.0 < saved_next_local);
+        self.local_closure_captures.retain(|k, _| k.0 < saved_next_local);
+        self.local_value_parts.retain(|k, _| k.0 < saved_next_local);
+        self.pattern_parents.retain(|k, _| k.0 < saved_next_local);
+        self.gen_locals.retain(|k, _| k.0 < saved_next_local);
+        self.gen_defs.retain(|k, _| k.0 < saved_next_local);
+        self.proof_pattern_equalities.retain(|k, _| k.0 < saved_next_local);
+        self.proof_pattern_values.retain(|k| k.0 < saved_next_local);
+        self.quantified_value_locals.retain(|k| k.0 < saved_next_local);
+        self.byte_free_deferred.retain(|k| k.0 < saved_next_local);
+        self.memo_cells.retain(|k| k.0 < saved_next_local);
+        self.region_writing_deferred.retain(|k| k.0 < saved_next_local);
+        self.byte_free_closures.retain(|k, _| k.0 < saved_next_local);
+        self.native_pending_locals.retain(|k, _| k.0 < saved_next_local);
+        if let Some(m) = self.source_primitive_calls.as_mut() {
+            m.retain(|k, _| k.0 < saved_next_local);
+        }
+        if let Some(m) = self.source_recursive_closures.as_mut() {
+            m.retain(|_, v| v.0 < saved_next_local);
+        }
+        self.literal_pends.truncate(saved_literal_pends_len);
+        self.pending_splices.truncate(saved_pending_splices_len);
+        self.pending_quotes.truncate(saved_pending_quotes_len);
+        self.pending_optics.truncate(saved_pending_optics_len);
+        self.pending_optic_combinators.truncate(saved_pending_optic_combinators_len);
+        self.pending_optic_counter = saved_pending_optic_counter;
+        self.optic_provenances = saved_optic_provenances;
+        self.optic_span_provenances = saved_optic_span_provenances;
+        self.literal_folds.truncate(saved_literal_folds_len);
+        self.idx_pends.truncate(saved_idx_pends_len);
+        self.prop_calls.truncate(saved_prop_calls_len);
+        self.runtime_index_readings.truncate(saved_runtime_index_readings_len);
+        self.ev_writes.truncate(saved_ev_writes_len);
+        self.ev_uses.borrow_mut().truncate(saved_ev_uses_len);
+        self.ev_formal_reads.borrow_mut().truncate(saved_ev_formal_reads_len);
+        self.cur_def_formal_edges.truncate(saved_cur_def_edges_len);
+        self.recent_call_head = saved_recent_call_head;
+        self.recent_field_call_heads = saved_recent_field_call_heads;
+        self.ev_derivs = saved_ev_derivs;
+        self.ev_footprints = saved_ev_footprints;
+        self.ev_call_origins.retain(|k| k.0 < saved_next_local);
+        self.local_field_carriers.retain(|(k, _), _| k.0 < saved_next_local);
+        self.formal_origins.retain(|k, _| k.0 < saved_next_local);
+        self.local_field_formal_origins.retain(|(k, _), _| k.0 < saved_next_local);
+        self.call_head_origins.retain(|k, _| k.0 < saved_next_local);
+        self.local_field_call_origins.retain(|(k, _), _| k.0 < saved_next_local);
+        self.ev_pre = saved_ev_pre;
+        self.task_captures.truncate(saved_task_captures_len);
+        self.par_captures.truncate(saved_par_captures_len);
+        self.arena_checks.truncate(saved_arena_checks_len);
+        self.pending_refs.truncate(saved_pending_refs_len);
+        self.diags.truncate(saved_diags_len);
+        self.proof_todos.truncate(saved_proof_todos_len);
+        self.transfer_obligs.borrow_mut().truncate(saved_transfer_obligs_len);
+        *self.transfer_seen.borrow_mut() = saved_transfer_seen;
+        self.branch_has_cancel_checkpoint = saved_branch_cancel;
+        self.cur_def_saw_cancel_checkpoint = saved_def_saw_cancel;
+        self.cur_reaches_uncancellable_diverges = saved_cur_reaches;
+        self.in_spawn_body_lam = saved_spawn_lam;
+        self.cur_unguarded_cancel_calls.truncate(saved_unguarded_len);
+        self.cur_raw_blocking_sites.truncate(saved_raw_blocking_len);
+        self.cur_run_blocking_sites.truncate(saved_run_blocking_len);
+        self.cur_run_blocking_abandon_sites.truncate(saved_run_abandon_len);
+        self.cur_runtime_decides.truncate(saved_runtime_decides_len);
+        self.cur_constructor_allocations.truncate(saved_ctor_allocs_len);
+        self.cur_decreases_calls.truncate(saved_decreases_calls_len);
+        self.cancellable_scope_callees.truncate(saved_cancellable_callees_len);
+        self.cancellable_scope_classes.truncate(saved_cancellable_classes_len);
+        self.proof_value_scopes = saved_proof_value_scopes;
+        self.comparison_facts = saved_comparison_facts;
+        self.col_readings = saved_col_readings;
+        self.inline_cols = saved_inline_cols;
+        self.native_live_evidence_types = saved_native_live_evidence_types;
+        *self.tactic_memo.borrow_mut() = saved_tactic_memo;
+        self.pending_erasure_checks.truncate(saved_pending_erasure_len);
+        self.pending_runtime_arithmetic.borrow_mut().truncate(saved_pending_arith_len);
+        self.used_runtime_arithmetic.borrow_mut().truncate(saved_used_arith_len);
+        self.used_comparisons.borrow_mut().truncate(saved_used_cmp_len);
+        self.native_no_byte_debts.borrow_mut().truncate(saved_no_byte_debts_len);
+        self.pending_via_checks.borrow_mut().truncate(saved_pending_via_len);
+        self.instance_searches.borrow_mut().truncate(saved_inst_searches_len);
+        if let Some(len) = saved_editor_refs_len {
+            if let Some(v) = self.editor_references.borrow_mut().as_mut() {
+                v.truncate(len);
+            }
+        }
+        if let Some(ref k) = cur_key {
+            match saved_runtime_refs_len {
+                Some(len) => {
+                    if let Some(v) = self.runtime_refs.get_mut(k) {
+                        v.truncate(len);
+                    }
+                }
+                None => {
+                    self.runtime_refs.remove(k);
+                }
+            }
+            match saved_logical_refs_len {
+                Some(len) => {
+                    if let Some(v) = self.logical_refs.get_mut(k) {
+                        v.truncate(len);
+                    }
+                }
+                None => {
+                    self.logical_refs.remove(k);
+                }
+            }
+        }
+        self.runtime_refs_dirty = saved_runtime_refs_dirty;
+        self.logical_refs_dirty = saved_logical_refs_dirty;
+        res
+    }
+
     fn value_head_key(value: &ValueInfo) -> String {
         match value.kind {
             ValueKind::Prim(PrimOp::Bytes(BytesOp::Len)) => BYTE_LENGTH_INDEX.to_string(),
-            _ => fn_id(&value.module, &value.name).0,
+            _ => fn_id(&value.module, &value.name).to_string(),
         }
     }
 
@@ -7415,11 +10687,11 @@ impl Checker {
     }
 
     fn unindex_qualified_key(&mut self, key: &(String, String), value: &ValueInfo) {
-        let fid = fn_id(&value.module, &value.name).0;
-        if let Some(keys) = self.qualified_by_fn_id.get_mut(&fid) {
+        let fid = fn_id(&value.module, &value.name).symbol();
+        if let Some(keys) = self.qualified_by_fn_id.get_mut(fid.as_str()) {
             keys.retain(|k| k != key);
             if keys.is_empty() {
-                self.qualified_by_fn_id.remove(&fid);
+                self.qualified_by_fn_id.remove(fid.as_str());
             }
         }
         let head = Self::value_head_key(value);
@@ -7445,8 +10717,8 @@ impl Checker {
             self.unindex_qualified_key(&key, prev);
         }
         let inserted = self.qualified.get(&key).expect("just inserted");
-        let fid = fn_id(&inserted.module, &inserted.name).0;
-        Self::push_unique_key(self.qualified_by_fn_id.entry(fid).or_default(), &key);
+        let fid = fn_id(&inserted.module, &inserted.name).symbol();
+        Self::push_unique_key(self.qualified_by_fn_id.entry(fid.to_string()).or_default(), &key);
         let head = Self::value_head_key(inserted);
         Self::push_unique_key(self.qualified_by_head.entry(head).or_default(), &key);
         if let ValueKind::PrimDecl { unit, .. } = &inserted.kind {
@@ -7541,23 +10813,42 @@ impl Checker {
     fn reset_usage(&mut self) {
         self.cur_def_name.clear();
         self.uses.clear();
+        self.pending_splices.clear();
+        self.pending_quotes.clear();
         self.uses_stack.clear();
         self.active_abort_labels.clear();
         self.active_exact_labels.clear();
         self.app_expected = None;
         self.obligations.clear();
+        self.using_guards.clear();
+        self.using_resources.clear();
         self.ev_writes.clear();
         self.ev_derivs.clear();
+        self.ev_footprints.clear();
+        self.ev_call_origins.clear();
+        self.local_field_carriers.clear();
+        self.formal_origins.clear();
+        self.local_field_formal_origins.clear();
+        self.call_head_origins.clear();
+        self.local_field_call_origins.clear();
+        self.recent_call_head = None;
+        self.recent_field_call_heads.clear();
+        self.ev_formal_reads.get_mut().clear();
+        self.cur_def_formal_edges.clear();
+        self.pending_fn_formals.clear();
         self.ev_uses.get_mut().clear();
         self.tactic_memo.get_mut().clear();
         self.ev_erased_depth = 0;
         self.ev_pre.clear();
+        self.byte_free_deferred.clear();
+        self.memo_cells.clear();
+        self.region_writing_deferred.clear();
+        self.byte_free_closures.clear();
+        self.handler_bytes.clear();
         self.col_readings.clear();
         self.inline_cols.clear();
-        self.cur_temporal = None;
         self.lam_depth = 0;
         self.memo_depth = 0;
-        self.let_depth = 0;
         self.active_regions.clear();
         self.oneshot_frames.clear();
         self.scope_frames.clear();
@@ -7565,6 +10856,9 @@ impl Checker {
         self.par_captures.clear();
         self.arena_checks.clear();
         self.local_closure_captures.clear();
+        self.local_value_parts.clear();
+        self.pattern_parents.clear();
+        self.concurrent_params.clear();
         self.place_path.clear();
         self.conts.clear();
         self.cont_depth = 0;
@@ -7616,9 +10910,12 @@ impl Checker {
         let function = matches!(binding_ty, Ty::Fun(..) | Ty::Pi { .. });
         let original = self.value_aliases.get(&l).unwrap_or(&l);
         let known_closure = self.local_closure_captures.contains_key(original);
-        if matches!(binding_ty, Ty::Prp(_)) || live_refinement
-            || (self.native_type_carries_byte_evidence(&binding_ty) && (!function || !known_closure)) {
+        let carries = self.native_type_carries_byte_evidence(&binding_ty)
+            || !self.ty_evidence_footprint(&binding_ty, env).is_empty();
+        if matches!(binding_ty, Ty::Prp(_)) || live_refinement || (carries && (!function || !known_closure)) {
             self.ev_derivs.entry(l).or_insert((self.ev_writes.len(), span));
+            let footprint = self.ty_evidence_footprint(&binding_ty, env);
+            if !footprint.is_empty() { self.ev_footprints.entry(l).or_insert(footprint); }
             let origin = self.value_aliases.get(&l)
                 .and_then(|original| self.proof_value_scopes.get(original)).cloned()
                 .unwrap_or_else(|| env.locals.iter().map(|(n, local, _)| (n.clone(), *local)).collect());
@@ -7634,56 +10931,604 @@ impl Checker {
         let source = self.value_aliases.get(&source).copied().unwrap_or(source);
         if let Some(derivation) = self.ev_derivs.get(&source).copied() {
             self.ev_derivs.insert(target, derivation);
+            if let Some(footprint) = self.ev_footprints.get(&source).cloned() {
+                self.ev_footprints.insert(target, footprint);
+            }
+        }
+        if let Some(formals) = self.formal_origins.get(&source).cloned() {
+            self.merge_formal_origins(target, &formals);
         }
     }
 
-    fn ev_carrier_local(&self, core: &ECore, byte_branches: bool) -> Option<LocalId> {
-        let oldest = |left: Option<LocalId>, right: Option<LocalId>| match (left, right) {
-            (Some(left), Some(right)) =>
-                Some(if self.ev_derivs[&left].0 <= self.ev_derivs[&right].0 { left } else { right }),
-            (left, right) => left.or(right),
-        };
+    fn merge_formal_origins(&mut self, target: LocalId, formals: &[usize]) {
+        if formals.is_empty() { return; }
+        let entry = self.formal_origins.entry(target).or_default();
+        for &f in formals {
+            if !entry.contains(&f) { entry.push(f); }
+        }
+    }
+
+    fn record_formal_read(&self, local: LocalId) {
+        let resolved = self.value_aliases.get(&local).copied().unwrap_or(local);
+        self.ev_formal_reads.borrow_mut().push((resolved, self.ev_writes.len()));
+    }
+
+    #[crate::grows_stack]
+    fn collect_core_formal_origins(&self, core: &ECore, out: &mut Vec<usize>) {
+        if self.formal_origins.is_empty() { return; }
         match core {
             ECore::Var(local) => {
-                let local = self.value_aliases.get(local).copied().unwrap_or(*local);
-                self.ev_derivs.contains_key(&local).then_some(local)
+                let resolved = self.value_aliases.get(local).copied().unwrap_or(*local);
+                if let Some(fs) = self.formal_origins.get(&resolved) {
+                    for &f in fs {
+                        if !out.contains(&f) { out.push(f); }
+                    }
+                }
             }
-            ECore::Let(local, _, body) => self.ev_derivs.contains_key(local).then_some(*local)
-                .or_else(|| self.ev_carrier_local(body, byte_branches)),
-            ECore::App(head, arguments) => std::iter::once(&**head).chain(arguments)
-                .filter_map(|argument| self.ev_carrier_local(argument, byte_branches))
-                .fold(None, |left, right| oldest(left, Some(right))),
-            // Only the global byte epoch can conservatively merge branch
-            // carriers this way; independent region evidence keeps its
-            // existing derivation path.
-            ECore::If(condition, yes, no) if byte_branches =>
-                oldest(self.ev_carrier_local(condition, true),
-                    oldest(self.ev_carrier_local(&yes.body, true), self.ev_carrier_local(&no.body, true))),
-            ECore::Case { scrut, alts } if byte_branches => alts.iter()
-                .filter_map(|alt| self.ev_carrier_local(&alt.body, true))
-                .fold(self.ev_carrier_local(scrut, true), |left, right| oldest(left, Some(right))),
+            ECore::Proj(base, pf, ..) => {
+                let mut inner = &**base;
+                while let ECore::At(_, next) | ECore::EffCheck(next, _) = inner {
+                    inner = next;
+                }
+                if let ECore::Var(src) = inner {
+                    let src = self.value_aliases.get(src).copied().unwrap_or(*src);
+                    if let Some(fs) = self.local_field_formal_origins.get(&(src, pf.slot)) {
+                        for &f in fs {
+                            if !out.contains(&f) { out.push(f); }
+                        }
+                        return;
+                    }
+                }
+                self.collect_core_formal_origins(base, out);
+            }
+            ECore::Let(origin, value, body) => {
+                if matches!(**value, ECore::Unit) {
+                    if let Some(fs) = self.formal_origins.get(origin) {
+                        for &f in fs {
+                            if !out.contains(&f) { out.push(f); }
+                        }
+                    }
+                    if self.ev_call_origins.contains(origin) {
+                        return;
+                    }
+                } else {
+                    self.collect_core_formal_origins(value, out);
+                }
+                self.collect_core_formal_origins(body, out);
+            }
+            ECore::App(..) => {
+                let mut cur = core;
+                while let ECore::App(head, args) = cur {
+                    for arg in args {
+                        self.collect_core_formal_origins(arg, out);
+                    }
+                    let mut next = &**head;
+                    while let ECore::At(_, inner) | ECore::EffCheck(inner, _) = next {
+                        next = inner;
+                    }
+                    cur = next;
+                }
+                self.collect_core_formal_origins(cur, out);
+            }
+            _ => ecore_each_child(core, &mut |child| self.collect_core_formal_origins(child, out)),
+        }
+    }
+
+    fn resolve_core_call_head(&self, core: &ECore) -> Option<(GlobalId, usize, bool)> {
+        let mut cur = core;
+        loop {
+            match cur {
+                ECore::At(_, inner) | ECore::EffCheck(inner, _) => cur = inner,
+                ECore::Let(_, val, body) if matches!(**val, ECore::Unit) => cur = body,
+                ECore::Let(b, val, body) if matches!(&**body, ECore::Var(v) if v == b) => cur = val,
+                _ => break,
+            }
+        }
+        match cur {
+            ECore::Global(id, _) => Some((id.clone(), 0, false)),
+            ECore::App(head, app_args) if matches!(&**head, ECore::Global(..)) => {
+                if let ECore::Global(id, _) = &**head {
+                    let dirty = if app_args.is_empty() {
+                        false
+                    } else {
+                        let cw = self.closure_writes_closure();
+                        app_args.iter().any(|a| self.scan_closure_writes(a, Some(&cw), None, &[]))
+                    };
+                    Some((id.clone(), 0, dirty))
+                } else {
+                    None
+                }
+            }
+            ECore::Var(local) => {
+                let local = self.value_aliases.get(local).copied().unwrap_or(*local);
+                self.call_head_origins.get(&local).cloned()
+            }
+            ECore::Proj(base, pf, ..) => {
+                let mut inner = &**base;
+                while let ECore::At(_, next) | ECore::EffCheck(next, _) = inner {
+                    inner = next;
+                }
+                if let ECore::Var(src) = inner {
+                    let src = self.value_aliases.get(src).copied().unwrap_or(*src);
+                    return self.local_field_call_origins.get(&(src, pf.slot)).cloned();
+                }
+                None
+            }
             _ => None,
         }
     }
 
-    fn ev_carrier_derivation(&self, core: &ECore) -> Option<(usize, ast::Span)> {
-        self.ev_carrier_local(core, false).map(|local| self.ev_derivs[&local])
-    }
-
-    /// No metadata is allocated for ordinary data or immutable scalar lets.
-    fn note_ev_carrier(&mut self, local: LocalId, core: &ECore) {
-        if let Some(derivation) = self.ev_carrier_derivation(core) {
-            self.ev_derivs.insert(local, derivation);
+    /// A runtime field that can hold evidence keeps the derivation of the
+    /// value it is taken from, as an erased proof field does: a tuple,
+    /// record or constructor holding a decision or a closure is as old as
+    /// the value, not as fresh as the pattern that opens it.
+    fn inherit_ev_fields(&mut self, scrutinee: &ECore, fields: &[LocalId], types: &[Ty]) {
+        let package = self.ev_carrier_local(scrutinee);
+        let mut inner = scrutinee;
+        while let ECore::At(_, next) | ECore::EffCheck(next, _) = inner {
+            inner = next;
+        }
+        let scrut_local = match inner {
+            ECore::Var(src) => Some(self.value_aliases.get(src).copied().unwrap_or(*src)),
+            _ => None,
+        };
+        let mut fallback_formals = Vec::new();
+        self.collect_core_formal_origins(scrutinee, &mut fallback_formals);
+        for (i, (field, ty)) in fields.iter().zip(types).enumerate() {
+            if let Some(formals) = scrut_local
+                .and_then(|src| self.local_field_formal_origins.get(&(src, i)).cloned())
+            {
+                self.merge_formal_origins(*field, &formals);
+            } else {
+                self.merge_formal_origins(*field, &fallback_formals);
+            }
+            if let Some(call_head) = scrut_local
+                .and_then(|src| self.local_field_call_origins.get(&(src, i)).cloned())
+            {
+                self.call_head_origins.insert(*field, call_head);
+            }
+            if self.ty_may_hold_evidence(&self.uni.zonk(ty)) {
+                let source = scrut_local
+                    .and_then(|src| self.local_field_carriers.get(&(src, i)).copied())
+                    .or(package);
+                if let Some(source) = source {
+                    self.inherit_ev_derivation(*field, source);
+                    let nested: Vec<(usize, LocalId)> = self.local_field_carriers.iter()
+                        .filter_map(|((l, k), v)| (*l == source).then_some((*k, *v)))
+                        .collect();
+                    for (k, v) in nested {
+                        self.local_field_carriers.insert((*field, k), v);
+                    }
+                    let nested_formals: Vec<(usize, Vec<usize>)> = self.local_field_formal_origins.iter()
+                        .filter_map(|((l, k), v)| (*l == source).then_some((*k, v.clone())))
+                        .collect();
+                    for (k, v) in nested_formals {
+                        self.local_field_formal_origins.insert((*field, k), v);
+                    }
+                }
+            }
         }
     }
 
-    /// Keep a live observation's origin in the actual strict constructor
-    /// expression, even though its proof field itself is erased.
-    fn capture_ev_carrier(&mut self, core: ECore, span: ast::Span) -> ECore {
+    /// Whether a value of this type can hold evidence: a proof, a decision,
+    /// or a closure or deferred computation that may capture one. Only
+    /// scalars (refined ones included) and data whose fields are all
+    /// evidence free, judged with its type arguments, cannot.
+    #[crate::grows_stack]
+    fn ty_may_hold_evidence(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Int | Ty::Nat | Ty::Bool | Ty::Unit | Ty::Bytes | Ty::Sym | Ty::Prim(_) | Ty::Idx(_) => false,
+            Ty::Tuple(items) => items.iter().any(|item| self.ty_may_hold_evidence(item)),
+            Ty::Adt(head, arguments) => {
+                if let Some(RefineView { base: Some(base), pred, .. }) = self.refine_view(ty) {
+                    // A refinement whose predicate observes buffer content
+                    // or a `Mut` region (`{ r: Nat | rd0 b <= r }` / `copyOut m <= r`)
+                    // is evidence as surely as a `Prop` is: holding the value
+                    // holds that evidence, which a write invalidates.
+                    if !self.ev_footprint(&pred, &Env::default()).0.is_empty() {
+                        return true;
+                    }
+                    return self.ty_may_hold_evidence(&self.uni.zonk(&base));
+                }
+                !self.evidence_free_types.contains(head.as_str())
+                    || arguments.iter().any(|argument| self.ty_may_hold_evidence(argument))
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether a value of this type can hold a closure or deferred
+    /// computation, which a callee it is handed to may run.
+    #[crate::grows_stack]
+    fn ty_may_hold_closure(&self, ty: &Ty) -> bool {
+        match ty {
+            Ty::Int | Ty::Nat | Ty::Bool | Ty::Unit | Ty::Bytes | Ty::Sym | Ty::Prim(_) | Ty::Idx(_) | Ty::Prp(_) => false,
+            Ty::Tuple(items) => items.iter().any(|item| self.ty_may_hold_closure(item)),
+            Ty::Adt(head, arguments) => {
+                if let Some(RefineView { base: Some(base), .. }) = self.refine_view(ty) {
+                    return self.ty_may_hold_closure(&self.uni.zonk(&base));
+                }
+                !self.closure_free_types.contains(head.as_str())
+                    || arguments.iter().any(|argument| self.ty_may_hold_closure(argument))
+            }
+            _ => true,
+        }
+    }
+
+    /// The mutable locations a value of this type carries evidence about:
+    /// the regions its refinement, `Dec`, or contained evidence fields observe,
+    /// plus the byte-content epoch when it reads buffer content.
+    #[crate::grows_stack]
+    fn ty_evidence_footprint(&self, ty: &Ty, env: &Env) -> Vec<String> {
+        let mut out = Vec::new();
+        self.collect_ty_evidence_footprint(&self.uni.zonk(ty), env, &mut out);
+        out
+    }
+
+    #[crate::grows_stack]
+    fn collect_ty_evidence_footprint(&self, ty: &Ty, env: &Env, out: &mut Vec<String>) {
+        let mut extend_unique = |mut items: Vec<String>| {
+            for item in items.drain(..) {
+                if !out.contains(&item) { out.push(item); }
+            }
+        };
+        let ty = self.uni.zonk(ty);
+        match &ty {
+            Ty::Prp(p) => extend_unique(self.ev_footprint(p, env).0),
+            Ty::Adt(name, args) if name == "Dec" => {
+                if let [Ty::Prp(p)] = args.as_slice() {
+                    extend_unique(self.ev_footprint(p, env).0);
+                }
+            }
+            Ty::Adt(_, args) => {
+                if let Some(RefineView { base, pred, .. }) = self.refine_view(&ty) {
+                    extend_unique(self.ev_footprint(&pred, env).0);
+                    if let Some(base) = base {
+                        self.collect_ty_evidence_footprint(&base, env, out);
+                    }
+                    return;
+                }
+                for a in args {
+                    self.collect_ty_evidence_footprint(a, env, out);
+                }
+            }
+            Ty::App(head, args) => {
+                self.collect_ty_evidence_footprint(head, env, out);
+                for a in args {
+                    self.collect_ty_evidence_footprint(a, env, out);
+                }
+            }
+            Ty::Tuple(fields) => {
+                for f in fields {
+                    self.collect_ty_evidence_footprint(f, env, out);
+                }
+            }
+            Ty::Sigma { dom, cod, .. } => {
+                self.collect_ty_evidence_footprint(dom, env, out);
+                self.collect_ty_evidence_footprint(cod, env, out);
+            }
+            Ty::Forall(scheme) => self.collect_ty_evidence_footprint(&scheme.ty, env, out),
+            Ty::Qual(_, body) => self.collect_ty_evidence_footprint(body, env, out),
+            Ty::Ref(_, inner) | Ty::Mut(_, inner) | Ty::Via(inner, _)
+            | Ty::Later { inner, .. } | Ty::Thunk { inner, .. } | Ty::Lazy { inner, .. } => {
+                self.collect_ty_evidence_footprint(inner, env, out);
+            }
+            Ty::Fun(_, _, _, result) | Ty::Pi { cod: result, .. } => {
+                self.collect_ty_evidence_footprint(result, env, out);
+            }
+            Ty::Idx(term) => {
+                let eq = PTerm::Eq(term.clone(), term.clone());
+                extend_unique(self.ev_footprint(&eq, env).0);
+            }
+            _ => {}
+        }
+    }
+
+    fn local_may_hold_evidence(&self, local: LocalId) -> bool {
+        self.local_tys.get(&local).is_none_or(|ty| self.ty_may_hold_evidence(&self.uni.zonk(ty)))
+    }
+
+    /// The oldest evidence carrier a value holds or captures. Every node
+    /// counts, whatever the value's type: each local it mentions that may
+    /// hold evidence, and every origin a producer or a caller attached, so
+    /// a fresher origin never hides an older carrier inside it. A closure
+    /// counts only what it captures, the locals bound before its
+    /// parameters: what its body binds is derived again each time it runs.
+    fn ev_carrier_local(&self, core: &ECore) -> Option<LocalId> {
+        self.ev_carrier_below(core, LocalId(self.next_local))
+    }
+
+    /// [`Self::ev_carrier_local`] counting only the locals bound before
+    /// `floor`: what a deferred body checked from there captures.
+    fn ev_carrier_below(&self, core: &ECore, floor: LocalId) -> Option<LocalId> {
+        if self.ev_derivs.is_empty() { return None; }
+        let mut oldest = None;
+        self.ev_oldest_in(core, floor, &mut oldest);
+        oldest
+    }
+
+    #[crate::grows_stack]
+    fn ev_oldest_in(&self, core: &ECore, floor: LocalId, oldest: &mut Option<LocalId>) {
+        let consider = |local: LocalId, oldest: &mut Option<LocalId>| {
+            if local.0 >= floor.0 { return; }
+            let Some(&(epoch, _)) = self.ev_derivs.get(&local) else { return };
+            if oldest.is_none_or(|current| epoch < self.ev_derivs[&current].0) {
+                *oldest = Some(local);
+            }
+        };
+        match core {
+            ECore::Var(local) => {
+                let local = self.value_aliases.get(local).copied().unwrap_or(*local);
+                if self.local_may_hold_evidence(local) { consider(local, oldest); }
+            }
+            // A `let` whose bound value is not the result: only the body is
+            // the value. A dead binding's origin (`let d0 = decide ...` whose
+            // `d0` the body never mentions) is not part of what the
+            // expression returns, so it must not age it. An origin wrapped
+            // around a body (`capture_ev_carrier`) annotates that body and
+            // does count.
+            ECore::Let(origin, value, body) => {
+                if matches!(**value, ECore::Unit) {
+                    consider(*origin, oldest);
+                    if self.ev_call_origins.contains(origin) {
+                        return;
+                    }
+                }
+                self.ev_oldest_in(body, floor, oldest);
+            }
+            ECore::Proj(base, pf, ..) => {
+                let mut inner = &**base;
+                while let ECore::At(_, next) | ECore::EffCheck(next, _) = inner {
+                    inner = next;
+                }
+                if let ECore::Var(src) = inner {
+                    let src = self.value_aliases.get(src).copied().unwrap_or(*src);
+                    if src.0 < floor.0 {
+                        if let Some(&field_carrier) = self.local_field_carriers.get(&(src, pf.slot)) {
+                            if self.local_may_hold_evidence(field_carrier) {
+                                consider(field_carrier, oldest);
+                                return;
+                            }
+                        }
+                    }
+                }
+                self.ev_oldest_in(base, floor, oldest);
+            }
+            ECore::Lam { params, body } => {
+                let floor = match params.iter().min_by_key(|param| param.0) {
+                    Some(first) if first.0 < floor.0 => *first,
+                    _ => floor,
+                };
+                self.ev_oldest_in(body, floor, oldest);
+            }
+            _ => ecore_each_child(core, &mut |child| self.ev_oldest_in(child, floor, oldest)),
+        }
+    }
+
+    fn ev_carrier_derivation(&self, core: &ECore) -> Option<(usize, ast::Span)> {
+        self.ev_carrier_local(core).map(|local| self.ev_derivs[&local])
+    }
+
+    /// A local bound to a value that holds or captures evidence is as old
+    /// as that evidence. A local whose type cannot hold any (a scalar)
+    /// carries none, whatever it was computed from.
+    fn note_ev_carrier(&mut self, local: LocalId, core: &ECore) {
+        if !self.local_may_hold_evidence(local) { return; }
+        if let Some(source) = self.ev_carrier_local(core) {
+            self.ev_derivs.insert(local, self.ev_derivs[&source]);
+            if let Some(footprint) = self.ev_footprints.get(&source).cloned() {
+                self.ev_footprints.insert(local, footprint);
+            }
+        }
+        let mut inner = core;
+        loop {
+            match inner {
+                ECore::At(_, next) | ECore::EffCheck(next, _) => inner = next,
+                ECore::Let(_, _, next) => inner = next,
+                _ => break,
+            }
+        }
+        match inner {
+            ECore::Var(src) => {
+                let src = self.value_aliases.get(src).copied().unwrap_or(*src);
+                let nested: Vec<(usize, LocalId)> = self.local_field_carriers.iter()
+                    .filter_map(|((l, k), v)| (*l == src).then_some((*k, *v)))
+                    .collect();
+                for (k, v) in nested {
+                    self.local_field_carriers.insert((local, k), v);
+                }
+            }
+            ECore::Proj(base, pf, ..) => {
+                let mut b = &**base;
+                while let ECore::At(_, next) | ECore::EffCheck(next, _) = b {
+                    b = next;
+                }
+                if let ECore::Var(src) = b {
+                    let src = self.value_aliases.get(src).copied().unwrap_or(*src);
+                    if let Some(&field_carrier) = self.local_field_carriers.get(&(src, pf.slot)) {
+                        let nested: Vec<(usize, LocalId)> = self.local_field_carriers.iter()
+                            .filter_map(|((l, k), v)| (*l == field_carrier).then_some((*k, *v)))
+                            .collect();
+                        for (k, v) in nested {
+                            self.local_field_carriers.insert((local, k), v);
+                        }
+                    }
+                }
+            }
+            ECore::App(head, args) if matches!(
+                &**head,
+                ECore::Ctor(..) | ECore::Prim(PrimOp::Value(crate::core::ValOp::Construct { .. }))
+            ) => {
+                for (i, arg) in args.iter().enumerate() {
+                    if let Some(field_carrier) = self.ev_carrier_local(arg) {
+                        self.local_field_carriers.insert((local, i), field_carrier);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Attach an origin marker dated at `epoch` (with optional mutable-location
+    /// footprint) to a strict constructor/record expression whose proof field is
+    /// erased, so a value whose evidence was made before its later parts ran
+    /// keeps that earlier age.
+    fn capture_ev_carrier_at_footprint(
+        &mut self,
+        core: ECore,
+        span: ast::Span,
+        epoch: usize,
+        footprint: Vec<String>,
+    ) -> ECore {
         let origin = self.fresh_local();
         self.note_local_ty(origin, &Ty::Unit);
-        self.ev_derivs.insert(origin, (self.ev_writes.len(), span));
+        self.ev_derivs.insert(origin, (epoch, span));
+        if !footprint.is_empty() {
+            self.ev_footprints.insert(origin, footprint);
+        }
         ECore::Let(origin, Box::new(ECore::Unit), Box::new(core))
+    }
+
+    /// [`Self::capture_ev_carrier_at_footprint`] recording the evidence footprint
+    /// the value's type states (`Dec (copyOut m < 5)` observes `region#m`), so a
+    /// use of the carrier is invalidated by a region write, not only a
+    /// byte-content one.
+    fn capture_ev_carrier_typed(&mut self, core: ECore, span: ast::Span, ty: &Ty, env: &Env) -> ECore {
+        let footprint = self.ty_evidence_footprint(ty, env);
+        let epoch = self.ev_writes.len();
+        self.capture_ev_carrier_at_footprint(core, span, epoch, footprint)
+    }
+
+    /// The oldest byte evidence passed into a call: the uses recorded while
+    /// checking each argument whose type is a proof, can carry evidence, or
+    /// is not known yet. The elaborated call names its runtime carriers
+    /// itself (`ev_carrier_local`), but an erased proof argument is absent
+    /// from it, and a constructor checked at a type only the call's own
+    /// unification fixes captured no origin.
+    fn passed_byte_evidence(&self, windows: &[(usize, usize, Ty, usize, usize)]) -> Option<(usize, ast::Span)> {
+        let uses = self.ev_uses.borrow();
+        windows.iter()
+            .filter(|(_, _, domain, _, _)| {
+                let domain = self.uni.zonk(domain);
+                matches!(domain, Ty::Prp(_)) || self.ty_may_hold_evidence(&domain)
+            })
+            .flat_map(|(start, end, _, _, _)| {
+                let end = (*end).min(uses.len());
+                uses[(*start).min(end)..end].iter()
+            })
+            .filter_map(|(local, _, _, _)| self.ev_derivs.get(local).copied())
+            .min_by_key(|(epoch, _)| *epoch)
+    }
+
+    /// The union of the footprints of the uses in `windows`: what a call's
+    /// result is about, regions included (a `Dec (copyOut m < 5)` passed in
+    /// makes the result as old as that region evidence).
+    fn passed_footprint(&self, windows: &[(usize, usize, Ty, usize, usize)]) -> Vec<String> {
+        let uses = self.ev_uses.borrow();
+        let mut out: Vec<String> = Vec::new();
+        for (start, end, _, _, _) in windows {
+            let end = (*end).min(uses.len());
+            for (_, footprint, _, _) in &uses[(*start).min(end)..end] {
+                for f in footprint {
+                    if !out.contains(f) { out.push(f.clone()); }
+                }
+            }
+        }
+        out
+    }
+
+    /// A call's result holds nothing but what the call was given and what
+    /// its body derived, so where it can carry byte evidence it is no
+    /// fresher than the oldest evidence passed in: `relay b w` returns the
+    /// `w` it was handed, after every write the call made. Evidence the
+    /// callee derived itself is only made older, never fresher.
+    fn age_call_result(&mut self, call: ECore, result: &Ty, windows: &[(usize, usize, Ty, usize, usize)], callee_wrote: bool, env: &Env, passed_formals: &[usize], span: ast::Span) -> ECore {
+        if !self.ty_may_hold_evidence(&self.uni.zonk(result)) {
+            return call;
+        }
+        let derivation = match self.passed_byte_evidence(windows) {
+            Some(passed) => {
+                if !callee_wrote && self.ev_carrier_derivation(&call).is_some_and(|(epoch, _)| epoch <= passed.0) {
+                    return call;
+                }
+                passed
+            }
+            // A decision is evidence made where it is evaluated, and only
+            // the `decide` builtin used to say so. A call returning a `Dec`
+            // (`check-it b`, `relay b w`) makes it too: the result is as
+            // old as this point in the caller, so a later argument's write
+            // or a clause after a resumption invalidates it. The origin is
+            // attached after the call's own write record, so the call is
+            // not stale by its own execution.
+            // A call's result that can hold byte evidence (a decision, a
+            // refinement that observes a buffer, a record or tuple or
+            // option holding one, a closure capturing one) is evidence
+            // made where the call runs: the result is as old as this point
+            // in the caller, so a later argument's write, a clause after a
+            // resumption, or a pattern binding the value after a write
+            // leaves it stale.
+            None => {
+                let carries = self.result_carries_evidence(result, env);
+                if !carries || (!callee_wrote && self.ev_carrier_derivation(&call).is_some()) {
+                    return call;
+                }
+                (self.ev_writes.len(), span)
+            }
+        };
+        let mut footprint = self.passed_footprint(windows);
+        if footprint.is_empty() {
+            let ty = self.uni.zonk(result);
+            footprint = self.ty_evidence_footprint(&ty, env);
+        }
+        let origin = self.fresh_local();
+        self.note_local_ty(origin, &Ty::Unit);
+        self.ev_derivs.insert(origin, derivation);
+        self.ev_call_origins.insert(origin);
+        self.merge_formal_origins(origin, passed_formals);
+        if !footprint.is_empty() { self.ev_footprints.insert(origin, footprint); }
+        ECore::Let(origin, Box::new(ECore::Unit), Box::new(call))
+    }
+
+    /// Whether a call result carries evidence about a buffer or a `Mut`
+    /// region: a decision, a byte-observing refinement, or a container of
+    /// one, or a refinement whose predicate observes a region.
+    fn result_carries_evidence(&self, result: &Ty, env: &Env) -> bool {
+        let ty = self.uni.zonk(result);
+        self.native_type_carries_byte_evidence(&ty) || !self.ty_evidence_footprint(&ty, env).is_empty()
+    }
+
+    /// Every argument's evidence is used again where the call runs: a later
+    /// argument that writes (`use-p b w (refSet m 0)`) invalidates the
+    /// earlier proof/decision argument before the callee reads it. Each
+    /// argument's recorded uses are replayed at the current epoch so the
+    /// staleness check sees that write.
+    fn reuse_passed_evidence(&self, windows: &[(usize, usize, Ty, usize, usize)], callee_post_write: &std::collections::HashSet<usize>) {
+        let uses = self.ev_uses.borrow();
+        let at = self.ev_writes.len();
+        // An argument wrote iff its own check advanced the write epoch:
+        // its exact `[writes_start, writes_end)` range, so a provider
+        // `bind` between arguments does not count as an argument's write.
+        let wrote = |index: usize| windows[index].4 > windows[index].3;
+        let mut fresh: Vec<(LocalId, Vec<String>, usize, ast::Span)> = Vec::new();
+        for (index, (start, end, arg_ty, _, _)) in windows.iter().enumerate() {
+            if !self.ty_may_hold_evidence(&self.uni.zonk(arg_ty)) { continue; }
+            // An earlier argument's evidence is used again at the call
+            // point only when a later argument actually wrote: the callee
+            // then reads the earlier argument after that write.
+            // A later argument wrote, or the callee uses this argument's
+            // formal after its own write (tv1's `pass2 b x f = write; f x`
+            // uses formal `x` after the write). A formal the callee drops
+            // (`go b w = run-later (\v -> 0) b` never reads `w`) is not
+            // replayed, so that control stays accepted.
+            let callee_uses_after_write = callee_post_write.contains(&index);
+            if !(index + 1..windows.len()).any(wrote) && !callee_uses_after_write { continue; }
+            let end = (*end).min(uses.len());
+            for (local, footprint, _, span) in &uses[(*start).min(end)..end] {
+                fresh.push((*local, footprint.clone(), at, *span));
+            }
+        }
+        drop(uses);
+        self.ev_uses.borrow_mut().extend(fresh);
     }
 
     /// Register the binding carried by syntax, alongside the ordinary source
@@ -7722,14 +11567,17 @@ impl Checker {
         self.ev_index_observes_bytes_with_pending(term, env, &mut None)
     }
 
-    fn ev_index_call_observes_bytes(&self, name: Option<&str>, arity: usize,
+    /// `arity` leading parameters of `name` are searched for a `Bytes`
+    /// domain. `visible` of the supplied arguments are the source
+    /// application's own: only those can apply a function the callee
+    /// returns (an instantiation's dictionaries and implicit values never do).
+    fn ev_index_call_observes_bytes(&self, name: Option<&str>, arity: usize, visible: usize,
         argument_bytes: bool, pending: &mut Option<Vec<String>>) -> bool {
         let value = name.and_then(|name| self.lookup_qualified_by_head(name));
         let immutable_measure = name == Some(BYTE_LENGTH_INDEX)
             || value.is_some_and(|value| matches!(value.kind,
                 ValueKind::Prim(PrimOp::Bytes(BytesOp::Len | BytesOp::LenI64 | BytesOp::Data)))
-                || (value.module == "Data.String" && matches!(value.name.as_str(),
-                    "string-length" | "string-byte-length" | "string-byte-length-i64")));
+                || STRING_COUNTS.iter().any(|id| crate::known::is_definition(id, &value.module, &value.name)));
         if immutable_measure { return false; }
         let takes_bytes = value.is_some_and(|value| {
             let mut ty = &value.scheme.ty;
@@ -7746,11 +11594,12 @@ impl Checker {
         });
         if takes_bytes || argument_bytes { return true; }
         name.is_none_or(|head| match self.native_callable_byte_observation(head) {
-            NativeByteObservation::Immutable => false,
+            NativeByteObservation::Immutable => self.native_over_applied(head, visible),
             NativeByteObservation::Observes => true,
+            NativeByteObservation::Deferred(_) if self.native_over_applied(head, visible) => true,
             NativeByteObservation::Deferred(callee) => {
                 if let Some(locations) = pending {
-                    let location = format!("{NATIVE_PENDING_BYTE_PREFIX}{}", callee.0);
+                    let location = format!("{NATIVE_PENDING_BYTE_PREFIX}{}", callee.symbol());
                     if !locations.contains(&location) { locations.push(location); }
                     false
                 } else { true }
@@ -7758,6 +11607,31 @@ impl Checker {
         })
     }
 
+    /// Whether an index application supplies more visible arguments than
+    /// its callee's definition takes, so it applies a returned function
+    /// whose reads no scan of the callee covers. An index application
+    /// spells only visible arguments (its `Inst` carries the dictionaries
+    /// and implicit values), so the count it is compared with is the
+    /// definition's visible parameters, not the runtime parameters of its
+    /// unit. An unknown count is treated as over-application.
+    fn native_over_applied(&self, head: &str, visible: usize) -> bool {
+        if visible == 0 || self.native_known_leaf_observes_bytes(head).is_some() { return false; }
+        let id = GlobalId::from_interned(head.to_owned().into());
+        let declared = match self.native_unit_arity(&id) {
+            Some(runtime) => self.native_visible_arity(&id, runtime),
+            // Not yet checked: its equations' patterns are its visible
+            // parameters.
+            None => head.rsplit_once('.').and_then(|(module, name)| {
+                self.top_eqs_by_module.get(module)?.groups.iter().flatten()
+                    .map(|&position| &self.top_eqs[position])
+                    .find(|(_, equation_name, _)| equation_name == name)
+                    .map(|(_, _, equation)| equation.pats.len())
+            }),
+        };
+        declared.is_none_or(|declared| visible > declared)
+    }
+
+    #[crate::grows_stack]
     fn ev_index_observes_bytes_with_pending(&self, term: &ITerm, env: &Env,
         pending: &mut Option<Vec<String>>) -> bool {
         match term {
@@ -7770,7 +11644,7 @@ impl Checker {
                     },
                     _ => None,
                 };
-                self.ev_index_call_observes_bytes(name, arguments.len(),
+                self.ev_index_call_observes_bytes(name, arguments.len(), arguments.len(),
                     arguments.iter().any(|argument| self.ev_index_is_bytes(argument, env)), pending)
                     || self.ev_index_observes_bytes_with_pending(head, env, pending)
                     || arguments.iter().any(|argument| self.ev_index_observes_bytes_with_pending(argument, env, pending))
@@ -7785,7 +11659,7 @@ impl Checker {
                     IndexHead::Function(name) => Some(name.as_str()),
                     _ => None,
                 };
-                (arity != 0 && self.ev_index_call_observes_bytes(name, arity,
+                (arity != 0 && self.ev_index_call_observes_bytes(name, arity, 0,
                     values.clone().any(|value| self.ev_index_is_bytes(value, env)), pending))
                     || call.arguments.iter().any(|argument| match argument {
                         IndexArgument::Value { value, .. } | IndexArgument::Evidence(value) =>
@@ -7795,8 +11669,60 @@ impl Checker {
             }
             ITerm::Bin(_, left, right) => self.ev_index_observes_bytes_with_pending(left, env, pending)
                 || self.ev_index_observes_bytes_with_pending(right, env, pending),
-            ITerm::Lam(_, body) => self.ev_index_observes_bytes_with_pending(body, env, pending),
+            // A data field is stored at construction, so it reads what its
+            // base reads (`(rd b).v` is a call of `rd`). A codata
+            // observation runs a delayed closure each time it is observed,
+            // reading whatever the closure captured: like an application
+            // of a function value, it observes.
+            ITerm::Proj(base, field) => self.ev_index_codata_observation(base, field, env)
+                || self.ev_index_observes_bytes_with_pending(base, env, pending),
+            // Forcing runs a thunk's suspended body, which reads whatever
+            // the thunk captured. Only a `delay` in the term shows that body
+            // (`force (delay e)` is `e`); forcing any other thunk observes,
+            // as applying a function value does. A proof about `force t`
+            // can be erased, so it never forced `t` and says nothing about
+            // what forcing it after a write reads.
+            ITerm::Force(thunk) => match &**thunk {
+                ITerm::Delay(body) => self.ev_index_observes_bytes_with_pending(body, env, pending),
+                _ => true,
+            },
+            // A suspended thunk and an unfolded codata layer read what the
+            // terms inside them read.
+            ITerm::Lam(_, body) | ITerm::Delay(body) =>
+                self.ev_index_observes_bytes_with_pending(body, env, pending),
+            ITerm::Codata(_, fields) => fields.iter()
+                .any(|(_, value)| self.ev_index_observes_bytes_with_pending(value, env, pending)),
             _ => false,
+        }
+    }
+
+    /// Whether `base.field` observes a codata value. Without the base's
+    /// type at hand, any codata type with an observation of that name
+    /// counts.
+    fn ev_index_codata_observation(&self, base: &ITerm, field: &str, env: &Env) -> bool {
+        let base_ty = self.ev_index_term_ty(base, env).map(|ty| {
+            let ty = self.uni.zonk(&ty);
+            self.refine_base(&ty).unwrap_or(ty)
+        });
+        match base_ty {
+            Some(ty @ Ty::Adt(..)) => self.codata_observations(&ty).is_some(),
+            _ => self.codata_types.iter().any(|key| self.qualified_types.get(key)
+                .and_then(|kind| kind.fields.as_ref())
+                .is_none_or(|fields| fields.iter().any(|name| name == field))),
+        }
+    }
+
+    /// The type of an index term where its form states it: a local, a
+    /// call's result, and a field of those.
+    #[crate::grows_stack]
+    fn ev_index_term_ty(&self, term: &ITerm, env: &Env) -> Option<Ty> {
+        match term {
+            ITerm::Var(name) => env.lookup(name).map(|(_, scheme)| scheme.ty),
+            ITerm::LocalValue(local) => self.local_tys.get(local).cloned(),
+            ITerm::Proj(base, field) => self.record_or_codata_field_ty(&self.ev_index_term_ty(base, env)?, field),
+            ITerm::Fn(_) | ITerm::Inst(_) | ITerm::App(..) =>
+                self.index_function_carrier(term, ast::Span::new(0, 0)).ok().flatten(),
+            _ => None,
         }
     }
 
@@ -7804,18 +11730,43 @@ impl Checker {
         self.ev_prop_observes_bytes_with_pending(prop, env, &mut None)
     }
 
+    /// A proposition observes what any proposition or term inside it
+    /// observes: `0 < bytes-len b ==> rd0 b <= 3` reads the buffer as surely
+    /// as its consequent does, and so does a quantified body.
     fn ev_prop_observes_bytes_with_pending(&self, prop: &PTerm, env: &Env,
         pending: &mut Option<Vec<String>>) -> bool {
+        self.ev_prop_observes_bytes_unfolding(prop, env, pending, EV_PROP_UNFOLDS)
+    }
+
+    /// `ev_prop_observes_bytes_with_pending`, unfolding defined propositions
+    /// at most `unfolds` deep; a deeper one counts as an observer.
+    #[crate::grows_stack]
+    fn ev_prop_observes_bytes_unfolding(&self, prop: &PTerm, env: &Env,
+        pending: &mut Option<Vec<String>>, unfolds: usize) -> bool {
         match prop {
             PTerm::Eq(left, right) | PTerm::Cmp(_, left, right) =>
                 self.ev_index_observes_bytes_with_pending(left, env, pending)
                     || self.ev_index_observes_bytes_with_pending(right, env, pending),
-            PTerm::And(left, right) | PTerm::Or(left, right) =>
-                self.ev_prop_observes_bytes_with_pending(left, env, pending)
-                    || self.ev_prop_observes_bytes_with_pending(right, env, pending),
-            PTerm::Not(prop) => self.ev_prop_observes_bytes_with_pending(prop, env, pending),
+            PTerm::And(left, right) | PTerm::Or(left, right)
+            | PTerm::Implies(left, right) | PTerm::Iff(left, right) =>
+                self.ev_prop_observes_bytes_unfolding(left, env, pending, unfolds)
+                    || self.ev_prop_observes_bytes_unfolding(right, env, pending, unfolds),
+            PTerm::Not(prop) | PTerm::Forall(_, _, prop) | PTerm::Exists(_, _, prop) =>
+                self.ev_prop_observes_bytes_unfolding(prop, env, pending, unfolds),
             PTerm::Pred(_, value) => self.ev_index_observes_bytes_with_pending(value, env, pending),
-            _ => false,
+            // A defined proposition states its body of its arguments
+            // (`prop Small (b: Bytes) = rd0 b <= 3`), and a proposition over
+            // a buffer may state anything about its contents.
+            PTerm::App(name, arguments) => arguments.iter().any(|argument|
+                    self.ev_index_is_bytes(argument, env)
+                        || self.ev_index_observes_bytes_with_pending(argument, env, pending))
+                || self.unfold_prop_app(name, arguments).is_some_and(|body| unfolds == 0
+                    || self.ev_prop_observes_bytes_unfolding(&body, env, pending, unfolds - 1)),
+            // Bisimilarity relates every observation of two codata values,
+            // and each observation runs a closure over what the value
+            // captured (`ev_index_codata_observation`).
+            PTerm::Bisim(..) => true,
+            PTerm::Lit(_) | PTerm::Var(_) | PTerm::MVar(_) => false,
         }
     }
 
@@ -7830,8 +11781,11 @@ impl Checker {
         let mut locals = Vec::new();
         q.local_values(&mut locals);
         let bindings = vars.iter().filter_map(|name| env.lookup(name))
-            .chain(locals.iter().filter_map(|id| env.locals.iter().find(|(_, local, _)| local == id)
-                .map(|(_, local, scheme)| (*local, scheme.clone()))));
+            .chain(locals.iter().filter_map(|id| {
+                env.locals.iter().find(|(_, local, _)| local == id)
+                    .map(|(_, local, scheme)| (*local, scheme.clone()))
+                    .or_else(|| self.local_tys.get(id).map(|ty| (*id, Scheme::mono(ty.clone()))))
+            }));
         for (_, scheme) in bindings {
             match self.uni.zonk(&scheme.ty) {
                 Ty::Mut(region, _) => { if !muts.iter().any(|r| r.as_str() == region.as_str()) { muts.push(region.to_string()); } }
@@ -7855,7 +11809,13 @@ impl Checker {
             span,
             value: None,
             call: None,
+            lit_fold: None,
+            inactive: false,
         });
+    }
+
+    fn note_ev_write_opaque(&mut self, span: ast::Span) {
+        self.note_ev_write(None, span);
     }
 
     /// Record a direct write through a `Mut` borrow of region `loc`. The
@@ -7868,18 +11828,8 @@ impl Checker {
             span,
             value,
             call: None,
-        });
-    }
-
-    /// Record an opaque write (FFI / `RawPtr` write or `eval`): its target
-    /// is unknown, so it conservatively invalidates every mutable-location
-    /// evidence item derived before it.
-    fn note_ev_write_opaque(&mut self, span: ast::Span) {
-        self.ev_writes.push(EvWrite {
-            loc: None,
-            span,
-            value: None,
-            call: None,
+            lit_fold: None,
+            inactive: false,
         });
     }
 
@@ -7891,11 +11841,15 @@ impl Checker {
     fn record_ev_use(&self, l: LocalId, prop: &PTerm, env: &Env, use_span: ast::Span) {
         self.note_pattern_scope_read();
         self.note_comparison_use(l, use_span);
+        self.record_formal_read(l);
         if !self.ev_derivs.contains_key(&l) {
             return;
         }
         let (muts, _refs) = self.ev_footprint(prop, env);
         if muts.is_empty() {
+            if self.ev_footprints.contains_key(&l) {
+                self.record_ev_carrier_use(l, use_span);
+            }
             return;
         }
         self.ev_uses.borrow_mut().push((l, muts, self.ev_writes.len(), use_span));
@@ -8033,6 +11987,7 @@ impl Checker {
     /// A value type's integer sort, looking through a mutable or borrowed
     /// place (`copyOut m` reads the contents) and a refinement (its
     /// view is returned with the sort: its predicate holds of the value).
+    #[crate::grows_stack]
     fn int_view(&self, t: &Ty) -> Option<(IntSort, Option<RefineView>)> {
         match t {
             Ty::Nat => Some((IntSort::Nat, None)),
@@ -8066,8 +12021,14 @@ impl Checker {
     }
 
     /// Gather hypotheses (scoped items, local refinements, callee result facts)
-    /// and integer sorts for linear / Presburger arithmetic discharge.
-    fn linear_context(&self, ev: &Evidence, obl: &PTerm) -> (Vec<PTerm>, Sorts) {
+    /// and integer sorts for linear / Presburger arithmetic discharge, with
+    /// the evidence items each hypothesis rests on: an item rests on itself,
+    /// a refinement and an unconditional result fact on nothing, and a
+    /// result fact admitted by its callee's preconditions on the items that
+    /// proved them. A proof citing such a fact reads those items, so the
+    /// staleness check over mutable places must see them
+    /// (`linear_items_used`).
+    fn linear_context(&self, ev: &Evidence, obl: &PTerm) -> (Vec<PTerm>, Sorts, Vec<Vec<usize>>) {
         let mut hyps: Vec<PTerm> = ev.items.iter().map(|(_, q, _, _)| q.clone()).collect();
         hyps.extend(ev.refined.iter().cloned());
         // Every application the facts and the goal mention holds its
@@ -8075,17 +12036,18 @@ impl Checker {
         // `u32-to-i64 :: U32 -> InRange 0 4294967295 I64`), one more
         // fact. A range holds of every result, so this is sound whatever
         // the arguments are and however often the term is evaluated.
+        // A callee's result refinement holds only where its parameter
+        // refinements and obligations hold: such a fact enters when the
+        // facts in scope (not the result facts) entail its preconditions.
         let mut facts = Vec::new();
+        let mut gated = Vec::new();
         for p in hyps.iter().chain(std::iter::once(obl)) {
-            self.app_result_facts(p, &mut facts);
-        }
-        for f in facts {
-            if !hyps.contains(&f) {
-                hyps.push(f);
-            }
+            self.app_result_facts_gated(p, &mut facts, &mut gated);
         }
         let mut heads: Vec<(String, usize)> = Vec::new();
-        for p in hyps.iter().chain(std::iter::once(obl)) {
+        for p in hyps.iter().chain(std::iter::once(obl)).chain(&facts)
+            .chain(gated.iter().flat_map(|(sides, fact): &(Vec<PTerm>, PTerm)| sides.iter().chain(std::iter::once(fact))))
+        {
             index_heads(p, &mut heads);
         }
         let fns = heads
@@ -8093,27 +12055,80 @@ impl Checker {
             .filter_map(|(h, k)| self.fn_int_sort(&h, k).map(|s| (h, k, s)))
             .collect();
         let sorts = Sorts { vars: ev.sorts.clone(), values: ev.value_sorts.clone(), fns };
-        (hyps, sorts)
+        let mut rests_on: Vec<Vec<usize>> =
+            (0..hyps.len()).map(|i| if i < ev.items.len() { vec![i] } else { Vec::new() }).collect();
+        // Unconditional result facts may establish a precondition (`count
+        // <= bytes-len b` with the length's range gives `count <= 2^63 -
+        // 1`), and an admitted fact may establish another's. A fact admitted
+        // rests on the items its preconditions' proofs cite, through any
+        // admitted fact they cite. The innermost entailing fact is preferred,
+        // as `linear_entails` prefers it: a fact re-derived after a write is
+        // the fresh one.
+        let mut known: Vec<PTerm> = hyps.iter().chain(&facts).cloned().collect();
+        let mut known_rests: Vec<Vec<usize>> =
+            rests_on.iter().cloned().chain(facts.iter().map(|_| Vec::new())).collect();
+        let mut admitted: Vec<(PTerm, Vec<usize>)> = Vec::new();
+        let mut pending = gated;
+        loop {
+            let before = pending.len();
+            pending.retain(|(sides, fact)| {
+                let mut rests: Vec<usize> = Vec::new();
+                let holds = sides.iter().all(|side| {
+                    let cited = match known.iter().rposition(|h| pred_entails(h, side)) {
+                        Some(position) => vec![position],
+                        None => match linear_entails(&known, side, &sorts) {
+                            Some(proofs) => proofs.iter().flat_map(|p| p.hyps_used()).collect(),
+                            None => return false,
+                        },
+                    };
+                    for item in Self::linear_items_used(&known_rests, cited) {
+                        if !rests.contains(&item) { rests.push(item); }
+                    }
+                    true
+                });
+                if holds {
+                    known.push(fact.clone());
+                    known_rests.push(rests.clone());
+                    admitted.push((fact.clone(), rests));
+                }
+                !holds
+            });
+            if pending.is_empty() || pending.len() == before { break; }
+        }
+        for (f, rests) in facts.into_iter().map(|f| (f, Vec::new())).chain(admitted) {
+            if !hyps.contains(&f) {
+                hyps.push(f);
+                rests_on.push(rests);
+            }
+        }
+        (hyps, sorts, rests_on)
+    }
+
+    /// The evidence items a proof over `linear_context`'s hypotheses reads:
+    /// those that the hypotheses it cites rest on.
+    fn linear_items_used(rests_on: &[Vec<usize>], cited: impl IntoIterator<Item = usize>) -> Vec<usize> {
+        let mut used = Vec::new();
+        for hyp in cited {
+            for &item in &rests_on[hyp] {
+                if !used.contains(&item) { used.push(item); }
+            }
+        }
+        used
     }
 
     /// Every fact in scope together, by the linear procedure (`types.rs`,
     /// "linear facts over variables"): the evidence items its checked
-    /// proof cites, when it proves the obligation.
+    /// proof reads, when it proves the obligation.
     fn linear_discharge(&self, ev: &Evidence, obl: &PTerm) -> Option<Vec<usize>> {
-        let (hyps, sorts) = self.linear_context(ev, obl);
+        let (hyps, sorts, rests_on) = self.linear_context(ev, obl);
         let proofs = linear_entails(&hyps, obl, &sorts)?;
-        let mut used = Vec::new();
-        for i in proofs.iter().flat_map(|p| p.hyps_used()) {
-            if i < ev.items.len() && !used.contains(&i) {
-                used.push(i);
-            }
-        }
-        Some(used)
+        Some(Self::linear_items_used(&rests_on, proofs.iter().flat_map(|p| p.hyps_used())))
     }
 
     /// Whether an index term denotes one value wherever it is read: a
     /// numeral, a local, arithmetic over such terms, or a pure arithmetic
     /// intrinsic applied to all of its arguments (`PrimOp::is_pure_arith`).
+    #[crate::grows_stack]
     fn stable_reading(&self, t: &ITerm) -> bool {
         match t {
             ITerm::Num(_) | ITerm::Var(_) => true,
@@ -8162,7 +12177,16 @@ impl Checker {
     /// intrinsic applied to them: such a reading denotes the same value
     /// at the call and in the fact.
     fn app_result_facts(&self, p: &PTerm, out: &mut Vec<PTerm>) {
+        self.app_result_facts_gated(p, out, &mut Vec::new());
+    }
+
+    /// `app_result_facts`, with the facts of callees that state
+    /// preconditions returned in `gated` beside those preconditions over
+    /// the call's arguments. A precondition that holds outright (`NonZero
+    /// 256`) admits its fact here.
+    fn app_result_facts_gated(&self, p: &PTerm, out: &mut Vec<PTerm>, gated: &mut Vec<(Vec<PTerm>, PTerm)>) {
         let simple = |t: &ITerm| self.stable_reading(t);
+        #[crate::grows_stack]
         fn terms<'a>(t: &'a ITerm, out: &mut Vec<(&'a str, &'a [ITerm], &'a ITerm)>) {
             match t {
                 ITerm::Fn(h) => out.push((h, &[], t)),
@@ -8188,18 +12212,27 @@ impl Checker {
                 ITerm::Lam(..) | ITerm::Var(_) | ITerm::LocalValue(_) | ITerm::Evidence(_) | ITerm::Num(_) | ITerm::MVar(_) | ITerm::TyFamily(..) => {}
             }
         }
+        #[crate::grows_stack]
         fn preds<'a>(p: &'a PTerm, out: &mut Vec<(&'a str, &'a [ITerm], &'a ITerm)>) {
             match p {
                 PTerm::Cmp(_, a, b) | PTerm::Eq(a, b) | PTerm::Bisim(_, a, b) => {
                     terms(a, out);
                     terms(b, out);
                 }
-                PTerm::Not(q) => preds(q, out),
-                PTerm::And(a, b) | PTerm::Or(a, b) | PTerm::Implies(a, b) | PTerm::Iff(a, b) => {
+                // Only applications every evaluation of the fact reached:
+                // the operands of a conjunction and a negated atom. A
+                // disjunct, an implication's sides, a negated conjunction
+                // (`not (a && f x)` holds when `a` fails) and a quantified
+                // body may name calls that never ran.
+                PTerm::Not(q) => if matches!(&**q, PTerm::Cmp(..) | PTerm::Eq(..) | PTerm::Pred(..) | PTerm::App(..)) {
+                    preds(q, out)
+                },
+                PTerm::And(a, b) => {
                     preds(a, out);
                     preds(b, out);
                 }
-                PTerm::Forall(_, _, body) | PTerm::Exists(_, _, body) => preds(body, out),
+                PTerm::Or(..) | PTerm::Implies(..) | PTerm::Iff(..)
+                | PTerm::Forall(..) | PTerm::Exists(..) => {}
                 PTerm::App(_, args) => {
                     for a in args {
                         terms(a, out);
@@ -8224,7 +12257,15 @@ impl Checker {
             let Some(v) = self.qualified.get(&(module.to_string(), name.to_string())) else { continue };
             let mut ty = v.scheme.ty.clone();
             let mut ok = true;
+            let mut sides: Vec<PTerm> = Vec::new();
             for a in args {
+                let domain = match &ty {
+                    Ty::Fun(dom, ..) | Ty::Pi { dom, .. } => (**dom).clone(),
+                    _ => Ty::Unit,
+                };
+                if let Some(RefineView { pred, binder, .. }) = self.refine_view(&domain) {
+                    sides.push(pred.subst(&binder, a));
+                }
                 ty = match ty {
                     Ty::Fun(_, _, _, cod) => *cod,
                     Ty::Pi { var, cod, .. } => cod.subst_idx(&var, a),
@@ -8237,6 +12278,15 @@ impl Checker {
             if !ok || matches!(ty, Ty::Fun(..) | Ty::Pi { .. }) {
                 continue;
             }
+            for obligation in &v.scheme.obligs {
+                let (crate::types::PropOblig::Pred(pred) | crate::types::PropOblig::Preserves { pred, .. }) = obligation;
+                let mut side = pred.clone();
+                for (index, a) in args.iter().enumerate() {
+                    side = side.subst(&format!("$a{index}"), a);
+                }
+                sides.push(side);
+            }
+            sides.retain(|side| !matches!(self.static_obligation(side), Ok(ObligStatus::Checked)));
             let readings: Vec<Option<ITerm>> =
                 args.iter().map(|a| simple(a).then(|| a.clone())).collect();
             let ty = Self::resolve_positional_result(&ty, &readings);
@@ -8250,11 +12300,18 @@ impl Checker {
             if !fv.iter().all(|x| *x == rv.binder || avs.contains(x)) {
                 continue;
             }
+            // A live observer elsewhere in the fact requires a strict
+            // binding's captured ev_* origin; a syntactic application has no
+            // such epoch. The subject itself may observe: the callee states
+            // its refinement of every result it returns, so a fact over the
+            // subject (still the binder in `rv.pred`) and stable readings
+            // holds of each evaluation of it (`nat-rem (instr-op i) 256 <
+            // 256` whatever `instr-op` reads).
+            if self.ev_prop_observes_bytes(&rv.pred, &Env::default()) { continue; }
             let f = rv.pred.subst(&rv.binder, term);
-            // A live observer result requires a strict binding's captured
-            // ev_* origin; a syntactic application has no such epoch.
-            if self.ev_prop_observes_bytes(&f, &Env::default()) { continue; }
-            if !out.contains(&f) {
+            if !sides.is_empty() {
+                gated.push((sides, f));
+            } else if !out.contains(&f) {
                 out.push(f);
             }
         }
@@ -8479,6 +12536,36 @@ impl Checker {
     /// invalidation over mutable state), now that regions have unified.
     /// A use whose evidence a later write invalidated is rejected, naming
     /// the derivation site and the invalidating mutation.
+    fn resolve_lit_fold_writes(&mut self, sol: &HashMap<usize, DictExpr>) {
+        let len = self.ev_writes.len();
+        for i in 0..len {
+            let Some((idx, map, hole)) = self.ev_writes[i].lit_fold else { continue };
+            if !map && matches!(self.uni.zonk(&self.literal_folds[idx].result_ty), Ty::Adt(name, _) if name == crate::known::LIST) {
+                self.ev_writes[i].inactive = true;
+                continue;
+            }
+            if let Some((want_id, slot)) = hole {
+                if let Some(selected) = sol.get(&want_id) {
+                    let mut missing = false;
+                    if !self.dict_proj_observes_bytes(&dict_expr_ecore(selected), slot, None, None, &mut missing, true) && !missing {
+                        self.ev_writes[i].inactive = true;
+                    }
+                } else if !self.wants.iter().any(|want| want.id == want_id) {
+                    self.ev_writes[i].inactive = true;
+                } else {
+                    let mut missing = false;
+                    if !self.dict_proj_observes_bytes(&ECore::Hole(want_id), slot, None, None, &mut missing, true) && !missing {
+                        self.ev_writes[i].inactive = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn ev_write_is_active(&self, w: &EvWrite) -> bool {
+        !w.inactive
+    }
+
     fn check_ev_uses(&mut self) -> Result<()> {
         let uses = std::mem::take(self.ev_uses.get_mut());
         for (l, muts, use_end, use_span) in uses {
@@ -8487,6 +12574,9 @@ impl Checker {
             };
             let pre = self.ev_pre.get(&l).map(|&(a, b)| &self.ev_writes[a..b]).unwrap_or(&[]);
             for w in pre.iter().chain(&self.ev_writes[deriv_len..use_end]) {
+                if !self.ev_write_is_active(w) {
+                    continue;
+                }
                 let hits = muts.iter().any(|location| location == BYTE_CONTENT_EPOCH)
                     || match &w.loc {
                         None => muts.iter().any(|location| !location.starts_with(NATIVE_PENDING_BYTE_PREFIX)),
@@ -8507,7 +12597,9 @@ impl Checker {
                     ));
                 }
             }
-            if !pre.is_empty() || deriv_len < use_end {
+            if pre.iter().any(|w| self.ev_write_is_active(w))
+                || self.ev_writes[deriv_len..use_end].iter().any(|w| self.ev_write_is_active(w))
+            {
                 for location in &muts {
                     self.record_native_no_byte_debt(l, location, use_span)?;
                 }
@@ -8557,6 +12649,7 @@ impl Checker {
     /// arguments (the temporal contracts' per-step obligations: a
     /// self-recursive call discharges its step by the inductive
     /// hypothesis, core specification section 10).
+    #[crate::grows_stack]
     fn note_call_arg_writes(
         &mut self,
         env: &Env,
@@ -8566,6 +12659,11 @@ impl Checker {
         span: ast::Span,
         callee: &ECore,
     ) {
+        // A lambda whose body writes nothing writes nothing, whatever its
+        // still open effect row would allow.
+        if self.callee_runs_clean(callee) {
+            return;
+        }
         // The steps this call can perform, computed before any push.
         let mut targets: Vec<Option<String>> = Vec::new();
         if let Ty::Mut(r, _) = self.uni.zonk(dom) {
@@ -8598,6 +12696,8 @@ impl Checker {
                 span,
                 value: None,
                 call: call.clone(),
+                lit_fold: None,
+                inactive: false,
             });
         }
     }
@@ -8613,6 +12713,8 @@ impl Checker {
                 span,
                 value: None,
                 call: None,
+                lit_fold: None,
+                inactive: false,
             });
         }
     }
@@ -8620,9 +12722,41 @@ impl Checker {
     /// Pure effects are not a frame theorem for aliased Bytes. Unclassified
     /// runtime calls advance only the byte-content epoch; ordinary immutable
     /// values and borrow-region evidence keep their existing rules.
+    /// Whether the value a call returns is a closure whose checked body
+    /// writes memory: unknown (no erasure body) counts as writing, so an
+    /// application of it stays a barrier.
+    fn returned_closure_writes(&self, inner: &ECore) -> bool {
+        let mut head = inner;
+        loop {
+            match head {
+                ECore::At(_, i) | ECore::EffCheck(i, _) => head = i,
+                ECore::App(f, _) => head = f,
+                _ => break,
+            }
+        }
+        let ECore::Global(id, _) = head else { return true };
+        match self.erasure_bodies.get(id) {
+            Some((_, body)) => {
+                let closure_writes = self.closure_writes_closure();
+                self.scan_closure_writes(body, Some(&closure_writes), None, &[])
+            }
+            None => true,
+        }
+    }
+
     fn call_needs_byte_epoch(&self, callee: &ECore) -> bool {
         if self.ev_derivs.is_empty() || self.ev_erased_depth != 0
             || self.current_logical.is_some() { return false; }
+        // Applying a value returned by a call whose result carries a
+        // call-point origin (`(mk b) ()`): the closure's body was checked
+        // in another definition, so it is a write exactly when that body
+        // writes. A clean returned closure (`\u -> d`) is not a barrier;
+        // a returned closure that writes (`\u -> refSet/bytes-set ..`) is.
+        if let ECore::Let(origin, value, inner) = callee {
+            if matches!(**value, ECore::Unit) && self.ev_derivs.contains_key(origin) {
+                return self.returned_closure_writes(inner);
+            }
+        }
         match callee {
             ECore::Prim(op) => !op.is_pure_arith() && !matches!(op,
                 PrimOp::Bytes(BytesOp::Len | BytesOp::LenI64 | BytesOp::Get
@@ -8630,10 +12764,1210 @@ impl Checker {
                     | BytesOp::LoadLe32At | BytesOp::LoadLe64 | BytesOp::LoadLe64At
                     | BytesOp::New
                     | BytesOp::LoadU128 | BytesOp::LoadU128At | BytesOp::Data
-                    | BytesOp::Compare)),
+                    | BytesOp::Compare
+                    | BytesOp::Eq)),
             ECore::Ctor(..) => false,
             _ => true,
         }
+    }
+
+    /// Deferred code runs where it is forced, demanded, observed, performed
+    /// into or called by a desugaring, not where its body was checked: the
+    /// writes that body recorded sit where it was checked, so running it is
+    /// a write here. Callers skip this only for a body known to touch no
+    /// byte content.
+    fn note_deferred_run(&mut self, span: ast::Span) {
+        if self.ev_derivs.is_empty() || self.ev_erased_depth != 0 || self.current_logical.is_some() {
+            return;
+        }
+        // Deferred code runs where it is forced, demanded, observed,
+        // performed or called by a desugaring. Its body may write a `Mut`
+        // region (directly, through a callee, or through a closure
+        // parameter), which the body's own journal recorded where it was
+        // checked, not here. An opaque write invalidates every mutable
+        // fact derived before the run, region evidence included, which is
+        // the same conservatism the byte epoch already applied to buffers.
+        self.note_ev_write_opaque(span);
+    }
+
+    fn note_lit_fold_write(&mut self, idx: usize, map: bool, method: &ECore, span: ast::Span) {
+        if self.ev_derivs.is_empty() || self.ev_erased_depth != 0 || self.current_logical.is_some() {
+            return;
+        }
+        let mut inner = method;
+        while let ECore::At(_, next) | ECore::EffCheck(next, _) = inner {
+            inner = next;
+        }
+        let hole = match inner {
+            ECore::DictProj(dict, slot, ..) => match &**dict {
+                ECore::Hole(want_id) => Some((*want_id, *slot)),
+                _ => None,
+            },
+            _ => None,
+        };
+        self.ev_writes.push(EvWrite {
+            loc: None,
+            span,
+            value: None,
+            call: None,
+            lit_fold: Some((idx, map, hole)),
+            inactive: false,
+        });
+    }
+
+    #[crate::grows_stack]
+    fn note_copied_lit_fold_writes(&mut self, core: &ECore, span: ast::Span) {
+        match core {
+            ECore::LitFold { idx, body } => {
+                let mut inner = &**body;
+                while let ECore::At(_, next) | ECore::EffCheck(next, _) = inner {
+                    inner = next;
+                }
+                if let ECore::App(method, _) = inner {
+                    if !self.method_runs_clean(method) {
+                        let map = self.literal_folds.get(*idx).is_some_and(|lf| lf.kind == "map");
+                        self.note_lit_fold_write(*idx, map, method, span);
+                    }
+                }
+                self.note_copied_lit_fold_writes(body, span);
+            }
+            _ => ecore_each_child(core, &mut |child| self.note_copied_lit_fold_writes(child, span)),
+        }
+    }
+
+    /// [`Self::note_deferred_run`] for running the deferred code `local`
+    /// names: a body that writes a `Mut` region is replayed here as an
+    /// opaque write, so region evidence derived before the run is stale
+    /// (`let ~x = (refSet m 9 in 7)` demanded after `decide (copyOut m < 5)`).
+    fn note_deferred_run_of_core(&mut self, core: &ECore, span: ast::Span) {
+        if let ECore::Var(local) = core {
+            self.note_deferred_run_of(*local, span);
+        } else {
+            self.note_deferred_run(span);
+        }
+    }
+
+    fn note_deferred_run_of(&mut self, _local: LocalId, span: ast::Span) {
+        self.note_deferred_run(span);
+    }
+
+    /// Whether deferred code touches no byte content (the scan footprints
+    /// trust): running it from `cell` then cannot write a buffer.
+    fn note_deferred_body(&mut self, cell: LocalId, body: &ECore) {
+        let mut missing = false;
+        if !self.native_core_effect(body, None, &mut missing, true) && !missing {
+            self.byte_free_deferred.insert(cell);
+        }
+        if Self::core_writes_region(body) {
+            self.region_writing_deferred.insert(cell);
+        }
+    }
+
+    fn callee_writes_bytes_or_region(&self, callee: &GlobalId, writes_closure: &HashMap<GlobalId, bool>) -> bool {
+        if let Some(&w) = writes_closure.get(callee) {
+            return w;
+        }
+        if let Some(observes) = self.native_known_leaf_observes_bytes(&callee.symbol()) {
+            return observes;
+        }
+        if let Some((_, body)) = self.erasure_bodies.get(callee) {
+            let mut missing = false;
+            return Self::core_has_write(body)
+                || self.native_callable_effect(callee, None, &mut missing, false)
+                || missing;
+        }
+        if self.byte_free_units.contains_key(callee) {
+            if let Some(v) = self.lookup_qualified_by_head(&callee.symbol()) {
+                let mut regions = Vec::new();
+                borrow_regions(&v.scheme.ty, &mut regions);
+                if !regions.iter().any(|(_, is_mut)| *is_mut) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn writes_closure_from(
+        &self,
+        direct: &HashMap<GlobalId, bool>,
+        calls: &HashMap<GlobalId, Vec<GlobalId>>,
+    ) -> HashMap<GlobalId, bool> {
+        let mut writes = direct.clone();
+        loop {
+            let mut flipped = Vec::new();
+            for (caller, callees) in calls {
+                if writes.get(caller).copied().unwrap_or(false) { continue; }
+                if callees.iter().any(|g| self.callee_writes_bytes_or_region(g, &writes)) {
+                    flipped.push(caller.clone());
+                }
+            }
+            if flipped.is_empty() { break; }
+            for caller in flipped {
+                writes.insert(caller, true);
+            }
+        }
+        writes
+    }
+
+    fn writes_closure(&self) -> std::sync::Arc<HashMap<GlobalId, bool>> {
+        if let Some(cached) = &self.ev_closure_cache.borrow().writes {
+            return std::sync::Arc::clone(cached);
+        }
+        let computed =
+            std::sync::Arc::new(self.writes_closure_from(&self.def_direct_write, &self.def_calls));
+        self.ev_closure_cache.borrow_mut().writes = Some(std::sync::Arc::clone(&computed));
+        computed
+    }
+
+    fn closure_writes_closure(&self) -> std::sync::Arc<HashMap<GlobalId, bool>> {
+        if let Some(cached) = &self.ev_closure_cache.borrow().closure_writes {
+            return std::sync::Arc::clone(cached);
+        }
+        let computed = std::sync::Arc::new(
+            self.writes_closure_from(&self.def_closure_direct_write, &self.def_closure_callees),
+        );
+        self.ev_closure_cache.borrow_mut().closure_writes = Some(std::sync::Arc::clone(&computed));
+        computed
+    }
+
+    fn collect_delayed_formal_captures(
+        &self,
+        core: &ECore,
+        local_captures: &HashMap<LocalId, Vec<usize>>,
+        out: &mut Vec<usize>,
+    ) {
+        let mut push_local = |local: LocalId| {
+            let resolved = self.value_aliases.get(&local).copied().unwrap_or(local);
+            if let Some(fs) = self.formal_origins.get(&resolved) {
+                for &f in fs { if !out.contains(&f) { out.push(f); } }
+            }
+            if let Some(caps) = local_captures.get(&resolved) {
+                for &f in caps { if !out.contains(&f) { out.push(f); } }
+            }
+        };
+        let mut cur = core;
+        loop {
+            match cur {
+                ECore::At(_, next) | ECore::EffCheck(next, _) => cur = next,
+                ECore::Let(_, val, body) if matches!(**val, ECore::Unit) => cur = body,
+                _ => break,
+            }
+        }
+        match cur {
+            ECore::Var(v) => push_local(*v),
+            ECore::Lam { params, body } => {
+                let mut free = Vec::new();
+                free_locals(body, &mut Vec::new(), &mut free);
+                for l in free {
+                    if !params.contains(&l) {
+                        push_local(l);
+                    }
+                }
+            }
+            _ => {
+                ecore_walk(cur, &mut |seen| {
+                    if let ESeen::Node(ECore::Lam { params, body }) = seen {
+                        let mut free = Vec::new();
+                        free_locals(body, &mut Vec::new(), &mut free);
+                        for l in free {
+                            if !params.contains(&l) {
+                                push_local(l);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    fn emit_formals_at_scan_state(
+        fs: &[usize],
+        wd: bool,
+        sc: &HashSet<GlobalId>,
+        sp: &HashSet<usize>,
+        post: &mut HashSet<usize>,
+        post_calls: &mut Vec<(GlobalId, usize)>,
+        param_post_calls: &mut Vec<(usize, usize)>,
+    ) {
+        if wd {
+            for &f in fs { post.insert(f); }
+        } else {
+            for g in sc {
+                for &f in fs {
+                    let pair = (g.clone(), f);
+                    if !post_calls.contains(&pair) { post_calls.push(pair); }
+                }
+            }
+            for &p in sp {
+                for &f in fs {
+                    let pair = (p, f);
+                    if !param_post_calls.contains(&pair) { param_post_calls.push(pair); }
+                }
+            }
+        }
+    }
+
+    #[crate::grows_stack]
+    fn scan_body_post_write(
+        &self,
+        core: &ECore,
+        wrote_direct: bool,
+        seen_callees: &HashSet<GlobalId>,
+        seen_params: &HashSet<usize>,
+        local_captures: &mut HashMap<LocalId, Vec<usize>>,
+        post: &mut HashSet<usize>,
+        post_calls: &mut Vec<(GlobalId, usize)>,
+        param_post_calls: &mut Vec<(usize, usize)>,
+        all_callees: &mut Vec<GlobalId>,
+    ) -> (bool, HashSet<GlobalId>, HashSet<usize>) {
+        let mut wd = wrote_direct;
+        let mut sc = seen_callees.clone();
+        let mut sp = seen_params.clone();
+        match core {
+            ECore::Var(local) => {
+                let resolved = self.value_aliases.get(local).copied().unwrap_or(*local);
+                if let Some(fs) = self.formal_origins.get(&resolved) {
+                    Self::emit_formals_at_scan_state(fs, wd, &sc, &sp, post, post_calls, param_post_calls);
+                }
+                if let Some(caps) = local_captures.get(&resolved) {
+                    Self::emit_formals_at_scan_state(caps, wd, &sc, &sp, post, post_calls, param_post_calls);
+                }
+            }
+            ECore::RefSet(..) | ECore::Foreign(_) => {
+                ecore_each_child(core, &mut |child| {
+                    let (cwd, csc, csp) = self.scan_body_post_write(child, wd, &sc, &sp, local_captures, post, post_calls, param_post_calls, all_callees);
+                    wd = cwd;
+                    sc = csc;
+                    sp = csp;
+                });
+                wd = true;
+            }
+            ECore::Perform { args, .. } => {
+                for arg in args {
+                    (wd, sc, sp) = self.scan_body_post_write(arg, wd, &sc, &sp, local_captures, post, post_calls, param_post_calls, all_callees);
+                }
+                wd = true;
+            }
+            ECore::Prim(PrimOp::Bytes(op)) if !matches!(op,
+                BytesOp::Len | BytesOp::LenI64 | BytesOp::Get | BytesOp::GetU8
+                | BytesOp::GetU8At | BytesOp::LoadLe32 | BytesOp::LoadLe32At
+                | BytesOp::LoadLe64 | BytesOp::LoadLe64At | BytesOp::LoadU128
+                | BytesOp::LoadU128At | BytesOp::Data | BytesOp::Compare | BytesOp::New) => {
+                wd = true;
+            }
+            ECore::Let(local, value, body) => {
+                (wd, sc, sp) = self.scan_body_post_write(value, wd, &sc, &sp, local_captures, post, post_calls, param_post_calls, all_callees);
+                let mut caps = Vec::new();
+                self.collect_delayed_formal_captures(value, local_captures, &mut caps);
+                if !caps.is_empty() {
+                    local_captures.insert(*local, caps);
+                }
+                (wd, sc, sp) = self.scan_body_post_write(body, wd, &sc, &sp, local_captures, post, post_calls, param_post_calls, all_callees);
+            }
+            ECore::Join { body: value, rest: body, .. } => {
+                (wd, sc, sp) = self.scan_body_post_write(value, wd, &sc, &sp, local_captures, post, post_calls, param_post_calls, all_callees);
+                (wd, sc, sp) = self.scan_body_post_write(body, wd, &sc, &sp, local_captures, post, post_calls, param_post_calls, all_callees);
+            }
+            ECore::If(cond, yes, no) => {
+                let (cwd, csc, csp) = self.scan_body_post_write(cond, wd, &sc, &sp, local_captures, post, post_calls, param_post_calls, all_callees);
+                let mut caps_y = local_captures.clone();
+                let (wd_y, sc_y, sp_y) = self.scan_body_post_write(&yes.body, cwd, &csc, &csp, &mut caps_y, post, post_calls, param_post_calls, all_callees);
+                let mut caps_n = local_captures.clone();
+                let (wd_n, sc_n, sp_n) = self.scan_body_post_write(&no.body, cwd, &csc, &csp, &mut caps_n, post, post_calls, param_post_calls, all_callees);
+                wd = wd_y || wd_n;
+                sc = sc_y;
+                sc.extend(sc_n);
+                sp = sp_y;
+                sp.extend(sp_n);
+            }
+            ECore::Case { scrut, alts } => {
+                let (cwd, csc, csp) = self.scan_body_post_write(scrut, wd, &sc, &sp, local_captures, post, post_calls, param_post_calls, all_callees);
+                if alts.is_empty() {
+                    wd = cwd;
+                    sc = csc;
+                    sp = csp;
+                } else {
+                    let mut any_wd = false;
+                    let mut all_sc = HashSet::new();
+                    let mut all_sp = HashSet::new();
+                    for alt in alts {
+                        let mut alt_caps = local_captures.clone();
+                        let (awd, asc, asp) = self.scan_body_post_write(&alt.body, cwd, &csc, &csp, &mut alt_caps, post, post_calls, param_post_calls, all_callees);
+                        any_wd |= awd;
+                        all_sc.extend(asc);
+                        all_sp.extend(asp);
+                    }
+                    wd = any_wd;
+                    sc = all_sc;
+                    sp = all_sp;
+                }
+            }
+            ECore::Lam { params, body } => {
+                let mut free = Vec::new();
+                free_locals(body, &mut Vec::new(), &mut free);
+                for l in free {
+                    if params.contains(&l) { continue; }
+                    let resolved = self.value_aliases.get(&l).copied().unwrap_or(l);
+                    if let Some(fs) = self.formal_origins.get(&resolved) {
+                        Self::emit_formals_at_scan_state(fs, wd, &sc, &sp, post, post_calls, param_post_calls);
+                    }
+                    if let Some(caps) = local_captures.get(&resolved) {
+                        Self::emit_formals_at_scan_state(caps, wd, &sc, &sp, post, post_calls, param_post_calls);
+                    }
+                }
+            }
+            ECore::Demand(inner, _) => {
+                (wd, sc, sp) = self.scan_body_post_write(inner, wd, &sc, &sp, local_captures, post, post_calls, param_post_calls, all_callees);
+                if !self.deferred_runs_clean(inner) { wd = true; }
+            }
+            ECore::App(head, args) => {
+                let mut callee = &**head;
+                loop {
+                    match callee {
+                        ECore::At(_, next) | ECore::EffCheck(next, _) => callee = next,
+                        ECore::Let(_, val, body) if matches!(**val, ECore::Unit) => callee = body,
+                        _ => break,
+                    }
+                }
+                // Scan `head` under the state BEFORE this call so calling a
+                // formal `f arg` records prior writes against `f` without
+                // self-pairing `(f, f)`, then propagate `callee`'s call effect
+                // across `args` (preserving `(g, x)` in `g x f`).
+                match callee {
+                    ECore::Var(_) => {
+                        (wd, sc, sp) = self.scan_body_post_write(head, wd, &sc, &sp, local_captures, post, post_calls, param_post_calls, all_callees);
+                    }
+                    ECore::Global(..) | ECore::Prim(..) | ECore::Ctor(..) | ECore::DictProj(..) | ECore::Lam { .. } => {}
+                    _ => {
+                        (_, sc, sp) = self.scan_body_post_write(head, wd, &sc, &sp, local_captures, post, post_calls, param_post_calls, all_callees);
+                        wd = true;
+                    }
+                }
+                let mut pre_arg_wd = wd;
+                let mut pre_arg_sc = sc.clone();
+                let mut pre_arg_sp = sp.clone();
+                if let ECore::Var(local) = callee {
+                    let resolved = self.value_aliases.get(local).copied().unwrap_or(*local);
+                    if !self.byte_free_closures.get(&resolved).is_some_and(|arity| args.len() == *arity) {
+                        if let Some((g, _, dirty_prefix)) = self.call_head_origins.get(&resolved) {
+                            if *dirty_prefix {
+                                pre_arg_wd = true;
+                            } else {
+                                pre_arg_sc.insert(g.clone());
+                                if !all_callees.contains(g) { all_callees.push(g.clone()); }
+                            }
+                        } else if let Some(fs) = self.formal_origins.get(&resolved) {
+                            for &f in fs { pre_arg_sp.insert(f); }
+                        } else {
+                            pre_arg_wd = true;
+                        }
+                    }
+                }
+                for arg in args {
+                    (pre_arg_wd, pre_arg_sc, pre_arg_sp) = self.scan_body_post_write(
+                        arg, pre_arg_wd, &pre_arg_sc, &pre_arg_sp, local_captures, post, post_calls, param_post_calls, all_callees,
+                    );
+                }
+                wd = pre_arg_wd;
+                sc = pre_arg_sc;
+                sp = pre_arg_sp;
+                match callee {
+                    ECore::Global(g, _) => {
+                        let param_pairs = self.post_param_calls_for(g);
+                        for (g_pos, x_pos) in param_pairs {
+                            if g_pos >= args.len() || x_pos >= args.len() { continue; }
+                            let mut x_formals = Vec::new();
+                            self.collect_ecore_delayed_or_formal(&args[x_pos], local_captures, &mut x_formals);
+                            if x_formals.is_empty() { continue; }
+                            let mut calls_lam_param = false;
+                            let g_formals = self.record_closure_arg_post_writes(
+                                &args[g_pos],
+                                &x_formals,
+                                local_captures,
+                                post,
+                                post_calls,
+                                param_post_calls,
+                                all_callees,
+                                Some(&mut calls_lam_param),
+                            );
+                            if calls_lam_param || !g_formals.is_empty() {
+                                for pos in 0..args.len() {
+                                    if pos == g_pos || pos == x_pos { continue; }
+                                    if !self.core_may_hold_closure(&args[pos]) { continue; }
+                                    self.record_closure_arg_post_writes(
+                                        &args[pos],
+                                        &x_formals,
+                                        local_captures,
+                                        post,
+                                        post_calls,
+                                        param_post_calls,
+                                        all_callees,
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                        if self.native_known_leaf_observes_bytes(&g.symbol()) != Some(false) {
+                            sc.insert(g.clone());
+                            if !all_callees.contains(g) { all_callees.push(g.clone()); }
+                        }
+                    }
+                    ECore::Prim(PrimOp::Force) => {
+                        if args.first().is_none_or(|arg| !self.deferred_runs_clean(arg)) {
+                            wd = true;
+                        }
+                    }
+                    ECore::Prim(PrimOp::Bytes(op)) => {
+                        if !matches!(op,
+                            BytesOp::Len | BytesOp::LenI64 | BytesOp::Get | BytesOp::GetU8
+                            | BytesOp::GetU8At | BytesOp::LoadLe32 | BytesOp::LoadLe32At
+                            | BytesOp::LoadLe64 | BytesOp::LoadLe64At | BytesOp::LoadU128
+                            | BytesOp::LoadU128At | BytesOp::Data | BytesOp::Compare | BytesOp::New) {
+                            wd = true;
+                        }
+                    }
+                    ECore::Prim(op) => {
+                        if !op.is_pure_arith() && !matches!(op, PrimOp::Value(..)) {
+                            wd = true;
+                        }
+                    }
+                    ECore::Ctor(..) => {}
+                    ECore::DictProj(d, slot, _, _) => {
+                        let mut missing = false;
+                        if self.dict_proj_observes_bytes(d, *slot, Some(args.len()), None, &mut missing, true) || missing {
+                            wd = true;
+                        }
+                    }
+                    ECore::Lam { params, body } if args.len() == params.len() => {
+                        (wd, sc, sp) = self.scan_body_post_write(body, wd, &sc, &sp, local_captures, post, post_calls, param_post_calls, all_callees);
+                    }
+                    ECore::Var(_) => {}
+                    _ => {
+                        wd = true;
+                    }
+                }
+            }
+            _ => {
+                ecore_each_child(core, &mut |child| {
+                    let (cwd, csc, csp) = self.scan_body_post_write(child, wd, &sc, &sp, local_captures, post, post_calls, param_post_calls, all_callees);
+                    wd = cwd;
+                    sc = csc;
+                    sp = csp;
+                });
+            }
+        }
+        (wd, sc, sp)
+    }
+
+    fn collect_ecore_delayed_or_formal(
+        &self,
+        core: &ECore,
+        local_captures: &HashMap<LocalId, Vec<usize>>,
+        out: &mut Vec<usize>,
+    ) {
+        self.collect_delayed_formal_captures(core, local_captures, out);
+        ecore_walk(core, &mut |seen| {
+            if let ESeen::Node(ECore::Var(l)) = seen {
+                let resolved = self.value_aliases.get(l).copied().unwrap_or(*l);
+                if let Some(fs) = self.formal_origins.get(&resolved) {
+                    for &f in fs { if !out.contains(&f) { out.push(f); } }
+                }
+                if let Some(caps) = local_captures.get(&resolved) {
+                    for &f in caps { if !out.contains(&f) { out.push(f); } }
+                }
+            }
+        });
+    }
+
+    #[crate::grows_stack]
+    #[crate::grows_stack]
+    fn core_may_hold_closure(&self, core: &ECore) -> bool {
+        let mut cur = core;
+        loop {
+            match cur {
+                ECore::At(_, next) | ECore::EffCheck(next, _) | ECore::Let(_, _, next) => cur = next,
+                _ => break,
+            }
+        }
+        match cur {
+            ECore::Var(local) => {
+                let resolved = self.value_aliases.get(local).copied().unwrap_or(*local);
+                self.local_tys.get(&resolved).is_none_or(|ty| self.ty_may_hold_closure(&self.uni.zonk(ty)))
+            }
+            ECore::Int(_) | ECore::Wide(_) | ECore::ConstBig { .. } | ECore::ConstBytes(_)
+            | ECore::ConstString { .. } | ECore::ConstSym(_) | ECore::Bool(_) | ECore::Lit(_)
+            | ECore::Unit | ECore::StrLit(_) | ECore::Prim(_) => false,
+            ECore::Lam { .. } => true,
+            ECore::Global(g, _) | ECore::Ctor(g, _) => g.parts().and_then(|(m, n)| {
+                self.qualified.get(&(m.to_string(), n.to_string()))
+            }).is_none_or(|v| self.ty_may_hold_closure(&self.uni.zonk(&v.scheme.ty))),
+            ECore::App(head, args) => {
+                let mut h = &**head;
+                while let ECore::At(_, next) | ECore::EffCheck(next, _) = h { h = next; }
+                match h {
+                    ECore::Ctor(..) => args.iter().any(|a| self.core_may_hold_closure(a)),
+                    ECore::Global(g, _) => g.parts().and_then(|(m, n)| {
+                        self.qualified.get(&(m.to_string(), n.to_string()))
+                    }).is_none_or(|v| {
+                        let mut ty = &v.scheme.ty;
+                        if let Ty::Forall(scheme) = ty { ty = &scheme.ty; }
+                        let mut remaining = args.len().saturating_sub(v.scheme.ctx.len());
+                        while let Ty::Qual(_, inner) = ty { ty = inner; }
+                        while remaining > 0 {
+                            match ty {
+                                Ty::Fun(_, _, _, cod) | Ty::Pi { cod, .. } => {
+                                    ty = cod;
+                                    remaining -= 1;
+                                }
+                                _ => return true,
+                            }
+                        }
+                        self.ty_may_hold_closure(&self.uni.zonk(ty))
+                    }),
+                    _ => true,
+                }
+            }
+            _ => true,
+        }
+    }
+
+    fn record_closure_arg_post_writes(
+        &self,
+        arg: &ECore,
+        x_formals: &[usize],
+        local_captures: &HashMap<LocalId, Vec<usize>>,
+        post: &mut HashSet<usize>,
+        post_calls: &mut Vec<(GlobalId, usize)>,
+        param_post_calls: &mut Vec<(usize, usize)>,
+        all_callees: &mut Vec<GlobalId>,
+        mut lam_param_called: Option<&mut bool>,
+    ) -> Vec<usize> {
+        let mut lam_callees = Vec::new();
+        let mut closure_direct = self.scan_closure_writes_inner(
+            arg,
+            None,
+            Some(&mut lam_callees),
+            &[],
+            lam_param_called.as_deref_mut(),
+        );
+        let mut g_formals = Vec::new();
+        self.collect_ecore_delayed_or_formal(arg, local_captures, &mut g_formals);
+        let mut inner = arg;
+        loop {
+            match inner {
+                ECore::At(_, next) | ECore::EffCheck(next, _) => inner = next,
+                ECore::Let(_, val, body) if matches!(**val, ECore::Unit) => inner = body,
+                _ => break,
+            }
+        }
+        if let ECore::Var(local) = inner {
+            let resolved = self.value_aliases.get(local).copied().unwrap_or(*local);
+            if let Some((cg, _, dirty_prefix)) = self.call_head_origins.get(&resolved) {
+                if *dirty_prefix {
+                    closure_direct = true;
+                } else if !lam_callees.contains(cg) {
+                    lam_callees.push(cg.clone());
+                }
+            } else if !self.byte_free_closures.contains_key(&resolved)
+                && g_formals.is_empty()
+                && !self.formal_origins.contains_key(&resolved)
+                && !local_captures.contains_key(&resolved)
+            {
+                closure_direct = true;
+            }
+        }
+        if closure_direct {
+            for f in x_formals { post.insert(*f); }
+        }
+        for cg in &lam_callees {
+            if !all_callees.contains(cg) { all_callees.push(cg.clone()); }
+            for &xf in x_formals {
+                let pair = (cg.clone(), xf);
+                if !post_calls.contains(&pair) { post_calls.push(pair); }
+            }
+        }
+        for &gf in &g_formals {
+            for &xf in x_formals {
+                let pair = (gf, xf);
+                if !param_post_calls.contains(&pair) { param_post_calls.push(pair); }
+            }
+        }
+        g_formals
+    }
+
+    pub(crate) fn scan_closure_writes(
+        &self,
+        core: &ECore,
+        writes: Option<&HashMap<GlobalId, bool>>,
+        callees: Option<&mut Vec<GlobalId>>,
+        lam_bound: &[LocalId],
+    ) -> bool {
+        self.scan_closure_writes_inner(core, writes, callees, lam_bound, None)
+    }
+
+    #[crate::grows_stack]
+    fn scan_closure_writes_inner(
+        &self,
+        core: &ECore,
+        writes: Option<&HashMap<GlobalId, bool>>,
+        mut callees: Option<&mut Vec<GlobalId>>,
+        lam_bound: &[LocalId],
+        mut lam_param_called: Option<&mut bool>,
+    ) -> bool {
+        match core {
+            ECore::RefSet(..) | ECore::Foreign(_) | ECore::Perform { .. } => true,
+            ECore::Prim(PrimOp::Bytes(op)) => !matches!(op,
+                BytesOp::Len | BytesOp::LenI64 | BytesOp::Get | BytesOp::GetU8
+                | BytesOp::GetU8At | BytesOp::LoadLe32 | BytesOp::LoadLe32At
+                | BytesOp::LoadLe64 | BytesOp::LoadLe64At | BytesOp::LoadU128
+                | BytesOp::LoadU128At | BytesOp::Data | BytesOp::Compare | BytesOp::New),
+            ECore::Prim(PrimOp::Force) => true,
+            ECore::Prim(op) => !op.is_pure_arith() && !matches!(op, PrimOp::Value(..)),
+            ECore::Global(g, _) => {
+                if let Some(ref mut out) = callees {
+                    if !out.contains(g) { out.push(g.clone()); }
+                }
+                writes.is_some_and(|w| self.callee_writes_bytes_or_region(g, w))
+            }
+            ECore::Demand(inner, _) => !self.deferred_runs_clean(inner)
+                || self.scan_closure_writes_inner(inner, writes, callees, lam_bound, lam_param_called),
+            ECore::DictProj(d, slot, _, _) => {
+                let mut missing = false;
+                self.dict_proj_observes_bytes(d, *slot, None, None, &mut missing, true) || missing
+            }
+            ECore::App(head, args) => {
+                for a in args {
+                    if self.scan_closure_writes_inner(a, writes, callees.as_deref_mut(), lam_bound, lam_param_called.as_deref_mut()) {
+                        return true;
+                    }
+                }
+                let mut callee = &**head;
+                loop {
+                    match callee {
+                        ECore::At(_, next) | ECore::EffCheck(next, _) => callee = next,
+                        ECore::Let(_, val, body) if matches!(**val, ECore::Unit) => callee = body,
+                        _ => break,
+                    }
+                }
+                match callee {
+                    ECore::Global(g, _) => {
+                        if let Some(ref mut out) = callees {
+                            if !out.contains(g) { out.push(g.clone()); }
+                        }
+                        writes.is_some_and(|w| self.callee_writes_bytes_or_region(g, w))
+                    }
+                    ECore::Ctor(..) => false,
+                    ECore::Prim(op) => self.scan_closure_writes_inner(&ECore::Prim(*op), writes, callees, lam_bound, lam_param_called),
+                    ECore::DictProj(d, slot, _, _) => {
+                        let mut missing = false;
+                        self.dict_proj_observes_bytes(d, *slot, Some(args.len()), None, &mut missing, true) || missing
+                    }
+                    ECore::Lam { params, body } => {
+                        let mut inner_bound = lam_bound.to_vec();
+                        inner_bound.extend(params);
+                        self.scan_closure_writes_inner(body, writes, callees, &inner_bound, lam_param_called)
+                    }
+                    ECore::Var(local) => {
+                        let resolved = self.value_aliases.get(local).copied().unwrap_or(*local);
+                        if self.byte_free_closures.get(&resolved).is_some_and(|arity| args.len() == *arity) {
+                            return false;
+                        }
+                        if lam_bound.contains(local) || lam_bound.contains(&resolved) {
+                            if let Some(flag) = lam_param_called.as_deref_mut() {
+                                *flag = true;
+                            }
+                            return false;
+                        }
+                        if let Some((g, _, dirty_prefix)) = self.call_head_origins.get(&resolved) {
+                            if *dirty_prefix {
+                                return true;
+                            }
+                            if let Some(ref mut out) = callees {
+                                if !out.contains(g) { out.push(g.clone()); }
+                            }
+                            writes.is_some_and(|w| self.callee_writes_bytes_or_region(g, w))
+                        } else if callees.is_some() && self.formal_origins.contains_key(&resolved) {
+                            // Calling this definition's own formal parameter is checked
+                            // at each call site against the actual closure argument(s).
+                            false
+                        } else {
+                            // Calling an unknown local (or an outer variable inside a
+                            // closure argument) may write when invoked.
+                            true
+                        }
+                    }
+                    _ => true,
+                }
+            }
+            ECore::Lam { params, body } => {
+                let mut inner_bound = lam_bound.to_vec();
+                inner_bound.extend(params);
+                self.scan_closure_writes_inner(body, writes, callees, &inner_bound, lam_param_called)
+            }
+            _ => {
+                let mut writes_any = false;
+                ecore_each_child(core, &mut |child| {
+                    writes_any |= self.scan_closure_writes_inner(child, writes, callees.as_deref_mut(), lam_bound, lam_param_called.as_deref_mut());
+                });
+                writes_any
+            }
+        }
+    }
+
+    fn closure_arg_is_write_free(&self, arg: &Option<ECore>, closure_writes: &HashMap<GlobalId, bool>) -> bool {
+        let Some(mut cur) = arg.as_ref() else { return false };
+        loop {
+            match cur {
+                ECore::At(_, next) | ECore::EffCheck(next, _) => cur = next,
+                ECore::Let(_, val, body) if matches!(**val, ECore::Unit) => cur = body,
+                _ => break,
+            }
+        }
+        match cur {
+            ECore::Lam { params, body } => !self.scan_closure_writes(body, Some(closure_writes), None, params),
+            ECore::Global(g, _) => !self.callee_writes_bytes_or_region(g, closure_writes),
+            ECore::App(_, app_args) => self.resolve_core_call_head(cur)
+                .is_some_and(|(g, _, dirty_prefix)| !dirty_prefix && !self.callee_writes_bytes_or_region(&g, closure_writes))
+                && app_args.iter().all(|a| !self.scan_closure_writes(a, Some(closure_writes), None, &[])),
+            ECore::Var(local) => {
+                let resolved = self.value_aliases.get(local).copied().unwrap_or(*local);
+                self.byte_free_closures.contains_key(&resolved)
+                    || self.call_head_origins.get(&resolved)
+                        .is_some_and(|(g, _, dirty_prefix)| !dirty_prefix && !self.callee_writes_bytes_or_region(g, closure_writes))
+            }
+            ECore::Proj(base, pf, ..) => {
+                let mut inner = &**base;
+                while let ECore::At(_, next) | ECore::EffCheck(next, _) = inner { inner = next; }
+                if let ECore::Var(src) = inner {
+                    let src = self.value_aliases.get(src).copied().unwrap_or(*src);
+                    return self.local_field_call_origins.get(&(src, pf.slot))
+                        .is_some_and(|(g, _, dirty_prefix)| !dirty_prefix && !self.callee_writes_bytes_or_region(g, closure_writes));
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    /// Transitive forwarding of `(closure_param, used_formal)` pairs across
+    /// `def_formal_edges`: if `fwd` forwards `g` and `x` to `callee`'s pair,
+    /// `fwd` inherits `(g, x)` as well.
+    fn post_param_calls_for(&self, id: &GlobalId) -> Vec<(usize, usize)> {
+        if self.def_post_param_calls.is_empty() {
+            return Vec::new();
+        }
+        if let Some(cached) = &self.ev_closure_cache.borrow().post_param_calls {
+            return cached.get(id).cloned().unwrap_or_default();
+        }
+        let mut closure = self.def_post_param_calls.clone();
+        loop {
+            let mut additions: Vec<(GlobalId, (usize, usize))> = Vec::new();
+            for (caller, edges) in &self.def_formal_edges {
+                for (callee_id, g_callee, g_caller) in edges {
+                    let Some(callee_pairs) = closure.get(callee_id) else { continue };
+                    for &(pair_g, pair_x) in callee_pairs {
+                        if pair_g != *g_callee { continue; }
+                        for (c2, x_callee, x_caller) in edges {
+                            if c2 == callee_id && *x_callee == pair_x {
+                                additions.push((caller.clone(), (*g_caller, *x_caller)));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut grew = false;
+            for (caller, pair) in additions {
+                let list = closure.entry(caller).or_default();
+                if !list.contains(&pair) {
+                    list.push(pair);
+                    grew = true;
+                }
+            }
+            if !grew { break; }
+        }
+        let closure = std::sync::Arc::new(closure);
+        let res = closure.get(id).cloned().unwrap_or_default();
+        self.ev_closure_cache.borrow_mut().post_param_calls = Some(closure);
+        res
+    }
+
+    /// The per-definition post-write formal sets, closed over indirect writes
+    /// and forwarding: a formal used after an indirect writing call, or
+    /// forwarded at a callee formal that is itself used after a write, is
+    /// itself used after a write.
+    fn post_write_formals_for(&self, id: &GlobalId) -> Option<std::collections::HashSet<usize>> {
+        if let Some(cached) = &self.ev_closure_cache.borrow().post_write_formals {
+            return cached.get(id).cloned();
+        }
+        let writes = self.writes_closure();
+        let mut closure = self.def_post_write_formals.clone();
+        for (caller, post_calls) in &self.def_post_call_formals {
+            for (callee_id, formal) in post_calls {
+                if self.callee_writes_bytes_or_region(callee_id, &writes) {
+                    closure.entry(caller.clone()).or_default().insert(*formal);
+                }
+            }
+        }
+        loop {
+            let mut additions: Vec<(GlobalId, usize)> = Vec::new();
+            for (caller, edges) in &self.def_formal_edges {
+                for (callee_id, callee_pos, caller_formal) in edges {
+                    if closure.get(callee_id).is_some_and(|s| s.contains(callee_pos)) {
+                        additions.push((caller.clone(), *caller_formal));
+                    }
+                }
+            }
+            let mut grew = false;
+            for (caller, formal) in additions {
+                if closure.entry(caller).or_default().insert(formal) { grew = true; }
+            }
+            if !grew { break; }
+        }
+        let closure = std::sync::Arc::new(closure);
+        let res = closure.get(id).cloned();
+        self.ev_closure_cache.borrow_mut().post_write_formals = Some(closure);
+        res
+    }
+
+    /// Record a finished definition's evidence call summary and incrementally
+    /// propagate monotone updates into `ev_closure_cache` along reverse edges
+    /// (invalidating only when an existing definition is re-checked).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_def_ev_summary(
+        &mut self,
+        id: GlobalId,
+        direct_write: bool,
+        all_callees: Vec<GlobalId>,
+        post_write_formals: std::collections::HashSet<usize>,
+        post_calls: Vec<(GlobalId, usize)>,
+        param_post_calls: Vec<(usize, usize)>,
+        closure_direct: bool,
+        closure_callees: Vec<GlobalId>,
+        formal_edges: Vec<(GlobalId, usize, usize)>,
+    ) {
+        let rechecked = self.def_direct_write.contains_key(&id);
+
+        for c in &all_callees {
+            let entry = self.ev_rev_calls.entry(c.clone()).or_default();
+            if !entry.contains(&id) {
+                entry.push(id.clone());
+            }
+        }
+        for c in &closure_callees {
+            let entry = self.ev_rev_closure_callees.entry(c.clone()).or_default();
+            if !entry.contains(&id) {
+                entry.push(id.clone());
+            }
+        }
+        for (c, callee_pos, caller_formal) in &formal_edges {
+            let entry = self.ev_rev_formal_edges.entry(c.clone()).or_default();
+            let edge = (id.clone(), *callee_pos, *caller_formal);
+            if !entry.contains(&edge) {
+                entry.push(edge);
+            }
+        }
+        for (c, formal) in &post_calls {
+            let entry = self.ev_rev_post_call_formals.entry(c.clone()).or_default();
+            let edge = (id.clone(), *formal);
+            if !entry.contains(&edge) {
+                entry.push(edge);
+            }
+        }
+
+        self.def_direct_write.insert(id.clone(), direct_write);
+        self.def_calls.insert(id.clone(), all_callees);
+        self.def_post_write_formals.insert(id.clone(), post_write_formals);
+        self.def_post_call_formals.insert(id.clone(), post_calls);
+        self.def_post_param_calls.insert(id.clone(), param_post_calls);
+        self.def_closure_direct_write.insert(id.clone(), closure_direct);
+        self.def_closure_callees.insert(id.clone(), closure_callees);
+        self.def_formal_edges.insert(id.clone(), formal_edges);
+
+        if rechecked {
+            let mut cache = self.ev_closure_cache.borrow_mut();
+            cache.writes = None;
+            cache.closure_writes = None;
+            cache.post_param_calls = None;
+            cache.post_write_formals = None;
+            return;
+        }
+
+        let mut newly_writing: Vec<GlobalId> = Vec::new();
+        let taken_w = self.ev_closure_cache.borrow_mut().writes.take();
+        if let Some(mut rc_w) = taken_w {
+            let w_id = direct_write
+                || self.def_calls[&id]
+                    .iter()
+                    .filter(|g| *g != &id)
+                    .any(|g| self.callee_writes_bytes_or_region(g, &rc_w));
+            let w_map = std::sync::Arc::make_mut(&mut rc_w);
+            w_map.insert(id.clone(), w_id);
+            if w_id {
+                let mut queue = std::collections::VecDeque::new();
+                queue.push_back(id.clone());
+                while let Some(cur) = queue.pop_front() {
+                    newly_writing.push(cur.clone());
+                    if let Some(rev) = self.ev_rev_calls.get(&cur) {
+                        for caller in rev {
+                            if w_map.get(caller).copied() == Some(false) {
+                                w_map.insert(caller.clone(), true);
+                                queue.push_back(caller.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            self.ev_closure_cache.borrow_mut().writes = Some(rc_w);
+        }
+
+        let taken_cw = self.ev_closure_cache.borrow_mut().closure_writes.take();
+        if let Some(mut rc_cw) = taken_cw {
+            let cw_id = closure_direct
+                || self.def_closure_callees[&id]
+                    .iter()
+                    .filter(|g| *g != &id)
+                    .any(|g| self.callee_writes_bytes_or_region(g, &rc_cw));
+            let cw_map = std::sync::Arc::make_mut(&mut rc_cw);
+            cw_map.insert(id.clone(), cw_id);
+            if cw_id {
+                let mut queue = std::collections::VecDeque::new();
+                queue.push_back(id.clone());
+                while let Some(cur) = queue.pop_front() {
+                    if let Some(rev) = self.ev_rev_closure_callees.get(&cur) {
+                        for caller in rev {
+                            if cw_map.get(caller).copied() == Some(false) {
+                                cw_map.insert(caller.clone(), true);
+                                queue.push_back(caller.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            self.ev_closure_cache.borrow_mut().closure_writes = Some(rc_cw);
+        }
+
+        let taken_ppc = self.ev_closure_cache.borrow_mut().post_param_calls.take();
+        if let Some(mut rc_ppc) = taken_ppc {
+            let ppc_map = std::sync::Arc::make_mut(&mut rc_ppc);
+            let mut queue: std::collections::VecDeque<(GlobalId, (usize, usize))> =
+                std::collections::VecDeque::new();
+            let mut seed_pairs: Vec<(usize, usize)> = self.def_post_param_calls[&id].clone();
+            let edges = &self.def_formal_edges[&id];
+            for (callee_id, g_callee, g_caller) in edges {
+                let Some(callee_pairs) = ppc_map.get(callee_id) else {
+                    continue;
+                };
+                for &(pair_g, pair_x) in callee_pairs {
+                    if pair_g != *g_callee {
+                        continue;
+                    }
+                    for (c2, x_callee, x_caller) in edges {
+                        if c2 == callee_id && *x_callee == pair_x {
+                            seed_pairs.push((*g_caller, *x_caller));
+                        }
+                    }
+                }
+            }
+            if !seed_pairs.is_empty() {
+                let list = ppc_map.entry(id.clone()).or_default();
+                for pair in seed_pairs {
+                    if !list.contains(&pair) {
+                        list.push(pair);
+                        queue.push_back((id.clone(), pair));
+                    }
+                }
+            }
+            while let Some((callee, (pair_g, pair_x))) = queue.pop_front() {
+                let Some(rev) = self.ev_rev_formal_edges.get(&callee) else {
+                    continue;
+                };
+                for (caller, callee_pos, g_caller) in rev {
+                    if *callee_pos != pair_g {
+                        continue;
+                    }
+                    let Some(caller_edges) = self.def_formal_edges.get(caller) else {
+                        continue;
+                    };
+                    for (c2, x_callee, x_caller) in caller_edges {
+                        if c2 == &callee && *x_callee == pair_x {
+                            let pair = (*g_caller, *x_caller);
+                            let list = ppc_map.entry(caller.clone()).or_default();
+                            if !list.contains(&pair) {
+                                list.push(pair);
+                                queue.push_back((caller.clone(), pair));
+                            }
+                        }
+                    }
+                }
+            }
+            self.ev_closure_cache.borrow_mut().post_param_calls = Some(rc_ppc);
+        }
+
+        let taken_pwf = self.ev_closure_cache.borrow_mut().post_write_formals.take();
+        if let Some(mut rc_pwf) = taken_pwf {
+            let writes = self.writes_closure();
+            let pwf_map = std::sync::Arc::make_mut(&mut rc_pwf);
+            pwf_map.entry(id.clone()).or_default();
+            let mut queue: std::collections::VecDeque<(GlobalId, usize)> =
+                std::collections::VecDeque::new();
+            for w_id in &newly_writing {
+                if let Some(rev_pc) = self.ev_rev_post_call_formals.get(w_id) {
+                    for (caller, formal) in rev_pc {
+                        if pwf_map.entry(caller.clone()).or_default().insert(*formal) {
+                            queue.push_back((caller.clone(), *formal));
+                        }
+                    }
+                }
+            }
+            let mut id_formals: Vec<usize> =
+                self.def_post_write_formals[&id].iter().copied().collect();
+            for (callee_id, formal) in &self.def_post_call_formals[&id] {
+                if self.callee_writes_bytes_or_region(callee_id, &writes) {
+                    id_formals.push(*formal);
+                }
+            }
+            for (callee_id, callee_pos, caller_formal) in &self.def_formal_edges[&id] {
+                if pwf_map
+                    .get(callee_id)
+                    .is_some_and(|s| s.contains(callee_pos))
+                {
+                    id_formals.push(*caller_formal);
+                }
+            }
+            {
+                let set = pwf_map.entry(id.clone()).or_default();
+                for formal in id_formals {
+                    if set.insert(formal) {
+                        queue.push_back((id.clone(), formal));
+                    }
+                }
+            }
+            while let Some((callee, pos)) = queue.pop_front() {
+                if let Some(rev) = self.ev_rev_formal_edges.get(&callee) {
+                    for (caller, callee_pos, caller_formal) in rev {
+                        if *callee_pos == pos
+                            && pwf_map
+                                .entry(caller.clone())
+                                .or_default()
+                                .insert(*caller_formal)
+                        {
+                            queue.push_back((caller.clone(), *caller_formal));
+                        }
+                    }
+                }
+            }
+            self.ev_closure_cache.borrow_mut().post_write_formals = Some(rc_pwf);
+        }
+    }
+
+    /// Whether a checked body writes memory (a `Bytes` set or a `refSet`),
+    /// descending closure bodies.
+    pub(crate) fn core_has_write(core: &ECore) -> bool {
+        let mut writes = false;
+        ecore_walk(core, &mut |seen| {
+            if let ESeen::Node(node) = seen {
+                match node {
+                    ECore::RefSet(..) => writes = true,
+                    ECore::Prim(PrimOp::Bytes(op)) if !matches!(op,
+                        BytesOp::Len | BytesOp::LenI64 | BytesOp::Get | BytesOp::GetU8
+                        | BytesOp::GetU8At | BytesOp::LoadLe32 | BytesOp::LoadLe32At
+                        | BytesOp::LoadLe64 | BytesOp::LoadLe64At | BytesOp::LoadU128
+                        | BytesOp::LoadU128At | BytesOp::Data | BytesOp::Compare | BytesOp::New) => writes = true,
+                    _ => {}
+                }
+            }
+        });
+        writes
+    }
+
+    fn core_writes_region(core: &ECore) -> bool {
+        let mut found = false;
+        ecore_walk(core, &mut |seen| {
+            if let ESeen::Node(node) = seen {
+                if matches!(node, ECore::RefSet(..)) {
+                    found = true;
+                }
+            }
+        });
+        found
+    }
+
+    /// A local bound to a `delay`ed closure or a codata literal holds code
+    /// that runs when it is forced or observed. Its bodies are known here.
+    fn note_deferred_value(&mut self, local: LocalId, core: &ECore) {
+        let mut value = core;
+        loop {
+            match value {
+                ECore::Let(_, bound, body) if matches!(**bound, ECore::Unit) => value = body,
+                ECore::Let(bound, inner, body) if matches!(&**body, ECore::Var(v) if v == bound) => value = inner,
+                _ => break,
+            }
+        }
+        if let ECore::Lam { params, body } = value {
+            let mut missing = false;
+            if !params.is_empty() && !self.native_core_effect(body, None, &mut missing, true) && !missing {
+                self.byte_free_closures.insert(local, params.len());
+            }
+            if Self::core_writes_region(body) {
+                self.region_writing_deferred.insert(local);
+            }
+            return;
+        }
+        let ECore::App(head, arguments) = value else { return };
+        let deferred = match &**head {
+            ECore::Prim(PrimOp::Delay) | ECore::Ctor(..) => arguments.iter()
+                .map(|argument| {
+                    // A closure's capture origin wraps it.
+                    let mut argument = argument;
+                    while let ECore::Let(_, value, body) = argument {
+                        if !matches!(**value, ECore::Unit) { break; }
+                        argument = body;
+                    }
+                    match argument {
+                        ECore::Lam { params, body } if params.len() == 1 => Some(&**body),
+                        _ => None,
+                    }
+                })
+                .collect::<Option<Vec<_>>>(),
+            _ => None,
+        };
+        let Some(bodies) = deferred.filter(|bodies| !bodies.is_empty()) else { return };
+        let mut missing = false;
+        if bodies.iter().all(|body| !self.native_core_effect(body, None, &mut missing, true)) && !missing {
+            self.byte_free_deferred.insert(local);
+        }
+        if bodies.iter().any(|body| Self::core_writes_region(body)) {
+            self.region_writing_deferred.insert(local);
+        }
+    }
+
+    /// Whether running the deferred code `core` names is known to touch no
+    /// byte content: a local recorded by `note_deferred_body` or
+    /// `note_deferred_value`, under any alias.
+    fn deferred_runs_clean(&self, core: &ECore) -> bool {
+        let ECore::Var(local) = core else { return false };
+        let local = self.value_aliases.get(local).copied().unwrap_or(*local);
+        self.byte_free_deferred.contains(&local)
+    }
+
+    /// Whether a desugaring's call of a class method touches no byte
+    /// content: the method's dictionary is settled now when its types are
+    /// closed, and the selected instance method, already checked, is then
+    /// scanned. A method of an instance that takes no dictionaries cannot
+    /// run code of its type parameters, so its own body is all it runs.
+    /// An instance of the module being checked is checked after its
+    /// definitions, so its literals stay barriers.
+    fn method_runs_clean(&mut self, method: &ECore) -> bool {
+        let mut probe = method.clone();
+        self.settle_closed_method_dictionary(&mut probe, None);
+        let ECore::DictProj(dictionary, slot, ..) = &probe else { return false };
+        let ECore::InstDict(instance, contexts, _, _) = &**dictionary else { return false };
+        let Some(def) = self.instance_defs.iter().find(|def| def.id == *instance) else { return false };
+        if !contexts.is_empty() || def.subdict_count != 0 || def.own.get(*slot) != Some(&0) { return false }
+        let Some(unit) = def.methods.get(*slot) else { return false };
+        let mut missing = false;
+        !self.native_callable_effect(unit, None, &mut missing, true) && !missing
     }
 
     /// Register a binder's usage obligation (first registration for a
@@ -8671,7 +14005,7 @@ impl Checker {
     }
 
     fn captures_current_source(&self) -> bool {
-        self.retain_source_context || self.native_source_cohort.iter().any(|unit| unit.0 == self.cur_def_name)
+        self.retain_source_context || self.native_source_cohort.iter().any(|unit| unit.symbol() == self.cur_def_name)
     }
 
     fn captures_current_source_call(&self) -> bool {
@@ -8698,15 +14032,20 @@ impl Checker {
     /// runtime evidence words and the `Copy` marker is the unit word;
     /// every other dictionary is a counted block.
     pub(crate) fn dict_class(class: &str) -> crate::repr::Class {
-        if is_capability_class(class) || class == "Copy" || class == "Kernel" || class == "Boxed" {
+        if is_capability_class(class)
+            || matches!(
+                class,
+                "Copy" | "Kernel" | "Boxed" | "Direct" | "Concurrent" | "ParSafe"
+            )
+        {
             crate::repr::Class::Raw
         } else {
             crate::repr::Class::Obj
         }
     }
 
-    /// Whether `class` is a lexical capability: either the builtin `Io`
-    /// runtime capability or a user-declared `#[capability]` data/record type.
+    /// Whether `class` is a lexical capability: either the builtin `Runtime`
+    /// runtime handle or a user-declared `#[capability]` data/record type.
     pub(crate) fn is_capability(&self, class: &str) -> bool {
         is_capability_class(class) || self.capability_types.contains(class)
     }
@@ -8750,6 +14089,36 @@ impl Checker {
                 .all(|d| self.oneshot_frames.iter().any(|f| f.lam == d));
         if crosses_lam {
             let t = self.uni.zonk(&ty);
+            // Every task body between the binder and this use captures the
+            // binder, however deep inside the body the use sits: a closure
+            // nested in a task body is built inside the task from what the
+            // body captured (concurrency specification section 3). The
+            // ownership rules are validated at the definition's end, when
+            // the binder's type is fully resolved; only a use reached
+            // through one-shot bodies alone can be a transfer.
+            let crossed: Vec<(String, Vec<String>)> = self
+                .oneshot_frames
+                .iter()
+                .filter(|f| f.task && f.lam > lam && f.lam <= self.lam_depth)
+                .map(|f| (f.scope.clone(), f.outer.clone()))
+                .collect();
+            if !crossed.is_empty() {
+                let scopes: Vec<String> = self.scope_frames.iter().map(|f| f.region.clone()).collect();
+                for (scope, outer) in crossed {
+                    self.task_captures.push(TaskCapture {
+                        binder: l,
+                        name: name.clone(),
+                        ty: t.clone(),
+                        span,
+                        dicts: dicts.to_vec(),
+                        scope,
+                        scopes: scopes.clone(),
+                        active: self.active_regions.clone(),
+                        outer,
+                        transfer_allowed: oneshot,
+                    });
+                }
+            }
             if oneshot {
                 let frame = self
                     .oneshot_frames
@@ -8757,24 +14126,7 @@ impl Checker {
                     .rev()
                     .find(|f| f.lam == self.lam_depth)
                     .expect("the innermost layer is a one-shot frame");
-                if frame.task {
-                    // A task capture (concurrency specification section
-                    // 3): the ownership rules are validated at the
-                    // definition's end, when the binder's type is fully
-                    // resolved.
-                    self.task_captures.push(TaskCapture {
-                        binder: l,
-                        name: name.clone(),
-                        ty: t,
-                        span,
-                        dicts: dicts.to_vec(),
-                        scope: frame.scope.clone(),
-                        scopes: self.scope_frames.iter().map(|f| f.region.clone()).collect(),
-                        active: self.active_regions.clone(),
-                        outer: frame.outer.clone(),
-                        transfer_allowed: true,
-                    });
-                } else if !frame.parallel {
+                if !frame.task && !frame.parallel {
                     // A `withScope` body capture: the borrowed
                     // environment rule (core specification, section 7)
                     // still applies. A parallel callback is exempt: it
@@ -8821,6 +14173,11 @@ impl Checker {
             Count::ONE
         };
         self.uses.entry(l).or_default().add(path, c);
+        self.push_loan_node(LoanNode::Use {
+            local: l,
+            path: path.to_vec(),
+            span,
+        });
         if self.cont_depth > created_cont && self.effective_mult(l) == Some(Mult::One) {
             // The `%1` capture is consumed in a continuation body: mark
             // the enclosing frames so a resumption capture over them can
@@ -8916,30 +14273,6 @@ impl Checker {
         Ok(())
     }
 
-    /// Elaborate one `let`/`letrec` nesting level deeper (`f` runs the
-    /// whole nested elaboration): past [`LET_DEPTH_LIMIT`] the named
-    /// let-nesting depth-limit diagnostic fires at the offending
-    /// binding's span instead of the recursion consuming stack.
-    fn in_let<T>(
-        &mut self,
-        span: ast::Span,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        self.let_depth += 1;
-        let out = if self.let_depth > LET_DEPTH_LIMIT {
-            Err(Error::at(
-                span,
-                format!(
-                    "let nesting depth limit ({LET_DEPTH_LIMIT}) exceeded: at most {LET_DEPTH_LIMIT} nested `let`/`letrec` bodies elaborate; deeper nesting is refused rather than risking the elaborator's stack"
-                ),
-            ))
-        } else {
-            f(self)
-        };
-        self.let_depth -= 1;
-        out
-    }
-
     /// Run `f` with an isolated use accumulator: one arm of a branch. Each
     /// path through a branch takes exactly one arm, so arm accumulators
     /// merge with [`Count::join`] and the merge composes sequentially with
@@ -8949,15 +14282,27 @@ impl Checker {
         f: impl FnOnce(&mut Self) -> Result<T>,
     ) -> Result<(T, HashMap<LocalId, UseNode>)> {
         let first_local = self.next_local;
+        self.isolate_from(first_local, f)
+    }
+
+    fn isolate_from<T>(
+        &mut self,
+        first_local: usize,
+        f: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<(T, HashMap<LocalId, UseNode>)> {
+        let saved_cancel = self.branch_has_cancel_checkpoint;
         let saved = std::mem::take(&mut self.uses);
         self.uses_stack.push(saved);
         let out = f(self);
+        self.branch_has_cancel_checkpoint = saved_cancel;
         let mut inner = std::mem::take(&mut self.uses);
         self.uses = self.uses_stack.pop().unwrap_or_default();
         if out.is_ok() {
             // Locals born inside an arm have their own lexical obligation.
             // Only pre-existing locals participate in the enclosing branch join.
-            self.uses.extend(inner.extract_if(|local, _| local.0 >= first_local));
+            self.uses.extend(
+                inner.extract_if(|local, _| *local != LOAN_SENTINEL && local.0 >= first_local),
+            );
         }
         out.map(|t| (t, inner))
     }
@@ -8967,10 +14312,28 @@ impl Checker {
     /// (zero where an arm does not use it) and the join composes
     /// sequentially with the enclosing scope's uses.
     fn merge_branches(&mut self, branches: Vec<HashMap<LocalId, UseNode>>) {
+        let arms: Vec<Vec<LoanNode>> = branches
+            .iter()
+            .map(|b| {
+                b.get(&LOAN_SENTINEL)
+                    .and_then(|u| u.loans.as_ref())
+                    .map(|l| (**l).clone())
+                    .unwrap_or_default()
+            })
+            .collect();
+        if arms.iter().any(|a| !a.is_empty()) {
+            if arms.len() == 1 {
+                for node in arms.into_iter().next().unwrap_or_default() {
+                    self.push_loan_node(node);
+                }
+            } else {
+                self.push_loan_node(LoanNode::Branch { arms });
+            }
+        }
         let mut all: Vec<LocalId> = Vec::new();
         for b in &branches {
             for l in b.keys() {
-                if !all.contains(l) {
+                if *l != LOAN_SENTINEL && !all.contains(l) {
                     all.push(*l);
                 }
             }
@@ -9015,14 +14378,61 @@ impl Checker {
             // its annotation says (concurrency specification, section 2):
             // its multiplicity cannot be relaxed to dropping.
             let handle = ob.mult != Some(Mult::Zero) && crate::types::mentions_task(&t);
+            let intrinsic = if ob.mult == Some(Mult::Zero) {
+                Mult::Zero
+            } else {
+                self.type_mult(&t)
+            };
+            if let Some(explicit) = ob.mult {
+                if !matches!(explicit, Mult::Zero | Mult::Flex)
+                    && !explicit.at_least_as_strict_as(intrinsic)
+                {
+                    return Err(Error::at(
+                        ob.span,
+                        format!(
+                            "multiplicity {explicit} cannot weaken {} type `{t}` (intrinsic multiplicity is {intrinsic})",
+                            if intrinsic == Mult::One { "linear" } else { "affine" },
+                        ),
+                    ));
+                }
+            }
             let mult = if handle {
                 Mult::One
             } else {
                 match ob.mult {
-                    Some(m) if m != Mult::Flex => m,
-                    _ => default_mult(&t),
+                    Some(m) if m != Mult::Flex => {
+                        if m == Mult::Zero { Mult::Zero } else { m.join_runtime(intrinsic) }
+                    }
+                    _ => default_mult(&t).join_runtime(intrinsic),
                 }
             };
+            if self.using_resources.contains(l) {
+                if c.max > 1 {
+                    return Err(Error::at(
+                        ob.span,
+                        format!(
+                            "using resource {} must be used at most once, but is {}",
+                            ob.name,
+                            c.describe()
+                        ),
+                    ));
+                }
+                if c.min == 0 && c.max > 0 {
+                    return Err(Error::at(
+                        ob.span,
+                        format!(
+                            "using resource {} is consumed on some continuing paths but not others; consume it on every continuing path or none",
+                            ob.name
+                        ),
+                    ));
+                }
+                if c.min == 1 && c.max == 1 {
+                    if let Some(node) = self.uses.get(l) {
+                        self.check_record_linear_fields(node, &t, &ob.name, ob.span)?;
+                    }
+                }
+                continue;
+            }
             match mult {
                 Mult::Many | Mult::Flex => {}
                 Mult::Zero => {
@@ -9056,6 +14466,9 @@ impl Checker {
                             },
                         ));
                     }
+                    if let Some(node) = self.uses.get(l) {
+                        self.check_record_linear_fields(node, &t, &ob.name, ob.span)?;
+                    }
                 }
                 Mult::Aff => {
                     if c.max > 1 {
@@ -9071,6 +14484,68 @@ impl Checker {
                 }
             }
         }
+        self.check_loans()?;
+        Ok(())
+    }
+
+    #[crate::grows_stack]
+    fn check_record_linear_fields(
+        &self,
+        node: &UseNode,
+        ty: &Ty,
+        path_label: &str,
+        span: ast::Span,
+    ) -> Result<()> {
+        if !(node.occ == Count::ZERO && !node.kids.is_empty()) {
+            return Ok(());
+        }
+        let mut cur = self.uni.zonk(ty);
+        while let Ty::Via(inner, _) = cur {
+            cur = self.uni.zonk(&inner);
+        }
+        if let Some(rv) = self.refine_view(&cur) {
+            if let Some(base) = rv.base {
+                cur = self.uni.zonk(&base);
+            }
+        }
+        let Ty::Adt(name, args) = &cur else {
+            return Ok(());
+        };
+        let Ok(info) = self.lookup_known_type(name) else {
+            return Ok(());
+        };
+        let (Some(field_names), [(cname, _)]) = (&info.fields, info.ctors.as_slice()) else {
+            return Ok(());
+        };
+        let Ok(ctor) = self.ctor_of_type(&info, cname) else {
+            return Ok(());
+        };
+        let Ok(parts) = self.ctor_parts(&ctor, args) else {
+            return Ok(());
+        };
+        for (idx, (_, fty, erased)) in parts.fields.iter().enumerate() {
+            if *erased || self.type_mult(fty) != Mult::One {
+                continue;
+            }
+            let Some(fname) = field_names.get(idx) else {
+                continue;
+            };
+            let kid_opt = node.kids.iter().find(|(k, _)| k == fname).map(|(_, v)| v);
+            let kc = kid_opt.map(|k| k.consumptions()).unwrap_or(Count::ZERO);
+            let full = format!("{path_label}.{fname}");
+            if kc.min != 1 || kc.max != 1 {
+                return Err(Error::at(
+                    span,
+                    format!(
+                        "multiplicity %1: linear field `{full}` must be used exactly once on every path, but is {}",
+                        kc.describe()
+                    ),
+                ));
+            }
+            if let Some(kid) = kid_opt {
+                self.check_record_linear_fields(kid, fty, &full, span)?;
+            }
+        }
         Ok(())
     }
 
@@ -9079,85 +14554,172 @@ impl Checker {
     /// crosses a task boundary; a borrowed region released inside the
     /// task's scope never crosses it; a scope's handles stay in their
     /// scope; and a capture is transferred exactly once or shareable.
+    ///
+    /// A type says nothing about what a closure or a suspended computation
+    /// captured, so such a capture is judged by what it reaches: a value
+    /// whose construction this definition can see, through the locals its
+    /// construction reaches; a field, through the scrutinee it came from;
+    /// a parameter whose type carries a `Concurrent` computation, by the
+    /// check every caller made at the call. A closure of unknown origin
+    /// never crosses, whatever its multiplicity: moving it does not move
+    /// what it shares.
     fn check_task_captures(&mut self) -> Result<()> {
-        for c in std::mem::take(&mut self.task_captures) {
-            let t = self.uni.zonk(&c.ty);
-            // A memo cell is single-threaded by construction: a
-            // thread-shared memo needs an explicit synchronized
-            // structure, not `Lazy` (lazy specification, sections 5 and
-            // 9's required rejection cases).
-            if crate::types::mentions_memo(&t) {
-                return Err(Error::at(
-                    c.span,
-                    format!(
-                        "a thread-shared memo cell cannot cross a task boundary: {} holds a `Lazy` cell, which is single-threaded by construction (a shared memo needs an explicit synchronized structure) (lazy specification, section 9)",
-                        c.name
-                    ),
-                ));
-            }
-            let mut borrows = Vec::new();
-            borrow_regions(&t, &mut borrows);
-            if borrows.iter().any(|(_, is_mut)| *is_mut) {
-                return Err(Error::at(
-                    c.span,
-                    format!(
-                        "an exclusive `Mut` borrow cannot cross a task boundary: {} holds one (concurrency specification, section 3)",
-                        c.name
-                    ),
-                ));
-            }
-            let mut regions = Vec::new();
-            escape_regions(&t, &mut regions);
-            for r in &regions {
-                if c.active.contains(r) && !c.outer.contains(r) {
-                    return Err(Error::at(
-                        c.span,
-                        format!(
-                            "region escape: {} is captured by a task that outlives region {r} (the borrow's region is released inside the task's scope)",
-                            c.name
-                        ),
-                    ));
-                }
-            }
-            // A captured task handle or scope value belongs to this
-            // task's scope or to a scope that encloses it.
-            let mut names = Vec::new();
-            all_regions(&t, &mut names);
-            let scope_pos = c.scopes.iter().position(|s| *s == c.scope);
-            for r in &names {
-                let is_scope = c.scopes.iter().any(|s| s == r);
-                if !is_scope {
+        for root in std::mem::take(&mut self.task_captures) {
+            let mut seen: HashSet<(LocalId, bool)> = HashSet::new();
+            let mut work = vec![root];
+            while let Some(c) = work.pop() {
+                let origin = self.value_aliases.get(&c.binder).copied().unwrap_or(c.binder);
+                if self.concurrent_params.contains(&origin) || !seen.insert((origin, c.transfer_allowed)) {
                     continue;
                 }
-                let outlives = r == &c.scope
-                    || match (scope_pos, c.scopes.iter().position(|s| s == r)) {
-                        (Some(sp), Some(rp)) => rp < sp,
-                        _ => false,
+                let t = self.uni.zonk(&c.ty);
+                self.check_task_capture_regions(&c, &t)?;
+                let transferred = c.transfer_allowed && matches!(
+                    self.effective_mult(c.binder),
+                    Some(Mult::One) | Some(Mult::Aff)
+                );
+                let closures = self.has_closure_parts(&t, &mut Vec::new());
+                let safe = !closures && if transferred {
+                    self.structural_usage(&t, &c.dicts, &mut Vec::new(), StructuralUsage::Transfer)
+                } else {
+                    self.share_safe(&t, &c.dicts)
+                };
+                if safe {
+                    continue;
+                }
+                let reached = match self.local_closure_captures.get(&origin)
+                    .or_else(|| self.local_value_parts.get(&origin))
+                {
+                    Some(parts) => parts.clone(),
+                    None => match self.pattern_parents.get(&origin) {
+                        Some(&parent) => vec![parent],
+                        None if c.scope == "__abandoned__" => {
+                            return Err(Error::at(
+                                c.span,
+                                crate::diagnostic!(
+                                    "`run-blocking-or-abandon` requires every captured value to satisfy `Share`, got `{}`",
+                                    t
+                                ),
+                            ));
+                        }
+                        None if closures => {
+                            return Err(Error::at(
+                                c.span,
+                                format!(
+                                    "a task capture must be `Copy`, a shared `Ref`, or transferred exactly once: {} holds a callback or suspended computation whose captures are not known here, so it crosses tasks without shareable evidence (a forwarded task body needs a `Concurrent` row) (concurrency specification, section 3)",
+                                    c.name
+                                ),
+                            ));
+                        }
+                        None => {
+                            return Err(Error::at(
+                                c.span,
+                                format!(
+                                    "a task capture must be `Copy`, a shared `Ref`, or transferred exactly once: {} is shared across tasks without shareable evidence (concurrency specification, section 3)",
+                                    c.name
+                                ),
+                            ));
+                        }
+                    },
+                };
+                for part in reached {
+                    let (name, ty) = match self.obligations.get(&part) {
+                        Some(binding) => (binding.name.clone(), binding.ty.clone()),
+                        None => match self.local_tys.get(&part) {
+                            Some(ty) => (c.name.clone(), ty.clone()),
+                            // A dictionary or evidence local: an immutable
+                            // record of global code.
+                            None => continue,
+                        },
                     };
-                if !outlives {
-                    return Err(Error::at(
-                        c.span,
-                        format!(
-                            "region escape: {} belongs to a scope that does not outlive the task's scope (region {r}) (concurrency specification, section 2)",
-                            c.name
-                        ),
-                    ));
+                    work.push(TaskCapture {
+                        binder: part,
+                        name,
+                        ty,
+                        span: c.span,
+                        dicts: c.dicts.clone(),
+                        scope: c.scope.clone(),
+                        scopes: c.scopes.clone(),
+                        active: c.active.clone(),
+                        outer: c.outer.clone(),
+                        transfer_allowed: transferred,
+                    });
                 }
             }
-            let transferred = c.transfer_allowed && matches!(
-                self.effective_mult(c.binder),
-                Some(Mult::One) | Some(Mult::Aff)
-            );
-            let safe = if transferred {
-                self.structural_usage(&t, &c.dicts, &mut Vec::new(), StructuralUsage::Transfer)
-            } else {
-                self.share_safe(&t, &c.dicts)
-            };
-            if !safe {
+        }
+        Ok(())
+    }
+
+    /// The region rules of one task capture: no memo cell, no exclusive
+    /// borrow, no borrow of a region released inside the task's scope, and
+    /// no handle of a scope the task outlives.
+    fn check_task_capture_regions(&self, c: &TaskCapture, t: &Ty) -> Result<()> {
+        // A memo cell is single-threaded by construction: a
+        // thread-shared memo needs an explicit synchronized
+        // structure, not `Lazy` (lazy specification, sections 5 and
+        // 9's required rejection cases).
+        if crate::types::mentions_memo(t) {
+            return Err(Error::at(
+                c.span,
+                format!(
+                    "a thread-shared memo cell cannot cross a task boundary: {} holds a `Lazy` cell, which is single-threaded by construction (a shared memo needs an explicit synchronized structure) (lazy specification, section 9)",
+                    c.name
+                ),
+            ));
+        }
+        let mut borrows = Vec::new();
+        borrow_regions(t, &mut borrows);
+        if c.scope == "__abandoned__" && !borrows.is_empty() {
+            return Err(Error::at(
+                c.span,
+                crate::diagnostic!(
+                    "`run-blocking-or-abandon` cannot capture borrowed value `{}` (`Ref`/`Mut` cannot outlive cancellation)",
+                    t
+                ),
+            ));
+        }
+        if borrows.iter().any(|(_, is_mut)| *is_mut) {
+            return Err(Error::at(
+                c.span,
+                format!(
+                    "an exclusive `Mut` borrow cannot cross a task boundary: {} holds one (concurrency specification, section 3)",
+                    c.name
+                ),
+            ));
+        }
+        let mut regions = Vec::new();
+        escape_regions(t, &mut regions);
+        for r in &regions {
+            if c.active.contains(r) && !c.outer.contains(r) {
                 return Err(Error::at(
                     c.span,
                     format!(
-                        "a task capture must be `Copy`, a shared `Ref`, or transferred exactly once: {} is shared across tasks without shareable evidence (concurrency specification, section 3)",
+                        "region escape: {} is captured by a task that outlives region {r} (the borrow's region is released inside the task's scope)",
+                        c.name
+                    ),
+                ));
+            }
+        }
+        // A captured task handle or scope value belongs to this
+        // task's scope or to a scope that encloses it.
+        let mut names = Vec::new();
+        all_regions(t, &mut names);
+        let scope_pos = c.scopes.iter().position(|s| *s == c.scope);
+        for r in &names {
+            let is_scope = c.scopes.iter().any(|s| s == r);
+            if !is_scope {
+                continue;
+            }
+            let outlives = r == &c.scope
+                || match (scope_pos, c.scopes.iter().position(|s| s == r)) {
+                    (Some(sp), Some(rp)) => rp < sp,
+                    _ => false,
+                };
+            if !outlives {
+                return Err(Error::at(
+                    c.span,
+                    format!(
+                        "region escape: {} belongs to a scope that does not outlive the task's scope (region {r}) (concurrency specification, section 2)",
                         c.name
                     ),
                 ));
@@ -9256,6 +14818,7 @@ impl Checker {
     /// without carrying any pointer into the arena's freed bump chunks:
     /// machine scalars, `Bool`, `Unit`, `Int`, `Nat`, and nullary-only enums
     /// (`BudgetError`, `Ordering`, etc.).
+    #[crate::grows_stack]
     fn is_arena_escape_safe(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Prim(_) | Ty::Bool | Ty::Unit | Ty::Int | Ty::Nat | Ty::Sym | Ty::Meta(_) => true,
@@ -9284,6 +14847,7 @@ impl Checker {
     /// The `Share`-like evidence for a task capture (concurrency
     /// specification, section 3): structural `Copy`, or a class
     /// dictionary over shareable evidence (an immutable method record).
+    #[crate::grows_stack]
     fn share_safe(&self, t: &Ty, dicts: &[(LocalId, ClassApp)]) -> bool {
         match t {
             Ty::Adt(name, args)
@@ -9296,9 +14860,57 @@ impl Checker {
         }
     }
 
-    /// A parameter position that may receive a task handle must consume
-    /// it exactly once (concurrency specification, section 2): a sink
-    /// that could drop the handle would silently detach execution.
+    /// Whether a value of `t` can hold a closure or a suspended computation
+    /// (a function, a thunk, a handler, a polymorphic value, a codata
+    /// record), whose captures its type does not show. A class dictionary
+    /// is an immutable record of global code and holds none.
+    #[crate::grows_stack]
+    fn has_closure_parts(&self, t: &Ty, seen: &mut Vec<(String, Vec<Ty>)>) -> bool {
+        match t {
+            Ty::Fun(..) | Ty::Pi { .. } | Ty::Thunk { .. } | Ty::Later { .. } | Ty::Lazy { .. }
+            | Ty::Handler { .. } | Ty::Forall(_) | Ty::Qual(..) => true,
+            Ty::Via(inner, _) | Ty::Ref(_, inner) | Ty::Mut(_, inner) => self.has_closure_parts(inner, seen),
+            Ty::Tuple(items) => items.iter().any(|item| self.has_closure_parts(item, seen)),
+            Ty::Sigma { dom, cod, .. } => self.has_closure_parts(dom, seen) || self.has_closure_parts(cod, seen),
+            Ty::Adt(name, _)
+                if self.class_sigs.contains_key(name.as_str())
+                    && (name.contains('.') || self.lookup_type(&[name]).is_err()) => false,
+            Ty::Adt(name, args) => {
+                if args.iter().any(|arg| self.has_closure_parts(arg, seen)) {
+                    return true;
+                }
+                if seen.iter().any(|(n, a)| n == name.as_str() && a == args) {
+                    return false;
+                }
+                seen.push((name.to_string(), args.clone()));
+                let Ok(info) = self.lookup_known_type(name) else { return false };
+                if self.codata_types.contains(&(info.module.clone(), info.name.clone())) {
+                    return true;
+                }
+                info.ctors.iter().any(|(cname, _)| {
+                    self.ctor_of_type(&info, cname).ok()
+                        .and_then(|ctor| self.ctor_parts(&ctor, args).ok())
+                        .is_some_and(|parts| parts.fields.iter().any(|(_, field, erased)| !erased && self.has_closure_parts(field, seen)))
+                })
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn ecore_head_is_ctor(mut e: &ECore) -> bool {
+        loop {
+            match e {
+                ECore::Ctor(..) => return true,
+                ECore::App(f, _) => e = f,
+                ECore::At(_, inner) | ECore::WithRepr { body: inner, .. } => e = inner,
+                _ => return false,
+            }
+        }
+    }
+
+    /// A parameter position that may receive a `%1` linear resource (or
+    /// `Task` handle) by value must declare `%1` explicitly so signatures
+    /// never silently consume linear resources.
     fn check_handle_param(&self, dom: &Ty, m: Mult, span: ast::Span) -> Result<()> {
         if matches!(m, Mult::One | Mult::Flex) {
             return Ok(());
@@ -9312,46 +14924,380 @@ impl Checker {
                 ),
             ));
         }
+        if self.type_mult(&t) == Mult::One {
+            return Err(Error::at(
+                span,
+                format!(
+                    "multiplicity %1: linear value of type `{t}` cannot be passed to a {m} parameter (declare the parameter `%1`, or borrow with `Ref` / `Mut`)"
+                ),
+            ));
+        }
         Ok(())
     }
 
-    /// The effective multiplicity of a binder: its declared class, or the
-    /// type-directed default once the type is determined. A task handle
-    /// is always exactly-once (concurrency specification, section 2).
+    /// The effective multiplicity of a binder: its declared class joined with
+    /// the structural intrinsic multiplicity `type_mult(τ)`.
     fn effective_mult(&self, l: LocalId) -> Option<Mult> {
         let ob = self.obligations.get(&l)?;
         let t = self.uni.zonk(&ob.ty);
-        if crate::types::mentions_task(&t) {
-            return Some(Mult::One);
+        if ob.mult == Some(Mult::Zero) {
+            return Some(Mult::Zero);
         }
+        let intrinsic = self.type_mult(&t);
         Some(match ob.mult {
-            Some(m) if m != Mult::Flex => m,
-            _ => default_mult(&t),
+            Some(m) if m != Mult::Flex => m.join_runtime(intrinsic),
+            _ => intrinsic,
         })
+    }
+
+    /// Structural intrinsic runtime multiplicity `type_mult(τ)` over the
+    /// strictness lattice `%many < %aff < %1`.
+    ///
+    /// `join_runtime` is associative, commutative, and idempotent over
+    /// `Many < Aff < One`, so structural multiplicity is pure graph
+    /// reachability: `seen` is monotonic (never popped) so each reachable
+    /// type is visited at most once in O(|V| + |E|) time, and closed 0-ary
+    /// nominal ADTs are cached across the module.
+    pub(crate) fn type_mult(&self, ty: &Ty) -> Mult {
+        match ty {
+            Ty::Int
+            | Ty::Nat
+            | Ty::Bool
+            | Ty::Unit
+            | Ty::Sym
+            | Ty::Prim(_)
+            | Ty::Ptr { .. }
+            | Ty::Fun(..)
+            | Ty::Pi { .. }
+            | Ty::Forall(_)
+            | Ty::Qual(_, _)
+            | Ty::Ref(_, _)
+            | Ty::Mut(_, _)
+            | Ty::Region(_)
+            | Ty::Row(_)
+            | Ty::Idx(_)
+            | Ty::Prp(_)
+            | Ty::Sort(_) => return Mult::Many,
+            _ => {}
+        }
+        self.type_mult_walk(ty, &mut Vec::new(), 64)
+    }
+
+    #[crate::grows_stack]
+    fn type_mult_walk(&self, ty: &Ty, seen: &mut Vec<Ty>, fuel: usize) -> Mult {
+        if fuel == 0 {
+            return default_mult(ty);
+        }
+        let ty = self.uni.zonk(ty);
+        match &ty {
+            Ty::Int
+            | Ty::Nat
+            | Ty::Bool
+            | Ty::Unit
+            | Ty::Sym
+            | Ty::Prim(_)
+            | Ty::Ptr { .. }
+            | Ty::Fun(..)
+            | Ty::Pi { .. }
+            | Ty::Forall(_)
+            | Ty::Qual(_, _)
+            | Ty::Ref(_, _)
+            | Ty::Mut(_, _)
+            | Ty::Region(_)
+            | Ty::Row(_)
+            | Ty::Idx(_)
+            | Ty::Prp(_)
+            | Ty::Sort(_)
+            | Ty::Thunk { .. }
+            | Ty::Later { clock: Some(_), .. } => return Mult::Many,
+            Ty::Via(inner, _) => return self.type_mult_walk(inner, seen, fuel - 1),
+            Ty::Later { clock: None, inner } => {
+                return Mult::Aff.join_runtime(self.type_mult_walk(inner, seen, fuel - 1));
+            }
+            _ => {}
+        }
+        if seen.contains(&ty) {
+            return Mult::Many;
+        }
+        match &ty {
+            Ty::Tuple(items) => items.iter().fold(Mult::Many, |acc, item| {
+                if acc == Mult::One {
+                    Mult::One
+                } else {
+                    acc.join_runtime(self.type_mult_walk(item, seen, fuel - 1))
+                }
+            }),
+            Ty::Sigma { dom, cod, .. } => {
+                let d = self.type_mult_walk(dom, seen, fuel - 1);
+                if d == Mult::One {
+                    Mult::One
+                } else {
+                    d.join_runtime(self.type_mult_walk(cod, seen, fuel - 1))
+                }
+            }
+            Ty::Adt(name, args) => {
+                if name == "Task" {
+                    return Mult::One;
+                }
+                if matches!(name.as_str(), "Managed" | "LocalManaged") {
+                    return Mult::Many;
+                }
+                if name == "Owned" {
+                    return Mult::Aff;
+                }
+                if matches!(
+                    name.as_str(),
+                    "String"
+                        | "Bytes"
+                        | "Char"
+                        | "TVar"
+                        | "MVarCell"
+                        | "RwLockCell"
+                        | "ChannelCell"
+                        | "AtomicCell"
+                        | "SelectCell"
+                        | "Scope"
+                ) {
+                    return Mult::Many;
+                }
+                if matches!(name.as_str(), "Array" | "FixedArray" | "Tensor" | "Columnar") {
+                    return args.iter().fold(Mult::Many, |acc, arg| {
+                        if acc == Mult::One {
+                            Mult::One
+                        } else {
+                            acc.join_runtime(self.type_mult_walk(arg, seen, fuel - 1))
+                        }
+                    });
+                }
+                let Ok(info) = self.lookup_known_type(name) else {
+                    return args.iter().fold(default_mult(&ty), |acc, arg| {
+                        acc.join_runtime(self.type_mult_walk(arg, seen, fuel - 1))
+                    });
+                };
+                let cache_key = if args.is_empty() && seen.is_empty() {
+                    let epoch = (self.types.len(), self.type_mults.len());
+                    let mut guard = self.type_mult_0ary_cache.borrow_mut();
+                    if (guard.0, guard.1) != epoch {
+                        *guard = (epoch.0, epoch.1, HashMap::new());
+                    } else if let Some(&cached) = guard.2.get(&(info.module.clone(), info.name.clone())) {
+                        return cached;
+                    }
+                    Some((epoch, (info.module.clone(), info.name.clone())))
+                } else {
+                    if args.is_empty() {
+                        let epoch = (self.types.len(), self.type_mults.len());
+                        let guard = self.type_mult_0ary_cache.borrow();
+                        if (guard.0, guard.1) == epoch {
+                            if let Some(&cached) = guard.2.get(&(info.module.clone(), info.name.clone())) {
+                                return cached;
+                            }
+                        }
+                    }
+                    None
+                };
+                let mut m = self
+                    .type_mults
+                    .get(&(info.module.clone(), info.name.clone()))
+                    .copied()
+                    .unwrap_or(if info.name == "Task" { Mult::One } else { Mult::Many });
+                seen.push(ty.clone());
+                if m != Mult::One {
+                    if let Some(r) = &info.refine {
+                        let map: HashMap<String, Ty> = r
+                            .params
+                            .iter()
+                            .cloned()
+                            .zip(args.iter().cloned())
+                            .collect();
+                        let base = Self::subst_ty(&r.base, &map);
+                        m = m.join_runtime(self.type_mult_walk(&base, seen, fuel - 1));
+                    } else if self.codata_types.contains(&(info.module.clone(), info.name.clone()))
+                        || info.ctors.is_empty()
+                    {
+                        for (i, arg) in args.iter().enumerate() {
+                            if info.param_kinds.get(i).is_none_or(|k| matches!(k, ParamKind::Type)) {
+                                m = m.join_runtime(self.type_mult_walk(arg, seen, fuel - 1));
+                                if m == Mult::One {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        'ctors: for (cname, _) in &info.ctors {
+                            let Ok(ctor) = self.ctor_of_type(&info, cname) else { continue };
+                            let Ok(parts) = self.ctor_parts(&ctor, args) else { continue };
+                            for (_, field, erased) in &parts.fields {
+                                if !*erased {
+                                    m = m.join_runtime(self.type_mult_walk(field, seen, fuel - 1));
+                                    if m == Mult::One {
+                                        break 'ctors;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some((epoch, key)) = cache_key {
+                    let mut guard = self.type_mult_0ary_cache.borrow_mut();
+                    if (guard.0, guard.1) == epoch {
+                        guard.2.insert(key, m);
+                    }
+                }
+                m
+            }
+            _ => {
+                if crate::types::mentions_task(&ty) {
+                    Mult::One
+                } else {
+                    Mult::Many
+                }
+            }
+        }
+    }
+
+    /// True when values of `ty` are statically unique (`%1` or `%aff`) and
+    /// never shared across Perceus aliases.
+    pub(crate) fn is_unique_ty(&self, ty: &Ty) -> bool {
+        let ty = self.uni.zonk(ty);
+        !matches!(ty, Ty::Thunk { .. } | Ty::Later { .. } | Ty::Ref(..) | Ty::Mut(..))
+            && matches!(self.type_mult(&ty), Mult::One | Mult::Aff)
+    }
+
+    /// True when `ty` is `DeepUnique` (§7): statically unique (`%1` or `%aff`)
+    /// AND transitively free of any `%many` heap-allocated `Obj`/`TObj` fields,
+    /// so cross-task transfers can bypass `cinch_mark_mt` completely.
+    pub(crate) fn is_deep_unique_ty(&self, ty: &Ty) -> bool {
+        let ty = self.uni.zonk(ty);
+        self.is_unique_ty(&ty) && self.deep_unique_subfields_ok(&ty, &mut Vec::new(), 64)
+    }
+
+    #[crate::grows_stack]
+    fn deep_unique_subfields_ok(&self, ty: &Ty, seen: &mut Vec<Ty>, fuel: usize) -> bool {
+        if fuel == 0 {
+            return false;
+        }
+        let ty = self.uni.zonk(ty);
+        if seen.contains(&ty) {
+            return true;
+        }
+        match &ty {
+            Ty::Via(inner, _) => self.deep_unique_subfields_ok(inner, seen, fuel - 1),
+            Ty::Int | Ty::Nat => false, // arbitrary-precision limbs may be heap `TObj`
+            Ty::Bool | Ty::Unit | Ty::Sym | Ty::Prim(_) | Ty::Ptr { .. } | Ty::Region(_)
+            | Ty::Sort(_) | Ty::Idx(_) | Ty::Prp(_) | Ty::Row(_) => true,
+            Ty::Tuple(items) => {
+                self.is_unique_ty(&ty)
+                    && items.iter().all(|i| self.deep_unique_subfields_ok(i, seen, fuel - 1))
+            }
+            Ty::Sigma { dom, cod, .. } => {
+                self.is_unique_ty(&ty)
+                    && self.deep_unique_subfields_ok(dom, seen, fuel - 1)
+                    && self.deep_unique_subfields_ok(cod, seen, fuel - 1)
+            }
+            Ty::Adt(name, args) => {
+                if name == "Task" {
+                    return false;
+                }
+                let Ok(info) = self.lookup_known_type(name) else {
+                    return false;
+                };
+                if let Some(r) = &info.refine {
+                    let map: HashMap<String, Ty> = r
+                        .params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    let base = Self::subst_ty(&r.base, &map);
+                    return self.deep_unique_subfields_ok(&base, seen, fuel - 1);
+                }
+                // Check if this ADT is an unboxed scalar/value or a unique nominal:
+                let key = (info.module.clone(), info.name.clone());
+                let unboxed_word = info.ctors.len() == 1
+                    && self.unboxed_ctors.contains_key(&fn_id(&info.module, &info.ctors[0].0));
+                if !unboxed_word && !self.is_unique_ty(&ty) {
+                    // A `%many` ADT is only allowed inside a `DeepUnique` subgraph if
+                    // every constructor is nullary (immediate odd tag, zero heap blocks)
+                    // or it is an unboxed scalar wrapper.
+                    let all_nullary = !info.ctors.is_empty()
+                        && info.ctors.iter().all(|(cn, _)| {
+                            self.ctor_of_type(&info, cn)
+                                .ok()
+                                .and_then(|c| self.ctor_parts(&c, args).ok())
+                                .is_some_and(|p| p.fields.iter().all(|(_, _, er)| *er))
+                        });
+                    return all_nullary;
+                }
+                if self.codata_types.contains(&key) || info.ctors.is_empty() {
+                    return info.opaque && args.is_empty() && matches!(self.type_mults.get(&key), Some(Mult::One | Mult::Aff));
+                }
+                seen.push(ty.clone());
+                for (cname, _) in &info.ctors {
+                    let Ok(ctor) = self.ctor_of_type(&info, cname) else {
+                        return false;
+                    };
+                    let Ok(parts) = self.ctor_parts(&ctor, args) else {
+                        return false;
+                    };
+                    for (_, field, erased) in &parts.fields {
+                        if !*erased && !self.deep_unique_subfields_ok(field, seen, fuel - 1) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Can a value retain a closure whose captured regions are absent
     /// from its visible type? Follow actual constructor field types, not
     /// just type arguments: a monomorphic wrapper can hold a function too.
+    #[crate::grows_stack]
     fn value_may_hide_scope(&self, ty: &Ty, seen: &mut Vec<Ty>, fuel: usize) -> bool {
+        self.value_may_hide_scope_with(ty, seen, fuel, true)
+    }
+
+    /// Variant of `value_may_hide_scope` for a type in the scope of a freshly
+    /// instantiated higher-rank region parameter. A rigid outer type parameter
+    /// cannot be instantiated with a type mentioning that fresh region, so it
+    /// does not by itself force a borrow to be retained.
+    #[crate::grows_stack]
+    fn value_may_hide_scope_with(
+        &self,
+        ty: &Ty,
+        seen: &mut Vec<Ty>,
+        fuel: usize,
+        rigid_param_hides: bool,
+    ) -> bool {
         if fuel == 0 { return true; }
         let ty = self.uni.zonk(ty);
         if seen.contains(&ty) { return false; }
         match &ty {
+            Ty::Param(_) => rigid_param_hides,
             Ty::Fun(..) | Ty::Pi { .. } | Ty::Handler { .. }
             | Ty::Thunk { .. } | Ty::Later { .. } | Ty::Lazy { .. }
-            | Ty::Meta(_) | Ty::Param(_) | Ty::App(..) | Ty::Former(_) => true,
+            | Ty::Meta(_) | Ty::App(..) | Ty::Former(_) => true,
             // A polymorphic or qualified value is a closure/dictionary block.
             Ty::Forall(_) | Ty::Qual(_, _) => true,
-            Ty::Ref(_, inner) | Ty::Mut(_, inner) | Ty::Via(inner, _) => self.value_may_hide_scope(inner, seen, fuel - 1),
-            Ty::Tuple(items) => items.iter().any(|item| self.value_may_hide_scope(item, seen, fuel - 1)),
-            Ty::Sigma { dom, cod, .. } => self.value_may_hide_scope(dom, seen, fuel - 1)
-                || self.value_may_hide_scope(cod, seen, fuel - 1),
+            Ty::Ref(_, inner) | Ty::Mut(_, inner) | Ty::Via(inner, _) => {
+                self.value_may_hide_scope_with(inner, seen, fuel - 1, rigid_param_hides)
+            }
+            Ty::Tuple(items) => items.iter().any(|item| {
+                self.value_may_hide_scope_with(item, seen, fuel - 1, rigid_param_hides)
+            }),
+            Ty::Sigma { dom, cod, .. } => {
+                self.value_may_hide_scope_with(dom, seen, fuel - 1, rigid_param_hides)
+                    || self.value_may_hide_scope_with(cod, seen, fuel - 1, rigid_param_hides)
+            }
             Ty::Adt(name, args) => {
                 if is_capability_class(name) || name == "Scope" || name == "Copy" || name == "AtomicCell" || name == "SelectCell" || name == "Kernel" || name == "Boxed" { return false; }
                 if name == "Task" { return true; }
                 if matches!(name.as_str(), "Array" | "FixedArray" | "Tensor" | "Columnar" | "TVar" | "MVarCell" | "RwLockCell" | "ChannelCell") {
-                    return args.iter().any(|arg| self.value_may_hide_scope(arg, seen, fuel - 1));
+                    return args.iter().any(|arg| {
+                        self.value_may_hide_scope_with(arg, seen, fuel - 1, rigid_param_hides)
+                    });
                 }
                 seen.push(ty.clone());
                 // The nominal already carries its defining identity. Surface lookup
@@ -9363,14 +15309,22 @@ impl Checker {
                 for (name, _) in &info.ctors {
                     let ctor = match self.ctor_of_type(&info, name) { Ok(ctor) => ctor, Err(_) => return true };
                     let parts = match self.ctor_parts(&ctor, args) { Ok(parts) => parts, Err(_) => return true };
-                    if parts.fields.iter().any(|(_, field, erased)| !erased && self.value_may_hide_scope(field, seen, fuel - 1)) {
+                    if parts.fields.iter().any(|(_, field, erased)| {
+                        !erased
+                            && self.value_may_hide_scope_with(
+                                field,
+                                seen,
+                                fuel - 1,
+                                rigid_param_hides,
+                            )
+                    }) {
                         return true;
                     }
                 }
                 false
             }
             Ty::Int | Ty::Nat | Ty::Bool | Ty::Unit | Ty::Bytes | Ty::Sym
-            | Ty::Prim(_) | Ty::Region(_) | Ty::Ptr { .. } | Ty::Sort(_) | Ty::Idx(_) | Ty::Prp(_) => false,
+            | Ty::Prim(_) | Ty::Region(_) | Ty::Ptr { .. } | Ty::Sort(_) | Ty::Idx(_) | Ty::Prp(_) | Ty::Row(_) => false,
         }
     }
 
@@ -9387,6 +15341,16 @@ impl Checker {
         self.structural_usage(ty, scope, seen, StructuralUsage::Copy)
     }
 
+    fn share_structural<B>(
+        &self,
+        ty: &Ty,
+        scope: &[(B, ClassApp)],
+        seen: &mut Vec<(String, Vec<Ty>)>,
+    ) -> bool {
+        self.structural_usage(ty, scope, seen, StructuralUsage::Share)
+    }
+
+    #[crate::grows_stack]
     fn structural_usage<B>(
         &self,
         ty: &Ty,
@@ -9410,7 +15374,7 @@ impl Checker {
             },
             Ty::Mut(_, _) | Ty::Lazy { .. } => false,
             Ty::Bytes | Ty::Meta(_) | Ty::Thunk { .. } => transferring,
-            // `Sym` is an immortal, immutable handle to runtime-owned interned
+            // `Symbol` is an immortal, immutable handle to runtime-owned interned
             // state: it is `Share` (design/parallel-evaluation.md section 2.4)
             // while still never `Copy` (primitive types specification section 9).
             Ty::Sym => usage != StructuralUsage::Copy,
@@ -9438,34 +15402,54 @@ impl Checker {
             // Index values and erased propositions occupy no runtime
             // representation that could be duplicated (core specification
             // section 3).
-            Ty::Sort(_) | Ty::Idx(_) | Ty::Prp(_) => true,
+            Ty::Sort(_) | Ty::Idx(_) | Ty::Prp(_) | Ty::Row(_) => true,
             Ty::Sigma { dom, cod, .. } => {
                 self.structural_usage(dom, scope, seen, usage)
                     && self.structural_usage(cod, scope, seen, usage)
             }
             Ty::Region(_) => true,
             // Copy evidence for an unknown type can describe a shallow
-            // reference copy. Task sharing needs the checked structure.
+            // reference copy. Task sharing needs either `Share` evidence or the checked structure.
             Ty::Param(p) => {
-                transferring || usage == StructuralUsage::Copy
-                    && scope.iter().any(|(_, c)| {
-                        c.class == "Copy"
+                transferring
+                    || scope.iter().any(|(_, c)| {
+                        ((usage == StructuralUsage::Copy && c.class == "Copy")
+                            || (usage == StructuralUsage::Share && c.class == "Share"))
                             && c.args.iter().any(|a| matches!(a, Ty::Param(q) if q == p))
                     })
             }
-            // A higher-kinded application is duplicable only under an
-            // explicit `Copy` constraint on the applied type itself; a
+            // A higher-kinded application is duplicable/shareable only under an
+            // explicit `Copy`/`Share` constraint on the applied type itself; a
             // bare type former is never a value's type.
             Ty::App(..) | Ty::Former(_) => {
-                transferring || usage == StructuralUsage::Copy
-                    && scope
-                        .iter()
-                        .any(|(_, c)| c.class == "Copy" && c.args.iter().any(|a| a == ty))
+                transferring
+                    || scope.iter().any(|(_, c)| {
+                        ((usage == StructuralUsage::Copy && c.class == "Copy")
+                            || (usage == StructuralUsage::Share && c.class == "Share"))
+                            && c.args.iter().any(|a| a == ty)
+                    })
             }
             Ty::Tuple(items) => items
                 .iter()
                 .all(|i| self.structural_usage(i, scope, seen, usage)),
             Ty::Adt(name, args) => {
+                if name == "Managed" {
+                    return usage == StructuralUsage::Share
+                        && args.iter().all(|a| {
+                            self.structural_usage(
+                                a,
+                                scope,
+                                &mut Vec::new(),
+                                StructuralUsage::Share,
+                            )
+                        });
+                }
+                if name == "LocalManaged" {
+                    return false;
+                }
+                if name == "Owned" {
+                    return transferring;
+                }
                 if matches!(name.as_str(), "Array" | "FixedArray" | "Tensor" | "Columnar") {
                     return args.iter().all(|a| self.structural_usage(a, scope, seen, usage));
                 }
@@ -9475,9 +15459,20 @@ impl Checker {
                 // is reached from both sides whether the handle is shared
                 // or moved (another copy of it may stay behind), so both
                 // need the value's type to be safe to share.
-                if matches!(name.as_str(), "TVar" | "MVarCell" | "RwLockCell" | "ChannelCell" | "AtomicCell" | "SelectCell") {
+                if name == "ChannelCell" {
+                    return usage == StructuralUsage::Copy
+                        || args.iter().all(|a| {
+                            self.structural_usage(a, scope, &mut Vec::new(), StructuralUsage::Share)
+                                || (self.is_unique_ty(a)
+                                    && self.structural_usage(a, scope, &mut Vec::new(), StructuralUsage::Transfer))
+                        });
+                }
+                if matches!(name.as_str(), "TVar" | "MVarCell" | "RwLockCell" | "AtomicCell" | "SelectCell") {
                     return usage == StructuralUsage::Copy
                         || args.iter().all(|a| self.structural_usage(a, scope, &mut Vec::new(), StructuralUsage::Share));
+                }
+                if name == "Task" && !transferring {
+                    return false;
                 }
                 if seen.iter().any(|(n, a)| n == name && a == args) {
                     return true;
@@ -9487,12 +15482,20 @@ impl Checker {
                     Ok(i) => i,
                     Err(_) => return transferring,
                 };
-                // `Data.String.String` wraps a module-private immutable `Bytes`
-                // buffer (`StrBuf :: Bytes -> String`): no operation mutates it,
+                if !transferring
+                    && matches!(
+                        self.type_mults.get(&(info.module.clone(), info.name.clone())),
+                        Some(Mult::One | Mult::Aff)
+                    )
+                {
+                    return false;
+                }
+                // `data/string.String` wraps a module-private immutable `Bytes`
+                // buffer (`StrBuf: Bytes -> String`): no operation mutates it,
                 // so it is `Share` (design/parallel-evaluation.md section 2.4).
                 // Other private `Bytes` wrappers remain transfer-only.
                 if usage == StructuralUsage::Share
-                    && info.module == "Data.String"
+                    && info.module == "data/string"
                     && info.name == "String"
                 {
                     return true;
@@ -9520,125 +15523,6 @@ impl Checker {
                     }
                 }
                 true
-            }
-        }
-    }
-
-    pub(crate) fn type_decl_is_shareable(&self, info: &TypeKind) -> bool {
-        if !info.data_family
-            || info.opaque
-            || info.refine.is_some()
-            || info.ctors.is_empty()
-            || self.codata_types.contains(&(info.module.clone(), info.name.clone()))
-            || info.param_kinds.iter().any(|k| !matches!(k, ParamKind::Type | ParamKind::Region))
-        {
-            return false;
-        }
-        let args: Vec<Ty> = info
-            .param_kinds
-            .iter()
-            .enumerate()
-            .map(|(i, k)| match k {
-                ParamKind::Region => Ty::Region(format!("share#r{i}").into()),
-                _ => Ty::Int,
-            })
-            .collect();
-        let mut seen = vec![(info.identity.clone(), args.clone())];
-        for (cname, _) in &info.ctors {
-            let Ok(v) = self.ctor_of_type(info, cname) else {
-                return false;
-            };
-            let Ok(parts) = self.ctor_parts(&v, &args) else {
-                return false;
-            };
-            if !parts.fields.iter().all(|(_, field, _)| {
-                self.structural_usage(field, &[] as &[((), ClassApp)], &mut seen, StructuralUsage::Share)
-            }) {
-                return false;
-            }
-        }
-        true
-    }
-
-    pub(crate) fn ty_mentions_private_local(
-        &self,
-        module: &str,
-        defining_exported: &dyn Fn(&str) -> bool,
-        ty: &Ty,
-    ) -> bool {
-        match ty {
-            Ty::Int
-            | Ty::Nat
-            | Ty::Bool
-            | Ty::Unit
-            | Ty::Bytes
-            | Ty::Sym
-            | Ty::Prim(_)
-            | Ty::Param(_)
-            | Ty::Region(_)
-            | Ty::Meta(_)
-            | Ty::Sort(_)
-            | Ty::Idx(_)
-            | Ty::Prp(_)
-            | Ty::Former(_) => false,
-            Ty::Adt(id, args) => {
-                let private_local = self
-                    .known_type(id)
-                    .is_some_and(|k| k.module == module && !defining_exported(&k.name));
-                private_local
-                    || args
-                        .iter()
-                        .any(|a| self.ty_mentions_private_local(module, defining_exported, a))
-            }
-            Ty::Tuple(fields) => fields
-                .iter()
-                .any(|f| self.ty_mentions_private_local(module, defining_exported, f)),
-            Ty::Fun(a, _, _, b) => {
-                self.ty_mentions_private_local(module, defining_exported, a)
-                    || self.ty_mentions_private_local(module, defining_exported, b)
-            }
-            Ty::Thunk { inner, .. }
-            | Ty::Later { inner, .. }
-            | Ty::Lazy { inner, .. }
-            | Ty::Ref(_, inner)
-            | Ty::Mut(_, inner)
-            | Ty::Ptr { pointee: inner, .. }
-            | Ty::Via(inner, _) => {
-                self.ty_mentions_private_local(module, defining_exported, inner)
-            }
-            Ty::Handler { input, output, .. } => {
-                self.ty_mentions_private_local(module, defining_exported, input)
-                    || self.ty_mentions_private_local(module, defining_exported, output)
-            }
-            Ty::Pi { dom, cod, .. } | Ty::Sigma { dom, cod, .. } => {
-                self.ty_mentions_private_local(module, defining_exported, dom)
-                    || self.ty_mentions_private_local(module, defining_exported, cod)
-            }
-            Ty::App(head, args) => {
-                self.ty_mentions_private_local(module, defining_exported, head)
-                    || args
-                        .iter()
-                        .any(|a| self.ty_mentions_private_local(module, defining_exported, a))
-            }
-            Ty::Forall(scheme) => {
-                self.ty_mentions_private_local(module, defining_exported, &scheme.ty)
-                    || scheme
-                        .val_params
-                        .iter()
-                        .any(|(_, t)| self.ty_mentions_private_local(module, defining_exported, t))
-                    || scheme.ctx.iter().any(|(_, c)| {
-                        c.args
-                            .iter()
-                            .any(|t| self.ty_mentions_private_local(module, defining_exported, t))
-                    })
-            }
-            Ty::Qual(quals, inner) => {
-                self.ty_mentions_private_local(module, defining_exported, inner)
-                    || quals.iter().any(|(_, c)| {
-                        c.args
-                            .iter()
-                            .any(|t| self.ty_mentions_private_local(module, defining_exported, t))
-                    })
             }
         }
     }
@@ -9730,6 +15614,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn float_literal_const(&self, ty: &Ty, raw: &str, span: ast::Span) -> Result<ECore> {
         let cleaned = raw.replace('_', "");
         match ty {
@@ -9802,10 +15687,11 @@ impl Checker {
 
     /// The constant of literal `digits` at type `ty`. `Nat` and `Int` are
     /// mathematical: the digits become a `ConstBig` (a runtime immediate
-    /// or bignum word), and a `Nat` literal must not be negative. `Sym` names
+    /// or bignum word), and a `Nat` literal must not be negative. `Symbol` names
     /// the interned cell of the spelling (primitive types specification
     /// section 9). Every other type range-checks to a canonical `i64` word
     /// (section 7: out-of-range literals are compile errors).
+    #[crate::grows_stack]
     fn literal_const(&self, ty: &Ty, digits: &str, span: ast::Span) -> Result<ECore> {
         match ty {
             Ty::Nat => {
@@ -9834,6 +15720,7 @@ impl Checker {
     /// no witness and no runtime check; one that refutes it (`0` at
     /// `NonZero Nat`) is a compile error naming the predicate, never a
     /// refined value.
+    #[crate::grows_stack]
     fn literal_refined(&self, ty: &Ty, digits: &str, span: ast::Span) -> Result<ECore> {
         let not_numeric = || {
             Error::at(span, crate::diagnostic!("integer literal cannot have type {}", ty))
@@ -9965,6 +15852,158 @@ impl Checker {
         out
     }
 
+    fn non_generalizable_metas(&self) -> Vec<EitherMeta> {
+        let mut out = self.literal_metas();
+        for po in &self.pending_optics {
+            for ty in [&po.s_ty, &po.t_ty, &po.a_ty, &po.b_ty, &po.kind_ty, &po.is_ty] {
+                for m in self.uni.free_metas(&self.uni.zonk(ty)) {
+                    if !out.contains(&m) {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+        for pc in &self.pending_optic_combinators {
+            for ty in pc
+                .arg_tys
+                .iter()
+                .chain(std::iter::once(&pc.res_ty))
+                .chain(pc.mapped_a.iter())
+                .chain(pc.mapped_b.iter())
+            {
+                for m in self.uni.free_metas(&self.uni.zonk(ty)) {
+                    if !out.contains(&m) {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+        // A quotation whose kind is not yet known is one value of one
+        // type: every use of a `let`-bound one decides it together.
+        for pq in &self.pending_quotes {
+            for m in self.uni.free_metas(&self.uni.zonk(&pq.ty)) {
+                if !out.contains(&m) {
+                    out.push(m);
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn optic_kind_ctor(kind_name: &str) -> Ty {
+        Ty::Adt(format!("ctor:<builtin>.{kind_name}").into(), Vec::new())
+    }
+
+    pub(crate) fn optic_kind_name(ty: &Ty) -> Option<&'static str> {
+        let Ty::Adt(id, args) = ty else { return None };
+        if !args.is_empty() {
+            return None;
+        }
+        match id.as_str() {
+            "ctor:<builtin>.K_Iso" => Some("K_Iso"),
+            "ctor:<builtin>.K_Lens" => Some("K_Lens"),
+            "ctor:<builtin>.K_Prism" => Some("K_Prism"),
+            "ctor:<builtin>.K_Review" => Some("K_Review"),
+            "ctor:<builtin>.K_Affine" => Some("K_Affine"),
+            "ctor:<builtin>.K_Traversal" => Some("K_Traversal"),
+            "ctor:<builtin>.K_Getter" => Some("K_Getter"),
+            "ctor:<builtin>.K_Fold" => Some("K_Fold"),
+            "ctor:<builtin>.K_Setter" => Some("K_Setter"),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn optic_display_kind(k: &str) -> &'static str {
+        match k {
+            "K_Iso" => "Iso",
+            "K_Lens" => "Lens",
+            "K_Prism" => "Prism",
+            "K_Review" => "Review",
+            "K_Affine" => "Affine",
+            "K_Traversal" => "Traversal",
+            "K_Getter" => "Getter",
+            "K_Fold" => "Fold",
+            "K_Setter" => "Setter",
+            _ => "Optic",
+        }
+    }
+
+    pub(crate) fn optic_is_subkind(have: &str, need: &str) -> bool {
+        if have == need || have == "K_Iso" {
+            return true;
+        }
+        match have {
+            "K_Lens" => matches!(need, "K_Affine" | "K_Traversal" | "K_Getter" | "K_Fold" | "K_Setter"),
+            "K_Prism" => matches!(need, "K_Review" | "K_Affine" | "K_Traversal" | "K_Fold" | "K_Setter"),
+            "K_Affine" => matches!(need, "K_Traversal" | "K_Fold" | "K_Setter"),
+            "K_Traversal" => matches!(need, "K_Fold" | "K_Setter"),
+            "K_Getter" => matches!(need, "K_Fold"),
+            _ => false,
+        }
+    }
+
+    #[crate::grows_stack]
+    pub(crate) fn optic_join_kind(k1: &str, k2: &str) -> Option<&'static str> {
+        if k1 == "K_Iso" {
+            return Some(match k2 {
+                "K_Iso" => "K_Iso",
+                "K_Lens" => "K_Lens",
+                "K_Prism" => "K_Prism",
+                "K_Review" => "K_Review",
+                "K_Affine" => "K_Affine",
+                "K_Traversal" => "K_Traversal",
+                "K_Getter" => "K_Getter",
+                "K_Fold" => "K_Fold",
+                "K_Setter" => "K_Setter",
+                _ => return None,
+            });
+        }
+        if k2 == "K_Iso" {
+            return Self::optic_join_kind("K_Iso", k1);
+        }
+        if k1 == k2 {
+            return Self::optic_join_kind("K_Iso", k1);
+        }
+        match (k1, k2) {
+            ("K_Lens", "K_Prism") | ("K_Prism", "K_Lens") => Some("K_Affine"),
+            ("K_Affine", "K_Lens" | "K_Prism") | ("K_Lens" | "K_Prism", "K_Affine") => Some("K_Affine"),
+            ("K_Traversal", "K_Lens" | "K_Prism" | "K_Affine")
+            | ("K_Lens" | "K_Prism" | "K_Affine", "K_Traversal") => Some("K_Traversal"),
+            ("K_Getter", "K_Lens") | ("K_Lens", "K_Getter") => Some("K_Getter"),
+            ("K_Getter", "K_Prism" | "K_Affine" | "K_Traversal")
+            | ("K_Prism" | "K_Affine" | "K_Traversal", "K_Getter") => Some("K_Fold"),
+            ("K_Fold", "K_Prism" | "K_Affine" | "K_Traversal" | "K_Getter")
+            | ("K_Prism" | "K_Affine" | "K_Traversal" | "K_Getter", "K_Fold") => Some("K_Fold"),
+            ("K_Setter", "K_Lens" | "K_Prism" | "K_Affine" | "K_Traversal")
+            | ("K_Lens" | "K_Prism" | "K_Affine" | "K_Traversal", "K_Setter") => Some("K_Setter"),
+            ("K_Review", "K_Prism") | ("K_Prism", "K_Review") => Some("K_Review"),
+            _ => None,
+        }
+    }
+
+    /// A class over containers (`Foldable t`) leaves a list literal's
+    /// container known only as `t a`. When nothing else settles it, the
+    /// literal is a `List`. Only a literal's own `FromList` want counts, so
+    /// any other ambiguous container is still refused.
+    fn default_container_literals(&mut self, wants: &[Want], pending: &[usize]) -> bool {
+        for &i in pending {
+            let wanted = self.uni.zonk_class(&wants[i].class);
+            let [container, element] = wanted.args.as_slice() else { continue };
+            if wanted.class != crate::known::FROM_LIST {
+                continue;
+            }
+            let Ty::App(head, _) = container else { continue };
+            if !matches!(self.uni.zonk(head), Ty::Meta(_)) {
+                continue;
+            }
+            let list = Ty::Adt(crate::known::LIST.into(), vec![element.clone()]);
+            if self.uni.unify(container, &list).is_ok() {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Choose the Haskell-style default type for a deferred literal
     /// metavariable: `F64` if any pending literal tied to `meta` is a float
     /// literal (`1.5`, `0.0`, `1e-4`), otherwise `Int`.
@@ -10024,6 +16063,55 @@ impl Checker {
         Ok(lits)
     }
 
+    /// Check each quotation whose kind its uses decide ([`PendingQuote`])
+    /// as typed code unless they made it syntax, then the splices whose
+    /// expression's type was unknown where their template was elaborated
+    /// ([`PendingSplice`]), now that the definition's unification has
+    /// fixed it.
+    fn check_pending_splices(&mut self, body: &mut ECore, recs: &mut [(GlobalId, ECore)]) -> Result<()> {
+        // The kind of each undecided quotation is now fixed by its uses.
+        // A typed one gets its reified body, checked in closed
+        // runtime-side scope; an untyped one is syntax checked where it
+        // lands and keeps none. Either way the marker is cleared, so no
+        // undecided node can reach lowering.
+        let pending = std::mem::take(&mut self.pending_quotes);
+        // Every taken decision clears its node's marker, whether it decided
+        // the quotation typed or left it untyped syntax, so the fill runs
+        // whenever a node may carry one: an all-untyped definition would
+        // otherwise reach lowering still marked.
+        let took_any = !pending.is_empty();
+        let mut decided: HashMap<usize, ECore> = HashMap::new();
+        for q in pending {
+            if let Ty::Adt(name, args) = self.uni.zonk(&q.ty) {
+                if args.is_empty() && untyped_syntax_type(&name) {
+                    continue;
+                }
+            }
+            let t = self.uni.fresh();
+            self.uni.unify(&q.ty, &Ty::Adt("Code".into(), vec![t.clone()])).map_err(|m| Error::at(q.span, m))?;
+            let checked = self.check_template_body(&q.template, q.hole_tys, &t)?;
+            decided.insert(q.id, checked);
+        }
+        if took_any {
+            fill_pending_quote_bodies(body, &decided);
+            for (_, core) in recs.iter_mut() {
+                fill_pending_quote_bodies(core, &decided);
+            }
+        }
+        for p in std::mem::take(&mut self.pending_splices) {
+            let ty = self.uni.zonk(&p.ty);
+            if matches!(ty, Ty::Meta(_)) {
+                return Err(Error::at(
+                    p.span,
+                    "the type of this splice is not determined by context; add a type annotation",
+                ));
+            }
+            let slot = self.splice_slot(&ty, p.span)?;
+            self.uni.unify(&p.slot, &slot).map_err(|m| Error::at(p.span, m))?;
+        }
+        Ok(())
+    }
+
     /// The resolved runtime code of one definition's deferred implicit
     /// index arguments (decision D29), positional against the
     /// `ECore::IdxPending` indices shared by the body and its `letrec`
@@ -10046,6 +16134,7 @@ impl Checker {
     /// quotation's retained body: its reification cannot carry a constant
     /// buffer yet, so those sites keep their class calls and record the
     /// boundary.
+    #[crate::grows_stack]
     fn fold_pass(&mut self, e: &mut ECore, unit: &str, fold: bool) {
         match e {
             ECore::LitFold { idx, body } => {
@@ -10063,7 +16152,10 @@ impl Checker {
                     }
                 }
             }
-            ECore::WithRepr { body, .. } => {
+            ECore::WithRepr { body, .. } | ECore::At(_, body) => {
+                self.fold_pass(body, unit, fold);
+            }
+            ECore::AbortCleanup { body, .. } => {
                 self.fold_pass(body, unit, fold);
             }
             ECore::Int(_) | ECore::Wide(_)
@@ -10154,6 +16246,7 @@ impl Checker {
     /// it is stage-known and evaluates to a constant value. Anything
     /// else (free runtime values, code the evaluator cannot run, a value
     /// with no constant form) keeps the runtime class call.
+    #[crate::grows_stack]
     fn fold_constant(&mut self, body: &ECore, ty: &Ty) -> Option<ECore> {
         let mut free = Vec::new();
         free_locals(body, &mut Vec::new(), &mut free);
@@ -10162,7 +16255,7 @@ impl Checker {
         }
         let own = HashSet::new();
         let core = lower(body, &LowerCx::compile_time(self, &[], &own));
-        let scx = self.fold_scx.clone().unwrap_or_default();
+        let scx = self.fold_scx.as_ref().map(std::sync::Arc::clone).unwrap_or_default();
         let mut cx = StageCx::new(&scx);
         cx.max_depth = 512;
         let mut frame: Vec<crate::core::Value> = Vec::new();
@@ -10170,13 +16263,14 @@ impl Checker {
         // exceeds the fold's budget) computes at runtime, exactly as it
         // would without the fold.
         let v = self.eval_core(&mut cx, &core, &mut frame).ok()?;
-        let string_ctor = self.string_ctor_id().0;
+        let string_ctor = self.string_ctor_id().symbol();
         self.reify_constant(&v, ty, &string_ctor)
     }
 
     /// Preserve constructor instantiations when folding a collection. A
     /// type-erased constructor defaults its fields to Raw, which leaks
     /// bignums and objects that the list or map owns.
+    #[crate::grows_stack]
     fn reify_constant(&self, value: &crate::core::Value, ty: &Ty, string_ctor: &str) -> Option<ECore> {
         // A generalized literal can still carry an unsolved original
         // metavariable. Preserve its typed runtime construction instead
@@ -10202,13 +16296,14 @@ impl Checker {
             _ => return None,
         };
         if fields.len() != field_types.len() { return None; }
-        let mut out = ECore::Ctor(GlobalId(ctor.clone()), args);
+        let mut out = ECore::Ctor(GlobalId::from_interned(ctor.clone().into()), args);
         for (field, ty) in fields.iter().zip(field_types) {
             out = app_spine(out, vec![self.reify_constant(field, &ty, string_ctor)?]);
         }
         Some(out)
     }
 
+    #[crate::grows_stack]
     fn reify_index_value(&self, value: &ITerm, names: &IndexRuntimeScope, carrier: &Ty, span: ast::Span) -> Result<ECore> {
         let carrier = self.uni.zonk(carrier);
         let carrier = self.refine_base(&carrier).unwrap_or(carrier);
@@ -10233,7 +16328,9 @@ impl Checker {
         let mut types: HashMap<_, _> = scheme.params.iter().cloned().zip(call.types.iter().cloned()).collect();
         let mut evidence = HashMap::new();
         for ((name, _), dictionary) in scheme.ctx.iter().zip(&call.dictionaries) {
-            evidence.insert(dictionary_parameter(name), dictionary.clone());
+            if !name.is_empty() && name != "_" {
+                evidence.insert(dictionary_parameter(name), dictionary.clone());
+            }
         }
         let mut arguments = call.arguments.iter();
         for parameter in &scheme.idx_params {
@@ -10297,6 +16394,7 @@ impl Checker {
         Ok(ty)
     }
 
+    #[crate::grows_stack]
     fn index_function_carrier(&self, term: &ITerm, span: ast::Span) -> Result<Option<Ty>> {
         match self.uni.resolve_idx(term) {
             ITerm::LocalValue(local) => Ok(self.local_tys.get(&local).map(|ty| self.uni.zonk(ty))),
@@ -10334,6 +16432,7 @@ impl Checker {
     /// An index term as runtime code (core specification section 3:
     /// witnesses execution needs are retained, and only executable
     /// definitions can be reified).
+    #[crate::grows_stack]
     fn reify_idx(
         &self,
         it: &ITerm,
@@ -10375,7 +16474,7 @@ impl Checker {
             ITerm::Inst(call) => {
                 let dictionaries = call.dictionaries.iter().map(|term| self.reify_idx(term, names, nat, span)).collect::<Result<Vec<_>>>()?;
                 match &call.head {
-                    IndexHead::Dictionary(head) => ECore::InstDict(GlobalId(head.clone()), dictionaries, call.types.clone(), false),
+                    IndexHead::Dictionary(head) => ECore::InstDict(GlobalId::from_interned(head.clone().into()), dictionaries, call.types.clone(), false),
                     IndexHead::Marker => ECore::Unit,
                     IndexHead::DeclarationPending(_) => return Err(Error::at(span, "provisional declaration evidence cannot become runtime code")),
                     IndexHead::Function(head) => {
@@ -10391,7 +16490,7 @@ impl Checker {
                                 let function = ECore::DictProj(Box::new(dictionary), idx,
                                     self.runtime_method_site(&value.module, &value.scheme, &call.types)?, carrier);
                                 app_spine(function, arguments)
-                            } else { app_spine(ECore::Global(GlobalId(head.clone()), call.types.clone()), arguments) }
+                            } else { app_spine(ECore::Global(GlobalId::from_interned(head.clone().into()), call.types.clone()), arguments) }
                         } else { return Err(Error::at(span, "instantiated index function is no longer available")); }
                     }
                 }
@@ -10399,7 +16498,7 @@ impl Checker {
             ITerm::Fn(g) if g == BYTE_LENGTH_INDEX => ECore::Prim(PrimOp::Bytes(BytesOp::Len)),
             ITerm::Fn(g) => {
                 self.check_executable(&g, span)?;
-                ECore::Global(GlobalId(g.to_string()), Vec::new())
+                ECore::Global(GlobalId::from_interned(g.to_string().into()), Vec::new())
             }
             ITerm::App(f, args) => {
                 let mut cores = vec![self.reify_idx(&f, names, nat, span)?];
@@ -10502,6 +16601,7 @@ impl Checker {
     /// local amendments section 11). A module with `export` declarations
     /// exposes exactly the names they resolve to; one without exposes
     /// its declared names as before.
+    #[crate::grows_stack]
     fn surface_def(&self, module: &str, name: &str) -> Option<SurfaceName> {
         if let Some(m) = self.module_surface.get(module) {
             return m.get(name).cloned();
@@ -10509,10 +16609,172 @@ impl Checker {
         self.declared_surface_def(module, name)
     }
 
+    /// Whether `module` exports the type it declares as `name` in the
+    /// abstract form: a plain `export T`, which names the type and leaves
+    /// its construction, update, constructor patterns and fields to the
+    /// defining module. `export T (..)` is the full form, and a module
+    /// with no `export` declaration exports everything whole.
+    ///
+    /// The answer is read from the declaring module's own export list, so
+    /// a facade that re-exports the type cannot widen it: a plain
+    /// re-export inherits the declaring module's form, and a `(..)`
+    /// re-export of a type the declaring module exported abstractly stays
+    /// abstract. A module this build imports already compiled has no
+    /// export list here; its interface records the form.
+    fn type_export_abstract(&self, module: &str, name: &str) -> bool {
+        // Only a name that is a type has an export form. `export Nil`
+        // names `List`'s constructor, which is a name of its own and is
+        // exported exactly as written.
+        if !self.module_has_type(module, name) {
+            return false;
+        }
+        self.export_form_abstract(module, name)
+    }
+
+    /// The form `module` wrote for the name `name`, without asking whether
+    /// the name is a type: an effect, a refinement or an alias has an
+    /// export form too, and its interface row reports it.
+    fn export_form_abstract(&self, module: &str, name: &str) -> bool {
+        self.type_export_abstract_at(module, name, 0)
+    }
+
+    /// Whether `module` declares (or, for a compiled dependency, publishes)
+    /// a type under `name`.
+    fn module_has_type(&self, module: &str, name: &str) -> bool {
+        if self
+            .declared_type_names
+            .get(module)
+            .is_some_and(|names| names.contains(name))
+        {
+            return true;
+        }
+        if self
+            .types
+            .get(name)
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind.module == module))
+        {
+            return true;
+        }
+        let Some(scx) = self.fold_scx.as_ref() else { return false };
+        let identity = format!("{module}.{name}");
+        scx.world_interfaces()
+            .find(|iface| iface.module == module)
+            .is_some_and(|iface| iface.exports.types.iter().any(|t| t.identity == identity))
+    }
+
+    #[crate::grows_stack]
+    fn type_export_abstract_at(&self, module: &str, name: &str, depth: usize) -> bool {
+        // A re-export chain deeper than this is not a program worth
+        // reporting a form for; it reads as full, the permissive side.
+        if depth > 8 {
+            return false;
+        }
+        let Some(items) = self.module_exports.get(module) else {
+            return self.imported_type_export_abstract(module, name);
+        };
+        if items.is_empty() {
+            return false;
+        }
+        // Where the name comes from, when this module re-exports it: the
+        // declaring module owns the form, so a facade cannot widen what
+        // that module kept abstract, and `export module a` keeps each
+        // name's exposure from `a`.
+        let origin = self
+            .module_surface
+            .get(module)
+            .and_then(|surface| surface.get(name))
+            .filter(|target| target.module != module)
+            .map(|target| (target.module.clone(), target.name.clone()));
+        let mut plain = false;
+        for item in items {
+            let names_it = |parts: &[&str]| parts.last().is_some_and(|last| *last == name);
+            match item {
+                ast::ExportItem::Full(p) => {
+                    if names_it(&p.parts()) {
+                        // Full wins over a repeat, but only the declaring
+                        // module can widen: a `(..)` re-export of a type
+                        // that module exported abstractly stays abstract.
+                        return match &origin {
+                            Some((module, name)) => self.type_export_abstract_at(module, name, depth + 1),
+                            None => false,
+                        };
+                    }
+                }
+                ast::ExportItem::Name(n) => plain |= n.text == name,
+                ast::ExportItem::Member(p) => plain |= names_it(&p.parts()),
+                ast::ExportItem::Module(_) => {}
+            }
+        }
+        if plain {
+            return true;
+        }
+        match origin {
+            Some((module, name)) => self.type_export_abstract_at(&module, &name, depth + 1),
+            None => false,
+        }
+    }
+
+    /// The export form an imported module's interface recorded for the
+    /// type it declares as `name` (export forms): `abstract` for a plain
+    /// export, `full` for `T (..)`. An interface written before the form
+    /// was recorded exported its types whole, and a module with no row
+    /// for the name is not narrowed by this path.
+    fn imported_type_export_abstract(&self, module: &str, name: &str) -> bool {
+        if !self.imported_modules.contains(module) {
+            return false;
+        }
+        let Some(scx) = self.fold_scx.as_ref() else { return false };
+        let identity = format!("{module}.{name}");
+        let Some(iface) = scx.world_interfaces().find(|iface| iface.module == module) else {
+            return false;
+        };
+        iface
+            .exports
+            .types
+            .iter()
+            .find(|t| t.identity == identity)
+            .is_some_and(|t| t.exposure == "abstract")
+    }
+
+    /// Refuse a constructor an importer may not name: a module-private one
+    /// never crosses an import in term or pattern position (D143/D298/D308),
+    /// and a type exported abstractly (a plain `export T`) keeps its
+    /// same-named constructor at home. Both refusals name the remedy.
+    fn ctor_export_gate(&self, module: &str, name: &str, span: ast::Span) -> Result<()> {
+        if module == "<builtin>" {
+            return Ok(());
+        }
+        if module != self.current_module && self.surface_def(module, name).is_none() {
+            return Err(Error::at(
+                span,
+                format!("constructor {name} is not exported by {module}"),
+            ));
+        }
+        if !self.same_family_as_current(module) && self.type_export_abstract(module, name) {
+            return Err(Error::at(
+                span,
+                format!(
+                    "constructor {name} is not exported by {module}: {module}.{name} is exported abstractly; \
+                     write `export {name} (..)` in {module} to export its constructors"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether `module` and the module being checked share a nested family
+    /// (a parent and its child, or two children of one parent). Such a
+    /// module sees its family's names directly, so an abstract export of a
+    /// type inside the family keeps the family's own access.
+    fn same_family_as_current(&self, module: &str) -> bool {
+        module == self.current_module || self.same_nested_family(module, &self.current_module)
+    }
+
     /// A module's own declaration identity, independent of its previous
     /// public surface. Surface rebuilding must be able to add new outputs.
     /// Actual effect bindings are members too; symbolic kernel labels without
     /// a declaration cannot become export/import authority through this lookup.
+    #[crate::grows_stack]
     fn declared_surface_def(&self, module: &str, name: &str) -> Option<SurfaceName> {
         let declared = self
             .values
@@ -10531,10 +16793,47 @@ impl Checker {
                 .unwrap_or(false)
             || self.effect_bindings.contains_key(&(module.to_string(), name.to_string()))
             || self.instance_defs_pending.get(module).is_some_and(|instances| {
-                instances.iter().any(|instance| instance.name.text == name)
+                instances.iter().any(|instance| instance.name.as_ref().is_some_and(|n| n.text == name))
             })
             || self.named_instance_header(module, name).is_some()
-            || self.deferred_headers.contains_key(&(module.to_string(), name.to_string()));
+            || self.deferred_headers.contains_key(&(module.to_string(), name.to_string()))
+            || self
+                .prop_defs
+                .get(name)
+                .map(|ps| ps.iter().any(|p| p.module == module))
+                .unwrap_or(false)
+            || self
+                .declared_surface_names
+                .get(module)
+                .is_some_and(|names| names.contains(name))
+            || self
+                .meta_state
+                .attr_defs
+                .values()
+                .any(|a| a.module == module && a.name == name)
+            || self
+                .meta_state
+                .tables
+                .iter()
+                .any(|(m, _, n, _, _)| m == module && n.text == name)
+            || self
+                .meta_state
+                .lattices
+                .iter()
+                .any(|(m, _, n, _, _, _)| m == module && n.text == name)
+            || self
+                .meta_state
+                .rules
+                .iter()
+                .any(|r| r.module == module && r.name == name)
+            || self
+                .meta_state
+                .snapshots
+                .iter()
+                .any(|s| s.module == module && s.name == name)
+            || self
+                .qualified_type_aliases
+                .contains_key(&(module.to_string(), name.to_string()));
         if declared {
             Some(SurfaceName {
                 module: module.to_string(),
@@ -10545,15 +16844,81 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
+    fn parent_chain(&self, module: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = module;
+        while let Some(parent) = self.parent_module.get(cur) {
+            if out.iter().any(|p| p == parent) {
+                break;
+            }
+            out.push(parent.clone());
+            cur = parent.as_str();
+        }
+        out
+    }
+
+    fn is_ancestor_module(&self, anc: &str, desc: &str) -> bool {
+        let mut cur = desc;
+        while let Some(parent) = self.parent_module.get(cur) {
+            if parent == anc {
+                return true;
+            }
+            cur = parent.as_str();
+        }
+        false
+    }
+
+    fn nested_family_root<'a>(&'a self, mut module: &'a str) -> &'a str {
+        let mut steps = 0usize;
+        while let Some(parent) = self.parent_module.get(module) {
+            module = parent.as_str();
+            steps += 1;
+            if steps > self.parent_module.len() {
+                break;
+            }
+        }
+        module
+    }
+
+    fn same_nested_family(&self, a: &str, b: &str) -> bool {
+        let ra = self.nested_family_root(a);
+        let rb = self.nested_family_root(b);
+        ra == rb
+            && (a != b)
+            && (self.parent_module.contains_key(a)
+                || self.parent_module.contains_key(b)
+                || self.nested_children.contains_key(ra))
+    }
+
+    fn resolve_nested_module(&self, current: &str, rel: &str) -> Option<String> {
+        let mut cur = Some(current);
+        while let Some(anc) = cur {
+            if !anc.is_empty() {
+                let candidate = format!("{anc}/{rel}");
+                if self.parent_module.contains_key(&candidate) {
+                    return Some(candidate);
+                }
+            }
+            cur = self.parent_module.get(anc).map(String::as_str);
+        }
+        None
+    }
+
+    fn view_matches_qual(v: &ImportView, qual: &str) -> bool {
+        v.alias == qual || (!v.alias_only && v.target == qual)
+    }
+
     /// The definitions a bare name may name, in scope order: the
     /// checking module's own, then each import's contribution (renaming
-    /// and selection applied), then the prelude's.
+    /// and selection applied), then inherited parent scopes, then the prelude's.
+    #[crate::grows_stack]
     fn scope_candidates(&self, name: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> =
             vec![(self.current_module.clone(), name.to_string())];
-        for v in &self.scope_views {
+        let push_view = |v: &ImportView, out: &mut Vec<(String, String)>| {
             if v.alias_only {
-                continue;
+                return;
             }
             if let Some(s) = v.source_name(name) {
                 if let Some(d) = self.surface_def(&v.target, s) {
@@ -10563,20 +16928,51 @@ impl Checker {
                     }
                 }
             }
+        };
+        let include_stage = self
+            .module_views
+            .get(&self.current_module)
+            .map(|vs| self.scope_views.len() > vs.len())
+            .unwrap_or(true);
+        let mut prelude_views = Vec::new();
+        for v in &self.scope_views {
+            if !self.prelude_module.is_empty() && v.target == self.prelude_module && v.alias == self.prelude_module {
+                prelude_views.push(v);
+            } else {
+                push_view(v, &mut out);
+            }
+        }
+        for anc in self.parent_chain(&self.current_module) {
+            if let Some(d) = self.declared_surface_def(&anc, name) {
+                let pair = (d.module.clone(), d.name.clone());
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+            if let Some(views) = self.module_views.get(&anc) {
+                for v in views {
+                    if !v.applied && (include_stage || !v.stage) {
+                        push_view(v, &mut out);
+                    }
+                }
+            }
+        }
+        for v in prelude_views {
+            push_view(v, &mut out);
         }
         out
     }
 
-    /// The definitions `qual.name` may name when `qual` is a module
+    /// The definitions `qual/name` may name when `qual` is a module
     /// qualifier: the checking module's own, then the matching import's
-    /// (the import renaming makes the imported name the only spelling).
+    /// (and nested children or inherited parent imports).
     fn scope_qual_candidates(&self, qual: &str, name: &str) -> Vec<(String, String)> {
         let mut out: Vec<(String, String)> = Vec::new();
         if qual == self.current_module {
             out.push((self.current_module.clone(), name.to_string()));
         }
         for v in &self.scope_views {
-            if v.alias != qual {
+            if !Self::view_matches_qual(v, qual) {
                 continue;
             }
             if let Some(s) = v.source_name(name) {
@@ -10588,65 +16984,81 @@ impl Checker {
                 }
             }
         }
+        if let Some(nested) = self.resolve_nested_module(&self.current_module, qual) {
+            if let Some(d) = self.surface_def(&nested, name) {
+                let pair = (d.module.clone(), d.name.clone());
+                if !out.contains(&pair) {
+                    out.push(pair);
+                }
+            }
+        }
+        for anc in self.parent_chain(&self.current_module) {
+            if qual == anc {
+                if let Some(d) = self.declared_surface_def(&anc, name) {
+                    let pair = (d.module.clone(), d.name.clone());
+                    if !out.contains(&pair) {
+                        out.push(pair);
+                    }
+                }
+            }
+            if let Some(views) = self.module_views.get(&anc) {
+                for v in views {
+                    if v.applied || !Self::view_matches_qual(v, qual) {
+                        continue;
+                    }
+                    if let Some(s) = v.source_name(name) {
+                        if let Some(d) = self.surface_def(&v.target, s) {
+                            let pair = (d.module.clone(), d.name.clone());
+                            if !out.contains(&pair) {
+                                out.push(pair);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         out
     }
 
-    /// Whether the definition `(module, name)` is reachable through the
-    /// checking module's scope (its own, or any import's surface).
-    fn def_in_scope(&self, module: &str, name: &str) -> bool {
-        if module == self.current_module || module == "<builtin>" {
-            return true;
-        }
-        for v in &self.scope_views {
-            let hit = match &v.members {
-                None => match self.module_surface.get(&v.target) {
-                    Some(m) => m.iter().any(|(local, d)| !v.hides(local) && d.module == module && d.name == name),
-                    None => {
-                        v.target == module && !v.hides(name) && self.surface_def(&v.target, name).is_some()
-                    }
-                },
-                Some(ms) => ms.iter().any(|(_, s)| {
-                    self.surface_def(&v.target, s)
-                        .map(|d| d.module == module && d.name == name)
-                        .unwrap_or(false)
-                }),
-            };
-            if hit {
-                return true;
-            }
-        }
-        false
+    fn lookup_home_value(&self, identity: &str) -> Result<ValueInfo> {
+        let (module, name) = crate::known::split_identity(identity);
+        self.values
+            .get(name)
+            .and_then(|vs| vs.iter().find(|v| v.module == module))
+            .cloned()
+            .ok_or_else(|| Error::plain(format!("unknown name {module}/{name}")))
     }
 
     fn lookup_value(&self, module: Option<&str>, name: &str) -> Result<ValueInfo> {
+        let visible_here = |v: &ValueInfo| -> bool {
+            v.module == self.current_module
+                || !self.opaque_data_ctors.contains(&(v.module.clone(), v.name.clone()))
+        };
         if let Some(m) = module {
             for (dm, dn) in self.scope_qual_candidates(m, name) {
                 if let Some(v) = self
                     .values
                     .get(&dn)
-                    .and_then(|vs| vs.iter().find(|v| v.module == dm))
+                    .and_then(|vs| vs.iter().find(|v| v.module == dm && visible_here(v)))
                 {
                     return Ok(v.clone());
                 }
             }
-            // Class-method spellings (`FromList.from-list`), dotted
-            // presentation aliases (`U32.wrapping-add`) and module
-            // instantiation units register their names directly; a
-            // module qualifier resolves only through the scope.
             if self.module_names.contains(m) {
-                return Err(Error::plain(format!("unknown name {m}.{name}")));
+                return Err(Error::plain(format!("unknown name {m}/{name}")));
             }
             return self
                 .qualified
                 .get(&(m.to_string(), name.to_string()))
+                .filter(|v| visible_here(v))
                 .cloned()
-                .ok_or_else(|| Error::plain(format!("unknown name {m}.{name}")));
+                .ok_or_else(|| Error::plain(format!("unknown name {m}/{name}")));
         }
         for (dm, dn) in self.scope_candidates(name) {
             if let Some(v) = self
                 .values
                 .get(&dn)
-                .and_then(|vs| vs.iter().find(|v| v.module == dm))
+                .and_then(|vs| vs.iter().find(|v| v.module == dm && visible_here(v)))
             {
                 return Ok(v.clone());
             }
@@ -10659,6 +17071,38 @@ impl Checker {
             return Ok(v.clone());
         }
         Err(Error::plain(format!("unknown name {name}")))
+    }
+
+    /// The scheme of a value whose body is not checked yet, for
+    /// index-position resolution during signature collection: Step 2
+    /// converts a module's signatures before Step 3 registers its values
+    /// (and a `signature`'s own methods are converted in Step 2), so a
+    /// same-module or imported function named in an index position there
+    /// has a header scheme but no `ValueInfo`. Its declared scheme is
+    /// exactly the total function the index occurrence needs.
+    fn lookup_index_header_scheme(&self, name: &str) -> Option<ValueInfo> {
+        let (module, local) = match name.rsplit_once('/') {
+            Some((m, base)) => (Some(m), base),
+            None => (None, name),
+        };
+        let key = match module {
+            Some(m) => self
+                .scope_qual_candidates(m, local)
+                .into_iter()
+                .find(|(dm, dn)| self.top_schemes.contains_key(&(dm.clone(), dn.clone())))
+                .or_else(|| Some((m.to_string(), local.to_string()))),
+            None => self
+                .scope_candidates(local)
+                .into_iter()
+                .find(|(dm, dn)| self.top_schemes.contains_key(&(dm.clone(), dn.clone()))),
+        }?;
+        let scheme = self.top_schemes.get(&key)?;
+        Some(ValueInfo {
+            module: key.0,
+            name: key.1,
+            scheme: scheme.clone(),
+            kind: ValueKind::TopFn,
+        })
     }
 
     /// The recorded-offset access plan for one runtime field slot of a
@@ -10710,7 +17154,7 @@ impl Checker {
 
     pub(crate) fn is_prim_unit(&self, unit: &str) -> bool {
         self.prims_by_unit.contains_key(unit)
-            || self.pending_prims.iter().any(|(m, p, _)| fn_id(m, &p.name.text).0 == unit)
+            || self.pending_prims.iter().any(|(m, p, _)| fn_id(m, &p.name.text).symbol() == unit)
     }
 
     pub(crate) fn const_nat_of_idx(&self, idx: &ITerm) -> Option<u64> {
@@ -10738,6 +17182,7 @@ impl Checker {
         crate::repr::is_value_ty(&z, self)
     }
 
+    #[crate::grows_stack]
     pub(crate) fn pod_value_layout(&self, ty: &Ty) -> Option<crate::core::ValueLayout> {
         use crate::core::{ValueLayout, ValueLayoutKind};
         let z = self.uni.zonk(ty);
@@ -10796,6 +17241,9 @@ impl Checker {
             }
             Ty::Adt(ref name, _) => {
                 let info = self.lookup_known_type(name).ok()?;
+                if let Some(plan) = self.niche_plan(&info) {
+                    return plan.pod_scalar();
+                }
                 if info.opaque {
                     let pb = self.ptr_bytes();
                     return Some(ValueLayout {
@@ -10825,6 +17273,7 @@ impl Checker {
         self.intern_pod_layout(ty)
     }
 
+    #[crate::grows_stack]
     pub(crate) fn field_shape(&self, ty: &Ty, size: u64) -> FieldShape {
         match ty {
             // `Unit` and `Bool` fill their recorded scalar width (the
@@ -10864,6 +17313,7 @@ impl Checker {
 
     /// The inline plan for a nested boundary-layout aggregate (its own
     /// recorded layout, boxed out by `tag` when projected).
+    #[crate::grows_stack]
     fn inline_layout(&self, name: &str) -> Option<FieldShape> {
         let info = self.lookup_known_type(name).ok()?;
         let layout = self
@@ -10903,6 +17353,7 @@ impl Checker {
     /// integer leaf at its recorded width, `Unit` nothing, a nested
     /// boundary-layout aggregate its own fields flattened at its offset,
     /// and every boxed or pointer word one integer leaf.
+    #[crate::grows_stack]
     pub(crate) fn c_leaves(&self, ty: &Ty, offset: u64, size: u64, out: &mut Vec<crate::core::CLeaf>) {
         use crate::core::CLeaf;
         if let Ty::Adt(n, _) = ty {
@@ -10949,6 +17400,9 @@ impl Checker {
     /// no enclosing declaration (a probe, a law's sample evaluation) is
     /// recorded against the empty name and belongs to no item.
     pub(crate) fn record_instance_search(&self, class: &str, head: &str) {
+        if !self.record_instance_searches {
+            return;
+        }
         self.instance_searches.borrow_mut().push((
             self.current_declaration.clone(),
             class.to_string(),
@@ -10964,19 +17418,34 @@ impl Checker {
         std::mem::replace(&mut self.current_declaration, decl.to_string())
     }
 
+    /// The evaluator's origin can differ from the definition being
+    /// checked. Specialization reads on behalf of the current module.
+    fn record_body_dependency(&mut self, unit: &str, origin: Option<&str>) {
+        if !self.record_instance_searches { return; }
+        let Some(module) = self.unit_owner(unit) else { return };
+        if module != origin.unwrap_or(&self.current_module) && !self.staged_body_reads.contains(module) {
+            self.staged_body_reads.insert(module.to_owned());
+        }
+    }
+
     /// The search rows recorded so far, drained: the caller files them
     /// with the checked program.
     pub(crate) fn take_instance_searches(&mut self) -> Vec<(String, String, String)> {
         std::mem::take(self.instance_searches.get_mut())
     }
 
-    /// The search rows the checks so far recorded, as the query graph
-    /// files them: declaration item id to its `(class, head)` buckets.
-    pub(crate) fn instance_search_rows(&self) -> Vec<(String, String, String)> {
-        self.instance_searches.borrow().clone()
-    }
-
     fn record_editor_reference(&self, span: ast::Span, kind: ast::RefKind, owner: &str, name: &str) {
+        if self.record_call_spans_demand
+            && matches!(kind, ast::RefKind::Value)
+            && crate::lexer::expansion_of(span).is_none()
+            && !self.current_check_fn.is_empty()
+        {
+            self.meta_call_spans
+                .borrow_mut()
+                .entry((self.current_check_fn.clone(), format!("{owner}.{name}")))
+                .or_default()
+                .push_back(span);
+        }
         if !self.editor_modules.contains(&self.current_module)
             || crate::lexer::expansion_of(span).is_some()
         {
@@ -11007,8 +17476,9 @@ impl Checker {
                     .cloned()
                     .ok_or_else(|| Error::plain(format!("unknown type {name}")))
             }
-            [m, name] => {
-                for (dm, dn) in self.scope_qual_candidates(m, name) {
+            [quals @ .., name] if !quals.is_empty() => {
+                let m = quals.join("/");
+                for (dm, dn) in self.scope_qual_candidates(&m, name) {
                     if let Some(t) = self
                         .types
                         .get(&dn)
@@ -11017,15 +17487,15 @@ impl Checker {
                         return Ok(t.clone());
                     }
                 }
-                if self.module_names.contains(*m) {
-                    return Err(Error::plain(format!("unknown type {m}.{name}")));
+                if self.module_names.contains(&m) {
+                    return Err(Error::plain(format!("unknown type {m}/{name}")));
                 }
                 self.qualified_types
-                    .get(&(m.to_string(), name.to_string()))
+                    .get(&(m.clone(), name.to_string()))
                     .cloned()
-                    .ok_or_else(|| Error::plain(format!("unknown type {m}.{name}")))
+                    .ok_or_else(|| Error::plain(format!("unknown type {m}/{name}")))
             }
-            _ => Err(Error::plain("type paths deeper than Module.Type are not supported")),
+            _ => Err(Error::plain("an empty type path names no type")),
         }
     }
 
@@ -11092,7 +17562,7 @@ impl Checker {
             let (owner, name) = self.declaration_bindings.get(&(binding.clone(), ast::RefKind::Type))
                 .ok_or_else(|| Error::at(path.span(), "owned syntax type is not bound by this declaration group"))?;
             return self.types.get(name).and_then(|types| types.iter().find(|ty| &ty.module == owner)).cloned()
-                .ok_or_else(|| Error::at(path.span(), format!("unknown type {owner}.{name}")));
+                .ok_or_else(|| Error::at(path.span(), format!("unknown type {owner}/{name}")));
         }
         if let Some(binding) = path.segments.last().and_then(|n| n.resolved_binding()) {
             if binding.kind() != ast::RefKind::Type {
@@ -11104,7 +17574,7 @@ impl Checker {
         if let Some(scope) = path.segments.last().and_then(|name| name.scoped_reference()) {
             let info = scope.candidates(ast::RefKind::Type).iter().find_map(|binding| {
                 self.types.get(binding.name()).and_then(|ts| ts.iter().find(|t| t.module == binding.module()))
-            }).cloned().ok_or_else(|| Error::at(path.span(), format!("unknown type {} (not bound in captured source scope {})", path.parts().join("."), scope.origin())))?;
+            }).cloned().ok_or_else(|| Error::at(path.span(), format!("unknown type {} (not bound in captured source scope {})", path.parts().join("/"), scope.origin())))?;
             if self.record_quote_bindings { path.segments.last().unwrap().record_binding(ast::RefKind::Type, &info.module, &info.name); }
             return Ok(info);
         }
@@ -11117,10 +17587,182 @@ impl Checker {
         Ok(info)
     }
 
+    fn lookup_type_alias_path(&self, path: &ast::ConPath) -> Option<TypeAliasInfo> {
+        if let Some(binding) = path.segments.last().and_then(|name| name.declaration_binding()) {
+            let (owner, name) = self.declaration_bindings.get(&(binding.clone(), ast::RefKind::Type))?;
+            return self.qualified_type_aliases.get(&(owner.clone(), name.clone())).cloned();
+        }
+        if let Some(binding) = path.segments.last().and_then(|n| n.resolved_binding()) {
+            if binding.kind() != ast::RefKind::Type {
+                return None;
+            }
+            return self
+                .qualified_type_aliases
+                .get(&(binding.module().to_string(), binding.name().to_string()))
+                .cloned();
+        }
+        if let Some(scope) = path.segments.last().and_then(|name| name.scoped_reference()) {
+            let info = scope
+                .candidates(ast::RefKind::Type)
+                .iter()
+                .find_map(|binding| {
+                    self.qualified_type_aliases
+                        .get(&(binding.module().to_string(), binding.name().to_string()))
+                })
+                .cloned()?;
+            if self.record_quote_bindings {
+                path.segments.last().unwrap().record_binding(
+                    ast::RefKind::Type,
+                    &info.module,
+                    &info.name,
+                );
+            }
+            return Some(info);
+        }
+        let parts = path.parts();
+        let found = match parts.as_slice() {
+            [name] => {
+                let mut hit = None;
+                for (m, n) in self.scope_candidates(name) {
+                    if let Some(a) = self.qualified_type_aliases.get(&(m, n)) {
+                        hit = Some(a.clone());
+                        break;
+                    }
+                }
+                // A module's own declaration is in scope regardless of
+                // whether its `export` list already names it: surface
+                // rebuilding and alias expansion both run while the
+                // surface is still forming.
+                hit.or_else(|| {
+                    self.qualified_type_aliases
+                        .get(&(self.current_module.clone(), name.to_string()))
+                        .cloned()
+                })
+                .or_else(|| {
+                    self.type_aliases
+                        .get(*name)
+                        .and_then(|ts| ts.iter().find(|t| t.module == "<builtin>"))
+                        .cloned()
+                })
+            }
+            [quals @ .., name] if !quals.is_empty() => {
+                let m = quals.join("/");
+                let mut hit = None;
+                for (dm, dn) in self.scope_qual_candidates(&m, name) {
+                    if let Some(a) = self.qualified_type_aliases.get(&(dm, dn)) {
+                        hit = Some(a.clone());
+                        break;
+                    }
+                }
+                hit.or_else(|| {
+                    if self.module_names.contains(&m) {
+                        None
+                    } else {
+                        self.qualified_type_aliases
+                            .get(&(m, name.to_string()))
+                            .cloned()
+                    }
+                })
+            }
+            _ => None,
+        }?;
+        if self.record_quote_bindings {
+            if let Some(name) = path.segments.last() {
+                name.record_binding(ast::RefKind::Type, &found.module, &found.name);
+            }
+        }
+        Some(found)
+    }
+
+    fn expand_type_alias_ty(
+        &self,
+        alias: &TypeAliasInfo,
+        args: &[Ty],
+        span: ast::Span,
+    ) -> Result<Ty> {
+        if args.len() < alias.params.len() {
+            return Err(Error::at(
+                span,
+                format!(
+                    "type alias `{}` expects {} argument{}, got {}",
+                    alias.name,
+                    alias.params.len(),
+                    if alias.params.len() == 1 { "" } else { "s" },
+                    args.len()
+                ),
+            ));
+        }
+        let expanded = self
+            .expanded_type_aliases
+            .borrow()
+            .get(&(alias.module.clone(), alias.name.clone()))
+            .cloned();
+        let (rhs_ty, param_kinds) = match expanded {
+            Some(pair) => pair,
+            None => {
+                return Err(Error::at(
+                    span,
+                    format!("type alias `{}` is not yet expanded", alias.name),
+                ));
+            }
+        };
+        let mut types = HashMap::new();
+        let mut rows = HashMap::new();
+        let mut row_exprs = HashMap::new();
+        let mut regions = HashMap::new();
+        for (i, param) in alias.params.iter().enumerate() {
+            let arg = &args[i];
+            match param_kinds.get(i) {
+                Some(ParamKind::Region) => {
+                    if let Ty::Region(r) = arg {
+                        regions.insert(param.clone(), r.to_string());
+                    } else {
+                        types.insert(param.clone(), arg.clone());
+                    }
+                }
+                Some(ParamKind::Row) => {
+                    if let Ty::Row(eff) = arg {
+                        row_exprs.insert(param.clone(), eff.clone());
+                        if eff.labels.is_empty() {
+                            rows.insert(param.clone(), eff.tail.clone());
+                        }
+                    } else {
+                        types.insert(param.clone(), arg.clone());
+                    }
+                }
+                _ => {
+                    if let Ty::Region(r) = arg {
+                        regions.insert(param.clone(), r.to_string());
+                    } else if let Ty::Row(eff) = arg {
+                        row_exprs.insert(param.clone(), eff.clone());
+                        if eff.labels.is_empty() {
+                            rows.insert(param.clone(), eff.tail.clone());
+                        }
+                    } else {
+                        types.insert(param.clone(), arg.clone());
+                    }
+                }
+            }
+        }
+        let mut res = Checker::subst_namespaces_rows(
+            &rhs_ty,
+            &types,
+            &rows,
+            &row_exprs,
+            &regions,
+            &HashMap::new(),
+        );
+        for extra in &args[alias.params.len()..] {
+            res = self.type_app(res, extra.clone(), span)?;
+        }
+        Ok(res)
+    }
+
     /// Inspect an already checked type, rather than resolve source spelling.
     /// A private type can occur in checked generated code without becoming
     /// an import. AST names must still go through `lookup_type_path` (or the
     /// surface-gated `lookup_type`), so raw captured names gain no access.
+    #[crate::grows_stack]
     fn lookup_known_type(&self, name: &str) -> Result<TypeKind> {
         self.known_type(name).cloned().ok_or_else(|| Error::plain(format!("checked type {name} has no unambiguous definition")))
     }
@@ -11130,6 +17772,321 @@ impl Checker {
         self.unboxed_ctors.contains_key(id)
             || self.niche_ctors.contains_key(id)
             || self.unpacked_records.contains_key(id)
+    }
+
+    /// Whether an application of the type family `identity` that its
+    /// arguments leave unreduced has the layout code generation gives it
+    /// (`Obj`, a counted block) whatever it reduces to later: the family is
+    /// closed and every equation's right side is a counted block over the
+    /// equation's variables. `Col ctx (ColSpec NotNull w a) = a` is not
+    /// (the result is whatever `a` is); an open family is not, since a
+    /// later instance can add any right side. An index-valued family has
+    /// no runtime values.
+    pub(crate) fn family_layout_fixed(&self, identity: &str) -> bool {
+        self.family_layout_fixed_in(identity, &mut Vec::new())
+    }
+
+    #[crate::grows_stack]
+    fn family_layout_fixed_in(&self, identity: &str, visiting: &mut Vec<String>) -> bool {
+        if visiting.iter().any(|v| v == identity) {
+            return true;
+        }
+        let Some(set) = self.uni.borrow().type_family_rules(identity).cloned() else { return true };
+        if set.returns_idx {
+            return true;
+        }
+        if !set.closed {
+            return false;
+        }
+        visiting.push(identity.to_string());
+        let fixed = set.rules.iter().all(|rule| match &rule.rhs {
+            crate::types::TypeFamilyRhs::Idx(_) => true,
+            crate::types::TypeFamilyRhs::Type(Ty::Adt(n, _)) if self.uni.is_type_family(n) => {
+                self.family_layout_fixed_in(n, visiting)
+            }
+            crate::types::TypeFamilyRhs::Type(rhs) => {
+                crate::repr::repr_of(rhs, &rule.pat_vars, self, &mut |_| {}) == Class::Obj
+            }
+        });
+        visiting.pop();
+        fixed
+    }
+
+    /// An application in `ty` of a type family whose layout is not fixed
+    /// ([`Checker::family_layout_fixed`]) that one of `tparams` leaves
+    /// unreduced: code over `tparams` cannot know how a value of it is laid
+    /// out or counted.
+    pub(crate) fn unfixed_family_in(&self, ty: &Ty, tparams: &[String]) -> Option<Ty> {
+        #[crate::grows_stack]
+        fn find(ck: &Checker, t: &Ty, tparams: &[String]) -> Option<Ty> {
+            if let Ty::Adt(n, _) = t {
+                if ck.uni.is_type_family(n)
+                    && tparams.iter().any(|p| t.mentions_param(p))
+                    && !ck.family_layout_fixed(n)
+                {
+                    return Some(t.clone());
+                }
+            }
+            let mut found = None;
+            t.visit_shallow(&mut |s| {
+                if found.is_none() {
+                    found = find(ck, s, tparams);
+                }
+            });
+            found
+        }
+        if tparams.is_empty() || !self.uni.has_type_families() {
+            return None;
+        }
+        find(self, &self.uni.zonk(ty), tparams)
+    }
+
+    /// Why a generic definition's code needs the layout of a type family
+    /// application its type parameters `tparams` leave unreduced, if it
+    /// does: a value of such a type among its binders or the types its code
+    /// carries, a constructor with such a field at those parameters, or a
+    /// use of a definition in `dependents` at types that mention them. The
+    /// reason names the field read when there is one.
+    pub(crate) fn family_layout_dependence(
+        &self,
+        bodies: &[&ECore],
+        locals: &[LocalId],
+        tparams: &[String],
+        dependents: &HashMap<GlobalId, String>,
+    ) -> Option<String> {
+        if tparams.is_empty() || !self.uni.has_type_families() {
+            return None;
+        }
+        // A type as its source spells it: without the checker's skolem
+        // numbering (`ctx#838`).
+        let show = |t: &Ty| {
+            let text = t.to_string();
+            let mut out = String::with_capacity(text.len());
+            let mut chars = text.chars().peekable();
+            while let Some(c) = chars.next() {
+                if c == '#' && chars.peek().is_some_and(char::is_ascii_digit) {
+                    while chars.peek().is_some_and(char::is_ascii_digit) {
+                        chars.next();
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        };
+        let family = |app: &Ty| match app {
+            Ty::Adt(n, _) => n.rsplit('.').next().unwrap_or(n.as_str()).to_string(),
+            _ => String::new(),
+        };
+        let mentions = |t: &Ty| {
+            let z = self.uni.zonk(t);
+            tparams.iter().any(|p| z.mentions_param(p))
+        };
+        let mut reason: Option<String> = None;
+        for body in bodies {
+            ecore_walk(body, &mut |seen| {
+                if reason.is_some() {
+                    return;
+                }
+                match seen {
+                    ESeen::Node(ECore::Proj(d, field, t, _)) => {
+                        let Some(app) = self.unfixed_family_in(t, tparams) else { return };
+                        let record = match &**d {
+                            ECore::Var(l) => self.local_tys.get(l).map(|t| self.uni.zonk(t)),
+                            _ => None,
+                        };
+                        let name = record.as_ref().and_then(|r| match r {
+                            Ty::Adt(n, _) => self.known_type(n).and_then(|k| {
+                                let fields = k.fields.as_ref()?;
+                                fields
+                                    .iter()
+                                    .zip(k.field_erased.iter().chain(std::iter::repeat(&false)))
+                                    .filter(|(_, erased)| !**erased)
+                                    .nth(field.slot)
+                                    .map(|(f, _)| f.clone())
+                            }),
+                            _ => None,
+                        });
+                        reason = Some(match (name, record) {
+                            (Some(name), Some(record)) => format!(
+                                "reads field `{name}` of `{}`, whose type `{}` is an application of the type family `{}` that its type parameters leave unreduced",
+                                show(&record),
+                                show(&app),
+                                family(&app)
+                            ),
+                            _ => format!(
+                                "reads a field of type `{}`, an application of the type family `{}` that its type parameters leave unreduced",
+                                show(&app),
+                                family(&app)
+                            ),
+                        });
+                    }
+                    ESeen::Node(ECore::Ctor(g, tys)) if tys.iter().any(&mentions) => {
+                        let Some((params, slots)) = self.ctor_family_slots(g) else { return };
+                        if params.len() != tys.len() {
+                            return;
+                        }
+                        let map: HashMap<String, Ty> = params.into_iter().zip(tys.iter().cloned()).collect();
+                        for slot in &slots {
+                            if let Some(app) = self.unfixed_family_in(&Checker::subst_ty(slot, &map), tparams) {
+                                let ctor = g.as_str().rsplit('.').next().unwrap_or(g.as_str());
+                                reason = Some(format!(
+                                    "builds `{ctor}` with a field of type `{}`, an application of the type family `{}` that its type parameters leave unreduced",
+                                    show(&app),
+                                    family(&app)
+                                ));
+                                return;
+                            }
+                        }
+                    }
+                    ESeen::Node(ECore::Global(g, tys)) if dependents.contains_key(g) && tys.iter().any(&mentions) => {
+                        reason = Some(format!(
+                            "uses `{}` at types its own type parameters leave open, and `{}` {}",
+                            g.symbol(),
+                            g.symbol(),
+                            dependents[g]
+                        ));
+                    }
+                    // A dictionary of a dependent instance at types left
+                    // open: only a copy of this code that closes them can
+                    // build the instance's specialized dictionary.
+                    ESeen::Node(ECore::InstDict(i, _, tys, _))
+                        if tys.iter().any(&mentions) && self.family_layout_instances.contains_key(i) =>
+                    {
+                        reason = Some(format!(
+                            "uses instance `{}` at types its own type parameters leave open, and the instance's {}",
+                            i.symbol(),
+                            self.family_layout_instances[i]
+                        ));
+                    }
+                    ESeen::Type(t) => {
+                        if let Some(app) = self.unfixed_family_in(t, tparams) {
+                            reason = Some(format!(
+                                "has a value of type `{}`, an application of the type family `{}` that its type parameters leave unreduced",
+                                show(&app),
+                                family(&app)
+                            ));
+                        }
+                    }
+                    ESeen::Node(_) => {}
+                }
+            });
+        }
+        if reason.is_none() {
+            for l in locals {
+                if let Some(app) = self.local_tys.get(l).and_then(|t| self.unfixed_family_in(t, tparams)) {
+                    reason = Some(format!(
+                        "has a value of type `{}`, an application of the type family `{}` that its type parameters leave unreduced",
+                        show(&app),
+                        family(&app)
+                    ));
+                    break;
+                }
+            }
+        }
+        reason
+    }
+
+    /// Refuse code that runs a definition of `family_layout_defs` in its
+    /// generic form: that code lays out and counts a value of an unreduced
+    /// family application as a counted block, which is wrong at an
+    /// instantiation reducing it to a raw word (or any other layout). A
+    /// use from another such definition is that definition's own generic
+    /// code, refused where it is used in turn. Uses at closed types, and
+    /// dictionaries of dependent instances built at closed types, were
+    /// rewritten to specialized copies; what is left uses the generic form
+    /// at types no copy can close.
+    pub(crate) fn refuse_family_layout_uses(&self) -> Result<()> {
+        if self.family_layout_defs.is_empty() {
+            return Ok(());
+        }
+        let instance_methods: HashMap<&str, &InstanceDef> =
+            self.instance_defs.iter().map(|i| (i.id.as_str(), i)).collect();
+        let used = |g: &GlobalId| -> Option<(&GlobalId, &String)> {
+            if let Some(hit) = self.family_layout_defs.get_key_value(g) {
+                return Some(hit);
+            }
+            let inst = instance_methods.get(g.as_str().strip_suffix("#self").unwrap_or(&g.symbol()))?;
+            inst.methods.iter().find_map(|m| self.family_layout_defs.get_key_value(m))
+        };
+        #[crate::grows_stack]
+        fn find<'c>(e: &'c Core, used: &dyn Fn(&GlobalId) -> Option<(&'c GlobalId, &'c String)>) -> Option<(&'c GlobalId, &'c String)> {
+            match e {
+                Core::Global(g, _) | Core::Lam { fn_id: g, .. } | Core::InstDict(g, _, _) => {
+                    if let Some(hit) = used(g) {
+                        return Some(hit);
+                    }
+                }
+                // The callee is not one of the child slots.
+                Core::App(callee, _) => {
+                    if let Some(hit) = find(callee, used) {
+                        return Some(hit);
+                    }
+                }
+                _ => {}
+            }
+            crate::core::child_slots_imm(e).into_iter().find_map(|c| find(c, used))
+        }
+        for f in &self.fns {
+            if self.family_layout_defs.contains_key(&f.id) {
+                continue;
+            }
+            if let Some((g, reason)) = find(&f.body, &used) {
+                return Err(Error::plain(format!(
+                    "E-FAMILY-LAYOUT: `{}` runs the generic form of `{}` (directly or through an instance dictionary), at types that leave the family's index open where no specialization can close them (a rank-n argument's or an existential's own type parameter, or an instance checked after its user in the same module), and `{}` {reason}; its generic code cannot know how such a value is laid out or counted. Make the index concrete at this use: annotate the value with a concrete instantiation, or move the use into a definition generic over the index, whose copies are specialized at each caller's types",
+                    f.id.symbol(), g.symbol(), g.symbol()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The field types of a constructor's data type that are type family
+    /// applications the declaration cannot reduce, with the constructor's
+    /// type parameters they are written over. Such a field's class depends
+    /// on the instantiation and not only on the classes of the type
+    /// arguments: `Col ctx (ColSpec NotNull w I32)` is a raw `I32` at
+    /// `ResultCtx` and a counted `Expr` at `ExprCtx s`, and both contexts
+    /// are `Obj`. Each such type gets a class slot after the type
+    /// parameters' in the constructor unit's class vector, filled at every
+    /// construction from the reduced instantiated type, so the block's
+    /// layout agrees with what projections and patterns read. The slots
+    /// are the whole data type's, so sibling constructors share one class
+    /// vector. `None` when there are none, or for a constructor with a
+    /// layout of its own (unboxed, niche, unpacked, value record).
+    pub(crate) fn ctor_family_slots(&self, g: &GlobalId) -> Option<(Vec<String>, Vec<Ty>)> {
+        if !self.uni.has_type_families() || self.has_constructor_body(g) || self.poly_niche_ctors.contains_key(g) {
+            return None;
+        }
+        let (module, cname) = g.parts()?;
+        let v = self.qualified.get(&(module.to_string(), cname.to_string()))?;
+        let mut result = &v.scheme.ty;
+        while let Ty::Fun(_, _, _, cod) | Ty::Pi { cod, .. } = result {
+            result = cod;
+        }
+        let Ty::Adt(name, _) = result else { return None };
+        let t = self.known_type(name.as_str())?;
+        if self.is_value_record(&t.module, &t.name) {
+            return None;
+        }
+        let mut slots: Vec<Ty> = Vec::new();
+        for (sibling, _) in &t.ctors {
+            let s = self.ctor_of_type(t, sibling).ok()?;
+            if s.scheme.params != v.scheme.params {
+                return None;
+            }
+            let ValueKind::Ctor { field_tys, field_erased, .. } = &s.kind else { return None };
+            for (ty, erased) in field_tys.iter().zip(field_erased) {
+                if *erased {
+                    continue;
+                }
+                let z = self.uni.zonk(ty);
+                if matches!(&z, Ty::Adt(n, _) if self.uni.is_type_family(n)) && !slots.contains(&z) {
+                    slots.push(z);
+                }
+            }
+        }
+        (!slots.is_empty()).then(|| (v.scheme.params.clone(), slots))
     }
 
     pub(crate) fn niche_plan(&self, kind: &TypeKind) -> Option<&NichePlan> {
@@ -11157,6 +18114,7 @@ impl Checker {
     /// True when `ty` is a closed, uniform, non-opaque `data` enum whose every
     /// constructor has runtime arity 0 (every inhabitant is an immortal static
     /// block, so dup/drop are no-ops).
+    #[crate::grows_stack]
     pub(crate) fn is_immortal_enum_ty(&self, ty: &Ty) -> bool {
         let ty = self.uni.zonk(ty);
         match ty {
@@ -11194,6 +18152,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn known_type(&self, identity: &str) -> Option<&TypeKind> {
         // Dictionary families use the declaring signature's identity, just as
         // ordinary nominal types use their defining owner below. A local data
@@ -11221,9 +18180,8 @@ impl Checker {
     }
 
     /// Structural `Kernel` evidence for callback forwarding into reusable
-    /// parallel/device functions: accepts function types whose effect row is
-    /// parallel-safe (`{}` or `{Diverge}`) and whose parameter/result types
-    /// carry no `Mut` borrow or `Lazy` memo cell.
+    /// parallel/device functions: accepts pure function or thunk types whose
+    /// parameter/result types carry no `Mut` borrow or `Lazy` memo cell.
     pub(crate) fn kernel_structural<B>(
         &self,
         ty: &Ty,
@@ -11237,7 +18195,7 @@ impl Checker {
         }
         match ty {
             Ty::Fun(dom, _, row, cod) => {
-                if let Some(bad) = row.labels.iter().find(|l| l.head.as_str() != "Diverge") {
+                if let Some(bad) = row.labels.first() {
                     return Err(format!(
                         "effect `{bad}` in `{ty}` prevents Kernel / parallel execution"
                     ));
@@ -11262,9 +18220,253 @@ impl Checker {
                 }
                 Ok(())
             }
+            Ty::Thunk { eff, inner } => {
+                if let Some(bad) = eff.labels.first() {
+                    return Err(format!(
+                        "effect `{bad}` in `{ty}` prevents Kernel / parallel execution"
+                    ));
+                }
+                if !matches!(eff.tail, RowTail::Closed) {
+                    return Err(format!(
+                        "open effect row in `{ty}` prevents Kernel / parallel execution"
+                    ));
+                }
+                if crate::types::mentions_memo(inner) {
+                    return Err(format!(
+                        "`Lazy` memo cell in `{ty}` prevents Kernel / parallel execution"
+                    ));
+                }
+                let mut borrows = Vec::new();
+                borrow_regions(inner, &mut borrows);
+                if borrows.iter().any(|(_, is_mut)| *is_mut) {
+                    return Err(format!(
+                        "exclusive `Mut` borrow in `{ty}` prevents Kernel / parallel execution"
+                    ));
+                }
+                Ok(())
+            }
             _ => Err(format!(
-                "Kernel evidence requires a function type (a -> b), got `{ty}`"
+                "Kernel evidence requires a function or computation type (a -> b or [E] a), got `{ty}`"
             )),
+        }
+    }
+
+    fn scope_has_row_property<B>(
+        &self,
+        prop: &str,
+        row: &EffRow,
+        scope: &[(B, ClassApp)],
+    ) -> bool {
+        let allows = |class: &str| match prop {
+            "Direct" => matches!(class, "Direct" | "Concurrent" | "ParSafe"),
+            "Concurrent" => matches!(class, "Concurrent" | "ParSafe"),
+            "ParSafe" => class == "ParSafe",
+            _ => false,
+        };
+        scope.iter().any(|(_, c)| {
+            allows(c.class.as_str())
+                && match c.args.first() {
+                    Some(Ty::Row(r)) => {
+                        let rz = self.uni.zonk_row(r);
+                        rz == *row
+                            || (rz.labels.is_empty() && row.labels.is_empty() && rz.tail == row.tail)
+                    }
+                    _ => false,
+                }
+        })
+    }
+
+    fn effect_short_head(head: &str) -> &str {
+        head.rsplit(['/', '.']).next().unwrap_or(head)
+    }
+
+    fn label_is_aborting_or_multishot(&self, head: &str) -> bool {
+        let short = Self::effect_short_head(head);
+        if matches!(
+            short,
+            "Fail" | "Throw" | "Abort" | "Yield" | "Stream" | "Nondet" | "Amb" | "Choose"
+                | "Cont" | "Shift" | "Reset"
+        ) || short.starts_with("Throw")
+            || short.starts_with("Abort")
+        {
+            return true;
+        }
+        if let Some(info) = self.effects.get(head).or_else(|| self.effects.get(short)) {
+            if !info.is_direct {
+                return true;
+            }
+            if info.op_multishot.iter().any(|m| *m) {
+                return true;
+            }
+            // An operation quantifying its own fresh polymorphic return type `forall a. ... -> [E] a`
+            // is an aborting control operation (e.g. `throw: err -> [Throw err] a`).
+            for (_, op_scheme) in &info.ops {
+                let mut ret = &op_scheme.ty;
+                while let Ty::Fun(_, _, _, cod) | Ty::Pi { cod, .. } = ret {
+                    ret = cod;
+                }
+                let inner = match ret {
+                    Ty::Thunk { inner, .. } => inner.as_ref(),
+                    other => other,
+                };
+                if let Ty::Param(p) = inner {
+                    if op_scheme.params.iter().any(|qp| qp == p.as_str())
+                        && info.type_param.as_deref() != Some(p.as_str())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Structural `Direct e` solver: every effect label in `e` is tail-resumptive
+    /// (no abort/throw/yield/async/multishot continuation capture).
+    pub(crate) fn direct_row_structural<B>(
+        &self,
+        ty: &Ty,
+        scope: &[(B, ClassApp)],
+    ) -> std::result::Result<(), String> {
+        let row = match ty {
+            Ty::Row(r) => self.uni.zonk_row(r),
+            other => return Err(format!("`Direct` requires an effect row, got `{other}`")),
+        };
+        if self.scope_has_row_property("Direct", &row, scope) {
+            return Ok(());
+        }
+        for l in &row.labels {
+            if self.label_is_aborting_or_multishot(l.head.as_str()) {
+                return Err(format!(
+                    "effect `{l}` is not `Direct`: aborting, suspending, or multishot effects cannot cross direct-style boundaries"
+                ));
+            }
+        }
+        match &row.tail {
+            RowTail::Join(parts) => parts.iter().try_for_each(|part|
+                self.direct_row_structural(&Ty::Row(EffRow { labels: vec![], tail: part.clone() }), scope)),
+            RowTail::Closed => Ok(()),
+            RowTail::Meta(_) => Err(format!("unresolved effect row `{row}` for `Direct`")),
+            RowTail::Rigid(tail_name) => {
+                let tail_only = EffRow { labels: Vec::new(), tail: RowTail::Rigid(tail_name.clone()) };
+                if self.scope_has_row_property("Direct", &tail_only, scope) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "effect row `{row}` is not known to be `Direct`; add a `Direct {tail_name} =>` constraint"
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Structural `Concurrent e` solver: implies `Direct e`, plus thread-safe
+    /// handler evidence (`Share` payloads; rejects `Mut`, `State`, `Writer`,
+    /// `Blocking`, `ThreadAffine`, `Global`, `Foreign`).
+    pub(crate) fn concurrent_row_structural<B>(
+        &self,
+        ty: &Ty,
+        scope: &[(B, ClassApp)],
+    ) -> std::result::Result<(), String> {
+        let row = match ty {
+            Ty::Row(r) => self.uni.zonk_row(r),
+            other => return Err(format!("`Concurrent` requires an effect row, got `{other}`")),
+        };
+        if self.scope_has_row_property("Concurrent", &row, scope) {
+            return Ok(());
+        }
+        for l in &row.labels {
+            let short = Self::effect_short_head(l.head.as_str());
+            if self.label_is_aborting_or_multishot(l.head.as_str()) {
+                return Err(format!(
+                    "effect `{l}` is not `Concurrent`: aborting, suspending, or multishot effects cannot cross fiber/thread boundaries"
+                ));
+            }
+            if matches!(
+                short,
+                "Mut" | "ThreadAffine" | "Global" | "Foreign" | "Blocking" | "State" | "Writer"
+            ) || short.starts_with("State")
+                || short.starts_with("Mut")
+            {
+                return Err(format!(
+                    "effect `{l}` is not `Concurrent`: thread-affine, unsynchronized state, or raw blocking cannot cross concurrent fibers"
+                ));
+            }
+            if let Some(ty_arg) = &l.ty_arg {
+                let ty_arg_z = self.uni.zonk(ty_arg);
+                if !self.share_structural(&ty_arg_z, scope, &mut Vec::new()) {
+                    return Err(format!(
+                        "effect `{l}` carries non-`Share` payload `{ty_arg_z}` and is not `Concurrent`"
+                    ));
+                }
+            }
+        }
+        match &row.tail {
+            RowTail::Join(parts) => parts.iter().try_for_each(|part|
+                self.concurrent_row_structural(&Ty::Row(EffRow { labels: vec![], tail: part.clone() }), scope)),
+            RowTail::Closed => Ok(()),
+            RowTail::Meta(_) => Err(format!("unresolved effect row `{row}` for `Concurrent`")),
+            RowTail::Rigid(tail_name) => {
+                let tail_only = EffRow { labels: Vec::new(), tail: RowTail::Rigid(tail_name.clone()) };
+                if self.scope_has_row_property("Concurrent", &tail_only, scope) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "effect row `{row}` is not known to be `Concurrent`; add a `Concurrent {tail_name} =>` constraint"
+                    ))
+                }
+            }
+        }
+    }
+
+    /// Structural `ParSafe e` solver: implies `Concurrent e`, plus order-independent
+    /// deterministic execution (`[]`, read-only `Share` environments such as
+    /// `Ask`/`Read`/`Reader`; rejects observable `IO`, `Fs`, `Net`, `Clock`,
+    /// `MVar`, `Channel`, `STM`, `Cancel`, `Blocking`, etc.).
+    pub(crate) fn par_safe_row_structural<B>(
+        &self,
+        ty: &Ty,
+        scope: &[(B, ClassApp)],
+    ) -> std::result::Result<(), String> {
+        let row = match ty {
+            Ty::Row(r) => self.uni.zonk_row(r),
+            other => return Err(format!("`ParSafe` requires an effect row, got `{other}`")),
+        };
+        if self.scope_has_row_property("ParSafe", &row, scope) {
+            return Ok(());
+        }
+        for l in &row.labels {
+            let short = Self::effect_short_head(l.head.as_str());
+            let is_readonly_env = matches!(short, "Ask" | "Read" | "Reader");
+            if !is_readonly_env {
+                return Err(format!(
+                    "effect `{l}` is not `ParSafe`: order-dependent I/O, mutable/shared state, or non-deterministic effects are forbidden in pure parallel combinators"
+                ));
+            }
+            if let Some(ty_arg) = &l.ty_arg {
+                let ty_arg_z = self.uni.zonk(ty_arg);
+                if !self.share_structural(&ty_arg_z, scope, &mut Vec::new()) {
+                    return Err(format!(
+                        "effect `{l}` carries non-`Share` environment `{ty_arg_z}` and is not `ParSafe`"
+                    ));
+                }
+            }
+        }
+        match &row.tail {
+            RowTail::Join(parts) => parts.iter().try_for_each(|part|
+                self.par_safe_row_structural(&Ty::Row(EffRow { labels: vec![], tail: part.clone() }), scope)),
+            RowTail::Closed => Ok(()),
+            RowTail::Meta(_) => Err(format!("unresolved effect row `{row}` for `ParSafe`")),
+            RowTail::Rigid(tail_name) => {
+                let tail_only = EffRow { labels: Vec::new(), tail: RowTail::Rigid(tail_name.clone()) };
+                if self.scope_has_row_property("ParSafe", &tail_only, scope) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "effect row `{row}` is not known to be `ParSafe`; add a `ParSafe {tail_name} =>` constraint"
+                    ))
+                }
+            }
         }
     }
 
@@ -11274,6 +18476,7 @@ impl Checker {
     /// closures, and builtin single-slot scalars/pointers; rejects unboxed
     /// value aggregates (`#[repr(value)]` records and `FixedArray n a`)
     /// target-independently so accidental heap boxing cannot happen silently.
+    #[crate::grows_stack]
     pub(crate) fn boxed_structural<B>(
         &self,
         ty: &Ty,
@@ -11307,26 +18510,56 @@ impl Checker {
                 "unboxed `#[repr(value)]` type `{ty}` does not satisfy `Boxed`; wrap it explicitly in `Box`"
             )),
             Ty::Param(p) => Err(format!(
-                "type parameter `{p}` is not known to satisfy `Boxed`; add a `using (b :: Boxed {p})` constraint or wrap in `Box`"
+                "type parameter `{p}` is not known to satisfy `Boxed`; add a `Boxed {p} =>` constraint or wrap in `Box`"
             )),
             _ => Ok(()),
         }
     }
 
     fn signature_at(&self, owner: &str, name: &str) -> Option<SigInfo> {
-        if owner == "<builtin>" && matches!(name, "Copy" | "Share" | "Kernel" | "Boxed" | "Io") {
-            let (name, parameter) = if name == "Io" {
-                ("Io", "r")
-            } else if name == "Kernel" {
-                ("Kernel", "a")
-            } else if name == "Boxed" {
-                ("Boxed", "a")
-            } else {
-                ("Copy", "a")
+        // `HasField "f" r a`: record `r` has field `f` of type `a`. The
+        // compiler solves it for every record with the field; a function
+        // that projects a field of a type parameter takes it as a
+        // constraint, its dictionary the field's getter.
+        if owner == "<builtin>" && name == "HasField" {
+            return Some(SigInfo {
+                module: "<builtin>".into(),
+                name: name.into(),
+                params: vec!["f".into(), "r".into(), "a".into()],
+                param_kinds: vec![
+                    ParamKind::Data(Ty::Adt(crate::known::STRING.into(), Vec::new())),
+                    ParamKind::Type,
+                    ParamKind::Type,
+                ],
+                methods: Vec::new(),
+                defaults: Vec::new(),
+                laws: Vec::new(),
+            });
+        }
+        if owner == "<builtin>"
+            && matches!(
+                name,
+                "Copy" | "Share" | "Kernel" | "Boxed" | "Runtime" | "Direct" | "Concurrent" | "ParSafe"
+                    // `Nonempty a` is the inhabitedness obligation
+                    // `#[diverges]` requires of its return type (surface
+                    // syntax v2 section 7.7).
+                    | "Nonempty"
+            )
+        {
+            let (name, parameter, param_kind) = match name {
+                "Nonempty" => ("Nonempty", "a", ParamKind::Type),
+                "Runtime" => ("Runtime", "r", ParamKind::Type),
+                "Kernel" => ("Kernel", "a", ParamKind::Type),
+                "Boxed" => ("Boxed", "a", ParamKind::Type),
+                "Direct" => ("Direct", "e", ParamKind::Row),
+                "Concurrent" => ("Concurrent", "e", ParamKind::Row),
+                "ParSafe" => ("ParSafe", "e", ParamKind::Row),
+                "Share" => ("Share", "a", ParamKind::Type),
+                _ => ("Copy", "a", ParamKind::Type),
             };
             return Some(SigInfo {
                 module: "<builtin>".into(), name: name.into(),
-                params: vec![parameter.into()], param_kinds: vec![ParamKind::Type],
+                params: vec![parameter.into()], param_kinds: vec![param_kind],
                 methods: Vec::new(), defaults: Vec::new(), laws: Vec::new(),
             });
         }
@@ -11353,7 +18586,7 @@ impl Checker {
             }
             scope.candidates(ast::RefKind::Type).iter()
                 .find_map(|binding| self.signature_at(binding.module(), binding.name()))
-                .ok_or_else(|| Error::at(path.span(), format!("unknown signature {} (not bound in captured source scope {})", path.parts().join("."), scope.origin())))?
+                .ok_or_else(|| Error::at(path.span(), format!("unknown signature {} (not bound in captured source scope {})", path.parts().join("/"), scope.origin())))?
         } else {
             self.lookup_source_sig(path)?
         };
@@ -11367,14 +18600,15 @@ impl Checker {
         let parts = path.parts();
         match parts.as_slice() {
             [name] => {
-                // `Copy` (the design's `Share` class) is compiler-known
-                // with structural instances: immutable values that may be
-                // duplicated and dropped freely (primitive types
-                // specification, section 3; ownership and usage design,
-                // section 3). It is not user-extensible. `Io` is the
-                // runtime capability head (decision D21): its instances
-                // are runtime objects supplied lexically, never declared.
-                if matches!(*name, "Copy" | "Share" | "Kernel" | "Boxed" | "Io" | "Represent") {
+                // `Copy` (`Share`) is compiler-known with structural instances.
+                // `Runtime` is the pure capability head for runtime handles (`Runtime r`).
+                // `Direct`, `Concurrent`, `ParSafe` are compiler-checked row properties.
+                if matches!(
+                    *name,
+                    "Copy" | "Share" | "Kernel" | "Boxed" | "Runtime" | "Direct" | "Concurrent"
+                        | "ParSafe" | "Represent" | "Is" | "Compose" | "Each" | "Ix"
+                        | "Nonempty" | "HasField"
+                ) {
                     return Ok(self.signature_at("<builtin>", name).unwrap());
                 }
                 self.scope_candidates(name)
@@ -11387,7 +18621,7 @@ impl Checker {
             // identity (`Effect.Sequencing.DirectSequencing`), and a
             // constraint path keeps every dot as a segment.
             [qualifier @ .., name] => {
-                let m = qualifier.join(".");
+                let m = qualifier.join("/");
                 for (dm, dn) in self.scope_qual_candidates(&m, name) {
                     if let Some(s) = self
                         .sigs
@@ -11405,7 +18639,7 @@ impl Checker {
                     .get(&(m.clone(), name.to_string()))
                     .cloned()
                     .ok_or_else(|| Error::plain(crate::diagnostic!(
-                        "unknown signature {}.{}",
+                        "unknown signature {}/{}",
                         crate::spelling::Nominal(&m),
                         name
                     )))
@@ -11447,12 +18681,51 @@ impl Checker {
     }
 
 
+    fn check_symbol_not_hidden(
+        &self,
+        def_module: &str,
+        name: &str,
+        kind_label: &str,
+        span: ast::Span,
+    ) -> Result<()> {
+        if let Some(hidden) =
+            self.meta_state
+                .is_symbol_hidden_resolved(&self.current_module, def_module, name)
+        {
+            return Err(Error::at(
+                span,
+                format!(
+                    "E-META-HIDDEN-SYMBOL: {kind_label} `{name}` is hidden in `{}`: {} ({})",
+                    self.current_module, hidden.reason, hidden.trace_summary
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A symbol `quoteRef` turned into code is visible where the code lands
+    /// as an import would make it: declared in this module, or on its own
+    /// module's export surface.
+    fn check_symbol_reference_visible(&self, module: &str, name: &str, span: ast::Span) -> Result<()> {
+        if module == self.current_module
+            || self.surface_def(module, name).is_some_and(|d| d.module == module && d.name == name)
+        {
+            return Ok(());
+        }
+        Err(Error::at(span, format!(
+            "generated code refers to `'{module}/{name}`, which is not exported from `{module}` and so is not visible in `{}`",
+            self.current_module
+        )))
+    }
+
     fn resolve_var(&self, p: &ast::VarPath, span: ast::Span) -> Result<ValueInfo> {
         if let Some(binding) = p.name.declaration_binding() {
             let key = self.declaration_bindings.get(&(binding.clone(), ast::RefKind::Value))
                 .ok_or_else(|| Error::at(span, "owned syntax value is not bound by this declaration group"))?;
-            return self.qualified.get(key).cloned()
-                .ok_or_else(|| Error::at(span, "owned syntax value is not available"));
+            let value = self.qualified.get(key).cloned()
+                .ok_or_else(|| Error::at(span, "owned syntax value is not available"))?;
+            self.check_symbol_not_hidden(&value.module, &value.name, "symbol", span)?;
+            return Ok(value);
         }
         if p.name.local_binding().is_some() {
             return Err(Error::at(span, format!("captured local `{}` is not in scope", p.name.text)));
@@ -11461,28 +18734,48 @@ impl Checker {
             if binding.kind() != ast::RefKind::Value {
                 return Err(Error::at(span, "a resolved type is not a value name"));
             }
-            return self.qualified.get(&(binding.module().into(), binding.name().into())).cloned()
-                .ok_or_else(|| Error::at(span, "resolved syntax value is no longer available"));
+            let value = self.qualified.get(&(binding.module().into(), binding.name().into())).cloned()
+                .ok_or_else(|| Error::at(span, "resolved syntax value is no longer available"))?;
+            self.check_symbol_not_hidden(&value.module, &value.name, "symbol", span)?;
+            if p.name.is_symbol_reference() { self.check_symbol_reference_visible(&value.module, &value.name, span)?; }
+            return Ok(value);
         }
         if let Some(scope) = p.name.scoped_reference() {
             let value = self.scoped_values(scope).into_iter().next().ok_or_else(|| Error::at(span,
                 format!("unknown name {} (not bound in captured source scope {})",
-                    p.quals.iter().map(|q| q.text.as_str()).chain(std::iter::once(p.name.text.as_str())).collect::<Vec<_>>().join("."), scope.origin())))?;
+                    p.quals.iter().map(|q| q.text.as_str()).chain(std::iter::once(p.name.text.as_str())).collect::<Vec<_>>().join("/"), scope.origin())))?;
+            self.check_symbol_not_hidden(&value.module, &value.name, "symbol", span)?;
             if self.record_quote_bindings { p.name.record_binding(ast::RefKind::Value, &value.module, &value.name); }
             return Ok(value);
         }
         // The registered name is the unit's real name: a qualified
-        // spelling (`U32.wrappingAdd`) is an alias over it, and code
-        // generation ids derive from the registered pair.
-        let value = match p.quals.as_slice() {
-            [] => self.lookup_value(None, &p.name.text).map_err(|e| Error::at(span, e.message)),
-            [q] => self
-                .lookup_value(Some(&q.text), &p.name.text)
-                .map_err(|e| Error::at(span, e.message)),
-            _ => {
-                Err(Error::at(span, "qualified names deeper than Module.name are not supported"))
-            }
+        // spelling (`data/list/map` or `U32/wrapping-add`) is an alias over it,
+        // and code generation ids derive from the registered pair.
+        let value = if p.quals.is_empty() {
+            self.lookup_value(None, &p.name.text)
+                .map_err(|e| Error::at(span, e.message))
+        } else {
+            let q = p
+                .quals
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>()
+                .join("/");
+            self.lookup_value(Some(&q), &p.name.text)
+                .map_err(|e| Error::at(span, e.message))
         }?;
+        if let Some(hidden) =
+            self.meta_state
+                .is_symbol_hidden_resolved(&self.current_module, &value.module, &value.name)
+        {
+            return Err(Error::at(
+                span,
+                format!(
+                    "E-META-HIDDEN-SYMBOL: symbol `{}` is hidden in `{}`: {} ({})",
+                    p.name.text, self.current_module, hidden.reason, hidden.trace_summary
+                ),
+            ));
+        }
         if self.record_quote_bindings {
             p.name.record_binding(ast::RefKind::Value, &value.module, &value.name);
         }
@@ -11493,19 +18786,28 @@ impl Checker {
         if let Some(binding) = p.segments.last().and_then(|name| name.declaration_binding()) {
             let key = self.declaration_bindings.get(&(binding.clone(), ast::RefKind::Value))
                 .ok_or_else(|| Error::at(span, "owned syntax constructor is not bound by this declaration group"))?;
-            return self.qualified.get(key).cloned()
-                .ok_or_else(|| Error::at(span, "owned syntax constructor is not available"));
+            let value = self.qualified.get(key).cloned()
+                .ok_or_else(|| Error::at(span, "owned syntax constructor is not available"))?;
+            self.check_symbol_not_hidden(&value.module, &value.name, "constructor", span)?;
+            return Ok(value);
         }
         if let Some(binding) = p.segments.last().and_then(|n| n.resolved_binding()) {
             if binding.kind() != ast::RefKind::Value {
                 return Err(Error::at(span, "a resolved type is not a constructor name"));
             }
-            return self.qualified.get(&(binding.module().into(), binding.name().into())).cloned()
-                .ok_or_else(|| Error::at(span, "resolved syntax constructor is no longer available"));
+            let value = self.qualified.get(&(binding.module().into(), binding.name().into())).cloned()
+                .ok_or_else(|| Error::at(span, "resolved syntax constructor is no longer available"))?;
+            self.check_symbol_not_hidden(&value.module, &value.name, "constructor", span)?;
+            if p.segments.last().is_some_and(|n| n.is_symbol_reference()) {
+                self.check_symbol_reference_visible(&value.module, &value.name, span)?;
+            }
+            return Ok(value);
         }
         if let Some(scope) = p.segments.last().and_then(|name| name.scoped_reference()) {
-            return self.scoped_values(scope).into_iter().next().ok_or_else(|| Error::at(span,
-                format!("unknown constructor {} (not bound in captured source scope {})", p.parts().join("."), scope.origin())));
+            let value = self.scoped_values(scope).into_iter().next().ok_or_else(|| Error::at(span,
+                format!("unknown constructor {} (not bound in captured source scope {})", p.parts().join("/"), scope.origin())))?;
+            self.check_symbol_not_hidden(&value.module, &value.name, "constructor", span)?;
+            return Ok(value);
         }
         let parts = p.parts();
         let (module, name) = match parts.as_slice() {
@@ -11513,77 +18815,58 @@ impl Checker {
                 let v = self.lookup_value(None, name)?;
                 (v.module.clone(), v.name.clone())
             }
-            [q, name] => {
-                // Module-qualified (through the import scope, surface
-                // grammar local amendments section 11), or
-                // type-qualified as in `Option.None`.
+            [quals @ .., name] if !quals.is_empty() => {
+                let q = quals.join("/");
+                // Module-qualified (through the import scope) or
+                // type-qualified as in `Option/None` / `data/core/Option/None`.
                 let scoped = self
-                    .scope_qual_candidates(q, name)
+                    .scope_qual_candidates(&q, name)
                     .into_iter()
                     .find(|(dm, dn)| self.qualified.contains_key(&(dm.clone(), dn.clone())));
                 if let Some(pair) = scoped {
                     pair
-                } else if !self.module_names.contains(*q)
+                } else if !self.module_names.contains(&q)
                     && self
                         .qualified
-                        .contains_key(&(q.to_string(), name.to_string()))
+                        .contains_key(&(q.clone(), name.to_string()))
                 {
-                    (q.to_string(), name.to_string())
-                } else if let Ok(t) = self.lookup_type(&[q, name]) {
+                    (q, name.to_string())
+                } else if let Ok(t) = self.lookup_type(quals) {
                     if t.ctors.iter().any(|(c, _)| c == name) {
                         (t.module, name.to_string())
                     } else {
                         return Err(Error::at(span, format!("type {q} has no constructor {name}")));
                     }
                 } else {
-                    return Err(Error::at(span, format!("unknown constructor {q}.{name}")));
+                    return Err(Error::at(span, format!("unknown constructor {q}/{name}")));
                 }
             }
-            _ => return Err(Error::at(span, "constructor paths deeper than two segments are not supported")),
+            _ => return Err(Error::at(span, "an empty constructor path names no constructor")),
         };
+        if let Some(hidden) =
+            self.meta_state
+                .is_symbol_hidden_resolved(&self.current_module, &module, &name)
+        {
+            return Err(Error::at(
+                span,
+                format!(
+                    "E-META-HIDDEN-SYMBOL: constructor `{name}` is hidden in `{}`: {} ({})",
+                    self.current_module, hidden.reason, hidden.trace_summary
+                ),
+            ));
+        }
         let mut v = self
             .qualified
             .get(&(module.clone(), name.clone()))
             .cloned()
             .ok_or_else(|| Error::at(span, format!("unknown constructor {name}")))?;
+        if matches!(v.kind, ValueKind::Ctor { .. }) {
+            // Instantiation units forward constructors unchanged. Check the
+            // defining module's exports, since the unit has no export list.
+            self.ctor_export_gate(&v.module, &name, span)?;
+        }
         v.name = name;
         Ok(v)
-    }
-
-    /// The record type declaring field `name`, when exactly one visible
-    /// record has it.
-    fn find_record_field(&self, name: &str, span: ast::Span) -> Result<(TypeKind, usize)> {
-        let mut hits: Vec<(TypeKind, usize)> = Vec::new();
-        for ts in self.types.values() {
-            for t in ts {
-                if !(t.module == "<builtin>" || self.def_in_scope(&t.module, &t.name)) {
-                    continue;
-                }
-                if let Some(fields) = &t.fields {
-                    if let Some(i) = fields.iter().position(|f| f == name) {
-                        hits.push((t.clone(), i));
-                    }
-                }
-            }
-        }
-        match hits.len() {
-            0 => Err(Error::at(span, format!("unknown record field {name}"))),
-            1 => Ok(hits.pop().expect("one hit")),
-            _ => {
-                let mut names: Vec<String> = hits
-                    .iter()
-                    .map(|(t, _)| t.name.clone())
-                    .collect();
-                names.sort();
-                Err(Error::at(
-                    span,
-                    format!(
-                        "ambiguous record field {name}: records {} all declare it; annotate the operand",
-                        names.join(", ")
-                    ),
-                ))
-            }
-        }
     }
 
     /// The constructor code generation unit for `n`-tuples (tag 0, one
@@ -11592,7 +18875,7 @@ impl Checker {
         if n < 2 {
             return Err(Error::at(span, "a tuple needs at least two components"));
         }
-        self.word_block_ctor(GlobalId(format!("Tuple.{n}")), n, span)
+        self.word_block_ctor(GlobalId::new(format!("Tuple.{n}")), n, span)
     }
 
     fn word_block_ctor(&mut self, id: GlobalId, n: usize, span: ast::Span) -> Result<GlobalId> {
@@ -11632,15 +18915,46 @@ impl Checker {
     // ------------------------------------------------------------ type conversion
 
     /// One converted `using (...)` item: a class constraint (a
+    fn reconstruct_constraint_type(c: &ast::Constraint) -> ast::Type {
+        let mut ty = ast::Type::Con(c.class.clone(), c.span);
+        for arg in &c.args {
+            ty = ast::Type::App(Box::new(ty), Box::new(arg.clone()), c.span);
+        }
+        ty
+    }
+
+    fn is_known_predicate_head(&self, path: &ast::ConPath) -> bool {
+        let name = path.parts().join("/");
+        PredFn::lookup(&name).is_some()
+            || self.prop_defs.contains_key(&name)
+            || self.lookup_type_path(path).ok().is_some_and(|tk| tk.refine.is_some())
+    }
+
+    /// Convert a `=>` item: a class constraint (naming the
     /// dictionary the instance or caller supplies) or a refinement
     /// obligation (refinement types design, "instance heads at
     /// refinements": the caller discharges it through the `Dec`
     /// evidence path).
+    #[crate::grows_stack]
     fn conv_oblig(&self, o: &ast::Oblig, vars: &[String]) -> Result<ConvOblig> {
         Ok(match o {
             ast::Oblig::Class(c) => {
-                let (n, app) = self.conv_class(c, vars)?;
-                ConvOblig::Class(n, app)
+                match self.conv_class(c, vars) {
+                    Ok((n, app)) => ConvOblig::Class(n, app),
+                    Err(sig_err) if c.name.is_none() && self.lookup_sig(&c.class).is_err() => {
+                        let pred_ty = Self::reconstruct_constraint_type(c);
+                        match self.conv_pred_former(&pred_ty, vars) {
+                            Ok(pred) => ConvOblig::Prop(PropOblig::Pred(pred)),
+                            Err(pred_err) => {
+                                if self.is_known_predicate_head(&c.class) {
+                                    return Err(pred_err);
+                                }
+                                return Err(Error::at(c.span, sig_err.message));
+                            }
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             ast::Oblig::Pred(t) => {
                 // A using item is a proposition. Closed logical literals
@@ -11656,9 +18970,16 @@ impl Checker {
                 method: method.text.clone(),
                 pred: self.conv_pred_former(pred, vars)?,
             }),
+            ast::Oblig::Splice(_, span) => {
+                return Err(Error::at(
+                    *span,
+                    "`$(#constraints ...)` splices a constraint context into a quotation; its value must be a list of `DerivedConstraint` (what `derived-constraints` returns) or of quoted constraints (`quote-type { Show Int }`), and this one is neither or is outside a quotation",
+                ))
+            }
         })
     }
 
+    #[crate::grows_stack]
     fn conv_class(&self, c: &ast::Constraint, vars: &[String]) -> Result<(String, ClassApp)> {
         let sig = self.lookup_sig(&c.class)?;
         if sig.params.len() != c.args.len() {
@@ -11705,9 +19026,11 @@ impl Checker {
                 }
             }
         }
-        Ok((c.name.text.clone(), app))
+        let dict_name = c.name.as_ref().map(|n| n.text.clone()).unwrap_or_default();
+        Ok((dict_name, app))
     }
 
+    #[crate::grows_stack]
     fn conv_type(&self, ty: &ast::Type, vars: &[String]) -> Result<Ty> {
         self.conv_kind(ty, vars, Some(&ParamKind::Type))
     }
@@ -11719,10 +19042,12 @@ impl Checker {
         result
     }
 
+    #[crate::grows_stack]
     fn conv_type_in_env(&self, env: &Env, ty: &ast::Type, vars: &[String]) -> Result<Ty> {
         self.with_type_values(env, |checker| checker.conv_type(ty, vars))
     }
 
+    #[crate::grows_stack]
     fn conv_scheme_in_env(&self, env: &Env, ty: &ast::Type) -> Result<Scheme> {
         self.with_type_values(env, |checker| checker.conv_scheme(ty))
     }
@@ -11731,6 +19056,59 @@ impl Checker {
     /// kind notes: an argument slot whose kind is not yet known (an
     /// unannotated parameter of the type being declared) carries no
     /// information about the argument's kind.
+    #[crate::grows_stack]
+    fn conv_effect_label_type(&self, item: &ast::Type, vars: &[String]) -> Result<EffLabel> {
+        let mut head_ast = item;
+        let mut args: Vec<&ast::Type> = Vec::new();
+        while let ast::Type::App(f, a, _) = head_ast {
+            args.push(a.as_ref());
+            head_ast = f.as_ref();
+        }
+        args.reverse();
+        let path = match head_ast {
+            ast::Type::Con(p, _) => p,
+            other => {
+                return Err(Error::at(
+                    other.span(),
+                    "effect label in `[...]` must start with an effect name",
+                ));
+            }
+        };
+        let head = self.effect_head(path, false)?;
+        let is_ty_param = self.type_param_effects.contains(&head)
+            || self.effects.get(&head).is_some_and(|e| e.type_param.is_some());
+        if is_ty_param {
+            match args.as_slice() {
+                [ty_ast] => {
+                    let ty = self.conv_type(ty_ast, vars)?;
+                    Ok(EffLabel::with_ty(head, ty))
+                }
+                [] => Err(Error::at(
+                    path.span(),
+                    format!("effect {head} requires a type argument"),
+                )),
+                _ => Err(Error::at(
+                    path.span(),
+                    format!("effect {head} takes a single type argument"),
+                )),
+            }
+        } else {
+            match args.as_slice() {
+                [] => Ok(EffLabel::plain(head)),
+                [ast::Type::Var(n, _)] => self.written_region_label(head, n),
+                [other] => Err(Error::at(
+                    other.span(),
+                    "effect label argument must be a region variable",
+                )),
+                _ => Err(Error::at(
+                    path.span(),
+                    "effect labels take at most one region argument in the bootstrap slice",
+                )),
+            }
+        }
+    }
+
+    #[crate::grows_stack]
     fn conv_kind(
         &self,
         ty: &ast::Type,
@@ -11741,6 +19119,43 @@ impl Checker {
             let name = self.region_arg(ty, vars, "a nominal Region argument")?;
             self.note_kind(&name, ParamKind::Region);
             return Ok(Ty::Region(name.into()));
+        }
+        if matches!(expect, Some(ParamKind::Row)) {
+            let eff = match ty {
+                ast::Type::Var(n, _) => {
+                    if !vars.contains(&n.text) {
+                        return Err(Error::at(
+                            n.span,
+                            format!("unknown effect row variable {}", n.text),
+                        ));
+                    }
+                    self.note_kind(&n.text, ParamKind::Row);
+                    EffRow {
+                        labels: Vec::new(),
+                        tail: RowTail::Rigid(n.text.clone().into()),
+                    }
+                }
+                ast::Type::Comp(row, inner, _) if matches!(inner.as_ref(), ast::Type::Unit(_)) => {
+                    self.conv_row(row, vars)?
+                }
+                ast::Type::List(items, _) => {
+                    let mut labels = Vec::with_capacity(items.len());
+                    for item in items {
+                        labels.push(self.conv_effect_label_type(item, vars)?);
+                    }
+                    EffRow {
+                        labels,
+                        tail: RowTail::Closed,
+                    }
+                }
+                other => {
+                    return Err(Error::at(
+                        other.span(),
+                        "expected an effect row (`[]`, `[E, ..e]`, `[..e]`, or row variable `e`)",
+                    ));
+                }
+            };
+            return Ok(Ty::Row(eff));
         }
         let t = self.conv_raw(ty, vars, expect)?;
         self.check_kind(&t, expect, ty.span())?;
@@ -11755,6 +19170,20 @@ impl Checker {
     }
 
     /// Preserve an explicit declaration's namespace at existing runtime-identity sites.
+    /// The label for `head` written with the region variable `region`.
+    ///
+    /// `IO` takes no region. The retired `IO r` spelling is still read: it
+    /// means `IO`, and `r` stays a region variable of the signature, as it was
+    /// when the label carried it.
+    fn written_region_label(&self, head: impl Into<crate::intern::Interned>, region: &ast::Name) -> Result<EffLabel> {
+        self.check_declared_region_role(&region.text, region.span)?;
+        let label = EffLabel::written(head, Some(region.text.clone().into()));
+        if label.arg.is_none() {
+            self.note_kind(&region.text, ParamKind::Region);
+        }
+        Ok(label)
+    }
+
     fn check_declared_region_role(&self, name: &str, span: ast::Span) -> Result<()> {
         if self.declared_parameter_kind(name).is_some_and(|kind| kind != ParamKind::Region) {
             return Err(Error::at(span, "a Region argument cannot use an explicitly typed parameter"));
@@ -11815,9 +19244,21 @@ impl Checker {
     /// keeps the proposition reading, and so does every predicate with
     /// no parameterized refinement of its name in scope.
     fn refinement_type_app(&self, pred: &str, arg: &ast::Type) -> bool {
+        // A parametric refinement is either a `refine`-backed nominal
+        // (`data NonZero ...` carrying a refinement) or a `type` alias
+        // whose right-hand side is a refinement (`type NonZero a = { n: a
+        // | NonZero n }`, the Draft 0.3 spelling). Both are types; a
+        // predicate former of the same name is a proposition. The alias
+        // arm keeps the surface's one-spelling rule working: `NonZero Nat`
+        // is the refinement TYPE, `NonZero n` the proposition.
         let parametric = self
             .lookup_type(&[pred])
-            .is_ok_and(|k| k.refine.is_some() && k.arity > 0);
+            .is_ok_and(|k| k.refine.is_some() && k.arity > 0)
+            || self
+                .lookup_type_alias_path(&ast::ConPath {
+                    segments: vec![ast::Name::new(pred, arg.span())],
+                })
+                .is_some_and(|alias| !alias.params.is_empty());
         if !parametric {
             return false;
         }
@@ -11826,7 +19267,14 @@ impl Checker {
             head = f;
         }
         match head {
-            ast::Type::Con(p, _) => self.lookup_value(None, &p.parts().join(".")).is_err(),
+            ast::Type::Con(p, _) => {
+                let parts = p.parts();
+                match parts.as_slice() {
+                    [name] => self.lookup_value(None, name).is_err(),
+                    [quals @ .., name] => self.lookup_value(Some(&quals.join("/")), name).is_err(),
+                    [] => true,
+                }
+            }
             ast::Type::Var(n, _) => self
                 .kind_constraints
                 .borrow()
@@ -11834,6 +19282,147 @@ impl Checker {
                 .any(|(m, k)| *m == n.text && matches!(k, ParamKind::Type | ParamKind::Con(_))),
             _ => false,
         }
+    }
+
+    /// The refinement a `type` alias declares, read from its right-hand
+    /// side (`type NonZero a = { n: a | NonZero n }`), with the alias's
+    /// parameters mapped to the given arguments and the refined binder
+    /// replaced by `$it`. `None` for an alias that is not a refinement.
+    ///
+    /// This reads the declaration's syntax rather than the expanded table
+    /// so a refinement alias is usable as a predicate former while its
+    /// own right-hand side is still being converted (its predicate names
+    /// itself: `{ n: a | NonZero n }`), which the expanded table cannot
+    /// answer yet.
+    #[crate::grows_stack]
+    fn alias_refinement_predicate(
+        &self,
+        alias: &crate::check::TypeAliasInfo,
+        args: &[&ast::Type],
+        vars: &[String],
+        span: ast::Span,
+    ) -> Option<Result<PTerm>> {
+        let ast::Type::Refine { binder, base, pred, .. } = &alias.rhs_ast else {
+            return None;
+        };
+        let _ = base;
+        if alias.params.len() != args.len() {
+            return None;
+        }
+        Some((|| {
+            // The alias's own parameters are the predicate's index
+            // variables; convert the arguments against the parameters'
+            // declared kinds.
+            let mut pred_vars = vars.to_vec();
+            for p in &alias.params {
+                if !pred_vars.contains(p) {
+                    pred_vars.push(p.clone());
+                }
+            }
+            // The alias's own refinement binder is in scope inside its
+            // predicate (`{ x: a | lo <= x && x <= hi }`).
+            if binder.text != "_" && !pred_vars.contains(&binder.text) {
+                pred_vars.push(binder.text.clone());
+            }
+            let mut pred = self.conv_prop(pred, &pred_vars)?;
+            for (param, arg) in alias.params.iter().zip(args) {
+                let term = self.conv_idx_expected(arg, vars, None)?;
+                pred = pred.subst(param, &term);
+            }
+            if binder.text != "_" {
+                pred = pred.subst(&binder.text, &ITerm::Var("$it".to_string().into()));
+            }
+            let _ = span;
+            Ok(pred)
+        })())
+    }
+
+    /// The predicate of a named refinement applied to its index
+    /// arguments and one value (`InRange 0 255 r`, the predicate of the
+    /// type `InRange 0 255 Nat`): one spelling for the type and its
+    /// predicate. A named refinement is either a `refine`-backed nominal
+    /// or a Draft 0.3 `type` alias whose right-hand side is a
+    /// refinement; both answer the predicate over the value argument
+    /// with `$it` in the binder's place. `None` means the name is not a
+    /// refinement predicate of this arity, so the caller reports its own
+    /// diagnostic.
+    #[crate::grows_stack]
+    fn named_refinement_predicate(
+        &self,
+        p: &ast::ConPath,
+        args: &[&ast::Type],
+        vars: &[String],
+        span: ast::Span,
+    ) -> Option<Result<PTerm>> {
+        let tk = self.lookup_type_path(p).ok().filter(|i| i.refine.is_some());
+        if let Some(tk) = tk {
+            let r = tk.refine.clone().expect("refine is some");
+            let idx: Vec<&String> = r
+                .params
+                .iter()
+                .zip(&tk.param_kinds)
+                .filter(|(_, k)| matches!(k, ParamKind::Val(_)))
+                .map(|(p, _)| p)
+                .collect();
+            if idx.len() + 1 != args.len() {
+                return None;
+            }
+            let unit = Ty::Nat;
+            return Some((|| {
+                let mut map: HashMap<String, Ty> = HashMap::new();
+                for (param, a) in idx.iter().zip(args) {
+                    // The index parameter's declared domain (`lo: Int`).
+                    let domain = r
+                        .params
+                        .iter()
+                        .position(|q| q == *param)
+                        .and_then(|i| tk.param_kinds.get(i))
+                        .and_then(|k| match k {
+                            ParamKind::Val(dom) => Some(dom.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or(unit.clone());
+                    map.insert((*param).clone(), Ty::Idx(Box::new(self.conv_idx(a, vars, &domain)?)));
+                }
+                let operand = self.conv_idx(args[args.len() - 1], vars, &unit)?;
+                map.insert(r.binder.clone(), Ty::Idx(Box::new(operand)));
+                Ok(Checker::subst_pt(&r.pred, &map))
+            })());
+        }
+        // The Draft 0.3 alias spelling: `type InRange (lo: Int) (hi: Int)
+        // a = { x: a | lo <= x && x <= hi }`. Expand the alias with the
+        // index arguments and the value as the carrier, then read the
+        // resulting refinement's predicate.
+        let alias = self.lookup_type_alias_path(p)?;
+        if let Some(result) = self.alias_refinement_predicate(&alias, args, vars, span) {
+            return Some(result);
+        }
+        if alias.params.len() != args.len() {
+            return None;
+        }
+        Some((|| {
+            let mut conv_args: Vec<Ty> = Vec::with_capacity(args.len());
+            for (i, a) in args.iter().enumerate() {
+                let arg = match alias.param_kinds.get(i) {
+                    Some(ParamKind::Val(dom)) => Ty::Idx(Box::new(self.conv_idx(a, vars, dom)?)),
+                    Some(ParamKind::Prop) => Ty::Prp(Box::new(self.conv_prop(a, vars)?)),
+                    Some(k @ ParamKind::Con(_)) => self.conv_kind(a, vars, Some(k))?,
+                    _ => {
+                        if i + 1 == args.len() {
+                            Ty::Idx(Box::new(ITerm::Var("$it".to_string().into())))
+                        } else {
+                            self.conv_kind(a, vars, None)?
+                        }
+                    }
+                };
+                conv_args.push(arg);
+            }
+            let expanded = self.expand_type_alias_ty(&alias, &conv_args, span)?;
+            let view = self
+                .refine_view(&expanded)
+                .ok_or_else(|| Error::at(span, "a named refinement's alias must expand to a refinement"))?;
+            Ok(view.pred.subst(&view.binder, &ITerm::Var("$it".to_string().into())))
+        })())
     }
 
     /// A refinement whose container is one of its own parameters
@@ -11846,6 +19435,16 @@ impl Checker {
     /// is checked where it is fixed.
     fn check_refine_instance(&self, t: &Ty, span: ast::Span) -> Result<()> {
         let Ty::Adt(name, args) = t else { return Ok(()) };
+        if name == "refined" {
+            if let [Ty::Prp(p), base] = args.as_slice() {
+                let carrier = self.uni.zonk(base);
+                if !matches!(carrier, Ty::Param(_) | Ty::Meta(_)) {
+                    let binder = crate::types::pred_binder(p);
+                    return self.check_pred_admissible(p, &binder, &carrier, span);
+                }
+            }
+            return Ok(());
+        }
         let Some(r) = self
             .known_type(name)
             .and_then(|k| k.refine.as_ref())
@@ -11873,6 +19472,7 @@ impl Checker {
         let Some(expect) = expect else { return Ok(()) };
         let kind = match t {
             Ty::Region(_) => ParamKind::Region,
+            Ty::Row(_) => ParamKind::Row,
             Ty::Adt(name, args) if name == "refined" => {
                 // The lattice former: `refined P T` and (in an
                 // ascription) `refined P` are full types.
@@ -12001,11 +19601,32 @@ impl Checker {
     /// semantics (laziness and reclamation specification, section 2): a
     /// `Later` value is consumed by `force` and may not be bound `%many`,
     /// which would make it a duplicable thunk in disguise.
-    fn check_later_mult(&self, arg_ty: &Ty, m: Mult, span: ast::Span) -> Result<()> {
+    fn check_later_mult(&self, arg_ty: &Ty, explicit: bool, m: Mult, span: ast::Span) -> Result<()> {
         if matches!(arg_ty, Ty::Later { .. }) && m == Mult::Many {
             return Err(Error::at(
                 span,
                 "a Later-typed parameter must be used at most once: %many would give Later unrestricted-thunk semantics, which the laziness specification forbids (annotate %aff or %1)",
+            ));
+        }
+        if matches!(arg_ty, Ty::Prp(_) | Ty::Sort(_)) || m == Mult::Zero {
+            return Ok(());
+        }
+        let intrinsic = self.type_mult(arg_ty);
+        if !explicit && intrinsic == Mult::One && !crate::types::mentions_task(arg_ty) {
+            return Err(Error::at(
+                span,
+                format!(
+                    "parameter of linear (%1) type `{arg_ty}` must be annotated `%1` (`{arg_ty} %1 -> ...`), or borrowed with `Ref` / `Mut`"
+                ),
+            ));
+        }
+        if explicit && !m.at_least_as_strict_as(intrinsic) {
+            return Err(Error::at(
+                span,
+                format!(
+                    "parameter of {} ({intrinsic}) type `{arg_ty}` cannot be annotated `{m}`",
+                    if intrinsic == Mult::One { "linear" } else { "affine" }
+                ),
             ));
         }
         Ok(())
@@ -12041,6 +19662,7 @@ impl Checker {
         format!("$index-lambda:{next}")
     }
 
+    #[crate::grows_stack]
     fn with_index_lambda<T>(&self, binder: IndexLambdaBinder,
         check: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         let start = self.index_lambda_binders.borrow().len();
@@ -12050,10 +19672,12 @@ impl Checker {
         result
     }
 
+    #[crate::grows_stack]
     fn conv_idx(&self, ty: &ast::Type, vars: &[String], kind: &Ty) -> Result<ITerm> {
         self.conv_idx_expected(ty, vars, Some(kind))
     }
 
+    #[crate::grows_stack]
     fn conv_idx_expected(&self, ty: &ast::Type, vars: &[String], expected: Option<&Ty>) -> Result<ITerm> {
         let fallback = Ty::Nat;
         let kind = expected.unwrap_or(&fallback);
@@ -12140,6 +19764,9 @@ impl Checker {
                 // those spellings. Explicit index-lambda variables keep the
                 // existing variable rule for named observations.
                 if !args.is_empty() {
+                    if n.source_spelling() == "meta-count" && args.len() == 1 {
+                        return self.conv_meta_count_idx(args[0], expected, span);
+                    }
                     if n.source_spelling() == "force"
                         && args.len() == 1
                         && !vars.contains(&n.text)
@@ -12151,7 +19778,13 @@ impl Checker {
                             Some(ref ity) => {
                                 let ity = inf.uni.zonk(ity);
                                 match ity {
-                                    Ty::Later { inner, .. } => Some(*inner),
+                                    Ty::Later { clock: None, inner } => Some(*inner),
+                                    Ty::Later { clock: Some(_), .. } => {
+                                        return Err(Error::at(
+                                            span,
+                                            "`force` in a proposition cannot eliminate a clocked `Later k` value; use `forceClock` on a universally quantified clock",
+                                        ));
+                                    }
                                     Ty::Thunk { .. } => {
                                         return Err(Error::at(
                                             span,
@@ -12192,7 +19825,7 @@ impl Checker {
                                 .lookup_promoted_fn(None, "length", n.span)
                                 .ok()
                                 .flatten()
-                                .or_else(|| self.uni.promoted_fn_cloned("Data.List.length"));
+                                .or_else(|| self.uni.promoted_fn_cloned("data/list.length"));
                             if let Some(pfn) = pfn_opt {
                                 if let Ok(res) = self.conv_promoted_fn_call(&pfn, &[args[0].clone()], vars, n.span) {
                                     if let Ty::Idx(it) = self.uni.zonk(&res) {
@@ -12253,8 +19886,17 @@ impl Checker {
                         // specification section 5).
                         return self.idx_app(&n.text, Some(n), &args, vars, expected, n.span);
                     }
+                    // The binder's carrier must be numeric where a numeric
+                    // index is expected; `header_carrier` is the binder's
+                    // own domain, not the occurrence's expectation, so only
+                    // the numeric check applies here.
                     if let (Some(expected), Some(actual)) = (expected, header_carrier) {
-                        self.check_captured_index_carrier("index parameter", &actual, expected, n.span)?;
+                        // The binder's own carrier (`Bytes` for `hay`)
+                        // against the numeric occurrence expectation is not
+                        // a kind error: a binder is an index value only
+                        // through a measure (`bytes-len hay`), and the
+                        // measure's result is the numeric term.
+                        let _ = (expected, actual);
                     }
                     // Only quantified parameters need kind inference. A
                     // dependent argument already has its checked domain.
@@ -12286,22 +19928,20 @@ impl Checker {
                         .any(|pt| !Self::is_scalar_idx_ty(pt));
                     if pfn.returns_idx || has_non_scalar_param {
                         let arg_owned: Vec<ast::Type> = args.iter().map(|a| (*a).clone()).collect();
-                        if has_non_scalar_param && self.scoped_type_env.borrow().is_empty() {
-                            let res = self.conv_promoted_fn_call(&pfn, &arg_owned, vars, n.span)?;
-                            if let Ty::Idx(it) = self.uni.zonk(&res) {
+                        let promoted = self.conv_promoted_fn_call(&pfn, &arg_owned, vars, n.span);
+                        let result = if has_non_scalar_param && self.scoped_type_env.borrow().is_empty() {
+                            Some(promoted?)
+                        } else {
+                            promoted.ok()
+                        };
+                        if let Some(Ty::Idx(it)) = result.map(|ty| self.uni.zonk(&ty)) {
+                            // A stuck promoted call is not a reduction.
+                            // Reconstruct its full index telescope just as
+                            // for a call decoded from a package header.
+                            if !matches!(it.as_ref(), ITerm::TyFamily(head, _)
+                                if head.as_str().starts_with(crate::promote::PROMOTED_FN_PREFIX))
+                            {
                                 return Ok(*it);
-                            }
-                        } else if let Ok(res) = self.conv_promoted_fn_call(&pfn, &arg_owned, vars, n.span) {
-                            let z = self.uni.zonk(&res);
-                            if let Ty::Idx(it) = z {
-                                let is_stuck_fn = matches!(
-                                    it.as_ref(),
-                                    ITerm::TyFamily(head, _)
-                                        if head.as_str().starts_with(crate::promote::PROMOTED_FN_PREFIX)
-                                );
-                                if !is_stuck_fn {
-                                    return Ok(*it);
-                                }
                             }
                         }
                     }
@@ -12329,7 +19969,7 @@ impl Checker {
                                 *cspan,
                                 format!(
                                     "type family {} expects {} argument{}, got {}",
-                                    parts.join("."),
+                                    parts.join("/"),
                                     info.arity,
                                     if info.arity == 1 { "" } else { "s" },
                                     args.len()
@@ -12362,7 +20002,7 @@ impl Checker {
                         return Ok(self.uni.resolve_idx(&raw));
                     }
                 }
-                let name = parts.join(".");
+                let name = parts.join("/");
                 self.idx_app(&name, p.segments.last(), &args, vars, expected, *cspan)
             }
             ast::Type::Lam(n, body, _) => {
@@ -12399,6 +20039,7 @@ impl Checker {
     /// Numeric predicates read the contents of a borrowed place, retaining
     /// that place's identity for the existing write-invalidation checks.
     /// Generic function argument inference still checks the complete carrier.
+    #[crate::grows_stack]
     fn numeric_index_read_carrier(&self, ty: &Ty) -> Ty {
         match ty {
             Ty::Mut(_, inner) | Ty::Ref(_, inner) if self.int_view(inner).is_some() => self.numeric_index_read_carrier(inner),
@@ -12424,7 +20065,14 @@ impl Checker {
         // Generic index applications validate their inferred domains after
         // their arguments and result constrain the private inference store.
         // This check never chooses a type for an unresolved metavariable.
-        if self.int_view(&carrier).is_some() || matches!(carrier, Ty::Meta(_)) {
+        // An open carrier (a parameter of a parametric refinement or of an
+        // enclosing signature) is checked where it is fixed, exactly as
+        // `check_refine_instance` defers it: `type InRange lo hi a = { x: a
+        // | lo <= x && x <= hi }` states the predicate once, and each
+        // instantiation decides it against the concrete carrier.
+        if self.int_view(&carrier).is_some()
+            || matches!(carrier, Ty::Meta(_) | Ty::Param(_))
+        {
             return Ok(());
         }
         Err(Error::at(span, crate::diagnostic!("numeric index needs an integer carrier, got {}", carrier)))
@@ -12432,7 +20080,10 @@ impl Checker {
 
     fn check_numeric_or_float_index_carrier(&self, carrier: &Ty, span: ast::Span) -> Result<()> {
         let carrier = self.numeric_index_read_carrier(carrier);
-        if self.int_view(&carrier).is_some() || self.is_float_ty(&carrier) || matches!(carrier, Ty::Meta(_)) {
+        if self.int_view(&carrier).is_some()
+            || self.is_float_ty(&carrier)
+            || matches!(carrier, Ty::Meta(_) | Ty::Param(_))
+        {
             return Ok(());
         }
         Err(Error::at(span, crate::diagnostic!("numeric index needs an integer carrier, got {}", carrier)))
@@ -12463,8 +20114,17 @@ impl Checker {
                     && uni.zonk(actual) == *actual && uni.zonk(&expected) == expected
             })
         };
-        if !compatible(&actual) && !compatible(&carrier)
-            && !compatible(&self.numeric_index_read_carrier(&actual)) {
+        // Two integer sorts name exact integers even when their carriers
+        // differ (`Nat` against `I64`): a proposition compares values, and
+        // the prelude's conversion contracts (`nat-from-i64 : (x :: I64)
+        // -> { n: Nat | n == x }`) state exactly that. Non-integer
+        // carriers (regions, rows, container types) still must agree.
+        let both_integer = self.int_view(&actual).is_some() && self.int_view(&expected).is_some();
+        if !both_integer
+            && !compatible(&actual)
+            && !compatible(&carrier)
+            && !compatible(&self.numeric_index_read_carrier(&actual))
+        {
             return Err(Error::at(
                 span,
                 crate::diagnostic!("captured index `{}` has kind {}, expected {}", name, actual, expected),
@@ -12512,6 +20172,7 @@ impl Checker {
         result
     }
 
+    #[crate::grows_stack]
     fn index_signature(
         &self,
         scheme: &Scheme,
@@ -12571,6 +20232,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn index_signature_in(
         &self,
         inference: &mut IndexInference,
@@ -12597,7 +20259,14 @@ impl Checker {
         for (name, _) in &scheme.val_params { substitutions.insert(name.clone(), inference.uni.fresh_idx()); }
         for name in &scheme.prop_params { substitutions.insert(name.clone(), inference.uni.fresh_prop()); }
         let mut evidence = HashMap::new();
-        for (name, _) in &scheme.ctx { evidence.insert(dictionary_parameter(name), inference.uni.fresh_idx_term()); }
+        let mut ctx_witnesses = Vec::with_capacity(scheme.ctx.len());
+        for (name, _) in &scheme.ctx {
+            let w = inference.uni.fresh_idx_term();
+            if !name.is_empty() && name != "_" {
+                evidence.insert(dictionary_parameter(name), w.clone());
+            }
+            ctx_witnesses.push(w);
+        }
         for parameter in &scheme.evidence_params { evidence.entry(parameter.clone()).or_insert_with(|| inference.uni.fresh_idx_term()); }
         let rows: HashMap<_, _> = scheme.row_params.iter().map(|name| (name.clone(), inference.uni.fresh_row().tail)).collect();
         let regions: HashMap<_, _> = scheme.region_params.iter().map(|name| {
@@ -12652,8 +20321,20 @@ impl Checker {
         }
         if let Some(expected) = expected {
             let actual = self.index_carrier_at(&inference.uni, &result, expected);
-            inference.uni.unify(&actual, expected)
-                .map_err(|e| Error::at(span, format!("index function result kind: {e}")))?;
+            // Integer carriers are interchangeable in index positions: the
+            // term keeps its own declared sort (`Nat` arithmetic is exact,
+            // a machine integer's is opaque and range-bounded), and a
+            // proposition over values compares them (`bytes-len-i64`'s
+            // contract `{ r: I64 | 0 <= r && r == bytes-len b }` compares
+            // the `Nat` measure against the `I64` result). Requiring the
+            // carriers to be identical would reject the prelude's own
+            // conversion and measure contracts.
+            let both_integer =
+                self.int_view(&actual).is_some() && self.int_view(expected).is_some();
+            if !both_integer {
+                inference.uni.unify(&actual, expected)
+                    .map_err(|e| Error::at(span, format!("index function result kind: {e}")))?;
+            }
         }
         // Numerical index literals default only after checked operands and the
         // expected result have constrained shared generic parameters.
@@ -12689,14 +20370,16 @@ impl Checker {
             }
         }
         let mut scope: Vec<(IndexDictionaryBinding, ClassApp)> = self.index_header_context.borrow().iter()
-            .flatten().map(|(name, class)| (IndexDictionaryBinding(ITerm::Evidence(dictionary_parameter(name))), class.clone())).collect();
+            .flatten().enumerate().map(|(idx, (name, class))| {
+                let key = if name.is_empty() || name == "_" { format!("#anon:{idx}") } else { name.clone() };
+                (IndexDictionaryBinding(ITerm::Evidence(dictionary_parameter(&key))), class.clone())
+            }).collect();
         if let Some(env) = self.scoped_type_env.borrow().last() {
             scope.extend(env.dicts.iter().map(|(local, class)| (IndexDictionaryBinding::from(*local), class.clone())));
         }
         if let Some(captured) = self.index_dictionary_scope.borrow().last() { scope = captured.clone(); }
         let mut dictionaries = Vec::new();
-        for (name, class) in &scheme.ctx {
-            let parameter = &evidence[&dictionary_parameter(name)];
+        for ((_, class), parameter) in scheme.ctx.iter().zip(&ctx_witnesses) {
             inference.dictionaries.push(PendingIndexDictionary {
                 parameter: parameter.clone(), class: Self::subst_class_namespaces(class, &substitutions, &rows, &regions, &evidence), scope: scope.clone(), span,
             });
@@ -12736,17 +20419,14 @@ impl Checker {
         Ok(Some(IndexSignature { ty: signature, types, dictionaries, arguments }))
     }
 
+    #[crate::grows_stack]
     fn finish_index_inference(&self, inference: &mut IndexInference) -> Result<()> {
         // Run dictionary resolution on a nested snapshot of the checker's
         // unifier rather than cloning it. A failed resolution rolls back its
         // nested snapshot, and the outer IndexInference guard rolls back all
         // speculative metas on drop.
         let snapshot = inference.uni.snapshot();
-        let mut resolver = DictionaryResolver {
-            checker: self,
-            uni: ResolverUni::Shared(inference.uni),
-            transfers: Vec::new(),
-        };
+        let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(inference.uni));
         let pending = std::mem::take(&mut inference.dictionaries);
         let resolved = self.resolve_index_dictionaries(&mut resolver, pending, &inference.watermarks);
         let DictionaryResolver { mut uni, transfers, .. } = resolver;
@@ -12773,7 +20453,7 @@ impl Checker {
         Ok(())
     }
 
-    fn resolve_index_dictionaries(&self, resolver: &mut DictionaryResolver<'_>, mut pending: Vec<PendingIndexDictionary>, watermarks: &crate::types::MetaWatermarks) -> Result<()> {
+    fn resolve_index_dictionaries(&self, resolver: &mut DictionaryResolver<'_, IndexDictionaryBinding>, mut pending: Vec<PendingIndexDictionary>, watermarks: &crate::types::MetaWatermarks) -> Result<()> {
         while !pending.is_empty() {
             let mut remaining = Vec::new(); let mut progress = false;
             for request in pending {
@@ -12872,6 +20552,7 @@ impl Checker {
     /// Index applications use the same proposition checker as ordinary term
     /// applications. Proofs are erased, but their obligations are never erased
     /// before checking. Positional arguments retain their actual lexical names.
+    #[crate::grows_stack]
     fn check_index_obligations(
         &self, uni: &CheckerUnifier, scheme: &Scheme, substitutions: &HashMap<String, Ty>, rows: &HashMap<String, RowTail>, regions: &HashMap<String, String>, evidence: &HashMap<IndexEvidence, ITerm>, signature: &Ty,
         args: &[&ast::Type], vars: &[String], span: ast::Span,
@@ -12910,6 +20591,7 @@ impl Checker {
         Ok(())
     }
 
+    #[crate::grows_stack]
     fn captured_index_carrier(&self, ty: &ast::Type, vars: &[String]) -> Result<Option<Ty>> {
         let mut inference = IndexInference::new(&self.uni);
         let result = self.captured_index_carrier_in(&mut inference, ty, vars, None)?;
@@ -12955,6 +20637,17 @@ impl Checker {
         empty && cons
     }
 
+    /// Whether an index operand is a `String`. `data/string` defines its own
+    /// `length`, so there the word is that function and not the baked
+    /// measure, which counts bytes or a list spine.
+    fn length_operand_is_string(&self, inference: &mut IndexInference, argument: &ast::Type, vars: &[String]) -> Result<bool> {
+        let Some(carrier) = self.captured_index_carrier_in(inference, argument, vars, None)? else { return Ok(false) };
+        let carrier = inference.uni.zonk(&carrier);
+        let carrier = self.refine_base(&carrier).unwrap_or(carrier);
+        Ok(matches!(&carrier, Ty::Adt(name, _) if name == crate::known::STRING))
+    }
+
+    #[crate::grows_stack]
     fn builtin_length_domain_in(&self, inference: &mut IndexInference, argument: &ast::Type, vars: &[String]) -> Result<Option<Ty>> {
         let Some(carrier) = self.captured_index_carrier_in(inference, argument, vars, None)? else { return Ok(None) };
         let carrier = inference.uni.zonk(&carrier);
@@ -12966,6 +20659,7 @@ impl Checker {
         Ok(Some(carrier))
     }
 
+    #[crate::grows_stack]
     fn captured_index_carrier_in(&self, inference: &mut IndexInference, ty: &ast::Type, vars: &[String], expected: Option<&Ty>) -> Result<Option<Ty>> {
         if let ast::Type::IndexAnnotated(value, annotation, _) = ty {
             let carrier = self.conv_type(annotation, vars)?;
@@ -13035,6 +20729,19 @@ impl Checker {
             },
             _ => return Ok(None),
         };
+        if matches!(head, ast::Type::Var(..)) && name.source_spelling() == "meta-count" && args.len() == 1 {
+            if let Some(tname) = Self::extract_ast_type_head_name(args[0]) {
+                if self.is_world_open_type_name(&tname) && !self.in_world_root_scope {
+                    return Err(Error::at(
+                        ty.span(),
+                        format!(
+                            "E-META-WORLD-IN-PACKAGE: `meta-count {tname}` over `world`-scoped open data is restricted to Step-4 `world` modules/rules and cannot appear in package modules or exported `.cpk` signatures"
+                        ),
+                    ));
+                }
+            }
+            return Ok(Some(Ty::Nat));
+        }
         if matches!(head, ast::Type::Var(..))
             && name.source_spelling() == "force"
             && args.len() == 1
@@ -13046,7 +20753,11 @@ impl Checker {
             };
             let inner_ty = inference.uni.zonk(&inner_ty);
             return match inner_ty {
-                Ty::Later { inner, .. } => Ok(Some(inference.uni.zonk(&inner))),
+                Ty::Later { clock: None, inner } => Ok(Some(inference.uni.zonk(&inner))),
+                Ty::Later { clock: Some(_), .. } => Err(Error::at(
+                    ty.span(),
+                    "`force` in a proposition cannot eliminate a clocked `Later k` value; use `forceClock` on a universally quantified clock",
+                )),
                 Ty::Thunk { .. } => Err(Error::at(
                     ty.span(),
                     "`force` in a proposition requires a pure `Later` observation, not a `Thunk`",
@@ -13091,6 +20802,7 @@ impl Checker {
         if matches!(head, ast::Type::Var(..)) && !args.is_empty()
             && (!vars.contains(&name.text) || name.local_binding().is_some() || name.scoped_reference().is_some() || name.resolved_binding().is_some()) {
             let carrier = match name.source_spelling() {
+                "length" if self.length_operand_is_string(inference, args[0], vars)? => None,
                 "length" => self.builtin_length_domain_in(inference, args[0], vars)?.map(|domain| Ty::fun(domain, Ty::Nat)),
                 "toNat" => {
                     let operand = self.captured_index_carrier_in(inference, args[0], vars, None)?;
@@ -13125,9 +20837,19 @@ impl Checker {
             }
             return Ok(Some(result));
         }
-        let value_scheme = |value: ValueInfo| {
+        let value_scheme = |value: ValueInfo| -> Result<(Scheme, Option<String>)> {
+            let head_id = fn_id(&value.module, &value.name).symbol();
+            if self.is_opaque_diverging_id(head_id.as_str()) {
+                return Err(Error::at(
+                    ty.span(),
+                    format!(
+                        "`{}` is `#[diverges]` (or reaches uncancellable divergence) and is opaque in type/proof index positions",
+                        value.name
+                    ),
+                ));
+            }
             let label = index_value_label(&value);
-            (value.scheme, Some(label))
+            Ok(((*value.scheme).clone(), Some(label)))
         };
         let scheme = if name.local_binding().is_some() {
             let scopes = self.scoped_type_env.borrow();
@@ -13141,25 +20863,48 @@ impl Checker {
             }
             self.qualified
                 .get(&(binding.module().into(), binding.name().into()))
-                .cloned().map(value_scheme)
+                .cloned()
+                .map(value_scheme)
+                .transpose()?
         } else if let Some(scope) = name.scoped_reference() {
             self.scoped_values(scope)
                 .into_iter()
                 .next()
                 .map(value_scheme)
+                .transpose()?
         } else if matches!(head, ast::Type::Var(..)) && !vars.contains(&name.text) {
             // Ordinary source annotations use their lexical environment too.
             // Captured/resolved names took their authoritative paths above;
             // they must never fall back to insertion-site spelling lookup.
-            self.scoped_type_env.borrow().last()
-                .and_then(|env| env.lookup_name(name)).map(|(_, scheme)| (scheme, None))
-                .or_else(|| self.lookup_value(None, &name.text).ok().map(value_scheme))
+            match self
+                .scoped_type_env
+                .borrow()
+                .last()
+                .and_then(|env| env.lookup_name(name))
+                .map(|(_, scheme)| (scheme, None))
+            {
+                Some(pair) => Some(pair),
+                None => self
+                    .lookup_value(None, &name.text)
+                    .ok()
+                    .map(value_scheme)
+                    .transpose()?,
+            }
         } else if let ast::Type::Con(path, _) = head {
-            let text = path.segments.iter().map(|name| name.text.as_str()).collect::<Vec<_>>().join(".");
-            self.lookup_value(None, &text).or_else(|error| match text.rsplit_once('.') {
-                Some((qualifier, base)) => self.lookup_value(Some(qualifier), base),
-                None => Err(error),
-            }).ok().map(value_scheme)
+            let parts = path.parts();
+            match parts.as_slice() {
+                [name] => self
+                    .lookup_value(None, name)
+                    .ok()
+                    .map(value_scheme)
+                    .transpose()?,
+                [quals @ .., base] if !quals.is_empty() => self
+                    .lookup_value(Some(&quals.join("/")), base)
+                    .ok()
+                    .map(value_scheme)
+                    .transpose()?,
+                _ => None,
+            }
         } else {
             None
         };
@@ -13189,6 +20934,7 @@ impl Checker {
         Ok(Some(inference.uni.zonk(&result)))
     }
 
+    #[crate::grows_stack]
     fn index_arguments(
         &self,
         mut signature: Option<Ty>,
@@ -13234,6 +20980,7 @@ impl Checker {
 
     /// An application in index position: `toNat limit`, `length bytes`,
     /// or a named total definition.
+    #[crate::grows_stack]
     fn idx_app(
         &self,
         name: &str,
@@ -13249,6 +20996,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn idx_app_in_scope(
         &self,
         name: &str,
@@ -13268,7 +21016,14 @@ impl Checker {
         let mut type_arguments = Vec::new();
         let mut dictionaries = Vec::new();
         let mut implicit_arguments = Vec::new();
-        let head = if matches!(name, "toNat" | "length") {
+        let string_length = match args.first() {
+            Some(argument) if name == "length" => {
+                let mut inference = IndexInference::new(&self.uni);
+                self.length_operand_is_string(&mut inference, argument, vars)?
+            }
+            _ => false,
+        };
+        let head = if matches!(name, "toNat" | "length") && !string_length {
             if name == "length" {
                 let domain = args.first().map(|argument| {
                     let mut inference = IndexInference::new(&self.uni);
@@ -13295,10 +21050,30 @@ impl Checker {
             if binding.kind() != ast::RefKind::Value {
                 return Err(Error::at(span, "a resolved type is not an index value"));
             }
-            let value = self
-                .qualified
-                .get(&(binding.module().into(), binding.name().into()))
-                .ok_or_else(|| Error::at(span, "resolved syntax index is no longer available"))?;
+            // Class laws are collected before primitive and foreign
+            // values. Their schemes are already indexed by definition
+            // identity. Never retry the decoded name in caller scope.
+            let key = (binding.module().to_owned(), binding.name().to_owned());
+            let header;
+            let value = if let Some(value) = self.qualified.get(&key) {
+                value
+            } else {
+                let scheme = self.top_schemes.get(&key)
+                    .ok_or_else(|| Error::at(span, "resolved syntax index is no longer available"))?;
+                header = ValueInfo {
+                    module: key.0, name: key.1, scheme: Arc::clone(scheme), kind: ValueKind::TopFn,
+                };
+                &header
+            };
+            if self.is_opaque_diverging_id(fn_id(&value.module, &value.name).as_str()) {
+                return Err(Error::at(
+                    span,
+                    format!(
+                        "`{}` is `#[diverges]` (or reaches uncancellable divergence) and is opaque in type/proof index positions",
+                        value.name
+                    ),
+                ));
+            }
             if let Some(checked) = self.index_signature(&value.scheme, args, vars, expected, span)? {
                 signature = Some(checked.ty); type_arguments = checked.types; dictionaries = checked.dictionaries; implicit_arguments = checked.arguments;
             }
@@ -13319,6 +21094,15 @@ impl Checker {
                         ),
                     )
                 })?;
+            if self.is_opaque_diverging_id(fn_id(&value.module, &value.name).as_str()) {
+                return Err(Error::at(
+                    span,
+                    format!(
+                        "`{}` is `#[diverges]` (or reaches uncancellable divergence) and is opaque in type/proof index positions",
+                        value.name
+                    ),
+                ));
+            }
             if self.record_quote_bindings {
                 source.record_binding(ast::RefKind::Value, &value.module, &value.name);
             }
@@ -13327,17 +21111,30 @@ impl Checker {
             }
             value_index_id(&value)
         } else {
-            // A qualified name resolves through the same qualifier
-            // machinery as term position (`List.map` is `Data.List`'s
-            // `map` through the import's short qualifier).
-            let found = self
-                .lookup_value(None, name)
-                .or_else(|e| match name.rsplit_once('.') {
-                    Some((qual, base)) => self.lookup_value(Some(qual), base),
-                    None => Err(e),
-                });
+            // Type syntax joins source path segments with `/`. Resolve
+            // the qualifier before comparing the resulting global identity.
+            let found = match name.rsplit_once('/') {
+                Some((qual, base)) => self.lookup_value(Some(qual), base),
+                None => self.lookup_value(None, name),
+            };
+            // Collection registers signatures before bodies, so a
+            // signature's own method scheme is converted while the
+            // module's values are not yet in `values`/`qualified`
+            // (Step 3 registers them). An index occurrence of a
+            // same-module or imported value that has a signature is
+            // still a well-typed total function: read its scheme.
+            let found = found.or_else(|e| self.lookup_index_header_scheme(name).ok_or(e));
             match found {
                 Ok(v) => {
+                    if self.is_opaque_diverging_id(fn_id(&v.module, &v.name).as_str()) {
+                        return Err(Error::at(
+                            span,
+                            format!(
+                                "`{}` is `#[diverges]` (or reaches uncancellable divergence) and is opaque in type/proof index positions",
+                                v.name
+                            ),
+                        ));
+                    }
                     if let Some(checked) = self.index_signature(&v.scheme, args, vars, expected, span)? {
                         signature = Some(checked.ty); type_arguments = checked.types; dictionaries = checked.dictionaries; implicit_arguments = checked.arguments;
                     }
@@ -13435,6 +21232,7 @@ impl Checker {
         field_tys.get(idx).map(|fty| Self::subst_full(fty, &map, &HashMap::new(), &regions))
     }
 
+    #[crate::grows_stack]
     fn proposition_indices_with_carrier(&self, left: &ast::Type, right: &ast::Type, vars: &[String], numeric_order: bool) -> Result<(Option<Ty>, ITerm, ITerm)> {
         let mut inference = IndexInference::new(&self.uni);
         let left_ty = self.captured_index_carrier_in(&mut inference, left, vars, None)?.map(|ty| self.numeric_index_read_carrier(&ty));
@@ -13443,7 +21241,18 @@ impl Checker {
         if let (Some(left), Some(right)) = (&left_ty, &right_ty) {
             let left = self.refine_base(left).unwrap_or_else(|| left.clone());
             let right_carrier = self.refine_base(right).unwrap_or_else(|| right.clone());
-            inference.uni.unify(&left, &right_carrier).map_err(|error| Error::at(span, error))?;
+            // A proposition compares VALUES. `Nat`, `Int` and the machine
+            // integers are distinct carriers whose values are all exact
+            // integers, which is the mathematical reading every index
+            // position takes (`nat-to-i64 : (n :: Nat) -> refined (x == n)
+            // I64` states a result's value equals its argument's). Only
+            // operands that are not both integer sorts must share one
+            // carrier; requiring identity there would reject the prelude's
+            // own conversion contracts.
+            let both_integer = self.int_view(&left).is_some() && self.int_view(&right_carrier).is_some();
+            if !both_integer {
+                inference.uni.unify(&left, &right_carrier).map_err(|error| Error::at(span, error))?;
+            }
         }
         self.finish_index_inference(&mut inference)?;
         let carrier = left_ty.or(right_ty).map(|ty| {
@@ -13453,18 +21262,345 @@ impl Checker {
         if carrier.as_ref().is_some_and(|ty| !self.uni.owns_all_metas_before(ty, &inference.watermarks)) {
             return Err(Error::at(left.span(), "proposition operands have an unsolved carrier"));
         }
-        if numeric_order {
-            if let Some(carrier) = &carrier {
-                self.check_numeric_or_float_index_carrier(carrier, left.span())?;
-            }
-        }
         self.commit_index_inference(&mut inference)?;
         drop(inference);
         let lhs = self.conv_idx_expected(left, vars, carrier.as_ref())?;
         let rhs = self.conv_idx_expected(right, vars, carrier.as_ref())?;
+        if numeric_order {
+            // The ordering's operands must be numeric. A container the
+            // baked measure reads (`bytes-len hay`) is the measure's
+            // operand, not the comparison's, so it is exempt.
+            let measured = |t: &ITerm| {
+                matches!(
+                    t,
+                    ITerm::App(f, _)
+                        if matches!(&**f, ITerm::Fn(k) if k == "<builtin>.length" || k == BYTE_LENGTH_INDEX)
+                )
+            };
+            // The carrier of a comparison whose operand is a baked
+            // measure over a container is that container's own type, and
+            // the measure's result is the numeric value: the check applies
+            // to the measured side's RESULT, never to the container.
+            if let Some(carrier) = &carrier {
+                if !measured(&lhs) && !measured(&rhs) {
+                    self.check_numeric_or_float_index_carrier(carrier, left.span())?;
+                }
+            }
+        }
         Ok((carrier, lhs, rhs))
     }
 
+    pub(crate) fn extract_ast_type_head_name(ty: &ast::Type) -> Option<String> {
+        let mut cur = ty;
+        while let ast::Type::App(f, _, _) = cur {
+            cur = f;
+        }
+        match cur {
+            ast::Type::Con(p, _) => Some(p.parts().join("/")),
+            ast::Type::Var(n, _) => Some(n.text.clone()),
+            ast::Type::StrLit(s, _) => Some(s.clone()),
+            _ => None,
+        }
+    }
+
+    fn is_world_open_type_name(&self, name: &str) -> bool {
+        if name.starts_with("world/") {
+            return true;
+        }
+        if self.open_type_scopes.get(name) == Some(&crate::ast::OpenScope::World) {
+            return true;
+        }
+        let short = name.rsplit('/').next().unwrap_or(name).rsplit('.').next().unwrap_or(name);
+        let parts: Vec<&str> = name.split(['/', '.']).collect();
+        if let Ok(tk) = self.lookup_type(&parts).or_else(|_| self.lookup_type(&[short])) {
+            if self.open_type_scopes.get(&tk.identity) == Some(&crate::ast::OpenScope::World) {
+                return true;
+            }
+        }
+        if self.open_type_scopes.get(short) == Some(&crate::ast::OpenScope::World) {
+            return true;
+        }
+        if !self.current_module.is_empty()
+            && self
+                .open_type_scopes
+                .get(&format!("{}.{}", self.current_module, short))
+                == Some(&crate::ast::OpenScope::World)
+        {
+            return true;
+        }
+        if let Some(tk) = self.known_type(name).or_else(|| self.known_type(short)) {
+            if self.open_type_scopes.get(&tk.identity) == Some(&crate::ast::OpenScope::World) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn conv_meta_count_idx(
+        &self,
+        ty: &ast::Type,
+        expected: Option<&Ty>,
+        span: ast::Span,
+    ) -> Result<ITerm> {
+        if let Some(exp) = expected {
+            let exp_z = self.uni.zonk(exp);
+            if !matches!(exp_z, Ty::Nat | Ty::Int | Ty::Meta(_)) {
+                return Err(Error::at(
+                    span,
+                    format!("`meta-count` produces a `Nat` cardinality, not `{exp_z}`"),
+                ));
+            }
+        }
+        let Some(name) = Self::extract_ast_type_head_name(ty) else {
+            return Err(Error::at(span, "`meta-count` expects a data type name"));
+        };
+        if self.is_world_open_type_name(&name) && !self.in_world_root_scope {
+            return Err(Error::at(
+                span,
+                format!(
+                    "E-META-WORLD-IN-PACKAGE: `meta-count {name}` over `world`-scoped open data is restricted to Step-4 `world` modules/rules and cannot appear in package modules or exported `.cpk` signatures"
+                ),
+            ));
+        }
+        let short = name.rsplit('/').next().unwrap_or(&name).rsplit('.').next().unwrap_or(&name);
+        let parts: Vec<&str> = name.split(['/', '.']).collect();
+        // A `meta table`'s row record counts the table's rows, not its one
+        // constructor, so it falls through to the table lookups below.
+        let resolved_tk = self
+            .lookup_type(&parts)
+            .or_else(|_| self.lookup_type(&[short]))
+            .ok()
+            .or_else(|| self.known_type(&name).or_else(|| self.known_type(short)).cloned())
+            .filter(|tk| !self.meta_state.row_types.contains(&tk.identity));
+
+        let mut count: Option<usize> = None;
+        if let Some(ref tk) = resolved_tk {
+            let mut seen_ctors: HashSet<String> =
+                tk.ctors.iter().map(|(cn, _)| cn.clone()).collect();
+            for ov in self.meta_open_variants.values().flatten() {
+                if ov.type_identity == tk.identity {
+                    seen_ctors.insert(ov.ctor_name.clone());
+                }
+            }
+            if let Some(ref scx) = self.fold_scx {
+                for dep in scx.world_interfaces() {
+                    for ov in &dep.open_variants {
+                        if ov.type_identity == tk.identity {
+                            seen_ctors.insert(ov.ctor_name.clone());
+                        }
+                    }
+                }
+            }
+            count = Some(seen_ctors.len());
+        }
+        if count.is_none() {
+            let mut seen_ctors: HashSet<(String, String)> = HashSet::new();
+            for ov in self.meta_open_variants.values().flatten() {
+                let id_short = ov.type_identity.rsplit('.').next().unwrap_or(&ov.type_identity);
+                if ov.type_identity == name
+                    || id_short == short
+                    || ov.type_identity == format!("{}.{short}", self.current_module)
+                {
+                    seen_ctors.insert((ov.type_identity.clone(), ov.ctor_name.clone()));
+                }
+            }
+            if let Some(ref scx) = self.fold_scx {
+                for dep in scx.world_interfaces() {
+                    for ov in &dep.open_variants {
+                        let id_short = ov.type_identity.rsplit('.').next().unwrap_or(&ov.type_identity);
+                        if ov.type_identity == name
+                            || id_short == short
+                            || ov.type_identity == format!("{}.{short}", self.current_module)
+                        {
+                            seen_ctors.insert((ov.type_identity.clone(), ov.ctor_name.clone()));
+                        }
+                    }
+                }
+            }
+            if !seen_ctors.is_empty() {
+                count = Some(seen_ctors.len());
+            }
+        }
+        if count.is_none() {
+            let user_cur = format!("user/{}/{short}", self.current_module);
+            let pkg_name = format!("package/{short}");
+            let world_name = format!("world/{short}");
+            // Exact canonical match first, then scoped / short table match in `last_tables`.
+            if let Some(rows) = self
+                .meta_state
+                .last_tables
+                .get(&name)
+                .or_else(|| self.meta_state.last_tables.get(&user_cur))
+                .or_else(|| self.meta_state.last_tables.get(&pkg_name))
+                .or_else(|| self.meta_state.last_tables.get(&world_name))
+            {
+                count = Some(rows.len());
+            } else {
+                for (tbl, rows) in &self.meta_state.last_tables {
+                    let tbl_short = tbl.rsplit('/').next().unwrap_or(tbl.as_str());
+                    if tbl_short == short {
+                        count = Some(rows.len());
+                        break;
+                    }
+                }
+            }
+        }
+        if count.is_none() {
+            let fact_cnt = self
+                .meta_state
+                .facts
+                .iter()
+                .filter(|f| {
+                    let tbl_s = f.table.path.parts().join("/");
+                    let ft_short = tbl_s.rsplit('/').next().unwrap_or(tbl_s.as_str());
+                    tbl_s == name
+                        || tbl_s == format!("package/{short}")
+                        || tbl_s == format!("world/{short}")
+                        || ft_short == short
+                })
+                .count();
+            if fact_cnt > 0 {
+                count = Some(fact_cnt);
+            }
+        }
+        if count.is_none() {
+            if let Some(vs) = self
+                .meta_state
+                .open_variants
+                .get(&name)
+                .or_else(|| self.meta_state.open_variants.get(short))
+            {
+                count = Some(vs.len());
+            }
+        }
+        let n = count.unwrap_or(0);
+        Ok(ITerm::Num(n.to_string().into()))
+    }
+
+    fn conv_meta_witness_prop(
+        &self,
+        head_kw: &str,
+        args: &[&ast::Type],
+        span: ast::Span,
+    ) -> Result<PTerm> {
+        let mut flat: Vec<&ast::Type> = Vec::new();
+        if args.len() == 1 {
+            let mut cur = args[0];
+            while let ast::Type::App(f, a, _) = cur {
+                flat.push(a);
+                cur = f;
+            }
+            flat.push(cur);
+            flat.reverse();
+        } else {
+            flat.extend_from_slice(args);
+        }
+        let table_name = flat
+            .first()
+            .and_then(|t| Self::extract_ast_type_head_name(t))
+            .unwrap_or_default();
+        let mut arg_strs: Vec<String> = Vec::new();
+        for a in flat.iter().skip(1) {
+            if let Some(s) = Self::extract_ast_type_head_name(a) {
+                arg_strs.push(s);
+            } else if let ast::Type::Num(n, _) = a {
+                arg_strs.push(n.clone());
+            }
+        }
+        let touches_world = table_name.starts_with("world/")
+            || self.is_world_open_type_name(&table_name)
+            || arg_strs.iter().any(|a| self.is_world_open_type_name(a));
+        if touches_world && !self.in_world_root_scope {
+            return Err(Error::at(
+                span,
+                format!(
+                    "E-META-WORLD-IN-PACKAGE: `{head_kw}` over `world/...` is restricted strictly to Step-4 `world` modules/rules and is forbidden in package modules or exported `.cpk` signatures"
+                ),
+            ));
+        }
+
+        let short_tbl = table_name.rsplit('/').next().unwrap_or(&table_name);
+        let mut found_table = false;
+        let mut matched = false;
+        for (tbl, rows) in &self.meta_state.last_tables {
+            let tbl_short = tbl.rsplit('/').next().unwrap_or(tbl.as_str());
+            if tbl == &table_name
+                || tbl == &format!("package/{table_name}")
+                || tbl == &format!("world/{table_name}")
+                || tbl == &format!("user/{}/{table_name}", self.current_module)
+                || tbl_short == short_tbl
+            {
+                found_table = true;
+                if arg_strs.is_empty() {
+                    if !rows.is_empty() {
+                        matched = true;
+                        break;
+                    }
+                } else {
+                    for row in rows {
+                        let fits = arg_strs.iter().enumerate().all(|(i, want)| {
+                            row.get(i).is_some_and(|cell| {
+                                cell.as_str_like().is_some_and(|s| s == want)
+                                    || format!("{cell:?}") == *want
+                            })
+                        });
+                        if fits {
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if matched {
+                    break;
+                }
+            }
+        }
+        if !matched && !found_table {
+            for fact in &self.meta_state.facts {
+                let tbl_s = fact.table.path.parts().join("/");
+                let ft_short = tbl_s.rsplit('/').next().unwrap_or(tbl_s.as_str());
+                if tbl_s == table_name
+                    || tbl_s == format!("package/{table_name}")
+                    || tbl_s == format!("world/{table_name}")
+                    || ft_short == short_tbl
+                {
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        Ok(PTerm::Lit(matched))
+    }
+
+    pub(crate) fn record_elab_info(
+        &mut self,
+        env: &Env,
+        span: ast::Span,
+        expected_ty: Option<&Ty>,
+        inferred_ty: &Ty,
+        goal_before: Option<String>,
+        goal_after: Option<String>,
+    ) {
+        if !self.elab_info_enabled {
+            return;
+        }
+        let local_ctx: Vec<(String, String)> = env
+            .locals
+            .iter()
+            .map(|(n, _, sc)| (n.clone(), format!("{}", self.uni.zonk(&sc.ty))))
+            .collect();
+        self.elab_info_records.push(crate::core_facts::ElabInfoRecord {
+            span,
+            module: self.current_module.clone(),
+            expected_ty: expected_ty.map(|t| format!("{}", self.uni.zonk(t))),
+            inferred_ty: format!("{}", self.uni.zonk(inferred_ty)),
+            goal_before,
+            goal_after,
+            local_ctx,
+        });
+    }
+
+    #[crate::grows_stack]
     fn proposition_indices(&self, left: &ast::Type, right: &ast::Type, vars: &[String], numeric_order: bool) -> Result<(ITerm, ITerm)> {
         let (_, lhs, rhs) = self.proposition_indices_with_carrier(left, right, vars, numeric_order)?;
         Ok((lhs, rhs))
@@ -13473,6 +21609,7 @@ impl Checker {
     /// Convert a proposition: a comparison over index values, `Eq x y`,
     /// `Bisim x y`, `Not p`, a decidable predicate of the refinement vocabulary, or a
     /// bound proposition variable.
+    #[crate::grows_stack]
     fn conv_prop(&self, ty: &ast::Type, vars: &[String]) -> Result<PTerm> {
         // First handle quantifiers directly in `Prop` position.
         match ty {
@@ -13529,6 +21666,9 @@ impl Checker {
         let head = cur;
         let span = ty.span();
         match head {
+            ast::Type::Var(n, _) if matches!(n.source_spelling(), "meta-witness" | "meta-cell") && !args.is_empty() => {
+                return self.conv_meta_witness_prop(n.source_spelling(), &args, span);
+            }
             ast::Type::Var(op, _) if args.len() == 2 && (op.text == "&&" || op.text == "||" || op.text == "==>" || op.text == "<->") => {
                 let a = self.conv_prop(args[0], vars)?;
                 let b = self.conv_prop(args[1], vars)?;
@@ -13556,13 +21696,27 @@ impl Checker {
             ast::Type::Con(p, _) if args.is_empty() && (p.parts() == ["True"] || p.parts() == ["False"]) => {
                 Ok(PTerm::Lit(p.parts() == ["True"]))
             }
-            ast::Type::Con(p, _) if self.lookup_prop_predicate_fn(&p.parts().join(".")).is_some() => {
-                let name = p.parts().join(".");
-                let (canon, param_tys) = self.lookup_prop_predicate_fn(&name).unwrap();
+            ast::Type::Con(p, _) if {
+                let parts = p.parts();
+                let key = if parts.len() <= 1 {
+                    parts.join("/")
+                } else {
+                    format!("{}.{}", parts[..parts.len() - 1].join("/"), parts[parts.len() - 1])
+                };
+                self.lookup_prop_predicate_fn(&key).is_some()
+            } => {
+                let parts = p.parts();
+                let key = if parts.len() <= 1 {
+                    parts.join("/")
+                } else {
+                    format!("{}.{}", parts[..parts.len() - 1].join("/"), parts[parts.len() - 1])
+                };
+                let (canon, param_tys) = self.lookup_prop_predicate_fn(&key).unwrap();
+                let display_name = parts.join("/");
                 if param_tys.len() != args.len() {
                     return Err(Error::at(
                         span,
-                        format!("proposition `{name}` expects {} argument(s), got {}", param_tys.len(), args.len()),
+                        format!("proposition `{display_name}` expects {} argument(s), got {}", param_tys.len(), args.len()),
                     ));
                 }
                 let mut idx_args = Vec::with_capacity(args.len());
@@ -13608,15 +21762,15 @@ impl Checker {
                 // `NonZero n`, `Ascii s`, `Ordered xs`). The predicate's
                 // operand shapes are checked where the predicate is used
                 // (a refinement declaration or a `decide`).
-                let name = p.parts().join(".");
+                let name = p.parts().join("/");
                 let pf = PredFn::lookup(&name);
                 // If a user module defines its own `type Positive` or `type NonNegative`
-                // (outside `Data.Float`), let that named refinement take precedence.
+                // (outside `data/float`), let that named refinement take precedence.
                 let user_shadowed = matches!(pf, Some(PredFn::Positive | PredFn::NonNegative))
                     && self
                         .lookup_type_path(p)
                         .ok()
-                        .is_some_and(|tk| tk.refine.is_some() && tk.module != "Data.Float");
+                        .is_some_and(|tk| tk.refine.is_some() && tk.module != "data/float");
                 if let Some(pf) = pf.filter(|_| !user_shadowed) {
                     // Structural predicates also decide lists, strings and
                     // other containers. A numeric expectation here would
@@ -13627,19 +21781,10 @@ impl Checker {
                 // A named refinement's predicate applied to a value
                 // (`Sorted xs`, `NonEmpty xs`): nominal names are named
                 // predicates for readability, nothing more.
-                let info = self.lookup_type_path(p).ok();
-                let tk = info.filter(|i| i.refine.is_some());
-                if let Some(r) = tk.and_then(|t| t.refine) {
-                    if r.params.is_empty() {
-                        let operand = self.conv_idx_expected(args[0], vars, Some(&r.base))?;
-                        return Ok(Checker::subst_pt(
-                            &r.pred,
-                            &HashMap::from([(
-                                r.binder.clone(),
-                                Ty::Idx(Box::new(operand)),
-                            )]),
-                        ));
-                    }
+                if let Some(result) =
+                    self.named_refinement_predicate(p, &args, vars, span)
+                {
+                    return result;
                 }
                 Err(Error::at(
                     span,
@@ -13653,27 +21798,11 @@ impl Checker {
                 // its index arguments and a value (`InRange 0 255 r`, the
                 // predicate of the type `InRange 0 255 Nat`): one
                 // spelling for the type and its predicate.
-                let name = p.parts().join(".");
-                let tk = self.lookup_type_path(p).ok().filter(|i| i.refine.is_some());
-                if let Some(tk) = tk {
-                    let r = tk.refine.clone().expect("refine is some");
-                    let idx: Vec<&String> = r
-                        .params
-                        .iter()
-                        .zip(&tk.param_kinds)
-                        .filter(|(_, k)| matches!(k, ParamKind::Val(_)))
-                        .map(|(p, _)| p)
-                        .collect();
-                    if idx.len() + 1 == args.len() {
-                        let unit = Ty::Nat;
-                        let mut map: HashMap<String, Ty> = HashMap::new();
-                        for (p, a) in idx.iter().zip(&args) {
-                            map.insert((*p).clone(), Ty::Idx(Box::new(self.conv_idx(a, vars, &unit)?)));
-                        }
-                        let operand = self.conv_idx(args[args.len() - 1], vars, &unit)?;
-                        map.insert(r.binder.clone(), Ty::Idx(Box::new(operand)));
-                        return Ok(Checker::subst_pt(&r.pred, &map));
-                    }
+                let name = p.parts().join("/");
+                if let Some(result) =
+                    self.named_refinement_predicate(p, &args, vars, span)
+                {
+                    return result;
                 }
                 Err(Error::at(
                     span,
@@ -13735,6 +21864,7 @@ impl Checker {
     /// `length`/`toNat` vocabulary (never source a shadowing module could
     /// lie with), and proposition variables (their truth is assumed,
     /// never decided).
+    #[crate::grows_stack]
     fn check_pred_admissible(
         &self,
         pred: &PTerm,
@@ -13950,6 +22080,7 @@ impl Checker {
     /// such a value enters a stronger refinement of the same kind by the
     /// facts in scope (see `check_subsume`).
     pub(crate) fn is_comparison_refinement(rv: &RefineView) -> bool {
+        #[crate::grows_stack]
         fn ranges(p: &PTerm) -> bool {
             match p {
                 PTerm::Cmp(..) | PTerm::Eq(..) => true,
@@ -13960,9 +22091,24 @@ impl Checker {
         ranges(&rv.pred)
     }
 
+    /// A rebuilt anonymous point whose conjuncts were taken from a view
+    /// stated over `binder`. Those conjuncts name that binder, so the new
+    /// point must name it too: leaving them as written and reading the view
+    /// with a fresh `$it` would treat `r` in `0 <= r` as a free name rather
+    /// than the refined value (the bug `pred_binder`'s first-free-name
+    /// fallback used to hide). Renaming `binder` to `$it` keeps every
+    /// consumer that substitutes `$it` correct.
+    pub(crate) fn align_view_binder(predicate: &PTerm, binder: &str) -> PTerm {
+        if binder == "$it" {
+            return predicate.clone();
+        }
+        predicate.subst(binder, &ITerm::Var("$it".to_string().into()))
+    }
+
     /// `refined P T` (the anonymous lattice point of `T` by `P`), and
     /// `refined P` where the container is left to the ascription (the
     /// everyday form of partial weakening, refinement types design).
+    #[crate::grows_stack]
     fn conv_refine_former(
         &self,
         args: &[&ast::Type],
@@ -13998,6 +22144,36 @@ impl Checker {
             [binder] => pred.subst(binder, &ITerm::Var("$it".to_string().into())),
             _ => pred,
         };
+        // The former has no stated binder, so its refined value is the one
+        // name its predicate leaves free for it. Two cases leave none, and
+        // both are refused by the rule `{ x: T | P }` states explicitly:
+        // a predicate with no free name at all (`refined (3 < 5) Nat`)
+        // states nothing about the refined value, and a name the enclosing
+        // telescope already binds (`refined (i < 5) Nat` inside `(i: Nat)
+        // -> ...`) is that parameter, not the refined value, so the same
+        // predicate would be read as a fact about the parameter.
+        //
+        // The enclosing telescope's value binders are `index_carriers`; a
+        // signature binder the auto-binder scan generalized from the
+        // predicate itself is not one (`refined (0 <= r) Nat` leaves `r`
+        // free for the former).
+        if !pred.mentions("$it") {
+            let in_scope = self.index_carriers.borrow();
+            let candidate = free.iter().any(|name| {
+                !crate::types::is_positional_arg(name)
+                    && !in_scope.iter().any(|(local, _)| local == name)
+            });
+            drop(in_scope);
+            let _ = vars;
+            if !candidate {
+                return Err(Error::at(
+                    span,
+                    format!(
+                        "a refinement predicate must mention the refined binder: `{pred}` states nothing about the refined value of the `refined` former (name it with one free variable absent from the enclosing scope, as `refined (0 <= r) Nat` does)"
+                    ),
+                ));
+            }
+        }
         let mut out = vec![Ty::Prp(Box::new(pred))];
         if let Some(t) = args.get(1) {
             out.push(self.conv_type(t, vars)?);
@@ -14010,6 +22186,7 @@ impl Checker {
     /// refinement (`refined Ascii`, `refined Sorted`) is the predicate
     /// over the implicit binder, and a compound predicate binds its free
     /// names (`refined (length xs > 100 && Ascii xs)` binds `xs`).
+    #[crate::grows_stack]
     fn conv_pred_former(&self, ty: &ast::Type, vars: &[String]) -> Result<PTerm> {
         let mut args: Vec<&ast::Type> = Vec::new();
         let mut cur = ty;
@@ -14025,12 +22202,12 @@ impl Checker {
         args.reverse();
         if args.is_empty() {
             if let ast::Type::Con(p, span) = cur {
-                let name = p.parts().join(".");
+                let name = p.parts().join("/");
                 let user_shadowed = matches!(name.as_str(), "Positive" | "NonNegative")
                     && self
                         .lookup_type_path(p)
                         .ok()
-                        .is_some_and(|tk| tk.refine.is_some() && tk.module != "Data.Float");
+                        .is_some_and(|tk| tk.refine.is_some() && tk.module != "data/float");
                 if !user_shadowed {
                     if let Some(pf) = PredFn::lookup(&name) {
                         return Ok(PTerm::Pred(pf, Box::new(ITerm::Var("$it".to_string().into()))));
@@ -14050,6 +22227,21 @@ impl Checker {
                             Ty::Idx(Box::new(ITerm::Var("$it".to_string().into()))),
                         )]),
                     ));
+                }
+                if let Some(alias) = self.lookup_type_alias_path(p) {
+                    if alias.params.is_empty() {
+                        if let Some(result) = self.alias_refinement_predicate(&alias, &[], vars, *span) {
+                            return result;
+                        }
+                        if let Ok(expanded) = self.expand_type_alias_ty(&alias, &[], *span) {
+                            if let Some(rv) = self.refine_view(&expanded) {
+                                return Ok(rv.pred.subst(
+                                    &rv.binder,
+                                    &ITerm::Var("$it".to_string().into()),
+                                ));
+                            }
+                        }
+                    }
                 }
                 return Err(Error::at(
                     *span,
@@ -14075,33 +22267,42 @@ impl Checker {
     /// The names a predicate's index expressions introduce (anything
     /// that is not the built-in measure vocabulary or a resolvable
     /// value): the `refined` former's implicit binder.
+    #[crate::grows_stack]
     fn pred_binder_names(&self, ty: &ast::Type, out: &mut Vec<String>) {
-        let mut cur = ty;
-        loop {
-            match cur {
-                ast::Type::App(f, a, _) => {
-                    self.pred_binder_names(a, out);
-                    cur = f;
+        match ty {
+            ast::Type::App(f, a, _) => {
+                self.pred_binder_names(f, out);
+                self.pred_binder_names(a, out);
+            }
+            ast::Type::Infix(terms, _, _) | ast::Type::Tuple(terms, _) | ast::Type::List(terms, _) => {
+                for t in terms {
+                    self.pred_binder_names(t, out);
                 }
-                _ => break,
             }
-        }
-        if let ast::Type::Var(n, _) = cur {
-            let name = &n.text;
-            if name == "length" || name == "toNat" {
-                return;
+            ast::Type::Var(n, _) => {
+                let name = &n.text;
+                if name == "length" || name == "toNat" {
+                    return;
+                }
+                if self.lookup_value(None, name).is_ok() {
+                    return;
+                }
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
             }
-            if self.lookup_value(None, name).is_ok() {
-                return;
-            }
-            if !out.contains(name) {
-                out.push(name.clone());
-            }
+            // The head of an application is a predicate former or a
+            // function, never the implicit refined value: `NonZero n`
+            // binds `n`, and `NonZero` itself is the vocabulary's name
+            // (a `PredFn` or a named refinement), not a binder.
+            ast::Type::Con(_, _) => {}
+            _ => {}
         }
     }
 
     /// An arrow chain's final result with its refinement erased to the
     /// container, and the refinement's view (`None` for a plain result).
+    #[crate::grows_stack]
     fn split_result_refinement(&self, t: &Ty) -> (Ty, Option<RefineView>) {
         match t {
             Ty::Fun(d, m, e, c) => {
@@ -14115,6 +22316,938 @@ impl Checker {
                 _ => (other.clone(), None),
             },
         }
+    }
+
+    /// The result refinement an unqualified callee's declaration states,
+    /// resolved in the current module's scope as the body resolves it, with
+    /// its parameter names substituted by the given argument terms and its
+    /// refined binder by the bound name. `None` when the callee has no
+    /// result refinement, the call does not supply every parameter, or the
+    /// refinement names something other than the parameters (an implicit
+    /// `forall` value, a global) that the caller cannot state.
+    ///
+    /// Only a refinement the compiler checked is read: a definition's is
+    /// checked against its body, an instance method's against its class, an
+    /// effect operation's at every `resume`, and an intrinsic's against the
+    /// compiler's own promise. Reading such a refinement as a fact about the
+    /// call's result is sound: a caller's measure may rely on a callee's
+    /// postcondition, exactly as it may rely on an argument's precondition. A
+    /// foreign import's refined result is the C side's promise instead,
+    /// recorded in the build manifest as a trusted assumption
+    /// (`#[trust-contract]`, or Cinch's own runtime externs), and a `prim`
+    /// declaration's is its target fragment's claim. Calls rely on those for
+    /// typing, but a totality claim must not rest on them, so neither is read.
+    ///
+    /// A refinement that names a parameter (`(i: Nat) -> { r: Nat | i <= r }`)
+    /// states it positionally (`$a0 <= $it`; an arrow that stays dependent
+    /// keeps its own variable), so the parameters are read off the arrows in
+    /// order and substituted all at once: an argument that mentions another
+    /// parameter's name is not rewritten again.
+    ///
+    /// The refinement must state its fact over the refined value, and that
+    /// value must not be a parameter. A predicate that never names its binder
+    /// (`{ r: Nat | i < 5 }`) has none, and `pred_binder`'s fallback then
+    /// captures the first free name instead: a dependent parameter (`(n: Nat)
+    /// -> (m: { k: Nat | k <= n }) -> { r: Nat | n < 5 }` reads `n` as the
+    /// refined value), or nothing at all once the parameter is positional.
+    /// The callee's own check reads such a predicate through the same
+    /// capture, so it proved `0 < 5` of a body returning `0`, never `n < 5`;
+    /// substituting the arguments here would state of the caller's argument
+    /// a bound nobody checked.
+    pub(crate) fn call_result_refinement(
+        &self,
+        module: &str,
+        callee: &ast::VarPath,
+        args: &[ITerm],
+        binder: &str,
+    ) -> Option<PTerm> {
+        let value = self.resolve_call_head(module, &callee.quals, &callee.name)?;
+        if !matches!(
+            value.kind,
+            ValueKind::TopFn | ValueKind::Prim(_) | ValueKind::Method { .. } | ValueKind::EffectOp { .. }
+        ) {
+            return None;
+        }
+        let mut params: Vec<String> = Vec::new();
+        let mut result = &value.scheme.ty;
+        loop {
+            match result {
+                Ty::Fun(_, _, _, cod) => {
+                    params.push(format!("$a{}", params.len()));
+                    result = cod;
+                }
+                Ty::Pi { var, cod, .. } => {
+                    params.push(var.to_string());
+                    result = cod;
+                }
+                _ => break,
+            }
+        }
+        if params.len() != args.len() {
+            return None;
+        }
+        let RefineView { base: Some(_), pred, binder: refined } = self.refine_view(result)? else {
+            return None;
+        };
+        let mut mentioned = Vec::new();
+        pred.free_vars(&mut mentioned);
+        if !mentioned.iter().any(|v| *v == refined) || params.iter().any(|p| *p == refined) {
+            return None;
+        }
+        let mut actuals: Vec<(String, ITerm)> = params.into_iter().zip(args.iter().cloned()).collect();
+        actuals.push((refined, ITerm::Var(binder.to_string().into())));
+        if !mentioned.iter().all(|v| actuals.iter().any(|(formal, _)| formal == v)) {
+            return None;
+        }
+        let mut pred = pred;
+        for (i, (formal, _)) in actuals.iter().enumerate() {
+            pred = pred.subst(formal, &ITerm::Var(format!("$__result_ref_{i}").into()));
+        }
+        for (i, (_, actual)) in actuals.iter().enumerate() {
+            pred = pred.subst(&format!("$__result_ref_{i}"), actual);
+        }
+        Some(pred)
+    }
+
+    /// The value an unqualified call head in `module` names. In the module
+    /// being checked that is whatever its scope resolves the name to; a
+    /// mutual cycle can be verified after checking has moved on to another
+    /// module, whose scope says nothing about this one's, so there only the
+    /// module's own definition of the name is read.
+    fn resolve_unqualified_head(&self, module: &str, name: &str) -> Option<ValueInfo> {
+        if module == self.current_module {
+            self.lookup_value(None, name).ok()
+        } else {
+            self.qualified.get(&(module.to_string(), name.to_string())).cloned()
+        }
+    }
+
+    /// The same for a head as written, qualified or not. A qualifier is an
+    /// alias of the module being checked, so another module's reads as
+    /// nothing.
+    fn resolve_call_head(&self, module: &str, quals: &[ast::Name], name: &ast::Name) -> Option<ValueInfo> {
+        if let Some(binding) = name.resolved_binding() {
+            if binding.kind() != ast::RefKind::Value {
+                return None;
+            }
+            return self.qualified.get(&(binding.module().into(), binding.name().into())).cloned();
+        }
+        if quals.is_empty() {
+            return self.resolve_unqualified_head(module, &name.text);
+        }
+        if module != self.current_module {
+            return None;
+        }
+        let path = quals.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("/");
+        self.lookup_value(Some(&path), &name.text).ok()
+    }
+
+    /// Whether an unqualified name in the module being checked is the
+    /// library definition `identity`.
+    fn names_definition(&self, name: &str, identity: &str) -> bool {
+        crate::known::split_identity(identity).1 == name
+            && self.lookup_value(None, name).is_ok_and(|value| crate::known::is_definition(identity, &value.module, &value.name))
+    }
+
+    /// The meaning the termination reader gives a call head
+    /// in `module`, decided by the definition the head resolves to rather
+    /// than by its spelling.
+    ///
+    /// The reader reads a fixed vocabulary as arithmetic: the byte and
+    /// element counts are the baked length measure, the value-preserving
+    /// conversions are the identity, the comparisons state their relation
+    /// and the stepping intrinsics are arithmetic under their side
+    /// conditions. That meaning belongs to the base library's definitions,
+    /// not to their names. A module's own top-level `len-i64`, `not`
+    /// or `lt-any` shadows the prelude and is an ordinary function, and the
+    /// base library itself has names that fit a spelling rule without the
+    /// meaning (`fe-add` is field arithmetic, `nat-to-u32` saturates, the
+    /// B-tree's private `add` wraps). So a head has a meaning only when it
+    /// resolves to the definition of that name in its home module
+    /// (`termination_vocab_home`), or in the base facade, which a minimal
+    /// base uses to declare the vocabulary itself; the real facade only
+    /// re-exports. Either way the module must belong to the base package,
+    /// so no user module can supply the meaning.
+    ///
+    /// The result identifies the definition, so a renamed or qualified import
+    /// keeps its meaning, except that `string-count-add` is defined as
+    /// `wrapping-add-i64` and reads as it.
+    ///
+    /// A class method (`+`, `<`) means what the instance it dispatches
+    /// through computes, and the base defines `Add`, `Sub` and `Mul` only
+    /// at `Nat` and `Int`: a module may give `U64` an `Add` instance whose
+    /// `+` ignores its second operand. So a method call at `site` has a
+    /// meaning only by the instance its dictionary selects there
+    /// (`dispatch_meaning`); a dictionary passed in by a caller, or a
+    /// module's own instance, leaves it an ordinary function. A measure is
+    /// written in arithmetic and never elaborated, so it is read with no
+    /// site.
+    pub(crate) fn termination_vocab(&self, module: &str, quals: &[ast::Name], name: &ast::Name, site: Option<ast::Span>) -> Option<&'static str> {
+        let value = self.resolve_call_head(module, quals, name)?;
+        let (canonical, home) = Self::termination_vocab_home(&value.name, &value.module)?;
+        let declared_at_home = value.module == home
+            || (!self.prelude_default.is_empty() && value.module == self.prelude_default);
+        if !declared_at_home || !crate::driver::is_prelude_module(&value.module) {
+            return None;
+        }
+        if let (ValueKind::Method { .. }, Some(site)) = (&value.kind, site) {
+            return self.dispatch_meaning(module, site, canonical);
+        }
+        Some(canonical)
+    }
+
+    /// The meaning of the method occurrence at `site`, by the instance its
+    /// dictionary selects. The base library's own implicit instance at an
+    /// integer carrier computes the operator itself (`operator`). A base
+    /// named instance of the machine families, supplied with `with (sub =
+    /// WrappingSubI64)`, is defined as one intrinsic of its carrier
+    /// (`(-) x y = wrapping-sub-i64 x y` in `data/machine`), and the call
+    /// reads as that intrinsic, side conditions and all. Any other
+    /// dictionary, a module's own instance or one a caller passes in,
+    /// leaves the call opaque.
+    ///
+    /// A definition is termination-checked before its own wants are
+    /// solved, so a live want is resolved here exactly as the solver will
+    /// resolve it (`live_dispatch`). An occurrence in an earlier definition
+    /// was recorded when its want was solved (`record_method_dispatch`).
+    /// A class's default method is elaborated once per instance at the
+    /// same span, so a recorded site has a meaning only when every
+    /// recording of it selected the same instance.
+    fn dispatch_meaning(&self, module: &str, site: ast::Span, operator: &'static str) -> Option<&'static str> {
+        let info = match self.wants.iter().rev().find(|want| want.method && want.span == site) {
+            Some(want) => self.live_dispatch(want)?,
+            None => {
+                let mut recorded =
+                    self.method_dispatch.get(module)?.iter().filter(|(span, _)| *span == site).map(|(_, id)| id);
+                let first = recorded.next()?;
+                if recorded.any(|id| id != first) {
+                    return None;
+                }
+                self.instance_header(first.as_ref()?)?
+            }
+        };
+        if !crate::driver::is_prelude_module(&info.module) {
+            return None;
+        }
+        let machine = match info.target.args.first()? {
+            Ty::Nat | Ty::Int => None,
+            Ty::Prim(scalar) if !scalar.is_float() && *scalar != crate::types::Scalar::Char => Some(*scalar),
+            _ => return None,
+        };
+        if info.implicit {
+            return Some(operator);
+        }
+        // `WrappingSubI64: Sub I64` is `(-) x y = wrapping-sub-i64 x y`: the
+        // machine families' named instances (`data/machine`, and `data/wide`
+        // for the 128-bit carriers) each call the intrinsic their name spells.
+        // The family, the operation and the carrier are read off the name,
+        // and the operation must be the one called and the carrier the
+        // instance's own type.
+        let carrier = machine.filter(|_| matches!(info.module.as_str(), "data/machine" | "data/wide"))?;
+        let (family, rest) = [("Wrapping", "wrapping"), ("Saturating", "saturating")]
+            .iter()
+            .find_map(|(prefix, family)| info.name.strip_prefix(prefix).map(|rest| (*family, rest)))?;
+        let op = [("Add", "add", "+"), ("Sub", "sub", "-"), ("Mul", "mul", "*")]
+            .iter()
+            .find(|(prefix, _, spelled)| *spelled == operator && rest.strip_prefix(prefix) == Some(carrier.name()))
+            .map(|(_, op, _)| *op)?;
+        Self::termination_vocab_home(&format!("{family}-{op}-{}", carrier.lower_name()), &info.module).map(|(canonical, _)| canonical)
+    }
+
+    /// The instance a live method want selects, resolved as the solver
+    /// will resolve it: a dictionary it already selected, else a trial
+    /// resolution under a snapshot of the unifier that commits nothing
+    /// (`checked_comparison_method` reads its comparisons the same way).
+    /// A want whose class still has undetermined types could be answered
+    /// differently once they are known, so it selects nothing yet. A
+    /// dictionary bound in scope is an instance only when a `with` supply
+    /// bound it to a named instance (`supplied_dicts`).
+    /// The dictionary a live want selects, without resolving it to an
+    /// instance header: a `Binder` is a parameter dictionary the caller
+    /// supplies.
+    fn live_dispatch_dict(&self, want: &Want) -> Option<LocalId> {
+        let dictionary = match &want.solved {
+            Some(dictionary) => dictionary.clone(),
+            None => {
+                let wanted = self.uni.zonk_class(&want.class);
+                if wanted.args.iter().any(|ty| !self.uni.free_metas(ty).is_empty()) {
+                    return None;
+                }
+                let (_, _guard) = self.uni.enter_snapshot();
+                let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
+                let Solved(dictionary) = resolver.solve(&wanted, &want.scope, 0, want.span).ok()? else { return None };
+                dictionary
+            }
+        };
+        match dictionary {
+            DictExpr::Binder(local) => Some(local),
+            _ => None,
+        }
+    }
+
+    /// The dictionary a live want resolves to, as a `DictExpr`, so its
+    /// sub-dictionaries can be read before lowering.
+    fn live_dispatch_dict_expr(&self, want: &Want) -> Option<DictExpr> {
+        match &want.solved {
+            Some(dictionary) => Some(dictionary.clone()),
+            None => {
+                let wanted = self.uni.zonk_class(&want.class);
+                if wanted.args.iter().any(|ty| !self.uni.free_metas(ty).is_empty()) {
+                    return None;
+                }
+                let (_, _guard) = self.uni.enter_snapshot();
+                let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
+                let Solved(dictionary) = resolver.solve(&wanted, &want.scope, 0, want.span).ok()? else { return None };
+                Some(dictionary)
+            }
+        }
+    }
+
+    fn live_dispatch(&self, want: &Want) -> Option<&InstanceInfo> {
+        let selected;
+        let dictionary = match &want.solved {
+            Some(dictionary) => dictionary,
+            None => {
+                let wanted = self.uni.zonk_class(&want.class);
+                if wanted.args.iter().any(|ty| !self.uni.free_metas(ty).is_empty()) {
+                    return None;
+                }
+                let (_, _guard) = self.uni.enter_snapshot();
+                let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
+                let Solved(dictionary) = resolver.solve(&wanted, &want.scope, 0, want.span).ok()? else { return None };
+                selected = dictionary;
+                &selected
+            }
+        };
+        match dictionary {
+            DictExpr::Instance(id, ..) => self.instance_header(id),
+            DictExpr::Binder(local) => self.instance_header(self.supplied_dicts.get(local)?.instance()?),
+            _ => None,
+        }
+    }
+
+    /// Record, for each method occurrence whose want just resolved, the
+    /// instance dictionary it dispatches through (`None` for one a caller
+    /// passes in), keyed by the occurrence's source span. The termination
+    /// readers consult it to read `+` or `<` as arithmetic only where the
+    /// base library's instance runs (`termination_vocab`).
+    /// Record, per call span, the instance each resolved dictionary argument
+    /// names. A call `poly t n` passes `Run T`'s dictionary as an erased
+    /// argument; at walk time it is a `Hole`, resolved only when wants solve.
+    /// A callee that dispatches a method through that parameter reaches the
+    /// supplying instance's method, so the caller's edge is added from here.
+    fn record_call_dict_actuals(&mut self, wants: &[Want], solutions: &HashMap<usize, DictExpr>) {
+        // Transport each applied dictionary argument's *resolution tree*,
+        // keyed by the supplying definition and the callee it supplies, at the
+        // dictionary's position in that callee's parameter order. This runs
+        // from the wants, not from the caller's call-site row: a supplier with
+        // no row (`#[decreases]`, `corec`, `$`) still supplies its dictionary.
+        //
+        // The call a want belongs to is found by span when spans were
+        // recorded; a body elaborated without them attaches to every callee
+        // whose parameter order names the want's class.
+        let caller = self.current_declaration.clone();
+        let Some((module, name)) = caller.rsplit_once('.') else { return };
+        let key = (module.to_string(), name.to_string());
+        let belongs_to_key = |c: &(String, String)| {
+            c.0 == key.0 && (c.1 == key.1 || c.1.strip_prefix(&key.1).is_some_and(|s| s.starts_with('#')))
+        };
+        let mut claimed_wants: HashSet<usize> = HashSet::new();
+        for sites in [
+            self.runtime_call_sites.get_mut(&key).map(|(_, s)| s),
+            self.logical_call_sites.get_mut(&key).map(|(_, s)| s),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for site in sites.iter_mut() {
+                for &(pos, want_id) in &site.dict_wants {
+                    let Some(dictionary) = solutions.get(&want_id) else { continue };
+                    let Some(actual) = Self::dict_actual(dictionary, &self.supplied_dicts) else {
+                        continue;
+                    };
+                    if site.dict_actuals.len() <= pos {
+                        site.dict_actuals.resize(pos + 1, DictActual::Unknown);
+                    }
+                    site.dict_actuals[pos] = actual;
+                    claimed_wants.insert(want_id);
+                }
+            }
+        }
+        for (ckey, sites) in &mut self.cancellable_call_sites {
+            if !belongs_to_key(ckey) {
+                continue;
+            }
+            for site in sites.iter_mut() {
+                for &(pos, want_id) in &site.dict_wants {
+                    let Some(dictionary) = solutions.get(&want_id) else { continue };
+                    let Some(actual) = Self::dict_actual(dictionary, &self.supplied_dicts) else {
+                        continue;
+                    };
+                    if site.dict_actuals.len() <= pos {
+                        site.dict_actuals.resize(pos + 1, DictActual::Unknown);
+                    }
+                    site.dict_actuals[pos] = actual;
+                    claimed_wants.insert(want_id);
+                }
+            }
+        }
+        let instance_sub_dicts: HashMap<(String, String), usize> = self
+            .instance_list
+            .iter()
+            .map(|info| {
+                (
+                    (info.module.clone(), info.name.clone()),
+                    InstCtx::dicts(&info.ctx).len(),
+                )
+            })
+            .collect();
+        let method_sub_count = |callee: &(String, String)| -> usize {
+            let Some((inst_mod, inst_name)) = callee.0.rsplit_once('.') else { return 0 };
+            instance_sub_dicts
+                .get(&(inst_mod.to_string(), inst_name.to_string()))
+                .copied()
+                .unwrap_or(0)
+        };
+        let mut callees: Vec<((String, String), Option<ast::Span>)> = self
+            .runtime_call_sites
+            .get(&key)
+            .map(|(_, sites)| sites.iter().map(|site| (site.callee.clone(), site.span)).collect())
+            .unwrap_or_default();
+        for callee in self.pending_refs.iter().chain(self.definition_refs.get(&key).into_iter().flatten()) {
+            if !callees.iter().any(|(seen, _)| seen == callee) {
+                callees.push((callee.clone(), None));
+            }
+        }
+        let mut entries: Vec<((String, String), Option<ast::Span>, usize, DictActual)> = Vec::new();
+        let mut used_slots: Vec<((String, String), ast::Span, usize)> = Vec::new();
+        for want in wants.iter().filter(|want| !want.method && !claimed_wants.contains(&want.id)) {
+            let Some(dictionary) = solutions.get(&want.id) else { continue };
+            let Some(actual) = Self::dict_actual(dictionary, &self.supplied_dicts) else { continue };
+            for (callee, span) in &callees {
+                let sub_offset = method_sub_count(callee);
+                let classes: Option<Vec<String>> = self
+                    .param_dictionary_order
+                    .get(callee)
+                    .map(|order| order.iter().map(|(_, class)| class.clone()).collect())
+                    .or_else(|| {
+                        self.top_schemes
+                            .get(callee)
+                            .map(|scheme| scheme.ctx.iter().map(|(_, c)| c.class.clone()).collect())
+                    });
+                match (classes, span) {
+                    (None, Some(s)) if *s == want.span => {
+                        entries.push((callee.clone(), Some(*s), sub_offset, actual.clone()));
+                    }
+                    (None, None) => {
+                        entries.push((callee.clone(), None, sub_offset, actual.clone()));
+                    }
+                    (Some(classes), Some(s)) if *s == want.span => {
+                        if let Some(position) = classes.iter().enumerate().position(|(idx, class)| {
+                            idx >= sub_offset
+                                && *class == want.class.class
+                                && !used_slots.contains(&(callee.clone(), *s, idx))
+                        }) {
+                            used_slots.push((callee.clone(), *s, position));
+                            entries.push((callee.clone(), Some(*s), position, actual.clone()));
+                        }
+                    }
+                    (Some(classes), None) => {
+                        // Rowless / spanless call site: attach cleanly to every matching
+                        // class slot without blocking sibling calls or repeated callees.
+                        for (pos, class) in classes.iter().enumerate() {
+                            if pos >= sub_offset && *class == want.class.class {
+                                entries.push((callee.clone(), None, pos, actual.clone()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !entries.is_empty() {
+            self.applied_dict_actuals.entry(key).or_default().extend(entries);
+        }
+    }
+
+    /// The resolution tree of one dictionary, as a transportable actual: a
+    /// concrete instance with its sub-dictionaries, or a forwarded binder
+    /// (resolved through `supplied_dicts` when it names a `with` instance).
+    fn dict_actual(dictionary: &DictExpr, supplied: &HashMap<LocalId, DictActual>) -> Option<DictActual> {
+        match dictionary {
+            DictExpr::Instance(id, subs, _) => Some(DictActual::Instance(
+                id.clone(),
+                subs.iter()
+                    .map(|sub| Self::dict_actual(sub, supplied).unwrap_or(DictActual::Unknown))
+                    .collect(),
+            )),
+            DictExpr::Binder(local) => match supplied.get(local) {
+                Some(actual) => Some(actual.clone()),
+                None => Some(DictActual::Binder(*local)),
+            },
+            _ => None,
+        }
+    }
+
+    fn record_method_dispatch(&mut self, wants: &[Want], solutions: &HashMap<usize, DictExpr>) {
+        let caller = self.current_declaration.clone();
+        let caller_is_diverges = self.diverges_defs.contains(caller.as_str());
+        let resolved_wants = self.walk_resolved_wants.borrow().clone();
+        let mut sites = Vec::with_capacity(wants.len());
+        let mut edges: Vec<(usize, (String, String), (String, String), bool, Vec<DictActual>, Option<ast::Span>)> = Vec::new();
+        for want in wants.iter().filter(|want| want.method) {
+            enum Target {
+                One(GlobalId, Vec<DictActual>),
+                AllOfClass(String),
+                Param(LocalId, String),
+                None,
+            }
+            let (instance, target) = match solutions.get(&want.id) {
+                Some(DictExpr::Instance(id, subs, _)) => {
+                    let sub_actuals = subs
+                        .iter()
+                        .map(|s| Self::dict_actual(s, &self.supplied_dicts).unwrap_or(DictActual::Unknown))
+                        .collect();
+                    (Some(id.clone()), Target::One(id.clone(), sub_actuals))
+                }
+                Some(DictExpr::Binder(local)) => match self.supplied_dicts.get(local) {
+                    Some(DictActual::Instance(id, subs)) => {
+                        (Some(id.clone()), Target::One(id.clone(), subs.clone()))
+                    }
+                    Some(DictActual::Opaque(class)) => (None, Target::AllOfClass(class.clone())),
+                    None => (None, Target::Param(*local, want.class.class.clone())),
+                    _ => (None, Target::None),
+                },
+                _ => (None, Target::None),
+            };
+            if let (Some(slot), Some((caller_module, caller_name))) = (want.method_slot, caller.rsplit_once('.')) {
+                let caller_key = (caller_module.to_string(), caller_name.to_string());
+                let is_logical = self.logical.contains(&caller_key);
+                let cancel_span = want.in_cancellable_scope.then_some(want.span);
+                match target {
+                    Target::One(inst, sub_actuals) => {
+                        if let Some(info) = self.instance_header(&inst) {
+                            let class = info.target.class.clone();
+                            let method_name = class
+                                .rsplit_once('.')
+                                .and_then(|(module, name)| {
+                                    self.qualified_sigs.get(&(module.to_string(), name.to_string()))
+                                })
+                                .and_then(|sig| sig.methods.get(slot))
+                                .map(|(method, _)| method.clone());
+                            if let Some(method_name) = method_name {
+                                let unit = format!("{}.{}.{method_name}", info.module, info.name);
+                                if let Some((owner, member)) = unit.rsplit_once('.') {
+                                    let method_key = (owner.to_string(), member.to_string());
+                                    if want.unguarded_in_diverges {
+                                        self.unguarded_div_refs.insert((caller_key.clone(), method_key.clone()));
+                                    }
+                                    if let Some(sp) = cancel_span {
+                                        self.cancellable_scope_callees.push((
+                                            sp,
+                                            fn_id(owner, member).to_string(),
+                                            "cancellable scope",
+                                        ));
+                                    }
+                                    edges.push((
+                                        want.id,
+                                        caller_key,
+                                        method_key,
+                                        is_logical,
+                                        sub_actuals,
+                                        cancel_span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Target::AllOfClass(class) => {
+                        // Record an opaque class-wide dispatch on the caller so `.iface`
+                        // preserves fail-closed cross-module dispatch even when 0 instances exist here.
+                        {
+                            let mut table = self.param_dispatch.borrow_mut();
+                            let entry = table.entry(caller_key.clone()).or_default();
+                            match entry.iter_mut().find(|d| d.position == usize::MAX && d.class == class) {
+                                Some(d) => {
+                                    if !d.slots.iter().any(|(s, a)| *s == slot && a.is_empty()) {
+                                        d.slots.push((slot, Vec::new()));
+                                    }
+                                }
+                                None => entry.push(ParamDispatch {
+                                    binder: LocalId(usize::MAX),
+                                    position: usize::MAX,
+                                    class: class.clone(),
+                                    slots: vec![(slot, Vec::new())],
+                                }),
+                            }
+                        }
+                        if let Some(sp) = cancel_span {
+                            self.cancellable_scope_classes.push((sp, class.clone(), Some(slot)));
+                            let opaque_entry = self.cancellable_opaque_classes.entry(caller_key.clone()).or_default();
+                            if !opaque_entry.iter().any(|(c, s, _)| c == &class && *s == Some(slot)) {
+                                opaque_entry.push((class.clone(), Some(slot), sp));
+                            }
+                        }
+                        // A computed `with` dictionary whose target instance is statically unknown
+                        // fails closed: add a descent-less edge to every declared instance of `class`,
+                        // preserving positional `Unknown` placeholders for any parameterized sub-dicts.
+                        let method_name = class
+                            .rsplit_once('.')
+                            .and_then(|(module, name)| {
+                                self.qualified_sigs.get(&(module.to_string(), name.to_string()))
+                            })
+                            .and_then(|sig| sig.methods.get(slot))
+                            .map(|(method, _)| method.clone());
+                        if let Some(method_name) = method_name {
+                            for info in self.instance_list.iter().filter(|info| info.target.class == class) {
+                                let unit = format!("{}.{}.{method_name}", info.module, info.name);
+                                if let Some((owner, member)) = unit.rsplit_once('.') {
+                                    let method_key = (owner.to_string(), member.to_string());
+                                    if want.unguarded_in_diverges {
+                                        self.unguarded_div_refs.insert((caller_key.clone(), method_key.clone()));
+                                    }
+                                    if let Some(sp) = cancel_span {
+                                        self.cancellable_scope_callees.push((
+                                            sp,
+                                            fn_id(owner, member).to_string(),
+                                            "cancellable scope",
+                                        ));
+                                    }
+                                    let sub_count = InstCtx::dicts(&info.ctx).len();
+                                    edges.push((
+                                        want.id,
+                                        caller_key.clone(),
+                                        method_key,
+                                        is_logical,
+                                        vec![DictActual::Unknown; sub_count],
+                                        cancel_span,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Target::Param(local, class) => {
+                        let position = self
+                            .param_dictionary_order
+                            .get(&caller_key)
+                            .and_then(|order| order.iter().position(|(l, _)| *l == local))
+                            .unwrap_or(0);
+                        if want.unguarded_in_diverges {
+                            self.unguarded_param_dispatches
+                                .insert((caller_key.clone(), position, slot));
+                        }
+                        if let Some(sp) = cancel_span {
+                            let entry = self.cancellable_param_dispatches.entry(caller_key.clone()).or_default();
+                            if !entry.iter().any(|(p, _)| *p == position) {
+                                entry.push((position, sp));
+                            }
+                        }
+                        if caller_is_diverges {
+                            let mut table = self.param_dispatch.borrow_mut();
+                            let entry = table.entry(caller_key.clone()).or_default();
+                            match entry.iter_mut().find(|d| d.binder == local && d.class == class) {
+                                Some(d) => {
+                                    if !d.slots.iter().any(|(s, prev)| *s == slot && prev.is_empty()) {
+                                        d.slots.push((slot, Vec::new()));
+                                    }
+                                }
+                                None => entry.push(ParamDispatch {
+                                    binder: local,
+                                    position,
+                                    class,
+                                    slots: vec![(slot, Vec::new())],
+                                }),
+                            }
+                        }
+                    }
+                    Target::None => {}
+                }
+            }
+            sites.push((want.span, instance));
+        }
+        self.method_dispatch
+            .entry(self.current_module.clone())
+            .or_default()
+            .extend(sites);
+        for (want_id, caller, callee, is_logical, dict_actuals, cancel_span) in edges {
+            if is_logical {
+                let row = self.logical_refs.entry(caller.clone()).or_default();
+                if !row.contains(&callee) {
+                    row.push(callee.clone());
+                }
+                if !resolved_wants.contains(&want_id) {
+                    if let Some((_, sites)) = self.logical_call_sites.get_mut(&caller) {
+                        sites.push(LogicalCallSite { callee, args: Vec::new(), dict_actuals, dict_wants: Vec::new(), span: None, in_cancellable_scope: cancel_span });
+                    }
+                }
+                self.logical_refs_dirty = true;
+                continue;
+            }
+            if resolved_wants.contains(&want_id) {
+                continue;
+            }
+            if let Some((_, sites)) = self.runtime_call_sites.get_mut(&caller) {
+                sites.push(LogicalCallSite { callee, args: Vec::new(), dict_actuals, dict_wants: Vec::new(), span: None, in_cancellable_scope: cancel_span });
+            } else {
+                if let Some(sp) = cancel_span {
+                    self.cancellable_call_sites.entry(caller.clone()).or_default().push(
+                        LogicalCallSite {
+                            callee: callee.clone(),
+                            args: Vec::new(),
+                            dict_actuals: dict_actuals.clone(),
+                            dict_wants: Vec::new(),
+                            span: Some(sp),
+                            in_cancellable_scope: Some(sp),
+                        },
+                    );
+                }
+                if !dict_actuals.is_empty() {
+                    let applied = self.applied_dict_actuals.entry(caller.clone()).or_default();
+                    for (sub_i, sub_actual) in dict_actuals.into_iter().enumerate() {
+                        applied.push((callee.clone(), None, sub_i, sub_actual));
+                    }
+                }
+                let row = self.runtime_refs.entry(caller).or_default();
+                if !row.contains(&callee) {
+                    row.push(callee);
+                }
+            }
+            self.runtime_refs_dirty = true;
+        }
+    }
+
+    /// The declared result type of a call with `nargs`
+    /// arguments, resolved in the current module's scope as the body
+    /// resolves it, with a result refinement erased to its container. `None`
+    /// when the name does not resolve or the call is partial or
+    /// over-applied.
+    pub(crate) fn call_result_type(&self, module: &str, head: &ast::VarPath, nargs: usize) -> Option<Ty> {
+        let raw = self.call_result_type_raw(module, head, nargs)?;
+        Some(match self.refine_view(&raw) {
+            Some(RefineView { base: Some(base), .. }) => base,
+            _ => raw,
+        })
+    }
+
+    pub(crate) fn call_result_type_raw(&self, module: &str, head: &ast::VarPath, nargs: usize) -> Option<Ty> {
+        let value = self.resolve_call_head(module, &head.quals, &head.name)?;
+        let mut result = &value.scheme.ty;
+        for _ in 0..nargs {
+            match result {
+                Ty::Fun(_, _, _, cod) | Ty::Pi { cod, .. } => result = cod,
+                _ => return None,
+            }
+        }
+        if matches!(result, Ty::Fun(..) | Ty::Pi { .. }) {
+            return None;
+        }
+        Some(result.clone())
+    }
+
+    /// The result type of `head` applied to `actuals`, with every dependent
+    /// formal the type names replaced by the argument it was given. The raw
+    /// result type speaks of the callee's own parameter names (`step: (b:
+    /// Bytes) -> (i: Nat) -> { w: Nat | i + w <= bytes-len b }`), and a caller
+    /// that happens to bind the same names to other values would otherwise
+    /// read the callee's promise about its arguments as one about its own.
+    pub(crate) fn call_result_type_at(&self, module: &str, head: &ast::VarPath, actuals: &[ITerm]) -> Option<Ty> {
+        let value = self.resolve_call_head(module, &head.quals, &head.name)?;
+        let mut result = &value.scheme.ty;
+        let mut formals: Vec<(&str, &ITerm)> = Vec::new();
+        for actual in actuals {
+            match result {
+                Ty::Fun(_, _, _, cod) => result = cod,
+                Ty::Pi { var, cod, .. } => {
+                    formals.push((var.as_str(), actual));
+                    result = cod;
+                }
+                _ => return None,
+            }
+        }
+        if matches!(result, Ty::Fun(..) | Ty::Pi { .. }) {
+            return None;
+        }
+        let mut ty = result.clone();
+        for (i, (formal, _)) in formals.iter().enumerate() {
+            ty = ty.subst_idx(formal, &ITerm::Var(format!("$__result_formal_{i}").into()));
+        }
+        for (i, (_, actual)) in formals.iter().enumerate() {
+            ty = ty.subst_idx(&format!("$__result_formal_{i}"), actual);
+        }
+        Some(ty)
+    }
+
+    pub(crate) fn resolve_same_module_head(&self, module: &str, quals: &[ast::Name], name: &str) -> bool {
+        if !quals.is_empty() {
+            return quals.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("/") == module;
+        }
+        match self.resolve_unqualified_head(module, name) {
+            Some(v) => v.module == module,
+            None => true,
+        }
+    }
+
+    pub(crate) fn ctor_field_types(&self, module: &str, ctor: &ast::ConPath, scrut_ty: &Ty) -> Option<Vec<Ty>> {
+        let scrut_z = self.uni.zonk(scrut_ty);
+        let scrut_base = match self.refine_view(&scrut_z) {
+            Some(RefineView { base: Some(b), .. }) => self.uni.zonk(&b),
+            _ => scrut_z,
+        };
+        let last = ctor.segments.last()?.text.as_str();
+        let value = if ctor.segments.len() == 1 {
+            self.resolve_unqualified_head(module, last)?
+        } else {
+            let q = ctor.segments[..ctor.segments.len() - 1]
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>()
+                .join("/");
+            if module == self.current_module {
+                self.lookup_value(Some(&q), last).ok()?
+            } else {
+                self.qualified.get(&(q, last.to_string())).cloned()?
+            }
+        };
+        if !matches!(value.kind, ValueKind::Ctor { .. }) {
+            return None;
+        }
+        let mut doms = Vec::new();
+        let mut res = &value.scheme.ty;
+        loop {
+            match res {
+                Ty::Fun(d, _, _, c) | Ty::Pi { dom: d, cod: c, .. } => {
+                    doms.push(d.as_ref().clone());
+                    res = c.as_ref();
+                }
+                _ => break,
+            }
+        }
+        let mut ty_sub: HashMap<String, Ty> = HashMap::new();
+        if let (Ty::Adt(_, res_args), Ty::Adt(_, scrut_args)) = (res, &scrut_base) {
+            for (ra, sa) in res_args.iter().zip(scrut_args.iter()) {
+                if let Ty::Param(tv) = ra {
+                    ty_sub.insert(tv.to_string(), sa.clone());
+                }
+            }
+        }
+        Some(
+            doms.into_iter()
+                .map(|d| self.uni.zonk(&Self::subst_ty(&d, &ty_sub)))
+                .collect(),
+        )
+    }
+
+    /// The base-library definitions the termination reader gives a
+    /// meaning: each name's canonical spelling and the module that defines
+    /// it. Names outside this table are ordinary functions to the reader,
+    /// whatever they are called (see `termination_vocab`).
+    fn termination_vocab_home(name: &str, module: &str) -> Option<(&'static str, &'static str)> {
+        // A definition and its meaning. A name that says what it does by
+        // itself (`wrapping-shr-u64`) is its own meaning; one that needs its
+        // module (`data/nat.sub`, `data/int.sub`) means its whole identity,
+        // so a reader of the vocabulary can never confuse two homes.
+        const FIXED: &[(&str, &str)] = &[
+            ("data/bytes.len", "data/bytes.len"),
+            ("data/bytes.len-i64", "data/bytes.len-i64"),
+            ("data/string.length", "data/string.length"),
+            ("data/list.length", "data/list.length"),
+            ("data/nat.from-i64", "data/nat.from-i64"),
+            ("data/nat.to-i64", "data/nat.to-i64"),
+            ("data/nat.from-int", "data/nat.from-int"),
+            ("data/nat.to-int", "data/nat.to-int"),
+            ("data/nat.add", "data/nat.add"),
+            ("data/nat.sub", "data/nat.sub"),
+            ("data/nat.mul", "data/nat.mul"),
+            ("data/nat.div", "data/nat.div"),
+            ("data/nat.rem", "data/nat.rem"),
+            ("data/nat.saturating-sub", "saturating-sub"),
+            ("data/nat.saturating-sub-bounded", "saturating-sub-bounded"),
+            ("data/int.to-i64", "data/int.to-i64"),
+            ("data/int.add", "data/int.add"),
+            ("data/int.sub", "data/int.sub"),
+            ("data/machine.u32-to-nat", "u32-to-nat"),
+            ("data/machine.div-u64", "div-u64"),
+            ("data/machine.div-u32", "div-u32"),
+            ("data/machine.div-u16", "div-u16"),
+            ("data/machine.div-u8", "div-u8"),
+            ("data/machine.div-usize", "div-usize"),
+            ("prim/machine.raw-div-u64", "raw-div-u64"),
+            ("prim/machine.raw-div-u32", "raw-div-u32"),
+            ("prim/machine.raw-div-u16", "raw-div-u16"),
+            ("prim/machine.raw-div-u8", "raw-div-u8"),
+            ("prim/machine.wrapping-shr-u64", "wrapping-shr-u64"),
+            ("prim/machine.wrapping-shr-u32", "wrapping-shr-u32"),
+            ("prim/machine.wrapping-shr-u16", "wrapping-shr-u16"),
+            ("prim/machine.wrapping-shr-u8", "wrapping-shr-u8"),
+            ("data/machine.wrapping-shr-usize", "wrapping-shr-usize"),
+            ("data/float.shr-u64", "shr-u64"),
+            ("effect/test/property.sub-sat-u64", "sub-sat-u64"),
+            ("data/bool.not", "not"),
+            ("algebra/arithmetic.+", "+"),
+            ("algebra/arithmetic.-", "-"),
+            ("algebra/arithmetic.*", "*"),
+            ("algebra/arithmetic./", "/"),
+            ("algebra/arithmetic.%", "%"),
+            ("relation/eq.==", "=="),
+            ("relation/eq./=", "/="),
+            ("relation/ord.<", "<"),
+            ("relation/ord.<=", "<="),
+            ("relation/ord.>", ">"),
+            ("relation/ord.>=", ">="),
+        ];
+        if name == "string-count-add" {
+            return Some(("wrapping-add-i64", "data/string"));
+        }
+        if let Some(&(identity, meaning)) = FIXED.iter().find(|(id, _)| crate::known::is_definition(id, module, name)) {
+            return Some((meaning, crate::known::split_identity(identity).0));
+        }
+        // The base facade may declare the vocabulary itself, and its own
+        // `sub` does not say which carrier's it is.
+        let mut named = FIXED.iter().filter(|(id, _)| crate::known::split_identity(id).1 == name);
+        if let (Some(&(identity, meaning)), None) = (named.next(), named.next()) {
+            return Some((meaning, crate::known::split_identity(identity).0));
+        }
+        // The machine families: the stepping intrinsics and the
+        // comparisons, one per scalar carrier, each carrier's family in
+        // one home.
+        const FAMILIES: &[&str] = &[
+            "wrapping-add-", "wrapping-sub-", "wrapping-mul-", "saturating-sub-",
+            "lt-", "le-", "gt-", "ge-", "eq-", "ne-",
+        ];
+        const CARRIERS: &[(&str, &str)] = &[
+            ("u8", "prim/machine"),
+            ("u16", "prim/machine"),
+            ("u32", "prim/machine"),
+            ("u64", "prim/machine"),
+            ("i8", "prim/machine"),
+            ("i16", "prim/machine"),
+            ("i32", "prim/machine"),
+            ("i64", "prim/machine"),
+            ("usize", "data/machine"),
+            ("isize", "data/machine"),
+            ("u128", "data/wide"),
+            ("i128", "data/wide"),
+        ];
+        // The family members live in a static table, so the canonical
+        // spelling borrows from it for the life of the process.
+        static NAMES: std::sync::LazyLock<Vec<(String, &'static str)>> = std::sync::LazyLock::new(|| {
+            FAMILIES
+                .iter()
+                .flat_map(|family| CARRIERS.iter().map(move |(carrier, home)| (format!("{family}{carrier}"), *home)))
+                .collect()
+        });
+        if let Some(found) = NAMES.iter().find(|(n, _)| n == name) {
+            return Some((found.0.as_str(), found.1));
+        }
+        // The checked steps (`checked-add-i64 e 1`): `Some r` is the exact
+        // sum. Every carrier's pair is defined in `data/machine`.
+        static CHECKED: std::sync::LazyLock<Vec<String>> = std::sync::LazyLock::new(|| {
+            ["checked-add-", "checked-sub-"]
+                .iter()
+                .flat_map(|family| CARRIERS.iter().map(move |(carrier, _)| format!("{family}{carrier}")))
+                .collect()
+        });
+        CHECKED.iter().find(|n| *n == name).map(|n| (n.as_str(), "data/machine"))
     }
 
     /// Whether an intrinsic's promise (`prim_result_promise`) entails the
@@ -14175,6 +23308,7 @@ impl Checker {
     /// compared against its known signature through this view and
     /// `split_result_refinement`, so a declaration may add a
     /// precondition, and a promise only where the intrinsic keeps it.
+    #[crate::grows_stack]
     fn erase_param_refinements(&self, t: &Ty) -> Ty {
         match t {
             Ty::Fun(dom, m, eff, cod) => Ty::Fun(
@@ -14228,6 +23362,7 @@ impl Checker {
 
     /// The first refinement type name a type mentions (anywhere in its
     /// structure), for the preservation obligation's result scan.
+    #[crate::grows_stack]
     fn ty_refine_mention(&self, t: &Ty) -> Option<String> {
         if let Ty::Adt(n, args) = t {
             if self.known_type(n).is_some_and(|tk| tk.refine.is_some())
@@ -14267,6 +23402,12 @@ impl Checker {
     /// a rigid row variable from the enclosing `forall`.
     fn effect_head(&self, path: &ast::ConPath, declared: bool) -> Result<String> {
         let name = path.segments.last().ok_or_else(|| Error::plain("empty effect path"))?;
+        if path.segments.len() == 1 && name.text == "Diverge" {
+            return Err(Error::at(
+                name.span,
+                "effect `Diverge` has been retired in Draft 0.3; use `#[diverges]` or `#[decreases(...)]` instead",
+            ));
+        }
         let lookup = |owner: &str, member: &str| self.effect_bindings.get(&(owner.to_string(), member.to_string())).cloned();
         if let Some(binding) = name.declaration_binding() {
             let (owner, member) = self.declaration_bindings.get(&(binding.clone(), ast::RefKind::Effect))
@@ -14282,11 +23423,11 @@ impl Checker {
             if let Some(binding) = scope.candidates(ast::RefKind::Effect).first() {
                 return lookup(binding.module(), binding.name()).ok_or_else(|| Error::at(name.span, "captured effect is no longer available"));
             }
-            if declared || path.segments.len() != 1 { return Err(Error::at(name.span, format!("unknown effect {} (not bound in captured source scope {})", path.parts().join("."), scope.origin()))); }
+            if declared || path.segments.len() != 1 { return Err(Error::at(name.span, format!("unknown effect {} (not bound in captured source scope {})", path.parts().join("/"), scope.origin()))); }
             // Existing open rows also contain symbolic labels, including
             // Foreign, Diverge and capability effects without operation tables.
             // A frozen symbolic label never acquires a caller's owned effect.
-            return Ok(path.parts().join("."));
+            return Ok(path.parts().join("/"));
         }
         if name.local_binding().is_some() { return Err(Error::at(name.span, "a value binding is not an effect name")); }
         let reference = ast::RefSite { kind: ast::RefKind::Effect,
@@ -14299,9 +23440,10 @@ impl Checker {
             if self.effects.contains_key(&name.text) { return Ok(name.text.clone()); }
             if !declared { return Ok(name.text.clone()); }
         }
-        Err(Error::at(name.span, format!("unknown effect {}", path.parts().join("."))))
+        Err(Error::at(name.span, format!("unknown effect {}", path.parts().join("/"))))
     }
 
+    #[crate::grows_stack]
     fn conv_row(&self, e: &ast::EffectRow, vars: &[String]) -> Result<EffRow> {
         let mut labels = Vec::new();
         for (idx, (path, args)) in e.labels.iter().enumerate() {
@@ -14338,34 +23480,26 @@ impl Checker {
                 let ty = self.conv_type(&ty_ast, vars)?;
                 labels.push(EffLabel::with_ty(head, ty));
             } else {
-                let arg = match args.as_slice() {
-                    [] => None,
-                    [n] => {
-                        self.check_declared_region_role(&n.text, n.span)?;
-                        Some(n.text.clone())
-                    }
+                labels.push(match args.as_slice() {
+                    [] => EffLabel::plain(head),
+                    [n] => self.written_region_label(head, n)?,
                     _ => {
                         return Err(Error::at(
                             path.span(),
                             "effect labels take at most one region argument in the bootstrap slice",
                         ));
                     }
-                };
-                labels.push(EffLabel { head: head.into(), arg: arg.map(|a| a.as_str().into()), ty_arg: None });
+                });
             }
         }
-        let tail = match &e.tail {
-            None => RowTail::Closed,
-            Some(n) => {
-                if !vars.contains(&n.text) {
-                    return Err(Error::at(
-                        n.span,
-                        format!("unknown row variable {}", n.text),
-                    ));
-                }
-                RowTail::Rigid(n.text.clone().into())
+        let mut tails = Vec::new();
+        for n in &e.tails {
+            if !vars.contains(&n.text) {
+                return Err(Error::at(n.span, format!("unknown row variable {}", n.text)));
             }
-        };
+            tails.push(RowTail::Rigid(n.text.clone().into()));
+        }
+        let tail = RowTail::join(tails);
         Ok(EffRow { labels, tail })
     }
 
@@ -14386,6 +23520,7 @@ impl Checker {
 
     /// Convert a possibly applied type. `Thunk {e} a` and `Lazy {e} r a`
     /// are builtin type constructors taking an effect-row argument first.
+    #[crate::grows_stack]
     fn conv_spine(
         &self,
         ty: &ast::Type,
@@ -14404,24 +23539,40 @@ impl Checker {
                     args.push(Arg::Ty((**a).clone()));
                     cur = f;
                 }
-                ast::Type::AppRow(f, r, _) => {
-                    args.push(Arg::Row(r.clone()));
-                    cur = f;
-                }
                 _ => break,
             }
         }
         args.reverse();
+        if matches!(cur, ast::Type::Con(p, _) if matches!(p.parts().as_slice(), ["Thunk"] | ["Lazy"])) {
+            if let Some(Arg::Ty(ast::Type::Comp(row, inner, _))) = args.first() {
+                if matches!(**inner, ast::Type::Unit(_)) {
+                    args[0] = Arg::Row(row.clone());
+                }
+            }
+        }
         let head_span = cur.span();
         // Propositions (`i < n`, `Eq x y`, `Not p`) are types in `Prop`
         // (the surface shares term syntax between kinds, types and
         // values), and arithmetic computes index values, not types.
         let head_name = match cur {
             ast::Type::Var(n, _) => Some(n.text.clone()),
-            ast::Type::Con(p, _) => Some(p.parts().join(".")),
+            ast::Type::Con(p, _) => {
+                let parts = p.parts();
+                if parts.len() <= 1 {
+                    Some(parts.join("/"))
+                } else {
+                    Some(format!("{}.{}", parts[..parts.len() - 1].join("/"), parts[parts.len() - 1]))
+                }
+            }
             _ => None,
         };
         match head_name.as_deref() {
+            Some("meta-count") if args.len() == 1 => {
+                return Ok(Ty::Idx(Box::new(self.conv_idx(ty, vars, &Ty::Nat)?)));
+            }
+            Some("meta-witness" | "meta-cell") if !args.is_empty() => {
+                return Ok(Ty::Prp(Box::new(self.conv_prop(ty, vars)?)));
+            }
             Some("<" | "<=" | ">" | ">=" | "==" | "=" | "/=" | "!=") => {
                 return Ok(Ty::Prp(Box::new(self.conv_prop(ty, vars)?)));
             }
@@ -14611,37 +23762,33 @@ impl Checker {
                         Ty::Mut(region.into(), Box::new(inner))
                     });
                 }
+                (["Ref"] | ["Mut"], [Arg::Ty(_)]) => {
+                    return Err(Error::at(head_span, ELIDED_BORROW_RETURN_ERR));
+                }
                 (["Ref"] | ["Mut"], _) => {
                     return Err(Error::at(
                         head_span,
                         "Ref and Mut must be fully applied as `Ref r a` and `Mut r a`",
                     ));
                 }
-                (["Io"], [Arg::Ty(r)]) => {
-                    // `Io r`: runtime evidence for identity `r` (decision
-                    // D21).
-                    let region = match r {
-                        ast::Type::Var(n, _) => {
-                            if !vars.contains(&n.text) {
-                                return Err(Error::at(
-                                    n.span,
-                                    format!("unknown region variable {}", n.text),
-                                ));
-                            }
-                            n.text.clone()
-                        }
-                        other => {
-                            return Err(Error::at(
-                                other.span(),
-                                "the argument of Io is a runtime identity (a region variable)",
-                            ));
-                        }
-                    };
-                    self.check_declared_region_role(&region, r.span())?;
-                    return Ok(Ty::Adt("Io".into(), vec![Ty::Region(region.into())]));
+                (["Runtime"], [Arg::Ty(r)]) => {
+                    let region = self.region_arg(r, vars, "Runtime's runtime identity")?;
+                    return Ok(Ty::Adt("Runtime".into(), vec![Ty::Region(region.into())]));
                 }
-                (["Io"], _) => {
-                    return Err(Error::at(head_span, "Io must be fully applied as `Io r`"));
+                (["Runtime"], _) => {
+                    return Err(Error::at(head_span, "Runtime must be fully applied as `Runtime r`"));
+                }
+                (["Managed"], [Arg::Ty(a)]) => {
+                    return Ok(Ty::Adt("Managed".into(), vec![self.conv_type(a, vars)?]));
+                }
+                (["LocalManaged"], [Arg::Ty(a)]) => {
+                    return Ok(Ty::Adt("LocalManaged".into(), vec![self.conv_type(a, vars)?]));
+                }
+                (["Managed"] | ["LocalManaged"], _) => {
+                    return Err(Error::at(
+                        head_span,
+                        "Managed and LocalManaged must be fully applied to one type (`Managed a`, `LocalManaged a`)",
+                    ));
                 }
                 (["Scope"], [Arg::Ty(r), Arg::Ty(s)]) => {
                     // `Scope r s`: a structured scope of runtime identity
@@ -14709,6 +23856,9 @@ impl Checker {
                         role: PtrRole::Out,
                         pointee: Box::new(self.conv_type(a, vars)?),
                     });
+                }
+                (["Owned"], [Arg::Ty(a)]) => {
+                    return Ok(Ty::Adt("Owned".into(), vec![self.conv_type(a, vars)?]));
                 }
                 (["Owned"], [Arg::Ty(tok), Arg::Ty(a)]) => {
                     let alloc = match tok {
@@ -14871,8 +24021,72 @@ impl Checker {
                     }
                     return self.conv_promoted_ctor(&ci, &arg_tys, vars, expected_data, *span);
                 }
+                if ty_res.is_err() {
+                    if let Some(alias) = self.lookup_type_alias_path(p) {
+                        if args.len() < alias.params.len() {
+                            return Err(Error::at(
+                                *span,
+                                format!(
+                                    "type alias `{}` expects {} argument{}, got {}",
+                                    alias.name,
+                                    alias.params.len(),
+                                    if alias.params.len() == 1 { "" } else { "s" },
+                                    args.len()
+                                ),
+                            ));
+                        }
+                        let mut conv_args = Vec::with_capacity(args.len());
+                        for (i, a) in args.into_iter().enumerate() {
+                            match a {
+                                Arg::Ty(t) => {
+                                    let slot = alias.param_kinds.get(i).cloned();
+                                    let arg = match &slot {
+                                        Some(ParamKind::Region) => {
+                                            self.conv_kind(&t, vars, Some(&ParamKind::Region))?
+                                        }
+                                        Some(ParamKind::Val(Ty::Bool)) => {
+                                            self.conv_promoted(&t, vars, Some(&Ty::Bool))?
+                                        }
+                                        Some(ParamKind::Val(vty)) => {
+                                            Ty::Idx(Box::new(self.conv_idx(&t, vars, vty)?))
+                                        }
+                                        Some(ParamKind::Data(dty)) => {
+                                            self.conv_promoted(&t, vars, Some(dty))?
+                                        }
+                                        Some(ParamKind::Prop) => {
+                                            Ty::Prp(Box::new(self.conv_prop(&t, vars)?))
+                                        }
+                                        Some(k @ ParamKind::Con(_)) => {
+                                            self.conv_kind(&t, vars, Some(k))?
+                                        }
+                                        _ => self.conv_kind(&t, vars, None)?,
+                                    };
+                                    if !self.in_kind_annotation.get() {
+                                        if let Ty::Sort(Sort::Type(n)) = &arg {
+                                            return Err(Error::at(
+                                                t.span(),
+                                                format!(
+                                                    "the universe `Type {n}` has kind `Type {}`: `Type : Type` is not admitted",
+                                                    n + 1
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    conv_args.push(arg);
+                                }
+                                Arg::Row(r) => {
+                                    return Err(Error::at(
+                                        r.span,
+                                        "effect rows may only appear as arguments to Thunk and Lazy",
+                                    ));
+                                }
+                            }
+                        }
+                        return self.expand_type_alias_ty(&alias, &conv_args, *span);
+                    }
+                }
                 let ti = ty_res.map_err(|_| {
-                    Error::at(*span, format!("unknown type {}", p.parts().join(".")))
+                    Error::at(*span, format!("unknown type {}", p.parts().join("/")))
                 })?;
                 if self.idx_type_families.contains(&ti.identity) {
                     if expect.is_none() || matches!(expect, Some(ParamKind::Data(_))) {
@@ -14882,7 +24096,7 @@ impl Checker {
                         *span,
                         format!(
                             "type family {} computes an index value (`Nat`), not a type; index values appear as arguments of an indexed family or in a proposition",
-                            p.parts().join(".")
+                            p.parts().join("/")
                         ),
                     ));
                 }
@@ -14950,6 +24164,7 @@ impl Checker {
         Ok(result)
     }
 
+    #[crate::grows_stack]
     fn conv_raw(
         &self,
         ty: &ast::Type,
@@ -14957,6 +24172,7 @@ impl Checker {
         expect: Option<&ParamKind>,
     ) -> Result<Ty> {
         match ty {
+            ast::Type::Named(_, sp) => Err(Error::at(*sp, "unresolved named type application")),
             ast::Type::IndexOperand(value, _, _) => Ok(Ty::Idx(Box::new(self.uni.resolve_idx(value)))),
             ast::Type::IndexAnnotated(..) => Ok(Ty::Idx(Box::new(self.conv_idx_expected(ty, vars, None)?))),
             ast::Type::Elaborated(scheme, span) => {
@@ -14976,7 +24192,7 @@ impl Checker {
                     ["Bool"] => Ok(Ty::Bool),
                     ["Unit"] => Ok(Ty::Unit),
                     ["Bytes"] => Ok(Ty::Bytes),
-                    ["Sym"] => Ok(Ty::Sym),
+                    ["Symbol"] => Ok(Ty::Sym),
                     // Universes (dependent core kernel design, section 2):
                     // `Type` is `Type 0`, and `Type : Type 1`, so
                     // `Type : Type` is never admitted.
@@ -14985,9 +24201,9 @@ impl Checker {
                     ["True"] => Ok(Ty::Prp(Box::new(PTerm::Lit(true)))),
                     ["False"] => Ok(Ty::Prp(Box::new(PTerm::Lit(false)))),
                     ["CVoid"] => Ok(Ty::Unit),
-                    ["Thunk"] | ["Lazy"] | ["Later"] | ["Ref"] | ["Mut"] | ["Io"] => Err(Error::at(
+                    ["Thunk"] | ["Lazy"] | ["Later"] | ["Ref"] | ["Mut"] => Err(Error::at(
                         *span,
-                        "Thunk, Lazy, Later, Ref, Mut and Io must be fully applied (`Thunk {e} a`, `Lazy {e} r a`, `Later a`, `Ref r a`, `Mut r a`, `Io r`)",
+                        "Thunk, Lazy, Later, Ref and Mut must be fully applied (`[e] a`, `Lazy [e] r a`, `Later a`, `Ref r a`, `Mut r a`)",
                     )),
                     ["RawPtr"] | ["Borrowed"] | ["Retained"] | ["Owned"] | ["Out"]
                     | ["MaybeNull"] => Err(Error::at(
@@ -15053,7 +24269,7 @@ impl Checker {
                                         *span,
                                         format!(
                                             "type family {} computes an index value (`Nat`), not a type; index values appear as arguments of an indexed family or in a proposition",
-                                            parts.join(".")
+                                            parts.join("/")
                                         ),
                                     ));
                                 }
@@ -15065,7 +24281,10 @@ impl Checker {
                                 if let Some(ci) = self.lookup_promoted_ctor_path(p) {
                                     return self.conv_promoted_ctor(&ci, &[], vars, expected_data, *span);
                                 }
-                                Err(Error::at(*span, format!("unknown type {}", parts.join("."))))
+                                if let Some(alias) = self.lookup_type_alias_path(p) {
+                                    return self.expand_type_alias_ty(&alias, &[], *span);
+                                }
+                                Err(Error::at(*span, format!("unknown type {}", parts.join("/"))))
                             }
                         }
                     }
@@ -15093,7 +24312,7 @@ impl Checker {
                                         *span,
                                         format!(
                                             "type family {} computes an index value (`Nat`), not a type; index values appear as arguments of an indexed family or in a proposition",
-                                            parts.join(".")
+                                            parts.join("/")
                                         ),
                                     ));
                                 }
@@ -15103,7 +24322,10 @@ impl Checker {
                                 if let Some(ci) = self.lookup_promoted_ctor_path(p) {
                                     return self.conv_promoted_ctor(&ci, &[], vars, expected_data, *span);
                                 }
-                                Err(Error::at(*span, format!("unknown type {}", parts.join("."))))
+                                if let Some(alias) = self.lookup_type_alias_path(p) {
+                                    return self.expand_type_alias_ty(&alias, &[], *span);
+                                }
+                                Err(Error::at(*span, format!("unknown type {}", parts.join("/"))))
                             }
                         }
                     }
@@ -15142,34 +24364,102 @@ impl Checker {
                     Err(Error::at(n.span, format!("unknown type variable {}", n.text)))
                 }
             }
-            ast::Type::App(_, _, _) | ast::Type::AppRow(_, _, _) => {
+            ast::Type::App(_, _, _) => {
                 self.conv_spine(ty, vars, expect)
             }
-            ast::Type::Fun { arg, mult, eff, res, span } => {
+            ast::Type::Comp(e, inner, _) => {
+                let eff = self.conv_row(e, vars)?;
+                let inner = self.conv_type(inner, vars)?;
+                Ok(Ty::Thunk {
+                    eff,
+                    inner: Box::new(inner),
+                })
+            }
+            ast::Type::Fun { arg, mult, res, span } => {
                 let arg_ty = self.conv_type(arg, vars)?;
                 let m = match mult {
                     Some(n) => Mult::parse(&n.text)
                         .ok_or_else(|| Error::at(n.span, format!("unknown multiplicity {}", n.text)))?,
-                    None => default_mult(&arg_ty),
+                    None => {
+                        let tm = self.type_mult(&arg_ty);
+                        if tm == Mult::Aff {
+                            Mult::Aff
+                        } else if crate::types::mentions_task(&arg_ty) {
+                            Mult::One
+                        } else {
+                            default_mult(&arg_ty)
+                        }
+                    }
                 };
-                self.check_later_mult(&arg_ty, m, *span)?;
-                let eff = match eff {
-                    Some(e) => self.conv_row(e, vars)?,
-                    None => EffRow::pure(),
+                self.check_later_mult(&arg_ty, mult.is_some(), m, *span)?;
+                let (eff, res_inner) = match res.as_ref() {
+                    ast::Type::Comp(e, inner, _) => (self.conv_row(e, vars)?, inner.as_ref()),
+                    other => (EffRow::pure(), other),
                 };
                 let _ = span;
-                Ok(Ty::fun_mult(arg_ty, m, eff, self.conv_type(res, vars)?))
+                Ok(Ty::fun_mult(arg_ty, m, eff, self.conv_type(res_inner, vars)?))
             }
             ast::Type::Forall(binders, body, span) => self.conv_nested_forall(binders, body, vars, *span),
-            ast::Type::Using(cs, body, span) => {
+            ast::Type::Constraint(cs, body, span) => {
+                // A constraint names the value parameters of the telescope
+                // it guards (`(lim16-n + 16 <= bytes-len hay) => (hay: Bytes)
+                // -> ...`): the parameters' carriers are what the
+                // proposition's index terms read, so register them before
+                // converting the clauses.
+                let mut pre_registered = 0usize;
+                let mut telescope = body.as_ref();
+                while let ast::Type::DepFun(name, ann, _, res, _) = telescope {
+                    let carrier = match &**ann {
+                        ast::Type::Refine { base, .. } => self.conv_type(base, vars)?,
+                        other => self.conv_type(other, vars)?,
+                    };
+                    self.index_carriers
+                        .borrow_mut()
+                        .push((name.text.clone(), carrier));
+                    pre_registered += 1;
+                    telescope = res.as_ref();
+                }
+                for _ in 0..pre_registered {
+                    let _ = self.index_carriers.borrow_mut().pop();
+                }
+                let _ = pre_registered;
                 let mut ctx = Vec::new();
                 for c in cs {
                     match c {
-                        ast::Oblig::Class(class) => ctx.push(self.conv_class(class, vars)?),
-                        ast::Oblig::Preserves { .. } | ast::Oblig::Pred(_) => {
+                        ast::Oblig::Class(class) => match self.conv_class(class, vars) {
+                            Ok(pair) => ctx.push(pair),
+                            Err(sig_err) if class.name.is_none() && self.lookup_sig(&class.class).is_err() => {
+                                let pred_ty = Self::reconstruct_constraint_type(class);
+                                match self.conv_pred_former(&pred_ty, vars) {
+                                    Ok(_) => {
+                                        return Err(Error::at(
+                                            *span,
+                                            "higher-rank constraints support dictionary and capability constraints (`name: Class ...`), not value predicates",
+                                        ))
+                                    }
+                                    Err(pred_err) => {
+                                        if self.is_known_predicate_head(&class.class) {
+                                            return Err(pred_err);
+                                        }
+                                        return Err(Error::at(class.span, sig_err.message));
+                                    }
+                                }
+                            }
+                            Err(e) => return Err(e),
+                        },
+                        ast::Oblig::Pred(t) => {
+                            // A per-argument predicate in a nested
+                            // `... => (xs: T) -> ...` position states a
+                            // refinement obligation the caller discharges
+                            // (`Sorted xs => (xs: List a) -> ...`); the
+                            // signature path records it, and a nested arrow
+                            // still checks the proposition is well formed.
+                            self.conv_prop(t, vars)?;
+                        }
+                        ast::Oblig::Preserves { .. } | ast::Oblig::Splice(..) => {
                             return Err(Error::at(
                                 *span,
-                                "higher-rank `using` constraints support dictionary and capability constraints (`name :: Class ...`), not value predicates",
+                                "higher-rank constraints support dictionary and capability constraints (`name : Class ...`), not value predicates",
                             ))
                         }
                     }
@@ -15181,31 +24471,128 @@ impl Checker {
                     Ok(Ty::Qual(ctx, Box::new(inner)))
                 }
             }
-            ast::Type::DepFun(name, ann, mult, eff, res, span) => {
+            ast::Type::Refine { binder, base, pred, span } => {
+                // A refinement binder names the refined value and is
+                // scoped to the refinement, so it may restate a value
+                // parameter's name (`(x: { x: F32 | Finite x })`, the
+                // natural spelling of "this argument is finite"). It must
+                // not shadow a type, index, proposition, row or region
+                // variable: the predicate's references to those keep
+                // their enclosing meaning, and silently rebinding one
+                // would change what the refinement says.
+                if binder.text != "_" && vars.contains(&binder.text) {
+                    let shadows_non_value = self
+                        .kind_constraints
+                        .borrow()
+                        .iter()
+                        .rev()
+                        .find(|(name, _)| name == &binder.text)
+                        .map(|(_, kind)| !matches!(kind, ParamKind::Val(_)))
+                        .unwrap_or(true);
+                    if shadows_non_value {
+                        return Err(Error::at(
+                            binder.span,
+                            format!(
+                                "refinement binder `{}` shadows an enclosing type or index variable",
+                                binder.text
+                            ),
+                        ));
+                    }
+                }
+                let base_ty = self.conv_type(base, vars)?;
+                let (admissible_base, inner_pred) = match self.refine_view(&base_ty) {
+                    Some(rv) if rv.base.is_some() => {
+                        let inner_p = rv
+                            .pred
+                            .subst(&rv.binder, &ITerm::Var("$it".to_string().into()));
+                        (rv.base.unwrap(), Some(inner_p))
+                    }
+                    _ => (base_ty.clone(), None),
+                };
+                let mut vars2 = vars.to_vec();
+                if binder.text != "_" {
+                    vars2.push(binder.text.clone());
+                }
+                self.index_carriers
+                    .borrow_mut()
+                    .push((binder.text.clone(), admissible_base.clone()));
+                let pred_res = self.conv_prop(pred, &vars2);
+                self.index_carriers.borrow_mut().pop();
+                let pred_p = pred_res?;
+                let pred_it = if binder.text == "_" {
+                    pred_p
+                } else {
+                    pred_p.subst(&binder.text, &ITerm::Var("$it".to_string().into()))
+                };
+                // A refinement predicate must reference the refined binder
+                // (refinement types design, "compound predicates"). A
+                // predicate that never names it (`{ r: Nat | i < 5 }`,
+                // `type Bad = { n: Nat | 3 < 5 }`) says nothing about the
+                // refined value, so every consumer that substitutes the
+                // value for the binder would read a fact nobody stated:
+                // `pred_binder`'s first-free-name fallback let a *parameter*
+                // (`i`) stand in as the refined value, and a callee's own
+                // check then proved the substituted constant (`0 < 5`).
+                if binder.text != "_" && !pred_it.mentions("$it") {
+                    return Err(Error::at(
+                        *span,
+                        format!(
+                            "a refinement predicate must mention the refined binder `{}`: `{pred_it}` states nothing about the refined value",
+                            binder.text
+                        ),
+                    ));
+                }
+                let carrier = self.uni.zonk(&admissible_base);
+                if !matches!(carrier, Ty::Param(_) | Ty::Meta(_)) {
+                    self.check_pred_admissible(&pred_it, "$it", &carrier, *span)?;
+                }
+                let combined_pred = match inner_pred {
+                    Some(ip) => PTerm::And(Box::new(ip), Box::new(pred_it)),
+                    None => pred_it,
+                };
+                Ok(Ty::Adt(
+                    "refined".to_string().into(),
+                    vec![Ty::Prp(Box::new(combined_pred)), admissible_base],
+                ))
+            }
+            ast::Type::SpliceConstraint(_, _, span) | ast::Type::Splice(_, span) => Err(Error::at(
+                *span,
+                "a type splice (`$(...)` or `$(#constraints ...)`) is valid only inside a quotation, where its value becomes the type or constraints it spells; this one was not expanded",
+            )),
+            ast::Type::DepFun(name, ann, mult, res, span) => {
                 let dom = self.conv_type(ann, vars)?;
                 let m = match mult {
                     Some(n) => Mult::parse(&n.text).ok_or_else(|| {
                         Error::at(n.span, format!("unknown multiplicity {}", n.text))
                     })?,
-                    None => default_mult(&dom),
+                    None => {
+                        let tm = self.type_mult(&dom);
+                        if tm == Mult::Aff {
+                            Mult::Aff
+                        } else if crate::types::mentions_task(&dom) {
+                            Mult::One
+                        } else {
+                            default_mult(&dom)
+                        }
+                    }
                 };
-                self.check_later_mult(&dom, m, *span)?;
-                let eff = match eff {
-                    Some(e) => self.conv_row(e, vars)?,
-                    None => EffRow::pure(),
-                };
+                self.check_later_mult(&dom, mult.is_some(), m, *span)?;
                 if vars.contains(&name.text) {
                     return Err(Error::at(name.span, format!("duplicate binder {}", name.text)));
                 }
                 let mut vars2 = vars.to_vec();
                 vars2.push(name.text.clone());
+                let (eff, res_inner) = match res.as_ref() {
+                    ast::Type::Comp(e, inner, _) => (self.conv_row(e, &vars2)?, inner.as_ref()),
+                    other => (EffRow::pure(), other),
+                };
                 match &dom {
                     Ty::Sort(_) => self.note_kind(&name.text, ParamKind::Type),
                     Ty::Prp(_) => self.note_kind(&name.text, ParamKind::Prop),
                     other => self.note_kind(&name.text, ParamKind::Val(other.clone())),
                 }
                 self.index_carriers.borrow_mut().push((name.text.clone(), dom.clone()));
-                let cod = self.conv_type(res, &vars2);
+                let cod = self.conv_type(res_inner, &vars2);
                 self.index_carriers.borrow_mut().pop();
                 let cod = cod?;
                 let _ = span;
@@ -15215,7 +24602,7 @@ impl Checker {
                     Ok(Ty::fun_mult(dom, m, eff, cod))
                 }
             }
-            ast::Type::Sigma(name, ann, body, span) => {
+            ast::Type::Sigma(name, ann, body, _span) => {
                 let dom = self.conv_type(ann, vars)?;
                 if vars.contains(&name.text) {
                     return Err(Error::at(name.span, format!("duplicate binder {}", name.text)));
@@ -15286,9 +24673,9 @@ impl Checker {
                     Err(err) if self.collecting_declarations => {
                         let parts = inst.parts();
                         let resolved = if parts.len() >= 2 {
-                            let full = parts.join(".");
-                            let mod_part = parts[..parts.len() - 1].join(".");
+                            let mod_part = parts[..parts.len() - 1].join("/");
                             let name_part = parts[parts.len() - 1].to_string();
+                            let full = format!("{mod_part}.{name_part}");
                             if self.known_inst_names.contains(&(mod_part, name_part)) {
                                 Some(full)
                             } else {
@@ -15351,11 +24738,13 @@ impl Checker {
     /// a type constructor parameter of that arity, a nominal data/tuple type
     /// (`List (Nat, Type)`, `Layout`, `String`, ...) binds a promoted data
     /// kind, and scalar/function carriers bind index values (`(n :: Nat)`).
+    #[crate::grows_stack]
     fn binder_kind(&self, ann: &ast::Type, vars: &[String]) -> Result<ParamKind> {
         if let ast::Type::Con(p, _) = ann {
             match p.parts().as_slice() {
                 ["Type"] => return Ok(ParamKind::Type),
                 ["Region"] => return Ok(ParamKind::Region),
+                ["Row"] => return Ok(ParamKind::Row),
                 ["Prop"] => return Ok(ParamKind::Prop),
                 _ => {}
             }
@@ -15367,7 +24756,8 @@ impl Checker {
         let mut cur = ann;
         loop {
             match cur {
-                ast::Type::Fun { arg, mult, eff, res, .. } if mult.is_none() && eff.is_none() => {
+                ast::Type::Fun { arg, mult, res, .. }
+                    if mult.is_none() && !matches!(res.as_ref(), ast::Type::Comp(..)) => {
                     let is_type = |t: &ast::Type| {
                         matches!(t, ast::Type::Con(p, _) if p.parts().as_slice() == ["Type"])
                     };
@@ -15391,10 +24781,11 @@ impl Checker {
         let converted = self.conv_type(ann, vars);
         self.in_kind_annotation.set(prev);
         let t = converted?;
-        if matches!(t, Ty::Adt(..) | Ty::Tuple(..) | Ty::Bool) {
-            Ok(ParamKind::Data(t))
-        } else {
-            Ok(ParamKind::Val(t))
+        match t {
+            Ty::Sort(Sort::Prop) => Ok(ParamKind::Prop),
+            Ty::Sort(Sort::Type(_)) => Ok(ParamKind::Type),
+            Ty::Adt(..) | Ty::Tuple(..) | Ty::Bool => Ok(ParamKind::Data(t)),
+            _ => Ok(ParamKind::Val(t)),
         }
     }
 
@@ -15404,10 +24795,16 @@ impl Checker {
 
     fn lookup_promoted_ctor_path(&self, path: &ast::ConPath) -> Option<PromotedCtorInfo> {
         let parts = path.parts();
-        let val = if parts.len() == 1 {
+        // A quotation resolved the name where it was written.
+        let resolved = path.segments.last().and_then(|n| n.resolved_binding()).and_then(|binding| {
+            self.qualified.get(&(binding.module().into(), binding.name().into())).cloned()
+        });
+        let val = if let Some(val) = resolved {
+            val
+        } else if parts.len() == 1 {
             self.lookup_value(None, parts[0]).ok()?
         } else {
-            let qual = parts[..parts.len() - 1].join(".");
+            let qual = parts[..parts.len() - 1].join("/");
             self.lookup_value(Some(&qual), parts[parts.len() - 1]).ok()?
         };
         let ValueKind::Ctor { field_tys, ty_params, .. } = &val.kind else {
@@ -15434,6 +24831,7 @@ impl Checker {
         })
     }
 
+    #[crate::grows_stack]
     fn subst_promoted_params(ty: &Ty, env: &HashMap<String, Ty>) -> Ty {
         if env.is_empty() {
             return ty.clone();
@@ -15457,6 +24855,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn conv_promoted_ctor(
         &self,
         ci: &PromotedCtorInfo,
@@ -15527,6 +24926,7 @@ impl Checker {
         Ok(Ty::Adt(ci.identity.clone().into(), conv_args))
     }
 
+    #[crate::grows_stack]
     fn conv_promoted_elem(
         &self,
         arg: &ast::Type,
@@ -15560,6 +24960,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn conv_promoted(
         &self,
         ty: &ast::Type,
@@ -15823,7 +25224,7 @@ impl Checker {
                         ),
                     ));
                 }
-                if uses.iter().any(|k| matches!(k, ParamKind::Type | ParamKind::Region | ParamKind::Val(_) | ParamKind::Prop))
+                if uses.iter().any(|k| matches!(k, ParamKind::Type | ParamKind::Region | ParamKind::Row | ParamKind::Val(_) | ParamKind::Prop))
                 {
                     return Err(Error::at(
                         span,
@@ -15842,6 +25243,7 @@ impl Checker {
                 ParamKind::Prop => 2,
                 ParamKind::Con(_) => 3,
                 ParamKind::Region => 4,
+                ParamKind::Row => 5,
             };
             // A binder annotated with a data type (`forall (xs :: List U32)`)
             // may be used either as a promoted type-level data parameter OR
@@ -15889,6 +25291,7 @@ impl Checker {
             ParamKind::Prop => 2,
             ParamKind::Con(_) => 3,
             ParamKind::Region => 4,
+            ParamKind::Row => 5,
         };
         let mut distinct_axis: Option<u8> = None;
         let mut ambiguous = false;
@@ -15911,6 +25314,7 @@ impl Checker {
             Some(1) => first_val.unwrap_or(ParamKind::Type),
             Some(2) => ParamKind::Prop,
             Some(4) => ParamKind::Region,
+            Some(5) => ParamKind::Row,
             // An unused binder keeps its historic reading: a type
             // parameter.
             _ => ParamKind::Type,
@@ -15921,7 +25325,11 @@ impl Checker {
     /// binders classify as rows, regions, types or type constructors from
     /// their use in the body, exactly as a signature's do, and are renamed
     /// apart so no later substitution can capture them.
+    #[crate::grows_stack]
     fn conv_nested_forall(&self, binders: &[ast::TypeBinder], body: &ast::Type, vars: &[String], span: ast::Span) -> Result<Ty> {
+        let (binders_owned, body_owned) = self.desugar_elided_borrows_nested_forall(binders, body, vars)?;
+        let binders = binders_owned.as_slice();
+        let body = &body_owned;
         let mut bound: Vec<String> = binders.iter().map(|binder| binder.name.text.clone()).collect();
         let mut rest = body;
         while let ast::Type::Forall(more, inner, _) = rest {
@@ -15940,6 +25348,7 @@ impl Checker {
     }
 
     /// Classify nested binders using only their scope's own kind-use notes.
+    #[crate::grows_stack]
     fn conv_nested_forall_scoped(&self, binders: &[ast::TypeBinder], body: &ast::Type, vars: &[String], span: ast::Span) -> Result<Ty> {
         let mut names: Vec<String> = Vec::new();
         let mut all_binders = binders.to_vec();
@@ -16011,27 +25420,50 @@ impl Checker {
             match self.resolve_binder_kind(&name, hint.as_ref(), &constraints, binder_span)? {
                 ParamKind::Type | ParamKind::Data(_) => params.push(name),
                 ParamKind::Con(n) => { con_params.push((name.clone(), n)); params.push(name); }
-                ParamKind::Region | ParamKind::Val(_) | ParamKind::Prop => return Err(Error::at(binder_span, format!(
+                ParamKind::Region | ParamKind::Row | ParamKind::Val(_) | ParamKind::Prop => return Err(Error::at(binder_span, format!(
                     "the nested forall binder `{name}` is used as a value or proposition; a nested quantifier binds only types, effect rows and regions"))),
             }
         }
         let _ = span;
         // Fresh binder names: `a` becomes `a#fN`.
         let mut renaming = crate::types::VarRenaming::default();
-        let mut fresh = |name: &String| {
+        let fresh = |name: &String| {
             let n = self.forall_binder_counter.get();
             self.forall_binder_counter.set(n + 1);
             format!("{name}#f{n}")
         };
         let params: Vec<String> = params.iter().map(|p| { let f = fresh(p); renaming.types.insert(p.clone(), f.clone().into()); f }).collect();
-        let con_params = con_params.into_iter().map(|(p, n)| (renaming.types[&p].to_string(), n)).collect();
+        let con_params: Vec<(String, usize)> = con_params.into_iter().map(|(p, n)| (renaming.types[&p].to_string(), n)).collect();
         let row_params: Vec<String> = row_params.iter().map(|p| { let f = fresh(p); renaming.rows.insert(p.clone(), f.clone().into()); f }).collect();
         let region_params: Vec<String> = region_params.iter().map(|p| { let f = fresh(p); renaming.regions.insert(p.clone(), f.clone().into()); f }).collect();
+        let mut quantifiers = Vec::with_capacity(all_binders.len());
+        for b in &all_binders {
+            let orig = &b.name.text;
+            if let Some(renamed) = renaming.rows.get(orig.as_str()) {
+                let rname = renamed.to_string();
+                if let Some(pos) = row_params.iter().position(|x| x == &rname) {
+                    quantifiers.push(QuantParam { name: rname, slot: QuantSlot::Row(pos), specificity: b.specificity });
+                }
+            } else if let Some(renamed) = renaming.regions.get(orig.as_str()) {
+                let rname = renamed.to_string();
+                if let Some(pos) = region_params.iter().position(|x| x == &rname) {
+                    quantifiers.push(QuantParam { name: rname, slot: QuantSlot::Region(pos), specificity: b.specificity });
+                }
+            } else if let Some(renamed) = renaming.types.get(orig.as_str()) {
+                let tname = renamed.to_string();
+                if let Some(ci) = con_params.iter().position(|(n, _)| n == &tname) {
+                    quantifiers.push(QuantParam { name: tname, slot: QuantSlot::Con(ci), specificity: b.specificity });
+                } else if let Some(ti) = params.iter().position(|x| x == &tname) {
+                    quantifiers.push(QuantParam { name: tname, slot: QuantSlot::Type(ti), specificity: b.specificity });
+                }
+            }
+        }
         let mut scheme = Scheme::mono(converted.rename_vars(&renaming));
         scheme.params = params;
         scheme.con_params = con_params;
         scheme.row_params = row_params;
         scheme.region_params = region_params;
+        scheme.quantifiers = quantifiers;
         // A quantifier that binds nothing is its body.
         if scheme.params.is_empty() && scheme.row_params.is_empty() && scheme.region_params.is_empty() {
             return Ok(scheme.ty);
@@ -16039,36 +25471,506 @@ impl Checker {
         Ok(Ty::Forall(Box::new(scheme)))
     }
 
+    /// Scan top-level `DepFun` binder names across `Constraint` / `Fun` / `DepFun` spines.
+    fn collect_top_dep_binders(ty: &ast::Type, out: &mut Vec<String>) {
+        let mut cur = ty;
+        loop {
+            match cur {
+                ast::Type::Forall(_, body, _) | ast::Type::Constraint(_, body, _) => cur = body,
+                ast::Type::DepFun(name, _, _, res, _) => {
+                    if !out.contains(&name.text) {
+                        out.push(name.text.clone());
+                    }
+                    cur = match res.as_ref() {
+                        ast::Type::Comp(_, inner, _) => inner,
+                        other => other,
+                    };
+                }
+                ast::Type::Fun { res, .. } => {
+                    cur = match res.as_ref() {
+                        ast::Type::Comp(_, inner, _) => inner,
+                        other => other,
+                    };
+                }
+                _ => break,
+            }
+        }
+    }
+
+    /// Check whether a signature has an explicit top-level `forall` in its outer prefix.
+    fn has_explicit_top_forall(mut ty: &ast::Type) -> bool {
+        loop {
+            match ty {
+                ast::Type::Forall(..) => return true,
+                ast::Type::Constraint(_, body, _) => ty = body,
+                _ => return false,
+            }
+        }
+    }
+
+    fn is_in_scope_type_level_value(&self, name: &ast::Name, in_idx: bool) -> bool {
+        let s = name.text.as_str();
+        if s == "_" || s == "length" || s == "toNat" || s == "meta-count" || s == "meta-witness" {
+            return true;
+        }
+        if self.lookup_promoted_fn(None, s, name.span).ok().flatten().is_some() {
+            return true;
+        }
+        if self.scoped_type_env.borrow().iter().rev().any(|env| env.lookup_name(name).is_some()) {
+            return true;
+        }
+        if in_idx {
+            if self.lookup_value(None, s).is_ok() || self.lookup_prop_predicate_fn(s).is_some() {
+                return true;
+            }
+            let qual_id = format!("{}.{s}", self.current_module);
+            if self.is_opaque_diverging_id(&qual_id)
+                || self
+                    .safety_attrs
+                    .get(&qual_id)
+                    .is_some_and(|a| a.diverges.is_some())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn count_var_occurrences_outside_refined(ty: &ast::Type, target: &str) -> usize {
+        #[crate::grows_stack]
+        fn walk_row(row: &ast::EffectRow, target: &str) -> usize {
+            let mut count = 0;
+            for (i, (_, args)) in row.labels.iter().enumerate() {
+                if let Some(Some(ty_arg)) = row.label_tys.get(i) {
+                    count += walk(ty_arg, target);
+                } else {
+                    for a in args {
+                        if a.text == target {
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            for tail in &row.tails {
+                if tail.text == target {
+                    count += 1;
+                }
+            }
+            count
+        }
+        #[crate::grows_stack]
+        fn walk(ty: &ast::Type, target: &str) -> usize {
+            match ty {
+                ast::Type::Var(n, _) => usize::from(n.text == target),
+                ast::Type::App(f, a, _) => {
+                    if let ast::Type::App(rf, _, _) = f.as_ref() {
+                        if is_refined_former_head(rf) {
+                            return walk(a, target);
+                        }
+                    }
+                    if is_refined_former_head(f) {
+                        return 0;
+                    }
+                    walk(f, target) + walk(a, target)
+                }
+                ast::Type::Fun { arg, res, .. } => walk(arg, target) + walk(res, target),
+                ast::Type::DepFun(n, ann, _, res, _) => {
+                    let c = walk(ann, target);
+                    if n.text == target { c } else { c + walk(res, target) }
+                }
+                ast::Type::Comp(row, inner, _) => walk_row(row, target) + walk(inner, target),
+                ast::Type::Forall(bs, body, _) => {
+                    if bs.iter().any(|b| b.name.text == target) { 0 } else { walk(body, target) }
+                }
+                ast::Type::Sigma(n, ann, body, _) | ast::Type::Exists(n, ann, body, _) => {
+                    let c = walk(ann, target);
+                    if n.text == target { c } else { c + walk(body, target) }
+                }
+                ast::Type::Lam(n, body, _) => {
+                    if n.text == target { 0 } else { walk(body, target) }
+                }
+                ast::Type::Refine { binder, base, pred, .. } => {
+                    let c = walk(base, target);
+                    if binder.text == target { c } else { c + walk(pred, target) }
+                }
+                ast::Type::Constraint(cs, body, _) => {
+                    let mut c = 0;
+                    for o in cs {
+                        match o {
+                            ast::Oblig::Class(cl) => {
+                                for a in &cl.args { c += walk(a, target); }
+                            }
+                            ast::Oblig::Pred(t) | ast::Oblig::Preserves { pred: t, .. } => c += walk(t, target),
+                            ast::Oblig::Splice(..) => {}
+                        }
+                    }
+                    c + walk(body, target)
+                }
+                ast::Type::Tuple(ts, _) | ast::Type::List(ts, _) | ast::Type::Infix(ts, _, _) => {
+                    ts.iter().map(|t| walk(t, target)).sum()
+                }
+                ast::Type::Via(inner, _, _) | ast::Type::Proj(inner, _, _) => walk(inner, target),
+                _ => 0,
+            }
+        }
+        walk(ty, target)
+    }
+
+    /// Collect free lowercase identifiers in canonical left-to-right §6.3 Rule 2 order
+    /// when `forall` is omitted (`prebound` contains header/outer-scope names).
+    #[crate::grows_stack]
+    fn collect_free_auto_binders(&self, root_ty: &ast::Type, prebound: &[String]) -> Vec<ast::TypeBinder> {
+        let mut top_dep = Vec::new();
+        Self::collect_top_dep_binders(root_ty, &mut top_dep);
+        let mut bound = prebound.to_vec();
+        let mut out: Vec<ast::TypeBinder> = Vec::new();
+        self.scan_auto_binders_in_ty(root_ty, root_ty, &top_dep, &mut bound, false, &mut out);
+        out
+    }
+
+    #[crate::grows_stack]
+    fn scan_auto_binders_in_row(
+        &self,
+        root_ty: &ast::Type,
+        row: &ast::EffectRow,
+        top_dep: &[String],
+        bound: &mut Vec<String>,
+        out: &mut Vec<ast::TypeBinder>,
+    ) {
+        for (i, (_, args)) in row.labels.iter().enumerate() {
+            if let Some(Some(ty_arg)) = row.label_tys.get(i) {
+                self.scan_auto_binders_in_ty(root_ty, ty_arg, top_dep, bound, false, out);
+            } else {
+                for a in args {
+                    if a.text.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                        && a.text != "_"
+                        && !bound.contains(&a.text)
+                        && !out.iter().any(|b| b.name.text == a.text)
+                    {
+                        out.push(ast::TypeBinder {
+                            slot: None,
+                            name: a.clone(),
+                            ann: None,
+                            specificity: Specificity::Specified,
+                        });
+                    }
+                }
+            }
+        }
+        for tail in &row.tails {
+            if tail.text.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                && tail.text != "_"
+                && !bound.contains(&tail.text)
+                && !out.iter().any(|b| b.name.text == tail.text)
+            {
+                out.push(ast::TypeBinder {
+                    slot: None,
+                    name: tail.clone(),
+                    ann: None,
+                    specificity: Specificity::Specified,
+                });
+            }
+        }
+    }
+
+    #[crate::grows_stack]
+    fn scan_auto_binders_in_ty(
+        &self,
+        root_ty: &ast::Type,
+        ty: &ast::Type,
+        top_dep: &[String],
+        bound: &mut Vec<String>,
+        in_idx: bool,
+        out: &mut Vec<ast::TypeBinder>,
+    ) {
+        match ty {
+            ast::Type::Var(n, _) => {
+                if !n.text.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+                    || n.text == "_"
+                    || bound.contains(&n.text)
+                    || self.is_in_scope_type_level_value(n, in_idx)
+                {
+                    return;
+                }
+                if !out.iter().any(|b| b.name.text == n.text) {
+                    out.push(ast::TypeBinder {
+                        slot: None,
+                        name: n.clone(),
+                        ann: None,
+                        specificity: Specificity::Specified,
+                    });
+                }
+            }
+            ast::Type::Constraint(cs, body, _) => {
+                // Pre-seed top-level `DepFun` binder names so `Ordered xs => (xs: List a) -> ...`
+                // does not falsely generalize `xs`.
+                let saved = bound.len();
+                for d in top_dep {
+                    if !bound.contains(d) {
+                        bound.push(d.clone());
+                    }
+                }
+                for o in cs {
+                    match o {
+                        ast::Oblig::Class(c) => {
+                            let is_pred = c.name.is_none() && self.lookup_sig(&c.class).is_err();
+                            for a in &c.args {
+                                self.scan_auto_binders_in_ty(root_ty, a, top_dep, bound, is_pred || in_idx, out);
+                            }
+                        }
+                        ast::Oblig::Pred(p) | ast::Oblig::Preserves { pred: p, .. } => {
+                            self.scan_auto_binders_in_ty(root_ty, p, top_dep, bound, true, out);
+                        }
+                        ast::Oblig::Splice(..) => {}
+                    }
+                }
+                bound.truncate(saved);
+                self.scan_auto_binders_in_ty(root_ty, body, top_dep, bound, in_idx, out);
+            }
+            ast::Type::Fun { arg, res, .. } => {
+                self.scan_auto_binders_in_ty(root_ty, arg, top_dep, bound, in_idx, out);
+                match res.as_ref() {
+                    ast::Type::Comp(row, inner, _) => {
+                        self.scan_auto_binders_in_row(root_ty, row, top_dep, bound, out);
+                        self.scan_auto_binders_in_ty(root_ty, inner, top_dep, bound, in_idx, out);
+                    }
+                    other => self.scan_auto_binders_in_ty(root_ty, other, top_dep, bound, in_idx, out),
+                }
+            }
+            ast::Type::DepFun(name, ann, _, res, _) => {
+                self.scan_auto_binders_in_ty(root_ty, ann, top_dep, bound, in_idx, out);
+                let saved = bound.len();
+                bound.push(name.text.clone());
+                match res.as_ref() {
+                    ast::Type::Comp(row, inner, _) => {
+                        self.scan_auto_binders_in_row(root_ty, row, top_dep, bound, out);
+                        self.scan_auto_binders_in_ty(root_ty, inner, top_dep, bound, in_idx, out);
+                    }
+                    other => self.scan_auto_binders_in_ty(root_ty, other, top_dep, bound, in_idx, out),
+                }
+                bound.truncate(saved);
+            }
+            ast::Type::Comp(row, inner, _) => {
+                self.scan_auto_binders_in_row(root_ty, row, top_dep, bound, out);
+                self.scan_auto_binders_in_ty(root_ty, inner, top_dep, bound, in_idx, out);
+            }
+            ast::Type::Forall(bs, body, _) => {
+                for b in bs {
+                    if let Some(ann) = &b.ann {
+                        self.scan_auto_binders_in_ty(root_ty, ann, top_dep, bound, in_idx, out);
+                    }
+                }
+                let saved = bound.len();
+                for b in bs {
+                    bound.push(b.name.text.clone());
+                }
+                self.scan_auto_binders_in_ty(root_ty, body, top_dep, bound, in_idx, out);
+                bound.truncate(saved);
+            }
+            ast::Type::Sigma(name, ann, body, _) | ast::Type::Exists(name, ann, body, _) => {
+                self.scan_auto_binders_in_ty(root_ty, ann, top_dep, bound, in_idx, out);
+                let saved = bound.len();
+                bound.push(name.text.clone());
+                self.scan_auto_binders_in_ty(root_ty, body, top_dep, bound, in_idx, out);
+                bound.truncate(saved);
+            }
+            ast::Type::Lam(name, body, _) => {
+                let saved = bound.len();
+                bound.push(name.text.clone());
+                self.scan_auto_binders_in_ty(root_ty, body, top_dep, bound, true, out);
+                bound.truncate(saved);
+            }
+            ast::Type::Refine { binder, base, pred, .. } => {
+                self.scan_auto_binders_in_ty(root_ty, base, top_dep, bound, in_idx, out);
+                let saved = bound.len();
+                bound.push(binder.text.clone());
+                self.scan_auto_binders_in_ty(root_ty, pred, top_dep, bound, true, out);
+                bound.truncate(saved);
+            }
+            ast::Type::App(f, a, _) => {
+                // Handle legacy `refined P T` / `refined P` without capturing its implicit value binder.
+                if let ast::Type::App(rf, pred, _) = f.as_ref() {
+                    if is_refined_former_head(rf) {
+                        self.scan_auto_binders_in_ty(root_ty, a, top_dep, bound, in_idx, out);
+                        let mut pred_binders = Vec::new();
+                        self.scan_auto_binders_in_ty(root_ty, pred, top_dep, bound, true, &mut pred_binders);
+                        for b in pred_binders {
+                            if Self::count_var_occurrences_outside_refined(root_ty, &b.name.text) > 0
+                                && !out.iter().any(|x| x.name.text == b.name.text)
+                            {
+                                out.push(b);
+                            }
+                        }
+                        return;
+                    }
+                }
+                if is_refined_former_head(f) {
+                    let mut pred_binders = Vec::new();
+                    self.scan_auto_binders_in_ty(root_ty, a, top_dep, bound, true, &mut pred_binders);
+                    for b in pred_binders {
+                        if Self::count_var_occurrences_outside_refined(root_ty, &b.name.text) > 0
+                            && !out.iter().any(|x| x.name.text == b.name.text)
+                        {
+                            out.push(b);
+                        }
+                    }
+                    return;
+                }
+                // Flatten spine to detect index-bearing arguments (indexed data families / `Eq` / `Ord` / comparison & logical ops).
+                let mut spine_args: Vec<&ast::Type> = vec![a];
+                let mut head = f.as_ref();
+                while let ast::Type::App(hf, ha, _) = head {
+                    spine_args.push(ha);
+                    head = hf.as_ref();
+                }
+                spine_args.reverse();
+                let head_name = match head {
+                    ast::Type::Var(n, _) => Some(n.text.clone()),
+                    ast::Type::Con(p, _) => {
+                        let parts = p.parts();
+                        if parts.len() <= 1 {
+                            Some(parts.join("/"))
+                        } else {
+                            Some(format!(
+                                "{}.{}",
+                                parts[..parts.len() - 1].join("/"),
+                                parts[parts.len() - 1]
+                            ))
+                        }
+                    }
+                    _ => None,
+                };
+                let is_prop_pred_fn = head_name
+                    .as_deref()
+                    .is_some_and(|name| self.lookup_prop_predicate_fn(name).is_some());
+                let is_promoted_head = matches!(
+                    head,
+                    ast::Type::Var(n, _)
+                        if self.lookup_promoted_fn(None, &n.text, n.span).ok().flatten().is_some()
+                );
+                self.scan_auto_binders_in_ty(
+                    root_ty,
+                    head,
+                    top_dep,
+                    bound,
+                    in_idx || is_prop_pred_fn || is_promoted_head,
+                    out,
+                );
+                let head_info = if let ast::Type::Con(p, _) = head {
+                    self.lookup_type_path(p).ok()
+                } else {
+                    None
+                };
+                let prop_head = matches!(
+                    head,
+                    ast::Type::Con(p, _)
+                        if matches!(p.parts().as_slice(), ["Eq"] | ["Bisim"] | ["Not"] | ["True"] | ["False"])
+                ) || matches!(
+                    head,
+                    ast::Type::Var(op, _)
+                        if matches!(
+                            op.text.as_str(),
+                            "==" | "=" | "/=" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" | "==>" | "<->"
+                        ) || (matches!(op.text.as_str(), "+" | "-" | "*") && spine_args.len() == 2)
+                ) || is_prop_pred_fn
+                    || is_promoted_head
+                    || matches!(
+                        head_name.as_deref(),
+                        Some(pred @ ("NotNull" | "NonZero" | "Ascii" | "Ordered" | "NotNaN" | "Finite"))
+                            if spine_args.len() == 1 && !self.refinement_type_app(pred, spine_args[0])
+                    );
+                for (idx, arg) in spine_args.iter().enumerate() {
+                    let arg_is_idx = prop_head
+                        || head_info.as_ref().is_some_and(|tk| {
+                            tk.param_kinds.get(idx).is_some_and(|k| {
+                                matches!(k, ParamKind::Val(_) | ParamKind::Data(_) | ParamKind::Prop)
+                            }) || (tk.refine.is_some() && idx >= tk.param_kinds.len())
+                        });
+                    self.scan_auto_binders_in_ty(root_ty, arg, top_dep, bound, in_idx || arg_is_idx, out);
+                }
+            }
+            ast::Type::Infix(items, _, _) => {
+                for t in items {
+                    self.scan_auto_binders_in_ty(root_ty, t, top_dep, bound, true, out);
+                }
+            }
+            ast::Type::Tuple(items, _) | ast::Type::List(items, _) => {
+                for t in items {
+                    self.scan_auto_binders_in_ty(root_ty, t, top_dep, bound, in_idx, out);
+                }
+            }
+            ast::Type::Via(inner, _, _) | ast::Type::Proj(inner, _, _) => {
+                self.scan_auto_binders_in_ty(root_ty, inner, top_dep, bound, in_idx, out);
+            }
+            ast::Type::IndexAnnotated(inner, ann, _) => {
+                self.scan_auto_binders_in_ty(root_ty, inner, top_dep, bound, true, out);
+                self.scan_auto_binders_in_ty(root_ty, ann, top_dep, bound, false, out);
+            }
+            ast::Type::Con(..) | ast::Type::Num(..) | ast::Type::StrLit(..) | ast::Type::Unit(..)
+            | ast::Type::Named(..) | ast::Type::Elaborated(..) | ast::Type::IndexOperand(..)
+            | ast::Type::SpliceConstraint(..) | ast::Type::Splice(..) => {}
+        }
+    }
+
     /// Convert a signature with its explicit roles scoped over both constraints and body.
-    fn conv_scheme(&self, ty: &ast::Type) -> Result<Scheme> {
+    #[crate::grows_stack]
+    fn conv_scheme(&self, orig_ty: &ast::Type) -> Result<Scheme> {
+        let (desugared, elided) = self.desugar_elided_borrows_sig(orig_ty, &[])?;
+        let ty = &desugared;
         // A source signature starts a new note set, as before explicit nominal
         // roles were introduced. Earlier declarations cannot classify its binders.
         self.kind_constraints.borrow_mut().clear();
-        let mut binders = Vec::new();
+        let mut binders = elided.clone();
         let mut rest = ty;
         loop {
             match rest {
                 ast::Type::Forall(more, body, _) => { binders.extend(more.iter().cloned()); rest = body; }
-                ast::Type::Using(_, body, _) => rest = body,
+                ast::Type::Constraint(_, body, _) => rest = body,
                 _ => break,
             }
         }
-        self.with_declared_parameter_kinds(&binders, |checker| checker.conv_scheme_scoped(ty))
+        self.with_declared_parameter_kinds(&binders, |checker| {
+            checker.conv_scheme_scoped_with_elided(orig_ty, ty, &elided)
+        })
     }
 
     /// Check a signature after installing its explicit lexical binder roles.
+    #[crate::grows_stack]
     fn conv_scheme_scoped(&self, ty: &ast::Type) -> Result<Scheme> {
+        let (desugared, elided) = self.desugar_elided_borrows_sig(ty, &[])?;
+        self.conv_scheme_scoped_with_elided(ty, &desugared, &elided)
+    }
+
+    #[crate::grows_stack]
+    fn conv_scheme_scoped_with_elided(
+        &self,
+        orig_ty: &ast::Type,
+        ty: &ast::Type,
+        elided: &[ast::TypeBinder],
+    ) -> Result<Scheme> {
         self.kind_constraints.borrow_mut().clear();
         let mut params: Vec<String> = Vec::new();
         let mut ctx: Vec<(String, ClassApp)> = Vec::new();
         let mut obligs: Vec<PropOblig> = Vec::new();
         let mut pending_predicates = Vec::new();
-        // `forall` binders in order, with their kind hints.
-        let mut binders: Vec<(String, Option<ParamKind>, ast::Span)> = Vec::new();
+        // `forall` binders in order, with their kind hints and specificity.
+        let mut binders: Vec<(String, Option<ParamKind>, ast::Span, Specificity)> = Vec::new();
         // Rows occupy Scheme::row_params rather than the proper/index kind
         // namespace. Retain an explicit Row annotation until usage is known.
         let mut explicit_rows = Vec::new();
         let mut explicit_regions = Vec::new();
+        let has_explicit_forall = Self::has_explicit_top_forall(ty);
+        if !has_explicit_forall {
+            for b in self.collect_free_auto_binders(orig_ty, &[]) {
+                params.push(b.name.text.clone());
+                binders.push((b.name.text, None, b.name.span, Specificity::Specified));
+            }
+            for b in elided {
+                explicit_regions.push(b.name.text.clone());
+                params.push(b.name.text.clone());
+                binders.push((b.name.text.clone(), None, b.name.span, Specificity::Inferred));
+            }
+        }
         let mut rest = ty;
         loop {
             match rest {
@@ -16092,28 +25994,45 @@ impl Checker {
                             None => None,
                         }};
                         params.push(b.name.text.clone());
-                        binders.push((b.name.text.clone(), hint, b.name.span));
+                        binders.push((b.name.text.clone(), hint, b.name.span, b.specificity));
                     }
                     rest = body;
                 }
-                ast::Type::Using(cs, body, _) => {
+                ast::Type::Constraint(cs, body, _) => {
+                    // A clause names the value parameters of the telescope
+                    // it guards (`(lim16-n + 16 <= bytes-len hay) =>
+                    // (hay: Bytes) -> ...`). The `other` arm converts the
+                    // clauses once the telescope's carriers are registered,
+                    // so only class constraints are resolved here.
                     for c in cs {
                         match c {
-                            ast::Oblig::Class(class) => ctx.push(self.conv_class(class, &params)?),
+                            ast::Oblig::Class(class) => {
+                                if class.name.is_none() && self.lookup_sig(&class.class).is_err() {
+                                    pending_predicates.push(c);
+                                } else {
+                                    ctx.push(self.conv_class(class, &params)?);
+                                }
+                            }
                             ast::Oblig::Preserves { .. } => {
                                 return Err(Error::at(
                                     c.span(),
-                                    "`Preserves` is the generic transfer's obligation on an instance; a signature's `using` context states per-argument predicates (`Ordered xs`) or class constraints",
+                                    "`Preserves` is the generic transfer's obligation on an instance; a signature's constraint context states per-argument predicates (`Ordered xs`) or class constraints",
                                 ))
                             }
                             ast::Oblig::Pred(_) => pending_predicates.push(c),
+                            ast::Oblig::Splice(_, span) => {
+                                return Err(Error::at(
+                                    *span,
+                                    "`$(#constraints ...)` splices a constraint context into a quotation; its value must be a list of `DerivedConstraint` (what `derived-constraints` returns) or of quoted constraints (`quote-type { Show Int }`), and this one is neither or is outside a quotation",
+                                ))
+                            }
                         }
                     }
                     rest = body;
                 }
                 other => {
                     let carriers_start = self.index_carriers.borrow().len();
-                    self.index_carriers.borrow_mut().extend(binders.iter().filter_map(|(name, kind, _)| {
+                    self.index_carriers.borrow_mut().extend(binders.iter().filter_map(|(name, kind, _, _)| {
                         match kind {
                             Some(ParamKind::Val(carrier)) | Some(ParamKind::Data(carrier)) => {
                                 Some((name.clone(), carrier.clone()))
@@ -16137,11 +26056,17 @@ impl Checker {
                                 _ => break,
                             };
                             syntax = match syntax {
-                                ast::Type::DepFun(name, _, _, _, result, _) => {
+                                ast::Type::DepFun(name, _, _, result, _) => {
                                     self.index_carriers.borrow_mut().push((name.text.clone(), (**domain).clone()));
-                                    result
+                                    match result.as_ref() {
+                                        ast::Type::Comp(_, inner, _) => inner,
+                                        other => other,
+                                    }
                                 }
-                                ast::Type::Fun { res, .. } => res,
+                                ast::Type::Fun { res, .. } => match res.as_ref() {
+                                    ast::Type::Comp(_, inner, _) => inner,
+                                    other => other,
+                                },
                                 _ => break,
                             };
                             carrier = result;
@@ -16157,8 +26082,8 @@ impl Checker {
                     self.index_carriers.borrow_mut().truncate(carriers_start);
                     let t = t?;
                     // Refinement obligations can name quantified values or
-                    // the signature's dependent arguments (`using (Sorted xs,
-                    // Sorted ys)` over `(xs :: T) -> (ys :: T) -> ...`):
+                    // the signature's dependent arguments (`Sorted xs => ...`
+                    // over `(xs : T) -> ...`):
                     // the caller discharges one per named argument (the
                     // `Dec` evidence path). Dependent argument names normalize to
                     // positional binders (`$a{i}` names the i-th
@@ -16171,13 +26096,19 @@ impl Checker {
                     let mut cur_ast = rest;
                     loop {
                         match cur_ast {
-                            ast::Type::DepFun(name, _, _, _, res, _) => {
+                            ast::Type::DepFun(name, _, _, res, _) => {
                                 arg_binders.push(name.text.clone());
-                                cur_ast = res;
+                                cur_ast = match res.as_ref() {
+                                    ast::Type::Comp(_, inner, _) => inner,
+                                    other => other,
+                                };
                             }
                             ast::Type::Fun { res, .. } => {
                                 arg_binders.push(String::new());
-                                cur_ast = res;
+                                cur_ast = match res.as_ref() {
+                                    ast::Type::Comp(_, inner, _) => inner,
+                                    other => other,
+                                };
                             }
                             _ => break,
                         }
@@ -16215,18 +26146,28 @@ impl Checker {
                     let mut con_params = Vec::new();
                     let mut val_params: Vec<(String, Ty)> = Vec::new();
                     let mut prop_params: Vec<String> = Vec::new();
-                    for (name, hint, span) in binders {
+                    let mut quantifiers: Vec<QuantParam> = Vec::new();
+                    for (name, hint, span, specificity) in binders {
                         if row_params.contains(&name) || explicit_rows.contains(&name) {
                             // Inference cannot discard an explicit different
                             // kind or merge a row with a type, value or region.
-                            if hint.is_some() || region_params.contains(&name)
-                                || constraints.iter().any(|(used, _)| used == &name)
+                            if hint.as_ref().is_some_and(|h| *h != ParamKind::Row)
+                                || region_params.contains(&name)
+                                || constraints.iter().any(|(used, k)| used == &name && *k != ParamKind::Row)
                             {
                                 return Err(Error::at(span, format!(
                                     "effect row parameter `{name}` has an incompatible kind or non-row use"
                                 )));
                             }
-                            if !row_params.contains(&name) { row_params.push(name); }
+                            let row_idx = match row_params.iter().position(|r| r == &name) {
+                                Some(i) => i,
+                                None => {
+                                    let i = row_params.len();
+                                    row_params.push(name.clone());
+                                    i
+                                }
+                            };
+                            quantifiers.push(QuantParam { name, slot: QuantSlot::Row(row_idx), specificity });
                             continue;
                         }
                         if region_params.contains(&name) {
@@ -16235,19 +26176,54 @@ impl Checker {
                                     "explicit region parameter `{name}` has an incompatible type, value or proposition use"
                                 )));
                             }
+                            let reg_idx = region_params.iter().position(|r| r == &name).expect("region in region_params");
+                            quantifiers.push(QuantParam { name, slot: QuantSlot::Region(reg_idx), specificity });
                             continue;
                         }
                         let kind =
                             self.resolve_binder_kind(&name, hint.as_ref(), &constraints, span)?;
                         match kind {
-                            ParamKind::Type | ParamKind::Data(_) => type_params.push(name),
-                            ParamKind::Con(n) => {
-                                con_params.push((name.clone(), n));
-                                type_params.push(name);
+                            ParamKind::Type | ParamKind::Data(_) => {
+                                let idx = type_params.len();
+                                type_params.push(name.clone());
+                                quantifiers.push(QuantParam { name, slot: QuantSlot::Type(idx), specificity });
                             }
-                            ParamKind::Val(vty) => val_params.push((name, vty)),
-                            ParamKind::Prop => prop_params.push(name),
-                            ParamKind::Region => region_params.push(name),
+                            ParamKind::Con(n) => {
+                                let con_idx = con_params.len();
+                                con_params.push((name.clone(), n));
+                                type_params.push(name.clone());
+                                quantifiers.push(QuantParam { name, slot: QuantSlot::Con(con_idx), specificity });
+                            }
+                            ParamKind::Val(vty) => {
+                                let val_idx = val_params.len();
+                                val_params.push((name.clone(), vty));
+                                quantifiers.push(QuantParam { name, slot: QuantSlot::Val(val_idx), specificity });
+                            }
+                            ParamKind::Prop => {
+                                let prop_idx = prop_params.len();
+                                prop_params.push(name.clone());
+                                quantifiers.push(QuantParam { name, slot: QuantSlot::Prop(prop_idx), specificity });
+                            }
+                            ParamKind::Region => {
+                                let reg_idx = region_params.len();
+                                region_params.push(name.clone());
+                                quantifiers.push(QuantParam { name, slot: QuantSlot::Region(reg_idx), specificity });
+                            }
+                            ParamKind::Row => {
+                                let row_idx = row_params.len();
+                                row_params.push(name.clone());
+                                quantifiers.push(QuantParam { name, slot: QuantSlot::Row(row_idx), specificity });
+                            }
+                        }
+                    }
+                    for (i, r) in row_params.iter().enumerate() {
+                        if !quantifiers.iter().any(|q| q.name == *r) {
+                            quantifiers.push(QuantParam { name: r.clone(), slot: QuantSlot::Row(i), specificity: Specificity::Inferred });
+                        }
+                    }
+                    for (i, r) in region_params.iter().enumerate() {
+                        if !quantifiers.iter().any(|q| q.name == *r) {
+                            quantifiers.push(QuantParam { name: r.clone(), slot: QuantSlot::Region(i), specificity: Specificity::Inferred });
                         }
                     }
                     // Quantified values keep their lexical identities in
@@ -16258,7 +26234,23 @@ impl Checker {
                             let mut fv = Vec::new();
                             p.free_vars(&mut fv);
                             for v in fv {
-                                if v.is_empty() || (!arg_binders.contains(&v) && !val_params.iter().any(|(name, _)| name == &v)) {
+                                // A quantified value parameter (`forall`
+                                // binder) and a dependent argument are both
+                                // legitimate subjects; so is a measure
+                                // vocabulary name, which is a function
+                                // applied to the argument rather than a
+                                // free value.
+                                let is_measure = matches!(v.as_str(), "length" | "toNat")
+                                    || self.names_definition(&v, "data/bytes.len")
+                                    || self.names_definition(&v, "data/string.byte-length");
+                                if v.is_empty()
+                                    || is_measure
+                                    || arg_binders.contains(&v)
+                                    || val_params.iter().any(|(name, _)| name == &v)
+                                {
+                                    continue;
+                                }
+                                {
                                     let named: Vec<&str> =
                                         arg_binders.iter().filter(|b| !b.is_empty()).map(|b| b.as_str()).collect();
                                     return Err(Error::plain(format!(
@@ -16288,6 +26280,7 @@ impl Checker {
                         prop_params,
                         row_params,
                         region_params,
+                        quantifiers,
                         ctx,
                         obligs,
                         ty: Self::positional_results(&t, 0),
@@ -16297,6 +26290,297 @@ impl Checker {
                 }
             }
         }
+    }
+
+    #[crate::grows_stack]
+    fn resolve_instance_header(&self, inst: &ast::InstDecl) -> Result<ResolvedInstanceHeader> {
+        let mut binders: Vec<ast::TypeBinder> = Vec::new();
+        for p in &inst.params {
+            binders.push(ast::TypeBinder {
+                slot: None,
+                name: p.clone(),
+                ann: None,
+                specificity: Specificity::Specified,
+            });
+        }
+        binders.extend(inst.forall_binders.iter().cloned());
+        if binders.is_empty() {
+            // An instance without a parameter list quantifies the
+            // variables of its head in the order they occur there (the
+            // type's own parameter order for `C (T a b)`), then any the
+            // context alone mentions.
+            binders = self.collect_free_auto_binders(&inst.target, &[]);
+            if !inst.ctx.is_empty() {
+                let whole = ast::Type::Constraint(inst.ctx.clone(), Box::new(inst.target.clone()), inst.span);
+                for b in self.collect_free_auto_binders(&whole, &[]) {
+                    if !binders.iter().any(|h| h.name.text == b.name.text) {
+                        binders.push(b);
+                    }
+                }
+            }
+        }
+
+        let (parsed_binders, _explicit_rows, explicit_regions, ctx, class, args, head_notes) =
+            self.with_declared_parameter_kinds(&binders, |checker| {
+                let mut raw_vars: Vec<String> = Vec::new();
+                let mut parsed_binders: Vec<(ast::TypeBinder, Option<ParamKind>, bool, bool)> =
+                    Vec::new();
+                let mut explicit_rows: Vec<String> = Vec::new();
+                let mut explicit_regions: Vec<String> = Vec::new();
+                for b in &binders {
+                    if raw_vars.contains(&b.name.text) {
+                        return Err(Error::at(b.name.span, "duplicate type parameter"));
+                    }
+                    let explicit_row = matches!(
+                        b.ann.as_ref(),
+                        Some(ast::Type::Con(path, _)) if path.parts().as_slice() == ["Row"]
+                    );
+                    let explicit_region = matches!(
+                        b.ann.as_ref(),
+                        Some(ast::Type::Con(path, _)) if path.parts().as_slice() == ["Region"]
+                    );
+                    let hint = if explicit_row {
+                        explicit_rows.push(b.name.text.clone());
+                        None
+                    } else if explicit_region {
+                        explicit_regions.push(b.name.text.clone());
+                        None
+                    } else {
+                        match &b.ann {
+                            Some(ann) => Some(checker.binder_kind(ann, &raw_vars)?),
+                            None => None,
+                        }
+                    };
+                    raw_vars.push(b.name.text.clone());
+                    parsed_binders.push((b.clone(), hint, explicit_row, explicit_region));
+                }
+
+                let carriers_start = checker.index_carriers.borrow().len();
+                checker.index_carriers.borrow_mut().extend(parsed_binders.iter().filter_map(
+                    |(b, kind, _, _)| match kind {
+                        Some(ParamKind::Val(carrier)) | Some(ParamKind::Data(carrier)) => {
+                            Some((b.name.text.clone(), carrier.clone()))
+                        }
+                        Some(ParamKind::Prop) => Some((b.name.text.clone(), Ty::Sort(Sort::Prop))),
+                        _ => None,
+                    },
+                ));
+
+                let conv_res: Result<(Vec<InstCtx>, String, Vec<Ty>)> = (|| {
+                    let mut ctx: Vec<InstCtx> = Vec::new();
+                    for c in &inst.ctx {
+                        match checker.conv_oblig(c, &raw_vars)? {
+                            ConvOblig::Class(n, app) => ctx.push(InstCtx::Dict(n, app)),
+                            ConvOblig::Prop(o) => ctx.push(InstCtx::Oblig(o)),
+                        }
+                    }
+                    let (class, args) = checker.class_app_of(&inst.target, &raw_vars)?;
+                    Ok((ctx, class, args))
+                })();
+                checker.index_carriers.borrow_mut().truncate(carriers_start);
+                let (ctx, class, args) = conv_res?;
+                let head_notes = checker.kind_constraints.borrow().clone();
+                Ok((
+                    parsed_binders,
+                    explicit_rows,
+                    explicit_regions,
+                    ctx,
+                    class,
+                    args,
+                    head_notes,
+                ))
+            })?;
+
+        let mut row_params: Vec<String> = Vec::new();
+        let mut region_params: Vec<String> = Vec::new();
+        for a in &args {
+            collect_row_names(a, &mut row_params, &mut region_params);
+            if let Ty::Region(r) = a {
+                if !region_params.iter().any(|p| p.as_str() == r.as_str()) {
+                    region_params.push(r.clone().to_string());
+                }
+            }
+        }
+        for region in &explicit_regions {
+            if !region_params.contains(region) {
+                region_params.push(region.clone());
+            }
+        }
+        for item in &ctx {
+            if let InstCtx::Dict(_, c) = item {
+                for a in &c.args {
+                    collect_row_names(a, &mut row_params, &mut region_params);
+                    if let Ty::Region(r) = a {
+                        if !region_params.iter().any(|p| p.as_str() == r.as_str()) {
+                            region_params.push(r.clone().to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        let args: Vec<Ty> = args
+            .into_iter()
+            .map(|a| crate::types::regionize(&a, &region_params))
+            .collect();
+        let ctx: Vec<InstCtx> = ctx
+            .into_iter()
+            .map(|item| match item {
+                InstCtx::Dict(n, c) => {
+                    InstCtx::Dict(n, crate::types::regionize_class(&c, &region_params))
+                }
+                other => other,
+            })
+            .collect();
+
+        let mut type_params: Vec<String> = Vec::new();
+        let mut con_params: Vec<(String, usize)> = Vec::new();
+        let mut val_params: Vec<(String, Ty)> = Vec::new();
+        let mut prop_params: Vec<String> = Vec::new();
+        let mut quantifiers: Vec<QuantParam> = Vec::new();
+
+        for (b, hint, explicit_row, explicit_region) in &parsed_binders {
+            let name = b.name.text.clone();
+            let span = b.name.span;
+            let specificity = b.specificity;
+            if *explicit_row || row_params.contains(&name) {
+                if hint.as_ref().is_some_and(|h| *h != ParamKind::Row)
+                    || region_params.contains(&name)
+                    || head_notes.iter().any(|(used, k)| used == &name && *k != ParamKind::Row)
+                {
+                    return Err(Error::at(
+                        span,
+                        format!("effect row parameter `{name}` has an incompatible kind or non-row use"),
+                    ));
+                }
+                let row_idx = match row_params.iter().position(|r| r == &name) {
+                    Some(i) => i,
+                    None => {
+                        let i = row_params.len();
+                        row_params.push(name.clone());
+                        i
+                    }
+                };
+                quantifiers.push(QuantParam {
+                    name,
+                    slot: QuantSlot::Row(row_idx),
+                    specificity,
+                });
+                continue;
+            }
+            if region_params.contains(&name) {
+                if *explicit_region
+                    && head_notes
+                        .iter()
+                        .any(|(used, kind)| used == &name && *kind != ParamKind::Region)
+                {
+                    return Err(Error::at(
+                        span,
+                        format!("explicit region parameter `{name}` has an incompatible type, value or proposition use"),
+                    ));
+                }
+                let reg_idx = region_params
+                    .iter()
+                    .position(|r| r == &name)
+                    .expect("region in region_params");
+                quantifiers.push(QuantParam {
+                    name,
+                    slot: QuantSlot::Region(reg_idx),
+                    specificity,
+                });
+                continue;
+            }
+            let kind = self.resolve_binder_kind(&name, hint.as_ref(), &head_notes, span)?;
+            match kind {
+                ParamKind::Type | ParamKind::Data(_) => {
+                    let idx = type_params.len();
+                    type_params.push(name.clone());
+                    quantifiers.push(QuantParam {
+                        name,
+                        slot: QuantSlot::Type(idx),
+                        specificity,
+                    });
+                }
+                ParamKind::Con(n) => {
+                    let con_idx = con_params.len();
+                    con_params.push((name.clone(), n));
+                    type_params.push(name.clone());
+                    quantifiers.push(QuantParam {
+                        name,
+                        slot: QuantSlot::Con(con_idx),
+                        specificity,
+                    });
+                }
+                ParamKind::Val(vty) => {
+                    let val_idx = val_params.len();
+                    val_params.push((name.clone(), vty));
+                    quantifiers.push(QuantParam {
+                        name,
+                        slot: QuantSlot::Val(val_idx),
+                        specificity,
+                    });
+                }
+                ParamKind::Prop => {
+                    let prop_idx = prop_params.len();
+                    prop_params.push(name.clone());
+                    quantifiers.push(QuantParam {
+                        name,
+                        slot: QuantSlot::Prop(prop_idx),
+                        specificity,
+                    });
+                }
+                ParamKind::Region => {
+                    let reg_idx = region_params.len();
+                    region_params.push(name.clone());
+                    quantifiers.push(QuantParam {
+                        name,
+                        slot: QuantSlot::Region(reg_idx),
+                        specificity,
+                    });
+                }
+                ParamKind::Row => {
+                    let row_idx = row_params.len();
+                    row_params.push(name.clone());
+                    quantifiers.push(QuantParam {
+                        name,
+                        slot: QuantSlot::Row(row_idx),
+                        specificity,
+                    });
+                }
+            }
+        }
+        for (i, r) in row_params.iter().enumerate() {
+            if !quantifiers.iter().any(|q| q.name == *r) {
+                quantifiers.push(QuantParam {
+                    name: r.clone(),
+                    slot: QuantSlot::Row(i),
+                    specificity: Specificity::Inferred,
+                });
+            }
+        }
+        for (i, r) in region_params.iter().enumerate() {
+            if !quantifiers.iter().any(|q| q.name == *r) {
+                quantifiers.push(QuantParam {
+                    name: r.clone(),
+                    slot: QuantSlot::Region(i),
+                    specificity: Specificity::Inferred,
+                });
+            }
+        }
+
+        Ok(ResolvedInstanceHeader {
+            binders,
+            params: type_params,
+            con_params,
+            val_params,
+            prop_params,
+            row_params,
+            region_params,
+            quantifiers,
+            ctx,
+            class,
+            args,
+        })
     }
 
     /// Validate primitive observations against the converted signature's actual
@@ -16333,6 +26617,7 @@ impl Checker {
         Ok(())
     }
 
+    #[crate::grows_stack]
     fn check_length_type(&self, t: &Ty, env: &HashMap<String, Ty>, pos: usize, span: ast::Span) -> Result<()> {
         match t {
             Ty::Fun(d, _, _, c) | Ty::Pi { dom: d, cod: c, .. } => {
@@ -16394,6 +26679,7 @@ impl Checker {
         Ok(())
     }
 
+    #[crate::grows_stack]
     fn check_length_prop(&self, p: &PTerm, env: &HashMap<String, Ty>, span: ast::Span) -> Result<()> {
         match p {
             PTerm::Cmp(_, a, b) | PTerm::Eq(a, b) | PTerm::Bisim(_, a, b) => {
@@ -16410,6 +26696,7 @@ impl Checker {
         Ok(())
     }
 
+    #[crate::grows_stack]
     fn length_in_index(it: &ITerm) -> bool {
         match it {
             ITerm::Fn(n) => n == BYTE_LENGTH_INDEX,
@@ -16441,6 +26728,7 @@ impl Checker {
         uni.unify(&actual, want).map_err(|e| Error::at(span, format!("byte-length index operand/result type: {e}")))
     }
 
+    #[crate::grows_stack]
     fn length_index_type(&self, it: &ITerm, expected: Option<&Ty>, env: &HashMap<String, Ty>, uni: &mut Unifier, span: ast::Span) -> Result<Ty> {
         match it {
             ITerm::Var(n) => env.get(n.as_str()).cloned().ok_or_else(|| Error::at(span, format!("byte-length index operand `{n}` has no checked carrier in scope"))),
@@ -16519,7 +26807,8 @@ impl Checker {
             ITerm::Force(inner) => {
                 let inner_ty = self.length_index_type(inner, None, env, uni, span)?;
                 match uni.zonk(&inner_ty) {
-                    Ty::Later { inner, .. } => Ok(*inner),
+                    Ty::Later { clock: None, inner } => Ok(*inner),
+                    Ty::Later { clock: Some(_), .. } => Err(Error::at(span, "byte-length index `force` cannot eliminate a clocked `Later k a`")),
                     other => Err(Error::at(span, crate::diagnostic!("byte-length index `force` expects `Later`, got `{}`", other))),
                 }
             }
@@ -16546,6 +26835,7 @@ impl Checker {
     /// drops to the container where it has none). An arrow whose name
     /// reaches anywhere else (a later parameter, the container) stays a
     /// dependent `Pi`.
+    #[crate::grows_stack]
     fn positional_results(t: &Ty, i: usize) -> Ty {
         match t {
             Ty::Fun(d, m, e, c) => Ty::Fun(d.clone(), *m, e.clone(), Box::new(Self::positional_results(c, i + 1))),
@@ -16591,6 +26881,7 @@ impl Checker {
 
     /// Whether an arrow chain's final result is a refinement (a function
     /// whose result weakens covariantly, see `unify_arg`).
+    #[crate::grows_stack]
     pub(crate) fn final_result_refined(&self, t: &Ty) -> bool {
         match self.uni.zonk(t) {
             Ty::Fun(_, _, _, c) | Ty::Pi { cod: c, .. } => self.final_result_refined(&c),
@@ -16600,6 +26891,7 @@ impl Checker {
 
     /// Whether an arrow chain's final result is a refinement naming a
     /// positional argument.
+    #[crate::grows_stack]
     pub(crate) fn has_positional_result(t: &Ty) -> bool {
         match t {
             Ty::Fun(_, _, _, c) | Ty::Pi { cod: c, .. } => Self::has_positional_result(c),
@@ -16611,6 +26903,7 @@ impl Checker {
     /// (a call elaborated in continuation-passing style): a result
     /// refinement's conjuncts naming an argument have no argument to
     /// name, so they drop (a weakening, always sound); the rest stay.
+    #[crate::grows_stack]
     pub(crate) fn strip_positional_results(t: &Ty) -> Ty {
         match t {
             Ty::Fun(d, m, e, c) => Ty::Fun(d.clone(), *m, e.clone(), Box::new(Self::strip_positional_results(c))),
@@ -16632,6 +26925,7 @@ impl Checker {
     /// argument it names has no reading or was not supplied (a partial
     /// application); with every conjunct dropped the result is the
     /// container.
+    #[crate::grows_stack]
     pub(crate) fn resolve_positional_result(t: &Ty, args: &[Option<ITerm>]) -> Ty {
         if matches!(t, Ty::Fun(..) | Ty::Pi { .. }) {
             return Self::strip_positional_results(t);
@@ -16669,6 +26963,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn subst_ty(t: &Ty, map: &HashMap<String, Ty>) -> Ty {
         // A nominal family argument can be a runtime identity. Destructuring
         // such a family must substitute the identity in callback effect labels
@@ -16684,12 +26979,9 @@ impl Checker {
     /// Substitute type parameters (by type), row variables (by tail) and
     /// region names (by fresh name). Index-level variables substitute from
     /// the same map: an index parameter's entry is a `Ty::Idx` value.
+    #[crate::grows_stack]
     fn subst_full(t: &Ty, types: &HashMap<String, Ty>, rows: &HashMap<String, RowTail>, regions: &HashMap<String, String>) -> Ty {
         Self::subst_namespaces(t, types, rows, regions, &HashMap::new())
-    }
-
-    fn subst_index_full(term: &ITerm, types: &HashMap<String, Ty>, rows: &HashMap<String, RowTail>, regions: &HashMap<String, String>) -> ITerm {
-        Self::subst_index_namespaces(term, types, rows, regions, &HashMap::new())
     }
 
     fn subst_prop_full(prop: &PTerm, types: &HashMap<String, Ty>, rows: &HashMap<String, RowTail>, regions: &HashMap<String, String>) -> PTerm {
@@ -16700,10 +26992,37 @@ impl Checker {
         ClassApp { class: class.class.clone(), args: class.args.iter().map(|ty| Self::subst_namespaces(ty, types, rows, regions, evidence)).collect() }
     }
 
+    #[crate::grows_stack]
     fn subst_namespaces(
         t: &Ty,
         types: &HashMap<String, Ty>,
         rows: &HashMap<String, RowTail>,
+        regions: &HashMap<String, String>,
+        evidence: &HashMap<IndexEvidence, ITerm>,
+    ) -> Ty {
+        Self::subst_namespaces_rows(t, types, rows, &HashMap::new(), regions, evidence)
+    }
+
+    fn subst_class_namespaces_rows(
+        class: &ClassApp,
+        types: &HashMap<String, Ty>,
+        rows: &HashMap<String, RowTail>,
+        row_exprs: &HashMap<String, EffRow>,
+        regions: &HashMap<String, String>,
+        evidence: &HashMap<IndexEvidence, ITerm>,
+    ) -> ClassApp {
+        ClassApp {
+            class: class.class.clone(),
+            args: class.args.iter().map(|ty| Self::subst_namespaces_rows(ty, types, rows, row_exprs, regions, evidence)).collect(),
+        }
+    }
+
+    #[crate::grows_stack]
+    fn subst_namespaces_rows(
+        t: &Ty,
+        types: &HashMap<String, Ty>,
+        rows: &HashMap<String, RowTail>,
+        row_exprs: &HashMap<String, EffRow>,
         regions: &HashMap<String, String>,
         evidence: &HashMap<IndexEvidence, ITerm>,
     ) -> Ty {
@@ -16721,85 +27040,86 @@ impl Checker {
             }
             Ty::Prp(p) => Ty::Prp(Box::new(Checker::subst_prop_namespaces(p, types, rows, regions, evidence))),
             Ty::Pi { var, dom, mult, eff, cod } => {
-                let (var, cod) = Self::subst_bound_type(var, cod, types, rows, regions, evidence);
+                let (var, cod) = Self::subst_bound_type_rows(var, cod, types, rows, row_exprs, regions, evidence);
                 Ty::Pi {
                     var: var.into(),
-                    dom: Box::new(Checker::subst_namespaces(dom, types, rows, regions, evidence)),
+                    dom: Box::new(Checker::subst_namespaces_rows(dom, types, rows, row_exprs, regions, evidence)),
                     mult: *mult,
-                    eff: subst_row_full(eff, types, rows, regions, evidence),
+                    eff: subst_row_exprs(eff, types, rows, row_exprs, regions, evidence),
                     cod: Box::new(cod),
                 }
             }
             Ty::Sigma { var, dom, cod } => {
-                let (var, cod) = Self::subst_bound_type(var, cod, types, rows, regions, evidence);
+                let (var, cod) = Self::subst_bound_type_rows(var, cod, types, rows, row_exprs, regions, evidence);
                 Ty::Sigma {
                     var: var.into(),
-                    dom: Box::new(Checker::subst_namespaces(dom, types, rows, regions, evidence)),
+                    dom: Box::new(Checker::subst_namespaces_rows(dom, types, rows, row_exprs, regions, evidence)),
                     cod: Box::new(cod),
                 }
             }
-            Ty::Forall(scheme) => Self::subst_under_forall(scheme, types, rows, regions, evidence),
+            Ty::Forall(scheme) => Self::subst_under_forall_rows(scheme, types, rows, row_exprs, regions, evidence),
             Ty::Qual(ctx, body) => Ty::Qual(
                 ctx.iter()
                     .map(|(n, c)| (
                         n.clone(),
                         ClassApp {
                             class: c.class.clone(),
-                            args: c.args.iter().map(|a| Checker::subst_namespaces(a, types, rows, regions, evidence)).collect(),
+                            args: c.args.iter().map(|a| Checker::subst_namespaces_rows(a, types, rows, row_exprs, regions, evidence)).collect(),
                         },
                     ))
                     .collect(),
-                Box::new(Checker::subst_namespaces(body, types, rows, regions, evidence)),
+                Box::new(Checker::subst_namespaces_rows(body, types, rows, row_exprs, regions, evidence)),
             ),
             Ty::Adt(n, args) => Ty::Adt(
                 n.clone(),
                 args.iter()
-                    .map(|a| Checker::subst_namespaces(a, types, rows, regions, evidence))
+                    .map(|a| Checker::subst_namespaces_rows(a, types, rows, row_exprs, regions, evidence))
                     .collect(),
             ),
             Ty::Tuple(args) => Ty::Tuple(
                 args.iter()
-                    .map(|a| Checker::subst_namespaces(a, types, rows, regions, evidence))
+                    .map(|a| Checker::subst_namespaces_rows(a, types, rows, row_exprs, regions, evidence))
                     .collect(),
             ),
             Ty::Via(inner, inst) => Ty::Via(
-                Box::new(Checker::subst_namespaces(inner, types, rows, regions, evidence)),
+                Box::new(Checker::subst_namespaces_rows(inner, types, rows, row_exprs, regions, evidence)),
                 inst.clone(),
             ),
             Ty::Fun(a, m, e, b) => Ty::fun_mult(
-                Checker::subst_namespaces(a, types, rows, regions, evidence),
+                Checker::subst_namespaces_rows(a, types, rows, row_exprs, regions, evidence),
                 *m,
-                subst_row_full(e, types, rows, regions, evidence),
-                Checker::subst_namespaces(b, types, rows, regions, evidence),
+                subst_row_exprs(e, types, rows, row_exprs, regions, evidence),
+                Checker::subst_namespaces_rows(b, types, rows, row_exprs, regions, evidence),
             ),
             Ty::Thunk { eff, inner } => Ty::Thunk {
-                eff: subst_row_full(eff, types, rows, regions, evidence),
-                inner: Box::new(Checker::subst_namespaces(inner, types, rows, regions, evidence)),
+                eff: subst_row_exprs(eff, types, rows, row_exprs, regions, evidence),
+                inner: Box::new(Checker::subst_namespaces_rows(inner, types, rows, row_exprs, regions, evidence)),
             },
             Ty::Later { clock, inner } => Ty::Later {
                 clock: clock.map(|k| regions.get(k.as_str()).cloned().unwrap_or_else(|| k.to_string()).into()),
-                inner: Box::new(Checker::subst_namespaces(inner, types, rows, regions, evidence)),
+                inner: Box::new(Checker::subst_namespaces_rows(inner, types, rows, row_exprs, regions, evidence)),
             },
             Ty::Lazy { eff, region, inner } => Ty::Lazy {
-                eff: subst_row_full(eff, types, rows, regions, evidence),
+                eff: subst_row_exprs(eff, types, rows, row_exprs, regions, evidence),
                 region: regions.get(region.as_str()).cloned().unwrap_or_else(|| region.to_string()).into(),
-                inner: Box::new(Checker::subst_namespaces(inner, types, rows, regions, evidence)),
+                inner: Box::new(Checker::subst_namespaces_rows(inner, types, rows, row_exprs, regions, evidence)),
             },
             Ty::Ref(region, inner) => Ty::Ref(
                 regions.get(region.as_str()).cloned().unwrap_or_else(|| region.to_string()).into(),
-                Box::new(Checker::subst_namespaces(inner, types, rows, regions, evidence)),
+                Box::new(Checker::subst_namespaces_rows(inner, types, rows, row_exprs, regions, evidence)),
             ),
             Ty::Mut(region, inner) => Ty::Mut(
                 regions.get(region.as_str()).cloned().unwrap_or_else(|| region.to_string()).into(),
-                Box::new(Checker::subst_namespaces(inner, types, rows, regions, evidence)),
+                Box::new(Checker::subst_namespaces_rows(inner, types, rows, row_exprs, regions, evidence)),
             ),
             Ty::Ptr { role, pointee } => Ty::Ptr {
                 role: role.clone(),
-                pointee: Box::new(Checker::subst_namespaces(pointee, types, rows, regions, evidence)),
+                pointee: Box::new(Checker::subst_namespaces_rows(pointee, types, rows, row_exprs, regions, evidence)),
             },
             Ty::Region(r) => Ty::Region(regions.get(r.as_str()).cloned().unwrap_or_else(|| r.to_string()).into()),
+            Ty::Row(eff) => Ty::Row(subst_row_exprs(eff, types, rows, row_exprs, regions, evidence)),
             Ty::Handler { label, input, output, eff, resumption } => Ty::Handler {
-                label: EffLabel {
+                label: Box::new(EffLabel {
                     head: label.head.clone(),
                     arg: label
                         .arg
@@ -16808,23 +27128,18 @@ impl Checker {
                     ty_arg: label
                         .ty_arg
                         .as_ref()
-                        .map(|t| Box::new(Checker::subst_namespaces(t, types, rows, regions, evidence))),
-                },
-                input: Box::new(Checker::subst_namespaces(input, types, rows, regions, evidence)),
-                output: Box::new(Checker::subst_namespaces(output, types, rows, regions, evidence)),
-                eff: subst_row_full(eff, types, rows, regions, evidence),
+                        .map(|t| Box::new(Checker::subst_namespaces_rows(t, types, rows, row_exprs, regions, evidence))),
+                }),
+                input: Box::new(Checker::subst_namespaces_rows(input, types, rows, row_exprs, regions, evidence)),
+                output: Box::new(Checker::subst_namespaces_rows(output, types, rows, row_exprs, regions, evidence)),
+                eff: Box::new(subst_row_exprs(eff, types, rows, row_exprs, regions, evidence)),
                 resumption: *resumption,
             },
-            // Var-headed application substitutes with beta-reduction: a
-            // head replaced by a constructor application collects the
-            // arguments into it (`f a` with `f := Result e` is `Result e
-            // a`), and a head replaced by a type former saturates to its
-            // image (`f a` with `f := (->) r` is `r -> a`).
             Ty::App(h, args) => {
-                let h = Checker::subst_namespaces(h, types, rows, regions, evidence);
+                let h = Checker::subst_namespaces_rows(h, types, rows, row_exprs, regions, evidence);
                 let args: Vec<Ty> = args
                     .iter()
-                    .map(|a| Checker::subst_namespaces(a, types, rows, regions, evidence))
+                    .map(|a| Checker::subst_namespaces_rows(a, types, rows, row_exprs, regions, evidence))
                     .collect();
                 Ty::apply_spine(h, args)
             }
@@ -16832,19 +27147,25 @@ impl Checker {
         }
     }
 
-    /// Substitute under a nested quantifier: its binders shadow the
-    /// substitution, and a binder that a substituted type mentions free is
-    /// renamed first, so nothing is captured.
-    fn subst_under_forall(
+    #[crate::grows_stack]
+    fn subst_under_forall_rows(
         scheme: &Scheme, types: &HashMap<String, Ty>, rows: &HashMap<String, RowTail>,
+        row_exprs: &HashMap<String, EffRow>,
         regions: &HashMap<String, String>, evidence: &HashMap<IndexEvidence, ITerm>,
     ) -> Ty {
-        let (mut types, mut rows, mut regions) = (types.clone(), rows.clone(), regions.clone());
+        let (mut types, mut rows, mut row_exprs, mut regions) = (types.clone(), rows.clone(), row_exprs.clone(), regions.clone());
         for p in &scheme.params { types.remove(p); }
-        for p in &scheme.row_params { rows.remove(p); }
+        for p in &scheme.row_params { rows.remove(p); row_exprs.remove(p); }
         for p in &scheme.region_params { regions.remove(p); }
         let captured = |name: &str| types.values().any(|t| t.mentions_param(name))
             || rows.values().any(|t| matches!(t, RowTail::Rigid(r) if r.as_str() == name))
+            || row_exprs.values().any(|er| {
+                matches!(&er.tail, RowTail::Rigid(r) if r.as_str() == name)
+                    || er.labels.iter().any(|l| {
+                        l.arg.as_ref().is_some_and(|a| a.as_str() == name)
+                            || l.ty_arg.as_ref().is_some_and(|t| t.mentions_param(name))
+                    })
+            })
             || regions.values().any(|r| r == name);
         let mut renaming = crate::types::VarRenaming::default();
         let mut inner = scheme.clone();
@@ -16864,18 +27185,40 @@ impl Checker {
         for (name, _) in inner.con_params.iter_mut() {
             if let Some(fresh) = renaming.types.get(name.as_str()) { *name = fresh.to_string(); }
         }
+        for q in inner.quantifiers.iter_mut() {
+            match q.slot {
+                QuantSlot::Type(_) | QuantSlot::Con(_) => {
+                    if let Some(fresh) = renaming.types.get(q.name.as_str()) {
+                        q.name = fresh.to_string();
+                    }
+                }
+                QuantSlot::Row(_) => {
+                    if let Some(fresh) = renaming.rows.get(q.name.as_str()) {
+                        q.name = fresh.to_string();
+                    }
+                }
+                QuantSlot::Region(_) => {
+                    if let Some(fresh) = renaming.regions.get(q.name.as_str()) {
+                        q.name = fresh.to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
         let body = if renaming.types.is_empty() && renaming.rows.is_empty() && renaming.regions.is_empty() {
             scheme.ty.clone()
         } else {
             scheme.ty.rename_vars(&renaming)
         };
-        inner.ty = Checker::subst_namespaces(&body, &types, &rows, &regions, evidence);
+        inner.ty = Checker::subst_namespaces_rows(&body, &types, &rows, &row_exprs, &regions, evidence);
         Ty::Forall(Box::new(inner))
     }
 
-    fn subst_bound_type(
+    #[crate::grows_stack]
+    fn subst_bound_type_rows(
         name: &str, cod: &Ty, types: &HashMap<String, Ty>,
-        rows: &HashMap<String, RowTail>, regions: &HashMap<String, String>, evidence: &HashMap<IndexEvidence, ITerm>,
+        rows: &HashMap<String, RowTail>, row_exprs: &HashMap<String, EffRow>,
+        regions: &HashMap<String, String>, evidence: &HashMap<IndexEvidence, ITerm>,
     ) -> (String, Ty) {
         let mut inner = types.clone();
         inner.remove(name);
@@ -16888,14 +27231,10 @@ impl Checker {
             }
             cod = cod.subst_idx(name, &ITerm::Var(binder.clone().into()));
         }
-        (binder, Self::subst_namespaces(&cod, &inner, rows, regions, evidence))
+        (binder, Self::subst_namespaces_rows(&cod, &inner, rows, row_exprs, regions, evidence))
     }
 
-    /// Substitute index-level variables in an index term from the map.
-    fn subst_it(t: &ITerm, map: &HashMap<String, Ty>) -> ITerm {
-        Self::subst_index_full(t, map, &HashMap::new(), &HashMap::new())
-    }
-
+    #[crate::grows_stack]
     fn subst_index_namespaces(t: &ITerm, map: &HashMap<String, Ty>, rows: &HashMap<String, RowTail>, regions: &HashMap<String, String>, evidence: &HashMap<IndexEvidence, ITerm>) -> ITerm {
         match t {
             ITerm::Inst(call) => ITerm::Inst(Box::new(call.map(
@@ -16962,6 +27301,7 @@ impl Checker {
         Self::subst_prop_full(p, map, &HashMap::new(), &HashMap::new())
     }
 
+    #[crate::grows_stack]
     fn subst_prop_namespaces(p: &PTerm, map: &HashMap<String, Ty>, rows: &HashMap<String, RowTail>, regions: &HashMap<String, String>, evidence: &HashMap<IndexEvidence, ITerm>) -> PTerm {
         match p {
             PTerm::Var(n) => match map.get(n) {
@@ -17017,12 +27357,13 @@ impl Checker {
         (t, ctx, vals)
     }
 
-    /// Instantiate the scheme of the local `l` at a use of its value. The
-    /// use of a let-generalized local is a copy of its definition at this
-    /// instantiation (`Some`, [`Checker::gen_copy`]); any other local's
-    /// use is the local itself.
-    fn instantiate_local(&mut self, l: LocalId, s: &Scheme) -> (Ty, Option<ECore>, Vec<PropOblig>) {
-        let ((t, _, _, ptys), bindings) = self.instantiate_scoped(s);
+    fn instantiate_local_with(
+        &mut self,
+        l: LocalId,
+        s: &Scheme,
+        explicit_slots: &[Option<ExplicitQuantArg>],
+    ) -> (Ty, Option<ECore>, Vec<PropOblig>) {
+        let ((t, _, _, ptys), bindings) = self.instantiate_scoped_with(s, explicit_slots);
         let obligations = Self::instantiated_obligations(s, &bindings);
         let map: HashMap<crate::types::MetaId, Ty> = match self.gen_locals.get(&l) {
             Some(metas) if self.gen_defs.contains_key(&l) => metas.iter().copied().zip(ptys).collect(),
@@ -17070,8 +27411,8 @@ impl Checker {
                     def_parts(&self.pending_rec[i].1, &mut parts);
                 }
             }
-            if let Some(call) = self.stage_calls.borrow().get(&global.0).cloned() {
-                calls.insert(global.0.clone(), call);
+            if let Some(call) = self.stage_calls.borrow().get(global.as_str()).cloned() {
+                calls.insert(global.symbol().clone(), call);
             }
         }
         if let Some(calls) = &self.source_primitive_calls {
@@ -17120,13 +27461,12 @@ impl Checker {
         }
         let mut ids = HashMap::new();
         for &i in &units {
-            let id = GlobalId(format!("{}.letrec#{}", self.current_module, self.lam_counter));
-            self.lam_counter += 1;
+            let id = self.letrec_unit_id();
             ids.insert(self.pending_rec[i].0.clone(), id);
         }
         let first_call = self.stage_calls.borrow().len();
         for (offset, original) in calls.keys().enumerate() {
-            ids.insert(GlobalId(original.clone()), GlobalId(format!("<checked-stage-call:{}>", first_call + offset)));
+            ids.insert(GlobalId::from_interned(original.clone()), GlobalId::from_interned(format!("<checked-stage-call:{}>", first_call + offset).into()));
         }
         let mut call_rows = HashMap::new();
         let mut call_regions = HashMap::new();
@@ -17167,8 +27507,11 @@ impl Checker {
             let wants: Vec<_> = originals.iter().map(|want| Want {
                 id: deferred.wants[&want.id], class: rename.class(&want.class), span: want.span,
                 scope: want.scope.iter().map(|(local, class)| (rename.local(*local), rename.class(class))).collect(),
-                method: want.method, evidence_index: want.evidence_index.as_ref().map(|index| rename.index(index)),
+                method: want.method, method_slot: want.method_slot,
+                evidence_index: want.evidence_index.as_ref().map(|index| rename.index(index)),
                 solved: want.solved.clone(),
+                in_cancellable_scope: want.in_cancellable_scope,
+                unguarded_in_diverges: want.unguarded_in_diverges,
             }).collect();
             let indices: Vec<_> = parts.indices.iter().map(|index| {
                 let pending = &self.idx_pends[*index];
@@ -17207,7 +27550,7 @@ impl Checker {
                     evidence: call.arguments.evidence.iter().map(|(name, index)| (name.clone(), rename.index(index))).collect(),
                     rows: call_rows[original].clone(), regions: call_regions[original].clone(),
                 };
-                (ids[&GlobalId(original.clone())].0.clone(), StageCall { target: rename.unit(&call.target), arguments })
+                (ids[&GlobalId::from_interned(original.as_str().into())].to_string(), StageCall { target: rename.unit(&call.target), arguments })
             }).collect();
             let copies: Vec<_> = units.iter().map(|&i|
                 (ids[&self.pending_rec[i].0].clone(), remap_ecore(&self.pending_rec[i].1, &rename))).collect();
@@ -17242,6 +27585,14 @@ impl Checker {
         self.instantiate_scoped(s).0
     }
 
+    fn instantiate_at_with(
+        &mut self,
+        s: &Scheme,
+        explicit_slots: &[Option<ExplicitQuantArg>],
+    ) -> (Ty, Vec<InstantiatedConstraint>, Vec<Ty>, Vec<Ty>) {
+        self.instantiate_scoped_with(s, explicit_slots).0
+    }
+
     fn instantiated_obligations(s: &Scheme, bindings: &StageTypeBindings) -> Vec<PropOblig> {
         s.obligs.iter().map(|obligation| match obligation {
             PropOblig::Pred(predicate) => PropOblig::Pred(Self::subst_prop_namespaces(
@@ -17254,57 +27605,110 @@ impl Checker {
     }
 
     fn instantiate_scoped(&mut self, s: &Scheme) -> ((Ty, Vec<InstantiatedConstraint>, Vec<Ty>, Vec<Ty>), StageTypeBindings) {
+        self.instantiate_scoped_with(s, &[])
+    }
+
+    fn instantiate_scoped_with(
+        &mut self,
+        s: &Scheme,
+        explicit_slots: &[Option<ExplicitQuantArg>],
+    ) -> ((Ty, Vec<InstantiatedConstraint>, Vec<Ty>, Vec<Ty>), StageTypeBindings) {
+        let mut explicit_types: HashMap<String, Ty> = HashMap::new();
+        let mut explicit_rows: HashMap<String, EffRow> = HashMap::new();
+        let mut explicit_regions: HashMap<String, String> = HashMap::new();
+        for (q, arg_opt) in s.quantifiers.iter().zip(explicit_slots.iter()) {
+            let Some(arg) = arg_opt else { continue };
+            match (q.slot, arg) {
+                (
+                    QuantSlot::Type(_) | QuantSlot::Con(_) | QuantSlot::Idx(_) | QuantSlot::Val(_) | QuantSlot::Prop(_),
+                    ExplicitQuantArg::Type(ty),
+                ) => {
+                    explicit_types.insert(q.name.clone(), ty.clone());
+                }
+                (QuantSlot::Row(_), ExplicitQuantArg::Row(row)) => {
+                    explicit_rows.insert(q.name.clone(), row.clone());
+                }
+                (QuantSlot::Region(_), ExplicitQuantArg::Region(reg)) => {
+                    explicit_regions.insert(q.name.clone(), reg.clone());
+                }
+                _ => {}
+            }
+        }
         let mut types = HashMap::new();
         let mut param_tys = Vec::with_capacity(s.params.len());
         for p in &s.params {
-            let m = self.uni.fresh();
+            let m = explicit_types.get(p).cloned().unwrap_or_else(|| self.uni.fresh());
             param_tys.push(m.clone());
             types.insert(p.clone(), m);
         }
         for p in &s.idx_params {
             match p {
                 IxParam::Val(n, _) => {
-                    types.insert(n.clone(), self.uni.fresh_idx());
+                    let m = explicit_types.get(n.as_str()).cloned().unwrap_or_else(|| self.uni.fresh_idx());
+                    types.insert(n.clone(), m);
                 }
                 IxParam::Prop(n) => {
-                    types.insert(n.clone(), self.uni.fresh_prop());
+                    let m = explicit_types.get(n.as_str()).cloned().unwrap_or_else(|| self.uni.fresh_prop());
+                    types.insert(n.clone(), m);
                 }
             }
         }
         let mut val_args = Vec::new();
         for (n, _) in &s.val_params {
-            let m = self.uni.fresh_idx();
+            let m = explicit_types.get(n).cloned().unwrap_or_else(|| self.uni.fresh_idx());
             types.insert(n.clone(), m.clone());
             val_args.push(m);
         }
         for n in &s.prop_params {
-            types.insert(n.clone(), self.uni.fresh_prop());
+            let m = explicit_types.get(n).cloned().unwrap_or_else(|| self.uni.fresh_prop());
+            types.insert(n.clone(), m);
         }
         let mut rows = HashMap::new();
+        let mut row_exprs = HashMap::new();
         for p in &s.row_params {
-            let r = self.uni.fresh_row();
-            rows.insert(p.clone(), r.tail.clone());
+            if let Some(er) = explicit_rows.get(p) {
+                row_exprs.insert(p.clone(), er.clone());
+                let fresh = self.uni.fresh_row();
+                let _ = self.uni.unify_rows(&fresh, er);
+                rows.insert(p.clone(), fresh.tail);
+            } else {
+                let r = self.uni.fresh_row();
+                rows.insert(p.clone(), r.tail.clone());
+            }
         }
         let mut regions = HashMap::new();
         for p in &s.region_params {
-            let fresh = self.fresh_param(p);
-            // An instantiated region is flexible: it takes the identity of
-            // whatever rigid region the use site provides.
-            self.uni.note_flex_region(&fresh);
-            regions.insert(p.clone(), fresh);
+            if let Some(reg) = explicit_regions.get(p) {
+                regions.insert(p.clone(), reg.clone());
+            } else {
+                let fresh = self.fresh_param(p);
+                // An instantiated region is flexible: it takes the identity of
+                // whatever rigid region the use site provides.
+                self.uni.note_flex_region(&fresh);
+                regions.insert(p.clone(), fresh);
+            }
         }
         let mut evidence = HashMap::new();
-        for (name, _) in &s.ctx { evidence.insert(dictionary_parameter(name), self.uni.fresh_idx_term()); }
+        let mut ctx_witnesses = Vec::with_capacity(s.ctx.len());
+        for (name, _) in &s.ctx {
+            let w = self.uni.fresh_idx_term();
+            if !name.is_empty() && name != "_" {
+                evidence.insert(dictionary_parameter(name), w.clone());
+            }
+            ctx_witnesses.push(w);
+        }
         for parameter in &s.evidence_params { evidence.entry(parameter.clone()).or_insert_with(|| self.uni.fresh_idx_term()); }
         let ctx = s
             .ctx
             .iter()
-            .map(|(n, c)| InstantiatedConstraint {
-                name: n.clone().to_string(), class: Self::subst_class_namespaces(c, &types, &rows, &regions, &evidence),
-                witness: evidence[&dictionary_parameter(n)].clone(),
+            .zip(ctx_witnesses)
+            .map(|((n, c), witness)| InstantiatedConstraint {
+                name: n.clone().to_string(),
+                class: Self::subst_class_namespaces_rows(c, &types, &rows, &row_exprs, &regions, &evidence),
+                witness,
             })
             .collect();
-        let result = (Self::subst_namespaces(&s.ty, &types, &rows, &regions, &evidence), ctx, val_args, param_tys);
+        let result = (Self::subst_namespaces_rows(&s.ty, &types, &rows, &row_exprs, &regions, &evidence), ctx, val_args, param_tys);
         (result, StageTypeBindings { types, rows, regions, evidence })
     }
 
@@ -17367,7 +27771,9 @@ impl Checker {
         for parameter in &s.evidence_params { evidence.insert(parameter.clone(), ITerm::Evidence(parameter.clone())); }
         for (name, _) in &s.ctx {
             let local = self.fresh_local();
-            evidence.insert(dictionary_parameter(name), IndexDictionaryBinding::from(local).0);
+            if !name.is_empty() && name != "_" {
+                evidence.insert(dictionary_parameter(name), IndexDictionaryBinding::from(local).0);
+            }
             dictionary_locals.push(local);
         }
         let ctx: Vec<_> = s.ctx.iter().zip(dictionary_locals).map(|((name, class), local)|
@@ -17412,8 +27818,12 @@ impl Checker {
             span,
             scope: env.dicts.clone(),
             method: false,
+            method_slot: None,
             evidence_index: None,
             solved: None,
+            in_cancellable_scope: self.cancellable_scope_depth > 0,
+            unguarded_in_diverges: self.cur_def_diverges_span.is_some()
+                && !self.branch_has_cancel_checkpoint,
         });
         id
     }
@@ -17424,10 +27834,28 @@ impl Checker {
         id
     }
 
+    #[crate::grows_stack]
     fn solve_wants(&mut self) -> Result<HashMap<usize, DictExpr>> {
-        let mut wants = std::mem::take(&mut self.wants);
+        Ok(self.solve_wants_inner(false)?.expect("strict solve_wants must return solutions"))
+    }
+
+    #[crate::grows_stack]
+    fn solve_wants_or_defer(&mut self) -> Result<Option<HashMap<usize, DictExpr>>> {
+        self.solve_wants_inner(true)
+    }
+
+    #[crate::grows_stack]
+    fn solve_wants_inner(&mut self, allow_defer: bool) -> Result<Option<HashMap<usize, DictExpr>>> {
+        let (templates, mut wants): (Vec<Want>, Vec<Want>) =
+            std::mem::take(&mut self.wants).into_iter().partition(|want| self.template_wants.contains(&want.id));
+        for template in &templates {
+            self.template_wants.remove(&template.id);
+        }
         let mut solutions = HashMap::new();
         let mut pending: Vec<usize> = (0..wants.len()).collect();
+        let mut waiting = WaitingGoals::default();
+        let share = wants.len() > 1 && self.literal_pends.is_empty()
+            && self.pending_optics.is_empty() && !self.provisional_declarations;
         // Fixpoint: committing one want's unique instance can determine the
         // types behind the next want, and with them the deferred literals
         // (primitive types specification, section 7).
@@ -17436,6 +27864,10 @@ impl Checker {
             let mut next = Vec::new();
             for &i in &pending {
                 let already_selected = wants[i].solved.is_some();
+                let eligible = share && !already_selected && wants[i].scope.is_empty();
+                if eligible && waiting.attach(&ResolverUni::Shared(&self.uni), &wants[i].class, i) {
+                    continue;
+                }
                 let outcome = match wants[i].solved.take() {
                     Some(dictionary) => Solved(dictionary),
                     None => self.solve(&wants[i].class, &wants[i].scope, 0, wants[i].span)?,
@@ -17452,7 +27884,20 @@ impl Checker {
                         solutions.insert(wants[i].id, d);
                         progress = true;
                     }
-                    Ambiguous => next.push(i),
+                    Ambiguous => {
+                        if !eligible || !waiting.suspend(&ResolverUni::Shared(&self.uni), &wants[i].class, i) {
+                            next.push(i);
+                        }
+                    }
+                }
+            }
+            if !waiting.generators.is_empty() {
+                waiting.wake(&ResolverUni::Shared(&self.uni), |slot| &wants[slot].class, &mut next);
+                if !progress || next.is_empty() {
+                    // Quiescence. Hand every remaining slot to the existing
+                    // literal/row defaulting and diagnostic policy.
+                    waiting.drain(&mut next);
+                    progress = false;
                 }
             }
             pending = next;
@@ -17461,9 +27906,30 @@ impl Checker {
                 // obligations discharge now that their wants resolved
                 // to instances (the `Dec` evidence path).
                 self.discharge_prop_calls(&wants, &solutions)?;
-                return Ok(solutions);
+                self.record_call_dict_actuals(&wants, &solutions);
+                self.record_method_dispatch(&wants, &solutions);
+                return Ok(Some(solutions));
+            }
+            if !progress && share && pending.len() > 1 && pending.iter().all(|&i| wants[i].scope.is_empty()) {
+                let goals: Vec<_> = pending.iter().map(|&i| wants[i].class.clone()).collect();
+                if check_dictionary_answers::improve(self, &mut ResolverUni::Shared(&self.uni), &goals, &mut Vec::new()) {
+                    continue;
+                }
             }
             if !progress {
+                if allow_defer {
+                    for template in templates {
+                        self.template_wants.insert(template.id);
+                        self.wants.push(template);
+                    }
+                    for mut w in wants {
+                        if let Some(d) = solutions.remove(&w.id) {
+                            w.solved = Some(d);
+                        }
+                        self.wants.push(w);
+                    }
+                    return Ok(None);
+                }
                 // Nothing moved. A want blocked only by literals with no
                 // determined type takes the mathematical `Int` (decision
                 // D7) as its residual type: `Int` keeps working here, and
@@ -17498,8 +27964,48 @@ impl Checker {
                 if defaulted {
                     continue;
                 }
+                if self.default_container_literals(&wants, &pending) {
+                    continue;
+                }
+                // Close any remaining unconstrained row meta on compiler-checked
+                // row properties (`Direct`, `Concurrent`, `ParSafe`) so an
+                // inferred pure/closed row resolves deterministically.
+                let mut closed_row_prop = false;
+                for &i in &pending {
+                    let wanted_z = self.uni.zonk_class(&wants[i].class);
+                    if matches!(wanted_z.class.as_str(), "Direct" | "Concurrent" | "ParSafe") {
+                        if let Some(Ty::Row(row)) = wanted_z.args.first() {
+                            if let RowTail::Meta(_) = row.tail {
+                                let closed = EffRow {
+                                    labels: row.labels.clone(),
+                                    tail: RowTail::Closed,
+                                };
+                                if self.uni.unify_rows(row, &closed).is_ok() {
+                                    closed_row_prop = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if closed_row_prop {
+                    continue;
+                }
                 let w = &wants[pending[0]];
                 let wanted_z = self.uni.zonk_class(&w.class);
+                if let (true, [Ty::Adt(label, _), ..]) = (wanted_z.class == "HasField", wanted_z.args.as_slice()) {
+                    // A field access whose operand's type nothing fixed:
+                    // no record is chosen by its field name.
+                    let field = label.trim_matches('"');
+                    return Err(Error::at(
+                        w.span,
+                        crate::diagnostic!(
+                            "cannot tell which record `.{}` reads: annotate the operand's type, or give the definition a signature with a `HasField \"{}\" r a` constraint",
+                            field,
+                            field
+                        ),
+                    ));
+                }
                 return Err(Error::at(
                     w.span,
                     crate::diagnostic!(
@@ -17512,6 +28018,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn solve(
         &mut self,
         wanted: &ClassApp,
@@ -17523,10 +28030,52 @@ impl Checker {
         // store as an argument), so the store moves in and back out instead
         // of being copied. The resolver's store replaces the checker's on
         // every outcome, as before.
-        let uni = ResolverUni::Owned(self.uni.take());
-        let mut resolver = DictionaryResolver { checker: self, uni, transfers: Vec::new() };
+        let uni_owned = self.uni.take();
+        let active_reprs_hash = if uni_owned.active_reprs.is_empty() {
+            0u64
+        } else {
+            // Commutative XOR-sum of per-pair hashes: order-independent and zero-allocation.
+            let mut acc = 0u64;
+            for (k, v) in &uni_owned.active_reprs {
+                let mut h = GoalHasher128::new();
+                h.push_str(k.as_str());
+                h.push('=');
+                h.push_str(v.as_str());
+                let f = h.finish();
+                acc ^= f.lo.wrapping_add(f.hi.rotate_left(17));
+            }
+            acc
+        };
+        let table = {
+            let mut state = self.dict_table.borrow_mut();
+            let valid = state.instance_count == self.instance_list.len()
+                && state.type_count == self.types.len()
+                && state.type_alias_count == self.type_aliases.len()
+                && state.self_instance == self.self_instance
+                && state.collecting_declarations == self.collecting_declarations
+                && state.provisional_declarations == self.provisional_declarations
+                && state.cur_mod_params_len == self.cur_mod_params.len()
+                && state.current_module == self.current_module
+                && state.active_reprs_hash == active_reprs_hash;
+            if !valid {
+                state.instance_count = self.instance_list.len();
+                state.type_count = self.types.len();
+                state.type_alias_count = self.type_aliases.len();
+                state.self_instance = self.self_instance;
+                state.collecting_declarations = self.collecting_declarations;
+                state.provisional_declarations = self.provisional_declarations;
+                state.cur_mod_params_len = self.cur_mod_params.len();
+                state.current_module = self.current_module.clone();
+                state.active_reprs_hash = active_reprs_hash;
+                state.table.clear();
+            }
+            std::mem::take(&mut state.table)
+        };
+        let uni = ResolverUni::Owned(uni_owned);
+        let mut resolver = DictionaryResolver::with_table(self, uni, table);
         let result = resolver.solve(wanted, scope, depth, span);
-        let DictionaryResolver { uni, transfers, .. } = resolver;
+        let DictionaryResolver { uni, transfers, table, .. } = resolver;
+        self.dict_table.borrow_mut().table = table;
         self.uni.set(uni.into_owned());
         for transfer in transfers {
             let instance = self.instance_list[transfer.instance].clone();
@@ -17540,6 +28089,7 @@ impl Checker {
     /// (`refined p T`'s `p`): they bind by proposition unification, not
     /// as type metavariables.
     fn prop_param_names(params: &[String], target: &ClassApp) -> Vec<String> {
+        #[crate::grows_stack]
         fn walk(t: &Ty, out: &mut Vec<String>) {
             match t {
                 Ty::Prp(p) => {
@@ -17654,18 +28204,6 @@ impl Checker {
         }
     }
 
-    /// Substitute an instance's refinement obligations through the
-    /// match's parameter substitution.
-    fn subst_oblig(o: &PropOblig, sub: &HashMap<String, Ty>) -> PropOblig {
-        match o {
-            PropOblig::Pred(p) => PropOblig::Pred(Checker::subst_pt(p, sub)),
-            PropOblig::Preserves { method, pred } => PropOblig::Preserves {
-                method: method.clone(),
-                pred: Checker::subst_pt(pred, sub),
-            },
-        }
-    }
-
     /// Discharge the recorded method applications' per-argument
     /// refinement obligations now that every want resolved (refinement
     /// types design, "instance heads at refinements"): statically where
@@ -17673,6 +28211,7 @@ impl Checker {
     /// caller's `Dec` evidence otherwise. A method call whose call form
     /// did not record its arguments is refused: the obligations of an
     /// instance are the caller's to establish.
+    #[crate::grows_stack]
     fn discharge_prop_calls(
         &mut self,
         wants: &[Want],
@@ -17869,6 +28408,7 @@ impl Checker {
 
     /// The refusal for an indirect use of an instance whose methods
     /// carry obligations over their own arguments.
+    #[crate::grows_stack]
     fn method_oblig_refusal(inst: &InstanceInfo, wanted: &dyn crate::spelling::Spell) -> String {
         let stated: Vec<String> = inst
             .method_obligs
@@ -17962,8 +28502,8 @@ impl Checker {
         };
         let wanted = uni.zonk_class(wanted);
         let scope = match &container {
-            Some(g) => g.0.clone(),
-            None => format!("{}.{}", inst.module, inst.name),
+            Some(g) => g.symbol().clone(),
+            None => format!("{}.{}", inst.module, inst.name).into(),
         };
         for arg in &wanted.args {
             let Some(rv) = self.refine_view(arg) else {
@@ -17972,7 +28512,11 @@ impl Checker {
             let Some(base) = rv.base.clone() else {
                 continue;
             };
-            let binder = pred_binder(&rv.pred);
+            // The refined binder is the view's own binder, not the
+            // predicate's first free name: a predicate naming a parameter
+            // (`refined (i < 5) Nat`) must not substitute that parameter's
+            // value for the refined one.
+            let binder = rv.binder.clone();
             let mut map: HashMap<String, Ty> = HashMap::new();
             for (i, p) in sig.params.iter().enumerate() {
                 if let Some(a) = wanted.args.get(i) {
@@ -17999,13 +28543,13 @@ impl Checker {
                 }
                 // One check per (dictionary, point, method): the same
                 // transfer resolved at several uses checks once.
-                let key = (scope.clone(), rv.pred.to_string(), mname.clone());
+                let key = (scope.to_string(), rv.pred.to_string(), mname.clone());
                 if !self.transfer_seen.borrow_mut().insert(key) {
                     continue;
                 }
                 let _ = &obligs;
                 self.transfer_obligs.borrow_mut().push(TransferOblig {
-                    container: scope.clone(),
+                    container: scope.to_string(),
                     module: inst.module.clone(),
                     instance: inst.name.clone(),
                     class: wanted.class.clone(),
@@ -18030,68 +28574,68 @@ impl Checker {
         // and keep deeply nested constructor spines off the call stack.
         let mut pending = vec![body];
         while let Some(node) = pending.pop() {
-            match node {
-                ECore::Hole(id) => {
-                    let solution = solutions.get(id)
-                        .ok_or_else(|| Error::plain("internal error: unsolved dictionary hole"))?;
-                    *node = dict_expr_ecore(solution);
-                }
-                ECore::LitFold { body, .. }
-                | ECore::WithRepr { body, .. }
-                | ECore::Lam { body, .. }
-                | ECore::PolyIntro { body, .. }
-                | ECore::DictProj(body, ..)
-                | ECore::Proj(body, ..)
-                | ECore::Demand(body, ..)
-                | ECore::LazyInit(_, body)
-                | ECore::BoxInit(_, body, _)
-                | ECore::BoxGet(body, _)
-                | ECore::BoxClear(body, _)
-                | ECore::RefSet(_, body, _)
-                | ECore::EffCheck(body, _) => pending.push(body),
-                ECore::HandleEvidence { handler, body, .. } => {
-                    pending.push(body);
-                    pending.push(handler);
-                }
-                ECore::Quote { holes, body, .. } => {
-                    pending.push(body);
-                    pending.extend(holes.iter_mut().rev());
-                }
-                ECore::DeclsQuote { holes, .. }
-                | ECore::MkClos { env: holes, .. }
-                | ECore::InstDict(_, holes, ..)
-                | ECore::Perform { args: holes, .. } => pending.extend(holes.iter_mut().rev()),
-                ECore::App(head, args) => {
-                    pending.extend(args.iter_mut().rev());
-                    pending.push(head);
-                }
-                ECore::Let(_, value, body) => {
-                    pending.push(body);
-                    pending.push(value);
-                }
-                ECore::Join { body, rest, .. } => {
-                    pending.push(rest);
-                    pending.push(body);
-                }
-                ECore::Jump { args, .. } => pending.extend(args.iter_mut().rev()),
-                ECore::If(cond, yes, no) => {
-                    pending.push(&mut no.body);
-                    pending.push(&mut yes.body);
-                    pending.push(cond);
-                }
-                ECore::Case { scrut, alts } => {
-                    pending.extend(alts.iter_mut().rev().map(|alt| alt.body.as_mut()));
-                    pending.push(scrut);
-                }
-                ECore::Int(_) | ECore::Wide(_) | ECore::ConstBig { .. }
-                | ECore::ConstBytes(_) | ECore::ConstString { .. } | ECore::ConstSym(_)
-                | ECore::Lit(_) | ECore::Bool(_) | ECore::Unit | ECore::Var(_)
-                | ECore::Global(..) | ECore::Ctor(..) | ECore::Prim(_) | ECore::Foreign(_)
-                | ECore::QuoteHole(_) | ECore::IdxPending(_) | ECore::Fault
-                | ECore::SyntaxLit(..) | ECore::StrLit(_) | ECore::BoxAlloc | ECore::LazyAlloc => {}
+            if let ECore::Hole(id) = node {
+                let solution = solutions.get(id)
+                    .ok_or_else(|| Error::plain("internal error: unsolved dictionary hole"))?;
+                *node = dict_expr_ecore(solution);
+            } else {
+                push_ecore_children(node, &mut pending);
             }
         }
         Ok(())
+    }
+
+    /// Fill `body`'s dictionary holes from `solutions`, first lowering the
+    /// compiler-solved `HasField` evidence among them: a field access
+    /// applied to its operand becomes the field's projection (no
+    /// dispatch), and evidence passed on as a dictionary becomes the
+    /// field's getter.
+    fn fill_evidence(&mut self, body: &mut ECore, solutions: &HashMap<usize, DictExpr>) -> Result<()> {
+        if !solutions.values().any(DictExpr::holds_field) {
+            return Self::fill_holes(body, solutions);
+        }
+        let mut pending = vec![&mut *body];
+        while let Some(node) = pending.pop() {
+            if let ECore::App(head, args) = node {
+                if let ECore::Hole(id) = **head {
+                    if let Some(DictExpr::Field(record, field, span)) = solutions.get(&id) {
+                        let mut args = std::mem::take(args);
+                        let operand = args.remove(0);
+                        let (projection, _) = self.project_known_field(operand, record, field, *span, *span)?;
+                        *node = if args.is_empty() { projection } else { app_spine(projection, args) };
+                        // The operand may hold further accesses.
+                        pending.push(node);
+                        continue;
+                    }
+                }
+            }
+            push_ecore_children(node, &mut pending);
+        }
+        let mut lowered = HashMap::with_capacity(solutions.len());
+        for (id, dictionary) in solutions {
+            lowered.insert(*id, self.lower_field_dictionary(dictionary)?);
+        }
+        Self::fill_holes(body, &lowered)
+    }
+
+    /// `dictionary` with each `HasField` evidence replaced by its getter
+    /// `\record -> record.field`.
+    #[crate::grows_stack]
+    fn lower_field_dictionary(&mut self, dictionary: &DictExpr) -> Result<DictExpr> {
+        Ok(match dictionary {
+            DictExpr::Field(record, field, span) => {
+                let param = self.fresh_local();
+                self.note_local_ty(param, record);
+                let (projection, _) = self.project_known_field(ECore::Var(param), record, field, *span, *span)?;
+                DictExpr::Getter(Box::new(ECore::Lam { params: vec![param], body: Box::new(projection) }))
+            }
+            DictExpr::Instance(id, subs, tys) => DictExpr::Instance(
+                id.clone(),
+                subs.iter().map(|sub| self.lower_field_dictionary(sub)).collect::<Result<_>>()?,
+                tys.clone(),
+            ),
+            other => other.clone(),
+        })
     }
 }
 
@@ -18105,7 +28649,12 @@ impl Checker {
     /// functions are reached only through instantiation units.
     fn fn_ref(&self, v: &ValueInfo, tys: Vec<Ty>, span: ast::Span) -> Result<ECore> {
         if self.param_modules.contains(&v.module) {
-            if v.module != self.current_module {
+            let target_k = self.module_params.get(&v.module).map(|p| p.len()).unwrap_or(0);
+            let same_or_anc = v.module == self.current_module
+                || self.is_ancestor_module(&v.module, &self.current_module);
+            let nested_same_params = self.is_ancestor_module(&self.current_module, &v.module)
+                && target_k == self.cur_mod_params.len();
+            if !same_or_anc && !nested_same_params {
                 return Err(Error::at(
                     span,
                     format!(
@@ -18115,10 +28664,13 @@ impl Checker {
                 ));
             }
             let mut core = ECore::Global(fn_id(&v.module, &v.name), tys);
-            if !self.cur_mod_params.is_empty() {
+            if target_k > 0 && self.cur_mod_params.len() >= target_k {
                 core = app_spine(
                     core,
-                    self.cur_mod_params.iter().map(|(_, l, _)| ECore::Var(*l)).collect(),
+                    self.cur_mod_params[..target_k]
+                        .iter()
+                        .map(|(_, l, _)| ECore::Var(*l))
+                        .collect(),
                 );
             }
             return Ok(core);
@@ -18148,6 +28700,7 @@ impl Checker {
 /// construction unit over its sub-dictionaries, or a value's unit or
 /// source rendering. Two instantiations at differently identified
 /// arguments are distinct units.
+#[crate::grows_stack]
 fn arg_identity(core: &crate::core::Core, text: &str) -> String {
     match core {
         crate::core::Core::InstDict(id, subs, _) => {
@@ -18188,7 +28741,7 @@ fn module_arg_lit(arg: &ast::ModuleArg) -> Result<ast::Term> {
 fn arg_name_text(quals: &[ast::Name], name: &ast::Name) -> String {
     let mut out: Vec<String> = quals.iter().map(|q| q.text.clone()).collect();
     out.push(name.text.clone());
-    out.join(".")
+    out.join("/")
 }
 
 /// The source rendering of a module argument, for the unit's identity.
@@ -18223,10 +28776,17 @@ fn shifted_meta(meta: &crate::core::FnMeta, k: usize) -> crate::core::FnMeta {
         pure: meta.pure,
         prim_body: meta.prim_body,
         ev_noinline: meta.ev_noinline,
+        ev_continuation: meta.ev_continuation,
+        no_evidence_yield: meta.no_evidence_yield,
         contract: crate::core::FnContract {
             params: meta.contract.params.iter().skip(k).cloned().collect(),
             ..meta.contract.clone()
         },
+        param_refinements: meta
+            .param_refinements
+            .iter()
+            .filter_map(|(i, p)| shift(*i).map(|j| (j, p.clone())))
+            .collect(),
     }
 }
 
@@ -18236,20 +28796,33 @@ fn shifted_meta(meta: &crate::core::FnMeta, k: usize) -> crate::core::FnMeta {
 include!("check_unpack.rs");
 include!("check_represent.rs");
 include!("check_terms.rs");
+include!("check_optics.rs");
 include!("check_pattern_fallback.rs");
 include!("check_code.rs");
 include!("check_dictionary.rs");
+#[path = "check_dictionary_answers.rs"]
+mod check_dictionary_answers;
+include!("check_handler_loop.rs");
 include!("check_decls.rs");
+#[path = "check_slots.rs"]
+mod slots;
+include!("check_meta_rows.rs");
+include!("check_meta_rules.rs");
 include!("check_mutation.rs");
 include!("check_mutation_laws.rs");
 include!("check_law_equality.rs");
 include!("check_temporal_mc.rs");
+include!("check_temporal_def.rs");
 include!("check_default_wire.rs");
 include!("check_interface.rs");
 include!("check_total.rs");
 include!("check_erasure.rs");
 include!("check_promote.rs");
+include!("check_loans.rs");
 include!("check_sing.rs");
+include!("check_family_layout.rs");
+#[path = "check_templates.rs"]
+mod templates;
 
 #[cfg(test)]
 mod proof_value_scope_tests {
@@ -18285,8 +28858,14 @@ mod index_substitution_tests {
                 module: "Library".into(),
                 name: name.into(),
                 params: vec!["a".into()],
+                val_params: vec![],
+                prop_params: vec![],
+                row_params: vec![],
+                region_params: vec![],
                 ctx: vec![],
                 target: ClassApp { class: "Library.PairClass".into(), args: vec![carrier, other] },
+                resolve_ladder: None,
+                resolve_rank: 0,
                 base_id: fn_id("Library", name),
                 implicit: true,
                 base: false,
@@ -18304,8 +28883,11 @@ mod index_substitution_tests {
         checker.collecting_declarations = true;
         let class = ClassApp { class: "SampleMeasure".into(), args: vec![Ty::Int] };
         checker.register_instance(InstanceInfo {
-            module: "Library".into(), name: "MeasureInt".into(), params: vec![], ctx: vec![], target: class.clone(),
-            base_id: GlobalId("Library.MeasureInt".into()), implicit: true, base: false,
+            module: "Library".into(), name: "MeasureInt".into(), params: vec![],
+            val_params: vec![], prop_params: vec![], row_params: vec![], region_params: vec![],
+            ctx: vec![], target: class.clone(),
+            base_id: GlobalId::new("Library.MeasureInt"), implicit: true, base: false,
+            resolve_ladder: None, resolve_rank: 0,
             method_obligs: vec![], method_contracts: vec![],
         });
         fn request<'a>(checker: &'a Checker, class: &ClassApp) -> (IndexInference<'a>, ITerm) {
@@ -18358,9 +28940,9 @@ mod index_substitution_tests {
                 value_sorts: vec![(argument, IntSort::Nat), (outer, IntSort::Nat)], ..Evidence::default() },
             residual_fun: false, span,
         });
-        let stage_id = GlobalId("<checked-stage-call:0>".into());
-        checker.stage_calls.borrow_mut().insert(stage_id.0.clone(), StageCall {
-            target: GlobalId("Library.helper".into()),
+        let stage_id = GlobalId::new("<checked-stage-call:0>");
+        checker.stage_calls.borrow_mut().insert(stage_id.to_string(), StageCall {
+            target: GlobalId::new("Library.helper"),
             arguments: StageTypeBindings {
                 types: HashMap::from([("a".into(), parameter.clone())]),
                 evidence: HashMap::from([(dictionary_parameter("provider"), witness.clone())]),
@@ -18401,7 +28983,7 @@ mod index_substitution_tests {
         assert_eq!(checker.prop_calls[1].want, *new_want);
         assert_eq!(checker.prop_calls[1].evidence.items[0].2, new_inner);
         assert_eq!(checker.prop_calls[1].evidence.value_sorts, vec![(params[0], IntSort::Nat), (outer, IntSort::Nat)]);
-        let call = checker.stage_calls.borrow()[&new_stage.0].clone();
+        let call = checker.stage_calls.borrow()[new_stage.as_str()].clone();
         assert_eq!(call.arguments.types["a"], caller_argument);
         checker.solve_wants().unwrap();
         let expected = Ty::Tuple(vec![checker.uni.zonk(&caller_argument), Ty::Idx(Box::new(ITerm::Evidence(IndexEvidence::Local(new_inner.0)))),
@@ -18428,13 +29010,13 @@ mod index_substitution_tests {
     #[test]
     fn checked_body_copy_instantiates_stage_call_rows_and_regions() {
         let mut checker = Checker::new();
-        let stage = GlobalId("<checked-stage-call:0>".into());
+        let stage = GlobalId::new("<checked-stage-call:0>");
         let row = EffRow { labels: vec![EffLabel::with_arg("Read", "region#rigid")], tail: RowTail::Rigid("row#rigid".into()) };
         let ty = Ty::fun_eff(Ty::Unit, row.clone(), Ty::Region("region#rigid".into()));
         let solved = checker.uni.fresh_row();
         checker.uni.unify_rows(&solved, &row).unwrap();
-        checker.stage_calls.borrow_mut().insert(stage.0.clone(), StageCall {
-            target: GlobalId("Library.helper".into()),
+        checker.stage_calls.borrow_mut().insert(stage.to_string(), StageCall {
+            target: GlobalId::new("Library.helper"),
             arguments: StageTypeBindings {
                 types: HashMap::from([("a".into(), ty.clone())]),
                 rows: HashMap::from([("e".into(), solved.tail)]),
@@ -18450,12 +29032,12 @@ mod index_substitution_tests {
         let (_, copied) = checker.copy_checked_definition(&ECore::Global(stage.clone(), vec![ty]), &HashMap::new(), &scope, &Ty::Unit);
         let ECore::Global(copied, _) = copied else { panic!("lost stage call") };
         assert_ne!(copied, stage);
-        let call = checker.stage_calls.borrow()[&copied.0].clone();
+        let call = checker.stage_calls.borrow()[copied.as_str()].clone();
         let expected = EffRow::closed(vec![EffLabel::with_arg("Read", "caller-region")]);
         assert_eq!(checker.uni.resolve_row(&EffRow { labels: vec![], tail: call.arguments.rows["e"].clone() }), expected);
         assert_eq!(call.arguments.regions["r"], "caller-region");
         assert_eq!(call.arguments.types["a"], Ty::fun_eff(Ty::Unit, expected, Ty::Region("caller-region".into())));
-        assert_eq!(checker.stage_calls.borrow()[&stage.0].arguments.regions["r"], "region#rigid");
+        assert_eq!(checker.stage_calls.borrow()[stage.as_str()].arguments.regions["r"], "region#rigid");
     }
 
     #[test]
@@ -18480,11 +29062,12 @@ mod index_substitution_tests {
         scope.evidence_params.push(IndexEvidence::Local(0));
         scope.ctx.push(("provider".into(), ClassApp { class: "Measure".into(), args: vec![identity(1)] }));
         scope.obligs.push(PropOblig::Pred(PTerm::Eq(Box::new(ITerm::Evidence(IndexEvidence::Local(0))), Box::new(ITerm::num(42)))));
-        let template = ast::Term::Ann(Box::new(ast::Term::Var(ast::VarPath { quals: vec![], name: name.clone() })), ast::Type::Elaborated(Box::new(scope), span), span);
-        let quote = ECore::Quote { template: Box::new(template), holes: vec![], body: Box::new(ECore::Var(LocalId(0))) };
+        let template = ast::Term::Ann(Box::new(ast::Term::Var(ast::VarPath { quals: vec![], name: name.clone() })), Box::new(ast::Type::Elaborated(Box::new(scope), span)), span);
+        let quote = ECore::Quote { template: Box::new(template), holes: vec![], body: Box::new(ECore::Var(LocalId(0))), deferred: None };
         let ECore::Quote { template, body, .. } = rewrite_locals(&quote, &HashMap::from([(LocalId(0), LocalId(1)), (LocalId(1), LocalId(2))])) else { panic!("lost quote") };
         assert!(matches!(*body, ECore::Var(LocalId(1))));
-        let ast::Term::Ann(body, ast::Type::Elaborated(scope, _), _) = *template else { panic!("lost checked annotation") };
+        let ast::Term::Ann(body, ty, _) = *template else { panic!("lost checked annotation") };
+        let ast::Type::Elaborated(scope, _) = *ty else { panic!("lost checked annotation") };
         assert_eq!(scope.ty, Ty::Tuple(vec![identity(1), identity(2)]));
         assert_eq!(scope.evidence_params, vec![IndexEvidence::Local(1)]);
         assert_eq!(scope.ctx[0].1.args, vec![identity(2)]);
@@ -18653,7 +29236,7 @@ mod index_carrier_compatibility_tests {
 
     #[test]
     fn carrier_usage_holes_do_not_authorize_type_index_or_effect_specialization() {
-        let mut checker = Checker::new();
+        let checker = Checker::new();
         let span = ast::Span::new(1, 1);
         let inferred = Ty::fun(Ty::Nat, Ty::Nat);
         let unrestricted = Ty::fun_mult(Ty::Nat, Mult::Many, EffRow::pure(), Ty::Nat);
@@ -18682,6 +29265,7 @@ mod signature_scope_tests {
             param_kinds: vec![ParamKind::Type], methods: vec![], defaults: vec![], laws: vec![] }
     }
 
+    #[crate::grows_stack]
     fn captured(path: ast::ConPath, scope: ast::GlobalScope) -> ast::ConPath {
         let span = path.span();
         let ty = ast::capture_type_in_declaration_scope(&ast::Type::Con(path, span), &[],
@@ -18730,7 +29314,14 @@ mod signature_scope_tests {
     fn signature_scope_keeps_synthetic_builtin_classes_available_to_captures() {
         let checker = Checker::new();
         let span = ast::Span::new(1, 1);
-        for (source, expected) in [("Copy", "Copy"), ("Share", "Copy"), ("Io", "Io")] {
+        for (source, expected) in [
+            ("Copy", "Copy"),
+            ("Share", "Share"),
+            ("Runtime", "Runtime"),
+            ("Direct", "Direct"),
+            ("Concurrent", "Concurrent"),
+            ("ParSafe", "ParSafe"),
+        ] {
             let path = ast::ConPath { segments: vec![ast::Name::new(source, span)] };
             let info = checker.lookup_sig(&captured(path, (*checker.syntax_global_scope("Main")).clone())).unwrap();
             assert_eq!(info.module, "<builtin>");
@@ -18748,15 +29339,20 @@ mod owned_effect_scope_tests {
         let mut checker = Checker::new();
         checker.current_module = "Main".into();
         checker.effect_bindings.insert(("Main".into(), "Event".into()), "Main.Event".into());
-        checker.effects.insert("Main.Event".into(), EffectInfo { module: "Main".into(), name: "Event".into(), region_param: None, type_param: None, ops: vec![], op_multishot: vec![] });
+        checker.effects.insert("Main.Event".into(), EffectInfo { module: "Main".into(), name: "Event".into(), region_param: None, type_param: None, ops: vec![], op_multishot: vec![], is_direct: false });
         let span = ast::Span::new(1, 1);
         let path = ast::ConPath { segments: vec![ast::Name::new("Event", span)] };
         assert_eq!(checker.effect_head(&path, false).unwrap(), "Main.Event");
         let annotation = ast::Type::Fun { arg: Box::new(ast::Type::Unit(span)), mult: None,
-            eff: Some(ast::EffectRow { labels: vec![(path.clone(), vec![])], label_tys: vec![], tail: None, span }),
-            res: Box::new(ast::Type::Unit(span)), span };
+            res: Box::new(ast::Type::Comp(
+                ast::EffectRow { labels: vec![(path.clone(), vec![])], label_tys: vec![], tails: vec![], span },
+                Box::new(ast::Type::Unit(span)),
+                span,
+            )),
+            span };
         let captured = ast::capture_type_in_declaration_scope(&annotation, &[], Some(std::sync::Arc::new(ast::GlobalScope::new("Before"))), &[], &[], &[]).unwrap();
-        let ast::Type::Fun { eff: Some(row), .. } = captured else { panic!("function annotation") };
+        let ast::Type::Fun { res, .. } = captured else { panic!("function annotation") };
+        let ast::Type::Comp(row, _, _) = res.as_ref() else { panic!("computation result") };
         assert_eq!(checker.effect_head(&row.labels[0].0, false).unwrap(), "Event");
         assert!(checker.effect_head(&row.labels[0].0, true).is_err());
         let mut scope = ast::GlobalScope::new("Main");
@@ -18777,16 +29373,59 @@ mod owned_effect_qualified_scope_tests {
         let mut checker = Checker::new();
         checker.current_module = "Outside".into();
         checker.effect_bindings.insert(("Owner".into(), "Secret".into()), "Owner.Secret".into());
-        checker.effects.insert("Owner.Secret".into(), EffectInfo { module: "Owner".into(), name: "Secret".into(), region_param: None, type_param: None, ops: vec![], op_multishot: vec![] });
+        checker.effects.insert("Owner.Secret".into(), EffectInfo { module: "Owner".into(), name: "Secret".into(), region_param: None, type_param: None, ops: vec![], op_multishot: vec![], is_direct: false });
         let span = ast::Span::new(1, 1);
         let path = ast::ConPath { segments: vec![ast::Name::new("Owner", span), ast::Name::new("Secret", span)] };
         assert!(checker.effect_head(&path, false).is_err());
         let annotation = ast::Type::Fun { arg: Box::new(ast::Type::Unit(span)), mult: None,
-            eff: Some(ast::EffectRow { labels: vec![(path, vec![])], label_tys: vec![], tail: None, span }),
-            res: Box::new(ast::Type::Unit(span)), span };
+            res: Box::new(ast::Type::Comp(
+                ast::EffectRow { labels: vec![(path, vec![])], label_tys: vec![], tails: vec![], span },
+                Box::new(ast::Type::Unit(span)),
+                span,
+            )),
+            span };
         let captured = ast::capture_type_in_declaration_scope(&annotation, &[], Some(std::sync::Arc::new(ast::GlobalScope::new("Outside"))), &[], &[], &[]).unwrap();
-        let ast::Type::Fun { eff: Some(row), .. } = captured else { panic!("function annotation") };
+        let ast::Type::Fun { res, .. } = captured else { panic!("function annotation") };
+        let ast::Type::Comp(row, _, _) = res.as_ref() else { panic!("computation result") };
         assert!(checker.effect_head(&row.labels[0].0, false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod admitted_fact_citation_tests {
+    use super::*;
+
+    /// A result fact admitted because evidence items proved its callee's
+    /// precondition rests on those items. Here only `omega` closes the goal,
+    /// citing the fact: `pw m == m` and the goal's negation `pw m + m == 3`
+    /// put `m` at 3/2, which the rationals allow and the integers do not.
+    /// The proof must still read the items that proved `0 < m`, so that a
+    /// write between them and the proof makes it stale.
+    #[test]
+    fn an_omega_proof_through_an_admitted_fact_reads_the_items_behind_it() {
+        let mut checker = Checker::new();
+        let var = |name: &str| ITerm::Var(name.into());
+        let bin = |op, left, right| ITerm::Bin(op, Box::new(left), Box::new(right));
+        let cmp = |op, left, right| PTerm::Cmp(op, Box::new(left), Box::new(right));
+        // pw: (0 < x) => (x: Nat) -> { r: Nat | r == x }
+        let identity = cmp(IdxCmp::Eq, var("$it"), var("$a0"));
+        let mut scheme = Scheme::mono(Ty::fun(Ty::Nat, Ty::Adt("refined".into(), vec![Ty::Prp(Box::new(identity)), Ty::Nat])));
+        scheme.obligs = vec![PropOblig::Pred(cmp(IdxCmp::Lt, ITerm::num(0), var("$a0")))];
+        checker.qualified.insert(("Main".into(), "pw".into()),
+            ValueInfo { module: "Main".into(), name: "pw".into(), scheme: Arc::new(scheme), kind: ValueKind::TopFn });
+        let mut evidence = Evidence::default();
+        evidence.items = vec![
+            ("before".into(), cmp(IdxCmp::Le, bin(IdxOp::Add, var("q"), ITerm::num(1)), bin(IdxOp::Add, var("m"), var("p"))),
+                LocalId(1), vec!["cell".into()]),
+            ("guard".into(), cmp(IdxCmp::Le, var("p"), var("q")), LocalId(2), Vec::new()),
+        ];
+        evidence.sorts = ["m", "p", "q"].into_iter().map(|name| (name.to_owned(), IntSort::Nat)).collect();
+        let call = ITerm::App(Box::new(ITerm::Fn("Main.pw".into())), vec![var("m")]);
+        let goal = cmp(IdxCmp::Ne, bin(IdxOp::Add, call, var("m")), ITerm::num(3));
+        assert_eq!(checker.linear_discharge(&evidence, &goal), None);
+        let mut used = checker.omega_discharge(&evidence, &goal, &goal).expect("omega closes the goal through the fact");
+        used.sort_unstable();
+        assert_eq!(used, vec![0, 1]);
     }
 }
 
@@ -18866,13 +29505,13 @@ mod elaborated_join_tests {
         let lowered = lower_ev(&join, &cx, &mut next, &Core::Zero(Class::TObj));
         cx.finish().unwrap();
         let Core::Join { params, body, rest, .. } = lowered else { panic!("lowered join") };
-        assert_eq!(params, vec![(parameter, Class::TObj)]);
+        assert_eq!(params.as_slice(), &[(parameter, Class::TObj)]);
         assert!(matches!(*body, Core::Let(_, Class::TObj, _, _)));
         let Core::Let(argument, class, _, continuation) = *rest else { panic!("jump argument evaluation") };
         assert_eq!(class, Class::TObj);
         let Core::If(_, _, no_yield) = *continuation else { panic!("yield guard") };
-        assert!(matches!(*no_yield.body, Core::Jump { id: target, args }
-            if target == id && matches!(args.as_slice(), [Core::Var(local)] if *local == argument)));
+        assert!(matches!(&*no_yield.body, Core::Jump { id: target, args }
+            if *target == id && matches!(args.as_slice(), [Core::Var(local)] if *local == argument)));
         assert!(cx.join_params.borrow().is_empty());
         assert!(!cx.inferred.borrow().contains_key(&parameter));
     }

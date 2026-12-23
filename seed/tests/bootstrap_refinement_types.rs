@@ -4,10 +4,10 @@ mod common;
 #[test]
 fn refinement_types_preserve_binders_and_require_evidence() {
     let dir = common::project("refinement_types", &[
-        ("Cinch.Ast.cinch", include_str!("../../compiler/Cinch.Ast.cinch")),
-        ("Cinch.Report.cinch", include_str!("../../compiler/Cinch.Report.cinch")),
-        ("Cinch.Type.cinch", include_str!("../../compiler/Cinch.Type.cinch")),
-        ("Cinch.Core.cinch", include_str!("../../compiler/Cinch.Core.cinch")),
+        ("cinch/ast.cinch", include_str!("../../compiler/cinch/ast.cinch")),
+        ("cinch/report.cinch", include_str!("../../compiler/cinch/report.cinch")),
+        ("cinch/type.cinch", include_str!("../../compiler/cinch/type.cinch")),
+        ("cinch/core.cinch", include_str!("../../compiler/cinch/core.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.RefinementTypes.cinch")),
     ]);
     let exe = common::build(&dir, "Main.cinch", "refinement-types").expect("build the Cinch refinement type runner");

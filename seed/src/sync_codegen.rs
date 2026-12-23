@@ -126,13 +126,18 @@ pub(super) fn emit_channel(
     use crate::sync_prim::ChannelOp::*;
     let wide = classes[0] == Class::Wide;
     match op {
-        New => {
+        New | NewUnique => {
+            let fmt = if matches!(op, NewUnique) && classes[0] != Class::Raw {
+                block::SCAN_UNIQUE
+            } else {
+                scan_code(frame_class(classes[0]))
+            };
             let out = rt_call(
                 b,
                 "cinch_channel_new",
                 &[
                     "i64 %p0".into(),
-                    format!("i64 {}", scan_code(frame_class(classes[0]))),
+                    format!("i64 {fmt}"),
                 ],
             );
             ret(b, &out);

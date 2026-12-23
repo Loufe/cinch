@@ -1,0 +1,541 @@
+-- | Live TCP end-to-end verification suite against a real Nix PostgreSQL 19.0
+-- primary (`127.0.0.1:55419`) + hot-standby streaming replica (`127.0.0.1:55420`)
+-- configured with `SCRAM-SHA-256` authentication and relocated `pgvector` + `postgis`
+-- extensions (`ext_reloc` schema).
+--
+-- Exercises:
+--   1. Real Wire v3.2 + RFC 5802 / 7677 `SCRAM-SHA-256` mutual authentication
+--      (including negative wrong-password SQLSTATE `28P01` rejection).
+--   2. Dependent `pg-v19` (`190000`) version verification + fail-closed
+--      `ReadWrite` / `ReadOnly` / `Replica` (`in_hot_standby = on`) separation
+--      on both the real PG19 primary and real PG19 streaming replica.
+--   3. Advisory-lock migration runner (`run-pg-migrations`) with multi-statement
+--      transactional DDL + non-transactional `CREATE INDEX CONCURRENTLY`, idempotent
+--      re-runs, checksum-drift rejection, and `introspect-live-catalog` + `lint-schema-drift`.
+--   4. Dynamic `refresh-oid-registry` for relocated `ext_reloc.vector` (`pgvector` 0.8.7)
+--      and `ext_reloc.geometry` (`postgis` 3.6.4), binary Extended Query round-trips across
+--      `Uuid` (`conn-uuidv7`), `I64`, `String`, `Numeric`, `PgArray I32`, `Range I32`,
+--      `Jsonb`, `Inet`, `Date`, `Option String`, `Vector` (`Array F32` + `<=>`),
+--      and `Geometry` (EWKB `point-srid 4326` + `ST_DWithin`).
+--   5. PostgreSQL 18/19 `UPDATE ... RETURNING WITH (OLD AS o, NEW AS n)`, PostgreSQL 19
+--      `first_value(...) IGNORE NULLS OVER (...)` via `compile-select-v19` + HKD dead-column
+--      pruning, `sql!{ ... ${expr} ... }` raw syntax islands, binary `COPY IN`/`COPY OUT`,
+--      and asynchronous `LISTEN`/`NOTIFY`.
+--   6. Causal read-your-writes primary-to-replica consistency via `conn-current-wal-lsn`,
+--      PostgreSQL 19 `WAIT FOR LSN`, `conn-last-replay-lsn`, and `Pool` `pg-replica-read-after`.
+
+import algebra/semigroup ((<>))
+import category/applicative ((<*>))
+import category/functor ((<$>))
+import data/array as array
+import data/bool
+import data/bytes
+import data/bytes-builder (finish)
+import data/bytes-builder as bytes-builder
+import data/int
+import data/list
+import data/machine
+import data/nat hiding (
+  add, add-assoc, add-comm, add-zero-left, add-zero-right, checked-to-i64, cmp, div, from-i64, mul,
+  mul-assoc, mul-comm, mul-distrib, mul-one-left, mul-one-right, mul-zero-left, mul-zero-right, rem,
+  sub, to-i64
+)
+import data/option hiding (from-list, map, or-else)
+import data/result (Err, Ok, Result)
+import data/sql/dialect (ExtensionType, NotNull, Null, agg1, asc, empty-window, order-window-by)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import effect/io
+import effect/sql/backend (
+  BinaryFormat, Codec, Error, ProtocolError, RowDecoder, ServerError, codec-encode, decode-col,
+  decode-nullable-col
+)
+import effect/stm (STM)
+import function/combinators ((|>))
+import postgres/conn (
+  Conn, ReadWrite, Replica, actual-version, close-pg, connect-pg-replica, connect-pg-ro,
+  connect-pg-rw, copy-in, copy-out, current-wal-lsn, drain-notifications, last-replay-lsn, listen,
+  notify, opt-param, param, query-one, refresh-oid-registry, uuidv7, v14, v19, wait-for-lsn
+)
+import postgres/conn as conn
+import postgres/ddl (introspect-live-catalog, to-catalog)
+import postgres/ext/pgvector (Vector, make-vector)
+import postgres/ext/postgis (Geometry, point-srid)
+import postgres/io (ConnectConfig, Endpoint, TcpEndpoint, default-pg-config)
+import postgres/migrate (
+  lint-schema-drift, mk-migration, mk-non-tx-migration, run-pg-migrations
+)
+import postgres/pool (
+  open-pg-replica, open-pg-rw, replica-read-after
+)
+import postgres/pool as pool
+import postgres/query (
+  Col, ColSpec, ColumnMeta, DefaultWrite, ExprCtx, IgnoreNulls, NullExprCtx, RequiredWrite,
+  ResultCtx, Table, col-expr, col-null-expr, compile-select-v19, from-table, over-window-nulls,
+  proj-col, proj-nullable, run, select-project
+)
+import postgres/sql (sql)
+import postgres/sql as sql
+import postgres/types (
+  BoundedRange, Date, Exclusive, Inclusive, Inet, Jsonb, Numeric, OidRegistry, PgArray, Pos,
+  Postgres, Range, Uuid, V4, empty-oid-registry, oid-int4, oid-text, resolve-type-oid,
+  uuid-v7-timestamp-ms
+)
+import postgres/wire (FieldDesc, Notification)
+import relation/eq (Eq, (/=), (==))
+import relation/ord ((<), (<=), (>), (>=))
+
+export main
+
+-- =========================================================================
+-- 1. Live Cluster Endpoints & HKD Table Definition
+-- =========================================================================
+
+primary-config: forall (r: Region). String -> ConnectConfig r
+primary-config pw =
+  let base = default-pg-config "cinch_app" pw "cinch_live" in
+  ConnectConfig { ..base, endpoint = TcpEndpoint "127.0.0.1" 55419 }
+
+replica-config: forall (r: Region). String -> ConnectConfig r
+replica-config pw =
+  let base = default-pg-config "cinch_app" pw "cinch_live" in
+  ConnectConfig { ..base, endpoint = TcpEndpoint "127.0.0.1" 55420 }
+
+live-pass: String
+live-pass = "S3cr3t!Pg19#Cinch"
+
+data SensorRow ctx = {
+  id: Col ctx (ColSpec NotNull DefaultWrite Uuid),
+  account-id: Col ctx (ColSpec NotNull RequiredWrite I64),
+  label: Col ctx (ColSpec NotNull RequiredWrite String),
+  note: Col ctx (ColSpec Null DefaultWrite String),
+}
+
+sensor-table: forall s. Table s (SensorRow (ExprCtx s)) (SensorRow (NullExprCtx s)) (SensorRow ResultCtx)
+sensor-table = Table {
+  schema-name = Some "public",
+  table-name = "sensor_events",
+  columns = array/from-list [
+    ColumnMeta { name = "id", sql-type = "uuid", not-null = True, has-default = True, is-virtual-generated = False },
+    ColumnMeta { name = "account_id", sql-type = "int8", not-null = True, has-default = False, is-virtual-generated = False },
+    ColumnMeta { name = "label", sql-type = "text", not-null = True, has-default = False, is-virtual-generated = False },
+    ColumnMeta { name = "note", sql-type = "text", not-null = False, has-default = True, is-virtual-generated = False }
+  ],
+  mk-expr-row = \a -> SensorRow {
+    id = col-expr a "id",
+    account-id = col-expr a "account_id",
+    label = col-expr a "label",
+    note = col-expr a "note",
+  },
+  mk-null-row = \a -> SensorRow {
+    id = col-null-expr a "id",
+    account-id = col-null-expr a "account_id",
+    label = col-null-expr a "label",
+    note = col-null-expr a "note",
+  },
+  full-projection = \r ->
+    (\i aid lbl nt -> SensorRow { id = i, account-id = aid, label = lbl, note = nt })
+      <$> proj-col r.id
+      <*> proj-col r.account-id
+      <*> proj-col r.label
+      <*> proj-nullable r.note,
+}
+
+data FullSensorRecord = {
+  rec-id: Uuid,
+  rec-acct: I64,
+  rec-label: String,
+  rec-reading: Numeric,
+  rec-tags: PgArray I32,
+  rec-span: Range I32,
+  rec-meta: Jsonb,
+  rec-ip: Inet,
+  rec-date: Date,
+  rec-note: Option String,
+  rec-vec: Vector,
+  rec-loc: Geometry,
+} deriving (Eq)
+
+full-sensor-decoder: RowDecoder Postgres FullSensorRecord
+full-sensor-decoder =
+  (\i a l rd tg sp mt ip dt nt vc lc -> FullSensorRecord {
+    rec-id = i,
+    rec-acct = a,
+    rec-label = l,
+    rec-reading = rd,
+    rec-tags = tg,
+    rec-span = sp,
+    rec-meta = mt,
+    rec-ip = ip,
+    rec-date = dt,
+    rec-note = nt,
+    rec-vec = vc,
+    rec-loc = lc,
+  })
+    <$> decode-col 0
+    <*> decode-col 1
+    <*> decode-col 2
+    <*> decode-col 3
+    <*> decode-col 4
+    <*> decode-col 5
+    <*> decode-col 6
+    <*> decode-col 7
+    <*> decode-col 8
+    <*> decode-nullable-col 9
+    <*> decode-col 10
+    <*> decode-col 11
+
+-- =========================================================================
+-- 2. End-to-End Live Verification Steps
+-- =========================================================================
+
+#[diverges]
+run-step3-types-and-extensions:
+  forall (r: Region) (ver: Nat).
+  (190000 <= ver) =>
+  Conn r ver ReadWrite ->
+  Conn r ver Replica ->
+  [IO, STM] Int
+run-step3-types-and-extensions primary replica =
+  case refresh-oid-registry primary of
+    Err _ -> 30
+    Ok reg ->
+      let
+        vec-oid = resolve-type-oid reg (ExtensionType "vector" "vector")
+        geo-oid = resolve-type-oid reg (ExtensionType "postgis" "geometry")
+      in if is-none vec-oid || is-none geo-oid then 31
+      else
+        case uuidv7 primary of
+          Err _ -> 32
+          Ok id1 ->
+            if is-none (uuid-v7-timestamp-ms id1) then 33
+            else
+              let
+                num1 = Numeric {
+                  weight = 0,
+                  sign = Pos,
+                  dscale = 4,
+                  base10000-digits = array/from-list [123, 4500],
+                }
+                tags1 = PgArray {
+                  elem-oid = oid-int4,
+                  elements = array/from-list [Some 10, None, Some 30],
+                }
+                span1 = BoundedRange (Inclusive 10) (Exclusive 50)
+                meta1 = Jsonb { raw-json = "{\"ok\": true, \"tier\": \"pro\"}" }
+                ip1 = Inet {
+                  family = V4,
+                  prefix-bits = 24,
+                  is-cidr = False,
+                  octets = from-u8s [10, 20, 30, 40],
+                }
+                dt1 = Date { days-since-pg-epoch = 9840 }
+                vec1 = make-vector (array/from-list [1.0, 0.0, 0.0])
+                loc1 = point-srid 4326 -122.4194 37.7749
+                expected1 = FullSensorRecord {
+                  rec-id = id1,
+                  rec-acct = 100,
+                  rec-label = "alpha",
+                  rec-reading = num1,
+                  rec-tags = tags1,
+                  rec-span = span1,
+                  rec-meta = meta1,
+                  rec-ip = ip1,
+                  rec-date = dt1,
+                  rec-note = None,
+                  rec-vec = vec1,
+                  rec-loc = loc1,
+                }
+                ins-sql =
+                  "INSERT INTO sensor_events "
+                    <> "(id, account_id, label, reading, tags, window_span, meta, client_ip, created_on, note, embedding, loc) "
+                    <> "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) "
+                    <> "RETURNING id, account_id, label, reading, tags, window_span, meta, client_ip, created_on, note, embedding, loc"
+                p1 = [
+                  param reg id1,
+                  param reg (100: I64),
+                  param reg "alpha",
+                  param reg num1,
+                  param reg tags1,
+                  param reg span1,
+                  param reg meta1,
+                  param reg ip1,
+                  param reg dt1,
+                  opt-param reg "" (None: Option String),
+                  param reg vec1,
+                  param reg loc1
+                ]
+              in case query-one primary ins-sql p1 full-sensor-decoder of
+                Err _ -> 34
+                Ok got1 ->
+                  if got1 /= expected1 then 35
+                  else
+                    case uuidv7 primary of
+                      Err _ -> 36
+                      Ok id2 ->
+                        let
+                          vec2 = make-vector (array/from-list [0.0, 1.0, 0.0])
+                          loc2 = point-srid 4326 -73.9857 40.7484
+                          p2 = [
+                            param reg id2,
+                            param reg (200: I64),
+                            param reg "beta",
+                            param reg num1,
+                            param reg tags1,
+                            param reg span1,
+                            param reg meta1,
+                            param reg ip1,
+                            param reg dt1,
+                            opt-param reg "" (Some "calibrated"),
+                            param reg vec2,
+                            param reg loc2
+                          ]
+                        in case query-one primary ins-sql p2 full-sensor-decoder of
+                          Err _ -> 37
+                          Ok _ ->
+                            -- Query relocated pgvector (`<=>`) and relocated PostGIS (`ST_DWithin`) over binary wire!
+                            let
+                              knn-sql =
+                                "SELECT label FROM sensor_events "
+                                  <> "WHERE ext_reloc.ST_DWithin(loc, $1, 1.0) "
+                                  <> "ORDER BY embedding OPERATOR(ext_reloc.<=>) $2 ASC LIMIT 1"
+                            in case query-one primary knn-sql [param reg loc1, param reg vec1] (decode-col 0) of
+                              Err _ -> 38
+                              Ok nearest-lbl ->
+                                if nearest-lbl /= "alpha" then 39
+                                else
+                                  -- PG18/19 `RETURNING WITH (OLD AS o, NEW AS n)` on real PostgreSQL 19.0!
+                                  let
+                                    ret-sql =
+                                      "UPDATE sensor_events SET label = $1 WHERE id = $2 "
+                                        <> "RETURNING WITH (OLD AS o, NEW AS n) o.label, n.label"
+                                    pair-dec = ((\a b -> (a, b)) <$> decode-col 0 <*> decode-col 1: RowDecoder Postgres (String, String))
+                                  in case query-one primary ret-sql [param reg "alpha-v2", param reg id1] pair-dec of
+                                    Err _ -> 40
+                                    Ok (old-l, new-l) ->
+                                      if old-l /= "alpha" || new-l /= "alpha-v2" then 41
+                                      else run-step4-queries-copy-notify primary replica reg id1
+
+#[diverges]
+run-step4-queries-copy-notify:
+  forall (r: Region) (ver: Nat).
+  (190000 <= ver) =>
+  Conn r ver ReadWrite ->
+  Conn r ver Replica ->
+  OidRegistry ->
+  Uuid ->
+  [IO, STM] Int
+run-step4-queries-copy-notify primary replica reg id1 =
+  let
+    -- 1. PG19 `LEAD(note) IGNORE NULLS OVER (ORDER BY account_id ASC)` via HKD `compile-select-v19`!
+    win-q =
+      compile-select-v19
+        (from-table sensor-table
+          |> select-project (\s ->
+               let
+                 w = order-window-by [asc s.account-id] empty-window
+                 next-note = over-window-nulls IgnoreNulls w (agg1 "lead" s.note)
+               in (\aid nn -> ((aid: I64), (nn: Option String))) <$> proj-col s.account-id <*> proj-nullable next-note))
+  in case run primary win-q of
+    Err _ -> 42
+    Ok win-rows ->
+      case win-rows of
+        (aid0, Some "calibrated") : _ ->
+          if aid0 /= (100: I64) then 43
+          else
+            -- 2. Raw `sql!{ ... ${expr} ... }` syntax island executed against live PostgreSQL 19.0!
+            let
+              id-p = param reg id1
+              frag = sql!{
+                SELECT label, account_id
+                FROM sensor_events
+                WHERE id = ${id-p}
+                LIMIT 1
+              }
+              la-dec = ((\l a -> (l, a)) <$> decode-col 0 <*> decode-col 1: RowDecoder Postgres (String, I64))
+            in case sql/query-opt v14 primary frag la-dec of
+              Err _ -> 44
+              Ok got-la ->
+                if got-la /= Some ("alpha-v2", (100: I64)) then 45
+                else
+                  -- 3. Binary `COPY IN` (`FROM STDIN (FORMAT binary)`) + `COPY OUT` (`TO STDOUT (FORMAT binary)`)!
+                  let
+                    enc-i32 = \n -> Some (finish (codec-encode Postgres (n: I32) (bytes-builder/new ())))
+                    enc-txt = \s -> Some (finish (codec-encode Postgres (s: String) (bytes-builder/new ())))
+                    copy-rows = [
+                      [enc-i32 1, enc-txt "first-copy"],
+                      [enc-i32 2, enc-txt "second-copy"]
+                    ]
+                    copy-fields = [
+                      FieldDesc { name = "k", table-oid = 0, attr-num = 1, type-oid = oid-int4, type-size = 4, typmod = -1, format = BinaryFormat },
+                      FieldDesc { name = "v", table-oid = 0, attr-num = 2, type-oid = oid-text, type-size = -1, typmod = -1, format = BinaryFormat }
+                    ]
+                    kv-dec = ((\k v -> (k, v)) <$> decode-col 0 <*> decode-col 1: RowDecoder Postgres (I32, String))
+                  in case copy-in primary "COPY copy_bench (k, v) FROM STDIN (FORMAT binary)" copy-rows of
+                    Err _ -> 46
+                    Ok _ ->
+                      case copy-out primary "COPY (SELECT k, v FROM copy_bench ORDER BY k ASC) TO STDOUT (FORMAT binary)" copy-fields kv-dec of
+                        Err _ -> 47
+                        Ok got-cp ->
+                          if got-cp /= [((1: I32), "first-copy"), ((2: I32), "second-copy")] then 48
+                          else
+                            -- 4. Asynchronous `LISTEN` / `NOTIFY` delivery!
+                            case listen primary "pg19_live_chan" of
+                              Err _ -> 49
+                              Ok _ ->
+                                case notify primary "pg19_live_chan" "cinch-pg19-payload" of
+                                  Err _ -> 50
+                                  Ok _ -> do
+                                    _ <- ignore (query-one primary "SELECT 1" Nil (decode-col 0: RowDecoder Postgres I32))
+                                    case drain-notifications primary of
+                                      Cons n _ ->
+                                        if n.channel /= "pg19_live_chan" || n.payload /= "cinch-pg19-payload" then 52
+                                        else run-step5-causal-replica primary replica reg
+                                      Nil -> 51
+        _ -> 43
+
+#[diverges]
+run-step5-causal-replica:
+  forall (r: Region) (ver: Nat).
+  (190000 <= ver) =>
+  Conn r ver ReadWrite ->
+  Conn r ver Replica ->
+  OidRegistry ->
+  [IO, STM] Int
+run-step5-causal-replica primary replica reg =
+  -- 1. Write on PG19 primary, capture `pg_current_wal_lsn()`, execute real PG19 `WAIT FOR LSN`
+  --    on the streaming replica, and verify causal read-your-writes consistency!
+  case conn/exec primary "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [param reg (777: I32), param reg "replicated-lsn-barrier"] of
+    Err _ -> 53
+    Ok _ ->
+      case current-wal-lsn primary of
+        Err _ -> 54
+        Ok tok ->
+          if tok.lsn == 0 then 55
+          else
+            case wait-for-lsn replica tok of
+              Err _ -> 56
+              Ok _ ->
+                case conn/query-opt replica "SELECT v FROM copy_bench WHERE k = $1" [param reg (777: I32)] (decode-col 0: RowDecoder Postgres String) of
+                  Err _ -> 57
+                  Ok (Some "replicated-lsn-barrier") ->
+                    case last-replay-lsn replica of
+                      Err _ -> 59
+                      Ok (Some rep-tok) ->
+                        if rep-tok.lsn < tok.lsn then 60
+                        else do
+                          -- 2. Verify `Pool` primary + replica causal routing (`pg-replica-read-after`)!
+                          rw-pool <- open-pg-rw v19 (primary-config live-pass) 4 4 64
+                          rep-pool <- open-pg-replica v19 (replica-config live-pass) 4 4 64
+                          step-res <- case pool/exec rw-pool "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [param reg (888: I32), param reg "pool-causal-ok"] of
+                            Err _ -> 62
+                            Ok _ ->
+                              -- Execute same parameterized query twice on `rw-pool`: 1st prepares `cinch_s_1`, 2nd reuses `cinch_s_1` without re-parsing!
+                              case (
+                                pool/query-opt rw-pool "SELECT v FROM copy_bench WHERE k = $1" [param reg (777: I32)] (decode-col 0: RowDecoder Postgres String),
+                                pool/query-opt rw-pool "SELECT v FROM copy_bench WHERE k = $1" [param reg (888: I32)] (decode-col 0: RowDecoder Postgres String)
+                              ) of
+                                (Ok (Some "replicated-lsn-barrier"), Ok (Some "pool-causal-ok")) ->
+                                  case current-wal-lsn primary of
+                                    Err _ -> 63
+                                    Ok tok2 ->
+                                      case replica-read-after rep-pool tok2 (\rc -> conn/query-opt rc "SELECT v FROM copy_bench WHERE k = $1" [param reg (888: I32)] (decode-col 0: RowDecoder Postgres String)) of
+                                        Ok (Some "pool-causal-ok") -> 0
+                                        _ -> 64
+                                _ -> 65
+                          _ <- ignore (pool/close-pg rw-pool)
+                          _ <- ignore (pool/close-pg rep-pool)
+                          step-res
+                      _ -> 59
+                  _ -> 58
+
+#[diverges]
+main: [IO, STM] Int
+main = do
+  -- 1. Wrong password MUST be rejected during real SCRAM-SHA-256 handshake with SQLSTATE `28P01`!
+  bad-auth-ok <- case connect-pg-rw v19 (primary-config "wrong-password-123") None of
+    Err (ServerError se) -> se.sqlstate == "28P01"
+    _ -> False
+  case not bad-auth-ok of
+    True -> 10
+    False -> do
+      -- 2. `connect-pg-replica` against the primary (`in_hot_standby = off`) MUST fail closed!
+      rep-on-pri-rejected <- case connect-pg-replica v19 (primary-config live-pass) None of
+        Err (ProtocolError _) -> True
+        _ -> False
+      case not rep-on-pri-rejected of
+        True -> 11
+        False -> do
+          -- 3. `connect-pg-rw` against the streaming replica (`in_hot_standby = on`) MUST fail closed!
+          rw-on-rep-rejected <- case connect-pg-rw v19 (replica-config live-pass) None of
+            Err (ProtocolError _) -> True
+            _ -> False
+          case not rw-on-rep-rejected of
+            True -> 12
+            False ->
+              -- 4. Open verified `ReadWrite` primary, `ReadOnly` session, and `Replica` hot standby!
+              case (
+                connect-pg-rw v19 (primary-config live-pass) None,
+                connect-pg-ro v19 (primary-config live-pass) None,
+                connect-pg-replica v19 (replica-config live-pass) None
+              ) of
+                (Ok (primary, _), Ok (ro-conn, _), Ok (replica, _)) ->
+                  if actual-version primary < 190000 || actual-version replica < 190000 then do
+                    _ <- ignore (close-pg primary)
+                    _ <- ignore (close-pg ro-conn)
+                    _ <- ignore (close-pg replica)
+                    13
+                  else do
+                    -- 5. Run real transactional + non-transactional (`CONCURRENTLY`) migrations under `pg_advisory_lock`!
+                    let ddl1 =
+                          "CREATE SCHEMA IF NOT EXISTS ext_reloc; "
+                            <> "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA ext_reloc; "
+                            <> "CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA ext_reloc; "
+                            <> "CREATE TABLE sensor_events ("
+                            <> "id uuid PRIMARY KEY DEFAULT uuidv7(), "
+                            <> "account_id int8 NOT NULL, "
+                            <> "label text NOT NULL, "
+                            <> "reading numeric NOT NULL, "
+                            <> "tags int4[] NOT NULL, "
+                            <> "window_span int4range NOT NULL, "
+                            <> "meta jsonb NOT NULL, "
+                            <> "client_ip inet NOT NULL, "
+                            <> "created_on date NOT NULL, "
+                            <> "note text, "
+                            <> "embedding ext_reloc.vector(3) NOT NULL, "
+                            <> "loc ext_reloc.geometry(Point, 4326) NOT NULL); "
+                            <> "CREATE TABLE copy_bench (k int4 PRIMARY KEY, v text NOT NULL)"
+                    let m1 = mk-migration 1 "0001_init_relocated_pg19" ddl1 "DROP TABLE copy_bench; DROP TABLE sensor_events"
+                    let m2 = mk-non-tx-migration 2 "0002_idx_concurrently" "CREATE INDEX CONCURRENTLY idx_sensor_acct ON sensor_events (account_id)" "DROP INDEX CONCURRENTLY idx_sensor_acct"
+                    let tampered-m1 = mk-migration 1 "0001_init_relocated_pg19" "CREATE TABLE tampered (x int4)" "DROP TABLE tampered"
+                    rc <- case run-pg-migrations "live_e2e_ns" primary [m1, m2] of
+                      Err _ -> 20
+                      Ok rep1 ->
+                        if rep1.already-applied-count /= 0 || rep1.newly-applied /= [1, 2] then 21
+                        else
+                          case run-pg-migrations "live_e2e_ns" primary [m1, m2] of
+                            Err _ -> 22
+                            Ok rep2 ->
+                              if rep2.already-applied-count /= 2 || rep2.newly-applied /= Nil then 23
+                              else do
+                                drift-caught <- case run-pg-migrations "live_e2e_ns" primary [tampered-m1, m2] of
+                                  Err (ProtocolError _) -> True
+                                  _ -> False
+                                if not drift-caught then 24
+                                  else
+                                    -- Introspect real PG19 `pg_catalog` via `ReadOnly` connection!
+                                    case introspect-live-catalog ro-conn of
+                                      Err _ -> 25
+                                      Ok live-cat ->
+                                        case to-catalog "CREATE EXTENSION vector; CREATE EXTENSION postgis; CREATE TABLE copy_bench (k int4 PRIMARY KEY, v text NOT NULL);" of
+                                          Err _ -> 26
+                                          Ok expected-sub ->
+                                            if not (is-empty (lint-schema-drift expected-sub.catalog live-cat)) then 27
+                                            else run-step3-types-and-extensions primary replica
+                    _ <- ignore (close-pg primary)
+                    _ <- ignore (close-pg ro-conn)
+                    _ <- ignore (close-pg replica)
+                    rc
+                _ -> 14

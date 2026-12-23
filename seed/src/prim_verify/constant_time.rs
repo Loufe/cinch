@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const SEMANTICS_ID: &str = "cinch-llvm-control-address-dependency@2";
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Type {
     Void,
     Int(u16),
@@ -30,7 +30,7 @@ pub enum Type {
     Struct(Vec<Type>),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Abi {
     pub result: Type,
     pub params: Vec<Type>,
@@ -86,13 +86,13 @@ pub struct Certificate {
     pub derivations: Vec<Derivation>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 struct Operand {
     ty: Type,
     reg: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 enum Operation {
     Register,
     Select,
@@ -105,7 +105,7 @@ enum Operation {
     Call(String, Abi),
 }
 
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 struct Instruction {
     result: Option<(String, Type)>,
     operands: Vec<Operand>,
@@ -115,7 +115,7 @@ struct Instruction {
     block: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 struct Function {
     abi: Abi,
     params: Vec<String>,
@@ -124,7 +124,7 @@ struct Function {
     stack_loads: BTreeMap<String, Vec<Operand>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 struct Module {
     functions: BTreeMap<String, Function>,
     declarations: BTreeMap<String, Abi>,
@@ -132,6 +132,7 @@ struct Module {
     layout: String,
 }
 
+#[crate::grows_stack]
 fn digest(bytes: &[u8]) -> String {
     format!("sha256:{:x}", Sha256::digest(bytes))
 }
@@ -235,12 +236,12 @@ fn emit_checked(
     // wrappers and selected primitive bodies. Unlike executable emission it
     // retains an uncalled library root and emits its real dependency closure.
     // Never clone/change Program roots, substitute a spec, or decode a body.
-    let module = root.0.rsplit_once('.').ok_or("source root has no module")?.0;
+    let module = root.parts().ok_or("source root has no module")?.0;
     let ir = crate::codegen::emit_library_ir_for_modules(
         profile, context.program(), &[module.to_owned()],
     ).map_err(|error| error.to_string())?;
-    let parsed = parse_module(&ir, &root.0)?;
-    let function = parsed.functions.get(&root.0).ok_or("missing emitted checked root")?;
+    let parsed = parse_module(&ir, &root.symbol())?;
+    let function = parsed.functions.get(root.as_str()).ok_or("missing emitted checked root")?;
     if function.abi.params.len() != definition.arity() {
         return Err("checked source/emitted parameter mapping mismatch".into());
     }
@@ -252,7 +253,7 @@ fn emit_checked(
     }
     source_abi(context, context.return_type(root)?, &function.abi.result, definition.repr.value_result)?;
     let policy = Policy {
-        root: root.0.clone(), secret_params,
+        root: root.to_string(), secret_params,
         target_triple: schema.target_triple.clone(), data_layout: schema.data_layout.clone(),
         intrinsics: schema.intrinsics.clone(),
         fixed_latency_integer_vector_ops: schema.fixed_latency_integer_vector_ops,
@@ -260,7 +261,7 @@ fn emit_checked(
     };
     bindings(&parsed, &policy)?;
     let binding = CheckedBinding {
-        root: root.0.clone(),
+        root: root.to_string(),
         // Debug here hashes compiler-owned objects; it is not an executable
         // source codec or authority supplied by the caller.
         body: digest(format!("{definition:?}\n{scheme:?}").as_bytes()),
@@ -349,6 +350,7 @@ fn expect(ts: &[String], index: &mut usize, token: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[crate::grows_stack]
 fn parse_type(ts: &[String], i: &mut usize) -> Result<Type, String> {
     let token = ts.get(*i).ok_or("missing LLVM type")?.as_str();
     *i += 1;
@@ -384,6 +386,7 @@ fn parse_type(ts: &[String], i: &mut usize) -> Result<Type, String> {
     }
 }
 
+#[crate::grows_stack]
 fn parse_value(ts: &[String], i: &mut usize, ty: Type) -> Result<Operand, String> {
     let token = ts.get(*i).ok_or("missing LLVM operand")?;
     if token.starts_with('%') {
@@ -668,6 +671,7 @@ fn parse_instruction(line: &str, block: &str) -> Result<Instruction, String> {
     Ok(Instruction { result: result.map(|r| (r, output_type)), operands, operation, targets, phi_edges, block: block.to_owned() })
 }
 
+#[crate::grows_stack]
 fn type_bits(ty: &Type) -> Option<usize> {
     match ty {
         Type::Int(n) => Some(usize::from(*n)),
@@ -1298,8 +1302,8 @@ mod tests {
 
     #[test]
     fn exact_actual_local_crypto_primitive_body_has_checked_dependency_derivation() {
-        let source = include_str!("../../prelude/Crypto/ChaCha20Poly1305.cinch");
-        let declaration = source.split_once("  prim chacha-xor-v4 ::").unwrap().1;
+        let source = include_str!("../../../packages/stdlib/crypto/chacha20-poly1305.cinch");
+        let declaration = source.split_once("prim chacha-xor-v4:").unwrap().1;
         let body = declaration.split_once("llvm {").unwrap().1.split_once('}').unwrap().0;
         let ir = format!("{PREFIX}define i128 @root(i128 %0, i128 %1) {{{body}}}\n");
         let policy = test_policy("root", vec![true, true]);

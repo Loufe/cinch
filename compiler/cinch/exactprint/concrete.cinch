@@ -1,0 +1,442 @@
+-- | cinch/exactprint/concrete: lossless source + token + AST node index.
+--
+-- Whitespace and comments are never tokens in the compiler lexer, so they are
+-- kept as the source byte slices between token spans. A `ConcreteFile` pairs
+-- the original bytes with every lexed token and an AST node index carrying
+-- stable ids, spans and module-local kinds.
+
+import algebra/semigroup ((<>))
+import cinch/ast
+import cinch/ast as ast
+import cinch/exactprint/types
+import cinch/parse/token (slice-src)
+import cinch/soa/index (nat-to-u64-clamped)
+import data/bool (not)
+import data/list (Cons, List, Nil, concat-map, foldl, map, reverse)
+import data/nat (from-i64, to-i64)
+import data/option (None, Option, Some)
+import data/string (from-bytes)
+import text/lex (
+  Fail, LToken, Span, Tokens, lt-span, lt-token, lt-virtual, source, span-col, span-end, span-start
+)
+import text/lex/token (TEOF)
+
+export open-concrete
+
+-- `slice-src` returns "" for an out-of-range span; node text is a view only.
+node-text-at: Bytes -> Span -> String
+node-text-at src span = slice-src src span
+
+mk-node: Nat -> String -> String -> String -> Nat -> Span -> Bytes -> NodeEntry
+mk-node id mod-name kind name parent span src =
+  NodeEntry id mod-name kind name parent span (node-text-at src span)
+
+-- ---------------------------------------------------------------- types
+
+#[diverges]
+collect-type: Nat -> String -> Nat -> TypeExpr -> Bytes -> (List NodeEntry, Nat)
+collect-type next mod-name parent ty src =
+  let sp = type-expr-span ty
+      (kind, name, children) = case ty of
+        TName _ n -> ("type-name", n, [])
+        TApp _ h args -> ("type-app", "", type-children args)
+        TFun _ a b -> ("type-fun", "", [a, b])
+        TList _ x -> ("type-list", "", [x])
+        TTuple _ xs -> ("type-tuple", "", type-spine-children xs)
+        TArg _ x rest -> ("type-arg", "", [x, rest])
+        TArgsEnd _ -> ("type-end", "", [])
+        other -> ("type", "", [])
+      node = mk-node next mod-name kind name parent sp src
+      (kids, after) = collect-types (next + 1) mod-name next children src
+  in (node : kids, after)
+
+#[diverges]
+collect-types: Nat -> String -> Nat -> List TypeExpr -> Bytes -> (List NodeEntry, Nat)
+collect-types next mod-name parent ts src = case ts of
+  [] -> ([], next)
+  t : rest ->
+    let (here, after-one) = collect-type next mod-name parent t src
+        (more, after-all) = collect-types after-one mod-name parent rest src
+    in (here <> more, after-all)
+
+type-spine-children: TypeExpr -> List TypeExpr
+type-spine-children ty = case ty of
+  TArg _ x rest -> x : type-spine-children rest
+  TArgsEnd _ -> []
+  other -> [other]
+type-children: TypeExpr -> List TypeExpr
+type-children ty = case ty of
+  TApp _ h args -> h : type-spine-children args
+  TArgsEnd _ -> []
+  TArg _ x rest -> x : type-spine-children rest
+  other -> [other]
+
+-- ---------------------------------------------------------------- patterns
+
+pat-children: Pat -> List Pat
+pat-children p = case p of
+  PWild s -> []
+  PVar s n -> []
+  PCon s n args -> pat-args args
+  PFamilyCon s f c args -> pat-args args
+  PRecord s n fields -> pat-children fields
+  PRecordField s n v rest -> [v, rest]
+  PLitInt s t -> []
+  PLitStr s t -> []
+  PLitChar s t -> []
+  PLitSym s t -> []
+  PTuple s xs -> pat-args xs
+  PList s xs -> pat-args xs
+  PCons s h t -> [h, t]
+  PAs s n inner -> [inner]
+  PAnn s inner t -> [inner]
+  PArg s x rest -> [x, rest]
+  PArgsEnd s -> []
+  PUnmodeled s t -> []
+
+pat-args: Pat -> List Pat
+pat-args p = case p of
+  PArg s x rest -> x : pat-args rest
+  PArgsEnd s -> []
+  other -> [other]
+
+#[diverges]
+collect-pats: Nat -> String -> Nat -> List Pat -> Bytes -> (List NodeEntry, Nat)
+collect-pats next mod-name parent ps src = case ps of
+  [] -> ([], next)
+  p : rest ->
+    let (here, after-one) = collect-pat next mod-name parent p src
+        (more, after-all) = collect-pats after-one mod-name parent rest src
+    in (here <> more, after-all)
+
+#[diverges]
+collect-pat: Nat -> String -> Nat -> Pat -> Bytes -> (List NodeEntry, Nat)
+collect-pat next mod-name parent p src =
+  let sp = pat-span p
+      kind = pat-kind p
+      node = mk-node next mod-name kind "" parent sp src
+      (kids, after) = collect-pats (next + 1) mod-name next (pat-children p) src
+  in (node : kids, after)
+
+pat-kind: Pat -> String
+pat-kind p = case p of
+  PWild _ -> "pat-wild"
+  PVar _ _ -> "pat-var"
+  PCon _ _ _ -> "pat-con"
+  PFamilyCon _ _ _ _ -> "pat-con"
+  PRecord _ _ _ -> "pat-record"
+  PRecordField _ _ _ _ -> "pat-field"
+  PLitInt _ _ -> "pat-lit"
+  PLitStr _ _ -> "pat-lit"
+  PLitChar _ _ -> "pat-lit"
+  PLitSym _ _ -> "pat-lit"
+  PTuple _ _ -> "pat-tuple"
+  PList _ _ -> "pat-list"
+  PCons _ _ _ -> "pat-cons"
+  PAs _ _ _ -> "pat-as"
+  PAnn _ _ _ -> "pat-ann"
+  PArg _ _ _ -> "pat-arg"
+  PArgsEnd _ -> "pat-end"
+  PUnmodeled _ _ -> "pat-unmodeled"
+
+pat-span: Pat -> Span
+pat-span p = case p of
+  PWild s -> s
+  PVar s n -> s
+  PCon s n a -> s
+  PFamilyCon s f c a -> s
+  PRecord s n fs -> s
+  PRecordField s n v r -> s
+  PLitInt s t -> s
+  PLitStr s t -> s
+  PLitChar s t -> s
+  PLitSym s t -> s
+  PTuple s xs -> s
+  PList s xs -> s
+  PCons s h t -> s
+  PAs s n i -> s
+  PAnn s i t -> s
+  PArg s x r -> s
+  PArgsEnd s -> s
+  PUnmodeled s t -> s
+
+-- ---------------------------------------------------------------- exprs
+
+expr-children: Expr -> List Expr
+expr-children e = case e of
+  EVar s n -> []
+  ECon s n a -> [a]
+  EFamilyCon s f c a -> [a]
+  ERecord s n fs -> [fs]
+  ERecordField s n v rest -> [v, rest]
+  ERecordInit s path val rest -> case val of Some v -> [v, rest]; None -> [rest]
+  ERecordSpread s spread rest -> [spread, rest]
+  EProject s v n -> [v]
+  ELitInt s t -> []
+  ELitFloat s t -> []
+  ELitStr s t -> []
+  ELitChar s t -> []
+  ELitSym s t -> []
+  EUnit s -> []
+  ETuple s xs -> exprs-of-arg xs
+  EList s xs -> exprs-of-arg xs
+  ERange s xs -> exprs-of-arg xs
+  EMap s xs -> exprs-of-arg xs
+  EApp s f a -> [f, a]
+  EBin s op a b -> [a, b]
+  ENeg s a -> [a]
+  ELam s ps body -> [body]
+  ELet s a b -> [a, b]
+  ELetScope s a -> [a]
+  ELocalGroup s a b -> [a, b]
+  ELetRec s a b -> [a, b]
+  ELocalStrict s p v rest -> [v, rest]
+  ELocalSignature s n t rest -> [rest]
+  ELocalMemo s n v rest -> [v, rest]
+  ELocalEnd s -> []
+  EIf s c t e -> [c, t, e]
+  ECase s scrut alts -> [scrut, alts]
+  EGuarded s cond body -> [cond, body]
+  EAnn s v t -> [v]
+  EForall s ns body -> [body]
+  EUsing s t body -> [body]
+  EBind s n v -> [v]
+  EDoLet s is-strict body -> [body]
+  EDo s stmt -> [stmt]
+  EHandle s h body -> [h, body]
+  EHandler s t body -> [body]
+  EHandlerClause s n ps err body rest -> [body, rest]
+  EHandlerEnd s -> []
+  ESupplied s a b -> [a, b]
+  EWith s a b -> [a, b]
+  EWithRepr s t n body -> [body]
+  ETypeApp s f t -> [f]
+  EOptic s seg rest -> [rest]
+  EOpticEnd s -> []
+  EArg s x rest -> [x, rest]
+  EArgsEnd s -> []
+  EBinding s n rhs rest -> [rhs, rest]
+  EBindingsEnd s -> []
+  EAlt s p body rest -> [body, rest]
+  EAltsEnd s -> []
+  EQuote s body -> [body]
+  ESplice s body -> [body]
+  ETemplateScope s n body -> [body]
+  ESyntaxNamed s n t o -> []
+  EDefinitionName s a b -> []
+  ESyntaxReference s n b -> []
+  ESyntaxCaptureUnder s n b body -> [body]
+  EClosedMutationQuote s a sp body -> [body]
+  EArgumentScope s body -> [body]
+  EMacroCall s n toks -> []
+  EForget s t body -> [body]
+  EUnmodeled s t -> []
+
+exprs-of-arg: Expr -> List Expr
+exprs-of-arg e = case e of
+  EArg s x rest -> x : exprs-of-arg rest
+  EArgsEnd s -> []
+  other -> [other]
+
+expr-kind: Expr -> String
+expr-kind e = case e of
+  EVar _ _ -> "expr-var"
+  ECon _ _ _ -> "expr-con"
+  EFamilyCon _ _ _ _ -> "expr-con"
+  ERecord _ _ _ -> "expr-record"
+  ERecordField _ _ _ _ -> "expr-record-field"
+  ERecordInit _ _ _ _ -> "expr-record-field"
+  ERecordSpread _ _ _ -> "expr-record-spread"
+  EProject _ _ _ -> "expr-project"
+  ELitInt _ _ -> "expr-lit-int"
+  ELitFloat _ _ -> "expr-lit-float"
+  ELitStr _ _ -> "expr-lit-str"
+  ELitChar _ _ -> "expr-lit-char"
+  ELitSym _ _ -> "expr-lit-symbol"
+  EUnit _ -> "expr-unit"
+  ETuple _ _ -> "expr-tuple"
+  EList _ _ -> "expr-list"
+  ERange _ _ -> "expr-range"
+  EMap _ _ -> "expr-map"
+  EApp _ _ _ -> "expr-app"
+  EBin _ _ _ _ -> "expr-bin"
+  ENeg _ _ -> "expr-neg"
+  ELam _ _ _ -> "expr-lam"
+  ELet _ _ _ -> "expr-let"
+  ELetScope _ _ -> "expr-let-scope"
+  ELocalGroup _ _ _ -> "expr-local-group"
+  ELetRec _ _ _ -> "expr-let-rec"
+  ELocalStrict _ _ _ _ -> "expr-local-strict"
+  ELocalSignature _ _ _ _ -> "expr-local-signature"
+  ELocalMemo _ _ _ _ -> "expr-local-memo"
+  ELocalEnd _ -> "expr-local-end"
+  EIf _ _ _ _ -> "expr-if"
+  ECase _ _ _ -> "expr-case"
+  EGuarded _ _ _ -> "expr-guarded"
+  EAnn _ _ _ -> "expr-ann"
+  EForall _ _ _ -> "expr-forall"
+  EUsing _ _ _ -> "expr-using"
+  EBind _ _ _ -> "expr-bind"
+  EDoLet _ _ _ -> "expr-do-let"
+  EDo _ _ -> "expr-do"
+  EHandle _ _ _ -> "expr-handle"
+  EHandler _ _ _ -> "expr-handler"
+  EHandlerClause _ _ _ _ _ _ -> "expr-handler-clause"
+  EHandlerEnd _ -> "expr-handler-end"
+  ESupplied _ _ _ -> "expr-supplied"
+  EWith _ _ _ -> "expr-with"
+  EWithRepr _ _ _ _ -> "expr-with-repr"
+  ETypeApp _ _ _ -> "expr-type-app"
+  EOptic _ _ _ -> "expr-optic"
+  EOpticEnd _ -> "expr-optic-end"
+  EArg _ _ _ -> "expr-arg"
+  EArgsEnd _ -> "expr-args-end"
+  EBinding _ _ _ _ -> "expr-binding"
+  EBindingsEnd _ -> "expr-bindings-end"
+  EAlt _ _ _ _ -> "expr-alt"
+  EAltsEnd _ -> "expr-alts-end"
+  EQuote _ _ -> "expr-quote"
+  ESplice _ _ -> "expr-splice"
+  ETemplateScope _ _ _ -> "expr-template-scope"
+  ESyntaxNamed _ _ _ _ -> "expr-syntax-named"
+  EDefinitionName _ _ _ -> "expr-definition-name"
+  ESyntaxReference _ _ _ -> "expr-syntax-reference"
+  ESyntaxCaptureUnder _ _ _ _ -> "expr-syntax-capture"
+  EClosedMutationQuote _ _ _ _ -> "expr-closed-quote"
+  EArgumentScope _ _ -> "expr-arg-scope"
+  EMacroCall _ _ _ -> "expr-macro-call"
+  EForget _ _ _ -> "expr-forget"
+  EUnmodeled _ _ -> "expr-unmodeled"
+
+expr-name: Expr -> String
+expr-name e = case e of
+  EVar _ n -> n
+  ECon _ n _ -> n
+  ERecord _ n _ -> n
+  EProject _ _ n -> n
+  ERecordInit _ path _ _ -> case path of first : _ -> first; [] -> ""
+  ERecordField _ n _ _ -> n
+  EBind _ n _ -> n
+  EBinding _ n _ _ -> n
+  ELocalSignature _ n _ _ -> n
+  ELocalMemo _ n _ _ -> n
+  other -> ""
+
+#[diverges]
+collect-exprs: Nat -> String -> Nat -> List Expr -> Bytes -> (List NodeEntry, Nat)
+collect-exprs next mod-name parent es src = case es of
+  [] -> ([], next)
+  e : rest ->
+    let (here, after-one) = collect-expr next mod-name parent e src
+        (more, after-all) = collect-exprs after-one mod-name parent rest src
+    in (here <> more, after-all)
+
+#[diverges]
+collect-expr: Nat -> String -> Nat -> Expr -> Bytes -> (List NodeEntry, Nat)
+collect-expr next mod-name parent e src =
+  let sp = expr-span e
+      node = mk-node next mod-name (expr-kind e) (expr-name e) parent sp src
+      (kids, after) = collect-exprs (next + 1) mod-name next (expr-children e) src
+  in (node : kids, after)
+
+-- ---------------------------------------------------------------- decls
+
+collect-decl: Nat -> String -> Nat -> Decl -> Bytes -> (List NodeEntry, Nat)
+collect-decl next mod-name parent d src = case d of
+  DProof s inner -> collect-decl next mod-name parent inner src
+  DSpec s inner -> collect-decl next mod-name parent inner src
+  DCorec s inner -> collect-decl next mod-name parent inner src
+  _ ->
+    let sp = decl-span d
+        (kind, name) = decl-kind d
+        node = mk-node next mod-name kind name parent sp src
+        (kids, after) = decl-children (next + 1) mod-name next d src
+    in (node : kids, after)
+
+decl-kind: Decl -> (String, String)
+decl-kind d = case d of
+  DSig s n t -> ("signature", n)
+  DFun s n cs -> ("value-decl", n)
+  DData s n p c -> ("type-decl", n)
+  DRecord s n p f -> ("record-decl", n)
+  DCodata s n p f -> ("codata-decl", n)
+  DTypeFamily s n p r c e -> ("type-family", n)
+  DOpenData s n sc p cs -> ("open-data", n)
+  DOpaque s n p k -> ("opaque-decl", n)
+  DRefine s n p b pr -> ("refine-decl", n)
+  DProp s n p b -> ("prop-decl", n)
+  DClass s n p m -> ("class-decl", n)
+  DInstance s i n p ty m -> ("instance-decl", n)
+  DImport s path mods alias members hidden args -> ("import-decl", path)
+  DExport s text items -> ("export-decl", "")
+  DMeta s md -> ("meta-decl", meta-name md)
+  DForeign s dir conv sym fname t -> ("foreign-decl", fname)
+  DStatic s name t tls align -> ("static-decl", name)
+  DPrim s name ty spec-opt bodies -> ("prim-decl", name)
+  DTestAttr s name tspec -> ("test-attr", name)
+  DBenchAttr s name bspec -> ("bench-attr", name)
+  DCompileFailAttr s name cfspec -> ("compile-fail-attr", name)
+  DMutateAttr s name mspec -> ("mutate-attr", name)
+  other -> ("decl", "")
+
+meta-name: MetaDecl -> String
+meta-name md = case md of
+  MetaTable s n f -> n
+  MetaLattice s n p t -> n
+  MetaAttr s n p t ts -> n
+  MetaRule s sc n ty b -> n
+  MetaLint s sc n b t -> n
+  MetaTest s n b -> ""
+  MetaFnSig s n ty -> n
+  MetaFnEq s n ps body -> n
+  MetaFact s sc table payload -> table
+  MetaUse s path args alias -> path
+  MetaSnapshot s n opts table src -> n
+
+decl-children: Nat -> String -> Nat -> Decl -> Bytes -> (List NodeEntry, Nat)
+decl-children next mod-name parent d src = case d of
+  DFun s n clauses -> collect-clauses next mod-name parent clauses src
+  _ -> ([], next)
+
+collect-clauses: Nat -> String -> Nat -> List (List Pat, Expr) -> Bytes -> (List NodeEntry, Nat)
+collect-clauses next mod-name parent clauses src = case clauses of
+  [] -> ([], next)
+  (pats, body) : rest ->
+    let (pats-nodes, after-pats) = collect-pats next mod-name parent pats src
+        (body-nodes, after-body) = collect-expr after-pats mod-name parent body src
+        (more, after-all) = collect-clauses after-body mod-name parent rest src
+    in (pats-nodes <> body-nodes <> more, after-all)
+
+collect-decls: Nat -> String -> Nat -> List Decl -> Bytes -> (List NodeEntry, Nat)
+collect-decls next mod-name parent ds src = case ds of
+  [] -> ([], next)
+  d : rest ->
+    let (here, after-one) = collect-decl next mod-name parent d src
+        (more, after-all) = collect-decls after-one mod-name parent rest src
+    in (here <> more, after-all)
+
+collect-module: Nat -> Module -> Bytes -> (List NodeEntry, Nat)
+collect-module next m src =
+  let node = mk-node next m.name "module" m.name 0 m.span src
+      (kids, after) = collect-decls (next + 1) m.name next (module-decls m) src
+  in (node : kids, after)
+
+collect-program: Program -> Bytes -> List NodeEntry
+collect-program prog src =
+  let (nodes, _) = collect-modules 1 prog.modules src
+  in nodes
+
+collect-modules: Nat -> List Module -> Bytes -> (List NodeEntry, Nat)
+collect-modules next ms src = case ms of
+  [] -> ([], next)
+  m : rest ->
+    let (here, after-one) = collect-module next m src
+        (more, after-all) = collect-modules after-one rest src
+    in (here <> more, after-all)
+
+open-concrete: String -> Bytes -> Program -> Result ExactError ConcreteFile
+open-concrete path src prog = case from-bytes src of
+  None -> Err (NonUtf8Source path)
+  Some text -> case source src of
+    Tokens toks -> Ok (ConcreteFile path src text toks (collect-program prog src))
+    Fail _ _ -> Ok (ConcreteFile path src text [] (collect-program prog src))

@@ -1,0 +1,1217 @@
+-- | Single-Pass Header-First Resolver & AST -> Flat SoA IR -> LLVM `RAGreedy` AArch64
+-- Code Generator in Pure Self-Hosted Cinch.
+--
+-- Features:
+--   * Wave 0: O(1) open-addressed `FlatMap` tables for functions, constructors, record fields,
+--     scalar/bitwise primitives, and built-in runtime intrinsics.
+--   * Wave 1: Lowers each function into a single reused flat SoA `IrBuf` and runs our
+--     pure-Cinch LLVM `RAGreedy` register allocator + stack-slot coloring + rematerialization
+--     (`regalloc.cinch`) to emit tight register-allocated Apple Silicon ARM64 machine code!
+
+-- ── Codegen State ───────────────────────────────────────────────────────────
+
+import data/bool as bool
+
+data CgState = {
+  cg-ts: TokSlab,
+  cg-as: AstSlab,
+  cg-oh: OpHashes,
+  cg-fn-map: FlatMap, -- fn_name_hash -> def_id
+  cg-fn-arity: Int, -- U32Vec[def_id] = arity
+  cg-fn-off: Int, -- U32Vec[def_id] = word_offset
+  cg-ctor-tag: FlatMap, -- ctor_name_hash -> ctor_tag
+  cg-ctor-arity: FlatMap, -- ctor_name_hash -> arity
+  cg-rt-map: FlatMap, -- intrinsic_name_hash -> (rt_id << 8) | arity
+  cg-prim-map: FlatMap, -- prim_fn_hash -> (sp_op << 8) | arity
+  cg-ext-map: FlatMap, -- foreign_fn_hash -> (ext_idx << 8) | arity
+  cg-ext-syms: Int, -- U32Vec of C symbol token indices for `foreign import`
+  cg-words: Int, -- U32Vec of emitted user ARM64 words
+  cg-rel-w: Int, -- U32Vec of reloc word_idx
+  cg-rel-t: Int, -- U32Vec of reloc target_id
+  cg-rel-k: Int, -- U8Vec of reloc kind
+  cg-rodata: Int, -- ByteBuf of .rodata string literals
+  cg-loc-h: Int, -- U64Vec of lexical local hashes
+  cg-loc-v: Int, -- U32Vec of lexical local vregs
+  cg-meta: Int, -- U64Vec[8]: [0]=unresolved_call [1]=ambiguous_field [2]=cur_def [3]=cur_arity [5]=h_true [6]=h_false [7]=next_def_id
+  cg-lam-node: Int, -- U32Vec of pending lifted lambda AST nodes
+  cg-lam-def: Int, -- U32Vec of pending lifted lambda def_ids
+  cg-lam-cap-s: Int, -- U32Vec of capture hash slice starts
+  cg-lam-cap-n: Int, -- U32Vec of capture counts
+  cg-lam-cap-h: Int, -- U64Vec of captured outer variable hashes
+  cg-ir: IrBuf, -- Reused per-function flat SoA IR buffer
+  cg-ra: RaState, -- Reused per-function LLVM RAGreedy allocator state
+  cg-param-v: Int, -- U32Vec[arity] of entry param vregs (for parallel-move TCO)
+}
+
+cg-align16 : CgState -> Int
+cg-align16 cg =
+  let n = u32v-len cg.cg-words
+  in if band-u64 n 3 == 0 then n
+  else
+    let _ = u32v-push cg.cg-words a64-nop
+    in cg-align16 cg
+
+cg-loc-len : CgState -> Int
+cg-loc-len cg = u64v-len cg.cg-loc-h
+
+cg-loc-push : CgState -> Int -> Int -> Int
+cg-loc-push cg h vreg =
+  let
+    _ = u64v-push cg.cg-loc-h h
+    _ = u32v-push cg.cg-loc-v vreg
+  in 0
+
+cg-loc-trunc : CgState -> Int -> Int
+cg-loc-trunc cg mark =
+  let
+    _ = buf-set-len cg.cg-loc-h (shl-u64 mark 3)
+    _ = buf-set-len cg.cg-loc-v (shl-u64 mark 2)
+  in 0
+
+cg-loc-find-loop : Int -> Int -> Int -> Int -> Int
+cg-loc-find-loop hs vs idx target =
+  if idx < 0 then -1
+  else if u64v-get hs idx == target then u32v-get vs idx
+  else cg-loc-find-loop hs vs (idx - 1) target
+
+cg-loc-find : CgState -> Int -> Int
+cg-loc-find cg h = cg-loc-find-loop cg.cg-loc-h cg.cg-loc-v (cg-loc-len cg - 1) h
+
+cg-emit-const : CgState -> Int -> Int
+cg-emit-const cg val =
+  let
+    v = ir-alloc-vreg cg.cg-ir
+    lo = band-u64 val 0xffffffff
+    hi = band-u64 (shr-u64 val 32) 0xffffffff
+    _ = ir-push cg.cg-ir iop-const-i64 v lo hi 0
+  in v
+
+-- ── Populate Built-in Intrinsic & Primitive Tables ──────────────────────────
+
+init-rt-map : FlatMap -> Int
+init-rt-map m =
+  let
+    _ = fm-insert m (sh-hash-str "buf-new") (bor-u64 (shl-u64 rt-buf-new 8) 1)
+    _ = fm-insert m (sh-hash-str "buf-len") (bor-u64 (shl-u64 rt-buf-len 8) 1)
+    _ = fm-insert m (sh-hash-str "buf-data") (bor-u64 (shl-u64 rt-buf-data 8) 1)
+    _ = fm-insert m (sh-hash-str "buf-push-u8") (bor-u64 (shl-u64 rt-buf-push-u8 8) 2)
+    _ = fm-insert m (sh-hash-str "buf-push-u16") (bor-u64 (shl-u64 rt-buf-push-u16 8) 2)
+    _ = fm-insert m (sh-hash-str "buf-push-u32") (bor-u64 (shl-u64 rt-buf-push-u32 8) 2)
+    _ = fm-insert m (sh-hash-str "buf-push-u64") (bor-u64 (shl-u64 rt-buf-push-u64 8) 2)
+    _ = fm-insert m (sh-hash-str "buf-push-u32-be") (bor-u64 (shl-u64 rt-buf-push-u32-be 8) 2)
+    _ = fm-insert m (sh-hash-str "buf-push-u64-be") (bor-u64 (shl-u64 rt-buf-push-u64-be 8) 2)
+    _ = fm-insert m (sh-hash-str "buf-push-zeros") (bor-u64 (shl-u64 rt-buf-push-zeros 8) 2)
+    _ = fm-insert m (sh-hash-str "buf-push-buf") (bor-u64 (shl-u64 rt-buf-push-buf 8) 4)
+    _ = fm-insert m (sh-hash-str "buf-get-u8") (bor-u64 (shl-u64 rt-buf-get-u8 8) 2)
+    _ = fm-insert m (sh-hash-str "buf-get-u32") (bor-u64 (shl-u64 rt-buf-get-u32 8) 2)
+    _ = fm-insert m (sh-hash-str "buf-get-u64") (bor-u64 (shl-u64 rt-buf-get-u64 8) 2)
+    _ = fm-insert m (sh-hash-str "buf-set-u8") (bor-u64 (shl-u64 rt-buf-set-u8 8) 3)
+    _ = fm-insert m (sh-hash-str "buf-set-u32") (bor-u64 (shl-u64 rt-buf-set-u32 8) 3)
+    _ = fm-insert m (sh-hash-str "buf-set-u64") (bor-u64 (shl-u64 rt-buf-set-u64 8) 3)
+    _ = fm-insert m (sh-hash-str "buf-set-u32-be") (bor-u64 (shl-u64 rt-buf-set-u32-be 8) 3)
+    _ = fm-insert m (sh-hash-str "buf-free") (bor-u64 (shl-u64 rt-buf-free 8) 1)
+    _ = fm-insert m (sh-hash-str "buf-eq") (bor-u64 (shl-u64 rt-buf-eq 8) 2)
+    _ = fm-insert m (sh-hash-str "buf-slice-eq") (bor-u64 (shl-u64 rt-buf-slice-eq 8) 4)
+    _ = fm-insert m (sh-hash-str "buf-fnv1a") (bor-u64 (shl-u64 rt-buf-fnv1a 8) 3)
+    _ = fm-insert m (sh-hash-str "str-to-buf") (bor-u64 (shl-u64 rt-str-to-buf 8) 1)
+    _ = fm-insert m (sh-hash-str "buf-push-str") (bor-u64 (shl-u64 rt-buf-push-str 8) 2)
+    _ = fm-insert m (sh-hash-str "cli-argc") (bor-u64 (shl-u64 rt-cli-argc 8) 0)
+    _ = fm-insert m (sh-hash-str "cli-argv") (bor-u64 (shl-u64 rt-cli-argv 8) 1)
+    _ = fm-insert m (sh-hash-str "fs-read-file") (bor-u64 (shl-u64 rt-fs-read-file 8) 1)
+    _ = fm-insert m (sh-hash-str "fs-write-file") (bor-u64 (shl-u64 rt-fs-write-file 8) 2)
+    _ = fm-insert m (sh-hash-str "fs-write-exec") (bor-u64 (shl-u64 rt-fs-write-exec 8) 2)
+    _ = fm-insert m (sh-hash-str "io-print-buf") (bor-u64 (shl-u64 rt-io-print-buf 8) 1)
+    _ = fm-insert m (sh-hash-str "io-eprint-buf") (bor-u64 (shl-u64 rt-io-eprint-buf 8) 1)
+    _ = fm-insert m (sh-hash-str "io-print-int") (bor-u64 (shl-u64 rt-io-print-int 8) 1)
+    _ = fm-insert m (sh-hash-str "crypto-sha256-page") (bor-u64 (shl-u64 rt-sha256-page 8) 5)
+    _ = fm-insert m (sh-hash-str "time-now-ns") (bor-u64 (shl-u64 rt-time-now-ns 8) 0)
+    _ = fm-insert m (sh-hash-str "par-for") (bor-u64 (shl-u64 rt-par-for 8) 3)
+    _ = fm-insert m (sh-hash-str "sys-exit") (bor-u64 (shl-u64 rt-sys-exit 8) 1)
+    _ = fm-insert m (sh-hash-str "rc-dup") (bor-u64 (shl-u64 rt-rc-dup 8) 1)
+    _ = fm-insert m (sh-hash-str "rc-drop") (bor-u64 (shl-u64 rt-rc-drop 8) 1)
+    _ = fm-insert m (sh-hash-str "buf-set-len") (bor-u64 (shl-u64 rt-buf-set-len 8) 2)
+    _ = fm-insert m (sh-hash-str "buf-resize-zero") (bor-u64 (shl-u64 rt-buf-resize-zero 8) 2)
+  in 0
+
+init-prim-map : FlatMap -> Int
+init-prim-map m =
+  let
+    _ = fm-insert m (sh-hash-str "wrapping-add-u64") (bor-u64 (shl-u64 sp-add 8) 2)
+    _ = fm-insert m (sh-hash-str "wrapping-sub-u64") (bor-u64 (shl-u64 sp-sub 8) 2)
+    _ = fm-insert m (sh-hash-str "wrapping-mul-u64") (bor-u64 (shl-u64 sp-mul 8) 2)
+    _ = fm-insert m (sh-hash-str "wrapping-add-u32") (bor-u64 (shl-u64 sp-add 8) 2)
+    _ = fm-insert m (sh-hash-str "wrapping-sub-u32") (bor-u64 (shl-u64 sp-sub 8) 2)
+    _ = fm-insert m (sh-hash-str "band-u64") (bor-u64 (shl-u64 sp-band 8) 2)
+    _ = fm-insert m (sh-hash-str "bit-and-u64") (bor-u64 (shl-u64 sp-band 8) 2)
+    _ = fm-insert m (sh-hash-str "band-u32") (bor-u64 (shl-u64 sp-band 8) 2)
+    _ = fm-insert m (sh-hash-str "bor-u64") (bor-u64 (shl-u64 sp-bor 8) 2)
+    _ = fm-insert m (sh-hash-str "bit-or-u64") (bor-u64 (shl-u64 sp-bor 8) 2)
+    _ = fm-insert m (sh-hash-str "bor-u32") (bor-u64 (shl-u64 sp-bor 8) 2)
+    _ = fm-insert m (sh-hash-str "bxor-u64") (bor-u64 (shl-u64 sp-bxor 8) 2)
+    _ = fm-insert m (sh-hash-str "bit-xor-u64") (bor-u64 (shl-u64 sp-bxor 8) 2)
+    _ = fm-insert m (sh-hash-str "shl-u64") (bor-u64 (shl-u64 sp-shl 8) 2)
+    _ = fm-insert m (sh-hash-str "shl-u32") (bor-u64 (shl-u64 sp-shl 8) 2)
+    _ = fm-insert m (sh-hash-str "shr-u64") (bor-u64 (shl-u64 sp-shr 8) 2)
+    _ = fm-insert m (sh-hash-str "shr-u32") (bor-u64 (shl-u64 sp-shr 8) 2)
+    _ = fm-insert m (sh-hash-str "lt-u64") (bor-u64 (shl-u64 sp-ult 8) 2)
+    _ = fm-insert m (sh-hash-str "le-u64") (bor-u64 (shl-u64 sp-ule 8) 2)
+    _ = fm-insert m (sh-hash-str "gt-u64") (bor-u64 (shl-u64 sp-ugt 8) 2)
+    _ = fm-insert m (sh-hash-str "ge-u64") (bor-u64 (shl-u64 sp-uge 8) 2)
+    _ = fm-insert m (sh-hash-str "eq-u64") (bor-u64 (shl-u64 sp-eq 8) 2)
+    _ = fm-insert m (sh-hash-str "ne-u64") (bor-u64 (shl-u64 sp-neq 8) 2)
+    _ = fm-insert m (sh-hash-str "div-u64") (bor-u64 (shl-u64 sp-udiv 8) 2)
+    _ = fm-insert m (sh-hash-str "mod-u64") (bor-u64 (shl-u64 sp-umod 8) 2)
+    _ = fm-insert m (sh-hash-str "not") (bor-u64 (shl-u64 sp-not 8) 1)
+    _ = fm-insert m (sh-hash-str "bnot-u64") (bor-u64 (shl-u64 sp-bnot 8) 1)
+    _ = fm-insert m (sh-hash-str "u8-to-u64") (bor-u64 (shl-u64 sp-id 8) 1)
+    _ = fm-insert m (sh-hash-str "u32-to-u64") (bor-u64 (shl-u64 sp-id 8) 1)
+    _ = fm-insert m (sh-hash-str "int-to-u64") (bor-u64 (shl-u64 sp-id 8) 1)
+    _ = fm-insert m (sh-hash-str "u64-to-int") (bor-u64 (shl-u64 sp-id 8) 1)
+    _ = fm-insert m (sh-hash-str "u64-to-u32") (bor-u64 (shl-u64 sp-id 8) 1)
+    _ = fm-insert m (sh-hash-str "u64-to-u8") (bor-u64 (shl-u64 sp-id 8) 1)
+  in 0
+
+-- ── Wave 0: Header Indexing (Decls -> Functions, Constructors, Record Fields) ─
+
+index-data-ctors : CgState -> Int -> Int -> Int -> Int
+index-data-ctors cg es k cnt =
+  if k >= cnt then 0
+  else
+    let
+      ctok = u32v-get cg.cg-as.as-extra (es + k * 2)
+      arity = u32v-get cg.cg-as.as-extra (es + k * 2 + 1)
+      ch = u64v-get cg.cg-as.as-key ctok
+      _ = fm-insert cg.cg-ctor-tag ch k
+      _ = fm-insert cg.cg-ctor-arity ch arity
+    in index-data-ctors cg es (k + 1) cnt
+
+index-decls-loop : CgState -> Int -> Int -> Int
+index-decls-loop cg i n =
+  if i >= n then 0
+  else
+    let
+      dk = buf-get-u8 cg.cg-as.as-dkind i
+      dh = u64v-get cg.cg-as.as-dname i
+      dr = u32v-get cg.cg-as.as-droot i
+      da = u32v-get cg.cg-as.as-darity i
+      _ = if dk == dk-val-def then
+        let
+          did = u64v-get cg.cg-meta 7
+          _ = u64v-set cg.cg-meta 7 (did + 1)
+          _ = fm-insert cg.cg-fn-map (u64v-get cg.cg-as.as-dkey i) did
+          _ = u32v-push cg.cg-fn-arity da
+          _ = u32v-push cg.cg-fn-off 0
+        in 0
+      else if dk == dk-record then
+        let
+          _ = fm-insert cg.cg-ctor-tag (u64v-get cg.cg-as.as-dkey i) 0
+          _ = fm-insert cg.cg-ctor-arity (u64v-get cg.cg-as.as-dkey i) da
+        in 0
+      else if dk == dk-data then
+        index-data-ctors cg dr 0 da
+      else if dk == dk-foreign then
+        let
+          ctok = im-find-str-tok cg.cg-ts (dr + 1) da
+          colt = im-find-colon-tok cg.cg-ts (dr + 1) da
+          ftok = if colt > dr + 1 then colt - 1 else if ctok >= 0 && ctok + 1 < da then ctok + 1 else -1
+        in if ftok >= 0 && ctok >= 0 then
+          let
+            fh = u64v-get cg.cg-as.as-key ftok
+            ar = if colt >= 0 then im-count-arrows cg.cg-ts (colt + 1) da (sh-hash-str "->") 0 0 else 0
+            eidx = u32v-len cg.cg-ext-syms
+            _ = u32v-push cg.cg-ext-syms ctok
+            _ = fm-insert cg.cg-ext-map fh (bor-u64 (shl-u64 (ext-count + eidx) 8) ar)
+          in 0
+        else 0
+      else 0
+    in index-decls-loop cg (i + 1) n
+
+-- ── Token Literal Decoders ──────────────────────────────────────────────────
+
+parse-hex-loop : Int -> Int -> Int -> Int -> Int
+parse-hex-loop src pos end acc =
+  if pos >= end then acc
+  else
+    let c = buf-get-u8 src pos
+    in if c == 95 then parse-hex-loop src (pos + 1) end acc
+    else if c >= 48 && c <= 57 then
+      parse-hex-loop src (pos + 1) end (bor-u64 (shl-u64 acc 4) (c - 48))
+    else if c >= 97 && c <= 102 then
+      parse-hex-loop src (pos + 1) end (bor-u64 (shl-u64 acc 4) (c - 87))
+    else if c >= 65 && c <= 70 then
+      parse-hex-loop src (pos + 1) end (bor-u64 (shl-u64 acc 4) (c - 55))
+    else acc
+
+parse-dec-loop : Int -> Int -> Int -> Int -> Int
+parse-dec-loop src pos end acc =
+  if pos >= end then acc
+  else
+    let c = buf-get-u8 src pos
+    in if c == 95 then parse-dec-loop src (pos + 1) end acc
+    else if c >= 48 && c <= 57 then
+      parse-dec-loop src (pos + 1) end (acc * 10 + (c - 48))
+    else acc
+
+decode-int-tok : TokSlab -> Int -> Int
+decode-int-tok ts tok =
+  let
+    off = u32v-get ts.ts-off tok
+    len = u32v-get ts.ts-len tok
+    src = ts.ts-src
+  in if len >= 2 && buf-get-u8 src off == 48 && (buf-get-u8 src (off + 1) == 120 || buf-get-u8 src (off + 1) == 88) then
+    parse-hex-loop src (off + 2) (off + len) 0
+  else
+    parse-dec-loop src off (off + len) 0
+
+decode-escape : Int -> Int
+decode-escape c =
+  if c == 110 then 10 -- \n
+  else if c == 114 then 13 -- \r
+  else if c == 116 then 9 -- \t
+  else if c == 92 then 92 -- \\
+  else if c == 34 then 34 -- \"
+  else if c == 39 then 39 -- \'
+  else if c == 48 then 0 -- \0
+  else c
+
+decode-char-tok : TokSlab -> Int -> Int
+decode-char-tok ts tok =
+  let
+    off = u32v-get ts.ts-off tok
+    len = u32v-get ts.ts-len tok
+    src = ts.ts-src
+  in if len < 3 then 0
+  else if buf-get-u8 src (off + 1) == 92 && len >= 4 then
+    decode-escape (buf-get-u8 src (off + 2))
+  else
+    buf-get-u8 src (off + 1)
+
+intern-str-loop : Int -> Int -> Int -> Int -> Int
+intern-str-loop src pos end ro =
+  if pos >= end then 0
+  else
+    let c = buf-get-u8 src pos
+    in if c == 92 && pos + 1 < end then
+      let _ = buf-push-u8 ro (decode-escape (buf-get-u8 src (pos + 1)))
+      in intern-str-loop src (pos + 2) end ro
+    else
+      let _ = buf-push-u8 ro c
+      in intern-str-loop src (pos + 1) end ro
+
+pad-rodata-word : Int -> Int
+pad-rodata-word ro =
+  if band-u64 (buf-len ro) 7 == 0 then 0
+  else
+    let _ = buf-push-u8 ro 0
+    in pad-rodata-word ro
+
+intern-str-tok : CgState -> Int -> Int
+intern-str-tok cg tok =
+  let
+    ro = cg.cg-rodata
+    _ = pad-rodata-word ro
+    start-off = buf-len ro
+    _ = buf-push-u64 ro 0
+    bytes-start = buf-len ro
+    off = u32v-get cg.cg-ts.ts-off tok
+    len = u32v-get cg.cg-ts.ts-len tok
+    s0 = if len >= 2 then off + 1 else off
+    s1 = if len >= 2 then off + len - 1 else off + len
+    _ = intern-str-loop cg.cg-ts.ts-src s0 s1 ro
+    blen = buf-len ro - bytes-start
+    _ = buf-set-u64 ro start-off blen
+    _ = buf-push-u8 ro 0
+    _ = pad-rodata-word ro
+  in start-off
+
+-- ── Pattern Binding & Field Extraction to `IrBuf` ───────────────────────────
+
+bind-pat-children : CgState -> Int -> Int -> Int -> Int -> Int
+bind-pat-children cg scrut-v es k cnt =
+  if k >= cnt then 0
+  else
+    let
+      sub = u32v-get cg.cg-as.as-extra (es + k)
+      stag = buf-get-u8 cg.cg-as.as-tag sub
+      _ = if stag /= p-wild then
+        let
+          sub-v = ir-alloc-vreg cg.cg-ir
+          _ = ir-push cg.cg-ir iop-load-field sub-v scrut-v k 0
+        in bind-pat-at cg sub sub-v
+      else 0
+    in bind-pat-children cg scrut-v es (k + 1) cnt
+
+bind-pat-at : CgState -> Int -> Int -> Int
+bind-pat-at cg pat val-v =
+  let
+    ptag = buf-get-u8 cg.cg-as.as-tag pat
+    ptok = u32v-get cg.cg-as.as-tok pat
+  in if ptag == p-var then
+    cg-loc-push cg (u64v-get cg.cg-ts.ts-hash ptok) val-v
+  else if ptag == p-con || ptag == p-tuple then
+    let
+      es = u32v-get cg.cg-as.as-a pat
+      cnt = u32v-get cg.cg-as.as-b pat
+    in bind-pat-children cg val-v es 0 cnt
+  else 0
+
+-- ── Expression Lowering to Flat `IrBuf` (Returns Result VReg or `ir-no-vreg`) ─
+
+eval-args-to-vregs : CgState -> Int -> Int -> Int -> Int -> Int
+eval-args-to-vregs cg rev-buf vbuf k argc =
+  if k >= argc then 0
+  else
+    let
+      arg-node = u32v-get rev-buf (argc - 1 - k)
+      av = cg-emit-expr cg arg-node False
+      _ = u32v-push vbuf av
+    in eval-args-to-vregs cg rev-buf vbuf (k + 1) argc
+
+emit-ir-args : CgState -> Int -> Int -> Int -> Int -> Int
+emit-ir-args cg vbuf reg-base k argc =
+  if k >= argc then 0
+  else
+    let
+      av = u32v-get vbuf k
+      _ = ir-push cg.cg-ir iop-arg (reg-base + k) av 0 0
+    in emit-ir-args cg vbuf reg-base (k + 1) argc
+
+-- Parallel-move safe TCO update: copy args to fresh temps first, then move to param vregs!
+copy-tco-to-temps : CgState -> Int -> Int -> Int -> Int -> Int
+copy-tco-to-temps cg vbuf tbuf k argc =
+  if k >= argc then 0
+  else
+    let
+      tv = ir-alloc-vreg cg.cg-ir
+      _ = ir-push cg.cg-ir iop-mov tv (u32v-get vbuf k) 0 0
+      _ = u32v-push tbuf tv
+    in copy-tco-to-temps cg vbuf tbuf (k + 1) argc
+
+copy-temps-to-params : CgState -> Int -> Int -> Int -> Int
+copy-temps-to-params cg tbuf k argc =
+  if k >= argc then 0
+  else
+    let
+      pv = u32v-get cg.cg-param-v k
+      tv = u32v-get tbuf k
+      _ = ir-push cg.cg-ir iop-mov pv tv 0 0
+    in copy-temps-to-params cg tbuf (k + 1) argc
+
+store-ctor-fields : CgState -> Int -> Int -> Int -> Int -> Int
+store-ctor-fields cg obj-v vbuf k argc =
+  if k >= argc then 0
+  else
+    let
+      _ = ir-push cg.cg-ir iop-store-field obj-v (u32v-get vbuf k) k 0
+    in store-ctor-fields cg obj-v vbuf (k + 1) argc
+
+unwind-app : AstSlab -> Int -> Int -> Int
+unwind-app aslab cur rev-buf =
+  if buf-get-u8 aslab.as-tag cur == n-app then
+    let _ = u32v-push rev-buf (u32v-get aslab.as-b cur)
+    in unwind-app aslab (u32v-get aslab.as-a cur) rev-buf
+  else cur
+
+emit-let-binds : CgState -> Int -> Int -> Int -> Int
+emit-let-binds cg es k nbinds =
+  if k >= nbinds then 0
+  else
+    let
+      pat = u32v-get cg.cg-as.as-extra (es + k * 2)
+      rhs = u32v-get cg.cg-as.as-extra (es + k * 2 + 1)
+      rv = cg-emit-expr cg rhs False
+      _ = bind-pat-at cg pat rv
+    in emit-let-binds cg es (k + 1) nbinds
+
+emit-tuple-elems : CgState -> Int -> Int -> Int -> Int -> Int
+emit-tuple-elems cg obj-v es k cnt =
+  if k >= cnt then 0
+  else
+    let
+      ev = cg-emit-expr cg (u32v-get cg.cg-as.as-extra (es + k)) False
+      _ = ir-push cg.cg-ir iop-store-field obj-v ev k 0
+    in emit-tuple-elems cg obj-v es (k + 1) cnt
+
+emit-list-elems : CgState -> Int -> Int -> Int -> Int
+emit-list-elems cg acc-v es k =
+  if k < 0 then acc-v
+  else
+    let
+      hv = cg-emit-expr cg (u32v-get cg.cg-as.as-extra (es + k)) False
+      cons-v = ir-alloc-vreg cg.cg-ir
+      _ = ir-push cg.cg-ir iop-alloc-obj cons-v 1 2 0
+      _ = ir-push cg.cg-ir iop-store-field cons-v hv 0 0
+      _ = ir-push cg.cg-ir iop-store-field cons-v acc-v 1 0
+    in emit-list-elems cg cons-v es (k - 1)
+
+emit-record-inits : CgState -> Int -> Int -> Int -> Int -> Int -> Int
+emit-record-inits cg rec-key obj-v es k npairs =
+  if k >= npairs then 0
+  else
+    let
+      ftok = u32v-get cg.cg-as.as-extra (es + k * 2)
+      val-n = u32v-get cg.cg-as.as-extra (es + k * 2 + 1)
+      fh = u64v-get cg.cg-ts.ts-hash ftok
+      fi = im-field-slot cg.cg-as rec-key fh
+      _ = if fi == (-2) then u64v-set cg.cg-meta 1 1 else 0
+      slot-idx = if fi >= 0 then fi else k
+      ev = cg-emit-expr cg val-n False
+      _ = ir-push cg.cg-ir iop-store-field obj-v ev slot-idx 0
+    in emit-record-inits cg rec-key obj-v es (k + 1) npairs
+
+emit-case-alts : CgState -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+emit-case-alts cg scrut-v tag-v es k nalts-tail res-v l-join =
+  let
+    nalts = band-u64 nalts-tail 0xffffffff
+    in-tail = shr-u64 nalts-tail 32 /= 0
+  in if k >= nalts then 0
+  else
+    let
+      pat = u32v-get cg.cg-as.as-extra (es + 1 + k * 2)
+      rhs = u32v-get cg.cg-as.as-extra (es + 2 + k * 2)
+      ptag = buf-get-u8 cg.cg-as.as-tag pat
+      ptok = u32v-get cg.cg-as.as-tok pat
+      is-wild = ptag == p-wild || ptag == p-var || ptag == p-tuple
+      l-next = if is-wild then -1 else ir-alloc-label cg.cg-ir
+      _ = if is-wild then 0
+      else if ptag == p-lit then
+        let
+          tk = buf-get-u8 cg.cg-ts.ts-kind ptok
+          raw-v = if tk == tk-char then decode-char-tok cg.cg-ts ptok else decode-int-tok cg.cg-ts ptok
+          val = if u32v-get cg.cg-as.as-a pat == 1 then (-raw-v) else raw-v
+          cv = cg-emit-const cg val
+        in ir-push cg.cg-ir iop-cmp-ne-br l-next scrut-v cv 0
+      else if ptag == p-con then
+        let
+          ch = u64v-get cg.cg-ts.ts-hash ptok
+          h-true = u64v-get cg.cg-meta 5
+          h-false = u64v-get cg.cg-meta 6
+        in if ch == h-true || ch == h-false then
+          let
+            cv = cg-emit-const cg (if ch == h-true then 1 else 0)
+          in ir-push cg.cg-ir iop-cmp-ne-br l-next scrut-v cv 0
+        else
+          let
+            ct = fm-get cg.cg-ctor-tag (im-value-key cg.cg-as pat)
+            cv = cg-emit-const cg (if ct >= 0 then ct else 0)
+          in ir-push cg.cg-ir iop-cmp-ne-br l-next tag-v cv 0
+      else 0
+      mark = cg-loc-len cg
+      _ = bind-pat-at cg pat scrut-v
+      rv = cg-emit-expr cg rhs in-tail
+      _ = cg-loc-trunc cg mark
+      _ = if rv /= ir-no-vreg then
+        let
+          _ = ir-push cg.cg-ir iop-mov res-v rv 0 0
+        in if k + 1 < nalts && bool/not is-wild then
+          ir-push cg.cg-ir iop-br l-join 0 0 0
+        else 0
+      else 0
+      _ = if l-next >= 0 then ir-push cg.cg-ir iop-label l-next 0 0 0 else 0
+    in if is-wild then 0
+    else emit-case-alts cg scrut-v tag-v es (k + 1) nalts-tail res-v l-join
+
+emit-lam-captures : CgState -> Int -> Int -> Int -> Int -> Int
+emit-lam-captures cg clos-v k ncaps cap-h-buf =
+  if k >= ncaps then 0
+  else
+    let
+      h = u64v-get cg.cg-loc-h k
+      lv = u32v-get cg.cg-loc-v k
+      _ = u64v-push cap-h-buf h
+      _ = ir-push cg.cg-ir iop-store-field clos-v lv (2 + k) 0
+    in emit-lam-captures cg clos-v (k + 1) ncaps cap-h-buf
+
+cg-emit-expr : CgState -> Int -> Bool -> Int
+cg-emit-expr cg node in-tail =
+  if node == n-none then cg-emit-const cg 0
+  else
+    let
+      tag = buf-get-u8 cg.cg-as.as-tag node
+      a = u32v-get cg.cg-as.as-a node
+      b = u32v-get cg.cg-as.as-b node
+      tok = u32v-get cg.cg-as.as-tok node
+    in if tag == n-unit then
+      cg-emit-const cg 0
+    else if tag == n-int then
+      cg-emit-const cg (decode-int-tok cg.cg-ts tok)
+    else if tag == n-char then
+      cg-emit-const cg (decode-char-tok cg.cg-ts tok)
+    else if tag == n-str then
+      let
+        roff = intern-str-tok cg tok
+        v = ir-alloc-vreg cg.cg-ir
+        _ = ir-push cg.cg-ir iop-const-str v roff 0 0
+      in v
+    else if tag == n-neg then
+      let
+        va = cg-emit-expr cg a False
+        v = ir-alloc-vreg cg.cg-ir
+        _ = ir-push cg.cg-ir iop-neg v va 0 0
+      in v
+    else if tag == n-var then
+      let
+        h = u64v-get cg.cg-ts.ts-hash tok
+        lv = if a == 0 then cg-loc-find cg h else -1
+      in if lv >= 0 then lv
+      else
+        let
+          binding = im-value-key cg.cg-as node
+          did = fm-get cg.cg-fn-map binding
+          rtv = if a == 0 && did < 0 && fm-get cg.cg-ext-map binding < 0 then fm-get cg.cg-rt-map h else -1
+        in if rtv >= 0 && band-u64 rtv 255 == 0 then
+          let
+            v = ir-alloc-vreg cg.cg-ir
+            _ = ir-push cg.cg-ir iop-call-rt v (shr-u64 rtv 8) 0 0
+          in v
+        else
+          if did >= 0 then
+            let v = ir-alloc-vreg cg.cg-ir
+            in if u32v-get cg.cg-fn-arity did == 0 then
+              let _ = ir-push cg.cg-ir iop-call-def v did 0 0
+              in v
+            else
+              let _ = ir-push cg.cg-ir iop-fn-addr v did 0 0
+              in v
+          else cg-emit-const cg 0
+    else if tag == n-con then
+      let
+        h = u64v-get cg.cg-ts.ts-hash tok
+        h-true = u64v-get cg.cg-meta 5
+        h-false = u64v-get cg.cg-meta 6
+      in if h == h-true then cg-emit-const cg 1
+      else if h == h-false then cg-emit-const cg 0
+      else
+        let ct = fm-get cg.cg-ctor-tag (im-value-key cg.cg-as node)
+        in cg-emit-const cg (if ct >= 0 then ct else 0)
+    else if tag == n-proj then
+      let
+        vb = cg-emit-expr cg a False
+        tk = buf-get-u8 cg.cg-ts.ts-kind tok
+        fidx = if tk == tk-int then decode-int-tok cg.cg-ts tok
+               else
+                 let
+                   rec-key = im-value-key cg.cg-as node
+                   fh = u64v-get cg.cg-ts.ts-hash tok
+                   fi = im-field-slot cg.cg-as rec-key fh
+                   _ = if fi == (-2) then u64v-set cg.cg-meta 1 1 else 0
+                 in if fi >= 0 then fi else 0
+        v = ir-alloc-vreg cg.cg-ir
+        _ = ir-push cg.cg-ir iop-load-field v vb fidx 0
+      in v
+    else if tag == n-binop then
+      let
+        oh = cg.cg-oh
+        h = u64v-get cg.cg-ts.ts-hash tok
+        user-op-did = fm-get cg.cg-fn-map (im-value-key cg.cg-as node)
+      in if user-op-did >= 0 then
+        -- General data-driven operator dispatch: call user/stdlib/instance operator function!
+        let
+          vl = cg-emit-expr cg a False
+          vr = cg-emit-expr cg b False
+          _ = ir-push cg.cg-ir iop-arg 0 vl 0 0
+          _ = ir-push cg.cg-ir iop-arg 1 vr 0 0
+          v = ir-alloc-vreg cg.cg-ir
+          _ = ir-push cg.cg-ir iop-call-def v user-op-did 2 0
+        in v
+      else if h == oh.oh-dollar then
+        let tmp-app = ast-push cg.cg-as n-app a b 0
+        in cg-emit-expr cg tmp-app in-tail
+      else if h == oh.oh-and then
+        -- Short-circuit `a && b`
+        let
+          vl = cg-emit-expr cg a False
+          res = ir-alloc-vreg cg.cg-ir
+          l-z = ir-alloc-label cg.cg-ir
+          l-j = ir-alloc-label cg.cg-ir
+          _ = ir-push cg.cg-ir iop-cbz l-z vl 0 0
+          vr = cg-emit-expr cg b False
+          _ = ir-push cg.cg-ir iop-mov res vr 0 0
+          _ = ir-push cg.cg-ir iop-br l-j 0 0 0
+          _ = ir-push cg.cg-ir iop-label l-z 0 0 0
+          vz = cg-emit-const cg 0
+          _ = ir-push cg.cg-ir iop-mov res vz 0 0
+          _ = ir-push cg.cg-ir iop-label l-j 0 0 0
+        in res
+      else if h == oh.oh-or then
+        -- Short-circuit `a || b`
+        let
+          vl = cg-emit-expr cg a False
+          res = ir-alloc-vreg cg.cg-ir
+          l-nz = ir-alloc-label cg.cg-ir
+          l-j = ir-alloc-label cg.cg-ir
+          _ = ir-push cg.cg-ir iop-cbnz l-nz vl 0 0
+          vr = cg-emit-expr cg b False
+          _ = ir-push cg.cg-ir iop-mov res vr 0 0
+          _ = ir-push cg.cg-ir iop-br l-j 0 0 0
+          _ = ir-push cg.cg-ir iop-label l-nz 0 0 0
+          vo = cg-emit-const cg 1
+          _ = ir-push cg.cg-ir iop-mov res vo 0 0
+          _ = ir-push cg.cg-ir iop-label l-j 0 0 0
+        in res
+      else if h == oh.oh-cons then
+        let
+          vh = cg-emit-expr cg a False
+          vt = cg-emit-expr cg b False
+          obj = ir-alloc-vreg cg.cg-ir
+          _ = ir-push cg.cg-ir iop-alloc-obj obj 1 2 0
+          _ = ir-push cg.cg-ir iop-store-field obj vh 0 0
+          _ = ir-push cg.cg-ir iop-store-field obj vt 1 0
+        in obj
+      else
+        let
+          vl = cg-emit-expr cg a False
+          vr = cg-emit-expr cg b False
+          sp = if h == oh.oh-add then sp-add
+               else if h == oh.oh-sub then sp-sub
+               else if h == oh.oh-mul then sp-mul
+               else if h == oh.oh-div then sp-div
+               else if h == oh.oh-mod then sp-mod
+               else if h == oh.oh-eq then sp-eq
+               else if h == oh.oh-neq then sp-neq
+               else if h == oh.oh-lt then sp-lt
+               else if h == oh.oh-le then sp-le
+               else if h == oh.oh-gt then sp-gt
+               else sp-ge
+          v = ir-alloc-vreg cg.cg-ir
+          _ = ir-push cg.cg-ir iop-binop v vl vr sp
+        in v
+    else if tag == n-if then
+      let
+        c = u32v-get cg.cg-as.as-extra a
+        t = u32v-get cg.cg-as.as-extra (a + 1)
+        e = u32v-get cg.cg-as.as-extra (a + 2)
+        vc = cg-emit-expr cg c False
+        res = ir-alloc-vreg cg.cg-ir
+        l-else = ir-alloc-label cg.cg-ir
+        l-join = ir-alloc-label cg.cg-ir
+        _ = ir-push cg.cg-ir iop-cbz l-else vc 0 0
+        vt = cg-emit-expr cg t in-tail
+        _ = if vt /= ir-no-vreg then
+          let
+            _ = ir-push cg.cg-ir iop-mov res vt 0 0
+          in ir-push cg.cg-ir iop-br l-join 0 0 0
+        else 0
+        _ = ir-push cg.cg-ir iop-label l-else 0 0 0
+        ve = cg-emit-expr cg e in-tail
+        _ = if ve /= ir-no-vreg then
+          ir-push cg.cg-ir iop-mov res ve 0 0
+        else 0
+        _ = ir-push cg.cg-ir iop-label l-join 0 0 0
+      in if vt == ir-no-vreg && ve == ir-no-vreg then ir-no-vreg else res
+    else if tag == n-let then
+      let
+        mark = cg-loc-len cg
+        nbinds = shr-u64 (b - 1) 1
+        _ = emit-let-binds cg a 0 nbinds
+        body = u32v-get cg.cg-as.as-extra (a + b - 1)
+        res = cg-emit-expr cg body in-tail
+        _ = cg-loc-trunc cg mark
+      in res
+    else if tag == n-case then
+      let
+        scrut = u32v-get cg.cg-as.as-extra a
+        nalts = shr-u64 (b - 1) 1
+        sv = cg-emit-expr cg scrut False
+        tv = ir-alloc-vreg cg.cg-ir
+        _ = ir-push cg.cg-ir iop-load-tag tv sv 0 0
+        res = ir-alloc-vreg cg.cg-ir
+        l-join = ir-alloc-label cg.cg-ir
+        nt = if in-tail then bor-u64 nalts (shl-u64 1 32) else nalts
+        _ = emit-case-alts cg sv tv a 0 nt res l-join
+        _ = ir-push cg.cg-ir iop-label l-join 0 0 0
+      in res
+    else if tag == n-tuple then
+      let
+        obj = ir-alloc-vreg cg.cg-ir
+        _ = ir-push cg.cg-ir iop-alloc-obj obj 0 (sh-max b 1) 0
+        _ = emit-tuple-elems cg obj a 0 b
+      in obj
+    else if tag == n-list then
+      let nil-v = cg-emit-const cg 0
+      in emit-list-elems cg nil-v a (b - 1)
+    else if tag == n-record then
+      let
+        npairs = shr-u64 b 1
+        obj = ir-alloc-vreg cg.cg-ir
+        _ = ir-push cg.cg-ir iop-alloc-obj obj 0 (sh-max npairs 1) 0
+        _ = emit-record-inits cg (if tok == 0 then 0 else im-value-key cg.cg-as node) obj a 0 npairs
+      in obj
+    else if tag == n-lam then
+      let
+        did = u64v-get cg.cg-meta 7
+        _ = u64v-set cg.cg-meta 7 (did + 1)
+        _ = u32v-push cg.cg-fn-off 0
+        ncaps = cg-loc-len cg
+        cap-start = u64v-len cg.cg-lam-cap-h
+        _ = u32v-push cg.cg-lam-node node
+        _ = u32v-push cg.cg-lam-def did
+        _ = u32v-push cg.cg-lam-cap-s cap-start
+        _ = u32v-push cg.cg-lam-cap-n ncaps
+        fn-v = ir-alloc-vreg cg.cg-ir
+        _ = ir-push cg.cg-ir iop-fn-addr fn-v did 0 0
+        clos = ir-alloc-vreg cg.cg-ir
+        _ = ir-push cg.cg-ir iop-alloc-clos clos fn-v ncaps 0
+        _ = emit-lam-captures cg clos 0 ncaps cg.cg-lam-cap-h
+      in clos
+    else if tag == n-app then
+      let
+        rev-buf = buf-new 32
+        head = unwind-app cg.cg-as node rev-buf
+        argc = u32v-len rev-buf
+        htag = buf-get-u8 cg.cg-as.as-tag head
+        htok = u32v-get cg.cg-as.as-tok head
+        res = if htag == n-con then
+          let
+            ch = u64v-get cg.cg-ts.ts-hash htok
+            ct = fm-get cg.cg-ctor-tag (im-value-key cg.cg-as head)
+            ctag = if ct >= 0 then ct else 0
+            vbuf = buf-new 64
+            _ = eval-args-to-vregs cg rev-buf vbuf 0 argc
+            obj = ir-alloc-vreg cg.cg-ir
+            _ = ir-push cg.cg-ir iop-alloc-obj obj ctag (sh-max argc 1) 0
+            _ = store-ctor-fields cg obj vbuf 0 argc
+            _ = buf-free vbuf
+          in obj
+        else if htag == n-var && (u32v-get cg.cg-as.as-a head /= 0 || cg-loc-find cg (u64v-get cg.cg-ts.ts-hash htok) < 0) then
+          let
+            hh = u64v-get cg.cg-ts.ts-hash htok
+            binding = im-value-key cg.cg-as head
+            did = fm-get cg.cg-fn-map binding
+            extv = fm-get cg.cg-ext-map binding
+            builtin = u32v-get cg.cg-as.as-a head == 0 && did < 0 && extv < 0
+            pv = if builtin then fm-get cg.cg-prim-map hh else -1
+            rtv = if builtin then fm-get cg.cg-rt-map hh else -1
+          in if pv >= 0 && band-u64 pv 255 == argc then
+            let sp = shr-u64 pv 8
+            in if sp == sp-id then
+              cg-emit-expr cg (u32v-get rev-buf 0) False
+            else if argc == 1 then
+              let
+                va = cg-emit-expr cg (u32v-get rev-buf 0) False
+                v = ir-alloc-vreg cg.cg-ir
+                _ = ir-push cg.cg-ir (if sp == sp-not then iop-not else iop-bnot) v va 0 0
+              in v
+            else
+              let
+                vl = cg-emit-expr cg (u32v-get rev-buf 1) False
+                vr = cg-emit-expr cg (u32v-get rev-buf 0) False
+                v = ir-alloc-vreg cg.cg-ir
+                _ = ir-push cg.cg-ir iop-binop v vl vr sp
+              in v
+          else if rtv >= 0 && band-u64 rtv 255 == argc then
+            let
+              vbuf = buf-new 32
+              _ = eval-args-to-vregs cg rev-buf vbuf 0 argc
+              _ = emit-ir-args cg vbuf 0 0 argc
+              v = ir-alloc-vreg cg.cg-ir
+              _ = ir-push cg.cg-ir iop-call-rt v (shr-u64 rtv 8) argc 0
+              _ = buf-free vbuf
+            in v
+          else if extv >= 0 then
+            let
+              vbuf = buf-new 32
+              reg-argc = sh-min argc 8
+              _ = eval-args-to-vregs cg rev-buf vbuf 0 reg-argc
+              _ = emit-ir-args cg vbuf 0 0 reg-argc
+              v = ir-alloc-vreg cg.cg-ir
+              _ = ir-push cg.cg-ir iop-call-ext v (shr-u64 extv 8) reg-argc 0
+              _ = buf-free vbuf
+            in v
+          else
+            let
+              cur-def = u64v-get cg.cg-meta 2
+              cur-arity = u64v-get cg.cg-meta 3
+              vbuf = buf-new 32
+              _ = eval-args-to-vregs cg rev-buf vbuf 0 argc
+              out-v = if in-tail && did == cur-def && argc == cur-arity && argc > 0 then
+                -- Parallel-move safe self-TCO jump to `iop-label 0`!
+                let
+                  tbuf = buf-new 32
+                  _ = copy-tco-to-temps cg vbuf tbuf 0 argc
+                  _ = copy-temps-to-params cg tbuf 0 argc
+                  _ = buf-free tbuf
+                  _ = ir-push cg.cg-ir iop-br 0 0 0 0
+                in ir-no-vreg
+              else
+                let
+                  reg-argc = sh-min argc 8
+                  _ = emit-ir-args cg vbuf 0 0 reg-argc
+                  v = ir-alloc-vreg cg.cg-ir
+                  _ = ir-push cg.cg-ir iop-call-def v did reg-argc 0
+                in v
+              _ = buf-free vbuf
+            in out-v
+        else
+          -- Indirect closure call: `x0 = clos`, `x1.. = args`, `blr [clos + 0]`!
+          let
+            vclos = cg-emit-expr cg head False
+            max-a = sh-min argc 7
+            vbuf = buf-new 32
+            _ = eval-args-to-vregs cg rev-buf vbuf 0 max-a
+            vfn = ir-alloc-vreg cg.cg-ir
+            _ = ir-push cg.cg-ir iop-load-field vfn vclos 0 0
+            _ = ir-push cg.cg-ir iop-arg 0 vclos 0 0
+            _ = emit-ir-args cg vbuf 1 0 max-a
+            v = ir-alloc-vreg cg.cg-ir
+            _ = ir-push cg.cg-ir iop-call-ind v vfn (1 + max-a) 0
+            _ = buf-free vbuf
+          in v
+        _ = buf-free rev-buf
+      in res
+    else if tag == n-perform then
+      -- Lexical evidence-passing algebraic effect invocation `perform op arg`
+      let
+        oh-op = u64v-get cg.cg-ts.ts-hash tok
+        varg = cg-emit-expr cg a False
+        hclos = cg-loc-find cg oh-op
+      in if hclos >= 0 then
+        let
+          vfn = ir-alloc-vreg cg.cg-ir
+          _ = ir-push cg.cg-ir iop-load-field vfn hclos 0 0
+          _ = ir-push cg.cg-ir iop-arg 0 hclos 0 0
+          _ = ir-push cg.cg-ir iop-arg 1 varg 0 0
+          v = ir-alloc-vreg cg.cg-ir
+          _ = ir-push cg.cg-ir iop-call-ind v vfn 2 0
+        in v
+      else varg
+    else if tag == n-handle then
+      -- Lexical tail-resumptive effect handler `handle body with op p -> rhs`
+      let
+        mark = cg-loc-len cg
+        body-node = u32v-get cg.cg-as.as-extra a
+        nclauses = shr-u64 (b - 1) 1
+        _ = emit-handle-clauses cg a 0 nclauses
+        res = cg-emit-expr cg body-node in-tail
+        _ = cg-loc-trunc cg mark
+      in res
+    else cg-emit-const cg 0
+
+emit-handle-clauses : CgState -> Int -> Int -> Int -> Int
+emit-handle-clauses cg es k nclauses =
+  if k >= nclauses then 0
+  else
+    let
+      pat = u32v-get cg.cg-as.as-extra (es + 1 + shl-u64 k 1)
+      rhs = u32v-get cg.cg-as.as-extra (es + 2 + shl-u64 k 1)
+      ptg = buf-get-u8 cg.cg-as.as-tag pat
+      _ = if ptg == p-con || ptg == p-var then
+        let
+          otok = u32v-get cg.cg-as.as-tok pat
+          op-h = u64v-get cg.cg-ts.ts-hash otok
+          pa = u32v-get cg.cg-as.as-a pat
+          pb = u32v-get cg.cg-as.as-b pat
+          arg-pat = if ptg == p-con && pb > 0 then u32v-get cg.cg-as.as-extra pa
+                    else if ptg == p-var && otok + 1 < tok-count cg.cg-ts && buf-get-u8 cg.cg-ts.ts-kind (otok + 1) == tk-word then
+                      ast-push cg.cg-as p-var 0 0 (otok + 1)
+                    else ast-push cg.cg-as p-wild 0 0 0
+          lam = ast-push cg.cg-as n-lam arg-pat rhs 0
+          vclos = cg-emit-expr cg lam False
+        in cg-loc-push cg op-h vclos
+      else 0
+    in emit-handle-clauses cg es (k + 1) nclauses
+
+-- ── Function & Lifted-Lambda Compilation via `IrBuf` + `RAGreedy` ───────────
+
+emit-entry-params : CgState -> Int -> Int -> Int
+emit-entry-params cg k arity =
+  if k >= arity then 0
+  else
+    let
+      pv = ir-alloc-vreg cg.cg-ir
+      _ = ir-push cg.cg-ir iop-param pv k 0 0
+      _ = u32v-push cg.cg-param-v pv
+    in emit-entry-params cg (k + 1) arity
+
+bind-entry-pats : CgState -> Int -> Int -> Int -> Int
+bind-entry-pats cg es k arity =
+  if k >= arity then 0
+  else
+    let
+      pat = u32v-get cg.cg-as.as-extra (es + k)
+      pv = u32v-get cg.cg-param-v k
+      _ = bind-pat-at cg pat pv
+    in bind-entry-pats cg es (k + 1) arity
+
+compile-one-fn : CgState -> Int -> Int -> Int -> Int -> Int
+compile-one-fn cg did param-es arity body =
+  let
+    isa = u64v-get cg.cg-meta 4
+    start-off = if isa == 0 then cg-align16 cg else x64-align16 cg.cg-words
+    _ = u32v-set cg.cg-fn-off did start-off
+    _ = cg-loc-trunc cg 0
+    _ = ir-buf-reset cg.cg-ir
+    _ = buf-set-len cg.cg-param-v 0
+    _ = u64v-set cg.cg-meta 2 did
+    _ = u64v-set cg.cg-meta 3 arity
+    _ = u64v-set cg.cg-ir.ib-meta 2 arity
+    -- Reserve label 0 for self-TCO loop header AFTER parameter capture!
+    _ = ir-alloc-label cg.cg-ir
+    _ = emit-entry-params cg 0 (sh-min arity 8)
+    _ = ir-push cg.cg-ir iop-label 0 0 0 0
+    _ = bind-entry-pats cg param-es 0 (sh-min arity 8)
+    rv = cg-emit-expr cg body True
+    _ = ir-push cg.cg-ir iop-ret 0 rv 0 0
+    _ = run-ir-opt-fn cg.cg-ir
+  in if isa == 0 then
+    ra-compile-fn-to-arm64 cg.cg-ir cg.cg-ra cg.cg-words cg.cg-rel-w cg.cg-rel-t cg.cg-rel-k
+  else
+    ra-compile-fn-to-x86_64 cg.cg-ir cg.cg-ra cg.cg-words cg.cg-rel-w cg.cg-rel-t cg.cg-rel-k
+
+compile-decls-loop : CgState -> Int -> Int -> Int -> Int
+compile-decls-loop cg i n cur-did =
+  if i >= n then 0
+  else
+    let dk = buf-get-u8 cg.cg-as.as-dkind i
+    in if dk == dk-val-def then
+      let
+        es = u32v-get cg.cg-as.as-droot i
+        arity = u32v-get cg.cg-as.as-darity i
+        body = u32v-get cg.cg-as.as-dbody i
+        _ = compile-one-fn cg cur-did es arity body
+      in compile-decls-loop cg (i + 1) n (cur-did + 1)
+    else
+      compile-decls-loop cg (i + 1) n cur-did
+
+load-lam-captures : CgState -> Int -> Int -> Int -> Int -> Int
+load-lam-captures cg env-v cap-start k ncaps =
+  if k >= ncaps then 0
+  else
+    let
+      h = u64v-get cg.cg-lam-cap-h (cap-start + k)
+      cv = ir-alloc-vreg cg.cg-ir
+      _ = ir-push cg.cg-ir iop-load-field cv env-v (2 + k) 0
+      _ = cg-loc-push cg h cv
+    in load-lam-captures cg env-v cap-start (k + 1) ncaps
+
+compile-lifted-lambdas : CgState -> Int -> Int
+compile-lifted-lambdas cg i =
+  if i >= u32v-len cg.cg-lam-node then 0
+  else
+    let
+      lnode = u32v-get cg.cg-lam-node i
+      did = u32v-get cg.cg-lam-def i
+      cap-s = u32v-get cg.cg-lam-cap-s i
+      cap-n = u32v-get cg.cg-lam-cap-n i
+      pat = u32v-get cg.cg-as.as-a lnode
+      body = u32v-get cg.cg-as.as-b lnode
+      isa = u64v-get cg.cg-meta 4
+      start-off = if isa == 0 then cg-align16 cg else x64-align16 cg.cg-words
+      _ = u32v-set cg.cg-fn-off did start-off
+      _ = cg-loc-trunc cg 0
+      _ = ir-buf-reset cg.cg-ir
+      _ = u64v-set cg.cg-meta 2 did
+      _ = u64v-set cg.cg-meta 3 2
+      _ = u64v-set cg.cg-ir.ib-meta 2 2
+      _ = ir-alloc-label cg.cg-ir
+      env-v = ir-alloc-vreg cg.cg-ir
+      arg-v = ir-alloc-vreg cg.cg-ir
+      _ = ir-push cg.cg-ir iop-param env-v 0 0 0
+      _ = ir-push cg.cg-ir iop-param arg-v 1 0 0
+      _ = load-lam-captures cg env-v cap-s 0 cap-n
+      _ = bind-pat-at cg pat arg-v
+      rv = cg-emit-expr cg body False
+      _ = ir-push cg.cg-ir iop-ret 0 rv 0 0
+      _ = if isa == 0 then
+        ra-compile-fn-to-arm64 cg.cg-ir cg.cg-ra cg.cg-words cg.cg-rel-w cg.cg-rel-t cg.cg-rel-k
+      else
+        ra-compile-fn-to-x86_64 cg.cg-ir cg.cg-ra cg.cg-words cg.cg-rel-w cg.cg-rel-t cg.cg-rel-k
+    in compile-lifted-lambdas cg (i + 1)
+
+-- Patch intra-module `rl-bl26-def` and near `rl-fn-adrp-add` relocations!
+patch-user-bl : CgState -> Int -> Int -> Int
+patch-user-bl cg i n =
+  if i >= n then 0
+  else
+    let
+      isa = u64v-get cg.cg-meta 4
+      k = buf-get-u8 cg.cg-rel-k i
+      w = u32v-get cg.cg-rel-w i
+      t = u32v-get cg.cg-rel-t i
+      _ = if k /= rl-bl26-def && k /= rl-fn-adrp-add then 0
+      else if t < 0 || t >= u32v-len cg.cg-fn-off then u64v-set cg.cg-meta 0 1
+      else if isa == 0 then
+        if k == rl-bl26-def then
+          let tgt-w = u32v-get cg.cg-fn-off t
+          in u32v-set cg.cg-words w (a64-bl (tgt-w - w))
+        else
+          let
+            tgt-w = u32v-get cg.cg-fn-off t
+            delta-bytes = shl-u64 (tgt-w - (w + 1)) 2
+            rd = band-u64 (u32v-get cg.cg-words (w + 1)) 31
+          in u32v-set cg.cg-words (w + 1) (a64-adr rd delta-bytes)
+      else
+        let tgt-b = u32v-get cg.cg-fn-off t
+        in x64-patch-rel32 cg.cg-words w tgt-b
+    in patch-user-bl cg (i + 1) n
+
+-- ── Multi-Core `par-for` Parallel Function Codegen & Deterministic Merge ────
+
+collect-def-decls : AstSlab -> Int -> Int -> Int -> Int
+collect-def-decls aslab out i n =
+  if i >= n then 0
+  else
+    let
+      _ = if buf-get-u8 aslab.as-dkind i == dk-val-def then u32v-push out i else 0
+    in collect-def-decls aslab out (i + 1) n
+
+compile-fn-range : CgState -> Int -> Int -> Int -> Int
+compile-fn-range cg did did-end def-decls =
+  if did >= did-end then 0
+  else
+    let
+      i = u32v-get def-decls did
+      es = u32v-get cg.cg-as.as-droot i
+      arity = u32v-get cg.cg-as.as-darity i
+      body = u32v-get cg.cg-as.as-dbody i
+      _ = compile-one-fn cg did es arity body
+    in compile-fn-range cg (did + 1) did-end def-decls
+
+data ParCgCtx = {
+  pcg-base: CgState,
+  pcg-def-decls: Int,
+  pcg-ntop: Int,
+  pcg-workers: Int, -- U64Vec[nw] of worker CgState pointers
+}
+
+par-cg-worker : ParTask -> Int
+par-cg-worker task =
+  let
+    ctx = task.pt-ctx
+    tid = task.pt-tid
+    nt = task.pt-n
+    base = ctx.pcg-base
+    ntop = ctx.pcg-ntop
+    d0 = (tid * ntop) / nt
+    d1 = ((tid + 1) * ntop) / nt
+    w-fn-off = buf-resize-zero (buf-new (shl-u64 (ntop + 16) 2)) (shl-u64 ntop 2)
+    isa = u64v-get base.cg-meta 4
+    mstate = buf-resize-zero (buf-new 64) 64
+    _ = u64v-set mstate 4 isa
+    _ = u64v-set mstate 5 (sh-hash-str "True")
+    _ = u64v-set mstate 6 (sh-hash-str "False")
+    _ = u64v-set mstate 7 ntop
+    wcg = CgState base.cg-ts base.cg-as base.cg-oh
+            base.cg-fn-map base.cg-fn-arity w-fn-off
+            base.cg-ctor-tag base.cg-ctor-arity
+            base.cg-rt-map base.cg-prim-map base.cg-ext-map base.cg-ext-syms
+            (buf-new 32768) (buf-new 4096) (buf-new 4096) (buf-new 1024)
+            (buf-new 2048) (buf-new 1024) (buf-new 512) mstate
+            (buf-new 64) (buf-new 64) (buf-new 64) (buf-new 64) (buf-new 256)
+            (ir-buf-new 2048) (ra-state-new 1024) (buf-new 64)
+    _ = compile-fn-range wcg d0 d1 ctx.pcg-def-decls
+    _ = compile-lifted-lambdas wcg 0
+    _ = if isa == 0 then cg-align16 wcg else x64-align16 wcg.cg-words
+    _ = pad-rodata-word wcg.cg-rodata
+    _ = u64v-set ctx.pcg-workers tid wcg
+  in 0
+
+merge-cg-fn-offs : Int -> Int -> Int -> Int -> Int -> Int
+merge-cg-fn-offs dst src did did-end wbase =
+  if did >= did-end then 0
+  else
+    let _ = u32v-set dst did (u32v-get src did + wbase)
+    in merge-cg-fn-offs dst src (did + 1) did-end wbase
+
+merge-cg-lam-offs : Int -> Int -> Int -> Int -> Int -> Int
+merge-cg-lam-offs dst src k nlam ntop wbase =
+  if k >= nlam then 0
+  else
+    let _ = u32v-push dst (u32v-get src (ntop + k) + wbase)
+    in merge-cg-lam-offs dst src (k + 1) nlam ntop wbase
+
+merge-cg-relocs : CgState -> CgState -> Int -> Int -> Int -> Int -> Int -> Int
+merge-cg-relocs dst src i n wbase robase lbase =
+  if i >= n then 0
+  else
+    let
+      k = buf-get-u8 src.cg-rel-k i
+      w = u32v-get src.cg-rel-w i + wbase
+      t = u32v-get src.cg-rel-t i
+      ntop = u64v-get dst.cg-meta 7
+      nt = if k == rl-rodata-adrp-add then t + robase
+        else if (k == rl-bl26-def || k == rl-fn-adrp-add) && t /= 0xffffffff && t >= ntop then lbase + (t - ntop)
+        else t
+      _ = u32v-push dst.cg-rel-w w
+      _ = u32v-push dst.cg-rel-t nt
+      _ = buf-push-u8 dst.cg-rel-k k
+    in merge-cg-relocs dst src (i + 1) n wbase robase lbase
+
+merge-par-cg-loop : CgState -> Int -> Int -> Int -> Int -> Int
+merge-par-cg-loop dst workers tid nw ntop =
+  if tid >= nw then 0
+  else
+    let
+      wcg = u64v-get workers tid
+      _ = if u64v-get wcg.cg-meta 1 /= 0 then u64v-set dst.cg-meta 1 1 else 0
+      d0 = (tid * ntop) / nw
+      d1 = ((tid + 1) * ntop) / nw
+      isa = u64v-get dst.cg-meta 4
+      wbase = if isa == 0 then u32v-len dst.cg-words else buf-len dst.cg-words
+      robase = buf-len dst.cg-rodata
+      lbase = u32v-len dst.cg-fn-off
+      nlam = u32v-len wcg.cg-lam-node
+      _ = buf-push-buf dst.cg-words wcg.cg-words 0 (buf-len wcg.cg-words)
+      _ = buf-push-buf dst.cg-rodata wcg.cg-rodata 0 (buf-len wcg.cg-rodata)
+      _ = merge-cg-fn-offs dst.cg-fn-off wcg.cg-fn-off d0 d1 wbase
+      _ = merge-cg-lam-offs dst.cg-fn-off wcg.cg-fn-off 0 nlam ntop wbase
+      _ = merge-cg-relocs dst wcg 0 (u32v-len wcg.cg-rel-w) wbase robase lbase
+      _ = buf-free wcg.cg-words
+      _ = buf-free wcg.cg-rel-w
+      _ = buf-free wcg.cg-rel-t
+      _ = buf-free wcg.cg-rel-k
+      _ = buf-free wcg.cg-rodata
+      _ = buf-free wcg.cg-fn-off
+      _ = buf-free wcg.cg-meta
+    in merge-par-cg-loop dst workers (tid + 1) nw ntop
+
+compile-ast-for-target : TokSlab -> AstSlab -> OpHashes -> Int -> CpkLoaded -> CgState
+compile-ast-for-target ts aslab oh isa cpk =
+  let
+    ndecls = buf-len aslab.as-dkind
+    fn-map = fm-new (sh-max ndecls 256)
+    ctor-tag = cpk.cpkl-ctor-tags
+    ctor-arity = fm-new 256
+    rt-map = fm-new 128
+    prim-map = fm-new 128
+    ext-map = fm-new 64
+    ext-syms = buf-new 128
+    _ = init-rt-map rt-map
+    _ = init-prim-map prim-map
+    mstate = buf-resize-zero (buf-new 64) 64
+    _ = u64v-set mstate 4 isa
+    _ = u64v-set mstate 5 (sh-hash-str "True")
+    _ = u64v-set mstate 6 (sh-hash-str "False")
+    ir-b = ir-buf-new 2048
+    ra-s = ra-state-new 1024
+    cg = CgState ts aslab oh fn-map (buf-new 4096) (buf-new 4096)
+           ctor-tag ctor-arity rt-map prim-map ext-map ext-syms
+           (buf-new 131072) (buf-new 16384) (buf-new 16384) (buf-new 4096)
+           (buf-new 8192) (buf-new 1024) (buf-new 512) mstate
+           (buf-new 256) (buf-new 256) (buf-new 256) (buf-new 256) (buf-new 1024)
+           ir-b ra-s (buf-new 64)
+    _ = index-decls-loop cg 0 ndecls
+    ntop = u64v-get cg.cg-meta 7
+    _ = if ntop < 64 then
+      let
+        _ = compile-decls-loop cg 0 ndecls 0
+        _ = compile-lifted-lambdas cg 0
+      in 0
+    else
+      let
+        def-decls = buf-new (shl-u64 ntop 2)
+        _ = collect-def-decls aslab def-decls 0 ndecls
+        nw = sh-min (shr-u64 ntop 4) 8
+        workers = buf-resize-zero (buf-new (shl-u64 nw 3)) (shl-u64 nw 3)
+        ctx = ParCgCtx cg def-decls ntop workers
+        _ = par-for nw par-cg-worker ctx
+        _ = merge-par-cg-loop cg workers 0 nw ntop
+        _ = buf-free workers
+        _ = buf-free def-decls
+      in 0
+    _ = if isa == 0 then cg-align16 cg else x64-align16 cg.cg-words
+    _ = patch-user-bl cg 0 (u32v-len cg.cg-rel-w)
+  in cg
+
+compile-ast-to-arm64 : TokSlab -> AstSlab -> OpHashes -> CgState
+compile-ast-to-arm64 ts aslab oh = compile-ast-for-target ts aslab oh 0 (cpk-loaded-new 0)

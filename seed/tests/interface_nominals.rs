@@ -5,24 +5,7 @@ use cinch::interface::{Iface, ResolvedScheme};
 
 #[test]
 fn resolved_record_contracts_keep_defining_fields_and_erasure() {
-    let dir = common::project("record_nominals", &[("Records.cinch", r#"
-module Records where
-  export Packet, keep, secret-api
-
-  record Packet where
-    count :: Nat
-    erased witness :: count == count
-    marker :: Int
-
-  record Secret where
-    payload :: Int
-
-  keep :: Packet -> Packet
-  keep x = x
-
-  secret-api :: Secret -> Secret
-  secret-api x = x
-"#)]);
+    let dir = common::project("record_nominals", &[("Records.cinch", common::cinch_corpus::source("interface_nominals", "resolved_record_contracts_keep_defining_fields_and_erasure"))]);
     common::check(&dir, "Records.cinch").expect("check record fixture");
     let interface = common::project_interface(&dir, "Records.cinch", "Records");
     let packet = interface.exports.types.iter().find(|row| row.name == "Packet").unwrap();
@@ -33,10 +16,10 @@ module Records where
     assert_eq!(ctor.symbol, "Records.Packet");
     assert_eq!(ctor.erased, [false, true, false]);
     let resolved_ctor = ctor.resolved.as_ref().expect("checked record constructor");
-    assert!(resolved_ctor.scheme.contains("count :: Nat"), "{}", resolved_ctor.scheme);
+    assert!(resolved_ctor.scheme.contains(common::cinch_corpus::source("interface_nominals", "resolved_record_contracts_keep_defining_fields_and_erasure_2")), "{}", resolved_ctor.scheme);
     assert!(resolved_ctor.scheme.contains("count == count"), "{}", resolved_ctor.scheme);
     assert_eq!(resolved_ctor.nominals[0].identity, "Records.Packet");
-    for (name, owner) in [("keep", "Records.Packet"), ("secret-api", "Records.Secret")] {
+    for (name, owner) in [("keep", "Records.Packet"), ("secret-api", "Records.PrivateRecord")] {
         let value = interface.exports.values.iter().find(|row| row.name == name).unwrap();
         let resolved = value.resolved.as_ref().expect("checked record value scheme");
         assert_eq!(resolved.nominals.len(), 1);
@@ -44,17 +27,17 @@ module Records where
         assert_eq!(nominal.identity, owner);
         assert_eq!(nominal.constructors.as_deref(), Some([owner.to_owned()].as_slice()));
     }
-    assert!(interface.exports.types.iter().all(|row| row.identity != "Records.Secret"));
+    assert!(interface.exports.types.iter().all(|row| row.identity != "Records.PrivateRecord"));
     common::cleanup(&dir);
 }
 
 #[test]
 fn resolved_schemes_preserve_definition_sites_and_private_contracts() {
     let dir = common::project("interface_nominals", &[
-        ("A.cinch", "module A where\n  export Token, Mk, keep, secret-api, Box, Boxed\n  data Token where\n    Mk :: Token\n  data HiddenToken where\n    Hide :: Int -> HiddenToken\n  data Box a where\n    Boxed :: a -> Box a\n  keep :: Token -> Token\n  keep x = x\n  secret-api :: HiddenToken -> HiddenToken\n  secret-api x = x\n"),
-        ("B.cinch", "module B where\n  data Token where\n    Mk :: Token\n"),
-        ("Facade.cinch", "module Facade where\n  import A (Token as Label, Mk as Make, keep as use, secret-api as opaque-use, Box as Container, Boxed as Pack)\n  export Label, Make, use, opaque-use, Container, Pack\n"),
-        ("Main.cinch", "module Main where\n  import A\n  import B as Other\n  import Facade (use as call)\n  pair :: A.Token -> Other.Token -> (A.Token, Other.Token)\n  pair x y = (x, y)\n  main :: Int\n  main = 0\n"),
+        ("A.cinch", common::cinch_corpus::source("interface_nominals", "resolved_schemes_preserve_definition_sites_and_private_contracts")),
+        ("B.cinch", common::cinch_corpus::source("interface_nominals", "resolved_schemes_preserve_definition_sites_and_private_contracts_2")),
+        ("Facade.cinch", common::cinch_corpus::source("interface_nominals", "resolved_schemes_preserve_definition_sites_and_private_contracts_3")),
+        ("Main.cinch", common::cinch_corpus::source("interface_nominals", "resolved_schemes_preserve_definition_sites_and_private_contracts_4")),
     ]);
     common::check(&dir, "Main.cinch").expect("check nominal fixture");
     let read = |name: &str| common::project_interface(&dir, "Main.cinch", name);
@@ -76,7 +59,7 @@ fn resolved_schemes_preserve_definition_sites_and_private_contracts() {
     let pack = &container.ctors[0];
     assert_eq!(pack.symbol, "A.Boxed");
     let resolved = pack.resolved.as_ref().expect("resolved constructor");
-    assert!(resolved.scheme.contains("forall (a :: Type)."), "{}", resolved.scheme);
+    assert!(resolved.scheme.contains("forall (a: Type)."), "{}", resolved.scheme);
     assert!(resolved.scheme.contains("A.Box"));
     assert_eq!(resolved.nominals[0].constructors.as_deref(), Some(["A.Boxed".to_string()].as_slice()));
     let mut changed = facade.clone();

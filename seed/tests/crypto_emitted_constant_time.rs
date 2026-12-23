@@ -2,6 +2,7 @@
 //! These are narrow, unchanged production kernels, not replacement LLVM models.
 //! Passing says nothing about whole-CPU timing or the memory safety of callers.
 
+mod common;
 use cinch::core::{GlobalId, TargetProfile};
 use cinch::prim_verify::constant_time::{
     certify_checked, verify_checked_certificate, Abi, CheckedPolicy, InputPolicy,
@@ -10,16 +11,16 @@ use cinch::prim_verify::constant_time::{
 use cinch::source_carriers::CheckedSourceProgram;
 use std::collections::HashMap;
 
-const CHACHA: &str = include_str!("../prelude/Crypto/ChaCha20Poly1305.cinch");
-const ATOMIC: &str = include_str!("../prelude/Prim/Atomic.cinch");
-const TLS: &str = include_str!("../prelude/Net/Tls/Fast.cinch");
-const HEADER: &str = "module Main where\n  import Data.Machine\n  import Data.Wide\n";
+const CHACHA: &str = include_str!("../../packages/stdlib/crypto/chacha20-poly1305.cinch");
+const ATOMIC: &str = include_str!("../../packages/stdlib/prim/atomic.cinch");
+const TLS: &str = include_str!("../../packages/stdlib/net/tls/fast.cinch");
+fn header_src() -> &'static str { common::cinch_corpus::source("crypto_emitted_constant_time", "header") }
 
 // Keep the declaration bytes unchanged, including attributes, all primitive
 // variants, specs and equations. No source-to-LLVM replacement lives here.
 fn declaration(source: &str, name: &str, kind: &str) -> String {
     let lines: Vec<_> = source.lines().collect();
-    let prefix = if kind == "record " { format!("  record {name} where") }
+    let prefix = if kind == "record " { common::cinch_corpus::fill(&common::cinch_corpus::source("crypto_emitted_constant_time", "declaration"), &[("_n_name", &(name).to_string())]) }
         else { format!("  {kind}{name} ::") };
     let at = lines.iter().position(|line| line.starts_with(&prefix))
         .unwrap_or_else(|| panic!("missing actual declaration {name}"));
@@ -61,7 +62,7 @@ fn policy(checked: &CheckedSourceProgram, inputs: &[InputPolicy]) -> CheckedPoli
 }
 
 fn roots_source() -> String {
-    let mut source = HEADER.to_owned();
+    let mut source = header_src().to_owned();
     for name in ["clamp-r0", "clamp-r1", "poly-s1", "bump"] {
         source.push_str(&declaration(CHACHA, name, ""));
     }
@@ -79,14 +80,14 @@ fn unchanged_poly1305_chacha_and_simd_roots_have_replayable_emitted_closures() {
     for (name, arity) in [("clamp-r0", 1), ("clamp-r1", 1), ("poly-s1", 1),
         ("bump", 1), ("chacha-xor-v4", 2), ("chacha-rot-l1", 1),
         ("chacha-rot-l2", 1), ("chacha-rot-l3", 1)] {
-        let root = GlobalId(format!("Main.{name}"));
+        let root = GlobalId::from(format!("Main.{name}"));
         let schema = policy(&checked, &vec![InputPolicy::Secret; arity]);
         let receipt = certify_checked(&context, &root, &schema)
             .unwrap_or_else(|error| panic!("actual {name}: {error}"));
         verify_checked_certificate(&context, &root, &schema, &receipt).expect("independent replay");
-        assert_eq!(receipt.root, root.0);
+        assert_eq!(receipt.root, root.as_str());
         assert_eq!(receipt.root_abi.params.len(), arity);
-        assert!(receipt.llvm.derivations.iter().any(|facts| facts.context.function == root.0));
+        assert!(receipt.llvm.derivations.iter().any(|facts| facts.context.function == root.as_str()));
         assert!(receipt.llvm.derivations.iter().any(|facts| facts.secret_return));
         assert!(receipt.llvm.derivations.len() > 1, "actual wrapper/callee closure is covered");
     }
@@ -95,7 +96,7 @@ fn unchanged_poly1305_chacha_and_simd_roots_have_replayable_emitted_closures() {
 #[test]
 fn unchanged_actual_chacha_quarter_round_records_use_checked_register_abi() {
     let names = ["chacha-half-qr1", "chacha-half-qr2", "chacha-inv-half-qr1", "chacha-inv-half-qr2"];
-    let mut source = format!("{HEADER}{}", declaration(TLS, "ChaChaQR", "record "));
+    let mut source = format!("{HEADER}{}", declaration(TLS, "ChaChaQR", "record "), HEADER = header_src());
     for name in names { source.push_str(&declaration(TLS, name, "")); }
     let checked = checked(&source, &TargetProfile::native());
     let mut schema = policy(&checked, &[InputPolicy::Secret]);
@@ -117,7 +118,7 @@ fn unchanged_actual_chacha_quarter_round_records_use_checked_register_abi() {
         contract: IntrinsicContract::PublicMemoryTrace,
     });
     for name in names {
-        let root = GlobalId(format!("Main.{name}"));
+        let root = GlobalId::from(format!("Main.{name}"));
         let receipt = certify_checked(&checked.context(), &root, &schema)
             .unwrap_or_else(|error| panic!("actual RFC 8439 root {name}: {error}"));
         assert_eq!(receipt.root_abi.params, vec![Type::Struct(vec![Type::Int(64), Type::Int(64)])]);
@@ -128,10 +129,9 @@ fn unchanged_actual_chacha_quarter_round_records_use_checked_register_abi() {
 
 #[test]
 fn public_loop_with_secret_data_is_allowed_but_secret_loop_bound_is_not() {
-    let source = format!("{HEADER}{}\n  rounds :: U32 -> U128 -> U128\n  rounds n state = if eq-u32 n 0 then state else rounds (wrapping-sub-u32 n 1) (bump state)\n",
-        declaration(CHACHA, "bump", ""));
+    let source = common::cinch_corpus::fill(&common::cinch_corpus::source("crypto_emitted_constant_time", "public_loop_with_secret_data_is_allowed_but_secret_loop_bound_is_not"), &[("_n_HEADER", &(header_src()).to_string()), ("_p0", &(declaration(CHACHA, "bump", "")).to_string())]);
     let checked = checked(&source, &TargetProfile::native());
-    let root = GlobalId("Main.rounds".into());
+    let root = GlobalId::new("Main.rounds");
     let schema = policy(&checked, &[InputPolicy::Public, InputPolicy::Secret]);
     let receipt = certify_checked(&checked.context(), &root, &schema).expect("public loop trace");
     verify_checked_certificate(&checked.context(), &root, &schema, &receipt).unwrap();
@@ -148,8 +148,8 @@ fn actual_crypto_source_branch_address_and_unknown_callee_mutants_are_rejected()
     let expression = "bit-and-u64 (wrapping-u128-to-u64 rk) 1152921487695413247";
     assert!(original.contains(expression));
     let branch = original.replace(expression, &format!("if eq-u128 rk 0 then 0 else {expression}"));
-    let branch_checked = checked(&format!("{HEADER}{branch}"), &TargetProfile::native());
-    let root = GlobalId("Main.clamp-r0".into());
+    let branch_checked = checked(&format!("{HEADER}{branch}", HEADER = header_src()), &TargetProfile::native());
+    let root = GlobalId::new("Main.clamp-r0");
     let schema = policy(&branch_checked, &[InputPolicy::Secret]);
     let error = certify_checked(&branch_checked.context(), &root, &schema).unwrap_err();
     assert!(error.contains("secret-dependent branch"), "{error}");
@@ -157,17 +157,17 @@ fn actual_crypto_source_branch_address_and_unknown_callee_mutants_are_rejected()
     // An unchanged real raw-load body makes the mutant's address dependency
     // observable in production LLVM. Unsafe is not a trusted CT summary: the
     // full emitted primitive body is traversed and rejected independently.
-    let address = original.replace("U128 -> U64", "U128 ->{MVar} U64")
+    let address = original.replace("U128 -> U64", "U128 -> [MVar] U64")
         .replace(expression, "raw-load-u64 (wrapping-u64-to-i64 (wrapping-u128-to-u64 rk))");
     let address_checked = checked(&format!("{HEADER}{}{address}",
-        declaration(ATOMIC, "raw-load-u64", "prim ")), &TargetProfile::native());
+        declaration(ATOMIC, "raw-load-u64", "prim "), HEADER = header_src()), &TargetProfile::native());
     let schema = policy(&address_checked, &[InputPolicy::Secret]);
     let error = certify_checked(&address_checked.context(), &root, &schema).unwrap_err();
     assert!(error.contains("secret-dependent load address"), "{error}");
 
-    let unknown = original.replace("U128 -> U64", "U128 ->{Foreign Ct, IO, Diverge} U64")
+    let unknown = original.replace("U128 -> U64", "U128 -> [Foreign Ct, IO, Diverge] U64")
         .replace(expression, "unavailable (wrapping-u128-to-u64 rk)");
-    let unknown_checked = checked(&format!("{HEADER}  foreign import ccall \"ct_unavailable\" unavailable :: U64 ->{{Foreign Ct, IO, Diverge}} U64\n{unknown}"),
+    let unknown_checked = checked(&format!("{HEADER}  foreign import ccall \"ct_unavailable\" unavailable: U64 -> [Foreign Ct, IO, Diverge] U64\n{unknown}", HEADER = header_src()),
         &TargetProfile::native());
     let schema = policy(&unknown_checked, &[InputPolicy::Secret]);
     let error = certify_checked(&unknown_checked.context(), &root, &schema).unwrap_err();
@@ -176,10 +176,10 @@ fn actual_crypto_source_branch_address_and_unknown_callee_mutants_are_rejected()
 
 #[test]
 fn checked_receipt_rejects_stale_body_policy_target_abi_and_dependency_facts() {
-    let source = format!("{HEADER}{}", declaration(CHACHA, "clamp-r0", ""));
+    let source = format!("{HEADER}{}", declaration(CHACHA, "clamp-r0", ""), HEADER = header_src());
     let profile = TargetProfile::native();
     let original = checked(&source, &profile);
-    let root = GlobalId("Main.clamp-r0".into());
+    let root = GlobalId::new("Main.clamp-r0");
     let schema = policy(&original, &[InputPolicy::Secret]);
     let receipt = certify_checked(&original.context(), &root, &schema).expect("original emitted body");
     let changed = checked(&source.replace("1152921487695413247", "1152921487695413246"), &profile);
@@ -222,9 +222,9 @@ fn checked_receipt_rejects_stale_body_policy_target_abi_and_dependency_facts() {
 
 #[test]
 fn actual_intrinsic_requires_exact_explicit_abi_contract() {
-    let source = format!("{HEADER}  rotate :: U128 -> U128\n  rotate x = rotate-left-u128 x 7\n");
+    let source = format!("{HEADER}  rotate :: U128 -> U128\n  rotate x = rotate-left-u128 x 7\n", HEADER = header_src());
     let checked = checked(&source, &TargetProfile::native());
-    let root = GlobalId("Main.rotate".into());
+    let root = GlobalId::new("Main.rotate");
     let mut schema = policy(&checked, &[InputPolicy::Secret]);
     let error = certify_checked(&checked.context(), &root, &schema).unwrap_err();
     assert!(error.contains("no explicit intrinsic assumption"), "{error}");

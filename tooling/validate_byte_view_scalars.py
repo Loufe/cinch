@@ -61,7 +61,7 @@ def consumer(checks: list[str], width: int) -> str:
         text += f'\n  -- | Observe independent relative scalar group {i}.\n  group{i} :: Unit -> Bool\n  group{i} unit = all [\n'
         text += ',\n'.join(f'    ({value})' for value in checks[first:first + width]) + '\n    ]\n'
         dispatch = f'if index == "{i}" then group{i} () else ' + dispatch
-    return text + '\n  -- | Select one bounded complete scalar group.\n  selected :: String -> Bool\n  selected index = ' + dispatch + '\n  -- | Observe the selected independent output and owner group.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons index Nil) -> if selected index then 0 else 1\n    other -> 2\n'
+    return text + '\n  -- | Select one bounded complete scalar group.\n  selected :: String -> Bool\n  selected index = ' + dispatch + '\n  -- | Observe the selected independent output and owner group.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process/args () of\n    Ok (Cons index Nil) -> if selected index then 0 else 1\n    other -> 2\n'
 
 
 def main() -> None:
@@ -82,7 +82,7 @@ def main() -> None:
     rows = fixture['rows'][:args.limit]
     if not args.skip_crosscheck:
         crosscheck(rows)
-    report = {'frontend_sha256': digest(args.compiler), 'source_sha256': digest(ROOT / 'seed/prelude/Data/Bytes/View.cinch'),
+    report = {'frontend_sha256': digest(args.compiler), 'source_sha256': digest(ROOT / 'packages/stdlib/data/bytes/view.cinch'),
               'fixture_sha256': digest(FIXTURE), 'independent_rows': len(rows), 'source_distributed_only': True,
               'opt_level': args.opt_level, 'compiler_stack_bytes': 67108864, 'program_stack_bytes': 8388608,
               'runtime_sha256': digest(args.runtime_archive) if args.runtime_archive else None, 'results': []}

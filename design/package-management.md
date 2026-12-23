@@ -20,7 +20,7 @@ artifact_id      sha256("artifact" | package_id | compiler | profile | adapters 
                         policy | module -> iface_digest | body digests)
 ```
 
-Because the manifest is excluded from the file list before hashing, `package_id` has no self-reference and is self-authenticating regardless of mirror or host.
+Parsed TOML manifests (`package.toml`) are projected to canonical JSON (sorted keys, compact JSON, with table-form `[dependencies]` normalized into a `name`-sorted array) before computing `package_id` and before sending `registry/` HTTP payloads. Because `package.toml` is excluded from the source file list before hashing, `package_id` has no self-reference and is self-authenticating regardless of mirror or host.
 
 ### Checked compatibility
 Version strings order candidates and express author intent, but **compatibility is checked on interfaces**:
@@ -32,18 +32,19 @@ Version strings order candidates and express author intent, but **compatibility 
 
 ## 2. Manifests, resolution, and lockfiles
 
+- **Manifests and workspaces:** single packages declare `package.toml`; multi-package workspaces declare `packages.toml` (listing member directories via `[workspace] members` or top-level `members`, or defining inline `[[packages]]` entries). The lockfile `.cinchlock` remains canonical JSON.
 - **Sources:** `cinch pkg add` and `cinch pkg install` resolve registry releases, local `path` dependencies, and `git` dependencies into a single dependency closure.
 - **One version per package name:** modules share a global namespace across a build closure, so diamond dependencies must resolve to a single compatible release per package name (via fixed-point range intersection; irreconcilable constraints are refused).
-- **Vendoring and prebuilt objects:** `cinch pkg install` vendors sources under `vendor/`, compiles `package.o`, `package.abi.json`, and `build/package.cinchif` (usable via `--package-object`), and pins SHA-256 `package_id` digests in `.cinchlock` (`--locked` refuses drift). Git checkouts cache under `$CINCH_STORE/git-packages/`.
+- **Vendoring and prebuilt objects:** `cinch pkg install` vendors sources under `vendor/` (writing `package.toml` alongside the package sources), compiles `package.o`, `package.abi.json`, and `build/package.cinchif` (usable via `--package-object`), and pins SHA-256 `package_id` digests in `.cinchlock` (`--locked` refuses drift). Git checkouts cache under `$CINCH_STORE/git-packages/`.
 
 ---
 
-## 3. Embedded core vs standard library packages
+## 3. Standard library package
 
-The compiler currently embeds `cinch-base` (`seed/prelude/cinch-base.cinchpkg`, 70 embedded modules out of 331 total prelude/stdlib modules in `seed/prelude/`).
+The standard library ships as a regular `package.toml` package (`cinch/stdlib` in `packages/stdlib/package.toml`, with `prelude.cinch` marked `facade = true`). There is no separate embedded manifest or `embedded` flag; the compiler loads the prelude facade and its transitive `import` closure on demand from `packages/stdlib/package.toml` and derives module check order automatically from `import` declarations.
 
 The target modular split separates:
-1. **Minimal embedded core:** the small set of compiler-known primitive types, classes, and kernel effects required to bootstrap any program (`Data.Core`, `Data.Nat`, `Data.Int`, `Data.Bool`, `Data.String`, `Data.Bytes`, `Effect.Io`, etc.).
+1. **Minimal core prelude:** the small set of compiler-known primitive types, classes, and kernel effects required to bootstrap any program (`Data.Core`, `Data.Nat`, `Data.Int`, `Data.Bool`, `Data.String`, `Data.Bytes`, `Effect.Io`, etc.).
 2. **Official packages:** standard-library domains (crypto, HTTP/TLS, image codecs, formats, datetime, mutable containers) packaged as versioned releases under the official namespace with checked compatibility, reproducible builds, and documented trust/unsafe boundaries.
 
 ---
@@ -59,4 +60,4 @@ The prototype registry (`registry/server.mjs`, Node 24 with built-in SQLite and 
 ### Remaining package-ecosystem work
 - Production registry infrastructure (OIDC/SSO, object storage, per-namespace signed private indexes, VSA issuance, anti-rollback snapshots).
 - Automated `compat(old, new)` verification during publish and upgrade.
-- Migrating non-core `seed/prelude/` modules into separately versioned official packages.
+- Migrating non-core `packages/stdlib/` modules into separately versioned official packages.

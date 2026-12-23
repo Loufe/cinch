@@ -1,0 +1,193 @@
+-- Meta.Derive: the queries a deriver asks of the reflection tables
+-- (design/relational-metaprogramming-proposal.md sections 2.6 and 6.3).
+--
+-- A deriver reads the fields and constructors of the type it derives for,
+-- skips a type that already has a hand-written instance, and takes the
+-- minimal instance context the compiler computed:
+--
+--   import meta/derive (derived-constraints, source-instance, fields-of, ctors-of)
+--
+--   meta rule derive-to-json = do
+--     req <- package/compiler/DeriveRequest
+--     guard (none? (source-instance req.signature req.target))
+--     fields <- sort-by (.index) (fields-of package req.target)
+--     ctx <- derived-constraints req.signature req.target
+--     ...
+--
+-- Every function here is an ordinary query function: a rule that calls
+-- one plans its body in place, so its reads join the rule's own. A
+-- function taking a `Scope` reads its table at the scope its caller names
+-- (`local`, `package` or `world`); the caller passes one of those values
+-- and the rule plans the matching arm.
+
+import data/list as list
+import data/string as string
+import data/char
+import data/core
+import data/list hiding (Nil, Cons, List)
+import data/string hiding (sb-is-empty, length, concat)
+import data/symbol
+import data/reflect hiding (List, module-path-name)
+import relation/eq ((==))
+import meta/compiler (Scope, Local, Package, World, diag)
+
+export DerivedConstraint (..)
+export fields-of, ctors-of, source-instance, has-instance, derived-constraints
+export derived-instance-name, unqualified-type-text, erased-fields, erased-field-error
+
+
+-- One constraint of a derived instance's context: the signature, and
+-- either a parameter of the derived type (its name and position, with no
+-- subject) or a field type the parameters occur in that the instance
+-- constrains whole (its `subject`: `Col ctx Required I32`, a type family
+-- application), with the constraint as written (`ToJson a`,
+-- `Eq (Col ctx Required I32)`).
+data DerivedConstraint = {
+  signature: Symbol,
+  param: String,
+  param_index: Nat,
+  constraint: String,
+  subject: Option TypeExpr,
+}
+
+
+-- The fields of the type `owner`, one row per field of each constructor.
+meta fields-of: Scope -> Symbol -> Query MetaFields
+meta fields-of scope owner = case scope of
+  Local -> local/meta/fields { owner = owner }
+  Package -> package/meta/fields { owner = owner }
+  World -> world/meta/fields { owner = owner }
+
+-- The constructors of the type `owner`.
+meta ctors-of: Scope -> Symbol -> Query MetaCtors
+meta ctors-of scope owner = case scope of
+  Local -> local/meta/ctors { owner = owner }
+  Package -> package/meta/ctors { owner = owner }
+  World -> world/meta/ctors { owner = owner }
+
+-- The hand-written instances of `signature` for the type `ty`. The source
+-- instances are fixed before any rule runs, so a deriver can test
+-- `none? (source-instance sig ty)` and still emit the instance it derives
+-- without reading its own output.
+meta source-instance: Symbol -> Symbol -> Query MetaSourceInstances
+meta source-instance sig ty = meta/source-instances { signature = sig, head_ctor = ty }
+
+-- Whether `ty` has an instance of `signature`, written or derived.
+meta has-instance: Scope -> Symbol -> Symbol -> Bool
+meta has-instance scope sig ty = case scope of
+  Local -> any? (local/meta/instances { signature = sig, head_ctor = ty })
+  Package -> any? (package/meta/instances { signature = sig, head_ctor = ty })
+  World -> any? (world/meta/instances { signature = sig, head_ctor = ty })
+
+-- The context of the instance of `signature` derived for `ty`: one
+-- constraint per type parameter the instance needs, in parameter order,
+-- and none for a parameter only a phantom position or an unconstrained
+-- instance mentions; then one per field type constrained whole (a type
+-- family application over the parameters, whose instance depends on
+-- what it reduces to), in text order. It reads the converged
+-- `meta/ParamNeeds` lattice and `meta/ContextNeeds`, so the context is the
+-- least one every field's instance allows.
+meta derived-constraints: Symbol -> Symbol -> Query (list/List DerivedConstraint)
+meta derived-constraints sig ty = do
+  needed <- sort-by (.param_index) (do
+    t <- meta/types { symbol = ty }
+    need <- meta/ParamNeeds { signature = sig, type_name = t.symbol }
+    guard need.needed
+    pure (derived-constraint sig t.params need.param_index))
+  whole <- sort-by (.constraint) (do
+    n <- meta/ContextNeeds { signature = sig, type_name = ty }
+    pure (subject-constraint sig n.subject))
+  pure (append needed whole)
+
+derived-constraint: Symbol -> list/List String -> Nat -> DerivedConstraint
+derived-constraint sig params index = DerivedConstraint {
+  signature = sig,
+  param = param-name params index,
+  param_index = index,
+  constraint = string/concat (symbol-member (symbol-name sig)) (string/concat " " (param-name params index)),
+  subject = None,
+}
+
+subject-constraint: Symbol -> TypeExpr -> DerivedConstraint
+subject-constraint sig subject = DerivedConstraint {
+  signature = sig,
+  param = "",
+  param_index = 0,
+  constraint = concat-all [symbol-member (symbol-name sig), " (", unqualified-type-text subject, ")"],
+  subject = Some subject,
+}
+
+-- The name of type parameter `index`, or `a<index>` past the end.
+param-name: list/List String -> Nat -> String
+param-name params index = case nth index params of
+  Some name -> name
+  None -> string/concat "a" (from-nat index)
+
+-- The member name of a qualified symbol: `text/json/ToJson` is `ToJson`.
+symbol-member: String -> String
+symbol-member s = pack (after-slash (reverse (unpack s)) list/Nil)
+
+-- The characters after the last `/`, read from the reversed text `cs`
+-- onto `out`, which puts them back in order.
+after-slash: list/List Char -> list/List Char -> list/List Char
+after-slash cs out = case cs of
+  list/Nil -> out
+  list/Cons c rest -> if c == '/' then out else after-slash rest (list/Cons c out)
+
+
+-- The name of the instance of `class` derived for the type named `ty`:
+-- `Eq_Color`. A character an instance name cannot hold is spelled out
+-- (`-` as `_d_`, `'` as `_p_`, `!` as `_b_`, `?` as `_q_`), any other
+-- one written `_`.
+derived-instance-name: String -> String -> Symbol
+derived-instance-name class ty = intern (concat-all [class, "_", pack (spelled (unpack ty))])
+
+spelled: list/List Char -> list/List Char
+spelled cs = case cs of
+  list/Nil -> list/Nil
+  list/Cons c rest -> append (spell c) (spelled rest)
+
+spell: Char -> list/List Char
+spell c = case c of
+  _ | c == '_' || is-ascii-alpha-numeric c -> [c]
+  _ | c == '-' -> unpack "_d_"
+  _ | c == '\'' -> unpack "_p_"
+  _ | c == '!' -> unpack "_b_"
+  _ | c == '?' -> unpack "_q_"
+  _ -> ['_']
+
+-- The text of a type with every name unqualified, as a source module
+-- writes it: `data/core.Option (Main.Tree a)` is `Option (Tree a)`.
+unqualified-type-text: TypeExpr -> String
+unqualified-type-text t = pack (reverse (unqualified (unpack (type-expr-text t)) list/Nil list/Nil))
+
+-- The characters of `cs` onto `out` (reversed) with each qualifier
+-- dropped: `word` holds the current name's characters, reversed, and a
+-- `.` ends a qualifier rather than a name.
+unqualified: list/List Char -> list/List Char -> list/List Char -> list/List Char
+unqualified cs word out = case cs of
+  list/Nil -> append word out
+  list/Cons c rest | c == '.' -> unqualified rest list/Nil out
+  list/Cons c rest | ends-name c -> unqualified rest list/Nil (list/Cons c (append word out))
+  list/Cons c rest -> unqualified rest (list/Cons c word) out
+
+ends-name: Char -> Bool
+ends-name c = c == ' ' || c == '(' || c == ')' || c == ',' || c == '[' || c == ']'
+
+
+-- The erased fields of the record type `ty`. A derived instance cannot
+-- read a field that has no runtime value, so a deriver refuses the type
+-- with `erased-field-error`.
+meta erased-fields: Symbol -> Query MetaFields
+meta erased-fields ty = do
+  f <- package/meta/fields { owner = ty }
+  guard f.erased
+  pure f
+
+-- The error refusing the deriving request `req` over the erased field
+-- `f`, reported on the type.
+erased-field-error: CompilerDeriveRequest -> MetaFields -> CompilerDiagnostic
+erased-field-error req f =
+  diag/error "E-DERIVE-ERASED-FIELD" req.span (concat-all [
+    "cannot derive for record `", symbol-member (symbol-name req.target), "` with erased field `", f.name, "`"])
+    |> diag/for-symbol req.target

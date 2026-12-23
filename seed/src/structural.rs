@@ -60,7 +60,7 @@ pub fn check_checked_structural<'a>(
 
 // A product retains a path for EACH component, not a single guessed size.
 // List heads have no descent provenance: only the tail is a proper sublist.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 enum Origin {
     Argument { column: usize, path: Vec<usize>, tails: usize },
     Product(Vec<Origin>),
@@ -86,6 +86,7 @@ impl Origin {
     }
     // Returns whether at least one leaf is strictly smaller, requiring ALL
     // leaves to have their corresponding original column and tuple path.
+    #[crate::grows_stack]
     fn descent(&self, column: usize, path: &mut Vec<usize>) -> Option<bool> {
         match self {
             Self::Argument { column: actual, path: actual_path, tails }
@@ -154,6 +155,7 @@ fn signature(context: &CheckedCoreAssertionContext<'_>, identity: &GlobalId) -> 
     carrier(&result, openings)?;
     Ok(Signature { parameters, result })
 }
+#[crate::grows_stack]
 fn derive<'a>(context: &'a CheckedCoreAssertionContext<'a>, identity: &GlobalId,
     visiting: &mut Vec<GlobalId>) -> Result<(Value, usize)> {
     if visiting.contains(identity) { return Err("structural mutual recursion has no joint descent certificate".into()); }
@@ -178,7 +180,7 @@ fn derive<'a>(context: &'a CheckedCoreAssertionContext<'a>, identity: &GlobalId,
         dependencies.push(document); recursive_calls += calls;
     }
     visiting.pop();
-    Ok((json!(["structural-function-v1", identity.0,
+    Ok((json!(["structural-function-v1", identity.symbol(),
         (0..type_parameters.len()).collect::<Vec<_>>(),
         signature.parameters.iter().map(|ty| carrier(ty, type_parameters)).collect::<Result<Vec<_>>>()?,
         carrier(&signature.result, type_parameters)?, [[patterns, body.document]], dependencies]), recursive_calls))
@@ -189,6 +191,7 @@ fn derive<'a>(context: &'a CheckedCoreAssertionContext<'a>, identity: &GlobalId,
 fn spine(fields: impl DoubleEndedIterator<Item = Value>) -> Value {
     fields.rfold(json!("end"), |tail, field| json!(["arg", field, tail]))
 }
+#[crate::grows_stack]
 fn carrier(ty: &Ty, parameters: &[String]) -> Result<Value> {
     match ty {
         Ty::Nat => Ok(json!(["con", "Nat", "Type"])),
@@ -216,6 +219,7 @@ fn carrier(ty: &Ty, parameters: &[String]) -> Result<Value> {
         _ => Err("structural carrier is not a closed first-order checked value type".into()),
     }
 }
+#[crate::grows_stack]
 fn substitute(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
     match ty {
         Ty::Param(name) => substitution.get(&name.to_string()).cloned().unwrap_or_else(|| ty.clone()),
@@ -224,6 +228,7 @@ fn substitute(ty: &Ty, substitution: &BTreeMap<String, Ty>) -> Ty {
         _ => ty.clone(),
     }
 }
+#[crate::grows_stack]
 fn match_type(template: &Ty, actual: &Ty, parameters: &[String], substitution: &mut BTreeMap<String, Ty>) -> Result<()> {
     match (template, actual) {
         (Ty::Param(name), _) if parameters.iter().any(|parameter| parameter.as_str() == &**name) => {
@@ -242,6 +247,7 @@ fn match_type(template: &Ty, actual: &Ty, parameters: &[String], substitution: &
     }
     Ok(())
 }
+#[crate::grows_stack]
 fn fully_specialized(ty: &Ty, parameters: &[String], substitution: &BTreeMap<String, Ty>) -> bool {
     match ty {
         Ty::Param(name) => !parameters.iter().any(|parameter| parameter.as_str() == &**name)
@@ -263,7 +269,7 @@ impl<'a> Reader<'a, '_> {
         Ok(Reading { document, ty, origin })
     }
     fn tuple_abi(&self, arity: usize) -> Result<()> {
-        let identity = GlobalId(format!("Tuple.{arity}"));
+        let identity = GlobalId::new(format!("Tuple.{arity}"));
         let mut definitions = self.context.program().fns.iter().filter(|definition| definition.id == identity);
         let definition = definitions.next().ok_or("structural tuple has no actual generated constructor")?;
         if definitions.next().is_some() || arity < 2 || definition.ctor != Some((0, arity))
@@ -282,7 +288,7 @@ impl<'a> Reader<'a, '_> {
         }
         let mut nil = None; let mut cons = None;
         for (name, tag) in datatype.constructors() {
-            let identity = GlobalId(format!("Data.Core.{name}"));
+            let identity = GlobalId::new(format!("data/core.{name}"));
             let constructor = self.context.constructor(&identity)?;
             let definition = constructor.definition();
             let scheme = constructor.scheme();
@@ -307,6 +313,7 @@ impl<'a> Reader<'a, '_> {
         }
         Ok([nil.ok_or("actual List has no empty constructor")?, cons.ok_or("actual List has no cons constructor")?])
     }
+    #[crate::grows_stack]
     fn read<'c>(&mut self, term: &'c Core, expected: Option<&Ty>, locals: &mut Vec<Local>, joins: &mut Vec<Join<'c>>) -> Result<Reading> {
         match term {
             Core::Var(id) => {
@@ -340,7 +347,7 @@ impl<'a> Reader<'a, '_> {
                 let ty = expected.ok_or("wide native word lacks its exact structural source carrier")?;
                 let digits = match ty {
                     Ty::Prim(crate::types::Scalar::U128) => value.to_string(),
-                    Ty::Prim(crate::types::Scalar::I128) => (*value as i128).to_string(),
+                    Ty::Prim(crate::types::Scalar::I128) => (**value as i128).to_string(),
                     _ => return Err("wide native number cannot stand for this structural carrier".into()),
                 };
                 let number = digits.parse::<serde_json::Number>()
@@ -406,6 +413,7 @@ impl<'a> Reader<'a, '_> {
             _ => Err("actual checked body contains an operation outside the structural algebra".into()),
         }
     }
+    #[crate::grows_stack]
     fn call<'c>(&mut self, identity: &GlobalId, arguments: &'c [Core], expected: Option<&Ty>, locals: &mut Vec<Local>, joins: &mut Vec<Join<'c>>) -> Result<Reading> {
         let signature = signature(self.context, identity)?;
         if arguments.len() != signature.parameters.len() { return Err("structural call differs from the actual runtime arity".into()); }
@@ -432,13 +440,14 @@ impl<'a> Reader<'a, '_> {
             if !strict { return Err("recursive structural call has no strict inductive list-tail descent".into()); }
             self.recursive_calls += 1;
         } else if !self.dependencies.contains(identity) { self.dependencies.push(identity.clone()); }
-        self.finish(json!(["call", identity.0, actuals,
+        self.finish(json!(["call", identity.symbol(), actuals,
             values.into_iter().map(|value| value.document).collect::<Vec<_>>()]),
             substitute(&signature.result, &substitution), Origin::Unknown, expected)
     }
+    #[crate::grows_stack]
     fn construct<'c>(&mut self, identity: &GlobalId, arguments: &'c [Core], expected: Option<&Ty>, locals: &mut Vec<Local>, joins: &mut Vec<Join<'c>>) -> Result<Reading> {
-        if identity.0.starts_with("Tuple.") {
-            let arity = identity.0.strip_prefix("Tuple.").and_then(|value| value.parse::<usize>().ok())
+        if identity.as_str().starts_with("Tuple.") {
+            let arity = identity.as_str().strip_prefix("Tuple.").and_then(|value| value.parse::<usize>().ok())
                 .ok_or("malformed actual tuple constructor identity")?;
             self.tuple_abi(arity)?;
             if arguments.len() != arity { return Err("structural tuple has the wrong full arity".into()); }
@@ -472,6 +481,7 @@ impl<'a> Reader<'a, '_> {
             } else { Err("constructor identity or fields differ from the actual checked nil/cons declaration".into()) }
         }
     }
+    #[crate::grows_stack]
     fn case<'c>(&mut self, scrut: &'c Core, alts: &'c [CAlt<Core>], expected: Option<&Ty>, locals: &mut Vec<Local>, joins: &mut Vec<Join<'c>>) -> Result<Reading> {
         let scrut = self.read(scrut, None, locals, joins)?;
         let constructors = if list_element(&scrut.ty).is_some() { Some(self.list_constructors(&scrut.ty)?) } else { None };

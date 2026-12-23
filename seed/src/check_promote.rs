@@ -21,6 +21,14 @@ impl Checker {
         if self.uni.has_promoted_fn(&identity) {
             return;
         }
+        // `#[diverges]` and uncancellably-diverging functions are opaque to the type/proof kernel (M1.2c §7.7).
+        if self.is_opaque_diverging_id(&identity) {
+            self.promoted_rejections.insert(
+                identity,
+                "function is marked `#[diverges]` (or reaches uncancellable divergence) and is opaque to the type/proof kernel".to_string(),
+            );
+            return;
+        }
         if eqs.is_empty() {
             return;
         }
@@ -187,6 +195,7 @@ impl Checker {
         })
     }
 
+    #[crate::grows_stack]
     fn compile_promoted_body_with_locals(
         &self,
         module: &str,
@@ -247,6 +256,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn compile_promoted_lambda(
         &self,
         module: &str,
@@ -308,6 +318,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn compile_promoted_pat(
         &self,
         module: &str,
@@ -373,7 +384,7 @@ impl Checker {
                 }
                 let ci = self
                     .lookup_promoted_ctor_path(cp)
-                    .ok_or_else(|| format!("unknown constructor `{}` in promoted pattern", parts.join(".")))?;
+                    .ok_or_else(|| format!("unknown constructor `{}` in promoted pattern", parts.join("/")))?;
                 let mut ps = Vec::with_capacity(args.len());
                 for a in args {
                     ps.push(self.compile_promoted_pat(module, a, locals)?);
@@ -393,34 +404,66 @@ impl Checker {
             }
             ast::Pat::Str(_, _) => Err("string patterns are not supported in promoted functions".into()),
             ast::Pat::Sym(_, _) => Err("symbol patterns are not supported in promoted functions".into()),
-            ast::Pat::Record(_, _, _) => {
+            ast::Pat::Record { .. } => {
                 Err("record field patterns are not yet supported in promoted functions".into())
             }
+            ast::Pat::Splice(..) => Err("a `$(#args ...)` pattern splice is only valid inside a quotation".into()),
         }
     }
 
-    fn promoted_binop_of(name: &str) -> Option<crate::promote::PBinOp> {
+    /// The type-level operator a head names. An operator is its own
+    /// spelling; the named arithmetic (`data/nat.add`) is read by the
+    /// definition it resolves to, so a module's own `add` is an ordinary
+    /// promoted function.
+    fn promoted_binop(&self, quals: &[ast::Name], name: &str) -> Option<crate::promote::PBinOp> {
         use crate::promote::PBinOp;
-        Some(match name {
-            "+" | "nat-add" | "int-add" => PBinOp::Add,
-            "-" | "nat-sub" | "int-sub" | "checked-sub" => PBinOp::Sub,
-            "*" | "nat-mul" | "int-mul" => PBinOp::Mul,
-            "/" | "nat-div" | "int-div" => PBinOp::Div,
-            "%" | "nat-rem" | "int-rem" => PBinOp::Rem,
-            "==" | "string-eq" => PBinOp::Eq,
-            "/=" => PBinOp::Ne,
-            "<" => PBinOp::Lt,
-            "<=" => PBinOp::Le,
-            ">" => PBinOp::Gt,
-            ">=" => PBinOp::Ge,
-            "&&" => PBinOp::And,
-            "||" => PBinOp::Or,
-            "string-concat" => PBinOp::StrConcat,
-            "++" => PBinOp::ListAppend,
-            _ => return None,
-        })
+        if quals.is_empty() {
+            let operator = match name {
+                "+" => Some(PBinOp::Add),
+                "-" => Some(PBinOp::Sub),
+                "*" => Some(PBinOp::Mul),
+                "/" => Some(PBinOp::Div),
+                "%" => Some(PBinOp::Rem),
+                "==" => Some(PBinOp::Eq),
+                "/=" => Some(PBinOp::Ne),
+                "<" => Some(PBinOp::Lt),
+                "<=" => Some(PBinOp::Le),
+                ">" => Some(PBinOp::Gt),
+                ">=" => Some(PBinOp::Ge),
+                "&&" => Some(PBinOp::And),
+                "||" => Some(PBinOp::Or),
+                "++" => Some(PBinOp::ListAppend),
+                _ => None,
+            };
+            if operator.is_some() {
+                return operator;
+            }
+        }
+        const NAMED: &[(&str, PBinOp)] = &[
+            ("data/nat.add", PBinOp::Add),
+            ("data/int.add", PBinOp::Add),
+            ("data/nat.sub", PBinOp::Sub),
+            ("data/int.sub", PBinOp::Sub),
+            ("data/nat.checked-sub", PBinOp::Sub),
+            ("data/nat.mul", PBinOp::Mul),
+            ("data/int.mul", PBinOp::Mul),
+            ("data/nat.div", PBinOp::Div),
+            ("data/int.div", PBinOp::Div),
+            ("data/nat.rem", PBinOp::Rem),
+            ("data/int.rem", PBinOp::Rem),
+            ("data/string.concat", PBinOp::StrConcat),
+        ];
+        // Resolving every variable would cost a scope walk for each; the
+        // definition's own name rules out almost all of them.
+        if !NAMED.iter().any(|(id, _)| crate::known::split_identity(id).1 == name) {
+            return None;
+        }
+        let path = quals.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("/");
+        let value = self.lookup_value((!quals.is_empty()).then_some(path.as_str()), name).ok()?;
+        NAMED.iter().find(|(id, _)| crate::known::is_definition(id, &value.module, &value.name)).map(|(_, op)| *op)
     }
 
+    #[crate::grows_stack]
     fn compile_promoted_term(
         &self,
         module: &str,
@@ -478,7 +521,7 @@ impl Checker {
                 }
                 let ci = self
                     .lookup_promoted_ctor_path(cp)
-                    .ok_or_else(|| format!("unknown constructor `{}`", parts.join(".")))?;
+                    .ok_or_else(|| format!("unknown constructor `{}`", parts.join("/")))?;
                 if ci.field_tys.is_empty() {
                     Ok(PExpr::Ctor {
                         identity: ci.identity,
@@ -508,9 +551,9 @@ impl Checker {
                     if name == "not" {
                         return Ok(PExpr::Native(NativeBuiltin::Not));
                     }
-                    if let Some(op) = Self::promoted_binop_of(name) {
-                        return Ok(PExpr::Native(NativeBuiltin::BinOp(op)));
-                    }
+                }
+                if let Some(op) = self.promoted_binop(&vp.quals, name) {
+                    return Ok(PExpr::Native(NativeBuiltin::BinOp(op)));
                 }
                 let qual_str = if vp.quals.is_empty() {
                     None
@@ -520,7 +563,7 @@ impl Checker {
                             .iter()
                             .map(|q| q.text.as_str())
                             .collect::<Vec<_>>()
-                            .join("."),
+                            .join("/"),
                     )
                 };
                 if let Ok(v) = self.lookup_value(qual_str.as_deref(), name) {
@@ -554,8 +597,8 @@ impl Checker {
                 }
                 // Direct binary operator fast path!
                 if let ast::Term::Var(vp) = cur_head {
-                    if vp.quals.is_empty() && locals.iter().all(|l| l != &vp.name.text) {
-                        if vp.name.text == "not" && all_args.len() == 1 {
+                    if !vp.quals.is_empty() || locals.iter().all(|l| l != &vp.name.text) {
+                        if vp.quals.is_empty() && vp.name.text == "not" && all_args.len() == 1 {
                             return Ok(PExpr::UnaryOp {
                                 op: PUnaryOp::Not,
                                 arg: Box::new(self.compile_promoted_term(
@@ -565,7 +608,7 @@ impl Checker {
                                 )?),
                             });
                         }
-                        if let Some(op) = Self::promoted_binop_of(&vp.name.text) {
+                        if let Some(op) = self.promoted_binop(&vp.quals, &vp.name.text) {
                             if all_args.len() == 2 {
                                 let l = self.compile_promoted_term(module, all_args[0], locals)?;
                                 let r = self.compile_promoted_term(module, all_args[1], locals)?;
@@ -582,7 +625,7 @@ impl Checker {
                 if let ast::Term::Con(cp) = cur_head {
                     let ci = self
                         .lookup_promoted_ctor_path(cp)
-                        .ok_or_else(|| format!("unknown constructor `{}`", cp.parts().join(".")))?;
+                        .ok_or_else(|| format!("unknown constructor `{}`", cp.parts().join("/")))?;
                     if all_args.len() == ci.field_tys.len() {
                         let mut cargs = Vec::with_capacity(all_args.len());
                         for a in all_args {
@@ -613,13 +656,16 @@ impl Checker {
                 let s = self.compile_promoted_term(module, scrut, locals)?;
                 let mut arms = Vec::with_capacity(alts.len());
                 for alt in alts {
+                    let ast::Alt::Arm(arm) = alt else {
+                        return Err("spliced case alternative cannot be promoted to the type level".into());
+                    };
                     let saved = locals.len();
-                    let pat = self.compile_promoted_pat(module, &alt.pat, locals)?;
-                    let guard = match &alt.guard {
+                    let pat = self.compile_promoted_pat(module, &arm.pat, locals)?;
+                    let guard = match &arm.guard {
                         Some(g) => Some(self.compile_promoted_term(module, g, locals)?),
                         None => None,
                     };
-                    let body = self.compile_promoted_term(module, &alt.body, locals)?;
+                    let body = self.compile_promoted_term(module, &arm.body, locals)?;
                     locals.truncate(saved);
                     arms.push(PCaseArm { pat, guard, body });
                 }
@@ -632,7 +678,7 @@ impl Checker {
             ast::Term::Let(decls, body, _) => {
                 self.compile_promoted_body_with_locals(module, decls, body, locals)
             }
-            ast::Term::Do(_, _) => Err("`do` effect blocks cannot be promoted to the type level".into()),
+            ast::Term::Do { .. } => Err("`do` effect blocks cannot be promoted to the type level".into()),
             ast::Term::Handle(_, _, _) | ast::Term::Handler(_) => {
                 Err("effect handlers cannot be promoted to the type level".into())
             }
@@ -659,6 +705,13 @@ impl Checker {
         let Ok(v) = self.lookup_value(qual, name) else {
             return Ok(None);
         };
+        // A law quantifies over the class dictionary. A built-in
+        // implementation for one carrier (such as List.map) cannot
+        // interpret that method on an arbitrary f, nor demand promoted
+        // bodies for ordinary functions passed to it.
+        if self.law_index_context.borrow().is_some() && matches!(v.kind, ValueKind::Method { .. }) {
+            return Ok(None);
+        }
         if matches!(v.kind, ValueKind::EffectOp { .. }) {
             return Err(Error::at(
                 span,
@@ -666,6 +719,14 @@ impl Checker {
             ));
         }
         let id = format!("{}.{}", v.module, v.name);
+        if self.is_opaque_diverging_id(&id) {
+            return Err(Error::at(
+                span,
+                format!(
+                    "`{name}` is `#[diverges]` (or reaches uncancellable divergence) and is opaque to the type/proof kernel"
+                ),
+            ));
+        }
         if let Some(pfn) = self.uni.promoted_fn_cloned(&id) {
             return Ok(Some(pfn));
         }
@@ -718,6 +779,7 @@ impl Checker {
         })
     }
 
+    #[crate::grows_stack]
     fn compile_promoted_type_as_pexpr(
         &self,
         ty: &ast::Type,
@@ -739,7 +801,7 @@ impl Checker {
                 if n.text == "not" {
                     return Ok(PExpr::Native(NativeBuiltin::Not));
                 }
-                if let Some(op) = Self::promoted_binop_of(&n.text) {
+                if let Some(op) = self.promoted_binop(&[], &n.text) {
                     return Ok(PExpr::Native(NativeBuiltin::BinOp(op)));
                 }
                 if let Some(pfn) = self.lookup_promoted_fn(None, &n.text, *span)? {
@@ -766,7 +828,7 @@ impl Checker {
                 }
                 Err(Error::at(
                     *span,
-                    format!("unsupported constructor `{}` in type-level lambda", parts.join(".")),
+                    format!("unsupported constructor `{}` in type-level lambda", parts.join("/")),
                 ))
             }
             ast::Type::Tuple(items, _) => {
@@ -818,7 +880,7 @@ impl Checker {
                             )?),
                         });
                     }
-                    if let Some(op) = Self::promoted_binop_of(&n.text) {
+                    if let Some(op) = self.promoted_binop(&[], &n.text) {
                         if args.len() == 2 {
                             let l = self.compile_promoted_type_as_pexpr(args[0], lam_params, outer_vars)?;
                             let r = self.compile_promoted_type_as_pexpr(args[1], lam_params, outer_vars)?;
@@ -866,6 +928,7 @@ impl Checker {
     }
 
     /// Convert and evaluate a promoted function call in type or index position.
+    #[crate::grows_stack]
     fn conv_promoted_fn_call(
         &self,
         pfn: &crate::promote::PromotedFn,
@@ -905,7 +968,7 @@ impl Checker {
                     // Expecting a promoted function value (bare ref `double` or partial app `add 10`).
                     if let ast::Type::Var(n, vspan) = arg {
                         if !vars.contains(&n.text) {
-                            if let Some(op) = Self::promoted_binop_of(&n.text) {
+                            if let Some(op) = self.promoted_binop(&[], &n.text) {
                                 has_closure = true;
                                 pvals.push(PVal::Native(crate::promote::NativeBuiltin::BinOp(op)));
                                 continue;
@@ -923,7 +986,17 @@ impl Checker {
                     }
                     self.conv_promoted(arg, vars, None)?
                 }
-                Some(Ty::Bool) => self.conv_promoted(arg, vars, Some(&Ty::Bool))?,
+                // A Bool argument may be a call to a primitive comparison
+                // (`eq-u32 x 0`) that has no type-level promotion; it is an
+                // index term over the `Bool` carrier, as it is at the top of
+                // a proposition.
+                Some(Ty::Bool) => match self.conv_promoted(arg, vars, Some(&Ty::Bool)) {
+                    Ok(t) => t,
+                    Err(e) => match self.conv_idx(arg, vars, &Ty::Bool) {
+                        Ok(it) => Ty::Idx(Box::new(it)),
+                        Err(_) => return Err(e),
+                    },
+                },
                 Some(ek) if Self::is_scalar_idx_ty(ek) => {
                     Ty::Idx(Box::new(self.conv_idx(arg, vars, ek)?))
                 }
@@ -992,6 +1065,7 @@ impl Checker {
         Ok(carrier)
     }
 
+    #[crate::grows_stack]
     fn ty_contains_erased_universe(ty: &Ty) -> bool {
         match ty {
             Ty::Sort(_) | Ty::Prp(_) => true,
@@ -1007,6 +1081,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn infer_sing_carrier_inner(&self, z: &Ty, span: ast::Span) -> Result<Ty> {
         match z {
             Ty::Unit => Ok(Ty::Unit),
@@ -1123,6 +1198,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn infer_idx_sing_carrier(&self, it: &ITerm, span: ast::Span) -> Result<Ty> {
         match it {
             ITerm::Num(s) => {
@@ -1178,6 +1254,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn match_carrier_params(
         pat: &Ty,
         actual: &Ty,

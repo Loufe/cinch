@@ -54,7 +54,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::{
-    load_project, load_project_for, parse_prelude, parse_source, wit_for_source, write_artifacts,
+    load_project, load_project_for, parse_prelude, wit_for_source, write_artifacts,
     PreludeSources, Project,
 };
 
@@ -131,7 +131,7 @@ pub enum ChangeKind {
 
 /// A graph item's identity and hashes. `id` is `tag:Module.name`
 /// (`v:Lib.double`, `t:Lib.Count`, `k:Lib.count-value#f0`, ...).
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub struct Item {
     pub id: String,
     pub kind: ItemKind,
@@ -296,9 +296,9 @@ fn surface_rows(iface: &Iface, id: &str) -> String {
     let mut out = String::new();
     let module = iface.module.as_str();
     if kind_of_id(id) == ItemKind::Module {
-        // The module node's surface is the whole contract projection.
-        out.push_str(&iface.iface_hash());
-        return out;
+        // A signature query never reads ordinary bodies. The session
+        // tracks the evaluator's implementation reads separately.
+        return iface.iface_hash();
     }
     let bare = name_of_id(id);
     let local = bare
@@ -320,7 +320,7 @@ fn surface_rows(iface: &Iface, id: &str) -> String {
                 }
             }
         }
-        for c in &t.ctors {
+        for c in t.ctors.iter().filter(|c| !c.private) {
             if local == c.name {
                 out.push_str(&format!("ctor|{}|{}|{:?}|{:?}", c.name, c.tag, c.fields, c.erased));
                 // Matching an unboxed constructor binds its payload directly.
@@ -362,7 +362,7 @@ fn surface_rows(iface: &Iface, id: &str) -> String {
             out.push_str(&format!("|law={}|{}|{}", l.class, l.law, l.status));
         }
     }
-    if iface.must_use.iter().any(|n| *n == local) {
+    if iface.must_use_names().iter().any(|n| n.as_str() == local) {
         out.push_str("|must-use");
     }
     out
@@ -372,10 +372,10 @@ fn surface_rows(iface: &Iface, id: &str) -> String {
 /// the units it owns (elaborated core plus hints; no source positions).
 fn body_rows(fns: &[&FnDef]) -> String {
     let mut owned: Vec<&FnDef> = fns.to_vec();
-    owned.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+    owned.sort_by(|a, b| a.id.symbol().cmp(&b.id.symbol()));
     let mut out = String::new();
     for f in owned {
-        out.push_str(&format!("{}={:?}\n", f.id.0, f));
+        out.push_str(&format!("{}={:?}\n", f.id.symbol(), f));
     }
     out
 }
@@ -401,7 +401,7 @@ pub fn body_text(module: &str, id: &str, fns: &[FnDef]) -> String {
     let prefix = format!("{name}.");
     let owned: Vec<&FnDef> = fns
         .iter()
-        .filter(|f| f.id.0 == name || f.id.0.starts_with(&prefix))
+        .filter(|f| f.id.symbol() == name || f.id.as_str().starts_with(&prefix))
         .collect();
     body_rows(&owned)
 }
@@ -454,7 +454,7 @@ pub fn item_ids_from(iface: &Iface, module: &str) -> Vec<String> {
     }
     for t in &iface.exports.types {
         out.push(item_id(ItemKind::Type, module, &t.name));
-        for c in &t.ctors {
+        for c in t.ctors.iter().filter(|c| !c.private) {
             out.push(item_id(ItemKind::Value, module, &c.name));
         }
     }
@@ -494,20 +494,52 @@ pub fn instance_head(
 
 /// The declared surface of one declaration: the type/contract references
 /// a change there propagates through.
+#[crate::grows_stack]
 fn surface_refs(d: &Decl, out: &mut Vec<RefSite>) {
     match d {
-        Decl::Conditional { inner, .. } => surface_refs(inner, out),
         Decl::ValueSig { ty, .. } => ast::collect_type_refs(ty, out),
         Decl::Equation { .. } => {}
-        Decl::Data(data) => {
-            for c in &data.ctors {
+        Decl::Resolve(r) => {
+            ast::collect_type_refs(&r.target, out);
+            if let Some(parent) = &r.extending { ast::collect_type_refs(parent, out); }
+            for clause in &r.clauses {
+                ast::collect_type_refs(&clause.guard, out);
+                for (_, ty) in &clause.method_sigs { ast::collect_type_refs(ty, out); }
+            }
+        }
+        Decl::Data(data) => match &data.body {
+            ast::DataBody::Ctors(ctors) => {
+                for c in ctors {
+                    ast::collect_type_refs(&c.ty, out);
+                }
+            }
+            ast::DataBody::Record { fields, .. } => {
+                for f in fields {
+                    if let ast::FieldDecl::Field(f) = f {
+                        ast::collect_type_refs(&f.ty, out);
+                    }
+                }
+            }
+        },
+        Decl::Codata(r) => {
+            for f in &r.fields {
+                if let ast::FieldDecl::Field(f) = f {
+                    ast::collect_type_refs(&f.ty, out);
+                }
+            }
+        }
+        Decl::OpenData(o) => {
+            for c in &o.ctors {
                 ast::collect_type_refs(&c.ty, out);
             }
         }
-        Decl::Record(r) | Decl::Codata(r) => {
-            for f in &r.fields {
-                ast::collect_type_refs(&f.ty, out);
+        Decl::TypeAlias(a) => {
+            for b in &a.params {
+                if let Some(ann) = &b.ann {
+                    ast::collect_type_refs(ann, out);
+                }
             }
+            ast::collect_type_refs(&a.rhs, out);
         }
         Decl::Signature(s) => {
             for (_, ty) in &s.methods {
@@ -518,6 +550,11 @@ fn surface_refs(d: &Decl, out: &mut Vec<RefSite>) {
             }
         }
         Decl::Instance(i) => {
+            for b in &i.forall_binders {
+                if let Some(ann) = &b.ann {
+                    ast::collect_type_refs(ann, out);
+                }
+            }
             ast::collect_type_refs(&i.target, out);
             for c in &i.ctx {
                 match c {
@@ -528,20 +565,12 @@ fn surface_refs(d: &Decl, out: &mut Vec<RefSite>) {
                     }
                     ast::Oblig::Pred(t) => ast::collect_type_refs(t, out),
                     ast::Oblig::Preserves { pred, .. } => ast::collect_type_refs(pred, out),
+                    ast::Oblig::Splice(tm, _) => ast::collect_term_refs(tm, out),
                 }
             }
             for (_, ty) in &i.method_sigs {
                 ast::collect_type_refs(ty, out);
             }
-        }
-        Decl::Refine(r) => {
-            for b in &r.params {
-                if let Some(ann) = &b.ann {
-                    ast::collect_type_refs(ann, out);
-                }
-            }
-            ast::collect_type_refs(&r.base, out);
-            ast::collect_type_refs(&r.pred, out);
         }
         Decl::Prop(p) => {
             for b in &p.params {
@@ -574,22 +603,6 @@ fn surface_refs(d: &Decl, out: &mut Vec<RefSite>) {
             }
             ast::collect_type_refs(&ti.rhs, out);
         }
-        Decl::DataFamily(df) => {
-            for b in &df.params {
-                if let Some(ann) = &b.ann {
-                    ast::collect_type_refs(ann, out);
-                }
-            }
-        }
-        Decl::DataInstance(di) => {
-            out.push(path_ref(RefKind::Type, &di.family.segments, di.family.span()));
-            for arg in &di.lhs_args {
-                ast::collect_type_refs(arg, out);
-            }
-            for c in &di.ctors {
-                ast::collect_type_refs(&c.ty, out);
-            }
-        }
         Decl::Prim(p) => {
             ast::collect_type_refs(&p.ty, out);
             for b in &p.bodies {
@@ -598,59 +611,39 @@ fn surface_refs(d: &Decl, out: &mut Vec<RefSite>) {
                 }
             }
         }
-        Decl::Upgrade(u) => {
-            out.push(path_ref(RefKind::Type, &u.old.segments, u.old.span()));
-            out.push(path_ref(RefKind::Type, &u.new.segments, u.new.span()));
-        }
         Decl::Machine(m) => {
             ast::collect_type_refs(&m.state, out);
             for s in &m.symmetry {
                 out.push(path_ref(RefKind::Type, &s.segments, s.span()));
             }
         }
-        Decl::Refines(_) => {}
         Decl::Effect(e) => {
             for (_, ty) in &e.ops {
                 ast::collect_type_refs(ty, out);
             }
         }
-        Decl::Rewrite(r) => {
-            for b in &r.binders {
-                if let Some(ann) = &b.ann {
-                    ast::collect_type_refs(ann, out);
-                }
-            }
-            for c in &r.ctx {
-                match c {
-                    ast::Oblig::Class(c) => {
-                        for a in &c.args {
-                            ast::collect_type_refs(a, out);
-                        }
-                    }
-                    ast::Oblig::Pred(t) => ast::collect_type_refs(t, out),
-                    ast::Oblig::Preserves { pred, .. } => ast::collect_type_refs(pred, out),
-                }
+        Decl::Attributed { inner, .. } => surface_refs(inner, out),
+        Decl::Module(m) => {
+            for d in &m.decls {
+                surface_refs(d, out);
             }
         }
-        Decl::Attributed { inner, .. } => surface_refs(inner, out),
-        Decl::NameSpliced { inner, .. } => surface_refs(inner, out),
         Decl::Foreign(_)
         | Decl::Static(_)
         | Decl::OpaqueType(_)
-        | Decl::Contract(_)
+        | Decl::Extend(_)
+        | Decl::Meta(_)
         | Decl::Import(_)
-        | Decl::ImportData(_)
         | Decl::Export(_)
-        | Decl::Fixity(_)
-        | Decl::Generate { .. } => {}
+        | Decl::Fixity(_) => {}
     }
 }
 
 /// The body of one declaration: the term references whose change the
 /// body depends on (calls, constructor uses, value references).
+#[crate::grows_stack]
 fn body_refs(d: &Decl, out: &mut Vec<RefSite>) {
     match d {
-        Decl::Conditional { inner, .. } => body_refs(inner, out),
         Decl::Equation { eq, .. } => {
             for term in eq.terms() { ast::collect_term_refs(term, out); }
             local_refs(&eq.locals, out);
@@ -661,6 +654,14 @@ fn body_refs(d: &Decl, out: &mut Vec<RefSite>) {
                 local_refs(&m.locals, out);
             }
         }
+        Decl::Resolve(r) => {
+            for clause in &r.clauses {
+                for m in &clause.methods {
+                    for term in m.terms() { ast::collect_term_refs(term, out); }
+                    local_refs(&m.locals, out);
+                }
+            }
+        }
         // A default's body is the class's own code, like an instance
         // method's is the instance's.
         Decl::Signature(s) => {
@@ -668,14 +669,6 @@ fn body_refs(d: &Decl, out: &mut Vec<RefSite>) {
                 for term in eq.terms() { ast::collect_term_refs(term, out); }
                 local_refs(&eq.locals, out);
             }
-        }
-        Decl::Rewrite(r) => {
-            ast::collect_term_refs(&r.match_tm, out);
-            ast::collect_term_refs(&r.replace_tm, out);
-            if let Some(req) = &r.require {
-                ast::collect_term_refs(req, out);
-            }
-            ast::collect_term_refs(&r.justify, out);
         }
         Decl::Prim(p) => {
             for b in &p.bodies {
@@ -687,14 +680,6 @@ fn body_refs(d: &Decl, out: &mut Vec<RefSite>) {
                 }
             }
         }
-        Decl::Upgrade(u) => {
-            if let Some(m) = &u.migrate {
-                ast::collect_term_refs(m, out);
-            }
-            if let Some(r) = &u.related {
-                ast::collect_term_refs(r, out);
-            }
-        }
         Decl::Machine(m) => {
             ast::collect_term_refs(&m.init, out);
             for a in &m.actions {
@@ -704,45 +689,35 @@ fn body_refs(d: &Decl, out: &mut Vec<RefSite>) {
                 ast::collect_term_refs(obs, out);
             }
         }
-        Decl::Refines(r) => {
-            ast::collect_term_refs(&r.view, out);
-            if let Some(m) = &r.measure {
-                ast::collect_term_refs(m, out);
+        Decl::Attributed { inner, .. } => body_refs(inner, out),
+        Decl::Module(m) => {
+            for d in &m.decls {
+                body_refs(d, out);
             }
         }
-        Decl::Generate { stmts, .. } => {
-            for s in stmts {
-                match s {
-                    ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
-                        ast::collect_term_refs(term, out)
+        Decl::Data(data) => {
+            if let ast::DataBody::Record { fields, .. } = &data.body {
+                for f in fields {
+                    if let ast::FieldDecl::Splice(tm, _) = f {
+                        ast::collect_term_refs(tm, out);
                     }
-                    ast::DoStmt::Let { decls, .. } => local_refs(decls, out),
                 }
             }
         }
-        Decl::NameSpliced { name_tm, inner } => {
-            ast::collect_term_refs(name_tm, out);
-            body_refs(inner, out);
-        }
-        Decl::Attributed { inner, .. } => body_refs(inner, out),
         Decl::ValueSig { .. }
-        | Decl::Data(_)
-        | Decl::Record(_)
         | Decl::Codata(_)
-        | Decl::Signature(_)
-        | Decl::Refine(_)
+        | Decl::OpenData(_)
+        | Decl::TypeAlias(_)
+        | Decl::Extend(_)
+        | Decl::Meta(_)
         | Decl::Prop(_)
         | Decl::TypeFamily(_)
         | Decl::TypeInstance(_)
-        | Decl::DataFamily(_)
-        | Decl::DataInstance(_)
         | Decl::Foreign(_)
         | Decl::Static(_)
         | Decl::OpaqueType(_)
         | Decl::Effect(_)
-        | Decl::Contract(_)
         | Decl::Import(_)
-        | Decl::ImportData(_)
         | Decl::Export(_)
         | Decl::Fixity(_) => {}
     }
@@ -940,6 +915,8 @@ pub struct Session {
     prelude: PreludeSources,
     /// Module name to declaring file key (user modules).
     module_file: BTreeMap<String, String>,
+    file_root: HashMap<String, String>,
+    file_allow_multi: HashMap<String, bool>,
     /// Module name to import names (user modules).
     imports: BTreeMap<String, Vec<String>>,
     /// User modules in dependency order (the driver's project order:
@@ -971,6 +948,9 @@ pub struct Session {
     /// Staging inputs recorded by the last check (non-empty forces full
     /// rebuilds: per-module input merging is ambiguous).
     staging_inputs: Vec<StageInput>,
+    /// Retain earlier readers across partial checks. A complete check
+    /// replaces the set, including when a generator stops using a body.
+    staged_body_reads: HashSet<String>,
     stage_mode: StageMode,
     graph: Option<ItemGraph>,
     /// The instance-search buckets each declaration's check consulted,
@@ -983,6 +963,9 @@ pub struct Session {
     /// The assembled program IR of the last artifact build (the LINK
     /// artifact, also written to `build/<entry>.ll`).
     ir: Option<String>,
+    /// Latest converged meta tables and columns from the checker.
+    meta_tables: HashMap<String, Vec<Vec<crate::meta_tables::MetaValue>>>,
+    meta_table_cols: HashMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1045,6 +1028,8 @@ impl Session {
             wit,
             prelude,
             module_file: BTreeMap::new(),
+            file_root: HashMap::new(),
+            file_allow_multi: HashMap::new(),
             imports: BTreeMap::new(),
             order: Vec::new(),
             entry_modules: Vec::new(),
@@ -1059,11 +1044,14 @@ impl Session {
             run: None,
             main_exit: None,
             staging_inputs: Vec::new(),
+            staged_body_reads: HashSet::new(),
             stage_mode: StageMode::Refresh,
             graph: None,
             searches: BTreeMap::new(),
             queries: None,
             ir: None,
+            meta_tables: HashMap::new(),
+            meta_table_cols: HashMap::new(),
         };
         session.texts = session.install_project(project);
         let mut report = session.rebuild_from_texts()?;
@@ -1082,6 +1070,7 @@ impl Session {
     }
 
     /// Re-read every project file from disk and rebuild incrementally.
+    #[crate::grows_stack]
     pub fn rebuild(&mut self) -> Result<SessionReport> {
         let project = load_project(&self.entry)?;
         self.texts = self.install_project(project);
@@ -1145,7 +1134,12 @@ impl Session {
             crate::driver::query::get(&mut engine, &mut state, &key)
         };
         self.queries = Some(engine);
-        Ok(result?.text().unwrap_or_default().to_string())
+        match result? {
+            crate::driver::query::Value::Text(t) => Ok(t),
+            crate::driver::query::Value::MetaRows(r) => Ok(r.fingerprint_hex()),
+            crate::driver::query::Value::Evicted { digest, .. } => Ok(digest),
+            crate::driver::query::Value::Instances(_) => Ok(String::new()),
+        }
     }
 
     /// The instance buckets a declaration's check consulted, as
@@ -1174,6 +1168,8 @@ impl Session {
             .collect();
         let imports: BTreeMap<_, _> = project.imports.into_iter().collect();
         if self.module_file != module_file
+            || self.file_root != project.file_root
+            || self.file_allow_multi != project.file_allow_multi
             || self.imports != imports
             || self.order != project.order
             || self.entry_modules != project.entry_modules
@@ -1183,6 +1179,8 @@ impl Session {
                 .chain(module_file.keys().cloned())
                 .collect();
             self.module_file = module_file;
+            self.file_root = project.file_root;
+            self.file_allow_multi = project.file_allow_multi;
             self.imports = imports;
             self.order = project.order;
             self.entry_modules = project.entry_modules;
@@ -1198,6 +1196,7 @@ impl Session {
 
     // -------------------------------------------------------- the rebuild
 
+    #[crate::grows_stack]
     fn rebuild_from_texts(&mut self) -> Result<SessionReport> {
         let result = self.rebuild_impl(self.text_hashes.is_empty());
         if result.is_err() {
@@ -1211,6 +1210,7 @@ impl Session {
         result
     }
 
+    #[crate::grows_stack]
     fn rebuild_impl(&mut self, cold: bool) -> Result<SessionReport> {
         let t_total = std::time::Instant::now();
         let mut timings = Timings::default();
@@ -1282,6 +1282,7 @@ impl Session {
         let mut full = cold
             || self.profile.jpl
             || !self.staging_inputs.is_empty()
+            || changed_modules.iter().any(|m| self.staged_body_reads.contains(m))
             || unit_installs
             || new_module_edit;
 
@@ -1408,6 +1409,9 @@ impl Session {
             &crate::driver::LinkPlan::default(),
             crate::driver::Mode::EmitIr,
             &contract_hashes,
+            None,
+            // A session lowers module by module: it depends on contracts.
+            &ifaces.iter().map(|iface| (iface.module.clone(), contract_hashes[iface.module.as_str()].clone(), None)).collect::<Vec<_>>(),
         )?;
         report.chain_ok = interface::verify_chain_with(&ifaces, &contract_hashes).is_ok();
 
@@ -1561,7 +1565,72 @@ impl Session {
                 }
             }
         }
+        state.high_durability_modules = self.prelude_order.iter().cloned().collect();
         state.set_emission(units, inline);
+
+        let reg = crate::meta_tables::TableRegistry::with_builtins();
+        for (tname, rows) in &self.meta_tables {
+            if rows.is_empty() {
+                continue;
+            }
+            let Some(schema) = reg.lookup(tname) else {
+                continue;
+            };
+            let tid = schema.id;
+            let scope = match schema.step {
+                crate::meta_tables::TableStep::Step4World => crate::meta_tables::MetaScope::World,
+                _ => crate::meta_tables::MetaScope::Package,
+            };
+            let canonical = crate::meta_tables::CanonicalRows::from_meta_rows(
+                tid,
+                scope,
+                schema.lattice.is_some(),
+                schema.columns.len() as u16,
+                rows.clone(),
+            );
+            state.meta_tables.insert((scope, tid), canonical);
+            state.demanded_tables.insert((scope, tid));
+            if !schema.key_columns.is_empty() {
+                state.demanded_indices.insert((scope, tid, 0));
+            }
+        }
+        for m in &order {
+            let Some(st) = self.states.get(m) else {
+                continue;
+            };
+            if !st.generated.is_empty() {
+                let mut g = st.generated.clone();
+                g.sort();
+                state.generated_decls.insert(m.clone(), g.join("\n"));
+            }
+            if let Some(iface) = &st.iface {
+                if !iface.call_summary.summary_digest.is_empty() {
+                    state.core_analysis_facts.insert(
+                        (m.clone(), crate::driver::query::CoreFactKind::CallSummary),
+                        iface.call_summary.summary_digest.clone(),
+                    );
+                }
+                if !iface.meta_rules.is_empty() {
+                    let rule_names: Vec<&str> = iface.meta_rules.iter().map(|r| r.name.as_str()).collect();
+                    state.meta_strata.insert(
+                        (crate::meta_tables::MetaScope::World, 0),
+                        rule_names.join(","),
+                    );
+                }
+            }
+            for f in &st.fns {
+                state.core_analysis_facts.insert(
+                    (f.id.to_string(), crate::driver::query::CoreFactKind::Usage),
+                    format!("params={}", f.params.len()),
+                );
+            }
+        }
+        if !self.meta_tables.is_empty() {
+            state
+                .meta_strata
+                .entry((crate::meta_tables::MetaScope::Package, 0))
+                .or_insert_with(|| format!("tables={}", self.meta_tables.len()));
+        }
         state
     }
 
@@ -1609,6 +1678,7 @@ impl Session {
             .queries
             .take()
             .unwrap_or_else(crate::driver::query::Engine::new);
+        let emitted = !self.ir.as_deref().unwrap_or("").is_empty();
         let analysis = {
             let mut state = self.query_state(units, inline);
             // The forced set: every item of every module the checker ran
@@ -1625,7 +1695,11 @@ impl Session {
                 })
                 .collect();
             engine.force(forced);
-            crate::driver::query::analyze(&mut engine, &mut state)?
+            let a = crate::driver::query::analyze(&mut engine, &mut state)?;
+            if emitted {
+                engine.reclaim_core_analysis_after_emit();
+            }
+            a
         };
         let out = QueryReport {
             changed: analysis.changed.iter().cloned().collect(),
@@ -1689,7 +1763,7 @@ impl Session {
         }
         for t in &iface.exports.types {
             out.push(item_id(ItemKind::Type, module, &t.name));
-            for c in &t.ctors {
+            for c in t.ctors.iter().filter(|c| !c.private) {
                 out.push(item_id(ItemKind::Value, module, &c.name));
             }
         }
@@ -1726,6 +1800,7 @@ impl Session {
     /// absorb the results into the per-module state, and classify
     /// per-item changes against the prior identity. Returns (parse ms,
     /// check ms, loose-unit drift).
+    #[crate::grows_stack]
     fn check_slice(
         &mut self,
         slice: &[String],
@@ -1747,7 +1822,7 @@ impl Session {
         for name in slice {
             let file = self.module_file[name].clone();
             if !parsed_by_file.contains_key(&file) {
-                let parsed = parse_source(&self.texts[&file], &file, &prelude_fixities, &exported_fixities)?;
+                let parsed = self.parse_file(&file, &self.texts[&file], &prelude_fixities, &exported_fixities)?;
                 for (m, f) in &parsed.fixities {
                     module_fixities.insert(m.clone(), f.clone());
                 }
@@ -1785,6 +1860,7 @@ impl Session {
             schema_tool: std::env::var("CINCH_SCHEMA_TOOL").ok(),
             machine_inspect_only: false,
             machine_trace_query: None,
+            ..Default::default()
         };
         let (program, ifaces, report, _diags, searches) =
             crate::check::check_program_multi_full_recorded(
@@ -1825,7 +1901,7 @@ impl Session {
         let mut fns_by: HashMap<String, Vec<FnDef>> = HashMap::new();
         let mut loose: Vec<FnDef> = Vec::new();
         for f in &program.fns {
-            match owner_module(&f.id.0, all) {
+            match owner_module(&f.id.symbol(), all) {
                 Some(m) => fns_by.entry(m).or_default().push(f.clone()),
                 None => loose.push(f.clone()),
             }
@@ -1838,7 +1914,7 @@ impl Session {
         }
         let mut inst_by: HashMap<String, Vec<InstanceDef>> = HashMap::new();
         for i in &program.instances {
-            if let Some(m) = owner_module(&i.id.0, all) {
+            if let Some(m) = owner_module(&i.id.symbol(), all) {
                 inst_by.entry(m).or_default().push(i.clone());
             }
         }
@@ -1899,6 +1975,13 @@ impl Session {
         if !report.inputs.is_empty() {
             self.staging_inputs = report.inputs.clone();
         }
+        if slice_set.len() == self.order.len() {
+            self.staged_body_reads = report.staged_body_reads;
+        } else {
+            self.staged_body_reads.extend(report.staged_body_reads);
+        }
+        self.meta_tables = report.meta_tables;
+        self.meta_table_cols = report.meta_table_cols;
 
         // Absorb every module the run covered (prelude and slice), and
         // classify the slice's changes against the prior identity. An
@@ -1945,7 +2028,7 @@ impl Session {
             .iter()
             .any(|m| self.entry_modules.contains(m))
         {
-            self.main_exit = program.main.as_ref().map(|g| g.0.clone());
+            self.main_exit = program.main.as_ref().map(|g| g.to_string());
         }
 
         // The run's raw lists: a full run is its own canonical order.
@@ -1963,14 +2046,14 @@ impl Session {
         });
         if full {
             self.layouts.fns = segment_ids(
-                &program.fns.iter().map(|f| f.id.0.clone()).collect::<Vec<_>>(),
+                &program.fns.iter().map(|f| f.id.to_string()).collect::<Vec<_>>(),
                 &self.all_modules,
             );
             self.layouts.instances = segment_ids(
                 &program
                     .instances
                     .iter()
-                    .map(|i| i.id.0.clone())
+                    .map(|i| i.id.to_string())
                     .collect::<Vec<_>>(),
                 &self.all_modules,
             );
@@ -2002,7 +2085,7 @@ impl Session {
         // A loose (owner-less) unit the layout has never seen cannot be
         // placed by the merge: report drift so the caller falls back.
         for f in &loose {
-            if !self.layouts.fns.iter().any(|s| s.ids.contains(&f.id.0)) {
+            if !self.layouts.fns.iter().any(|s| s.ids.iter().any(|x| x == f.id.as_str())) {
                 drift = true;
             }
         }
@@ -2095,7 +2178,7 @@ impl Session {
             }
             let old_surface = surface_rows(prior, id);
             let new_surface = surface_rows(fresh, id);
-            let old_body = self.body_rows_for(module, id, &self.states.get(module).map(|s| s.fns.clone()).unwrap_or_default());
+            let old_body = self.body_rows_for(module, id, self.states.get(module).map_or(&[], |s| s.fns.as_slice()));
             let new_body = self.body_rows_for(module, id, fresh_fns);
             if old_surface != new_surface {
                 changes.push((id.clone(), ChangeKind::Surface));
@@ -2116,7 +2199,7 @@ impl Session {
         let prefix = format!("{name}.");
         let owned: Vec<&FnDef> = fns
             .iter()
-            .filter(|f| f.id.0 == name || f.id.0.starts_with(&prefix))
+            .filter(|f| f.id.symbol() == name || f.id.as_str().starts_with(&prefix))
             .collect();
         body_rows(&owned)
     }
@@ -2130,7 +2213,7 @@ impl Session {
     fn merged_program(&mut self) -> Result<Program> {
         if let Some(run) = self.run.clone() {
             if run.full {
-                let main_exit = self.main_exit.clone().map(crate::core::GlobalId);
+                let main_exit = self.main_exit.clone().map(crate::core::GlobalId::from);
                 let mut program = Program::from_functions(run.fns);
                 program.total_bodies = run.total_bodies;
                 program.instances = run.instances;
@@ -2157,12 +2240,12 @@ impl Session {
             plans.extend(s.plans.clone());
             foreigns.extend(s.foreigns.clone());
         }
-        let main_exit = self.main_exit.clone().map(crate::core::GlobalId);
+        let main_exit = self.main_exit.clone().map(crate::core::GlobalId::from);
         // Refresh the layout from the merged order so the next merge
         // tracks the current structure.
-        let fns_ids: Vec<String> = fns.iter().map(|f| f.id.0.clone()).collect();
+        let fns_ids: Vec<String> = fns.iter().map(|f| f.id.to_string()).collect();
         self.layouts.fns = segment_ids(&fns_ids, &self.all_modules);
-        let inst_ids: Vec<String> = instances.iter().map(|i| i.id.0.clone()).collect();
+        let inst_ids: Vec<String> = instances.iter().map(|i| i.id.to_string()).collect();
         self.layouts.instances = segment_ids(&inst_ids, &self.all_modules);
         let law_ids: Vec<String> = laws
             .iter()
@@ -2330,6 +2413,7 @@ impl Session {
         }
         StageReport {
             mode: self.stage_mode,
+            staged_body_reads: self.staged_body_reads.clone(),
             inputs: self.staging_inputs.clone(),
             generated,
             generated_syntax,
@@ -2342,6 +2426,12 @@ impl Session {
             temporal,
             machines: Vec::new(),
             machine_trace_result: None,
+            meta_tests: Vec::new(),
+            meta_diagnostics: Vec::new(),
+            meta_tables: self.meta_tables.clone(),
+            meta_table_cols: self.meta_table_cols.clone(),
+            meta_artifacts: Vec::new(),
+            opt_hints_applied: Vec::new(),
         }
     }
 
@@ -2442,7 +2532,7 @@ impl Session {
                 out.insert(v.symbol.clone(), item_id(ItemKind::Value, m, &v.name));
             }
             for t in &iface.exports.types {
-                for c in &t.ctors {
+                for c in t.ctors.iter().filter(|c| !c.private) {
                     out.insert(format!("{m}.{}", c.name), item_id(ItemKind::Value, m, &c.name));
                 }
             }
@@ -2450,14 +2540,14 @@ impl Session {
                 out.insert(format!("{}.mk", i.id), item_id(ItemKind::Instance, m, &i.id));
             }
             for f in &state.fns {
-                let sym = f.id.0.clone();
-                if out.contains_key(&sym) {
+                let sym = f.id.to_string();
+                if out.contains_key(sym.as_str()) {
                     continue;
                 }
                 let owner = self
                     .decl_owner_of(&sym)
                     .unwrap_or_else(|| item_id(ItemKind::Value, m, &sym));
-                out.insert(sym, owner);
+                out.insert(sym.to_string(), owner);
             }
         }
         if let Some(exit) = &self.main_exit {
@@ -2499,7 +2589,7 @@ impl Session {
             }
         }
         for t in &iface.exports.types {
-            for c in &t.ctors {
+            for c in t.ctors.iter().filter(|c| !c.private) {
                 let sym = format!("{module}.{}", c.name);
                 if let Some(id) = consider(&sym, item_id(ItemKind::Value, &module, &c.name)) {
                     return Some(id);
@@ -2612,7 +2702,7 @@ impl Session {
                         if item_id(ItemKind::Type, m, &t.name) != id {
                             continue;
                         }
-                        for c in &t.ctors {
+                        for c in t.ctors.iter().filter(|c| !c.private) {
                             let ctor_id = item_id(ItemKind::Value, m, &c.name);
                             g.insert_edge(&ctor_id, &id, EdgeKind::Surface);
                         }
@@ -2694,7 +2784,7 @@ impl Session {
                     item_id(ItemKind::Type, m, &t.name),
                     ItemKind::Type,
                 ));
-                for c in &t.ctors {
+                for c in t.ctors.iter().filter(|c| !c.private) {
                     out.entry(c.name.clone()).or_default().push((
                         item_id(ItemKind::Value, m, &c.name),
                         ItemKind::Value,
@@ -2735,6 +2825,26 @@ impl Session {
         out
     }
 
+    /// Both checking and reference discovery need the project root
+    /// identity. A file stem alone loses prefixes such as `meta/`.
+    fn parse_file(
+        &self,
+        file: &str,
+        text: &str,
+        base: &FixityTable,
+        tables: &HashMap<String, FixityTable>,
+    ) -> Result<crate::parser::ParsedModules> {
+        let tokens = super::source_tokens(text, file)?;
+        super::parse_source_tokens_with_root_opts(
+            &tokens,
+            file,
+            self.file_root.get(file).map(String::as_str).unwrap_or(""),
+            self.file_allow_multi.get(file).copied().unwrap_or(true),
+            base,
+            tables,
+        )
+    }
+
     /// Parse one file for graph construction, threading the prelude and
     /// already-parsed siblings' fixities (an operator-heavy module must
     /// parse the same way the checker parsed it, or edges would be
@@ -2758,13 +2868,13 @@ impl Session {
                 break;
             }
             let Some(t) = self.texts.get(f) else { continue };
-            if let Ok(pm) = parse_source(t, f, &prelude.base, &tables) {
+            if let Ok(pm) = self.parse_file(f, t, &prelude.base, &tables) {
                 for (m, fix) in &pm.exported_fixities {
                     tables.insert(m.clone(), fix.clone());
                 }
             }
         }
-        parse_source(text, file, &prelude.base, &tables)
+        self.parse_file(file, text, &prelude.base, &tables)
     }
 
     // -------------------------------------------------------- rebuild manifest
@@ -2859,24 +2969,23 @@ fn contract_facts_of(iface: &Iface, id: &str) -> Vec<String> {
 
 /// The graph item a declaration owns (the value or instance its
 /// equations elaborate into).
+#[crate::grows_stack]
 fn decl_item_of(d: &Decl, module: &str) -> Option<String> {
     match d {
         Decl::ValueSig { name, .. } => Some(item_id(ItemKind::Value, module, &name.text)),
         Decl::Equation { eq, .. } => Some(item_id(ItemKind::Value, module, &eq.name.text)),
-        Decl::Instance(i) => Some(item_id(ItemKind::Instance, module, &i.name.text)),
+        Decl::Instance(i) => i.name.as_ref().map(|n| item_id(ItemKind::Instance, module, &n.text)),
         Decl::Data(data) => Some(item_id(ItemKind::Type, module, &data.name.text)),
-        Decl::Record(r) | Decl::Codata(r) => Some(item_id(ItemKind::Type, module, &r.name.text)),
+        Decl::Codata(r) => Some(item_id(ItemKind::Type, module, &r.name.text)),
+        Decl::OpenData(r) => Some(item_id(ItemKind::Type, module, &r.name.text)),
+        Decl::TypeAlias(a) => Some(item_id(ItemKind::Type, module, &a.name.text)),
         Decl::Signature(s) => Some(item_id(ItemKind::Class, module, &s.name.text)),
-        Decl::Refine(r) => Some(item_id(ItemKind::Type, module, &r.name.text)),
         Decl::Prop(p) => Some(item_id(ItemKind::Type, module, &p.name.text)),
         Decl::TypeFamily(tf) => Some(item_id(ItemKind::Type, module, &tf.name.text)),
-        Decl::DataFamily(df) => Some(item_id(ItemKind::Type, module, &df.name.text)),
         Decl::Prim(p) => Some(item_id(ItemKind::Value, module, &p.name.text)),
         Decl::Static(st) => Some(item_id(ItemKind::Value, module, &st.name.text)),
         Decl::OpaqueType(o) => Some(item_id(ItemKind::Type, module, &o.name.text)),
-        Decl::Contract(c) => Some(item_id(ItemKind::Value, module, &c.target.text)),
         Decl::Attributed { inner, .. } => decl_item_of(inner, module),
-        Decl::NameSpliced { inner, .. } => decl_item_of(inner, module),
         _ => None,
     }
 }
@@ -2906,7 +3015,7 @@ fn resolve_ref(
         }
     };
     if !r.quals.is_empty() {
-        let qual = r.quals.join(".");
+        let qual = r.quals.join("/");
         if qual == module {
             if let Some(items) = exports.get(&r.name) {
                 let own: Vec<String> = items
@@ -2949,13 +3058,13 @@ trait Identifiable {
 
 impl Identifiable for FnDef {
     fn ident(&self) -> String {
-        self.id.0.clone()
+        self.id.to_string()
     }
 }
 
 impl Identifiable for InstanceDef {
     fn ident(&self) -> String {
-        self.id.0.clone()
+        self.id.to_string()
     }
 }
 

@@ -1,0 +1,837 @@
+-- | High-level Kafka Consumer: manual assignment, topic subscription, Fetch
+-- polling with RecordBatch v2 decoding, seek/position/ListOffsets, offset
+-- commits (OffsetCommit / OffsetFetch), and partition pause/resume.
+
+import data/bool
+import data/bytes hiding (get-u8)
+import data/core
+import data/list hiding (Cons, List, Nil)
+import data/list as list
+import data/machine
+import data/mutable/var (Var, read, write)
+import data/mutable/var as var
+import data/nat
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import data/string as string
+import kafka/client/assignor (
+  CooperativeStickyAssignor, RangeAssignor, RoundRobinAssignor, StickyAssignor, Strategy
+)
+import kafka/client/config (ConsumerConfig, GroupConfig, LogAndRaise, Sync, validate-consumer)
+import kafka/client/group (
+  Failed, Membership, MembershipLost, RejoinPending, ReprepareRequired, Service, join-and-sync,
+  rejoin-and-sync, service-commit-async, service-event, service-guard-generation,
+  service-set-membership, service-suspend-membership, txn-metadata
+)
+import kafka/client/group as group
+import kafka/client/metadata
+import kafka/client/transaction
+import kafka/common
+import kafka/errors (ConfigurationError, NetworkError, UnknownError, mk-kafka-error)
+import kafka/errors as errors
+import kafka/network/cluster
+import kafka/network/connection (BrokerConnection, conn-api-versions, conn-connect)
+import kafka/protocol/generated/fetch-request as FReq
+import kafka/protocol/generated/fetch-response as FResp
+import kafka/protocol/generated/list-offsets-request as LoReq
+import kafka/protocol/generated/list-offsets-response as LoResp
+import kafka/protocol/generated/offset-fetch-request as OfReq
+import kafka/protocol/generated/offset-fetch-response as OfResp
+import kafka/protocol/message
+import kafka/protocol/primitives
+import kafka/protocol/record-batch (Record, RecordBatch, decode-record-batches)
+import kafka/protocol/record-batch as record-batch
+import kafka/protocol/version-negotiation
+import kafka/protocol/wire as wire
+
+export Consumer, new, from-connection, connection
+export assign, assignment, subscribe
+export seek, seek-to-beginning, seek-to-end, position
+export pause, consumer-resume, paused
+export poll, commit-sync, commit-offsets, committed
+export close
+export from-pool, group-id, positions, set-isolation
+export config, subscribe-group, group-metadata
+export RebalanceHooks (..), default-rebalance-hooks, poll-with-hooks
+export group-service, with-deadline
+export commit-offsets-async
+
+data PartitionPos = {
+  tp: TopicPartition,
+  offset: I64,
+}
+data ConsumerSubscription = {
+  config: GroupConfig,
+  strategy: Strategy,
+  membership: Membership,
+  service: Service,
+}
+-- Hooks run only on the foreground driver, never on the heartbeat worker.
+data RebalanceHooks (r: Region) = {
+  before-rejoin: [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error Unit,
+  revoked: list/List TopicPartition -> [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error Unit,
+  lost: list/List TopicPartition -> [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error Unit,
+  assigned: list/List TopicPartition -> [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error Unit,
+}
+default-rebalance-hooks: forall (r: Region). RebalanceHooks r
+default-rebalance-hooks = RebalanceHooks {
+  before-rejoin = Ok (), revoked = \_ -> Ok (),
+  lost = \_ -> Ok (), assigned = \_ -> Ok ()
+}
+
+data ConsumerState = {
+  assigned: list/List TopicPartition,
+  positions: list/List PartitionPos,
+  paused: list/List TopicPartition,
+  isolation-level: IsolationLevel,
+  closed: Bool,
+  owns-pool: Bool,
+  subscription: Option ConsumerSubscription,
+}
+data Consumer (r: Region)
+  | MkConsumer: ConsumerConfig -> BrokerPool r -> Var r ConsumerState -> Consumer r
+
+from-connection: forall (r: Region). ConsumerConfig -> BrokerConnection r -> [Mut r] Result errors/Error (Consumer r)
+from-connection cfg conn =
+  consumer-create cfg (pool-from-connection cfg.connection conn) True
+
+from-pool: forall (r: Region). ConsumerConfig -> BrokerPool r -> [Mut r] Result errors/Error (Consumer r)
+from-pool cfg pool = consumer-create cfg pool False
+
+consumer-create: forall (r: Region). ConsumerConfig -> BrokerPool r -> Bool -> [Mut r] Result errors/Error (Consumer r)
+consumer-create cfg pool owns-pool =
+  case validate-consumer cfg of
+    Err e -> Err e
+    Ok _ -> do
+      let st = ConsumerState {
+        assigned = list/Nil,
+        positions = list/Nil,
+        paused = list/Nil,
+        isolation-level = cfg.isolation-level,
+        owns-pool = owns-pool,
+        closed = False,
+        subscription = None
+      }
+      st-var <- var/new st
+      Ok (MkConsumer cfg pool st-var)
+
+new: forall (r: Region). BrokerAddress -> ConsumerConfig -> [IO, Mut r, Cancel r] Result errors/Error (Consumer r)
+new addr cfg =
+  case validate-consumer cfg of
+    Err e -> Err e
+    Ok _ ->
+      case conn-connect addr cfg.connection of
+        Err e -> Err e
+        Ok conn -> from-connection cfg conn
+
+connection: forall (r: Region). Consumer r -> BrokerConnection r
+connection c = case c of
+  MkConsumer _ pool _ -> pool-bootstrap pool
+
+-- | A task-local cleanup view, not a new client. The original pool resources,
+-- positions, subscription, ownership and closed state remain exactly shared.
+with-deadline: forall (r: Region). Consumer r -> I64 -> Bool -> Consumer r
+with-deadline c deadline honor-cancel = case c of
+  MkConsumer cfg pool state -> MkConsumer cfg (pool-with-deadline pool deadline honor-cancel) state
+
+group-id: forall (r: Region). Consumer r -> String
+group-id c = case c of MkConsumer cfg _ _ -> cfg.group-id
+
+config: forall (r: Region). Consumer r -> ConsumerConfig
+config c = case c of MkConsumer cfg _ _ -> cfg
+
+group-metadata: forall (r: Region). Consumer r -> [Mut r] Option TxnGroupMetadata
+group-metadata c = case c of
+  MkConsumer _ _ st-var -> case (read st-var).subscription of
+    None -> None
+    Some subscription -> Some (txn-metadata subscription.membership)
+
+positions: forall (r: Region). Consumer r -> [Mut r] list/List (TopicPartition, I64)
+positions c = case c of
+  MkConsumer _ _ st-var -> do
+    st <- read st-var
+    pos-to-pairs st.positions
+
+set-isolation: forall (r: Region). Consumer r -> IsolationLevel -> [Mut r] Unit
+set-isolation c isolation = case c of
+  MkConsumer _ _ st-var -> do
+    st <- read st-var
+    write st-var (ConsumerState {
+      assigned = st.assigned, positions = st.positions, paused = st.paused,
+      isolation-level = isolation, owns-pool = st.owns-pool, closed = st.closed,
+      subscription = st.subscription
+    })
+
+tp-in: TopicPartition -> list/List TopicPartition -> Bool
+tp-in x xs = case xs of
+  list/Nil -> False
+  list/Cons y rest -> if topic-partition-eq x y then True else tp-in x rest
+
+lookup-pos: TopicPartition -> list/List PartitionPos -> Option I64
+lookup-pos tp xs = case xs of
+  list/Nil -> None
+  list/Cons pp rest -> if topic-partition-eq pp.tp tp then Some pp.offset else lookup-pos tp rest
+
+upsert-pos: TopicPartition -> I64 -> list/List PartitionPos -> list/List PartitionPos
+upsert-pos tp off xs = case xs of
+  list/Nil -> [PartitionPos { tp = tp, offset = off }]
+  list/Cons pp rest ->
+    if topic-partition-eq pp.tp tp then list/Cons (PartitionPos { tp = tp, offset = off }) rest
+    else list/Cons pp (upsert-pos tp off rest)
+
+init-positions: list/List TopicPartition -> list/List PartitionPos -> list/List PartitionPos
+init-positions tps acc = case tps of
+  list/Nil -> acc
+  list/Cons tp rest ->
+    let acc1 = (case lookup-pos tp acc of
+      Some _ -> acc
+      None -> upsert-pos tp 0 acc) in
+    init-positions rest acc1
+
+-- Explicit assignment never silently bypasses an active group subscription.
+assign: forall (r: Region). Consumer r -> list/List TopicPartition -> [Mut r] Result errors/Error Unit
+assign c tps = case c of
+  MkConsumer _ _ st-var -> do
+    st <- read st-var
+    if st.closed then Err (mk-kafka-error NetworkError "consumer is closed")
+      else case st.subscription of
+        Some _ -> Err (mk-kafka-error (ConfigurationError ["manual assignment conflicts with active subscription"]) "manual assignment conflicts with active subscription")
+        None -> do
+          _ <- write st-var (ConsumerState {
+            assigned = tps,
+            positions = init-positions tps (retained-positions tps st.positions),
+            paused = retain-tps st.paused tps,
+            isolation-level = st.isolation-level,
+            owns-pool = st.owns-pool, closed = st.closed, subscription = None
+          })
+          Ok ()
+
+assignment: forall (r: Region). Consumer r -> [Mut r] list/List TopicPartition
+assignment c = case c of
+  MkConsumer _ _ st-var -> do
+    st <- read st-var
+    st.assigned
+
+group-service: forall (r: Region). Consumer r -> [Mut r] Option Service
+group-service c = case c of
+  MkConsumer _ _ state -> case (read state).subscription of
+    None -> None
+    Some subscription -> Some subscription.service
+
+-- | Subscribe through the coordinator; explicit consumer-assign remains the
+-- manual-assignment API. A subscription resumes broker-committed offsets.
+subscribe: forall (r: Region). Service -> Consumer r -> list/List String -> [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error (list/List TopicPartition)
+subscribe service c topics = subscribe-group service c (GroupConfig {
+  consumer = config c, topics = topics, assignor-name = "range",
+  commit-mode = Sync, on-error = LogAndRaise, poll-timeout-ms = 1000, close-timeout-ms = 30000
+})
+
+subscription-strategy: String -> Result errors/Error Strategy
+subscription-strategy name =
+  if eq-i64 (string/compare name "range") 0 then Ok RangeAssignor
+  else if eq-i64 (string/compare name "roundrobin") 0 then Ok RoundRobinAssignor
+  else if eq-i64 (string/compare name "sticky") 0 then Ok StickyAssignor
+  else if eq-i64 (string/compare name "cooperative-sticky") 0 then Ok CooperativeStickyAssignor
+  else Err (mk-kafka-error (ConfigurationError ["unknown group assignor"]) "unknown group assignor")
+
+subscription-counts: ClusterMetadata -> list/List String -> list/List (String, I32)
+subscription-counts msg-meta topics = case topics of
+  list/Nil -> list/Nil
+  list/Cons topic rest -> list/Cons (topic, partition-count msg-meta topic) (subscription-counts msg-meta rest)
+
+retain-tps: list/List TopicPartition -> list/List TopicPartition -> list/List TopicPartition
+retain-tps previous assigned = case previous of
+  list/Nil -> list/Nil
+  list/Cons tp rest -> if tp-in tp assigned then list/Cons tp (retain-tps rest assigned) else retain-tps rest assigned
+
+subscription-state: ConsumerState -> Option ConsumerSubscription -> list/List TopicPartition -> list/List PartitionPos -> ConsumerState
+subscription-state st subscription assigned positions = ConsumerState {
+  assigned = assigned, positions = positions, paused = retain-tps st.paused assigned,
+  isolation-level = st.isolation-level, closed = st.closed, owns-pool = st.owns-pool,
+  subscription = subscription
+}
+
+initialize-subscription: forall (r: Region). Consumer r -> OffsetReset -> list/List TopicPartition -> [IO, Mut r, Cancel r] Result errors/Error Unit
+initialize-subscription c reset partitions = case partitions of
+  list/Nil -> Ok ()
+  list/Cons tp rest -> case committed c tp of
+    Err e -> Err e
+    Ok stored -> do
+      moved <- case stored of
+        Some offset -> do
+          _ <- seek c tp offset
+          Ok ()
+        None -> case reset of
+          OffsetEarliest -> seek-to-beginning c [tp]
+          OffsetLatest -> seek-to-end c [tp]
+          OffsetNone -> Err (errors/from-code 1 "no committed offset and auto-offset-reset is none")
+      case moved of Err e -> Err e; Ok _ -> initialize-subscription c reset rest
+
+subscribe-group: forall (r: Region). Service -> Consumer r -> GroupConfig -> [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error (list/List TopicPartition)
+subscribe-group service c group = case service-event service of
+  Some (Failed error) -> Err error
+  Some (ReprepareRequired error) -> Err error
+  Some (MembershipLost _) -> subscribe-with-hooks service c group default-rebalance-hooks True
+  _ -> subscribe-with-hooks service c group default-rebalance-hooks False
+
+subtract-tps: list/List TopicPartition -> list/List TopicPartition -> list/List TopicPartition
+subtract-tps previous assigned = case previous of
+  list/Nil -> list/Nil
+  list/Cons tp rest -> if tp-in tp assigned then subtract-tps rest assigned else list/Cons tp (subtract-tps rest assigned)
+
+retained-positions: list/List TopicPartition -> list/List PartitionPos -> list/List PartitionPos
+retained-positions keep positions = case positions of
+  list/Nil -> list/Nil
+  list/Cons position rest -> if tp-in position.tp keep then list/Cons position (retained-positions keep rest)
+    else retained-positions keep rest
+
+cooperative-release: forall (r: Region). Service -> Consumer r -> GroupConfig -> Strategy -> list/List (String, I32) -> RebalanceHooks r -> list/List TopicPartition -> Membership -> [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error Membership
+cooperative-release service c group strategy counts hooks previous membership =
+  cooperative-release-rounds service c group strategy counts hooks previous membership (length-nat previous)
+
+-- Each round that revokes something keeps a strict subset of `previous`, so
+-- `previous` is empty (and nothing is revoked) after at most its length in
+-- rounds; `rounds` counts that bound down.
+#[decreases(rounds)]
+cooperative-release-rounds: forall (r: Region). Service -> Consumer r -> GroupConfig -> Strategy -> list/List (String, I32) -> RebalanceHooks r -> list/List TopicPartition -> Membership -> Nat -> [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error Membership
+cooperative-release-rounds service c group strategy counts hooks previous membership rounds =
+  case service-set-membership service membership of
+    Err error -> Err error
+    Ok _ ->
+      let revoked = subtract-tps previous membership.assigned-partitions in
+      case revoked of
+        list/Nil -> Ok membership
+        _ -> if rounds == 0 then Ok membership else case hooks.revoked revoked of
+          Err error -> Err error
+          Ok _ -> case c of
+            MkConsumer _ pool state -> do
+              current <- read state
+              let keep = retain-tps previous membership.assigned-partitions
+              _ <- write state (subscription-state current current.subscription keep (retained-positions keep current.positions))
+              case rejoin-and-sync pool group strategy counts membership keep of
+                Err error -> Err error
+                Ok next -> cooperative-release-rounds service c group strategy counts hooks keep next (rounds - 1)
+
+checked-subscription-hook: Service -> Result errors/Error Unit -> [MVar] Result errors/Error Unit
+checked-subscription-hook service outcome = case outcome of
+  Err _ -> outcome
+  Ok _ -> case service-event service of
+    Some (Failed error) -> Err error
+    Some (ReprepareRequired error) -> Err error
+    _ -> outcome
+
+subscribe-with-hooks: forall (r: Region). Service -> Consumer r -> GroupConfig -> RebalanceHooks r -> Bool -> [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error (list/List TopicPartition)
+subscribe-with-hooks service c group hooks lost = case c of
+  MkConsumer cfg pool st-var -> do
+    st <- read st-var
+    if st.closed then Err (mk-kafka-error NetworkError "consumer is closed")
+      else if eq-i64 (string/compare cfg.group-id "") 0 then Err (errors/from-code 24 "subscribe requires a nonempty group ID")
+      else if ne-i64 (string/compare cfg.group-id group.consumer.group-id) 0 then Err (errors/from-code 24 "subscription group differs from consumer group")
+      else case subscription-strategy group.assignor-name of
+        Err e -> Err e
+        Ok strategy -> do
+          prepare <- case st.subscription of
+            None -> Ok ()
+            Some previous ->
+              if lost then hooks.lost st.assigned
+              else hooks.before-rejoin
+          prepared <- checked-subscription-hook service prepare
+          case prepared of
+            Err error -> Err error
+            Ok _ -> do
+              _ <- service-suspend-membership service
+              let cooperative = (case strategy of CooperativeStickyAssignor -> True; _ -> False)
+              let retained = (case st.subscription of None -> list/Nil; Some _ -> if lost then list/Nil else st.assigned)
+              revoke <- case lost || cooperative of
+                True -> Ok ()
+                False -> hooks.revoked st.assigned
+              case revoke of
+                Err error -> Err error
+                Ok _ -> do
+                  let owned = if cooperative then retained else list/Nil
+                  _ <- write st-var (subscription-state st st.subscription owned (retained-positions owned st.positions))
+                  case pool-refresh-metadata pool group.topics of
+                    Err e -> Err e
+                    Ok msg-meta -> do
+                      let counts = subscription-counts msg-meta group.topics
+                      joined <- case st.subscription of
+                        None -> join-and-sync pool group strategy counts
+                        Some previous -> case rejoin-and-sync pool group strategy counts previous.membership owned of
+                          Ok membership -> Ok membership
+                          Err error ->
+                            if eq-i16 error.error-code 25 then do
+                              notified <- case lost of
+                                True -> Ok ()
+                                False -> do
+                                  cur-asgn <- assignment c
+                                  hooks.lost cur-asgn
+                              case checked-subscription-hook service notified of
+                                Err hook-error -> Err hook-error
+                                Ok _ -> do
+                                  current <- read st-var
+                                  _ <- write st-var (subscription-state current current.subscription list/Nil list/Nil)
+                                  join-and-sync pool group strategy counts
+                            else Err error
+                      case joined of
+                        Err error -> Err error
+                        Ok joined-membership -> do
+                          settled <- case cooperative of
+                            True -> do
+                              cur-asgn <- assignment c
+                              cooperative-release service c group strategy counts hooks cur-asgn joined-membership
+                            False -> case service-set-membership service joined-membership of
+                              Err error -> Err error
+                              Ok _ -> Ok joined-membership
+                          case settled of
+                            Err error -> Err error
+                            Ok membership -> do
+                              current <- read st-var
+                              let keep = retain-tps current.assigned membership.assigned-partitions
+                              let subscription = ConsumerSubscription { config = group, strategy = strategy, membership = membership, service = service }
+                              _ <- write st-var (subscription-state current (Some subscription) membership.assigned-partitions (retained-positions keep current.positions))
+                              case initialize-subscription c cfg.auto-offset-reset (subtract-tps membership.assigned-partitions keep) of
+                                Err error -> Err error
+                                Ok _ -> case hooks.assigned (subtract-tps membership.assigned-partitions keep) of
+                                  Err error -> Err error
+                                  Ok _ -> case service-guard-generation service membership of
+                                    Err error -> Err error
+                                    Ok _ -> Ok membership.assigned-partitions
+
+collect-all-tps: ClusterMetadata -> list/List String -> list/List TopicPartition
+collect-all-tps msg-meta xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons t rest -> list-append (topic-partitions msg-meta t) (collect-all-tps msg-meta rest)
+
+seek: forall (r: Region). Consumer r -> TopicPartition -> I64 -> [Mut r] Unit
+seek c tp off = case c of
+  MkConsumer _ _ st-var -> do
+    st <- read st-var
+    write st-var (ConsumerState {
+      assigned = st.assigned,
+      positions = upsert-pos tp off st.positions,
+      paused = st.paused,
+      isolation-level = st.isolation-level,
+      owns-pool = st.owns-pool,
+      closed = st.closed,
+      subscription = st.subscription
+    })
+
+position: forall (r: Region). Consumer r -> TopicPartition -> [Mut r] Option I64
+position c tp = case c of
+  MkConsumer _ _ st-var -> do
+    st <- read st-var
+    lookup-pos tp st.positions
+
+remove-tp-from: TopicPartition -> list/List TopicPartition -> list/List TopicPartition
+remove-tp-from target-tp xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons x rest ->
+    if topic-partition-eq x target-tp then remove-tp-from target-tp rest
+    else list/Cons x (remove-tp-from target-tp rest)
+
+add-unique-tps: list/List TopicPartition -> list/List TopicPartition -> list/List TopicPartition
+add-unique-tps news cur = case news of
+  list/Nil -> cur
+  list/Cons tp rest ->
+    if tp-in tp cur then add-unique-tps rest cur
+    else add-unique-tps rest (list/Cons tp cur)
+
+remove-tps-list: list/List TopicPartition -> list/List TopicPartition -> list/List TopicPartition
+remove-tps-list drops cur = case drops of
+  list/Nil -> cur
+  list/Cons tp rest -> remove-tps-list rest (remove-tp-from tp cur)
+
+pause: forall (r: Region). Consumer r -> list/List TopicPartition -> [Mut r] Unit
+pause c tps = case c of
+  MkConsumer _ _ st-var -> do
+    st <- read st-var
+    write st-var (ConsumerState {
+      assigned = st.assigned,
+      positions = st.positions,
+      paused = add-unique-tps tps st.paused,
+      isolation-level = st.isolation-level,
+      owns-pool = st.owns-pool,
+      closed = st.closed,
+      subscription = st.subscription
+    })
+
+consumer-resume: forall (r: Region). Consumer r -> list/List TopicPartition -> [Mut r] Unit
+consumer-resume c tps = case c of
+  MkConsumer _ _ st-var -> do
+    st <- read st-var
+    write st-var (ConsumerState {
+      assigned = st.assigned,
+      positions = st.positions,
+      paused = remove-tps-list tps st.paused,
+      isolation-level = st.isolation-level,
+      owns-pool = st.owns-pool,
+      closed = st.closed,
+      subscription = st.subscription
+    })
+
+paused: forall (r: Region). Consumer r -> [Mut r] list/List TopicPartition
+paused c = case c of
+  MkConsumer _ _ st-var -> do
+    st <- read st-var
+    st.paused
+
+-- | Seek via ListOffsets RPC (timestamp -2 = earliest, -1 = latest).
+seek-by-timestamp: forall (r: Region). Consumer r -> list/List TopicPartition -> I64 -> [IO, Mut r, Cancel r] Result errors/Error Unit
+seek-by-timestamp c tps ts = case tps of
+  list/Nil -> Ok ()
+  list/Cons tp rest -> case c of
+    MkConsumer cfg pool st-var -> do
+      st <- read st-var
+      bav <- conn-api-versions (pool-bootstrap pool)
+      let ver = (case negotiate-for-meta bav LoReq/list-offsets-request-meta 5 of Ok v -> v; Err _ -> 5)
+      let lp = LoReq/ListOffsetsPartition {
+        partition-index = tp.partition,
+        current-leader-epoch = -1,
+        timestamp = ts
+      }
+      let lt = LoReq/ListOffsetsTopic { name = mk-kafka-string tp.topic, partitions = mk-kafka-array [lp] }
+      let req = LoReq/ListOffsetsRequest {
+        replica-id = -1,
+        isolation-level = isolation-to-i8 st.isolation-level,
+        topics = mk-kafka-array [lt],
+        timeout-ms = 30000
+      }
+      if eq-i8 (isolation-to-i8 st.isolation-level) 1 && lt-i16 ver 2 then Err (errors/from-code 35 "read_committed ListOffsets requires version 2")
+        else case LoReq/encode ver req of
+          Err we -> Err (mk-kafka-error NetworkError (wire/error-message we))
+          Ok body ->
+            case pool-rpc-leader pool tp LoReq/list-offsets-request-meta ver body (\raw ->
+              case LoResp/decode ver raw of
+                Err we -> Err (mk-kafka-error NetworkError (wire/error-message we))
+                Ok resp -> extract-lo-offset tp (array-items resp.topics)) 3 100 of
+              Err e -> Err e
+              Ok off -> do
+                _ <- seek c tp off
+                seek-by-timestamp c rest ts
+
+extract-lo-offset: TopicPartition -> list/List LoResp/ListOffsetsTopicResponse -> Result errors/Error I64
+extract-lo-offset tp topics = case topics of
+  list/Nil -> Err (mk-kafka-error NetworkError "ListOffsets omitted requested topic/partition")
+  list/Cons topic rest ->
+    if eq-i64 (string/compare tp.topic (string-or "" topic.name)) 0 then extract-lo-partition tp.partition (array-items topic.partitions)
+    else extract-lo-offset tp rest
+
+extract-lo-partition: I32 -> list/List LoResp/ListOffsetsPartitionResponse -> Result errors/Error I64
+extract-lo-partition partition parts = case parts of
+  list/Nil -> Err (mk-kafka-error NetworkError "ListOffsets omitted requested partition")
+  list/Cons part rest ->
+    if ne-i32 partition part.partition-index then extract-lo-partition partition rest
+    else if ne-i16 part.error-code 0 then Err (errors/from-code part.error-code "ListOffsets")
+    else if lt-i64 part.offset 0 then Err (mk-kafka-error NetworkError "ListOffsets returned invalid negative offset")
+    else Ok part.offset
+
+seek-to-beginning: forall (r: Region). Consumer r -> list/List TopicPartition -> [IO, Mut r, Cancel r] Result errors/Error Unit
+seek-to-beginning c tps = seek-by-timestamp c tps -2
+
+seek-to-end: forall (r: Region). Consumer r -> list/List TopicPartition -> [IO, Mut r, Cancel r] Result errors/Error Unit
+seek-to-end c tps = seek-by-timestamp c tps -1
+
+-- The broker supplies aborted transaction starts, not prefiltered data.
+-- Track each PID until its abort marker; retain later ranges for the same PID.
+aborted-batch: RecordBatch -> list/List FResp/AbortedTransaction -> Bool
+aborted-batch batch aborted = case aborted of
+  list/Nil -> False
+  list/Cons tx rest ->
+    if eq-i64 tx.producer-id batch.producer-id && le-i64 tx.first-offset batch.base-offset then True
+    else aborted-batch batch rest
+
+after-control: RecordBatch -> list/List FResp/AbortedTransaction -> list/List FResp/AbortedTransaction
+after-control batch aborted = case aborted of
+  list/Nil -> list/Nil
+  list/Cons tx rest ->
+    if eq-i64 tx.producer-id batch.producer-id && le-i64 tx.first-offset batch.base-offset then after-control batch rest
+    else list/Cons tx (after-control batch rest)
+
+batches-to-consumer-records: IsolationLevel -> list/List FResp/AbortedTransaction -> I64 -> String -> I32 -> I64 -> list/List RecordBatch -> (list/List ConsumerRecord, I64)
+batches-to-consumer-records isolation aborted limit topic pid min-off batches = case batches of
+  list/Nil -> (list/Nil, min-off)
+  list/Cons batch rest ->
+    if ge-i64 batch.base-offset limit then (list/Nil, min-off)
+    else
+      let skip = (case isolation of
+        ReadCommitted -> batch.attributes.is-transactional && aborted-batch batch aborted
+        ReadUncommitted -> False) in
+      if batch.attributes.is-control || skip then
+        let end = wrapping-add-i64 (wrapping-add-i64 batch.base-offset (i32-to-i64 batch.last-offset-delta)) 1 in
+        let bounded = if gt-i64 end limit then limit else end in
+        let hi = if gt-i64 bounded min-off then bounded else min-off in
+        let remaining = if batch.attributes.is-control then after-control batch aborted else aborted in
+        batches-to-consumer-records isolation remaining limit topic pid hi rest
+      else
+        let (records, hi1) = records-to-consumer topic pid batch.base-offset batch.base-timestamp min-off limit batch.records in
+        let (more, hi2) = batches-to-consumer-records isolation aborted limit topic pid hi1 rest in
+        (list-append records more, hi2)
+
+records-to-consumer: String -> I32 -> I64 -> I64 -> I64 -> I64 -> list/List Record -> (list/List ConsumerRecord, I64)
+records-to-consumer topic pid base-off base-ts min-off limit records = case records of
+  list/Nil -> (list/Nil, min-off)
+  list/Cons rec rest ->
+    let off = wrapping-add-i64 base-off (i32-to-i64 rec.offset-delta) in
+    if ge-i64 off limit then (list/Nil, min-off)
+    else if lt-i64 off min-off then records-to-consumer topic pid base-off base-ts min-off limit rest
+    else
+      let current = ConsumerRecord {
+        topic = topic, partition = pid, offset = off,
+        timestamp = wrapping-add-i64 base-ts rec.timestamp-delta,
+        key = rec.key, val = rec.val, headers = rec.headers
+      } in
+      let (more, hi) = records-to-consumer topic pid base-off base-ts (wrapping-add-i64 off 1) limit rest in
+      (list/Cons current more, hi)
+
+build-fetch-topics: ConsumerConfig -> list/List TopicPartition -> list/List PartitionPos -> list/List TopicPartition -> list/List FReq/FetchRequestFetchTopic
+build-fetch-topics cfg assigned positions paused = case assigned of
+  list/Nil -> list/Nil
+  list/Cons tp rest ->
+    if tp-in tp paused then build-fetch-topics cfg rest positions paused
+    else
+      let fetch-off = case lookup-pos tp positions of None -> (0: I64); Some o -> o in
+      let fp = FReq/FetchRequestFetchPartition {
+        partition = tp.partition,
+        current-leader-epoch = -1,
+        fetch-offset = fetch-off,
+        last-fetched-epoch = -1,
+        log-start-offset = -1,
+        partition-max-bytes = cfg.max-partition-fetch-bytes,
+        replica-directory-id = null-uuid,
+        high-watermark = 9223372036854775807
+      } in
+      let ft = FReq/FetchRequestFetchTopic {
+        topic = mk-kafka-string tp.topic,
+        topic-id = null-uuid,
+        partitions = mk-kafka-array [fp]
+      } in
+      list/Cons ft (build-fetch-topics cfg rest positions paused)
+
+extract-fetch-parts: IsolationLevel -> String -> list/List FResp/FetchResponsePartitionData -> list/List PartitionPos -> Result errors/Error (list/List ConsumerRecord, list/List PartitionPos)
+extract-fetch-parts isolation topic pds positions = case pds of
+  list/Nil -> Ok (list/Nil, positions)
+  list/Cons pd rest ->
+    if ne-i16 pd.error-code 0 then
+      Err (errors/from-code pd.error-code "Fetch")
+    else
+      let tp = TopicPartition { topic = topic, partition = pd.partition-index } in
+      let cur-off = case lookup-pos tp positions of None -> (0: I64); Some o -> o in
+      let raw = bytes-or (bytes/new 0) pd.records in
+      case decode-record-batches raw of
+        Err be -> Err (mk-kafka-error UnknownError (record-batch/error-message be))
+        Ok batches ->
+          let limit = (case isolation of ReadCommitted -> pd.last-stable-offset; ReadUncommitted -> pd.high-watermark) in
+          let (crs, next-off) = batches-to-consumer-records isolation (array-items pd.aborted-transactions) limit topic pd.partition-index cur-off batches in
+          let pos1 = upsert-pos tp next-off positions in
+          case extract-fetch-parts isolation topic rest pos1 of
+            Err e -> Err e
+            Ok (rest-crs, pos2) -> Ok (list-append crs rest-crs, pos2)
+
+extract-fetch-partition: IsolationLevel -> TopicPartition -> list/List FResp/FetchResponsePartitionData -> list/List PartitionPos -> Result errors/Error (list/List ConsumerRecord, list/List PartitionPos)
+extract-fetch-partition isolation tp parts positions = case parts of
+  list/Nil -> Err (mk-kafka-error NetworkError "Fetch omitted requested partition")
+  list/Cons part rest ->
+    if eq-i32 tp.partition part.partition-index then extract-fetch-parts isolation tp.topic [part] positions
+    else extract-fetch-partition isolation tp rest positions
+
+extract-fetch-topic: IsolationLevel -> TopicPartition -> list/List FResp/FetchableTopicResponse -> list/List PartitionPos -> Result errors/Error (list/List ConsumerRecord, list/List PartitionPos)
+extract-fetch-topic isolation tp topics positions = case topics of
+  list/Nil -> Err (mk-kafka-error NetworkError "Fetch omitted requested topic")
+  list/Cons topic rest ->
+    if eq-i64 (string/compare tp.topic (string-or "" topic.topic)) 0 then extract-fetch-partition isolation tp (array-items topic.partitions) positions
+    else extract-fetch-topic isolation tp rest positions
+
+poll-partitions: forall (r: Region). ConsumerConfig -> BrokerPool r -> IsolationLevel -> list/List TopicPartition -> list/List PartitionPos -> list/List TopicPartition -> I32 -> [IO, Mut r, Cancel r] Result errors/Error (list/List ConsumerRecord, list/List PartitionPos)
+poll-partitions cfg pool isolation assigned positions paused timeout-ms = case assigned of
+  list/Nil -> Ok (list/Nil, positions)
+  list/Cons tp rest ->
+    if tp-in tp paused then poll-partitions cfg pool isolation rest positions paused timeout-ms
+    else do
+      bav <- conn-api-versions (pool-bootstrap pool)
+      let ver = (case negotiate-for-meta bav FReq/fetch-request-meta 11 of Ok v -> if gt-i16 v 11 then 11 else v; Err _ -> 11)
+      let req = FReq/FetchRequest {
+        cluster-id = null-kafka-string, replica-id = -1,
+        replica-state = FReq/default-replica-state,
+        max-wait-ms = timeout-ms, min-bytes = cfg.fetch-min-bytes, max-bytes = cfg.fetch-max-bytes,
+        isolation-level = isolation-to-i8 isolation, session-id = 0, session-epoch = -1,
+        topics = mk-kafka-array (build-fetch-topics cfg [tp] positions list/Nil),
+        forgotten-topics-data = empty-kafka-array, rack-id = mk-kafka-string ""
+      }
+      if eq-i8 (isolation-to-i8 isolation) 1 && lt-i16 ver 4 then Err (errors/from-code 35 "read_committed Fetch requires version 4")
+        else case FReq/encode ver req of
+          Err we -> Err (mk-kafka-error NetworkError (wire/error-message we))
+          Ok body ->
+            case pool-rpc-leader pool tp FReq/fetch-request-meta ver body (\raw ->
+              case FResp/decode ver raw of
+                Err we -> Err (mk-kafka-error NetworkError (wire/error-message we))
+                Ok resp ->
+                  if ne-i16 resp.error-code 0 then Err (errors/from-code resp.error-code "Fetch")
+                  else extract-fetch-topic isolation tp (array-items resp.responses) positions) 3 100 of
+              Err e -> Err e
+              Ok (records, next-positions) ->
+                case poll-partitions cfg pool isolation rest next-positions paused timeout-ms of
+                  Err e -> Err e
+                  Ok (more, final-positions) -> Ok (list-append records more, final-positions)
+
+poll: forall (r: Region). Consumer r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error (list/List ConsumerRecord)
+poll c timeout-ms = poll-with-hooks default-rebalance-hooks c timeout-ms
+
+poll-with-hooks: forall (r: Region). RebalanceHooks r -> Consumer r -> I32 -> [Async r, IO, Mut r, Cancel r, MVar] Result errors/Error (list/List ConsumerRecord)
+poll-with-hooks hooks c timeout-ms = do
+  ready <- case c of
+    MkConsumer _ _ state -> case (read state).subscription of
+      None -> Ok ()
+      Some subscription -> case service-event subscription.service of
+        None -> Ok ()
+        Some event -> case event of
+          Failed error -> Err error
+          ReprepareRequired error -> Err error
+          RejoinPending _ -> case subscribe-with-hooks subscription.service c subscription.config hooks False of Err error -> Err error; Ok _ -> Ok ()
+          MembershipLost _ -> case subscribe-with-hooks subscription.service c subscription.config hooks True of Err error -> Err error; Ok _ -> Ok ()
+  case ready of Err error -> Err error; Ok _ -> consumer-fetch c timeout-ms
+
+consumer-fetch: forall (r: Region). Consumer r -> I32 -> [IO, Mut r, Cancel r] Result errors/Error (list/List ConsumerRecord)
+consumer-fetch c timeout-ms = case c of
+  MkConsumer cfg pool st-var -> do
+    st <- read st-var
+    if st.closed then Err (mk-kafka-error NetworkError "consumer is closed")
+      else
+        let maximum = i32-to-i64 cfg.max-poll-records in
+        if 0 <= maximum then
+          let limit = from-i64 maximum in
+          case poll-partitions cfg pool st.isolation-level st.assigned st.positions st.paused timeout-ms of
+            Err e -> Err e
+            Ok (records, positions) -> do
+              let visible = take limit records
+              let bounded = rewind-unreturned (drop limit records) positions
+              _ <- write st-var (ConsumerState {
+                assigned = st.assigned, positions = bounded, paused = st.paused,
+                isolation-level = st.isolation-level, owns-pool = st.owns-pool, closed = st.closed,
+                subscription = st.subscription
+              })
+              Ok visible
+        else Err (mk-kafka-error (ConfigurationError ["max-poll-records must be nonnegative"]) "invalid consumer record limit")
+
+-- A Fetch batch may exceed max-poll-records. Keep the unreturned tail
+-- fetchable rather than advancing/committing records the caller never saw.
+rewind-unreturned: list/List ConsumerRecord -> list/List PartitionPos -> list/List PartitionPos
+rewind-unreturned records positions = case records of
+  list/Nil -> positions
+  list/Cons rec rest ->
+    let tp = TopicPartition { topic = rec.topic, partition = rec.partition } in
+    let offset = (case lookup-pos tp positions of None -> rec.offset; Some current -> if lt-i64 rec.offset current then rec.offset else current) in
+    rewind-unreturned rest (upsert-pos tp offset positions)
+
+-- | Commit explicit `(TopicPartition, offset)` pairs to the consumer group coordinator.
+commit-offsets: forall (r: Region). Consumer r -> list/List (TopicPartition, I64) -> [IO, Mut r, Cancel r, MVar] Result errors/Error Unit
+commit-offsets c offs = do
+  permit <- case c of
+    MkConsumer _ _ state -> case (read state).subscription of
+      None -> Ok ()
+      Some subscription -> service-guard-generation subscription.service subscription.membership
+  case permit of Err error -> Err error; Ok _ -> commit-permitted-offsets c offs
+
+commit-permitted-offsets: forall (r: Region). Consumer r -> list/List (TopicPartition, I64) -> [IO, Mut r, Cancel r] Result errors/Error Unit
+commit-permitted-offsets c offs = case c of
+  MkConsumer cfg pool st-var -> do
+    state <- read st-var
+    let membership = (case state.subscription of
+      Some subscription -> txn-metadata subscription.membership
+      None -> TxnGroupMetadata {
+        group-id = cfg.group-id, generation-id = -1, member-id = "", group-instance-id = None
+      })
+    group/commit-offsets pool membership offs
+
+-- Fire-and-forget needs a visible owner to drain and surface failures. It is
+-- never a synchronous alias and never silently detaches a task/socket.
+commit-offsets-async: forall (r: Region). Consumer r -> list/List (TopicPartition, I64) -> [Mut r, MVar] Result errors/Error Unit
+commit-offsets-async c offsets = case c of
+  MkConsumer _ _ state -> case (read state).subscription of
+    None -> Err (mk-kafka-error (ConfigurationError ["async commit requires an active group service"]) "async commit requires an active group service")
+    Some subscription -> service-commit-async subscription.service subscription.membership offsets
+
+pos-to-pairs: list/List PartitionPos -> list/List (TopicPartition, I64)
+pos-to-pairs xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons pp rest -> list/Cons (pp.tp, pp.offset) (pos-to-pairs rest)
+
+-- | Commit current positions for all assigned partitions synchronously.
+commit-sync: forall (r: Region). Consumer r -> [IO, Mut r, Cancel r, MVar] Result errors/Error Unit
+commit-sync c = case c of
+  MkConsumer _ _ st-var -> do
+    st <- read st-var
+    commit-offsets c (assigned-positions st.assigned st.positions)
+
+assigned-positions: list/List TopicPartition -> list/List PartitionPos -> list/List (TopicPartition, I64)
+assigned-positions assigned positions = case positions of
+  list/Nil -> list/Nil
+  list/Cons position rest ->
+    if tp-in position.tp assigned then list/Cons (position.tp, position.offset) (assigned-positions assigned rest)
+    else assigned-positions assigned rest
+
+-- | Fetch the last committed offset for a `TopicPartition` from the coordinator.
+committed: forall (r: Region). Consumer r -> TopicPartition -> [IO, Mut r, Cancel r] Result errors/Error (Option I64)
+committed c tp = case c of
+  MkConsumer cfg pool _ -> do
+    bav <- conn-api-versions (pool-bootstrap pool)
+    let ver = (case negotiate-for-meta bav OfReq/offset-fetch-request-meta 7 of
+      Ok v -> if gt-i16 v 7 then 7 else v
+      Err _ -> 7)
+    let ot = OfReq/OffsetFetchRequestTopic {
+      name = mk-kafka-string tp.topic,
+      partition-indexes = mk-kafka-array [tp.partition]
+    }
+    let req = OfReq/OffsetFetchRequest {
+      group-id = mk-kafka-string cfg.group-id,
+      topics = mk-kafka-array [ot],
+      groups = empty-kafka-array,
+      require-stable = True
+    }
+    if lt-i16 ver 7 then Err (errors/from-code 35 "stable OffsetFetch requires version 7")
+      else case OfReq/encode ver req of
+        Err we -> Err (mk-kafka-error NetworkError (wire/error-message we))
+        Ok body ->
+          pool-rpc-coordinator pool cfg.group-id 0 OfReq/offset-fetch-request-meta ver body (\raw ->
+            case OfResp/decode ver raw of
+              Err we -> Err (mk-kafka-error NetworkError (wire/error-message we))
+              Ok resp ->
+                if ne-i16 resp.error-code 0 then Err (errors/from-code resp.error-code "OffsetFetch")
+                else extract-committed-offset tp (array-items resp.topics)) 3 100
+
+extract-committed-offset: TopicPartition -> list/List OfResp/OffsetFetchResponseTopic -> Result errors/Error (Option I64)
+extract-committed-offset tp topics = case topics of
+  list/Nil -> Err (mk-kafka-error NetworkError "OffsetFetch omitted requested topic")
+  list/Cons topic rest ->
+    if eq-i64 (string/compare tp.topic (string-or "" topic.name)) 0 then extract-committed-part tp.partition (array-items topic.partitions)
+    else extract-committed-offset tp rest
+
+extract-committed-part: I32 -> list/List OfResp/OffsetFetchResponsePartition -> Result errors/Error (Option I64)
+extract-committed-part partition parts = case parts of
+  list/Nil -> Err (mk-kafka-error NetworkError "OffsetFetch omitted requested partition")
+  list/Cons part rest ->
+    if ne-i32 part.partition-index partition then extract-committed-part partition rest
+    else if ne-i16 part.error-code 0 then Err (errors/from-code part.error-code "OffsetFetch")
+    else if eq-i64 part.committed-offset -1 then Ok None
+    else if lt-i64 part.committed-offset 0 then Err (mk-kafka-error NetworkError "OffsetFetch returned invalid negative offset")
+    else Ok (Some part.committed-offset)
+
+close: forall (r: Region). Consumer r -> [IO, Mut r, Cancel r] Unit
+close c = case c of
+  MkConsumer _ pool st-var -> do
+    st <- read st-var
+    -- A subscription's visible service bracket owns LeaveGroup, after its
+    -- worker has stopped. This close only releases consumer-owned resources.
+    _ <- if st.owns-pool then pool-close pool else ()
+    write st-var (ConsumerState {
+      assigned = st.assigned,
+      positions = st.positions,
+      paused = st.paused,
+      isolation-level = st.isolation-level,
+      owns-pool = st.owns-pool,
+      closed = True,
+      subscription = None
+    })

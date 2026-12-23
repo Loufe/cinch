@@ -43,12 +43,16 @@ fn find_retained_node<'a>(expression: &'a Core, predicate: &impl Fn(&Core) -> bo
             find(value).or_else(|| find(body)),
         Core::If(test, yes, no) => find(test).or_else(|| find(&yes.body)).or_else(|| find(&no.body)),
         Core::Case { scrut, alts } => find(scrut).or_else(|| alts.iter().find_map(|alt| find(&alt.body))),
-        Core::Lam { env, .. } | Core::InstDict(_, env, _) | Core::Jump { args: env, .. }
-        | Core::Reuse { args: env, .. } | Core::DeclsQuote { holes: env, .. } => env.iter().find_map(find),
+        Core::Lam { env, .. } | Core::InstDict(_, env, _) | Core::Reuse { args: env, .. } => {
+            env.iter().find_map(find)
+        }
+        Core::Jump { args: env, .. } => env.iter().find_map(find),
+        Core::DeclsQuote { holes, .. } => holes.iter().find_map(find),
         Core::DictProj(child, ..) | Core::Proj(child, _) | Core::Demand(child, _)
         | Core::LazyInit(_, child) | Core::BoxInit(_, child, _) | Core::BoxGet(child, _)
         | Core::BoxClear(child, _) | Core::RefSet(_, child, _) | Core::Dup(_, _, child)
-        | Core::Drop(_, _, child) | Core::Release { body: child, .. } => find(child),
+        | Core::Drop(_, _, child) => find(child),
+        Core::Release(rel) => find(&rel.body),
         Core::Quote { holes, body, .. } => holes.iter().find_map(find)
             .or_else(|| body.as_deref().and_then(find)),
         _ => None,
@@ -105,7 +109,7 @@ impl ProductionProofAttachment for ProductionProbe {
             }
             let (literal_caller, literal_site) = view.program().fns.iter().find_map(|caller| {
                 let original = view.original_unit(&caller.id).ok()?;
-                if !original.0.starts_with("Main.")
+                if !original.as_str().starts_with("Main.")
                     || view.source_header().checked_closure_type(original).is_err() {
                     return None;
                 }
@@ -124,7 +128,7 @@ impl ProductionProofAttachment for ProductionProbe {
                 literal_caller.id);
         }
         for (original, expected, protocol) in &self.checks {
-            let identity = GlobalId((*original).to_owned());
+            let identity = GlobalId::from_interned((*original).into());
             let mut copies = Vec::new();
             for origin in view.origins().entries().iter().filter(|origin| origin.original() == &identity) {
                 copies.push(view.definition(origin.residual()).expect("actual retained assertion definition"));
@@ -132,18 +136,18 @@ impl ProductionProofAttachment for ProductionProbe {
             assert!(!copies.is_empty(), "actual collector omitted checked assertion {original}");
             for actual in copies {
                 let request = protocol.then(|| CorePhysicalProtocolRequest {
-                    owner_constructor: GlobalId("Net.Http.Server.ServerHandle".into()),
+                    owner_constructor: GlobalId::new("Net.Http.Server.ServerHandle"),
                 });
                 let obligation = build_core_physical_assertion_obligation_with_production(
                     &view, &actual.id, request.as_ref(), CoreActivationContract::ExplicitNormalSourceCalls)
-                    .unwrap_or_else(|error| panic!("{original} / {}: unsupported is not acceptance or a countermodel: {error}", actual.id.0));
+                    .unwrap_or_else(|error| panic!("{original} / {}: unsupported is not acceptance or a countermodel: {error}", actual.id.symbol()));
                 let cinch::prim_verify::sem::ObligationKind::Refinement { description } = &obligation.kind else {
                     panic!("actual production assertion must retain its conditional report");
                 };
                 assert!(description.contains("activation_contract=explicit_normal_source_calls"), "{description}");
                 assert!(description.contains("all original Source arguments retained"), "{description}");
                 eprintln!("actual conditional obligation {original} / {}: {}; {description}",
-                    actual.id.0, obligation.semantics_id);
+                    actual.id.symbol(), obligation.semantics_id);
                 let report = VerifierEngine::default_engine(Policy::jpl_strict()).verify(&obligation);
                 assert!(report.kind.contains("activation_contract=explicit_normal_source_calls"), "{}", report.kind);
                 assert_eq!(report.goal_hash, obligation.goal_hash);
@@ -151,13 +155,13 @@ impl ProductionProofAttachment for ProductionProbe {
                     assert_eq!(receipt.semantics_id, obligation.semantics_id);
                     assert_eq!(receipt.goal_hash, obligation.goal_hash);
                 }
-                eprintln!("actual conditional verdict {original} / {}: {:?}", actual.id.0, report.status);
+                eprintln!("actual conditional verdict {original} / {}: {:?}", actual.id.symbol(), report.status);
                 let status = report.status;
                 let correct = match expected {
                     Expected::Verified => matches!(status, VerificationStatus::Verified { .. }),
                     Expected::Disproved => matches!(status, VerificationStatus::Disproved { .. }),
                 };
-                assert!(correct, "{original} / {}: {status:?}", actual.id.0);
+                assert!(correct, "{original} / {}: {status:?}", actual.id.symbol());
             }
         }
         // Stop AFTER the real production count, not a second checker or a
@@ -203,39 +207,7 @@ fn production_source(source: &str, checks: Vec<(&'static str, Expected, bool)>,
 #[test]
 fn actual_allocator_liveness_and_historical_scalar() {
     compiler_stack(|| {
-        let source = concat!(
-            "module Main where\n  import Data.Bool\n  import Data.Machine\n  import Engine.Types\n  import Prim.Atomic\n",
-            "  roundtrip :: U8 ->{IO, MVar} U32\n  roundtrip value =\n",
-            "    let base = engine-dma-alloc 4096 4096 in\n",
-            "    if eq-u64 base 0 then 1 else\n",
-            "      let address = wrapping-u64-to-i64 base in\n",
-            "      let written = raw-store-u8 address value in\n",
-            "      let saved = raw-load-u8 address in\n",
-            "      let freed = engine-dma-free base 4096 in\n",
-            "      if eq-u8 saved value then 1 else 0\n",
-            "  stale :: U8 ->{IO, MVar} U32\n  stale value =\n",
-            "    let base = engine-dma-alloc 4096 4096 in\n",
-            "    if eq-u64 base 0 then 1 else\n",
-            "      let address = wrapping-u64-to-i64 base in\n",
-            "      let freed = engine-dma-free base 4096 in\n",
-            "      let written = raw-store-u8 address value in\n      1\n",
-            "  forged :: I64 ->{MVar} U32\n  forged address =\n",
-            "    let written = raw-store-u8 address 7 in\n    1\n",
-            "  pointerProbe :: Bool -> U8 ->{IO, MVar} U32\n  pointerProbe corrupt value =\n",
-            "    let destination = engine-dma-alloc 4096 4096 in\n",
-            "    if eq-u64 destination 0 then 1 else\n",
-            "      let slot = engine-dma-alloc 4096 4096 in\n",
-            "      if eq-u64 slot 0 then let freed = engine-dma-free destination 4096 in 1 else\n",
-            "        let slot-address = wrapping-u64-to-i64 slot in\n",
-            "        let stored = raw-store-u64 slot-address destination in\n",
-            "        let changed = if corrupt then raw-store-u8 slot-address 255 else () in\n",
-            "        let loaded = raw-load-u64 slot-address in\n",
-            "        let written = raw-store-u8 (wrapping-u64-to-i64 loaded) value in\n",
-            "        let freed-slot = engine-dma-free slot 4096 in\n",
-            "        let freed-target = engine-dma-free destination 4096 in 1\n",
-            "  pointerSafe :: U8 ->{IO, MVar} U32\n  pointerSafe value = pointerProbe False value\n",
-            "  pointerTamper :: U8 ->{IO, MVar} U32\n  pointerTamper value = pointerProbe True value\n",
-        );
+        let source = common::cinch_corpus::source("native_physical_lease", "actual_allocator_liveness_and_historical_scalar");
         production_source(source, vec![
             ("Main.roundtrip", Expected::Verified, false),
             ("Main.stale", Expected::Disproved, false),
@@ -266,67 +238,21 @@ fn frozen_server_package() -> (tempfile::TempDir, PathBuf) {
     let extracted = Command::new("tar").arg("-xf").arg(&archive)
         .arg("-C").arg(directory.path()).status().unwrap();
     assert!(extracted.success());
-    let package = directory.path().join("seed/prelude");
+    let package = directory.path().join("packages/stdlib");
     assert!(package.join(".cinchpkg").is_file());
     (directory, package)
 }
 
 fn write_frozen_root(package: &Path) -> PathBuf {
     let root = package.join("NativePhysicalLease.cinch");
-    let source = concat!(
-        "module NativePhysicalLease where\n  import Data.Bool\n  import Data.Machine\n  import Data.Result\n",
-        "  import Engine.Types\n  import Prim.Atomic\n",
-        "  import Net.Http.Router\n  import Net.Http.Server\n  import Net.Http.Types\n",
-        "  retiredAlias :: Unit ->{IO, MVar} U32\n  retiredAlias _ =\n",
-        "    case router-freeze (router-builder-new ()) of\n",
-        "      Err _ -> 1\n      Ok router ->\n",
-        "        let result = (case http-server-new-embedded (http-server-config-default ()) router of\n",
-        "          Err _ -> 1\n          Ok owner ->\n",
-        "            let alias = owner in\n",
-        "            let live-port = http-server-port alias in\n",
-        "            let closed = http-server-destroy owner in\n",
-        "            let work = http-server-worker-tick alias 0 0 in\n",
-        "            let port = http-server-port alias in\n",
-        "            let again = http-server-destroy alias in\n",
-        "            if eq-u32 work 0 then if eq-u16 port 0 then 1 else 0 else 0) in\n",
-        "        let released = router-destroy router in\n        result\n",
-        "  dateHeader :: Unit ->{IO, MVar} U32\n  dateHeader _ =\n",
-        "    let output = engine-dma-alloc 4096 4096 in\n",
-        "    if eq-u64 output 0 then 1 else\n",
-        "      case router-freeze (router-builder-new ()) of\n",
-        "        Err _ -> let freed = engine-dma-free output 4096 in 1\n",
-        "        Ok router ->\n",
-        "          let result = (case http-server-new-embedded (http-server-config-default ()) router of\n",
-        "            Err _ -> 1\n            Ok owner ->\n",
-        "              let count = http-server-write-date-header-dma owner (wrapping-u64-to-i64 output) 0 64 in\n",
-        "              let closed = http-server-destroy owner in 1) in\n",
-        "          let released = router-destroy router in\n",
-        "          let freed = engine-dma-free output 4096 in result\n",
-        "  nullOutput :: Unit ->{IO, MVar} U32\n  nullOutput _ =\n",
-        "    case router-freeze (router-builder-new ()) of\n",
-        "      Err _ -> 1\n      Ok router ->\n",
-        "        let result = (case http-server-new-embedded (http-server-config-default ()) router of\n",
-        "          Err _ -> 1\n          Ok owner ->\n",
-        "            let count = http-server-serialize-h1-dma owner 0 0 4096 (tier1-response-empty ()) True in\n",
-        "            let closed = http-server-destroy owner in 1) in\n",
-        "        let released = router-destroy router in result\n",
-    );
+    let source = common::cinch_corpus::source("native_physical_lease", "write_frozen_root");
     std::fs::write(&root, source).unwrap();
     root
 }
 
 fn write_frozen(package: &Path, mut server: String) -> PathBuf {
     let root = write_frozen_root(package);
-    server.push_str(concat!(
-        "\n  native-physical-count-claim :: U64 ->{MVar} U32\n",
-        "  native-physical-count-claim before =\n",
-        "    let life = atomic-u64-new before in\n",
-        "    let acquired = server-lease-acquire life in\n",
-        "    let after = atomic-u64-load life Acquire in\n",
-        "    if ne-u64 (bit-and-u64 before 0x8000000000000000) 0 || eq-u64 before 0x7fffffffffffffff then\n",
-        "      if acquired then 0 else if eq-u64 after before then 1 else 0\n",
-        "    else if acquired then if eq-u64 after (wrapping-add-u64 before 1) then 1 else 0 else 0\n",
-    ));
+    server.push_str(common::cinch_corpus::source("native_physical_lease", "write_frozen"));
     std::fs::write(package.join("Net/Http/Server.cinch"), server).unwrap();
     root
 }
@@ -371,7 +297,7 @@ fn actual_server_lifetime_source_and_release_mutant() {
              "if eq-u64 before (bit-or-u64 server-retired-bit 2) then server-live-destroy live else ()",
              "NativePhysicalLease.retiredAlias"),
             ("let result = h1-write-date-header-dma tx-base pos cap live.srv-clock in",
-             "let escaped = raw-store-u64 tx-base live.srv-clock.ccc-base in\n      let result = h1-write-date-header-dma tx-base pos cap live.srv-clock in",
+             "case raw-store-u64 tx-base live.srv-clock.ccc-base of _ -> let result = h1-write-date-header-dma tx-base pos cap live.srv-clock in",
              "NativePhysicalLease.dateHeader"),
         ] {
             let mutant = server.replacen(old, new, 1);
@@ -385,63 +311,7 @@ fn actual_server_lifetime_source_and_release_mutant() {
 #[test]
 fn actual_native_task_producers_and_cleanup_acknowledgements() {
     compiler_stack(|| {
-        let source = r#"
-module Main where
-  work :: forall r. using (io :: Io r) => Unit ->{Async r, Cancel r, Diverge} Result LoadError U32
-  work _ = withScope $ \scope -> do
-    task <- spawn scope (\() -> Ok 7)
-    joinAllOrCancel scope task
-  concurrent :: Unit ->{Async r, Cancel r, Diverge} U32
-  concurrent _ = with (io = newIO ()) in case work () of
-    Err _ -> 0
-    Ok value -> case value of
-      7 -> 1
-      _ -> 0
-  workChoice :: forall r. using (io :: Io r) => Bool ->{Async r, Cancel r, Diverge} Result LoadError U32
-  workChoice first = withScope $ \scope -> do
-    task <- spawn scope (if first then (\() -> Ok 7) else (\() -> Ok 9))
-    joinAllOrCancel scope task
-  conditionalCallback :: Bool ->{Async r, Cancel r, Diverge} U32
-  conditionalCallback first = with (io = newIO ()) in case workChoice first of
-    Err _ -> 0
-    Ok value -> if first then (case value of
-      7 -> 1
-      _ -> 0) else (case value of
-      9 -> 1
-      _ -> 0)
-  data Envelope where
-    EmptyEnvelope :: Envelope
-    Envelope :: U32 -> Envelope -> Envelope
-  workPair :: forall r. using (io :: Io r) => Unit ->{Async r, Cancel r, Diverge} Result LoadError (Envelope, U32)
-  workPair _ = withScope $ \scope -> do
-    first <- spawn scope (\() -> Ok (Envelope 7 EmptyEnvelope))
-    second <- spawn scope (\() -> Ok (11 :: U32))
-    joinAllOrCancel scope first second
-  pairConsumer :: Unit ->{Async r, Cancel r, Diverge} U32
-  pairConsumer _ = with (io = newIO ()) in case workPair () of
-    Err _ -> 0
-    Ok pair -> case pair of
-      (envelope, number) -> case envelope of
-        EmptyEnvelope -> 0
-        Envelope value rest -> case rest of
-          Envelope _ _ -> 0
-          EmptyEnvelope -> case value of
-            7 -> case number of
-              11 -> 1
-              _ -> 0
-            _ -> 0
-  cancelWork :: forall r. using (io :: Io r) => Unit ->{Async r, Cancel r, Diverge, IO r} Result LoadError (U32, U32)
-  cancelWork _ = withScope $ \scope -> do
-    first <- spawn scope (\() -> Err (LoadError 2))
-    task <- spawn scope (\() -> case ioSleep 0 of
-      _ -> if pollCancel () then Ok (0 :: U32) else Ok (1 :: U32))
-    joinAllOrCancel scope first task
-  cancellation :: Unit ->{Async r, Cancel r, Diverge, IO r} U32
-  cancellation _ = with (io = newIO ()) in case cancelWork () of
-    Err error -> case error of
-      LoadError code -> if code == 2 then 1 else 0
-    Ok _ -> 0
-"#;
+        let source = common::cinch_corpus::source("native_physical_lease", "actual_native_task_producers_and_cleanup_acknowledgements");
         let artifact = production_source(source, vec![
             ("Main.concurrent", Expected::Verified, false),
             ("Main.conditionalCallback", Expected::Verified, false),
@@ -476,18 +346,18 @@ fn actual_original_null_output_ordinary_native_counterexample() {
         let (_directory, package) = frozen_server_package();
         let root = write_frozen_root(&package);
         let mut source = std::fs::read_to_string(&root).unwrap();
-        source.push_str("\n  main :: Unit ->{IO, MVar} Int\n  main _ = if eq-u32 (nullOutput ()) 1 then 0 else 1\n");
+        source.push_str(common::cinch_corpus::source("native_physical_lease", "actual_original_null_output_ordinary_native_counterexample"));
         // Change only the public caller's destination: the complete original
         // package and every Server method remain byte-identical. A valid
         // destination must return normally before a null signal is evidence.
-        let caller = source.find("  nullOutput ::").unwrap();
+        let caller = source.find("  nullOutput:").unwrap();
         let mut control = source[..caller].to_owned();
         control.push_str(&source[caller..]
-            .replacen("  nullOutput _ =\n", "  nullOutput _ =\n    let output = engine-dma-alloc 4096 4096 in\n", 1)
+            .replacen("  nullOutput =\n", "  nullOutput = do\n    output <- engine-dma-alloc 4096 4096\n", 1)
             .replacen("http-server-serialize-h1-dma owner 0 0 4096",
                 "http-server-serialize-h1-dma owner (wrapping-u64-to-i64 output) 0 4096", 1)
-            .replacen("let released = router-destroy router in result",
-                "let released = router-destroy router in\n        let freed = engine-dma-free output 4096 in result", 1));
+            .replacen("released <- router-destroy router\n        result",
+                "released <- router-destroy router\n        freed <- engine-dma-free output 4096\n        result", 1));
         assert_ne!(source, control, "change the actual public caller buffer, not the method");
         std::fs::write(&root, control).unwrap();
         let valid_executable = package.join("valid-output-native");
@@ -517,24 +387,23 @@ fn actual_original_null_output_ordinary_native_counterexample() {
 fn actual_conditional_task_capture_admission() {
     compiler_stack(|| {
         for choice in [
-            "if flag then (\\() -> Ok 7) else (\\() -> Ok (bytes-len bytes))",
-            "case flag of True -> (\\() -> Ok 7); False -> (\\() -> Ok (bytes-len bytes))",
+            "if flag then (\\() -> Ok 7) else (\\() -> Ok (bytes/len bytes))",
+            "case flag of True -> (\\() -> Ok 7); False -> (\\() -> Ok (bytes/len bytes))",
         ] {
             for aliased in [false, true] {
                 let (binding, callback) = if aliased {
                     (format!("let callback = ({choice}) in "), "callback".to_owned())
                 } else { (String::new(), format!("({choice})")) };
-                let source = format!(
-                    "module Main where\n  work :: forall r. using (io :: Io r) => Bool -> Bytes ->{{Async r, Cancel r, Diverge}} Result LoadError Nat\n  work flag bytes = {binding}withScope $ \\scope -> do\n    task <- spawn scope {callback}\n    joinAllOrCancel scope task\n");
+                let source = common::cinch_corpus::fill(&common::cinch_corpus::source("native_physical_lease", "actual_conditional_task_capture_admission"), &[("_n_binding", &(binding).to_string()), ("_n_callback", &(callback).to_string())]);
                 let error = common::source_frontend::check_sources(&source, "conditional-task.cinch")
                     .expect_err("one actual callback alternative captures unshareable Bytes");
                 assert!(error.contains("without shareable evidence"), "{error}");
-                let safe = source.replace("bytes-len bytes", "9");
+                let safe = source.replace("bytes/len bytes", "9");
                 common::source_frontend::check_sources(&safe, "conditional-task.cinch")
                     .unwrap_or_else(|error| panic!("shareable callback alternatives: {error}"));
             }
         }
-        let parent_only = "module Main where\n  work :: forall r. using (io :: Io r) => Bytes ->{Async r, Cancel r, Diverge} Result LoadError Nat\n  work bytes = let callback = if bytes-len bytes == 0 then (\\() -> Ok 7) else (\\() -> Ok 9) in withScope $ \\scope -> do\n    task <- spawn scope callback\n    joinAllOrCancel scope task\n";
+        let parent_only = common::cinch_corpus::source("native_physical_lease", "actual_conditional_task_capture_admission_2");
         common::source_frontend::check_sources(parent_only, "parent-discriminator.cinch")
             .expect("parent-only discriminator is not a transferred callback capture");
     });

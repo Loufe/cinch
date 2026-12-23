@@ -26,6 +26,7 @@ enum CoreLoopTarget {
 }
 
 impl CoreLoopCut {
+    #[crate::grows_stack]
     fn new(definition: &FnDef, arguments: Vec<CoreVal>) -> Result<Self, String> {
         let mut terminal_expressions = HashSet::new();
         collect_core_loop_terminals(&definition.body, &mut Vec::new(), &mut terminal_expressions)?;
@@ -36,13 +37,14 @@ impl CoreLoopCut {
 
 // This is lexical control-flow discovery, not execution. Join targets borrow
 // the actual tree, and are visible only in their rest (as in the evaluator).
+#[crate::grows_stack]
 fn collect_core_loop_terminals<'a>(expression: &'a Core,
     joins: &mut Vec<(crate::core::JoinId, &'a Core)>, terminals: &mut HashSet<usize>)
     -> Result<(), String> {
     match expression {
         Core::Let(_, _, _, rest) | Core::Dup(_, _, rest) | Core::Drop(_, _, rest) =>
             collect_core_loop_terminals(rest, joins, terminals),
-        Core::Release { body, .. } => collect_core_loop_terminals(body, joins, terminals),
+        Core::Release(rel) => { let body = &rel.body; collect_core_loop_terminals(body, joins, terminals) },
         Core::If(_, yes, no) => {
             collect_core_loop_terminals(&yes.body, joins, terminals)?;
             collect_core_loop_terminals(&no.body, joins, terminals)
@@ -74,7 +76,7 @@ fn collect_core_loop_terminals<'a>(expression: &'a Core,
 #[allow(clippy::too_many_arguments)]
 fn lower_core_val_ext(g: &mut SemGraph, expression: &Core,
     env: &HashMap<LocalId, CoreVal>, reach: NodeId, memory: &mut DmaMem,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>, signatures: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'_>, visiting: &mut HashSet<String>,
     word_bits: u16, registry: &mut UfRegistry, allow_uf: bool) -> Result<CoreVal, String> {
@@ -127,7 +129,7 @@ fn cut_actual_core_loop_call(g: &mut SemGraph, definition: &FnDef, arguments: &[
 #[allow(clippy::too_many_arguments)]
 fn lower_actual_core_loop_step(g: &mut SemGraph, definition: &FnDef,
     arguments: &[CoreVal], reach: NodeId, memory: &mut DmaMem,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>, signatures: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'_>, word_bits: u16,
     registry: &mut UfRegistry) -> Result<Vec<CoreLoopTerminal>, String> {
@@ -138,7 +140,7 @@ fn lower_actual_core_loop_step(g: &mut SemGraph, definition: &FnDef,
     let next_cut = CoreLoopCut::new(definition, arguments.to_vec())?;
     let previous_cut = registry.loop_cut.replace(next_cut);
     let previous_terminal = std::mem::replace(&mut registry.loop_terminal, false);
-    let mut visiting = HashSet::from([definition.id.0.clone()]);
+    let mut visiting = HashSet::from([definition.id.to_string()]);
     let environment = arguments.iter().enumerate()
         .map(|(slot, value)| (LocalId(slot), value.clone())).collect();
     let result = lower_core_val_ext(g, &definition.body, &environment, reach, memory,
@@ -177,6 +179,7 @@ enum CoreLoopProof {
     ByteObject(loop_prefix::VerifiedByteObjectCorePrefix),
 }
 impl CoreLoopProof {
+    #[crate::grows_stack]
     fn binding(&self) -> &str {
         match self { Self::Raw(proof) => proof.binding(), Self::ByteObject(proof) => proof.binding() }
     }
@@ -186,6 +189,7 @@ impl CoreLoopProof {
             Self::ByteObject(proof) => loop_prefix::CorePrefixDependency::ByteObject(proof.clone()),
         }
     }
+    #[crate::grows_stack]
     fn instantiate_byte(&self, g: &mut SemGraph, reach: NodeId,
         domain: &loop_prefix::RawCorePrefixDomain, arguments: &[NodeId], previous: NodeId)
         -> Result<loop_prefix::RawCorePrefixApplication, String> {
@@ -194,6 +198,7 @@ impl CoreLoopProof {
             Self::ByteObject(proof) => proof.instantiate_byte(g, reach, domain, arguments, previous),
         }
     }
+    #[crate::grows_stack]
     fn remap(&self, nodes: &[NodeId]) -> Self {
         match self {
             Self::Raw(proof) => Self::Raw(proof.clone()),
@@ -228,6 +233,7 @@ impl CoreLoopCertificate {
         if let Some(snapshot) = &self.snapshot { snapshot.validate(g, memory)?; }
         Ok(())
     }
+    #[crate::grows_stack]
     fn remap(&self, nodes: &[NodeId]) -> Self {
         // An already-recorded event is substituted together with its complete
         // earlier journal. Its scope nodes must undergo the SAME substitution.
@@ -246,6 +252,7 @@ struct ActualCoreLoopPlan {
     snapshot: Option<CoreLoopMemoryBinding>,
 }
 impl ActualCoreLoopPlan {
+    #[crate::grows_stack]
     fn obligations(&self) -> &[Obligation] {
         match &self.plan { CoreLoopPlan::Raw(plan) => plan.obligations(),
             CoreLoopPlan::ByteObject(plan) => plan.obligations() }
@@ -338,14 +345,15 @@ fn actual_core_loop_incoming(g: &mut SemGraph, memory: &mut DmaMem, registry: &m
         memory: memory.clone(), objects, binding }))
 }
 
+#[crate::grows_stack]
 fn actual_core_recursion(expression: &Core, owner: &crate::core::GlobalId) -> bool {
     match expression {
         Core::App(head, arguments) => matches!(head.as_ref(), Core::Global(id, _) if id == owner)
             || actual_core_recursion(head, owner)
             || arguments.iter().any(|argument| actual_core_recursion(argument, owner)),
         Core::Let(_, _, value, rest) => actual_core_recursion(value, owner) || actual_core_recursion(rest, owner),
-        Core::Dup(_, _, rest) | Core::Drop(_, _, rest) | Core::Release { body: rest, .. } =>
-            actual_core_recursion(rest, owner),
+        Core::Dup(_, _, rest) | Core::Drop(_, _, rest) => actual_core_recursion(rest, owner),
+        Core::Release(rel) => { let rest = &rel.body; actual_core_recursion(rest, owner) },
         Core::If(test, yes, no) => actual_core_recursion(test, owner)
             || actual_core_recursion(&yes.body, owner) || actual_core_recursion(&no.body, owner),
         Core::Case { scrut, alts } => actual_core_recursion(scrut, owner)
@@ -380,6 +388,7 @@ fn loop_fresh(g: &mut SemGraph, parameters: &mut Vec<SemParam>, name: &str, bits
     g.param(index, name.to_owned(), SemTy::Bv(bits))
 }
 
+#[crate::grows_stack]
 fn loop_strip_carrier(g: &SemGraph, node: NodeId) -> NodeId {
     match g.op(node) {
         super::sem::SemOp::BvZExt { x: value, .. } | super::sem::SemOp::BvExtract { x: value, lo: 0, .. } =>
@@ -476,7 +485,7 @@ fn infer_core_loop_abi(pod: PodContext<'_>, definition: &FnDef,
     for terminal in terminals {
         let CoreLoopTarget::Call(target) = &terminal.target else { continue };
         if target == &definition.id { continue }
-        let dependency = dependencies.get(&target.0).ok_or("actual tail transfer has no earlier certificate")?;
+        let dependency = dependencies.get(target.as_str()).ok_or("actual tail transfer has no earlier certificate")?;
         for (argument, formal) in terminal.arguments.iter().zip(&dependency.abi.formals) {
             let node = loop_strip_carrier(g, core_loop_node(argument)?);
             if let Some(slot) = formal_nodes.iter().position(|&original| original == node) {
@@ -544,7 +553,7 @@ fn infer_core_loop_abi(pod: PodContext<'_>, definition: &FnDef,
 struct ActualCorePrefixLowering<'a> {
     pod: PodContext<'a>,
     definitions: &'a HashMap<String, &'a FnDef>,
-    primitives: &'a HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &'a PrimBodies,
     signatures: &'a HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &'a HashSet<String>,
     abi: loop_prefix::CorePrefixAbi,
@@ -590,6 +599,7 @@ impl<'a> loop_prefix::CorePrefixLowering<'a> for ActualCorePrefixLowering<'a> {
         Ok(())
     }
 
+    #[crate::grows_stack]
     fn read_byte(&mut self, graph: &mut SemGraph, memory: &DmaMem, registry: &mut UfRegistry,
         address: NodeId) -> Result<NodeId, String> {
         memory.read_byte(graph, registry, address)
@@ -637,7 +647,7 @@ impl<'a> loop_prefix::CorePrefixLowering<'a> for ActualCorePrefixLowering<'a> {
                 CoreLoopTarget::Return(value) => (
                     loop_prefix::CorePrefixTerminal::Return { value: value.as_scalar()? }, abi),
                 CoreLoopTarget::Call(identity) => {
-                    let callee = *self.definitions.get(&identity.0)
+                    let callee = *self.definitions.get(identity.as_str())
                         .ok_or("actual cut callee is absent from the borrowed Program")?;
                     if !std::ptr::eq(callee, pod_checked_definition(context.authenticated_context, &identity)?) {
                         return Err("actual prefix transfer changed checked definitions".into());
@@ -645,11 +655,11 @@ impl<'a> loop_prefix::CorePrefixLowering<'a> for ActualCorePrefixLowering<'a> {
                     required_entry = actual_core_loop_entry_domain(&mut context.graph, callee,
                         &terminal.arguments, terminal.reach, &mut terminal.memory, self.primitives,
                         self.definitions, self.signatures, self.inlinable, self.pod,
-                        &mut HashSet::from([callee.id.0.clone()]), 64, &mut context.registry)?;
+                        &mut HashSet::from([callee.id.to_string()]), 64, &mut context.registry)?;
                     if std::ptr::eq(callee, definition) {
                         (loop_prefix::CorePrefixTerminal::TailCall { definition: callee, abi: abi.clone(), certificate: None }, abi)
                     } else {
-                        let certificate = self.dependencies.get(&identity.0)
+                        let certificate = self.dependencies.get(identity.as_str())
                             .ok_or("actual transfer has no independently certified predecessor")?;
                         certificate.validate_snapshot(&context.graph, &terminal.memory)?;
                         (loop_prefix::CorePrefixTerminal::TailCall { definition: callee, abi: certificate.abi.clone(),
@@ -696,7 +706,7 @@ impl<'a> loop_prefix::CorePrefixLowering<'a> for ActualCorePrefixLowering<'a> {
 #[allow(clippy::too_many_arguments)]
 fn actual_core_loop_entry_domain<'a>(graph: &mut SemGraph, definition: &'a FnDef,
     arguments: &[CoreVal], reach: NodeId, memory: &mut DmaMem,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &'a FnDef>, llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'a>, visiting: &mut HashSet<String>,
     word_bits: u16, uf: &mut UfRegistry) -> Result<NodeId, String> {
@@ -752,15 +762,16 @@ fn actual_core_loop_entry_domain<'a>(graph: &mut SemGraph, definition: &'a FnDef
 }
 
 #[allow(clippy::too_many_arguments)]
+#[crate::grows_stack]
 fn plan_actual_core_prefix<'a>(definition: &'a FnDef,
-    primitives: &'a HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &'a PrimBodies,
     definitions: &'a HashMap<String, &'a FnDef>,
     signatures: &'a HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &'a HashSet<String>, pod: PodContext<'a>, stack: &mut HashSet<String>,
     incoming_world: Option<CoreLoopIncoming>)
     -> Result<(ActualCoreLoopPlan, loop_prefix::CorePrefixAbi), String> {
     pod_actual_program(pod)?;
-    if !stack.insert(definition.id.0.clone()) {
+    if !stack.insert(definition.id.to_string()) {
         return Err("cyclic prefix dependency has no already-checked induction hypothesis".into());
     }
     let result = (|| {
@@ -817,7 +828,7 @@ fn plan_actual_core_prefix<'a>(definition: &'a FnDef,
         }
         registry.next_param_idx = parameters.len();
         let reach = graph.bool_const(true);
-        let mut visiting = HashSet::from([definition.id.0.clone()]);
+        let mut visiting = HashSet::from([definition.id.to_string()]);
         let source_entry = actual_core_loop_entry_domain(&mut graph, definition, &arguments, reach,
             &mut incoming, primitives, definitions, signatures, inlinable, pod, &mut visiting, 64, &mut registry)?;
         typed_premise = graph.and(typed_premise, source_entry);
@@ -856,8 +867,8 @@ fn plan_actual_core_prefix<'a>(definition: &'a FnDef,
         let mut dependencies = HashMap::new();
         for terminal in &terminals {
             let CoreLoopTarget::Call(target) = &terminal.target else { continue };
-            if target == &definition.id || dependencies.contains_key(&target.0) { continue }
-            let callee = *definitions.get(&target.0).ok_or("actual prefix dependency is absent")?;
+            if target == &definition.id || dependencies.contains_key(target.as_str()) { continue }
+            let callee = *definitions.get(target.as_str()).ok_or("actual prefix dependency is absent")?;
             let mut dependency_memory = terminal.memory.clone();
             let world = actual_core_loop_incoming(&mut graph, &mut dependency_memory, &mut registry,
                 pod, callee, &terminal.arguments, terminal.reach)?;
@@ -865,7 +876,7 @@ fn plan_actual_core_prefix<'a>(definition: &'a FnDef,
                 inlinable, pod, stack, world)?;
             let certificate = certify_actual_core_prefix(plan, abi)?;
             certificate.validate_snapshot(&graph, &dependency_memory)?;
-            dependencies.insert(target.0.clone(), certificate);
+            dependencies.insert(target.to_string(), certificate);
         }
         let mut abi = infer_core_loop_abi(pod, definition, &graph, &formal_nodes, &terminals,
             &dependencies, incoming_journal_end)?;
@@ -928,7 +939,7 @@ fn plan_actual_core_prefix<'a>(definition: &'a FnDef,
         };
         Ok((ActualCoreLoopPlan { plan, snapshot }, abi))
     })();
-    stack.remove(&definition.id.0);
+    stack.remove(definition.id.as_str());
     result
 }
 
@@ -954,7 +965,7 @@ fn certify_actual_core_prefix(plan: ActualCoreLoopPlan, abi: loop_prefix::CorePr
 #[allow(clippy::too_many_arguments)]
 fn lower_checked_core_loop_call(g: &mut SemGraph, definition: &FnDef, arguments: &[CoreVal],
     reach: NodeId, memory: &mut DmaMem,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>, signatures: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'_>, word_bits: u16,
     registry: &mut UfRegistry) -> Result<Option<CoreVal>, String> {
@@ -997,7 +1008,7 @@ fn lower_checked_core_loop_call(g: &mut SemGraph, definition: &FnDef, arguments:
         let remaining = role(&R::Remaining).ok_or("actual raw prefix has no remaining count")?;
         (pointer, g.bv_const(64, 0), coerce_bv(g, remaining, SemTy::Bv(64))?)
     };
-    let mut visiting = HashSet::from([definition.id.0.clone()]);
+    let mut visiting = HashSet::from([definition.id.to_string()]);
     let entry = actual_core_loop_entry_domain(g, definition, arguments, reach, memory, primitives,
         definitions, signatures, inlinable, PodContext { proof_owner: Some(&definition.id),
             proof_site: None, joins: None, ..pod }, &mut visiting, word_bits, registry)?;
@@ -1029,11 +1040,11 @@ fn lower_checked_core_loop_call(g: &mut SemGraph, definition: &FnDef, arguments:
 pub fn build_core_loop_prefix_obligations_with_context(source: &CheckedCoreAssertionContext<'_>,
     function: &str) -> Result<Vec<Obligation>, String> {
     let definitions: HashMap<_, _> = source.program().fns.iter().filter(|definition| definition.ctor.is_none())
-        .map(|definition| (definition.id.0.clone(), definition)).collect();
+        .map(|definition| (definition.id.to_string(), definition)).collect();
     let definition = *definitions.get(function).ok_or("actual loop definition is absent")?;
     let primitives = collect_program_prim_bodies(source.program());
     let tags = source.program().fns.iter().filter_map(|definition| definition.ctor
-        .filter(|(_, arity)| *arity == 0).map(|(tag, _)| (definition.id.0.clone(), tag as u64))).collect();
+        .filter(|(_, arity)| *arity == 0).map(|(tag, _)| (definition.id.to_string(), tag as u64))).collect();
     let signatures = HashMap::new();
     let inlinable = HashSet::new();
     let pod = PodContext { layouts: &source.program().value_layouts, ctor_tags: &tags, source: Some(source),

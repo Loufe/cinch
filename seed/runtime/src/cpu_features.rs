@@ -6,7 +6,7 @@
 //! `#[multiversion]` entry points.
 //!
 //! Each architecture owns its own independent contiguous bitspace starting at
-//! bit 0. Bit layout is 1:1 with `seed/src/isa.rs` and `compiler/Cinch.Target.cinch`.
+//! bit 0. Bit layout is 1:1 with `seed/src/isa.rs` and `compiler/cinch/target.cinch`.
 //!
 //! Environment override (`CINCH_CPU_FEATURES`):
 //! - unset / `"auto"` / `"native"` : live host hardware probe
@@ -402,6 +402,7 @@ fn parse_aarch64_token(norm: &str) -> u64 {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", test))]
 fn parse_x86_64_token(norm: &str) -> u64 {
     match norm {
         "sse3" => ISA_SSE3,

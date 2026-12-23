@@ -15,30 +15,30 @@ pub fn run_tests(here: &Path) -> Result<usize, String> {
     }
     println!("ok native::positive_examples_execute_as_native_cinch");
     let reasons = [
-        ("Html", "integer literal cannot have type"),
-        ("Once", "multiplicity %1"),
-        ("Query", "unknown record field salary"),
-        ("Tasks", "must be joined exactly once"),
-        ("Proof", "obligation disproved"),
-        ("Format", "predicate"),
-        ("Protocol", "type mismatch"),
-        ("Differentiate", "type mismatch"),
-        ("Reactive", "type mismatch"),
-        ("Audio", "index mismatch"),
-        ("Circuit", "index mismatch"),
-        ("ChoreographyState", "type mismatch"),
-        ("ChoreographyBranch", "type mismatch"),
-        ("ChoreographyWire", "type mismatch"),
-        ("ChoreographyReplay", "multiplicity %aff"),
+        ("html", "integer literal cannot have type"),
+        ("once", "multiplicity %1"),
+        ("query", "unknown record field salary"),
+        ("tasks", "must be joined exactly once"),
+        ("proof", "obligation disproved"),
+        ("format", "predicate"),
+        ("protocol", "type mismatch"),
+        ("differentiate", "type mismatch"),
+        ("reactive", "type mismatch"),
+        ("audio", "index mismatch"),
+        ("circuit", "index mismatch"),
+        ("choreography-state", "type mismatch"),
+        ("choreography-branch", "type mismatch"),
+        ("choreography-wire", "type mismatch"),
+        ("choreography-replay", "multiplicity %aff"),
         (
-            "ChoreographyForge",
+            "choreography-forge",
             "unknown constructor Checkout.MkCheckoutBuyerP1",
         ),
-        ("TensorADShape", "index mismatch"),
-        ("TensorPrivate", "not exported"),
-        ("TacticsMissing", "could not prove"),
-        ("TacticsShadow", "could not prove"),
-        ("TacticsStale", "stale evidence"),
+        ("tensor-ad-shape", "index mismatch"),
+        ("tensor-private", "not exported"),
+        ("tactics-missing", "could not prove"),
+        ("tactics-shadow", "could not prove"),
+        ("tactics-stale", "stale evidence"),
     ];
     let actual = files(&here.join("examples/negative"), "cinch")
         .map_err(|e| e.to_string())?
@@ -50,8 +50,8 @@ pub fn run_tests(here: &Path) -> Result<usize, String> {
     }
     for (name, reason) in reasons {
         let path = here.join(format!("examples/negative/{name}.cinch"));
-        if name == "ChoreographyForge" {
-            let p = here.join("libraries/Checkout.cinch");
+        if name == "choreography-forge" {
+            let p = here.join("libraries/checkout.cinch");
             let e = Engine::new(fs::read_to_string(&p).map_err(|e| e.to_string())?, &p)
                 .and_then(|mut e| e.expand())
                 .map_err(|e| e.to_string())?;

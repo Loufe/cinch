@@ -1,0 +1,408 @@
+-- | TerminalUi.List: Charm `bubbles/list` + Ratatui `List` interactive
+-- filterable, paginated list widget with fuzzy search, match highlighting,
+-- item descriptions, title bar, and status bar.
+
+import algebra/arithmetic
+import data/bool
+import data/bytes
+import data/char
+import data/list
+import data/nat
+import data/option hiding (from-list, map)
+import data/string hiding (
+  Builder, compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at,
+  length, load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import data/string as string
+import relation/eq
+import relation/ord
+import terminal-ui/ansi
+import terminal-ui/buffer
+import terminal-ui/color (ansi256, hex-or)
+import terminal-ui/event
+import terminal-ui/layout (Rect)
+import terminal-ui/paginator (
+  Dots, paginator-type, per-page, set-page, set-total-items, slice-bounds, total-pages
+)
+import terminal-ui/paginator as paginator
+import terminal-ui/style (
+  Style, apply-inline, bg, bold, fg, padding-xy, render, sgr-open-default, underline
+)
+import terminal-ui/style as style
+import text/builder (Builder, add-string, run)
+import text/builder as builder
+import text/show
+
+export SelectItem (..), select-item, select-item-title, select-item-desc, select-item-value
+export FilterState, Unfiltered, Filtering, Applied
+export Model (..), new, title, size, show-descriptions
+export items, visible-items, cursor, selected-item
+export filter-state, filter-query, is-filtering
+export update, view, draw
+export fuzzy-match-positions
+
+-- ------------------------------------------------------------------
+-- Items & Fuzzy Matching
+-- ------------------------------------------------------------------
+
+data SelectItem = {
+  title: String,
+  desc: String,
+  value: String,
+}
+select-item: String -> String -> SelectItem
+select-item title desc = SelectItem { title = title, desc = desc, value = title }
+
+select-item-title: SelectItem -> String
+select-item-title it = it.title
+
+select-item-desc: SelectItem -> String
+select-item-desc it = it.desc
+
+select-item-value: SelectItem -> String
+select-item-value it = it.value
+
+-- | Case-insensitive fuzzy subsequence match returning matched character indices.
+fuzzy-match-positions: String -> String -> Option (List Nat)
+fuzzy-match-positions query hay =
+  let qb = to-bytes query in
+  let hb = to-bytes hay in
+  let qlen = len qb in
+  let hlen = len hb in
+  if qlen == 0 then Some Nil
+  else fuzzy-loop qb hb 0 0 0 qlen hlen Nil
+
+fuzzy-loop: Bytes -> Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> List Nat -> Option (List Nat)
+fuzzy-loop qb hb qi hi hchar qlen hlen acc =
+  if qi >= qlen then Some (reverse acc)
+  else if hi >= hlen then None
+  else case utf8-at qb qi of
+    None -> Some (reverse acc)
+    Some (qc, qw) -> case utf8-at hb hi of
+      None -> None
+      Some (hc, hw) ->
+        let hstep = if hw == 0 then 1 else hw in
+        if eq (to-lower-ascii qc) (to-lower-ascii hc) then
+          let qstep = if qw == 0 then 1 else qw in
+          fuzzy-loop qb hb (qi + qstep) (hi + hstep) (hchar + 1) qlen hlen (Cons hchar acc)
+        else
+          fuzzy-loop qb hb qi (hi + hstep) (hchar + 1) qlen hlen acc
+
+-- ------------------------------------------------------------------
+-- ListModel (bubbles/list)
+-- ------------------------------------------------------------------
+
+data FilterState
+  | Unfiltered: FilterState
+  | Filtering: FilterState
+  | Applied: FilterState
+
+data Model = {
+  title: String,
+  items: List SelectItem,
+  cursor: Nat,
+  width: Nat,
+  height: Nat,
+  show-title: Bool,
+  show-desc: Bool,
+  show-status: Bool,
+  show-pagination: Bool,
+  filter-state: FilterState,
+  filter-query: String,
+  title-style: Style,
+  normal-style: Style,
+  desc-style: Style,
+  selected-style: Style,
+  selected-desc-style: Style,
+  match-style: Style,
+  status-style: Style,
+}
+new: String -> List SelectItem -> Model
+new title items = Model
+  { title = title
+  , items = items
+  , cursor = 0
+  , width = 48
+  , height = 14
+  , show-title = byte-length title > 0
+  , show-desc = True
+  , show-status = True
+  , show-pagination = True
+  , filter-state = Unfiltered
+  , filter-query = ""
+  , title-style = style/new |> bold True |> fg (hex-or "#FAFAFA") |> bg (hex-or "#7D56F4") |> padding-xy 1 0
+  , normal-style = style/new |> fg (ansi256 252)
+  , desc-style = style/new |> fg (ansi256 243)
+  , selected-style = style/new |> fg (hex-or "#FF79C6") |> bold True
+  , selected-desc-style = style/new |> fg (ansi256 212)
+  , match-style = style/new |> underline True |> bold True |> fg (hex-or "#50FA7B")
+  , status-style = style/new |> fg (ansi256 241)
+  }
+
+title: String -> Model -> Model
+title t lm = Model
+  { title = t, items = lm.items, cursor = lm.cursor
+  , width = lm.width, height = lm.height
+  , show-title = byte-length t > 0, show-desc = lm.show-desc
+  , show-status = lm.show-status, show-pagination = lm.show-pagination
+  , filter-state = lm.filter-state, filter-query = lm.filter-query
+  , title-style = lm.title-style, normal-style = lm.normal-style
+  , desc-style = lm.desc-style, selected-style = lm.selected-style
+  , selected-desc-style = lm.selected-desc-style, match-style = lm.match-style
+  , status-style = lm.status-style
+  }
+
+size: Nat -> Nat -> Model -> Model
+size w h lm = Model
+  { title = lm.title, items = lm.items, cursor = lm.cursor
+  , width = w, height = h
+  , show-title = lm.show-title, show-desc = lm.show-desc
+  , show-status = lm.show-status, show-pagination = lm.show-pagination
+  , filter-state = lm.filter-state, filter-query = lm.filter-query
+  , title-style = lm.title-style, normal-style = lm.normal-style
+  , desc-style = lm.desc-style, selected-style = lm.selected-style
+  , selected-desc-style = lm.selected-desc-style, match-style = lm.match-style
+  , status-style = lm.status-style
+  }
+
+show-descriptions: Bool -> Model -> Model
+show-descriptions v lm = Model
+  { title = lm.title, items = lm.items, cursor = lm.cursor
+  , width = lm.width, height = lm.height
+  , show-title = lm.show-title, show-desc = v
+  , show-status = lm.show-status, show-pagination = lm.show-pagination
+  , filter-state = lm.filter-state, filter-query = lm.filter-query
+  , title-style = lm.title-style, normal-style = lm.normal-style
+  , desc-style = lm.desc-style, selected-style = lm.selected-style
+  , selected-desc-style = lm.selected-desc-style, match-style = lm.match-style
+  , status-style = lm.status-style
+  }
+
+items: Model -> List SelectItem
+items lm = lm.items
+
+filter-items: String -> List SelectItem -> List SelectItem
+filter-items q items =
+  if byte-length q == 0 then items
+  else case items of
+    Nil -> Nil
+    Cons it rest ->
+      case fuzzy-match-positions q it.title of
+        Some _ -> Cons it (filter-items q rest)
+        None -> filter-items q rest
+
+visible-items: Model -> List SelectItem
+visible-items lm = case lm.filter-state of
+  Unfiltered -> lm.items
+  Filtering -> filter-items lm.filter-query lm.items
+  Applied -> filter-items lm.filter-query lm.items
+
+cursor: Model -> Nat
+cursor lm = lm.cursor
+
+selected-item: Model -> Option SelectItem
+selected-item lm = nth lm.cursor (visible-items lm)
+
+filter-state: Model -> FilterState
+filter-state lm = lm.filter-state
+
+filter-query: Model -> String
+filter-query lm = lm.filter-query
+
+is-filtering: Model -> Bool
+is-filtering lm = case lm.filter-state of
+  Filtering -> True
+  _ -> False
+
+set-lm-cursor: Nat -> Model -> Model
+set-lm-cursor idx lm =
+  let n = length-nat (visible-items lm) in
+  let c = if n == 0 then 0 else if idx >= n then saturating-sub n 1 else idx in
+  Model
+    { title = lm.title, items = lm.items, cursor = c
+    , width = lm.width, height = lm.height
+    , show-title = lm.show-title, show-desc = lm.show-desc
+    , show-status = lm.show-status, show-pagination = lm.show-pagination
+    , filter-state = lm.filter-state, filter-query = lm.filter-query
+    , title-style = lm.title-style, normal-style = lm.normal-style
+    , desc-style = lm.desc-style, selected-style = lm.selected-style
+    , selected-desc-style = lm.selected-desc-style, match-style = lm.match-style
+    , status-style = lm.status-style
+    }
+
+set-lm-filter: FilterState -> String -> Model -> Model
+set-lm-filter fs q lm =
+  let next0 = Model
+        { title = lm.title, items = lm.items, cursor = 0
+        , width = lm.width, height = lm.height
+        , show-title = lm.show-title, show-desc = lm.show-desc
+        , show-status = lm.show-status, show-pagination = lm.show-pagination
+        , filter-state = fs, filter-query = q
+        , title-style = lm.title-style, normal-style = lm.normal-style
+        , desc-style = lm.desc-style, selected-style = lm.selected-style
+        , selected-desc-style = lm.selected-desc-style, match-style = lm.match-style
+        , status-style = lm.status-style
+        }
+  in set-lm-cursor 0 next0
+
+items-per-page: Model -> Nat
+items-per-page lm =
+  let chrome = (if lm.show-title then 2 else 0) + (if lm.show-status then 1 else 0) + (if lm.show-pagination then 1 else 0) in
+  let body-h = saturating-sub lm.height chrome in
+  let item-h = if lm.show-desc then 2 else 1 in
+  let pp = body-h / item-h in
+  if pp == 0 then 1 else pp
+
+update: Event -> Model -> Model
+update ev lm = case lm.filter-state of
+  Filtering ->
+    case ev of
+      Key ke -> case ke.code of
+        KeyEsc -> set-lm-filter Unfiltered "" lm
+        KeyEnter ->
+          if byte-length lm.filter-query == 0 then set-lm-filter Unfiltered "" lm
+          else set-lm-filter Applied lm.filter-query lm
+        KeyBackspace ->
+          let qlen = string/length lm.filter-query in
+          if qlen == 0 then lm
+          else set-lm-filter Filtering (slice lm.filter-query 0 (saturating-sub qlen 1)) lm
+        KeySpace -> set-lm-filter Filtering (string/concat lm.filter-query " ") lm
+        KeyChar ch -> set-lm-filter Filtering (string/concat lm.filter-query (char-string ch)) lm
+        _ -> lm
+      _ -> lm
+  _ ->
+    let pp = items-per-page lm in
+    case ev of
+      Key ke -> case ke.code of
+        KeyUp -> set-lm-cursor (saturating-sub lm.cursor 1) lm
+        KeyDown -> set-lm-cursor (lm.cursor + 1) lm
+        KeyPageUp -> set-lm-cursor (saturating-sub lm.cursor pp) lm
+        KeyPageDown -> set-lm-cursor (lm.cursor + pp) lm
+        KeyHome -> set-lm-cursor 0 lm
+        KeyEnd -> set-lm-cursor (length-nat (visible-items lm)) lm
+        KeyEsc -> set-lm-filter Unfiltered "" lm
+        KeyChar ch ->
+          if eq ch 'k' then set-lm-cursor (saturating-sub lm.cursor 1) lm
+          else if eq ch 'j' then set-lm-cursor (lm.cursor + 1) lm
+          else if eq ch 'g' then set-lm-cursor 0 lm
+          else if eq ch 'G' then set-lm-cursor (length-nat (visible-items lm)) lm
+          else if eq ch '/' then set-lm-filter Filtering "" lm
+          else lm
+        _ -> lm
+      Mouse me -> case me.button of
+        MouseWheelUp -> set-lm-cursor (saturating-sub lm.cursor 1) lm
+        MouseWheelDown -> set-lm-cursor (lm.cursor + 1) lm
+        _ -> lm
+      _ -> lm
+
+highlight-title: String -> List Nat -> Style -> Style -> String
+highlight-title s idxs base-st match-st =
+  case idxs of
+    Nil -> apply-inline base-st s
+    _ ->
+      let bs = to-bytes s in
+      let base-open = sgr-open-default base-st in
+      let match-open = sgr-open-default match-st in
+      run (hl-loop bs 0 0 (len bs) idxs base-open match-open 0 builder/new)
+
+-- state: 0 = none, 1 = base, 2 = match
+hl-loop: Bytes -> Nat -> Nat -> Nat -> List Nat -> String -> String -> Nat -> Builder -> Builder
+hl-loop bs bi ci blen idxs base-open match-open cur-state acc =
+  if bi >= blen then
+    if cur-state == 0 then acc else add-string sgr-reset acc
+  else case utf8-at bs bi of
+    None -> if cur-state == 0 then acc else add-string sgr-reset acc
+    Some (c, w) ->
+      let step = if w == 0 then 1 else w in
+      let (is-m, next-idxs) = case idxs of
+            Cons m rest -> if m == ci then (True, rest) else (False, idxs)
+            Nil -> (False, Nil)
+      in
+      let want-state = if is-m then 2 else 1 in
+      let acc1 =
+            if cur-state == want-state then acc
+            else
+              let closed = if cur-state == 0 then acc else add-string sgr-reset acc in
+              let open-seq = if want-state == 2 then match-open else base-open in
+              if byte-length open-seq == 0 then closed else add-string open-seq closed
+      in
+      hl-loop bs (bi + step) (ci + 1) blen next-idxs base-open match-open want-state (add-string (char-string c) acc1)
+
+render-select-item: Model -> Bool -> SelectItem -> List String
+render-select-item lm selected it =
+  let gutter = if selected then apply-inline lm.selected-style "│ " else "  " in
+  let title-st = if selected then lm.selected-style else lm.normal-style in
+  let matched =
+        if byte-length lm.filter-query > 0 then
+          case fuzzy-match-positions lm.filter-query it.title of
+            Some ps -> ps
+            None -> Nil
+        else Nil
+  in
+  let t-line = string/concat gutter (highlight-title it.title matched title-st lm.match-style) in
+  if lm.show-desc && byte-length it.desc > 0 then
+    let d-st = if selected then lm.selected-desc-style else lm.desc-style in
+    let d-line = string/concat gutter (apply-inline d-st it.desc) in
+    [t-line, d-line]
+  else [t-line]
+
+append-ls: List String -> List String -> List String
+append-ls a b = case a of
+  Nil -> b
+  Cons x xs -> Cons x (append-ls xs b)
+
+render-page-items: Model -> Nat -> List SelectItem -> List String
+render-page-items lm idx xs = case xs of
+  Nil -> Nil
+  Cons it rest ->
+    append-ls (render-select-item lm (idx == lm.cursor) it)
+              (render-page-items lm (idx + 1) rest)
+
+view: Model -> String
+view lm =
+  let vis = visible-items lm in
+  let total = length-nat vis in
+  let pp = items-per-page lm in
+  let cur-page = case checked-div lm.cursor pp of Some v -> v; None -> 0 in
+  let pg = paginator/new
+        |> paginator-type Dots
+        |> per-page pp
+        |> set-total-items total
+        |> set-page cur-page
+  in
+  let header-lines = case lm.filter-state of
+        Filtering ->
+          [string/concat (apply-inline lm.selected-style "Filter: ") (string/concat lm.filter-query "█")]
+        _ ->
+          if lm.show-title then [render lm.title-style lm.title]
+          else Nil
+  in
+  let status-lines =
+        if lm.show-status then
+          let suffix = case lm.filter-state of
+                Applied -> concat-all [" (filtered \"", lm.filter-query, "\")"]
+                _ -> ""
+          in
+          [apply-inline lm.status-style (concat-all [nat-to-string total, " items", suffix])]
+        else Nil
+  in
+  let body-lines =
+        if total == 0 then
+          [apply-inline lm.status-style "  No items."]
+        else
+          case slice-bounds total pg of
+            (start, end) ->
+              let page-slice = take (saturating-sub end start) (drop start vis) in
+              render-page-items lm start page-slice
+  in
+  let pag-lines =
+        if lm.show-pagination && total-pages pg > 1 then
+          [string/concat "  " (paginator/view pg)]
+        else Nil
+  in
+  join-lines (append-ls header-lines (append-ls status-lines (append-ls body-lines pag-lines)))
+
+draw: Rect -> Model -> Buffer -> Buffer
+draw area lm b =
+  let sized = size area.width area.height lm in
+  buf-draw-ansi area (view sized) b

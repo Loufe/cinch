@@ -1,0 +1,405 @@
+-- | cinch/core/text: deterministic `core 1` S-expression printer over
+-- Stage 3's `CoreDefinition`, `CoreInstance`, `CoreClass`, and `CoreTerm`.
+--
+-- Honors `design/core-output.md`:
+-- - `checked` and `owned` omit the `target` header line (target-independent).
+-- - `lowered` emits `target <triple> opt-level 0`.
+-- - Output is completely deterministic: sorted globals and sorted units.
+-- - Never imports `cinch/parse/{decl,expr}` or `cinch/pipeline*`.
+
+import algebra/semigroup ((<>))
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar,
+  CDecision, CDischarge, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerEnd,
+  CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod, CPAs, CPChar,
+  CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol, CPTuple, CPVar,
+  CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch,
+  CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding,
+  CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire,
+  CScope, CSpawn, CString, CStructData, CSymbol, CTuple, CUnit, CUse, CWith, CoreGiven, CorePattern,
+  CoreTerm
+)
+import cinch/export-type (export-global)
+import cinch/instance (
+  CoreClass, CoreClassMethod, CoreDictionaryField, CoreInstance, class-method-name,
+  class-method-slot
+)
+import cinch/interface (sha256-hex)
+import cinch/type (Scheme, scheme-body)
+import cinch/type/syntax (UApp, UCon, UFun, UFunEff, UType)
+import data/bool (not)
+import data/char (is-ascii-alpha-numeric)
+import data/list (List, elem, filter, foldl, map, reverse)
+import data/option (None, Option, Some)
+import data/string (length, pack, to-bytes, unpack)
+import text/scan (join, string-contains, string-split-on, string-starts-with)
+import text/show (nat-to-string)
+
+export render-core-text, quote-core-name
+
+is-bare-name-char: Char -> Bool
+is-bare-name-char c =
+  is-ascii-alpha-numeric c || c == '.' || c == '_' || c == '-' || c == '/' || c == ':'
+
+quote-core-name: String -> String
+quote-core-name s =
+  if s == "" then "''"
+  else
+    let cs = unpack s
+        all-ok = foldl (\ok c -> ok && is-bare-name-char c) True cs
+    in if all-ok then s else "'" <> s <> "'"
+
+escape-core-chars: List Char -> List Char -> String
+escape-core-chars cs acc = case cs of
+  [] -> pack (reverse acc)
+  c : rest ->
+    if c == '\\' then escape-core-chars rest ('\\' : '\\' : acc)
+    else if c == '"' then escape-core-chars rest ('"' : '\\' : acc)
+    else if c == '\n' then escape-core-chars rest ('n' : '\\' : acc)
+    else if c == '\r' then escape-core-chars rest ('r' : '\\' : acc)
+    else if c == '\t' then escape-core-chars rest ('t' : '\\' : acc)
+    else escape-core-chars rest (c : acc)
+
+escape-core-str: String -> String
+escape-core-str s = escape-core-chars (unpack s) []
+
+readable-sym: String -> String
+readable-sym s =
+  let clean = case export-global s of
+        Ok c -> c
+        Err _ -> s
+  in case reverse (string-split-on "/" clean) of
+    tail : _ -> tail
+    [] -> clean
+
+render-utype: UType -> String
+render-utype ty = case ty of
+  UCon nm _ -> quote-core-name (readable-sym nm)
+  UFun a b -> "(" <> render-utype a <> " -> " <> render-utype b <> ")"
+  UFunEff a _ b -> "(" <> render-utype a <> " -> " <> render-utype b <> ")"
+  UApp f a -> "(" <> render-utype f <> " " <> render-utype a <> ")"
+  _ -> "-"
+
+render-pat-binder: CorePattern -> Option (Nat, String)
+render-pat-binder p = case p of
+  CPVar _ _ id nm -> Some (id, nm)
+  CPAs _ _ id nm _ -> Some (id, nm)
+  CPErasedValue _ _ id nm -> Some (id, nm)
+  _ -> None
+
+local-name: Nat -> String
+local-name id = "t" <> nat-to-string id
+
+insert-unique: String -> List String -> List String
+insert-unique x xs =
+  if elem x xs then xs else x : xs
+
+insert-sorted: String -> List String -> List String
+insert-sorted x xs = case xs of
+  [] -> [x]
+  y : rest ->
+    if x == y then xs
+    else if x < y then x : xs
+    else y : insert-sorted x rest
+
+sort-strings: List String -> List String
+sort-strings xs = foldl (\acc x -> insert-sorted x acc) [] xs
+
+-- ---------------------------------------------------------------------------
+-- Term printing
+-- ---------------------------------------------------------------------------
+
+render-args: CoreTerm -> List String
+render-args t = case t of
+  CArgument _ v rest -> render-term v : render-args rest
+  CArgumentsEnd _ -> []
+  other -> [render-term other]
+
+render-alts: CoreTerm -> List String
+render-alts t = case t of
+  CAlternative _ pat body rest ->
+    render-alt pat body : render-alts rest
+  CAlternativesEnd _ -> []
+  _ -> []
+
+render-alt-fields: CorePattern -> List String
+render-alt-fields p = case p of
+  CPField _ head tail -> render-field-binder head : render-alt-fields tail
+  CPDone _ -> []
+  other -> [render-field-binder other]
+
+render-field-binder: CorePattern -> String
+render-field-binder p = case p of
+  CPVar _ _ id _ -> "(" <> local-name id <> " @class(obj))"
+  CPAs _ _ id _ _ -> "(" <> local-name id <> " @class(obj))"
+  CPErasedValue _ _ id _ -> "(" <> local-name id <> " @class(uncounted))"
+  CPProof _ _ id _ -> "(" <> local-name id <> " @class(uncounted))"
+  _ -> "(_ @class(obj))"
+
+render-alt: CorePattern -> CoreTerm -> String
+render-alt pat body =
+  let pat-txt = case pat of
+        CPInt _ _ s -> "(int " <> s <> ")"
+        CPString _ _ s -> "(str \"" <> escape-core-str s <> "\")"
+        CPChar _ _ s -> "(char \"" <> escape-core-str s <> "\")"
+        CPSymbol _ _ s -> "(sym \"" <> escape-core-str s <> "\")"
+        CPConstructor _ _ cname _ _ fields ->
+          let fs = render-alt-fields fields
+              fstr = case fs of [] -> ""; _ -> " " <> join " " fs
+          in "(con " <> quote-core-name (readable-sym cname) <> fstr <> ")"
+        CPWild _ _ -> "(default)"
+        CPVar _ _ id _ -> "(" <> local-name id <> " @class(obj))"
+        _ -> "(default)"
+  in "(" <> pat-txt <> " " <> render-term body <> ")"
+
+#[diverges]
+render-term: CoreTerm -> String
+render-term t = case t of
+  CUse _ _ g nm _ -> "(global " <> quote-core-name (readable-sym nm) <> ")"
+  CQualifiedUse _ _ g nm _ _ -> "(global " <> quote-core-name (readable-sym nm) <> ")"
+  CLocal _ _ id _ _ -> "(local " <> local-name id <> ")"
+  CProofRef _ _ id _ -> "(local " <> local-name id <> ")"
+  CProofRefl _ _ -> "(unit)"
+  CProofSearch _ _ _ _ -> "(unit)"
+  CProofTodo _ _ msg -> "(str \"" <> escape-core-str msg <> "\")"
+  CProofComb _ _ _ inner -> render-term inner
+  CMethod _ _ cls _ slot _ _ ->
+    "(dictproj (local d0) " <> nat-to-string slot <> " " <> quote-core-name (readable-sym cls) <> ")"
+  CInt _ _ s -> "(int " <> s <> ")"
+  CString _ _ s -> "(str \"" <> escape-core-str s <> "\")"
+  CChar _ _ s -> "(char \"" <> escape-core-str s <> "\")"
+  CSymbol _ _ s -> "(sym \"" <> escape-core-str s <> "\")"
+  CUnit _ _ -> "(unit)"
+  CApply _ _ f a -> "(app " <> render-term f <> " " <> render-term a <> ")"
+  CApplyEff _ _ _ f a -> "(app " <> render-term f <> " " <> render-term a <> ")"
+  CErasedApply _ _ _ f a -> render-term f
+  CLet _ _ id _ _ rhs body ->
+    "(let " <> local-name id <> " @class(obj) " <> render-term rhs <> " " <> render-term body <> ")"
+  CLambda _ _ pat body ->
+    let b = case render-pat-binder pat of
+          Some (id, _) -> local-name id
+          None -> "_"
+    in "(lam (" <> b <> " @class(obj)) " <> render-term body <> ")"
+  CIf _ _ c yes no ->
+    "(if " <> render-term c <> " " <> render-term yes <> " " <> render-term no <> ")"
+  CCase _ _ scrut alts ->
+    let alt-strs = render-alts alts
+    in "(case " <> render-term scrut <> (case alt-strs of [] -> ""; _ -> " " <> join " " alt-strs) <> ")"
+  CPrimitive _ _ nm args ->
+    let arg-strs = render-args args
+    in "(app (prim " <> quote-core-name nm <> ")" <> (case arg-strs of [] -> ""; _ -> " " <> join " " arg-strs) <> ")"
+  CJoin _ _ rhs body ->
+    "(let _ @class(obj) " <> render-term rhs <> " " <> render-term body <> ")"
+  CSpawn _ _ f a ->
+    "(app " <> render-term f <> " " <> render-term a <> ")"
+  CProved _ _ _ inner -> render-term inner
+  CRefine _ _ _ inner -> render-term inner
+  CRefineProof _ _ _ inner -> render-term inner
+  CForget _ _ inner -> render-term inner
+  CCast _ _ inner -> render-term inner
+  CRequire _ _ inner -> render-term inner
+  CDischarge _ _ _ _ inner -> render-term inner
+  CPolyIntro _ _ _ inner -> render-term inner
+  CPolyElim _ _ inner _ -> render-term inner
+  CQualIntro _ _ _ inner -> render-term inner
+  CQualElim _ _ inner _ -> render-term inner
+  CWith _ _ _ rhs body ->
+    "(let _ @class(obj) " <> render-term rhs <> " " <> render-term body <> ")"
+  CScope _ _ _ _ inner -> render-term inner
+  CMemoScope _ _ _ inner -> render-term inner
+  CDecision _ _ _ inner -> render-term inner
+  CTuple _ _ elems ->
+    let elem-strs = render-args elems
+    in "(tuple" <> (case elem-strs of [] -> ""; _ -> " " <> join " " elem-strs) <> ")"
+  CRecursiveFunctions _ _ bindings body -> render-term body
+  CRecursiveValues _ _ _ bindings body -> render-term body
+  CHandle _ _ _ _ body _ -> render-term body
+  CGuard _ _ _ inner -> render-term inner
+  CError _ -> "(unit)"
+  _ -> "(unit)"
+
+-- ---------------------------------------------------------------------------
+-- Unit & global collection
+-- ---------------------------------------------------------------------------
+
+collect-term-globals: CoreTerm -> List String -> List String
+collect-term-globals t acc = case t of
+  CUse _ _ _ nm _ -> insert-unique (readable-sym nm) acc
+  CQualifiedUse _ _ _ nm _ _ -> insert-unique (readable-sym nm) acc
+  CApply _ _ f a -> collect-term-globals a (collect-term-globals f acc)
+  CApplyEff _ _ _ f a -> collect-term-globals a (collect-term-globals f acc)
+  CErasedApply _ _ _ f _ -> collect-term-globals f acc
+  CLet _ _ _ _ _ r b -> collect-term-globals b (collect-term-globals r acc)
+  CLambda _ _ _ b -> collect-term-globals b acc
+  CIf _ _ c y n -> collect-term-globals n (collect-term-globals y (collect-term-globals c acc))
+  CCase _ _ s alts -> collect-term-globals alts (collect-term-globals s acc)
+  CAlternative _ _ b rest -> collect-term-globals rest (collect-term-globals b acc)
+  CPrimitive _ _ _ args -> collect-term-globals args acc
+  CArgument _ v rest -> collect-term-globals rest (collect-term-globals v acc)
+  CProved _ _ _ inner -> collect-term-globals inner acc
+  CRefine _ _ _ inner -> collect-term-globals inner acc
+  CRefineProof _ _ _ inner -> collect-term-globals inner acc
+  CForget _ _ inner -> collect-term-globals inner acc
+  CCast _ _ inner -> collect-term-globals inner acc
+  CRequire _ _ inner -> collect-term-globals inner acc
+  CDischarge _ _ _ _ inner -> collect-term-globals inner acc
+  CPolyIntro _ _ _ inner -> collect-term-globals inner acc
+  CPolyElim _ _ inner _ -> collect-term-globals inner acc
+  CQualIntro _ _ _ inner -> collect-term-globals inner acc
+  CQualElim _ _ inner _ -> collect-term-globals inner acc
+  CWith _ _ _ r b -> collect-term-globals b (collect-term-globals r acc)
+  CJoin _ _ r b -> collect-term-globals b (collect-term-globals r acc)
+  CSpawn _ _ f a -> collect-term-globals a (collect-term-globals f acc)
+  CTuple _ _ elems -> collect-term-globals elems acc
+  CScope _ _ _ _ inner -> collect-term-globals inner acc
+  CMemoScope _ _ _ inner -> collect-term-globals inner acc
+  CDecision _ _ _ inner -> collect-term-globals inner acc
+  CRecursiveFunctions _ _ _ b -> collect-term-globals b acc
+  CRecursiveValues _ _ _ _ b -> collect-term-globals b acc
+  CHandle _ _ _ _ b _ -> collect-term-globals b acc
+  CGuard _ _ g inner -> collect-term-globals inner (collect-term-globals g acc)
+  _ -> acc
+
+render-param-list: List CorePattern -> List String -> List String
+render-param-list ps acc = case ps of
+  [] -> reverse acc
+  p : rest -> case render-pat-binder p of
+    Some (id, _) -> render-param-list rest ((local-name id <> " :: - @obj") : acc)
+    None -> render-param-list rest acc
+
+render-params: List CorePattern -> String
+render-params pats =
+  let parts = render-param-list pats []
+  in case parts of
+    [] -> ""
+    _ -> "  @params " <> join ", " parts <> "\n"
+
+render-def-unit: String -> CoreDefinition -> String
+render-def-unit stage def =
+  let name = quote-core-name (readable-sym def.name)
+      ty = render-utype (scheme-body def.scheme)
+      (pats, body-txt, params-txt) = case def.clauses of
+        clause : _ ->
+          (clause.field1, render-term clause.field2, render-params clause.field1)
+        [] -> ([], "(unit)", "")
+      uses-line = case pats of [] -> ""; _ -> ""
+  in "unit " <> name <> " :: " <> ty <> "\n"
+     <> params-txt
+     <> uses-line
+     <> "  @stage(" <> stage <> ")\n"
+     <> "  body " <> body-txt <> "\n"
+     <> "end\n"
+
+find-method-name: String -> Nat -> List CoreClass -> String
+find-method-name owner slot classes = case classes of
+  [] -> "method_" <> nat-to-string slot
+  cls : rest ->
+    if cls.name == owner then find-slot-name slot cls.methods
+    else find-method-name owner slot rest
+
+find-slot-name: Nat -> List CoreClassMethod -> String
+find-slot-name slot ms = case ms of
+  [] -> "method_" <> nat-to-string slot
+  m : rest -> if class-method-slot m == slot then class-method-name m else find-slot-name slot rest
+
+core-head-raw: UType -> String
+core-head-raw ty = case ty of
+  UCon nm _ -> nm
+  UApp f _ -> core-head-raw f
+  _ -> "-"
+
+render-dict-entries: String -> String -> List CoreClass -> List CoreDictionaryField -> List String
+render-dict-entries iname owner classes fields = case fields of
+  [] -> []
+  fld : rest ->
+    let mname = find-method-name owner fld.field-slot classes
+        target = quote-core-name (iname <> "." <> mname)
+    in (nat-to-string fld.field-slot <> " = " <> target) : render-dict-entries iname owner classes rest
+
+render-inst-methods: String -> String -> String -> List CoreClass -> List CoreDictionaryField -> String
+render-inst-methods stage iname owner classes fields = case fields of
+  [] -> ""
+  fld : rest ->
+    let mname = find-method-name owner fld.field-slot classes
+        def = fld.field-definition
+        full = CoreDefinition { ..def, name = iname <> "." <> mname }
+    in render-def-unit stage full <> render-inst-methods stage iname owner classes rest
+
+render-inst-unit: String -> List CoreClass -> CoreInstance -> String
+render-inst-unit stage classes inst =
+  let iname = readable-sym inst.name
+      cls-raw = core-head-raw (scheme-body inst.scheme)
+      cname = quote-core-name (readable-sym cls-raw)
+      entries = render-dict-entries iname cls-raw classes inst.fields
+      dict-body = "  static {" <> join ", " entries <> "}\n"
+  in "unit " <> quote-core-name iname <> " :: " <> cname <> "\n"
+     <> "  @instance(tparams 0, subdicts 0)\n"
+     <> "  @stage(" <> stage <> ")\n"
+     <> dict-body
+     <> "end\n"
+     <> render-inst-methods stage iname cls-raw classes inst.fields
+
+collect-def-names: List CoreDefinition -> List CoreClass -> List CoreInstance -> List String
+collect-def-names defs classes insts =
+  let dnames = map (\d -> readable-sym d.name) defs
+      inames = map (\i -> readable-sym i.name) insts
+      mnames = foldl (\acc inst ->
+        let iname = readable-sym inst.name
+            cls-raw = core-head-raw (scheme-body inst.scheme)
+            ms = map (\fld -> iname <> "." <> find-method-name cls-raw fld.field-slot classes) inst.fields
+        in acc <> ms) [] insts
+  in dnames <> inames <> mnames
+
+collect-all-globals: List CoreDefinition -> List CoreInstance -> List String
+collect-all-globals defs insts =
+  let g1 = foldl (\acc d -> case d.clauses of
+        c : _ -> collect-term-globals c.field2 acc
+        [] -> acc) [] defs
+      g2 = foldl (\acc i -> foldl (\a fld -> case fld.field-definition.clauses of
+        c : _ -> collect-term-globals c.field2 a
+        [] -> a) acc i.fields) g1 insts
+  in g2
+
+normalize-stage: String -> String
+normalize-stage st = case st of
+  "elaborated" -> "checked"
+  "solved" -> "checked"
+  "owned" -> "owned"
+  "lowered" -> "lowered"
+  _ -> "checked"
+
+-- | Render a complete, deterministic `core 1` document.
+render-core-text: String -> String -> String -> Bytes -> List CoreClass -> List CoreInstance -> List CoreDefinition -> String
+render-core-text mod-name raw-stage target-triple source-bytes classes insts defs =
+  let stage = normalize-stage raw-stage
+      header-target =
+        if stage == "lowered" && target-triple /= "" then
+          "target " <> target-triple <> " opt-level 0\n"
+        else ""
+      digest = sha256-hex source-bytes
+      defined = collect-def-names defs classes insts
+      all-refs = collect-all-globals defs insts
+      ext-globals = sort-strings (filter (\g -> not (elem g defined)) all-refs)
+      globals-txt = join "" (map (\g -> "global " <> quote-core-name g <> "\n") ext-globals)
+      inst-blocks = map (\i -> (readable-sym i.name, render-inst-unit stage classes i)) insts
+      def-blocks = map (\d -> (readable-sym d.name, render-def-unit stage d)) defs
+      sorted-blocks = sort-unit-blocks (inst-blocks <> def-blocks)
+      units-txt = join "" (map (\(_, txt) -> txt) sorted-blocks)
+  in "core 1\n"
+     <> "module " <> mod-name <> "\n"
+     <> header-target
+     <> "source sha256:" <> digest <> "\n"
+     <> globals-txt
+     <> units-txt
+
+insert-unit-block: (String, String) -> List (String, String) -> List (String, String)
+insert-unit-block pair xs = case xs of
+  [] -> [pair]
+  y : rest ->
+    let (k, _) = pair
+        (ky, _) = y
+    in if k < ky then pair : xs else y : insert-unit-block pair rest
+
+sort-unit-blocks: List (String, String) -> List (String, String)
+sort-unit-blocks xs = foldl (\acc p -> insert-unit-block p acc) [] xs

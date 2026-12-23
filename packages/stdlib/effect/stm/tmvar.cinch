@@ -1,0 +1,87 @@
+-- Effect.Stm.TMVar: a transactional variable that is either full or empty.
+--
+-- `tmvar-take` waits for a value and leaves the variable empty;
+-- `tmvar-put` waits for room and leaves it full. Both wait by `retry`,
+-- so they compose: a transaction that takes from two of them takes
+-- both or neither, and `or-else` chooses between them.
+--
+-- Used as a lock, an empty variable is "held": take to acquire, put to
+-- release. Used as a one-place channel, a put is a send and a take is
+-- a receive, and the value changes hands at the taker's commit.
+--
+-- There is no fairness: when several tasks wait on one variable, the
+-- next value goes to whichever of them commits first.
+--
+-- Module scheme (design/base-library.md): a concrete type over
+-- `Effect.Stm`, shipped beside it.
+
+import effect/stm (STM, retry, stm-bind, stm-pure, tvar-new, tvar-new-io, tvar-read, tvar-write)
+import effect/stm as stm
+
+export TMVar, new, new-empty, new-io, new-empty-io
+export take, put, read, swap
+export try-take, try-put, try-read, is-empty
+
+data TMVar a
+  | MkTMVar: TVar (Option a) -> TMVar a
+
+slot: forall a. TMVar a -> TVar (Option a)
+slot (MkTMVar t) = t
+
+-- A full variable holding `x`.
+new: forall a. a -> STM (TMVar a)
+new x = stm/map (\t -> MkTMVar t) (tvar-new (Some x))
+
+new-empty: forall a. STM (TMVar a)
+new-empty = stm/map (\t -> MkTMVar t) (tvar-new None)
+
+new-io: forall a. a -> [STM] TMVar a
+new-io x = MkTMVar (tvar-new-io (Some x))
+
+new-empty-io: forall a. [STM] TMVar a
+new-empty-io = MkTMVar (tvar-new-io None)
+
+-- The value, leaving the variable empty. Waits while it is empty.
+take: forall a. TMVar a -> STM a
+take m = stm-bind (tvar-read (slot m)) (\v -> case v of
+  None -> retry
+  Some x -> stm/map (\_ -> x) (tvar-write (slot m) None))
+
+-- Fill the variable. Waits while it is full.
+put: forall a. TMVar a -> a -> STM Unit
+put m x = stm-bind (tvar-read (slot m)) (\v -> case v of
+  None -> tvar-write (slot m) (Some x)
+  Some _ -> retry)
+
+-- The value, leaving it in place. Waits while the variable is empty.
+read: forall a. TMVar a -> STM a
+read m = stm-bind (tvar-read (slot m)) (\v -> case v of
+  None -> retry
+  Some x -> stm-pure x)
+
+-- Replace the value and answer the old one. Waits while empty.
+swap: forall a. TMVar a -> a -> STM a
+swap m x = stm-bind (tvar-read (slot m)) (\v -> case v of
+  None -> retry
+  Some old -> stm/map (\_ -> old) (tvar-write (slot m) (Some x)))
+
+-- `tmvar-take` that answers `None` instead of waiting.
+try-take: forall a. TMVar a -> STM (Option a)
+try-take m = stm-bind (tvar-read (slot m)) (\v -> case v of
+  None -> stm-pure None
+  Some x -> stm/map (\_ -> Some x) (tvar-write (slot m) None))
+
+-- `tmvar-put` that answers whether it filled the variable instead of
+-- waiting.
+try-put: forall a. TMVar a -> a -> STM Bool
+try-put m x = stm-bind (tvar-read (slot m)) (\v -> case v of
+  None -> stm/map (\_ -> True) (tvar-write (slot m) (Some x))
+  Some _ -> stm-pure False)
+
+try-read: forall a. TMVar a -> STM (Option a)
+try-read m = tvar-read (slot m)
+
+is-empty: forall a. TMVar a -> STM Bool
+is-empty m = stm/map (\v -> case v of
+  None -> True
+  Some _ -> False) (tvar-read (slot m))

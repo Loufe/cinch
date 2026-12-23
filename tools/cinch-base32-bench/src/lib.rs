@@ -1,5 +1,5 @@
 //! Read-only source freezing and reproducible public Base32 pipeline measurements.
-use cinch_bootstrap::{json::{self, Json}, sha256::{self, Sha256}, sys::{self, TempDir}};
+use cinch_bootstrap::{json::{self, Json}, sha256::{self, Sha256}, sys::{self, TempDir}, toml};
 use std::{collections::{BTreeMap, BTreeSet}, fs, io::{self, Read}, path::{Path, PathBuf}, process::{Command, Stdio}, thread, time::{Duration, Instant}};
 
 pub const SOURCE: &str = include_str!("driver.cinch");
@@ -33,11 +33,12 @@ pub fn frozen_closure(entry: &str, source_root: &Path, overrides: &BTreeMap<Stri
 /// A module is inserted before following imports, so cyclic imports are read once.
 pub fn frozen_closure_with_reader<F>(entry: &str, source_root: &Path, overrides: &BTreeMap<String, PathBuf>, mut read: F) -> Result<FrozenClosure>
 where F: FnMut(&Path) -> io::Result<Vec<u8>> {
-    let manifest = read_json(&source_root.join("cinch-base.cinchpkg"))?;
+    let manifest = read_toml(&source_root.join("package.toml"))?;
     let modules = manifest.get("modules").and_then(Json::as_array).ok_or("base package has no modules array")?;
     let mut embedded = BTreeSet::new();
     for module in modules {
-        embedded.insert(module.get_str("name").ok_or("base package module has no name")?.to_owned());
+        let name = module.get_str("name").or_else(|| module.get_str("path").map(|p| p.strip_suffix(".cinch").unwrap_or(p))).ok_or("base package module has no name")?;
+        embedded.insert(name.to_owned());
     }
     fn visit<F>(imports: Vec<String>, root: &Path, overrides: &BTreeMap<String, PathBuf>, embedded: &BTreeSet<String>, found: &mut FrozenClosure, read: &mut F) -> Result<()>
     where F: FnMut(&Path) -> io::Result<Vec<u8>> {
@@ -65,6 +66,9 @@ fn number(value: usize) -> Json { Json::Int(value as i128) }
 fn object(pairs: impl IntoIterator<Item = (&'static str, Json)>) -> Json { json::obj(pairs) }
 fn read_json(path: &Path) -> Result<Json> {
     json::parse(&fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+fn read_toml(path: &Path) -> Result<Json> {
+    toml::read_file(path)
 }
 fn hash(path: &Path) -> Result<String> { sha256::file_hash(path).map_err(|e| format!("hash {}: {e}", path.display())) }
 fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<()> { fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display())) }
@@ -134,7 +138,7 @@ struct Options {
 }
 fn parse(args: Vec<String>, root: &Path) -> Result<Options> {
     let compare = args.first().is_some_and(|a| a == "compare");
-    let mut opts = Options { compare, compiler: None, compiler_snapshot: None, source_root: root.join("seed/prelude"), overrides: BTreeMap::new(), reference_go: "/tmp/cinch-go-current/go/bin/go".into(), artifacts: None, output: None, build_only: false, measure_only: false, cpu: 0, sizes: if compare { vec![32,16384,65536] } else { vec![32,1024,16384] }, iterations: 64, samples: if compare { 7 } else { 5 }, workloads: if compare { vec!["stream-decode64".into(), "encode-bytes".into(), "decode-bytes".into()] } else { WORKLOADS.iter().map(|s| (*s).into()).collect() }, before: None, after: None, allowed: vec!["Effect.Base32".into()] };
+    let mut opts = Options { compare, compiler: None, compiler_snapshot: None, source_root: root.join("packages/stdlib"), overrides: BTreeMap::new(), reference_go: "/tmp/cinch-go-current/go/bin/go".into(), artifacts: None, output: None, build_only: false, measure_only: false, cpu: 0, sizes: if compare { vec![32,16384,65536] } else { vec![32,1024,16384] }, iterations: 64, samples: if compare { 7 } else { 5 }, workloads: if compare { vec!["stream-decode64".into(), "encode-bytes".into(), "decode-bytes".into()] } else { WORKLOADS.iter().map(|s| (*s).into()).collect() }, before: None, after: None, allowed: vec!["Effect.Base32".into()] };
     let mut at = usize::from(compare);
     while at < args.len() {
         let token = &args[at];

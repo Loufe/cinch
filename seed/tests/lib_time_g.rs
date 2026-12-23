@@ -64,33 +64,33 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 // Lane A (machine time) and lane B (civil time).
-const DURATION: &str = include_str!("../prelude/Data/Time/Duration.cinch");
-const MONOTONIC: &str = include_str!("../prelude/Data/Time/Monotonic.cinch");
-const TIMESTAMP: &str = include_str!("../prelude/Data/Time/Timestamp.cinch");
-const EFFECT_TIME: &str = include_str!("../prelude/Effect/Time.cinch");
-const WEEKDAY: &str = include_str!("../prelude/Data/Time/Weekday.cinch");
-const DATE: &str = include_str!("../prelude/Data/Time/Date.cinch");
-const TIME_OF_DAY: &str = include_str!("../prelude/Data/Time/TimeOfDay.cinch");
-const DATE_TIME: &str = include_str!("../prelude/Data/Time/DateTime.cinch");
+const DURATION: &str = include_str!("../../packages/stdlib/data/time/duration.cinch");
+const MONOTONIC: &str = include_str!("../../packages/stdlib/data/time/monotonic.cinch");
+const TIMESTAMP: &str = include_str!("../../packages/stdlib/data/time/timestamp.cinch");
+const EFFECT_TIME: &str = include_str!("../../packages/stdlib/effect/time.cinch");
+const WEEKDAY: &str = include_str!("../../packages/stdlib/data/time/weekday.cinch");
+const DATE: &str = include_str!("../../packages/stdlib/data/time/date.cinch");
+const TIME_OF_DAY: &str = include_str!("../../packages/stdlib/data/time/time-of-day.cinch");
+const DATE_TIME: &str = include_str!("../../packages/stdlib/data/time/date-time.cinch");
 
 // Lane C (zones).
-const OFFSET: &str = include_str!("../prelude/Data/Time/Offset.cinch");
-const ZONE_TYPES: &str = include_str!("../prelude/Data/Time/Zone/Types.cinch");
-const ZONE_POSIX: &str = include_str!("../prelude/Data/Time/Zone/Posix.cinch");
-const ZONE: &str = include_str!("../prelude/Data/Time/Zone.cinch");
-const ZONE_TZIF: &str = include_str!("../prelude/Data/Time/Zone/Tzif.cinch");
-const ZONED: &str = include_str!("../prelude/Data/Time/Zoned.cinch");
-const EFFECT_TIME_ZONE: &str = include_str!("../prelude/Effect/Time/Zone.cinch");
+const OFFSET: &str = include_str!("../../packages/stdlib/data/time/offset.cinch");
+const ZONE_TYPES: &str = include_str!("../../packages/stdlib/data/time/zone/types.cinch");
+const ZONE_POSIX: &str = include_str!("../../packages/stdlib/data/time/zone/posix.cinch");
+const ZONE: &str = include_str!("../../packages/stdlib/data/time/zone.cinch");
+const ZONE_TZIF: &str = include_str!("../../packages/stdlib/data/time/zone/tzif.cinch");
+const ZONED: &str = include_str!("../../packages/stdlib/data/time/zoned.cinch");
+const EFFECT_TIME_ZONE: &str = include_str!("../../packages/stdlib/effect/time/zone.cinch");
 
 // Lane E (text).
-const SCAN: &str = include_str!("../prelude/Text/Time/Scan.cinch");
-const ISO: &str = include_str!("../prelude/Text/Time/Iso.cinch");
-const STRTIME: &str = include_str!("../prelude/Text/Time/Strtime.cinch");
+const SCAN: &str = include_str!("../../packages/stdlib/text/time/scan.cinch");
+const ISO: &str = include_str!("../../packages/stdlib/text/time/iso.cinch");
+const STRTIME: &str = include_str!("../../packages/stdlib/text/time/strtime.cinch");
 
 // Lane G.
-const RFC9557: &str = include_str!("../prelude/Text/Time/Rfc9557.cinch");
-const TEXT_ZONED: &str = include_str!("../prelude/Text/Time/Zoned.cinch");
-const RFC2822: &str = include_str!("../prelude/Text/Time/Rfc2822.cinch");
+const RFC9557: &str = include_str!("../../packages/stdlib/text/time/rfc9557.cinch");
+const TEXT_ZONED: &str = include_str!("../../packages/stdlib/text/time/zoned.cinch");
+const RFC2822: &str = include_str!("../../packages/stdlib/text/time/rfc2822.cinch");
 
 const FIX_RFC9557_PRINT: &str = include_str!("fixtures/time/g/rfc9557_print.cinch");
 const FIX_RFC9557_PARSE: &str = include_str!("fixtures/time/g/rfc9557_parse.cinch");
@@ -115,27 +115,27 @@ fn run_main(name: &str, main_src: &str) -> i32 {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp project dir");
     for (file, src) in [
-        ("Data.Time.Duration.cinch", DURATION),
-        ("Data.Time.Monotonic.cinch", MONOTONIC),
-        ("Data.Time.Timestamp.cinch", TIMESTAMP),
-        ("Effect.Time.cinch", EFFECT_TIME),
-        ("Data.Time.Weekday.cinch", WEEKDAY),
-        ("Data.Time.Date.cinch", DATE),
-        ("Data.Time.TimeOfDay.cinch", TIME_OF_DAY),
-        ("Data.Time.DateTime.cinch", DATE_TIME),
-        ("Data.Time.Offset.cinch", OFFSET),
-        ("Data.Time.Zone.Types.cinch", ZONE_TYPES),
-        ("Data.Time.Zone.Posix.cinch", ZONE_POSIX),
-        ("Data.Time.Zone.cinch", ZONE),
-        ("Data.Time.Zone.Tzif.cinch", ZONE_TZIF),
-        ("Data.Time.Zoned.cinch", ZONED),
-        ("Effect.Time.Zone.cinch", EFFECT_TIME_ZONE),
-        ("Text.Time.Scan.cinch", SCAN),
-        ("Text.Time.Iso.cinch", ISO),
-        ("Text.Time.Strtime.cinch", STRTIME),
-        ("Text.Time.Rfc9557.cinch", RFC9557),
-        ("Text.Time.Zoned.cinch", TEXT_ZONED),
-        ("Text.Time.Rfc2822.cinch", RFC2822),
+        ("data/time/duration.cinch", DURATION),
+        ("data/time/monotonic.cinch", MONOTONIC),
+        ("data/time/timestamp.cinch", TIMESTAMP),
+        ("effect/time.cinch", EFFECT_TIME),
+        ("data/time/weekday.cinch", WEEKDAY),
+        ("data/time/date.cinch", DATE),
+        ("data/time/time-of-day.cinch", TIME_OF_DAY),
+        ("data/time/date-time.cinch", DATE_TIME),
+        ("data/time/offset.cinch", OFFSET),
+        ("data/time/zone/types.cinch", ZONE_TYPES),
+        ("data/time/zone/posix.cinch", ZONE_POSIX),
+        ("data/time/zone.cinch", ZONE),
+        ("data/time/zone/tzif.cinch", ZONE_TZIF),
+        ("data/time/zoned.cinch", ZONED),
+        ("effect/time/zone.cinch", EFFECT_TIME_ZONE),
+        ("text/time/scan.cinch", SCAN),
+        ("text/time/iso.cinch", ISO),
+        ("text/time/strtime.cinch", STRTIME),
+        ("text/time/rfc9557.cinch", RFC9557),
+        ("text/time/zoned.cinch", TEXT_ZONED),
+        ("text/time/rfc2822.cinch", RFC2822),
         ("Main.cinch", main_src),
     ] {
         std::fs::write(dir.join(file), src).expect("write module");
@@ -204,28 +204,7 @@ fn a_failed_check_is_named_by_its_bit() {
     // annotation is not a zoned date-time.
     expect_exit(
         "bit-names-the-failed-check",
-        r#"
-module Main where
-  import Data.Result
-  import Text.Time.Rfc9557
-
-  parses :: String -> Bool
-  parses s = case parse-zoned-text s of
-    Err _ -> False
-    Ok _ -> True
-
-  check-named :: Int
-  check-named = if parses "2026-11-12T15:36:00-05:00[America/New_York]" then 0 else 1
-
-  check-fixed :: Int
-  check-fixed = if parses "2026-11-12T15:36:00+05:30[+05:30]" then 0 else 2
-
-  check-deliberately-wrong :: Int
-  check-deliberately-wrong = if parses "2026-11-12T15:36:00-05:00" then 0 else 4
-
-  main :: Int
-  main = check-named + check-fixed + check-deliberately-wrong
-"#,
+        common::cinch_corpus::source("lib_time_g", "a_failed_check_is_named_by_its_bit"),
         4,
     );
 }

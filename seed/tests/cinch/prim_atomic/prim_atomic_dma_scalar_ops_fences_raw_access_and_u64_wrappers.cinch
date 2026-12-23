@@ -1,0 +1,136 @@
+
+import data/bool as bool
+import prim/atomic
+import data/wide
+
+foreign import ccall "cinch_engine_dma_alloc" dmaAlloc: I64 -> I64 -> [IO] I64
+foreign import ccall "cinch_engine_dma_free" dmaFree: I64 -> I64 -> [IO] I64
+
+main: [IO, MVar] Int
+main = do
+  page <- dmaAlloc 4096 4096
+  if page == 0 then 1
+    else do
+      -- Prefetch and pause hints on live DMA page
+      _ <- prefetch-write page
+      _ <- prefetch-read page
+      _ <- cpu-pause ()
+
+      -- 1. Relaxed / acquire-release / seq_cst I64 store & load
+      _ <- store-relaxed-i64 page 17
+      v1 <- load-relaxed-i64 page
+      if v1 /= 17 then 2
+        else do
+          _ <- store-release-i64 page 42
+          v2 <- load-acquire-i64 page
+          if v2 /= 42 then 3
+            else do
+              _ <- store-seqcst-i64 page -99
+              v3 <- load-seqcst-i64 page
+              if v3 /= -99 then 4
+                else do
+                  -- 2. CAS acq_rel and seq_cst (failure and success)
+                  casFail1 <- cas-acqrel-i64 page 0 123
+                  cur1 <- load-acquire-i64 page
+                  if casFail1 then 5
+                    else if cur1 /= -99 then 6
+                    else do
+                      casOk1 <- cas-acqrel-i64 page -99 1000
+                      cur2 <- load-acquire-i64 page
+                      if bool/not casOk1 then 7
+                        else if cur2 /= 1000 then 8
+                        else do
+                          casFail2 <- cas-seqcst-i64 page 999 2000
+                          if casFail2 then 9
+                            else do
+                              casOk2 <- cas-seqcst-i64 page 1000 2000
+                              cur3 <- load-seqcst-i64 page
+                              if bool/not casOk2 then 10
+                                else if cur3 /= 2000 then 11
+                                else do
+                                  -- 3. Fetch-add (acq_rel & relaxed) and swap (acq_rel)
+                                  old1 <- fetch-add-acqrel-i64 page 345
+                                  cur4 <- load-acquire-i64 page
+                                  if old1 /= 2000 then 12
+                                    else if cur4 /= 2345 then 13
+                                    else do
+                                      old2 <- fetch-add-relaxed-i64 page -45
+                                      cur5 <- load-relaxed-i64 page
+                                      if old2 /= 2345 then 14
+                                        else if cur5 /= 2300 then 15
+                                        else do
+                                          old3 <- swap-acqrel-i64 page 7777
+                                          cur6 <- load-acquire-i64 page
+                                          if old3 /= 2300 then 16
+                                            else if cur6 /= 7777 then 17
+                                            else do
+                                              -- 4. Memory fences
+                                              _ <- fence-release ()
+                                              _ <- fence-acquire ()
+                                              _ <- fence-seqcst ()
+
+                                              -- 5. Raw non-atomic loads/stores (i64, u8, u32, u64, u128)
+                                              let offI64 = wrapping-add-i64 page 128
+                                              _ <- raw-store-i64 offI64 -1234567890123
+                                              gotI64 <- raw-load-i64 offI64
+                                              if gotI64 /= -1234567890123 then 18
+                                                else do
+                                                  let offU8 = wrapping-add-i64 page 144
+                                                  _ <- raw-store-u8 offU8 0xA5
+                                                  _ <- raw-store-u8 (wrapping-add-i64 offU8 1) 0x5A
+                                                  gotU8a <- raw-load-u8 offU8
+                                                  gotU8b <- raw-load-u8 (wrapping-add-i64 offU8 1)
+                                                  if ne-u8 gotU8a 0xA5 then 19
+                                                    else if ne-u8 gotU8b 0x5A then 20
+                                                    else do
+                                                      let offU32 = wrapping-add-i64 page 160
+                                                      _ <- raw-store-u32 offU32 0xDEADBEEF
+                                                      gotU32 <- raw-load-u32 offU32
+                                                      if ne-u32 gotU32 0xDEADBEEF then 21
+                                                        else do
+                                                          let offU64 = wrapping-add-i64 page 176
+                                                          let hiU64 = 18446744073709551600
+                                                          _ <- raw-store-u64 offU64 hiU64
+                                                          gotU64 <- raw-load-u64 offU64
+                                                          if ne-u64 gotU64 hiU64 then 22
+                                                            else do
+                                                              let offU128 = wrapping-add-i64 page 192
+                                                              let wideVal = simd-u64x2-pack 0x0123456789ABCDEF 0xFEDCBA9876543210
+                                                              _ <- raw-store-u128 offU128 wideVal
+                                                              wideGot <- raw-load-u128 offU128
+                                                              if ne-u128 wideGot wideVal then 23
+                                                                else do
+                                                                  -- 6. U64 atomic wrappers (including values with bit 63 set)
+                                                                  let offAtomU64 = wrapping-add-i64 page 256
+                                                                  let baseU64 = 10000000000000000000
+                                                                  _ <- store-relaxed-u64 offAtomU64 baseU64
+                                                                  uGot0 <- load-relaxed-u64 offAtomU64
+                                                                  if ne-u64 uGot0 baseU64 then 24
+                                                                    else do
+                                                                      _ <- store-release-u64 offAtomU64 (wrapping-add-u64 baseU64 1)
+                                                                      uGot1 <- load-acquire-u64 offAtomU64
+                                                                      if ne-u64 uGot1 (wrapping-add-u64 baseU64 1) then 25
+                                                                        else do
+                                                                          _ <- store-seqcst-u64 offAtomU64 (wrapping-add-u64 baseU64 2)
+                                                                          uGot2 <- load-seqcst-u64 offAtomU64
+                                                                          if ne-u64 uGot2 (wrapping-add-u64 baseU64 2) then 26
+                                                                            else do
+                                                                              uCasOk <- cas-acqrel-u64 offAtomU64 (wrapping-add-u64 baseU64 2) (wrapping-add-u64 baseU64 10)
+                                                                              if bool/not uCasOk then 27
+                                                                                else do
+                                                                                  uCasOk2 <- cas-seqcst-u64 offAtomU64 (wrapping-add-u64 baseU64 10) (wrapping-add-u64 baseU64 20)
+                                                                                  if bool/not uCasOk2 then 28
+                                                                                    else do
+                                                                                      uOld1 <- fetch-add-acqrel-u64 offAtomU64 5
+                                                                                      if ne-u64 uOld1 (wrapping-add-u64 baseU64 20) then 29
+                                                                                        else do
+                                                                                          uOld2 <- fetch-add-relaxed-u64 offAtomU64 7
+                                                                                          if ne-u64 uOld2 (wrapping-add-u64 baseU64 25) then 30
+                                                                                            else do
+                                                                                              uOld3 <- swap-acqrel-u64 offAtomU64 999
+                                                                                              uGot3 <- load-acquire-u64 offAtomU64
+                                                                                              if ne-u64 uOld3 (wrapping-add-u64 baseU64 32) then 31
+                                                                                                else if ne-u64 uGot3 999 then 32
+                                                                                                else do
+                                                                                                  rc <- dmaFree page 4096
+                                                                                                  if rc /= 0 then 33 else 0

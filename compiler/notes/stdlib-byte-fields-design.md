@@ -20,12 +20,12 @@ Source identities:
 - `bytes/bytes.go`: `e0695206833688b57e9d26014dcd28e3379fc09aafb4c702a82b90563cc11b23`.
 - `bytes/iter.go`: `628f8dc51af2c70325050c0125340ec01c6a7da84c53f2f5ae3ec040c7e5fc6f`.
 - Parent `Data.Unicode.Kernel`: `ce38656184b798de7b3b076bc41fa5a2f66b7b4d86afb20290e6ed427cda466b`;
-  `unicode-is-space :: Char -> Bool` already implements the required Unicode
+  `kernel/is-space :: Char -> Bool` already implements the required Unicode
   whitespace property. The module remains source-distributed.
 - `Data.Producer`: `47b6a989c18527ed19e80914ff23860e4421c239eba407effa85fe855f94f30f`;
   its step is **pure**: `s -> Step s a`. Its advance/replay contract must stay intact.
 - `Data.Bytes.View` already provides sealed bounds, retained aliases, and
-  `byte-view-utf8-at`; it exports neither backing buffers nor addresses.
+  `view/utf8-at`; it exports neither backing buffers nor addresses.
 
 ## Byte, Unicode and ownership semantics
 
@@ -115,40 +115,40 @@ No predicate or effect-row parameter has to be hidden inside this datatype.
 The following are design signatures, not declarations claimed to compile yet:
 
 ```text
-byte-view-fields : ByteView -> List ByteView
-bytes-fields     : Bytes -> List ByteView
+fields/view-fields : view/View -> List view/View
+fields/fields     : Bytes -> List view/View
 
-byte-view-fields-func :
-  forall (e :: Row). (Char ->{|e} Bool) -> ByteView ->{|e} List ByteView
+fields/view-fields-func :
+  forall (e :: Row). (Char ->{|e} Bool) -> view/View ->{|e} List view/View
 
-byte-view-fields-each :
-  forall (e :: Row). ByteView -> (ByteView ->{|e} Bool) ->{|e} Unit
+fields/view-fields-each :
+  forall (e :: Row). view/View -> (view/View ->{|e} Bool) ->{|e} Unit
 
-byte-view-fields-func-each :
+fields/view-fields-func-each :
   forall (e :: Row).
-  (Char ->{|e} Bool) -> ByteView -> (ByteView ->{|e} Bool) ->{|e} Unit
+  (Char ->{|e} Bool) -> view/View -> (view/View ->{|e} Bool) ->{|e} Unit
 
-byte-view-fields-sequence :
+fields/view-fields-sequence :
   forall (e :: Row).
-  ByteView -> ((ByteView ->{|e} Bool) ->{|e} Unit)
+  view/View -> ((view/View ->{|e} Bool) ->{|e} Unit)
 
-byte-view-fields-func-sequence :
+fields/view-fields-func-sequence :
   forall (e :: Row).
-  (Char ->{|e} Bool) -> ByteView -> ((ByteView ->{|e} Bool) ->{|e} Unit)
+  (Char ->{|e} Bool) -> view/View -> ((view/View ->{|e} Bool) ->{|e} Unit)
 
-byte-view-fields-producer : ByteView -> Producer ByteFieldsState ByteView
-byte-view-fields-func-producer :
-  (Char -> Bool) -> ByteView -> Producer ByteFieldsState ByteView
+fields/view-fields-producer : view/View -> Producer ByteFieldsState view/View
+fields/view-fields-func-producer :
+  (Char -> Bool) -> view/View -> Producer ByteFieldsState view/View
 ```
 
 | Audited operation | Proposed primary whole-buffer API | Additional pure adapter |
 | --- | --- | --- |
-| Fields | `bytes-fields` | Default `bytes-fields-producer` |
-| FieldsFunc | Effect-polymorphic `bytes-fields-func` | Explicit pure-predicate producer only as a convenience |
-| FieldsSeq | `bytes-fields-sequence` / `bytes-fields-each` | Persistent default Producer |
-| FieldsFuncSeq | Effect-polymorphic `bytes-fields-func-sequence` / `bytes-fields-func-each` | Explicit pure-predicate Producer, never substituted for the general operation |
+| Fields | `fields/fields` | Default `fields/fields-producer` |
+| FieldsFunc | Effect-polymorphic `fields/fields-func` | Explicit pure-predicate producer only as a convenience |
+| FieldsSeq | `fields/fields-sequence` / `fields/fields-each` | Persistent default Producer |
+| FieldsFuncSeq | Effect-polymorphic `fields/fields-func-sequence` / `fields/fields-func-each` | Explicit pure-predicate Producer, never substituted for the general operation |
 
-Whole-buffer wrappers retain `bytes-view input`. The complete sequence mapping
+Whole-buffer wrappers retain `view/view input`. The complete sequence mapping
 is the ordinary callback factory/visitor, which supports effectful predicates
 and yields. Its outer construction is pure and does no input scan or callback;
 each invocation starts from fresh explicit state. The final function arrow

@@ -24,15 +24,6 @@ use std::process::{Command, Stdio};
 
 const DEFAULT_REGISTRY: &str = "http://127.0.0.1:8787";
 
-const USAGE: &str = "usage:
-  cinch pkg add NAME@VERSION [--registry URL] [--project DIR] [--token TOKEN]
-  cinch pkg add PATH_DIR | --path DIR [--project DIR]
-  cinch pkg add URL --git-rev REV | --git URL --git-rev REV [--project DIR]
-  cinch pkg install [--project DIR] [--registry URL] [--token TOKEN] [--locked]
-  cinch pkg publish [--registry URL] [--project DIR] [--token TOKEN] [--visibility public|private]
-  cinch pkg verify [--slsa] [--project DIR]
-  cinch pkg info NAME [--project DIR] [--target TRIPLE] [--target-version VERSION]";
-
 /// What one install produced.
 #[derive(Debug)]
 pub struct Installed {
@@ -58,507 +49,565 @@ pub struct Verified {
     pub provenance_levels: Vec<String>,
 }
 
-enum Output {
-    Installed(Installed),
-    InstalledList(Vec<Installed>),
-    Published(Published),
-    Verified(Verified),
-    Info(String),
+/// Capability grants permitted on `package.toml` `meta_plugins` entries
+/// (PR #38 `relational-metaprogramming-proposal.md` §7.2 and
+/// `relational-aop-and-instrumentation-proposal.md` §7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum MetaCapability {
+    Diagnostics,
+    Types,
+    Instances,
+    Values,
+    Decls,
+    Scope,
+    Derive,
+    OpenVariants,
+    Tests,
+    Artifacts,
+    OptHints,
+    Rewrites,
+    Wrap,
+    WrapObserve,
+    WrapObservePure,
+    WrapAround,
+    WrapMock,
+    Proofs,
+    World,
 }
 
-/// `cinch pkg ...`.
-pub fn cli(args: &[String]) -> i32 {
-    match run(args) {
-        Ok(Output::Installed(installed)) => {
-            report(&installed);
-            0
+impl MetaCapability {
+    pub const VALID_NAMES: &'static [&'static str] = &[
+        "diagnostics",
+        "types",
+        "instances",
+        "values",
+        "decls",
+        "scope",
+        "derive",
+        "open_variants",
+        "tests",
+        "artifacts",
+        "opt_hints",
+        "rewrites",
+        "wrap",
+        "wrap-observe",
+        "wrap-observe-pure",
+        "wrap-around",
+        "wrap-mock",
+        "proofs",
+        "world",
+    ];
+
+    pub fn parse(token: &str) -> Result<Self> {
+        match token {
+            "diagnostics" => Ok(Self::Diagnostics),
+            "types" => Ok(Self::Types),
+            "instances" => Ok(Self::Instances),
+            "values" => Ok(Self::Values),
+            "decls" => Ok(Self::Decls),
+            "scope" => Ok(Self::Scope),
+            "derive" => Ok(Self::Derive),
+            "open_variants" => Ok(Self::OpenVariants),
+            "tests" => Ok(Self::Tests),
+            "artifacts" => Ok(Self::Artifacts),
+            "opt_hints" => Ok(Self::OptHints),
+            "rewrites" => Ok(Self::Rewrites),
+            "wrap" => Ok(Self::Wrap),
+            "wrap-observe" => Ok(Self::WrapObserve),
+            "wrap-observe-pure" => Ok(Self::WrapObservePure),
+            "wrap-around" => Ok(Self::WrapAround),
+            "wrap-mock" => Ok(Self::WrapMock),
+            "proofs" => Ok(Self::Proofs),
+            "world" => Ok(Self::World),
+            _ => Err(Error::plain(format!(
+                "unknown meta_plugins capability `{token}` (allowed: {})",
+                Self::VALID_NAMES.join(", ")
+            ))),
         }
-        Ok(Output::InstalledList(installed)) => {
-            for package in &installed {
-                report(package);
-            }
-            0
-        }
-        Ok(Output::Info(text)) => {
-            print!("{text}");
-            0
-        }
-        Ok(Output::Published(published)) => {
-            println!("published {} {}", published.name, published.version);
-            println!("  package: {}", published.package_id);
-            0
-        }
-        Ok(Output::Verified(verified)) => {
-            println!("verified {} package(s)", verified.packages);
-            for level in &verified.provenance_levels {
-                println!("  provenance: {level}");
-            }
-            0
-        }
-        Err(error) => {
-            eprintln!("cinch pkg: {error}");
-            2
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Diagnostics => "diagnostics",
+            Self::Types => "types",
+            Self::Instances => "instances",
+            Self::Values => "values",
+            Self::Decls => "decls",
+            Self::Scope => "scope",
+            Self::Derive => "derive",
+            Self::OpenVariants => "open_variants",
+            Self::Tests => "tests",
+            Self::Artifacts => "artifacts",
+            Self::OptHints => "opt_hints",
+            Self::Rewrites => "rewrites",
+            Self::Wrap => "wrap",
+            Self::WrapObserve => "wrap-observe",
+            Self::WrapObservePure => "wrap-observe-pure",
+            Self::WrapAround => "wrap-around",
+            Self::WrapMock => "wrap-mock",
+            Self::Proofs => "proofs",
+            Self::World => "world",
         }
     }
 }
 
-fn report(installed: &Installed) {
-    println!("installed {} {}", installed.name, installed.version);
-    if !installed.package_id.is_empty() {
-        println!("  identity: {}", installed.package_id);
+impl MetaCapability {
+    pub fn satisfies(self, required: MetaCapability) -> bool {
+        if self == required {
+            return true;
+        }
+        match self {
+            MetaCapability::Decls => matches!(
+                required,
+                MetaCapability::Types | MetaCapability::Instances | MetaCapability::Values
+            ),
+            MetaCapability::Wrap => matches!(
+                required,
+                MetaCapability::WrapObserve
+                    | MetaCapability::WrapObservePure
+                    | MetaCapability::WrapAround
+                    | MetaCapability::WrapMock
+            ),
+            _ => false,
+        }
     }
-    println!("  source: {}", installed.source_dir.display());
-    println!("  object: {}", installed.object.display());
-    println!("  execution interface: {}", installed.abi.display());
-    println!("  interfaces: {}", installed.interfaces.display());
+}
+
+/// One `meta_plugins` capability grant in a `package.toml` manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetaPluginGrant {
+    pub module: String,
+    pub allow: Vec<MetaCapability>,
+}
+
+/// Map a writable `compiler/*` sink table (plus optional `WrapFn` mode) to its required capability.
+pub fn required_capability(
+    target_table: &str,
+    wrap_mode: Option<&str>,
+) -> Option<MetaCapability> {
+    match target_table {
+        "compiler/Diagnostic" | "compiler/AllowLint" | "compiler/DenyLint" => {
+            Some(MetaCapability::Diagnostics)
+        }
+        "compiler/TypeDecl" => Some(MetaCapability::Types),
+        "compiler/InstanceDecl" => Some(MetaCapability::Instances),
+        "compiler/ValueDecl" => Some(MetaCapability::Values),
+        "compiler/HideSymbol" => Some(MetaCapability::Scope),
+        "compiler/DeriveRequest" => Some(MetaCapability::Derive),
+        "compiler/OpenVariant" => Some(MetaCapability::OpenVariants),
+        "compiler/Test" => Some(MetaCapability::Tests),
+        "compiler/Artifact" => Some(MetaCapability::Artifacts),
+        "compiler/OptHint" => Some(MetaCapability::OptHints),
+        "compiler/RewriteRule" => Some(MetaCapability::Rewrites),
+        "compiler/WrapFn" => Some(match wrap_mode.unwrap_or("") {
+            "observe" => MetaCapability::WrapObserve,
+            "observe-pure" => MetaCapability::WrapObservePure,
+            "around" => MetaCapability::WrapAround,
+            "mock" => MetaCapability::WrapMock,
+            _ => MetaCapability::Wrap,
+        }),
+        "compiler/WrapOrder" => Some(MetaCapability::Wrap),
+        "compiler/ProofObligation" => Some(MetaCapability::Proofs),
+        _ => None,
+    }
+}
+
+/// Normalize and validate `compiler/Artifact.rel_path` strictly as a relative path
+/// under `build/artifacts/` (returning the normalized relative path, without prepending `build/artifacts/`).
+pub fn validate_artifact_rel_path(rel_path: &str) -> Result<std::path::PathBuf> {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() {
+        return Err(Error::plain(
+            "E-META-ARTIFACT-PATH: `compiler/Artifact.rel_path` must not be empty",
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') || trimmed.contains('\\') {
+        return Err(Error::plain(format!(
+            "E-META-ARTIFACT-PATH: `compiler/Artifact.rel_path` `{trimmed}` must be a normalized relative path under `build/artifacts/`"
+        )));
+    }
+    if trimmed.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..") {
+        return Err(Error::plain(format!(
+            "E-META-ARTIFACT-PATH: `compiler/Artifact.rel_path` `{trimmed}` must be a normalized relative path under `build/artifacts/` (no `.` / `..` / empty segments)"
+        )));
+    }
+    let p = std::path::Path::new(trimmed);
+    let mut normalized = std::path::PathBuf::new();
+    for comp in p.components() {
+        match comp {
+            std::path::Component::Normal(seg) => normalized.push(seg),
+            std::path::Component::CurDir => {
+                return Err(Error::plain(format!(
+                    "E-META-ARTIFACT-PATH: `compiler/Artifact.rel_path` `{trimmed}` must be normalized (no `.` segments)"
+                )));
+            }
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(Error::plain(format!(
+                    "E-META-ARTIFACT-PATH: `compiler/Artifact.rel_path` `{trimmed}` escapes `build/artifacts/` (`..` and absolute prefixes are forbidden)"
+                )));
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        return Err(Error::plain(
+            "E-META-ARTIFACT-PATH: `compiler/Artifact.rel_path` resolved to empty path",
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Write `compiler/Artifact` content strictly under `<workdir>/build/artifacts/<rel_path>`,
+/// rejecting any symlink along `build/`, `build/artifacts/`, intermediate directories, or target file,
+/// and verifying `canonicalize(parent)` remains strictly within `canonicalize(artifact_root)` (§7.3).
+pub fn write_confined_artifact(
+    workdir: &Path,
+    rel_path: &str,
+    content: &[u8],
+) -> Result<std::path::PathBuf> {
+    let safe_rel = validate_artifact_rel_path(rel_path)?;
+    let reject_symlink = |p: &Path| -> Result<()> {
+        match std::fs::symlink_metadata(p) {
+            Ok(meta) if meta.file_type().is_symlink() => Err(Error::plain(format!(
+                "E-META-ARTIFACT-PATH: symlink `{}` is forbidden inside `build/artifacts/`",
+                p.display()
+            ))),
+            _ => Ok(()),
+        }
+    };
+
+    let build_dir = workdir.join("build");
+    reject_symlink(&build_dir)?;
+    let artifact_root = build_dir.join("artifacts");
+    reject_symlink(&artifact_root)?;
+    std::fs::create_dir_all(&artifact_root)
+        .map_err(|e| Error::plain(format!("{}: {e}", artifact_root.display())))?;
+
+    let mut cur = artifact_root.clone();
+    for comp in safe_rel.components() {
+        cur.push(comp);
+        reject_symlink(&cur)?;
+    }
+
+    let target = artifact_root.join(&safe_rel);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Error::plain(format!("{}: {e}", parent.display())))?;
+        let canon_root = std::fs::canonicalize(&artifact_root)
+            .map_err(|e| Error::plain(format!("{}: {e}", artifact_root.display())))?;
+        let canon_parent = std::fs::canonicalize(parent)
+            .map_err(|e| Error::plain(format!("{}: {e}", parent.display())))?;
+        if !canon_parent.starts_with(&canon_root) {
+            return Err(Error::plain(format!(
+                "E-META-ARTIFACT-PATH: resolved artifact parent `{}` escapes `build/artifacts/` (`{}`)",
+                canon_parent.display(),
+                canon_root.display()
+            )));
+        }
+    }
+
+    reject_symlink(&target)?;
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&target)
+            .map_err(|e| Error::plain(format!("E-META-ARTIFACT-PATH: {}: {e}", target.display())))?;
+        f.write_all(content)
+            .map_err(|e| Error::plain(format!("{}: {e}", target.display())))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&target, content)
+            .map_err(|e| Error::plain(format!("{}: {e}", target.display())))?;
+    }
+    Ok(target)
+}
+
+/// Context for authorizing a `meta rule` write into a built-in `compiler/*` table (§7.1–7.3).
+#[derive(Debug, Clone)]
+pub struct MetaWriteAuthContext<'a> {
+    pub rule_name: &'a str,
+    pub rule_module: &'a str,
+    pub target_table: &'a str,
+    pub same_package: bool,
+    pub is_root_package: bool,
+    pub is_world_scope: bool,
+    /// Active `deriving (Sig)` clause implicitly authorizes `InstanceDecl` / anchored `Diagnostic` / `Test`
+    /// targeting only `(target_module, target_type)`.
+    pub scoped_derive_authorized: bool,
+    /// True when `compiler/OpenVariant` targets an `open data` owned by `rule_module`'s package.
+    pub open_variant_owned_by_rule_pkg: bool,
+    pub wrap_mode: Option<&'a str>,
+    pub artifact_rel_path: Option<&'a str>,
+    pub grants: &'a [MetaPluginGrant],
+    pub local_use_meta: &'a [String],
+    pub span: Option<crate::lexer::Span>,
+}
+
+/// Authorize a write into a `compiler/*` table, returning structured `E-META-CAPABILITY` on denial.
+pub fn authorize_meta_write(ctx: &MetaWriteAuthContext<'_>) -> Result<()> {
+    if ctx.target_table == "compiler/Artifact" {
+        if let Some(rel) = ctx.artifact_rel_path {
+            let _ = validate_artifact_rel_path(rel)?;
+        }
+    }
+
+    let req_cap_opt = required_capability(ctx.target_table, ctx.wrap_mode);
+
+    // World-scope execution check runs even for non-sink/user-table rules so
+    // Step4World dependency rules must hold `"world"` without requiring `"diagnostics"`.
+    let world_ok = if !ctx.is_world_scope {
+        true
+    } else if ctx.is_root_package && ctx.same_package {
+        true
+    } else {
+        ctx.grants.iter().any(|g| {
+            g.module == ctx.rule_module
+                && g.allow
+                    .iter()
+                    .any(|c| c.satisfies(MetaCapability::World))
+        })
+    };
+
+    if !world_ok {
+        return Err(capability_error(
+            ctx.rule_name,
+            ctx.rule_module,
+            ctx.target_table,
+            MetaCapability::World,
+            req_cap_opt.unwrap_or(MetaCapability::World),
+            ctx.span,
+        ));
+    }
+
+    let Some(req_cap) = req_cap_opt else {
+        return Ok(());
+    };
+
+    // Own-package writes are granted by default (§7.2 table).
+    if ctx.same_package {
+        return Ok(());
+    }
+
+    // `deriving` implicit scoped exemption (§7.1 item 1).
+    if ctx.scoped_derive_authorized
+        && matches!(
+            ctx.target_table,
+            "compiler/InstanceDecl" | "compiler/Diagnostic" | "compiler/Test"
+        )
+    {
+        return Ok(());
+    }
+
+    // `open data` owner exemption for `compiler/OpenVariant`.
+    if req_cap == MetaCapability::OpenVariants && ctx.open_variant_owned_by_rule_pkg {
+        return Ok(());
+    }
+
+    // Otherwise check manifest `meta_plugins` grants (also satisfied by `decls` / `wrap` shorthands).
+    // Local `use meta <mod>` may activate a dependency plugin module within the package's ceiling;
+    // the manifest grant itself is still required for dependency plugins.
+    let _ = ctx.local_use_meta;
+    let allowed = ctx.grants.iter().any(|g| {
+        g.module == ctx.rule_module && g.allow.iter().any(|c| c.satisfies(req_cap))
+    });
+    if allowed {
+        return Ok(());
+    }
+
+    Err(capability_error(
+        ctx.rule_name,
+        ctx.rule_module,
+        ctx.target_table,
+        req_cap,
+        req_cap,
+        ctx.span,
+    ))
+}
+
+fn capability_error(
+    rule_name: &str,
+    rule_module: &str,
+    target_table: &str,
+    missing_cap: MetaCapability,
+    table_cap: MetaCapability,
+    span: Option<crate::lexer::Span>,
+) -> Error {
+    let mut caps = vec![format!("\"{}\"", missing_cap.as_str())];
+    if table_cap != missing_cap {
+        caps.push(format!("\"{}\"", table_cap.as_str()));
+    }
+    let snippet = format!(
+        "[[meta_plugins]]\n  module = \"{rule_module}\"\n  allow = [{}]",
+        caps.join(", ")
+    );
+    let msg = format!(
+        "E-META-CAPABILITY: meta rule `{rule_name}` in `{rule_module}` cannot insert into `{target_table}` without capability `{}`.\nAdd to `package.toml`:\n  {snippet}",
+        missing_cap.as_str()
+    );
+    match span {
+        Some(sp) => Error::at(sp, msg),
+        None => Error::plain(msg),
+    }
+}
+
+/// Validate a Draft 0.3 lowercase kebab-case slash-separated module name.
+pub(crate) fn validate_module_path_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Error::plain("module name must not be empty"));
+    }
+    for seg in name.split('/') {
+        if seg.is_empty() {
+            return Err(Error::plain(format!(
+                "invalid module name `{name}`: empty path segment"
+            )));
+        }
+        if seg == "." || seg == ".." || seg.contains('.') {
+            return Err(Error::plain(format!(
+                "invalid module name `{name}`: segments must not contain `.` or `..`"
+            )));
+        }
+        if !seg
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        {
+            return Err(Error::plain(format!(
+                "invalid module name `{name}`: segment `{seg}` must use lowercase ASCII letters, digits, `-`, or `_`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Derive a Draft 0.3 module name from a `package.toml` relative source `path`
+/// (e.g. `"data/list.cinch"` -> `"data/list"`).
+pub(crate) fn derive_module_name_from_path(path: &str) -> Result<String> {
+    if path.contains('\\') || path.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
+        return Err(Error::plain(format!(
+            "invalid module path `{path}`: empty, `.`, `..`, or non-POSIX separator"
+        )));
+    }
+    let rel = safe_relative(path)?;
+    let normalized = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    let stem = normalized.strip_suffix(".cinch").ok_or_else(|| {
+        Error::plain(format!(
+            "module path `{path}` must end in `.cinch` when `name` is omitted"
+        ))
+    })?;
+    validate_module_path_name(stem)?;
+    Ok(stem.to_string())
+}
+
+/// Resolve a `package.toml` module entry's effective module name: preserves an
+/// explicit `"name"` override when provided, or derives it from `"path"`.
+pub(crate) fn resolve_module_entry_name(explicit_name: Option<&str>, path: &str) -> Result<String> {
+    match explicit_name {
+        Some(name) => {
+            if name.is_empty() {
+                return Err(Error::plain("module entry `name` must not be empty"));
+            }
+            Ok(name.to_string())
+        }
+        None => derive_module_name_from_path(path),
+    }
+}
+
+pub(crate) fn validate_meta_plugin_keys<'a>(
+    index: usize,
+    keys: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    for key in keys {
+        if !matches!(key, "module" | "allow") {
+            return Err(Error::plain(format!(
+                "manifest `meta_plugins[{index}]` has unknown key `{key}` (allowed: module, allow)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn build_meta_plugin_grant(
+    index: usize,
+    module: &str,
+    allow_tokens: &[&str],
+) -> Result<MetaPluginGrant> {
+    validate_module_path_name(module).map_err(|e| {
+        Error::plain(format!("manifest `meta_plugins[{index}].module`: {e}"))
+    })?;
+    if allow_tokens.is_empty() {
+        return Err(Error::plain(format!(
+            "manifest `meta_plugins[{index}].allow` must not be empty"
+        )));
+    }
+    let mut allow = Vec::with_capacity(allow_tokens.len());
+    for token in allow_tokens {
+        allow.push(MetaCapability::parse(token)?);
+    }
+    Ok(MetaPluginGrant {
+        module: module.to_string(),
+        allow,
+    })
+}
+
+/// Validate an optional `meta_plugins` array in a `serde_json::Value` manifest.
+pub(crate) fn validate_manifest_meta_plugins(manifest: &Value) -> Result<Vec<MetaPluginGrant>> {
+    let Some(raw) = manifest.get("meta_plugins") else {
+        return Ok(Vec::new());
+    };
+    let entries = raw
+        .as_array()
+        .ok_or_else(|| Error::plain("manifest `meta_plugins` must be an array"))?;
+    let mut grants = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let obj = entry.as_object().ok_or_else(|| {
+            Error::plain(format!("manifest `meta_plugins[{i}]` must be an object"))
+        })?;
+        validate_meta_plugin_keys(i, obj.keys().map(String::as_str))?;
+        let module = obj
+            .get("module")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                Error::plain(format!(
+                    "manifest `meta_plugins[{i}]` is missing string `module`"
+                ))
+            })?;
+        let allow_arr = obj
+            .get("allow")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                Error::plain(format!(
+                    "manifest `meta_plugins[{i}]` is missing array `allow`"
+                ))
+            })?;
+        let mut allow_tokens = Vec::with_capacity(allow_arr.len());
+        for item in allow_arr {
+            let token = item.as_str().ok_or_else(|| {
+                Error::plain(format!(
+                    "manifest `meta_plugins[{i}].allow` entries must be strings"
+                ))
+            })?;
+            allow_tokens.push(token);
+        }
+        grants.push(build_meta_plugin_grant(i, module, &allow_tokens)?);
+    }
+    Ok(grants)
 }
 
 /// Return true when `name` refers to the toolchain's built-in standard library
 /// package (`cinch/stdlib`, `stdlib`, `cinch/base`, or `cinch-base`).
 fn is_builtin_stdlib(name: &str) -> bool {
     matches!(name, "cinch/stdlib" | "stdlib" | "cinch/base" | "cinch-base")
-}
-
-/// `cinch pkg info NAME`: what one installed package (or `cinch/stdlib`)
-/// resolves to for this target, before anything is compiled
-/// (design/base-as-a-package.md sections 4.2 and 4.3).
-fn info(project: &Path, name: &str, facts: &crate::driver::TargetFacts) -> Result<String> {
-    let (declared, row_native): (crate::driver::Package, Option<serde_json::Value>) =
-        if is_builtin_stdlib(name) {
-            let pkg = match crate::driver::stdlib_package()? {
-                Some((_dir, pkg)) => pkg,
-                None => crate::driver::base_package().clone(),
-            };
-            (pkg, None)
-        } else {
-            let (namespace, package) = name
-                .split_once('/')
-                .ok_or_else(|| Error::plain(format!("{name}: a package name is namespace/name")))?;
-            let lock = read_lock(project)?;
-            let row = lock
-                .get(name)
-                .ok_or_else(|| Error::plain(format!("{name} is not installed in this project")))?;
-            let version = row
-                .get("version")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| Error::plain(format!("{name}: the lock entry has no version")))?;
-            let source_dir = project.join("vendor").join(namespace).join(package).join(version);
-            let manifest_path = source_dir.join(".cinchpkg");
-            let text = std::fs::read_to_string(&manifest_path)
-                .map_err(|e| Error::plain(format!("{}: {e}", manifest_path.display())))?;
-            (crate::driver::Package::parse(&text)?, row.get("native").cloned())
-        };
-    let resolved = declared.resolve(facts)?;
-
-    let mut out = String::new();
-    out.push_str(&format!("{} {}\n", resolved.name, resolved.version));
-    out.push_str(&format!("target: {}\n", facts.triple));
-    if let Some(platform) = &facts.os_version {
-        out.push_str(&format!("target version: {platform}\n"));
-    }
-    out.push_str(&format!("schema: {}\n", declared.schema));
-    match &resolved.prelude {
-        crate::driver::PreludeSpec::Default => out.push_str("prelude: default\n"),
-        crate::driver::PreludeSpec::None => out.push_str("prelude: none\n"),
-        crate::driver::PreludeSpec::Module(m) => out.push_str(&format!("prelude: {m}\n")),
-    }
-    out.push_str("modules:\n");
-    for m in &resolved.modules {
-        let exposure = if m.exposed { "" } else { " (internal)" };
-        let facade = if m.facade { " (facade)" } else { "" };
-        out.push_str(&format!("  {}{}{} from {}\n", m.name, exposure, facade, m.path));
-    }
-    if declared.select.is_empty() {
-        out.push_str("select: no conditions\n");
-    } else {
-        out.push_str("select:\n");
-        for (i, entry) in declared.select.iter().enumerate() {
-            let state = if resolved.matched.contains(&i) {
-                "applies"
-            } else {
-                "does not apply"
-            };
-            let mut keys: Vec<String> = Vec::new();
-            if !entry.when.os.is_empty() {
-                keys.push(format!("os={}", entry.when.os.join("|")));
-            }
-            if !entry.when.arch.is_empty() {
-                keys.push(format!("arch={}", entry.when.arch.join("|")));
-            }
-            if !entry.when.libc.is_empty() {
-                keys.push(format!("libc={}", entry.when.libc.join("|")));
-            }
-            if let Some(v) = &entry.when.os_version {
-                keys.push(format!("os_version {v}"));
-            }
-            if !entry.when.target.is_empty() {
-                keys.push(format!("target={}", entry.when.target.join("|")));
-            }
-            if keys.is_empty() {
-                keys.push("always".to_string());
-            }
-            out.push_str(&format!(
-                "  {i}: {} ({}, {} module(s)){}\n",
-                keys.join(", "),
-                state,
-                entry.modules.len(),
-                if entry.link.has_raw() { ", raw link words" } else { "" }
-            ));
-        }
-    }
-    let words = resolved.link.words_for(crate::driver::LinkTier::Semantic, &facts.os);
-    if words.is_empty() && resolved.link.pkgconfig.is_empty() {
-        out.push_str("link: nothing\n");
-    } else {
-        out.push_str(&format!("link: {}\n", words.join(" ")));
-        for pc in &resolved.link.pkgconfig {
-            let min = pc.min.clone().unwrap_or_else(|| "any".to_string());
-            out.push_str(&format!("  pkgconfig {} (min {min})\n", pc.name));
-        }
-        if !resolved.link.pkgconfig.is_empty() {
-            match row_native.as_ref().and_then(|n| n.get("words")) {
-                Some(serde_json::Value::Array(words)) => {
-                    let recorded: Vec<String> = words
-                        .iter()
-                        .filter_map(|w| w.as_str().map(str::to_string))
-                        .collect();
-                    out.push_str(&format!("  recorded at install: {}\n", recorded.join(" ")));
-                }
-                _ => out.push_str("  recorded at install: nothing yet, run `cinch pkg install`\n"),
-            }
-        }
-    }
-    if resolved.link.has_raw() {
-        out.push_str(&format!(
-            "raw link words: {} (the consuming project must consent)\n",
-            resolved.link.raw_ldflags.join(" ")
-        ));
-    }
-    Ok(out)
-}
-
-fn run(args: &[String]) -> Result<Output> {
-    let Some(command) = args.first().map(String::as_str) else {
-        return Err(Error::plain(USAGE));
-    };
-    match command {
-        "add" | "install" => {
-            let (flags, positional) = Flags::parse(&args[1..], false)?;
-            let request = source_request(command, &flags, positional)?;
-            match request {
-                SourceRequest::Registry(spec) => {
-                    let installed = install_with_token(
-                        &flags.project,
-                        &flags.registry,
-                        &spec,
-                        flags.token.as_deref(),
-                    )?;
-                    Ok(Output::Installed(installed))
-                }
-                SourceRequest::Local(source) => {
-                    let mut context = InstallContext::new(
-                        &flags.project,
-                        &flags.registry,
-                        flags.token.as_deref(),
-                        flags.locked,
-                    );
-                    let installed = context.install_sources(vec![source.resolve()?])?;
-                    Ok(Output::InstalledList(installed))
-                }
-                SourceRequest::Project => {
-                    let mut context = InstallContext::new(
-                        &flags.project,
-                        &flags.registry,
-                        flags.token.as_deref(),
-                        flags.locked,
-                    );
-                    let installed = context.install_project_manifest()?;
-                    Ok(Output::InstalledList(installed))
-                }
-            }
-        }
-        "publish" => {
-            let (flags, _) = Flags::parse(&args[1..], true)?;
-            let token = flags
-                .token
-                .as_deref()
-                .ok_or_else(|| Error::plain("publish needs --token or CINCH_REGISTRY_TOKEN"))?;
-            let visibility = flags.visibility.as_deref().unwrap_or("public");
-            publish(&flags.project, &flags.registry, token, visibility).map(Output::Published)
-        }
-        "info" => {
-            let (flags, positional) = Flags::parse(&args[1..], false)?;
-            let name = positional
-                .ok_or_else(|| Error::plain("cinch pkg info needs a package name"))?;
-            let facts = flags.facts()?;
-            info(&flags.project, &name, &facts).map(Output::Info)
-        }
-        "verify" => {
-            let (flags, _) = Flags::parse(&args[1..], false)?;
-            if flags.slsa {
-                verify_slsa(&flags.project).map(Output::Verified)
-            } else {
-                verify(&flags.project).map(Output::Verified)
-            }
-        }
-        _ => Err(Error::plain(USAGE)),
-    }
-}
-
-/// A package source named on the command line.
-enum PackageSource {
-    Path { path: String },
-    Git { url: String, rev: String },
-}
-
-impl PackageSource {
-    fn resolve(&self) -> Result<LocalSource> {
-        match self {
-            PackageSource::Path { path } => {
-                let dir = std::fs::canonicalize(path)
-                    .map_err(|e| Error::plain(format!("path package {path}: {e}")))?;
-                if !dir.join(".cinchpkg").is_file() {
-                    return Err(Error::plain(format!(
-                        "path package {path} has no .cinchpkg manifest"
-                    )));
-                }
-                Ok(LocalSource {
-                    kind: LocalKind::Path,
-                    original: path.clone(),
-                    rev: None,
-                    dir,
-                    marker: None,
-                })
-            }
-            PackageSource::Git { url, rev } => {
-                let checkout = git_checkout(url, rev)?;
-                Ok(LocalSource {
-                    kind: LocalKind::Git,
-                    original: url.clone(),
-                    rev: Some(rev.clone()),
-                    dir: checkout.dir,
-                    marker: Some(checkout.marker),
-                })
-            }
-        }
-    }
-}
-
-/// What `pkg add` and `pkg install` were asked to install.
-enum SourceRequest {
-    Registry(String),
-    Local(PackageSource),
-    Project,
-}
-
-fn source_request(
-    command: &str,
-    flags: &Flags,
-    positional: Option<String>,
-) -> Result<SourceRequest> {
-    if flags.path.is_some() && flags.git.is_some() {
-        return Err(Error::plain("--path and --git are mutually exclusive"));
-    }
-    if flags.git_rev.is_some() && flags.path.is_some() {
-        return Err(Error::plain(
-            "--git-rev belongs to a git source, not a path",
-        ));
-    }
-    if let Some(path) = &flags.path {
-        if positional.is_some() {
-            return Err(Error::plain(
-                "give the package directory positionally or with --path, not both",
-            ));
-        }
-        return Ok(SourceRequest::Local(PackageSource::Path {
-            path: path.clone(),
-        }));
-    }
-    if let Some(url) = &flags.git {
-        let rev = flags
-            .git_rev
-            .clone()
-            .ok_or_else(|| Error::plain("--git needs --git-rev REV"))?;
-        if positional.is_some() {
-            return Err(Error::plain(
-                "give the git URL positionally or with --git, not both",
-            ));
-        }
-        return Ok(SourceRequest::Local(PackageSource::Git {
-            url: url.clone(),
-            rev,
-        }));
-    }
-    let Some(spec) = positional else {
-        if command == "install" {
-            return Ok(SourceRequest::Project);
-        }
-        return Err(Error::plain(
-            "pkg add needs NAME@VERSION, a package directory, or a git URL with --git-rev REV",
-        ));
-    };
-    if let Some(rev) = &flags.git_rev {
-        return Ok(SourceRequest::Local(PackageSource::Git {
-            url: spec,
-            rev: rev.clone(),
-        }));
-    }
-    if spec.contains('@') {
-        return Ok(SourceRequest::Registry(spec));
-    }
-    if Path::new(&spec).is_dir() {
-        return Ok(SourceRequest::Local(PackageSource::Path { path: spec }));
-    }
-    if spec.contains("://") || spec.ends_with(".git") {
-        return Err(Error::plain(format!(
-            "git package {spec} needs --git-rev REV"
-        )));
-    }
-    Err(Error::plain(
-        "pkg add needs NAME@VERSION, a package directory, or a git URL with --git-rev REV",
-    ))
-}
-
-struct Flags {
-    registry: String,
-    project: PathBuf,
-    token: Option<String>,
-    visibility: Option<String>,
-    path: Option<String>,
-    git: Option<String>,
-    git_rev: Option<String>,
-    locked: bool,
-    slsa: bool,
-    /// `--target <triple>` and `--target-version <version>`: the facts a
-    /// package's `select` conditions resolve against (design section
-    /// 4.1). A build uses the same two flags.
-    target: Option<String>,
-    target_version: Option<String>,
-}
-
-impl Flags {
-    /// The target facts `select` conditions resolve against, from the
-    /// same two flags a build uses. An unusable triple or an empty
-    /// version is refused here rather than inside resolution.
-    fn facts(&self) -> Result<crate::driver::TargetFacts> {
-        let profile = crate::driver::target_profile(&crate::driver::DriverOptions {
-            target: self.target.clone(),
-            target_version: self.target_version.clone(),
-            ..crate::driver::DriverOptions::default()
-        })?;
-        Ok(crate::driver::TargetFacts::of(&profile))
-    }
-
-    fn parse(args: &[String], allow_visibility: bool) -> Result<(Flags, Option<String>)> {
-        let mut flags = Flags {
-            registry: std::env::var("CINCH_REGISTRY").unwrap_or_else(|_| DEFAULT_REGISTRY.into()),
-            project: std::env::current_dir()
-                .map_err(|e| Error::plain(format!("current directory: {e}")))?,
-            token: std::env::var("CINCH_REGISTRY_TOKEN")
-                .ok()
-                .filter(|t| !t.is_empty()),
-            visibility: None,
-            path: None,
-            git: None,
-            git_rev: None,
-            locked: false,
-            slsa: false,
-            target: None,
-            target_version: None,
-        };
-        let mut positional: Option<String> = None;
-        let mut i = 0;
-        while i < args.len() {
-            match args[i].as_str() {
-                "--registry" => {
-                    i += 1;
-                    flags.registry = args
-                        .get(i)
-                        .cloned()
-                        .ok_or_else(|| Error::plain("--registry needs a URL"))?;
-                }
-                "--project" => {
-                    i += 1;
-                    flags.project = PathBuf::from(
-                        args.get(i)
-                            .ok_or_else(|| Error::plain("--project needs a directory"))?,
-                    );
-                }
-                "--token" => {
-                    i += 1;
-                    flags.token = Some(
-                        args.get(i)
-                            .cloned()
-                            .ok_or_else(|| Error::plain("--token needs a value"))?,
-                    );
-                }
-                "--path" => {
-                    i += 1;
-                    flags.path = Some(
-                        args.get(i)
-                            .cloned()
-                            .ok_or_else(|| Error::plain("--path needs a directory"))?,
-                    );
-                }
-                "--git" => {
-                    i += 1;
-                    flags.git = Some(
-                        args.get(i)
-                            .cloned()
-                            .ok_or_else(|| Error::plain("--git needs a URL"))?,
-                    );
-                }
-                "--git-rev" => {
-                    i += 1;
-                    flags.git_rev = Some(
-                        args.get(i)
-                            .cloned()
-                            .ok_or_else(|| Error::plain("--git-rev needs a revision"))?,
-                    );
-                }
-                "--locked" => flags.locked = true,
-                "--target" => {
-                    i += 1;
-                    flags.target = Some(
-                        args.get(i)
-                            .cloned()
-                            .ok_or_else(|| Error::plain("--target needs a triple"))?,
-                    );
-                }
-                "--target-version" => {
-                    i += 1;
-                    flags.target_version = Some(
-                        args.get(i)
-                            .cloned()
-                            .ok_or_else(|| Error::plain("--target-version needs a version"))?,
-                    );
-                }
-                "--slsa" => flags.slsa = true,
-                "--visibility" if allow_visibility => {
-                    i += 1;
-                    flags.visibility = Some(
-                        args.get(i)
-                            .cloned()
-                            .ok_or_else(|| Error::plain("--visibility needs public or private"))?,
-                    );
-                }
-                other if other.starts_with('-') => {
-                    return Err(Error::plain(format!("unknown pkg flag: {other}")))
-                }
-                other => {
-                    if positional.is_some() {
-                        return Err(Error::plain(format!(
-                            "unexpected extra package argument: {other}"
-                        )));
-                    }
-                    positional = Some(other.to_string());
-                }
-            }
-            i += 1;
-        }
-        flags.registry = flags.registry.trim_end_matches('/').to_string();
-        Ok((flags, positional))
-    }
 }
 
 /// Fetch and install `name@version` from `registry` into `project`.
@@ -666,6 +715,7 @@ struct InstallContext<'a> {
 }
 
 impl<'a> InstallContext<'a> {
+    #[crate::grows_stack]
     fn new(
         project: &'a Path,
         registry: &'a str,
@@ -691,20 +741,79 @@ impl<'a> InstallContext<'a> {
                 )));
             }
         }
-        let plan = plan_packages(&roots, None, &mut self.module_owner)?;
+        let empty_members = BTreeMap::new();
+        let plan = plan_packages(&roots, &[], None, &empty_members, &mut self.module_owner)?;
         self.install_plan(plan)
     }
 
     fn install_project_manifest(&mut self) -> Result<Vec<Installed>> {
-        let manifest = read_manifest(self.project).map_err(|e| {
-            Error::plain(format!(
-                "{} has no project manifest: {}",
-                self.project.display(),
-                e.message
-            ))
-        })?;
-        let plan = plan_packages(&[], Some((&manifest, self.project)), &mut self.module_owner)?;
-        self.install_plan(plan)
+        let pkg_path = self.project.join(crate::manifest::PACKAGE_MANIFEST);
+        let ws_path = self.project.join(crate::manifest::WORKSPACE_MANIFEST);
+        if pkg_path.is_file() {
+            let manifest = read_manifest(self.project).map_err(|e| {
+                Error::plain(format!(
+                    "{} has no project manifest: {}",
+                    self.project.display(),
+                    e.message
+                ))
+            })?;
+            let empty_members = BTreeMap::new();
+            let roots = [(manifest, self.project.to_path_buf(), "the project manifest".to_string())];
+            let plan = plan_packages(&[], &roots, None, &empty_members, &mut self.module_owner)?;
+            return self.install_plan(plan);
+        }
+        if ws_path.is_file() {
+            let ws_text = std::fs::read_to_string(&ws_path)
+                .map_err(|e| Error::plain(format!("{}: {e}", ws_path.display())))?;
+            let ws = crate::manifest::WorkspaceManifest::parse(&ws_text)
+                .map_err(|e| Error::plain(format!("{}: {e}", ws_path.display())))?;
+            let mut member_roots: Vec<(Value, PathBuf, String)> = Vec::new();
+            let mut workspace_members: BTreeMap<String, PathBuf> = BTreeMap::new();
+            for member_dir in ws.expand_members(self.project)? {
+                let mut manifest = read_manifest(&member_dir)?;
+                ws.resolve_member_dependencies(&member_dir, self.project, &mut manifest)?;
+                if let Some(name) = manifest.get("name").and_then(Value::as_str) {
+                    workspace_members.insert(name.to_string(), member_dir.clone());
+                    for module in manifest_modules(&manifest, name)? {
+                        if let Some(owner) = self.module_owner.get(&module) {
+                            if owner != name {
+                                return Err(Error::plain(format!(
+                                    "module {module} is declared by both {owner} and {name}; a build selects one package per module name"
+                                )));
+                            }
+                        }
+                        self.module_owner.insert(module, name.to_string());
+                    }
+                }
+                let label = format!("workspace member {}", relative_text(self.project, &member_dir));
+                member_roots.push((manifest, member_dir, label));
+            }
+            for (rel_dir, inline_json) in &ws.inline_packages {
+                let pkg_dir = if rel_dir == Path::new(".") {
+                    self.project.to_path_buf()
+                } else {
+                    self.project.join(rel_dir)
+                };
+                let mut manifest = inline_json.clone();
+                ws.resolve_member_dependencies(&pkg_dir, self.project, &mut manifest)?;
+                let label = format!("workspace inline package {}", rel_dir.display());
+                member_roots.push((manifest, pkg_dir, label));
+            }
+            let plan = plan_packages(
+                &[],
+                &member_roots,
+                Some((&ws, self.project)),
+                &workspace_members,
+                &mut self.module_owner,
+            )?;
+            return self.install_plan(plan);
+        }
+        Err(Error::plain(format!(
+            "{} has no project manifest ({} or {})",
+            self.project.display(),
+            crate::manifest::PACKAGE_MANIFEST,
+            crate::manifest::WORKSPACE_MANIFEST
+        )))
     }
 
     fn install_plan(&mut self, plan: LocalPlan) -> Result<Vec<Installed>> {
@@ -736,6 +845,7 @@ impl<'a> InstallContext<'a> {
     }
 
     /// Install one registry release and its registry dependencies.
+    #[crate::grows_stack]
     fn install_registry(
         &mut self,
         name: &str,
@@ -931,7 +1041,7 @@ fn same_directory(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn read_lock(project: &Path) -> Result<BTreeMap<String, Value>> {
+pub(crate) fn read_lock(project: &Path) -> Result<BTreeMap<String, Value>> {
     let path = project.join(".cinchlock");
     if !path.exists() {
         return Ok(BTreeMap::new());
@@ -988,6 +1098,8 @@ fn existing_materialization(project: &Path, name: &str, identity: &str) -> Optio
 }
 
 fn manifest_modules(manifest: &Value, owner: &str) -> Result<Vec<String>> {
+    validate_manifest_meta_plugins(manifest)
+        .map_err(|e| Error::plain(format!("{owner}: {e}")))?;
     let modules = manifest
         .get("modules")
         .and_then(Value::as_array)
@@ -997,11 +1109,19 @@ fn manifest_modules(manifest: &Value, owner: &str) -> Result<Vec<String>> {
     }
     let mut names = Vec::new();
     for module in modules {
-        let name = module
-            .get("name")
+        let explicit_name = match module.get("name") {
+            None => None,
+            Some(v) => Some(v.as_str().ok_or_else(|| {
+                Error::plain(format!("{owner}: a module entry `name` must be a string"))
+            })?),
+        };
+        let path = module
+            .get("path")
             .and_then(Value::as_str)
-            .ok_or_else(|| Error::plain(format!("{owner}: a module entry has no name")))?;
-        names.push(name.to_string());
+            .ok_or_else(|| Error::plain(format!("{owner}: a module entry has no path")))?;
+        let name = resolve_module_entry_name(explicit_name, path)
+            .map_err(|e| Error::plain(format!("{owner}: {e}")))?;
+        names.push(name);
     }
     Ok(names)
 }
@@ -1041,6 +1161,12 @@ fn parse_dependencies(manifest: &Value, owner: &str) -> Result<Vec<Dependency>> 
         validate_name(&name).map_err(|e| {
             Error::plain(format!("{owner} declares dependency {name}: {}", e.message))
         })?;
+        if row.get("workspace").and_then(Value::as_bool) == Some(true) {
+            return Err(Error::plain(format!(
+                "{owner} dependency {name}: `workspace = true` requires an enclosing {} with `[workspace.dependencies]`",
+                crate::manifest::WORKSPACE_MANIFEST
+            )));
+        }
         let kind = row
             .get("source")
             .and_then(Value::as_str)
@@ -1099,7 +1225,7 @@ fn parse_dependencies(manifest: &Value, owner: &str) -> Result<Vec<Dependency>> 
     Ok(out)
 }
 
-fn resolve_dependency_dir(base: &Path, path: &str) -> PathBuf {
+pub(crate) fn resolve_dependency_dir(base: &Path, path: &str) -> PathBuf {
     let joined = if Path::new(path).is_absolute() {
         PathBuf::from(path)
     } else {
@@ -1114,11 +1240,15 @@ struct LocalPlanner<'a> {
     stack: Vec<String>,
     seeds: BTreeMap<String, Vec<Requirement>>,
     module_owner: &'a mut BTreeMap<String, String>,
+    workspace: Option<(&'a crate::manifest::WorkspaceManifest, &'a Path)>,
+    workspace_members: &'a BTreeMap<String, PathBuf>,
 }
 
 fn plan_packages(
     roots: &[LocalSource],
-    manifest_root: Option<(&Value, &Path)>,
+    manifest_roots: &[(Value, PathBuf, String)],
+    workspace: Option<(&crate::manifest::WorkspaceManifest, &Path)>,
+    workspace_members: &BTreeMap<String, PathBuf>,
     module_owner: &mut BTreeMap<String, String>,
 ) -> Result<LocalPlan> {
     let mut planner = LocalPlanner {
@@ -1127,12 +1257,14 @@ fn plan_packages(
         stack: Vec::new(),
         seeds: BTreeMap::new(),
         module_owner,
+        workspace,
+        workspace_members,
     };
     for root in roots {
         planner.visit(root)?;
     }
-    if let Some((manifest, dir)) = manifest_root {
-        planner.visit_dependencies(manifest, dir, "the project manifest")?;
+    for (manifest, dir, owner) in manifest_roots {
+        planner.visit_dependencies(manifest, dir, owner)?;
     }
     Ok(LocalPlan {
         packages: planner.packages,
@@ -1144,20 +1276,37 @@ impl LocalPlanner<'_> {
     /// Read one local package, verify its identity, and plan its dependencies.
     /// Returns the index of the package in the plan (an already planned
     /// identical package keeps its earlier index).
+    #[crate::grows_stack]
     fn visit(&mut self, source: &LocalSource) -> Result<usize> {
-        let manifest = read_manifest(&source.dir)
+        let mut manifest = read_manifest(&source.dir)
             .map_err(|e| Error::plain(format!("{}: {}", source.label(), e.message)))?;
+        if let Some((ws, ws_root)) = self.workspace {
+            ws.resolve_member_dependencies(&source.dir, ws_root, &mut manifest)
+                .map_err(|e| Error::plain(format!("{}: {}", source.label(), e.message)))?;
+        }
         let name = manifest
             .get("name")
             .and_then(Value::as_str)
-            .ok_or_else(|| Error::plain(format!("{}: .cinchpkg has no name", source.label())))?
+            .ok_or_else(|| {
+                Error::plain(format!(
+                    "{}: {} has no name",
+                    source.label(),
+                    crate::manifest::PACKAGE_MANIFEST
+                ))
+            })?
             .to_string();
         validate_name(&name)
             .map_err(|e| Error::plain(format!("{}: {}", source.label(), e.message)))?;
         let version = manifest
             .get("version")
             .and_then(Value::as_str)
-            .ok_or_else(|| Error::plain(format!("{}: .cinchpkg has no version", source.label())))?
+            .ok_or_else(|| {
+                Error::plain(format!(
+                    "{}: {} has no version",
+                    source.label(),
+                    crate::manifest::PACKAGE_MANIFEST
+                ))
+            })?
             .to_string();
         semver_key(&version)
             .map_err(|e| Error::plain(format!("{}: {}", source.label(), e.message)))?;
@@ -1232,14 +1381,41 @@ impl LocalPlanner<'_> {
         Ok(index)
     }
 
+    #[crate::grows_stack]
     fn visit_dependencies(&mut self, manifest: &Value, base: &Path, owner: &str) -> Result<()> {
         for dependency in parse_dependencies(manifest, owner)? {
             match &dependency.source {
                 DependencySource::Registry(requirement) => {
-                    self.seeds
-                        .entry(dependency.name.clone())
-                        .or_default()
-                        .push(requirement.clone());
+                    if let Some(member_dir) = self.workspace_members.get(&dependency.name) {
+                        let dir = std::fs::canonicalize(member_dir)
+                            .unwrap_or_else(|_| member_dir.clone());
+                        let original = match self.workspace {
+                            Some((_, ws_root)) => relative_text(ws_root, member_dir),
+                            None => member_dir.display().to_string(),
+                        };
+                        let source = LocalSource {
+                            kind: LocalKind::Path,
+                            original,
+                            rev: None,
+                            dir,
+                            marker: None,
+                        };
+                        let index = self.visit(&source)?;
+                        let pkg_ver = &self.packages[index].version;
+                        if !requirement.matches(pkg_ver) {
+                            return Err(Error::plain(format!(
+                                "{owner} asks for workspace member {} {}, but {} provides version {pkg_ver}",
+                                dependency.name,
+                                requirement.describe(),
+                                self.packages[index].source.label()
+                            )));
+                        }
+                    } else {
+                        self.seeds
+                            .entry(dependency.name.clone())
+                            .or_default()
+                            .push(requirement.clone());
+                    }
                 }
                 DependencySource::Path(path) => {
                     let dir = resolve_dependency_dir(base, path);
@@ -1434,11 +1610,26 @@ enum Requirement {
     Range(String),
 }
 
+fn is_version_range(spec: &str) -> bool {
+    spec.starts_with('^')
+        || spec.starts_with('~')
+        || spec.starts_with('>')
+        || spec.starts_with('<')
+        || spec.starts_with('=')
+        || spec.contains(',')
+        || spec.contains('*')
+        || spec.split('.').any(|part| part.eq_ignore_ascii_case("x"))
+}
+
 impl Requirement {
     fn from_dependency(dependency: &Value) -> Result<Requirement> {
         if let Some(version) = dependency.get("version").and_then(Value::as_str) {
-            semver_key(version)?;
-            return Ok(Requirement::Exact(version.to_string()));
+            let trimmed = version.trim();
+            if is_version_range(trimmed) {
+                return Ok(Requirement::Range(trimmed.to_string()));
+            }
+            semver_key(trimmed)?;
+            return Ok(Requirement::Exact(trimmed.to_string()));
         }
         let range = dependency
             .get("range")
@@ -1806,34 +1997,6 @@ fn matches_comparator(version: &str, spec: &str) -> bool {
 
 /// Install a bundle already fetched from a registry. The bundle shape is
 /// `{ schema, manifest, files: { path: base64 }, visibility, readme }`.
-/// The package objects vendored under `project` (`vendor/<namespace>/
-/// <name>/<version>/package.o`) other than the one at `except`, in path
-/// order.
-fn vendored_objects(project: &Path, except: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let level = |dir: &Path| -> Vec<PathBuf> {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        entries.sort();
-        entries
-    };
-    for namespace in level(&project.join("vendor")) {
-        for package in level(&namespace) {
-            for version in level(&package) {
-                let object = version.join("package.o");
-                if version != except && object.is_file() && read_package_execution(&object).is_ok() {
-                    out.push(object);
-                }
-            }
-        }
-    }
-    out
-}
 
 pub fn install_bundle(
     project: &Path,
@@ -1927,12 +2090,13 @@ fn materialize(
             .and_then(Value::as_str)
             .ok_or_else(|| Error::plain("module entry has no path"))?;
         if !files.contains_key(path) {
+            let display_name = resolve_module_entry_name(
+                module.get("name").and_then(Value::as_str),
+                path,
+            )
+            .unwrap_or_else(|_| path.to_string());
             return Err(Error::plain(format!(
-                "module {} path {path} is not in the package sources",
-                module
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("<unnamed>")
+                "module {display_name} path {path} is not in the package sources"
             )));
         }
     }
@@ -1961,7 +2125,8 @@ fn materialize(
         std::fs::write(&target, bytes)
             .map_err(|e| Error::plain(format!("{}: {e}", target.display())))?;
     }
-    std::fs::write(source_dir.join(".cinchpkg"), canonical(manifest)?)
+    let manifest_toml = crate::manifest::manifest_to_toml(manifest)?;
+    std::fs::write(source_dir.join(crate::manifest::PACKAGE_MANIFEST), manifest_toml)
         .map_err(|e| Error::plain(format!("{}: {e}", source_dir.display())))?;
     if let Some(readme) = readme {
         std::fs::write(source_dir.join("README.md"), readme)
@@ -1973,9 +2138,9 @@ fn materialize(
     // through the same recursive source index the project uses. `emit-object`
     // checks the package and writes its native object and execution interface.
     let entry = project.join(".cinch-package-root.cinch");
-    let mut source_text = String::from("module CinchPackageRoot where\n");
+    let mut source_text = String::new();
     for module in &module_names {
-        source_text.push_str(&format!("  import {module}\n"));
+        source_text.push_str(&format!("import {module}\n"));
     }
     std::fs::write(&entry, source_text)
         .map_err(|e| Error::plain(format!("{}: {e}", entry.display())))?;
@@ -1988,9 +2153,8 @@ fn materialize(
     // lock afterwards.
     let mut options = DriverOptions {
         emit_modules: module_names.clone(),
-        // The dependencies already vendored here: this object calls their
-        // units with the lent conventions they publish.
-        lent_objects: vendored_objects(project, &source_dir),
+        // The driver admits dependencies reached by the synthetic root
+        // and uses their object conventions, excluding this package.
         ..DriverOptions::default()
     };
     if let Some(native) = native_record(&source_dir)? {
@@ -2120,7 +2284,7 @@ fn verify_identity(
 /// triple, each `pkgconfig` entry's resolved version and words, and the
 /// semantic link words that do not depend on the host.
 fn native_record(source_dir: &Path) -> Result<Option<serde_json::Value>> {
-    let manifest_path = source_dir.join(".cinchpkg");
+    let manifest_path = source_dir.join(crate::manifest::PACKAGE_MANIFEST);
     if !manifest_path.is_file() {
         return Ok(None);
     }
@@ -2332,13 +2496,15 @@ fn curl_post(url: &str, token: &str, body: &[u8]) -> Result<Vec<u8>> {
 }
 
 fn read_manifest(project: &Path) -> Result<Value> {
-    let path = project.join(".cinchpkg");
-    let bytes =
-        std::fs::read(&path).map_err(|e| Error::plain(format!("{}: {e}", path.display())))?;
-    serde_json::from_slice(&bytes).map_err(|e| Error::plain(format!("{}: {e}", path.display())))
+    let path = project.join(crate::manifest::PACKAGE_MANIFEST);
+    let text = std::fs::read_to_string(&path)
+        .map_err(|e| Error::plain(format!("{}: {e}", path.display())))?;
+    crate::manifest::parse_manifest_json(&text)
+        .map_err(|e| Error::plain(format!("{}: {e}", path.display())))
 }
 
 fn manifest_files(project: &Path, manifest: &Value) -> Result<BTreeMap<String, Vec<u8>>> {
+    validate_manifest_meta_plugins(manifest)?;
     let modules = manifest
         .get("modules")
         .and_then(Value::as_array)
@@ -2348,14 +2514,21 @@ fn manifest_files(project: &Path, manifest: &Value) -> Result<BTreeMap<String, V
     }
     let mut files = BTreeMap::new();
     for module in modules {
-        let name = module
-            .get("name")
-            .and_then(Value::as_str)
-            .ok_or_else(|| Error::plain("module entry has no name"))?;
+        let explicit_name = match module.get("name") {
+            None => None,
+            Some(v) => Some(
+                v.as_str()
+                    .ok_or_else(|| Error::plain("module entry `name` must be a string"))?,
+            ),
+        };
         let relative = module
             .get("path")
             .and_then(Value::as_str)
-            .ok_or_else(|| Error::plain(format!("module {name} has no path")))?;
+            .ok_or_else(|| {
+                let label = explicit_name.unwrap_or("<unnamed>");
+                Error::plain(format!("module {label} has no path"))
+            })?;
+        let name = resolve_module_entry_name(explicit_name, relative)?;
         let relative = safe_relative(relative)?;
         let path = project.join(&relative);
         let bytes = std::fs::read(&path)
@@ -2369,6 +2542,7 @@ fn manifest_files(project: &Path, manifest: &Value) -> Result<BTreeMap<String, V
 /// artifacts and the registry wrapper metadata. The registry identity covers
 /// every bundle file, including files beyond the manifest's module list.
 fn installed_source_files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
+    #[crate::grows_stack]
     fn walk(base: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) -> Result<()> {
         let entries =
             std::fs::read_dir(dir).map_err(|e| Error::plain(format!("{}: {e}", dir.display())))?;
@@ -2380,7 +2554,7 @@ fn installed_source_files(dir: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
             if relative.components().count() == 1
                 && matches!(
                     name.as_str(),
-                    ".cinchpkg" | "README.md" | "provenance.jsonl"
+                    crate::manifest::PACKAGE_MANIFEST | "README.md" | "provenance.jsonl"
                 )
             {
                 continue;
@@ -2429,7 +2603,7 @@ fn package_identity(manifest: &Value, files: &BTreeMap<String, Vec<u8>>) -> Resu
     Ok(format!("sha256:{}", sha256_hex(text.as_bytes())))
 }
 
-/// Publish the project's `.cinchpkg` and its module files to a registry.
+/// Publish the project's `package.toml` and its module files to a registry.
 fn publish(project: &Path, registry: &str, token: &str, visibility: &str) -> Result<Published> {
     if visibility != "public" && visibility != "private" {
         return Err(Error::plain("visibility must be public or private"));
@@ -2522,7 +2696,7 @@ fn verify(project: &Path) -> Result<Verified> {
             || manifest.get("version").and_then(Value::as_str) != Some(version)
         {
             return Err(Error::plain(format!(
-                "{name}@{version}: .cinchpkg identity does not match the lock entry"
+                "{name}@{version}: package.toml identity does not match the lock entry"
             )));
         }
         let files = installed_source_files(&source_dir)?;
@@ -2540,7 +2714,7 @@ fn verify(project: &Path) -> Result<Verified> {
         let abi_path = package_execution_path(&object);
         if package_object_modules(&object)? != manifest_modules(&manifest, name)? {
             return Err(Error::plain(format!(
-                "{}: package execution modules differ from .cinchpkg",
+                "{}: package execution modules differ from package.toml",
                 abi_path.display()
             )));
         }
@@ -2750,25 +2924,24 @@ mod tests {
     fn bundle_materializes_sources_and_an_object() {
         let dir = std::env::temp_dir().join(format!("cinch-pkg-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("project");
-        let source = b"module Library where\n  value :: Int\n  value = 42\n";
+        let source = crate::cinch_corpus::source("src_pkg", "bundle_library_source").as_bytes();
         let notes = b"release notes\n";
         let files = json!({
-            "Library.cinch": base64_encode(source),
+            "library.cinch": base64_encode(source),
             "notes.txt": base64_encode(notes)
         });
         let manifest = json!({
             "schema": 2,
             "name": "acme/library",
             "version": "0.1.0",
-            "modules": [{"name": "Library", "path": "Library.cinch"}],
-            "order": ["Library"]
+            "modules": [{"name": "library", "path": "library.cinch"}]
         });
         let mut decoded = BTreeMap::new();
-        decoded.insert("Library.cinch".to_string(), source.to_vec());
+        decoded.insert("library.cinch".to_string(), source.to_vec());
         decoded.insert("notes.txt".to_string(), notes.to_vec());
         let package_id = format!("sha256:{}", {
             let text = format!(
-                "package\n{}\nLibrary.cinch\t{}\nnotes.txt\t{}",
+                "package\n{}\nlibrary.cinch\t{}\nnotes.txt\t{}",
                 canonical(&manifest).unwrap(),
                 sha256_hex(source),
                 sha256_hex(notes)
@@ -2790,10 +2963,10 @@ mod tests {
             None,
         )
         .expect("install bundle");
-        assert!(installed.source_dir.join("Library.cinch").exists());
+        assert!(installed.source_dir.join("library.cinch").exists());
         assert!(installed.object.exists());
-        assert!(!installed.interfaces.join("Library.cinchif").exists());
-        assert!(!dir.join("build/Library.cinchif").exists());
+        assert!(!installed.interfaces.join("library.cinchif").exists());
+        assert!(!dir.join("build/library.cinchif").exists());
         assert_eq!(installed.abi, installed.interfaces.join("package.cpk"));
         assert!(!installed.interfaces.join("package.cinchif").exists());
         assert!(!installed.object.with_extension("abi.json").exists());
@@ -2804,8 +2977,8 @@ mod tests {
                 .iter()
                 .all(|unit| unit["symbol"]
                     .as_str()
-                    .is_some_and(|symbol| symbol == "Library"
-                        || symbol.starts_with("Library.")
+                    .is_some_and(|symbol| symbol == "library"
+                        || symbol.starts_with("library.")
                         || symbol.starts_with("cinch.")
                         || symbol.starts_with("<builtin>"))),
             "package object must not bundle dependency modules, got {units:?}"
@@ -2813,13 +2986,13 @@ mod tests {
         let lock = std::fs::read_to_string(dir.join(".cinchlock")).expect("lock");
         assert!(lock.contains("acme/library"));
         std::fs::write(
-            dir.join("Main.cinch"),
-            "module Main where\n  import Library\n  main :: Int\n  main = value + 1\n",
+            dir.join("main.cinch"),
+            crate::cinch_corpus::source("src_pkg", "bundle_materializes_sources_and_an_object"),
         )
         .expect("project source");
         driver_opts(
             Mode::Check,
-            &dir.join("Main.cinch"),
+            &dir.join("main.cinch"),
             None,
             &DriverOptions::default(),
         )
@@ -2834,8 +3007,8 @@ mod tests {
         assert_eq!(slsa.packages, 1);
         assert!(slsa.provenance_levels[0].contains("SLSA_BUILD_LEVEL_1"));
         std::fs::write(
-            installed.source_dir.join("Library.cinch"),
-            b"module Library where\n",
+            installed.source_dir.join("library.cinch"),
+            crate::cinch_corpus::source("src_pkg", "bundle_tampered_library_source").as_bytes(),
         )
         .expect("tamper source");
         assert!(
@@ -2852,12 +3025,12 @@ mod tests {
             .expect("temporary directory")
     }
 
-    /// Write `.cinchpkg` plus the package's module sources.
+    /// Write `package.toml` plus the package's module sources.
     fn write_package(dir: &Path, manifest: Value, sources: &[(&str, &str)]) {
         std::fs::create_dir_all(dir).expect("package directory");
         std::fs::write(
-            dir.join(".cinchpkg"),
-            canonical(&manifest).expect("canonical manifest"),
+            dir.join(crate::manifest::PACKAGE_MANIFEST),
+            crate::manifest::manifest_to_toml(&manifest).expect("manifest TOML"),
         )
         .expect("package manifest");
         for (path, source) in sources {
@@ -2874,8 +3047,7 @@ mod tests {
             "schema": 2,
             "name": name,
             "version": version,
-            "modules": [{"name": module, "path": format!("{module}.cinch")}],
-            "order": [module]
+            "modules": [{"name": module, "path": format!("{module}.cinch")}]
         });
         if !dependencies.as_array().map(Vec::is_empty).unwrap_or(true) {
             manifest["dependencies"] = dependencies;
@@ -2885,10 +3057,10 @@ mod tests {
 
     fn write_project(project: &Path, name: &str, dependencies: Value) {
         std::fs::create_dir_all(project).expect("project directory");
-        let manifest = package_manifest(name, "0.1.0", "App", dependencies);
+        let manifest = package_manifest(name, "0.1.0", "app", dependencies);
         std::fs::write(
-            project.join(".cinchpkg"),
-            canonical(&manifest).expect("project manifest"),
+            project.join(crate::manifest::PACKAGE_MANIFEST),
+            crate::manifest::manifest_to_toml(&manifest).expect("project manifest TOML"),
         )
         .expect("project manifest");
     }
@@ -2904,10 +3076,10 @@ mod tests {
         let bytes = root.path().join("libs/bytes");
         write_package(
             &bytes,
-            package_manifest("acme/bytes", "0.1.0", "Bytes", json!([])),
+            package_manifest("acme/bytes", "0.1.0", "bytes", json!([])),
             &[(
-                "Bytes.cinch",
-                "module Bytes where\n  value :: Int\n  value = 7\n",
+                "bytes.cinch",
+                crate::cinch_corpus::source("src_pkg", "path_dependencies_install_sources_and_lock_entries"),
             )],
         );
         let text = root.path().join("libs/text");
@@ -2916,12 +3088,12 @@ mod tests {
             package_manifest(
                 "acme/text",
                 "0.2.0",
-                "Text",
+                "text",
                 json!([{"name": "acme/bytes", "source": "path", "path": "../bytes", "version": "0.1.0"}]),
             ),
             &[(
-                "Text.cinch",
-                "module Text where\n  import Bytes\n  doubled :: Int\n  doubled = value + value\n",
+                "text.cinch",
+                crate::cinch_corpus::source("src_pkg", "path_dependencies_install_sources_and_lock_entries_2"),
             )],
         );
         write_project(
@@ -2936,10 +3108,9 @@ mod tests {
         assert_eq!(installed[0].name, "acme/bytes");
         assert_eq!(installed[1].name, "acme/text");
         assert!(project
-            .join("vendor/acme/bytes/0.1.0/Bytes.cinch")
+            .join("vendor/acme/bytes/0.1.0/bytes.cinch")
             .is_file());
-        assert!(project.join("vendor/acme/text/0.2.0/Text.cinch").is_file());
-
+        assert!(project.join("vendor/acme/text/0.2.0/text.cinch").is_file());
         let lock = read_lock(&project).expect("lock");
         let bytes_row = lock.get("acme/bytes").expect("bytes lock entry");
         assert_eq!(bytes_row["source"]["kind"], "path");
@@ -2957,18 +3128,37 @@ mod tests {
         assert_eq!(text_row["source"]["path"], "../libs/text");
 
         std::fs::write(
-            project.join("Main.cinch"),
-            "module Main where\n  import Text\n  main :: Int\n  main = doubled\n",
+            project.join("main.cinch"),
+            crate::cinch_corpus::source("src_pkg", "path_dependencies_install_sources_and_lock_entries_3"),
         )
         .expect("main source");
         driver_opts(
             Mode::Check,
-            &project.join("Main.cinch"),
+            &project.join("main.cinch"),
             None,
             &DriverOptions::default(),
         )
         .expect("project imports installed path packages");
         assert_eq!(verify(&project).expect("verify path closure").packages, 2);
+
+        // The lock selects both compiled dependencies, even when the
+        // original and vendored sources of both are gone.
+        for (dir, file) in [(&bytes, "bytes.cinch"), (&text, "text.cinch")] {
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+        for (dep, file) in installed.iter().zip(["bytes.cinch", "text.cinch"]) {
+            std::fs::remove_file(dep.source_dir.join(file)).unwrap();
+        }
+        let entry = project.join("main.cinch");
+        let app = project.join("app-bin");
+        driver_opts(Mode::Build, &entry, Some(&app), &DriverOptions::default())
+            .expect("build the transitive installed closure without sources");
+        assert_eq!(Command::new(&app).status().unwrap().code(), Some(14));
+        std::fs::write(installed[0].source_dir.join("bytes.cinch"), crate::cinch_corpus::source("src_pkg", "path_dependencies_install_sources_and_lock_entries_4")).unwrap();
+        std::fs::remove_file(&installed[0].abi).unwrap();
+        let refused = driver_opts(Mode::Check, &entry, None, &DriverOptions::default())
+            .expect_err("a missing transitive interface must not fall back to a valid source");
+        assert!(refused.to_string().contains("package.cpk"), "{refused}");
     }
 
     #[test]
@@ -2982,12 +3172,12 @@ mod tests {
             package_manifest(
                 "acme/a",
                 "0.1.0",
-                "A",
+                "a",
                 json!([{"name": "acme/b", "source": "path", "path": "../b"}]),
             ),
             &[(
-                "A.cinch",
-                "module A where\n  import B\n  value :: Int\n  value = other\n",
+                "a.cinch",
+                crate::cinch_corpus::source("src_pkg", "path_dependency_cycles_are_named"),
             )],
         );
         write_package(
@@ -2995,10 +3185,10 @@ mod tests {
             package_manifest(
                 "acme/b",
                 "0.1.0",
-                "B",
+                "b",
                 json!([{"name": "acme/a", "source": "path", "path": "../a"}]),
             ),
-            &[("B.cinch", "module B where\n  other :: Int\n  other = 1\n")],
+            &[("b.cinch", crate::cinch_corpus::source("src_pkg", "path_dependency_cycles_are_named_2"))],
         );
         write_project(
             &project,
@@ -3023,18 +3213,18 @@ mod tests {
         let second = root.path().join("two");
         write_package(
             &first,
-            package_manifest("acme/dup", "0.1.0", "First", json!([])),
+            package_manifest("acme/dup", "0.1.0", "first", json!([])),
             &[(
-                "First.cinch",
-                "module First where\n  value :: Int\n  value = 1\n",
+                "first.cinch",
+                crate::cinch_corpus::source("src_pkg", "one_package_name_cannot_resolve_to_two_contents"),
             )],
         );
         write_package(
             &second,
-            package_manifest("acme/dup", "0.1.0", "Second", json!([])),
+            package_manifest("acme/dup", "0.1.0", "second", json!([])),
             &[(
-                "Second.cinch",
-                "module Second where\n  value :: Int\n  value = 2\n",
+                "second.cinch",
+                crate::cinch_corpus::source("src_pkg", "one_package_name_cannot_resolve_to_two_contents_2"),
             )],
         );
         write_project(
@@ -3074,10 +3264,10 @@ mod tests {
         let library = root.path().join("libs/lib");
         write_package(
             &library,
-            package_manifest("acme/lib", "0.1.0", "Lib", json!([])),
+            package_manifest("acme/lib", "0.1.0", "lib", json!([])),
             &[(
-                "Lib.cinch",
-                "module Lib where\n  value :: Int\n  value = 1\n",
+                "lib.cinch",
+                crate::cinch_corpus::source("src_pkg", "missing_and_dirty_path_dependencies_are_named"),
             )],
         );
         write_project(
@@ -3087,8 +3277,8 @@ mod tests {
         );
         install_project(&project, "http://127.0.0.1:9", false).expect("clean install");
         std::fs::write(
-            library.join("Lib.cinch"),
-            "module Lib where\n  value :: Int\n  value = 2\n",
+            library.join("lib.cinch"),
+            crate::cinch_corpus::source("src_pkg", "missing_and_dirty_path_dependencies_are_named_2"),
         )
         .expect("edit path source");
 
@@ -3125,10 +3315,10 @@ mod tests {
         let repo = root.path().join("remote");
         write_package(
             &repo,
-            package_manifest("acme/gitlib", "0.3.0", "GitLib", json!([])),
+            package_manifest("acme/gitlib", "0.3.0", "gitlib", json!([])),
             &[(
-                "GitLib.cinch",
-                "module GitLib where\n  value :: Int\n  value = 9\n",
+                "gitlib.cinch",
+                crate::cinch_corpus::source("src_pkg", "git_dependency_installs_from_a_local_repository"),
             )],
         );
         run_git(&repo, &["init", "--quiet"]);
@@ -3148,7 +3338,7 @@ mod tests {
         let installed =
             install_project(&project, "http://127.0.0.1:9", false).expect("install git package");
         assert_eq!(installed.len(), 1);
-        assert!(installed[0].source_dir.join("GitLib.cinch").is_file());
+        assert!(installed[0].source_dir.join("gitlib.cinch").is_file());
         let lock = read_lock(&project).expect("lock");
         let row = lock.get("acme/gitlib").expect("git lock entry");
         assert_eq!(row["source"]["kind"], "git");
@@ -3253,10 +3443,10 @@ mod tests {
     #[test]
     fn registry_and_path_dependencies_share_one_closure() {
         let registry = start_registry(registry_routes(&[registry_fixture(
-            package_manifest("reg/util", "1.2.0", "Util", json!([])),
+            package_manifest("reg/util", "1.2.0", "util", json!([])),
             &[(
-                "Util.cinch",
-                "module Util where\n  base :: Int\n  base = 3\n",
+                "util.cinch",
+                crate::cinch_corpus::source("src_pkg", "registry_and_path_dependencies_share_one_closure"),
             )],
         )]));
         let root = temp_dir("cinch-pkg-mixed");
@@ -3267,12 +3457,12 @@ mod tests {
             package_manifest(
                 "acme/local",
                 "0.1.0",
-                "Local",
+                "local",
                 json!([{"name": "reg/util", "source": "registry", "range": "^1.0.0"}]),
             ),
             &[(
-                "Local.cinch",
-                "module Local where\n  import Util\n  total :: Int\n  total = base + 1\n",
+                "local.cinch",
+                crate::cinch_corpus::source("src_pkg", "registry_and_path_dependencies_share_one_closure_2"),
             )],
         );
         write_project(
@@ -3297,13 +3487,13 @@ mod tests {
         );
 
         std::fs::write(
-            project.join("Main.cinch"),
-            "module Main where\n  import Local\n  main :: Int\n  main = total\n",
+            project.join("main.cinch"),
+            crate::cinch_corpus::source("src_pkg", "registry_and_path_dependencies_share_one_closure_3"),
         )
         .expect("main source");
         driver_opts(
             Mode::Check,
-            &project.join("Main.cinch"),
+            &project.join("main.cinch"),
             None,
             &DriverOptions::default(),
         )
@@ -3317,12 +3507,12 @@ mod tests {
             package_manifest(
                 "reg/bad",
                 "0.1.0",
-                "Bad",
+                "bad",
                 json!([{"name": "acme/other", "source": "path", "path": "../other"}]),
             ),
             &[(
-                "Bad.cinch",
-                "module Bad where\n  value :: Int\n  value = 1\n",
+                "bad.cinch",
+                crate::cinch_corpus::source("src_pkg", "registry_releases_cannot_disclose_path_dependencies"),
             )],
         )]));
         let root = temp_dir("cinch-pkg-registry-path");
@@ -3353,7 +3543,6 @@ mod tests {
                 "name": name,
                 "version": "0.1.0",
                 "modules": [{"name": module, "path": format!("{module}.cinch")}],
-                "order": [module],
             });
             let mut files = BTreeMap::new();
             files.insert(format!("{module}.cinch"), source.to_vec());
@@ -3369,24 +3558,24 @@ mod tests {
         };
         let base = install(
             "acme/base",
-            "Base",
-            b"module Base where\n  value :: Int\n  value = 7\n",
+            "base",
+            crate::cinch_corpus::source("src_pkg", "native_base_source").as_bytes(),
         );
         let top = install(
             "acme/top",
-            "Top",
-            b"module Top where\n  import Base\n  answer :: Int\n  answer = value + 1\n",
+            "top",
+            crate::cinch_corpus::source("src_pkg", "native_top_source").as_bytes(),
         );
         std::fs::write(
-            dir.join("Main.cinch"),
-            "module Main where\n  import Top\n  main :: Int\n  main = answer\n",
+            dir.join("main.cinch"),
+            crate::cinch_corpus::source("src_pkg", "native_build_consumes_package_objects_and_dependencies"),
         )
         .expect("entry");
         let options = DriverOptions {
             package_objects: vec![top.object.clone(), base.object.clone()],
             ..DriverOptions::default()
         };
-        let status = driver_opts(Mode::Run, &dir.join("Main.cinch"), None, &options)
+        let status = driver_opts(Mode::Run, &dir.join("main.cinch"), None, &options)
             .expect("native build with package objects");
         assert_eq!(status, 8);
         let execution_bytes = std::fs::read(&top.abi).expect("package execution interface");
@@ -3395,7 +3584,7 @@ mod tests {
             fields.insert("runtime_abi".into(), (crate::interface::RUNTIME_ABI_VERSION - 1).into());
         })
         .expect("replace package execution interface");
-        let error = driver_opts(Mode::Run, &dir.join("Main.cinch"), None, &options)
+        let error = driver_opts(Mode::Run, &dir.join("main.cinch"), None, &options)
             .expect_err("native linker must reject an old package runtime ABI");
         assert!(
             error.to_string().contains("package object runtime ABI"),
@@ -3404,7 +3593,7 @@ mod tests {
         std::fs::write(&top.abi, execution_bytes).expect("restore package execution interface");
         let old_sidecar = top.object.with_extension("abi.json");
         std::fs::rename(&top.abi, &old_sidecar).expect("move execution interface aside");
-        let error = driver_opts(Mode::Run, &dir.join("Main.cinch"), None, &options)
+        let error = driver_opts(Mode::Run, &dir.join("main.cinch"), None, &options)
             .expect_err("native package linking requires package.cpk");
         assert!(error.to_string().contains("package.cpk"), "{error}");
         std::fs::remove_dir_all(&dir).ok();
@@ -3427,7 +3616,6 @@ mod tests {
                 "name": name,
                 "version": "0.1.0",
                 "modules": [{"name": module, "path": format!("{module}.cinch")}],
-                "order": [module],
             });
             let mut files = BTreeMap::new();
             files.insert(format!("{module}.cinch"), source.to_vec());
@@ -3443,17 +3631,17 @@ mod tests {
         };
         let base = install(
             "acme/base",
-            "Base",
-            b"module Base where\n  data Chain where\n    End :: Chain\n    Link :: Int -> Chain -> Chain\n  count :: Chain -> Int -> Int\n  count xs acc = case xs of\n    End -> acc\n    Link x rest -> count rest (acc + 1)\n  total :: Chain -> Int\n  total xs = count xs 0 + count xs 0\n",
+            "base",
+            crate::cinch_corpus::source("src_pkg", "borrow_modes_base_source").as_bytes(),
         );
         let top = install(
             "acme/top",
-            "Top",
-            b"module Top where\n  import Base\n  answer :: Chain -> Int\n  answer xs = total xs + count xs 1\n",
+            "top",
+            crate::cinch_corpus::source("src_pkg", "borrow_modes_top_source").as_bytes(),
         );
         std::fs::write(
-            dir.join("Main.cinch"),
-            "module Main where\n  import Base\n  import Top\n  apply :: (Chain -> Int) -> Chain -> Int\n  apply f xs = f xs\n  main :: Int\n  main =\n    let xs = Link 1 (Link 2 (Link 3 End)) in\n    if answer xs + total xs + apply total xs == 22 then 0 else 1\n",
+            dir.join("main.cinch"),
+            crate::cinch_corpus::source("src_pkg", "borrow_modes_cross_package_objects"),
         )
         .expect("entry");
         let execution = read_package_execution(&base.object).expect("base execution interface");
@@ -3464,30 +3652,28 @@ mod tests {
                 .cloned()
                 .unwrap_or(Value::Null)
         };
-        assert_eq!(unit("Base.count")["lent"], json!([true, false]), "{}", unit("Base.count"));
-        assert_eq!(unit("Base.count")["lent_entry"], json!("Base.count#tail"));
-        assert_eq!(unit("Base.total")["lent"], json!([true]), "{}", unit("Base.total"));
+        assert_eq!(unit("base.count")["lent"], json!([true, false]), "{}", unit("base.count"));
+        assert_eq!(unit("base.count")["lent_entry"], json!("base.count#tail"));
+        assert_eq!(unit("base.count")["non_escape"], json!([true, false]), "{}", unit("base.count"));
+        assert_eq!(unit("base.total")["lent"], json!([true]), "{}", unit("base.total"));
+        assert_eq!(unit("base.total")["non_escape"], json!([true]), "{}", unit("base.total"));
         let options = DriverOptions {
             package_objects: vec![top.object.clone(), base.object.clone()],
             ..DriverOptions::default()
         };
-        // Top was compiled against Base's published modes: it calls a lent
-        // worker (an undefined symbol of its object; `total` itself may be
-        // inlined, which leaves the call to `count`'s), and it records the
-        // conventions it assumed for its final link to check.
         let top_bytes = std::fs::read(&top.object).expect("top object");
         assert!(
-            top_bytes.windows(b"Base.count#tail".len()).any(|w| w == b"Base.count#tail"),
+            top_bytes.windows(b"base.count#tail".len()).any(|w| w == b"base.count#tail"),
             "Top must call Base's lent worker"
         );
         let top_execution = read_package_execution(&top.object).expect("top execution interface");
         let imports = top_execution["lent_imports"].as_array().cloned().unwrap_or_default();
         assert!(
-            imports.iter().any(|r| r["symbol"] == "Base.count" && r["lent"] == json!([true, false])),
+            imports.iter().any(|r| r["symbol"] == "base.count" && r["lent"] == json!([true, false])),
             "{imports:?}"
         );
         let exe = dir.join("main-lent");
-        driver_opts(Mode::Build, &dir.join("Main.cinch"), Some(&exe), &options)
+        driver_opts(Mode::Build, &dir.join("main.cinch"), Some(&exe), &options)
             .expect("native build with package objects");
         for debug in [false, true] {
             let mut cmd = Command::new(&exe);
@@ -3500,9 +3686,6 @@ mod tests {
             assert_eq!(out.status.code(), Some(0), "debug {debug}: {err}");
             assert!(err.contains("leaked=0"), "debug {debug}: {err}");
         }
-        // A Base that publishes a different convention than the one Top was
-        // compiled against is refused at the link, not linked into an
-        // imbalance.
         let path = package_execution_path(&base.object);
         crate::package_interfaces::rewrite_abi(&path, |abi| {
             use crate::interface::JsonValue as J;
@@ -3510,15 +3693,220 @@ mod tests {
             let Some(J::Arr(units)) = fields.get_mut("units") else { panic!("package ABI units") };
             for unit in units {
                 let J::Obj(fields) = unit else { panic!("package ABI unit") };
-                if fields.get("symbol").and_then(|name| name.as_str().ok()) == Some("Base.count") {
+                if fields.get("symbol").and_then(|name| name.as_str().ok()) == Some("base.count") {
                     fields.insert("lent".into(), J::Arr(vec![false.into(), false.into()]));
                 }
             }
         }).expect("rewrite base ABI");
-        let error = driver_opts(Mode::Build, &dir.join("Main.cinch"), Some(&exe), &options)
+        let error = driver_opts(Mode::Build, &dir.join("main.cinch"), Some(&exe), &options)
             .expect_err("a changed lent convention must be refused");
-        assert!(error.to_string().contains("lent convention for Base.count"), "{error}");
+        assert!(error.to_string().contains("lent convention for base.count"), "{error}");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn package_objects_share_non_escape_for_frame_alloc() {
+        let tmp = temp_dir("cinch-pkg-non-escape-frame");
+        let dir = tmp.path();
+        let base_manifest = json!({
+            "schema": 2,
+            "name": "acme/base-ne",
+            "version": "0.1.0",
+            "modules": [{"name": "base", "path": "base.cinch"}],
+        });
+        let base_src = crate::cinch_corpus::source("src_pkg", "non_escape_base_source").as_bytes();
+        let mut files = BTreeMap::new();
+        files.insert("base.cinch".to_string(), base_src.to_vec());
+        let id = package_identity(&base_manifest, &files).expect("identity");
+        let bundle = json!({
+            "schema": 1,
+            "manifest": base_manifest,
+            "files": {"base.cinch": base64_encode(base_src)},
+            "visibility": "public",
+        });
+        let base = install_bundle(dir, "http://registry.local", &id, &bundle, None, None)
+            .expect("install base");
+        let base_exec = read_package_execution(&base.object).expect("base exec");
+        let sum_box_unit = base_exec["units"]
+            .as_array()
+            .and_then(|us| us.iter().find(|u| u["symbol"] == "base.sum-box"))
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(sum_box_unit["lent"], json!([true]), "{sum_box_unit}");
+        assert_eq!(sum_box_unit["non_escape"], json!([true]), "{sum_box_unit}");
+
+        std::fs::write(
+            dir.join("main.cinch"),
+            crate::cinch_corpus::source("src_pkg", "package_objects_share_non_escape_for_frame_alloc"),
+        )
+        .expect("main");
+        let options = DriverOptions {
+            package_objects: vec![base.object.clone()],
+            ..DriverOptions::default()
+        };
+        let exe = dir.join("main-ne");
+        driver_opts(Mode::Build, &dir.join("main.cinch"), Some(&exe), &options)
+            .expect("build with package non_escape");
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("build/main.manifest.json")).expect("read manifest"),
+        )
+        .expect("parse manifest");
+        assert!(
+            manifest["stack"]["slots"].as_u64().unwrap_or(0) >= 1,
+            "imported non_escape summary must allow frame allocation in client; manifest={manifest}"
+        );
+        let out = Command::new(&exe)
+            .env("CINCH_LEAK_CHECK", "1")
+            .env("CINCH_RC_DEBUG", "1")
+            .output()
+            .expect("run");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
+        assert!(err.contains("leaked=0"), "stderr:\n{err}");
+
+        let base_abi_path = package_execution_path(&base.object);
+        crate::package_interfaces::rewrite_abi(&base_abi_path, |abi| {
+            use crate::interface::JsonValue as J;
+            let J::Obj(fields) = abi else { panic!("package ABI object") };
+            let Some(J::Arr(units)) = fields.get_mut("units") else { panic!("package ABI units") };
+            for unit in units {
+                let J::Obj(fields) = unit else { panic!("package ABI unit") };
+                if fields.get("symbol").and_then(|name| name.as_str().ok()) == Some("base.sum-box") {
+                    fields.remove("non_escape");
+                }
+            }
+        })
+        .expect("strip non_escape from base ABI");
+        let _ = std::fs::remove_dir_all(dir.join("build"));
+        driver_opts(Mode::Build, &dir.join("main.cinch"), Some(&exe), &options)
+            .expect("rebuild without non_escape");
+        let manifest_without: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("build/main.manifest.json")).expect("read manifest without"),
+        )
+        .expect("parse manifest without");
+        assert_eq!(
+            manifest_without["stack"]["slots"].as_u64().unwrap_or(0),
+            0,
+            "missing non_escape summary must fall back to heap allocation; manifest={manifest_without}"
+        );
+    }
+
+    #[test]
+    fn package_objects_share_lss_summaries() {
+        let tmp = temp_dir("cinch-pkg-lss-summary");
+        let dir = tmp.path();
+        let base_manifest = json!({
+            "schema": 2,
+            "name": "acme/base-lss",
+            "version": "0.1.0",
+            "modules": [{"name": "base", "path": "base.cinch"}],
+        });
+        let base_src = crate::cinch_corpus::source("src_pkg", "lss_summaries_base_source").as_bytes();
+        let mut files = BTreeMap::new();
+        files.insert("base.cinch".to_string(), base_src.to_vec());
+        let id = package_identity(&base_manifest, &files).expect("identity");
+        let bundle = json!({
+            "schema": 1,
+            "manifest": base_manifest,
+            "files": {"base.cinch": base64_encode(base_src)},
+            "visibility": "public",
+        });
+        let base = install_bundle(dir, "http://registry.local", &id, &bundle, None, None)
+            .expect("install base");
+        let base_exec = read_package_execution(&base.object).expect("base exec");
+        let find_unit = |sym: &str| {
+            base_exec["units"]
+                .as_array()
+                .and_then(|us| us.iter().find(|u| u["symbol"] == sym))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let pass_unit = find_unit("base.pass-fn");
+        assert_eq!(pass_unit["lss"]["ret_closed"], json!(true), "{pass_unit}");
+        assert_eq!(pass_unit["lss"]["ret_params"], json!([0]), "{pass_unit}");
+        assert_eq!(pass_unit["lss"]["called_params"], json!([false]), "{pass_unit}");
+
+        let choose_unit = find_unit("base.choose-op");
+        assert_eq!(choose_unit["lss"]["ret_closed"], json!(true), "{choose_unit}");
+        assert_eq!(
+            choose_unit["lss"]["ret_targets"],
+            json!([["base.dec", 0, 1], ["base.inc", 0, 1]]),
+            "{choose_unit}"
+        );
+
+        let maker_unit = find_unit("base.make-adder");
+        assert_eq!(maker_unit["lss"]["ret_closed"], json!(true), "{maker_unit}");
+        let maker_targets = maker_unit["lss"]["ret_targets"]
+            .as_array()
+            .expect("make-adder ret_targets array");
+        assert_eq!(maker_targets.len(), 1, "{maker_unit}");
+        assert_eq!(maker_targets[0][1], json!(1), "{maker_unit}");
+
+        std::fs::write(
+            dir.join("main.cinch"),
+            crate::cinch_corpus::source("src_pkg", "package_objects_share_lss_summaries"),
+        )
+        .expect("main");
+        let options = DriverOptions {
+            package_objects: vec![base.object.clone()],
+            ..DriverOptions::default()
+        };
+        let exe = dir.join("main-lss");
+        driver_opts(Mode::Build, &dir.join("main.cinch"), Some(&exe), &options)
+            .expect("build with package lss");
+        let ir = std::fs::read_to_string(exe.with_extension("ll")).expect("read ir");
+        let use_lss_ir = ir
+            .split("define i64 @\"main.use-lss\"(")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap_or("");
+        assert!(
+            !use_lss_ir.is_empty() && !use_lss_ir.contains("@__apply"),
+            "expected cross-package LSS devirtualization to eliminate @__apply calls in main.use-lss IR:\n{use_lss_ir}"
+        );
+        let out = Command::new(&exe)
+            .env("CINCH_LEAK_CHECK", "1")
+            .env("CINCH_RC_DEBUG", "1")
+            .output()
+            .expect("run");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "stderr:\n{err}");
+        assert!(err.contains("leaked=0"), "stderr:\n{err}");
+
+        let base_abi_path = package_execution_path(&base.object);
+        crate::package_interfaces::rewrite_abi(&base_abi_path, |abi| {
+            use crate::interface::JsonValue as J;
+            let J::Obj(fields) = abi else { panic!("package ABI object") };
+            let Some(J::Arr(units)) = fields.get_mut("units") else { panic!("package ABI units") };
+            for unit in units {
+                let J::Obj(fields) = unit else { panic!("package ABI unit") };
+                fields.remove("lss");
+            }
+        })
+        .expect("strip lss from base ABI");
+        let _ = std::fs::remove_dir_all(dir.join("build"));
+        driver_opts(Mode::Build, &dir.join("main.cinch"), Some(&exe), &options)
+            .expect("build without lss");
+        let ir2 = std::fs::read_to_string(exe.with_extension("ll")).expect("read ir2");
+        let use_lss_ir2 = ir2
+            .split("define i64 @\"main.use-lss\"(")
+            .nth(1)
+            .and_then(|s| s.split("\n}\n").next())
+            .unwrap_or("");
+        assert!(
+            !use_lss_ir2.is_empty() && use_lss_ir2.contains("@__apply"),
+            "without lss summaries, indirect calls must fall back to @__apply:\n{use_lss_ir2}"
+        );
+        let out2 = Command::new(&exe)
+            .env("CINCH_LEAK_CHECK", "1")
+            .output()
+            .expect("run without lss");
+        assert_eq!(
+            out2.status.code(),
+            Some(0),
+            "stderr:\n{}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
     }
 
     /// Prelude code crosses package objects. Base and Top use lists, `Int`
@@ -3537,7 +3925,6 @@ mod tests {
                 "name": name,
                 "version": "0.1.0",
                 "modules": [{"name": module, "path": format!("{module}.cinch")}],
-                "order": [module],
             });
             let mut files = BTreeMap::new();
             files.insert(format!("{module}.cinch"), source.to_vec());
@@ -3553,34 +3940,32 @@ mod tests {
         };
         let base = install(
             "acme/base",
-            "Base",
-            b"module Base where\n  import Data.Map\n  count :: List Int -> Int -> Int\n  count xs acc = case xs of\n    Nil -> acc\n    Cons x rest -> count rest (acc + x)\n  index :: List Int -> Map Int Int\n  index xs = case xs of\n    Nil -> map-empty\n    Cons x rest -> map-insert x (x * 10) (index rest)\n",
+            "base",
+            crate::cinch_corpus::source("src_pkg", "prelude_links_base_source").as_bytes(),
         );
         let top = install(
             "acme/top",
-            "Top",
-            b"module Top where\n  import Base\n  import Data.Map\n  import Data.Option\n  answer :: List Int -> Int\n  answer xs = case map-lookup 2 (index xs) of\n    Some v -> count xs v\n    None -> 0\n",
+            "top",
+            crate::cinch_corpus::source("src_pkg", "prelude_links_top_source").as_bytes(),
         );
         std::fs::write(
-            dir.join("Main.cinch"),
-            "module Main where\n  import Base\n  import Top\n  import Data.List\n  main :: Int\n  main =\n    let xs = Cons 1 (Cons 2 (Cons 3 Nil)) in\n    if answer xs == 26 && count (map (\\x -> x + 1) xs) 0 == 9 then 0 else 1\n",
+            dir.join("main.cinch"),
+            crate::cinch_corpus::source("src_pkg", "prelude_code_links_across_package_objects"),
         )
         .expect("entry");
-        // The prelude units an object reaches are its own: defined, local,
-        // and absent from what its ABI publishes.
         let execution = read_package_execution(&base.object).expect("base execution interface");
         let units: Vec<&str> = execution["units"]
             .as_array()
             .map(|units| units.iter().filter_map(|u| u["symbol"].as_str()).collect())
             .unwrap_or_default();
-        assert!(units.iter().all(|u| u.starts_with("Base.") || u.starts_with("cinch.")), "{units:?}");
-        assert_eq!(execution["modules"], json!(["Base"]));
+        assert!(units.iter().all(|u| u.starts_with("base.") || u.starts_with("cinch.")), "{units:?}");
+        assert_eq!(execution["modules"], json!(["base"]));
         let options = DriverOptions {
             package_objects: vec![top.object.clone(), base.object.clone()],
             ..DriverOptions::default()
         };
         let exe = dir.join("main-prelude");
-        driver_opts(Mode::Build, &dir.join("Main.cinch"), Some(&exe), &options)
+        driver_opts(Mode::Build, &dir.join("main.cinch"), Some(&exe), &options)
             .expect("a program linking package objects that use the prelude");
         for debug in [false, true] {
             let mut cmd = Command::new(&exe);
@@ -3594,5 +3979,452 @@ mod tests {
             assert!(err.contains("leaked=0"), "debug {debug}: {err}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn optional_module_name_derived_from_path_and_explicit_override_preserved() {
+        assert_eq!(
+            derive_module_name_from_path("data/list.cinch").unwrap(),
+            "data/list"
+        );
+        assert_eq!(derive_module_name_from_path("prelude.cinch").unwrap(), "prelude");
+        assert_eq!(
+            resolve_module_entry_name(Some("prelude/generated"), "virtual/gen.cinch").unwrap(),
+            "prelude/generated"
+        );
+        assert_eq!(
+            resolve_module_entry_name(None, "effect/process.cinch").unwrap(),
+            "effect/process"
+        );
+        for bad in [
+            "",
+            "data/list.txt",
+            "Data/List.cinch",
+            "data//list.cinch",
+            "../data/list.cinch",
+            "data/./list.cinch",
+            ".cinch",
+        ] {
+            assert!(
+                derive_module_name_from_path(bad).is_err(),
+                "path `{bad}` must be rejected"
+            );
+        }
+
+        let manifest = json!({
+            "schema": 2,
+            "name": "acme/sample",
+            "version": "0.1.0",
+            "prelude": "none",
+            "modules": [
+                {"path": "data/list.cinch"},
+                {"name": "prelude/generated", "path": "generated/prelude.cinch"}
+            ]
+        });
+        assert_eq!(
+            manifest_modules(&manifest, "acme/sample").unwrap(),
+            vec!["data/list".to_string(), "prelude/generated".to_string()]
+        );
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(temp.path().join("data")).unwrap();
+        std::fs::create_dir_all(temp.path().join("generated")).unwrap();
+        std::fs::write(temp.path().join("data/list.cinch"), crate::cinch_corpus::source("src_pkg", "manifest_list_source").as_bytes()).unwrap();
+        std::fs::write(temp.path().join("generated/prelude.cinch"), crate::cinch_corpus::source("src_pkg", "generated_prelude_source").as_bytes()).unwrap();
+        let files = manifest_files(temp.path(), &manifest).unwrap();
+        assert!(files.contains_key("data/list.cinch"));
+        assert!(files.contains_key("generated/prelude.cinch"));
+        let toml_text = crate::manifest::manifest_to_toml(&manifest).unwrap();
+        let parsed = crate::driver::Package::parse(&toml_text).unwrap();
+        assert_eq!(
+            parsed.modules.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            vec!["data/list", "prelude/generated"]
+        );
+    }
+
+    #[test]
+    fn manifest_meta_plugins_validates_all_nineteen_pr38_capabilities_and_rejects_unknown() {
+        let all_caps = [
+            "diagnostics",
+            "types",
+            "instances",
+            "values",
+            "decls",
+            "scope",
+            "derive",
+            "open_variants",
+            "tests",
+            "artifacts",
+            "opt_hints",
+            "rewrites",
+            "wrap",
+            "wrap-observe",
+            "wrap-observe-pure",
+            "wrap-around",
+            "wrap-mock",
+            "proofs",
+            "world",
+        ];
+        let manifest = json!({
+            "schema": 2,
+            "name": "acme/meta",
+            "version": "0.1.0",
+            "prelude": "none",
+            "modules": [{"path": "meta/plugin.cinch"}],
+            "meta_plugins": [{"module": "meta/plugin", "allow": all_caps}]
+        });
+        let grants = validate_manifest_meta_plugins(&manifest).unwrap();
+        assert_eq!(grants.len(), 1);
+        assert_eq!(grants[0].module, "meta/plugin");
+        assert_eq!(grants[0].allow.len(), 19);
+        let toml_text = crate::manifest::manifest_to_toml(&manifest).unwrap();
+        let parsed = crate::driver::Package::parse(&toml_text).unwrap();
+        assert_eq!(parsed.meta_plugins, grants);
+
+        for invalid in [
+            json!({"meta_plugins": "bad"}),
+            json!({"meta_plugins": [{"allow": ["diagnostics"]}]}),
+            json!({"meta_plugins": [{"module": "meta/plugin", "allow": []}]}),
+            json!({"meta_plugins": [{"module": "meta/plugin", "allow": ["unknown-cap"]}]}),
+            json!({"meta_plugins": [{"module": "Meta.Plugin", "allow": ["diagnostics"]}]}),
+        ] {
+            assert!(
+                validate_manifest_meta_plugins(&invalid).is_err(),
+                "invalid meta_plugins should fail: {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn capability_authorization_enforces_matrix_shorthands_deriving_and_artifacts() {
+        assert_eq!(
+            required_capability("compiler/Diagnostic", None),
+            Some(MetaCapability::Diagnostics)
+        );
+        assert_eq!(
+            required_capability("compiler/InstanceDecl", None),
+            Some(MetaCapability::Instances)
+        );
+        assert_eq!(
+            required_capability("compiler/WrapFn", Some("observe-pure")),
+            Some(MetaCapability::WrapObservePure)
+        );
+
+        // `decls` shorthand covers `types`, `instances`, `values`; `wrap` covers `wrap-*`
+        assert!(MetaCapability::Decls.satisfies(MetaCapability::Types));
+        assert!(MetaCapability::Decls.satisfies(MetaCapability::Instances));
+        assert!(MetaCapability::Decls.satisfies(MetaCapability::Values));
+        assert!(!MetaCapability::Decls.satisfies(MetaCapability::Artifacts));
+        assert!(MetaCapability::Wrap.satisfies(MetaCapability::WrapAround));
+
+        // Own package is granted by default (even with empty `grants`)
+        authorize_meta_write(&MetaWriteAuthContext {
+            rule_name: "local-rule",
+            rule_module: "app/gen",
+            target_table: "compiler/ValueDecl",
+            same_package: true,
+            is_root_package: true,
+            is_world_scope: false,
+            scoped_derive_authorized: false,
+            open_variant_owned_by_rule_pkg: false,
+            wrap_mode: None,
+            artifact_rel_path: None,
+            grants: &[],
+            local_use_meta: &[],
+            span: None,
+        })
+        .expect("own package should succeed by default");
+
+        // Dependency plugin without grant fails with E-META-CAPABILITY + TOML snippet
+        let err = authorize_meta_write(&MetaWriteAuthContext {
+            rule_name: "lint-n-plus-one",
+            rule_module: "lints/n-plus-one",
+            target_table: "compiler/Diagnostic",
+            same_package: false,
+            is_root_package: true,
+            is_world_scope: false,
+            scoped_derive_authorized: false,
+            open_variant_owned_by_rule_pkg: false,
+            wrap_mode: None,
+            artifact_rel_path: None,
+            grants: &[],
+            local_use_meta: &[],
+            span: None,
+        })
+        .expect_err("dependency without grant must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("E-META-CAPABILITY"));
+        assert!(msg.contains("[[meta_plugins]]"));
+        assert!(msg.contains("\"diagnostics\""));
+
+        // `deriving` implicit exemption permits InstanceDecl without manifest grant
+        authorize_meta_write(&MetaWriteAuthContext {
+            rule_name: "derive-to-json",
+            rule_module: "text/json/derive",
+            target_table: "compiler/InstanceDecl",
+            same_package: false,
+            is_root_package: true,
+            is_world_scope: false,
+            scoped_derive_authorized: true,
+            open_variant_owned_by_rule_pkg: false,
+            wrap_mode: None,
+            artifact_rel_path: None,
+            grants: &[],
+            local_use_meta: &[],
+            span: None,
+        })
+        .expect("scoped deriving exemption must allow InstanceDecl");
+
+        // `decls` shorthand authorizes `compiler/TypeDecl` for dependency plugin
+        let grants = vec![MetaPluginGrant {
+            module: "dep/gen".into(),
+            allow: vec![MetaCapability::Decls],
+        }];
+        authorize_meta_write(&MetaWriteAuthContext {
+            rule_name: "emit-types",
+            rule_module: "dep/gen",
+            target_table: "compiler/TypeDecl",
+            same_package: false,
+            is_root_package: true,
+            is_world_scope: false,
+            scoped_derive_authorized: false,
+            open_variant_owned_by_rule_pkg: false,
+            wrap_mode: None,
+            artifact_rel_path: None,
+            grants: &grants,
+            local_use_meta: &[],
+            span: None,
+        })
+        .expect("`decls` shorthand must satisfy `types`");
+
+        // Artifact path confinement
+        assert_eq!(
+            validate_artifact_rel_path("openapi.json").unwrap(),
+            std::path::PathBuf::from("openapi.json")
+        );
+        for bad in ["../escape.json", "/etc/passwd", "a/./b", "a\\b", ""] {
+            assert!(
+                validate_artifact_rel_path(bad).is_err(),
+                "bad artifact path `{bad}` must fail"
+            );
+        }
+
+        // Symlink confinement inside `build/artifacts/`
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let ok_target = write_confined_artifact(tmp.path(), "gen/ok.txt", b"hello").unwrap();
+        assert_eq!(ok_target, tmp.path().join("build/artifacts/gen/ok.txt"));
+        assert_eq!(std::fs::read_to_string(&ok_target).unwrap(), "hello");
+        #[cfg(unix)]
+        {
+            let sym_parent = tmp.path().join("build/artifacts/symdir");
+            std::fs::create_dir_all(&sym_parent).unwrap();
+            std::os::unix::fs::symlink(outside.path(), sym_parent.join("escape")).unwrap();
+            let err = write_confined_artifact(tmp.path(), "symdir/escape/pwned.txt", b"bad")
+                .expect_err("symlink parent must be rejected");
+            assert!(err.to_string().contains("E-META-ARTIFACT-PATH"), "{err}");
+            assert!(!outside.path().join("pwned.txt").exists());
+        }
+    }
+
+    #[test]
+    fn dependencies_table_shorthand_installs_registry_path_and_git_deps() {
+        let registry = start_registry(registry_routes(&[registry_fixture(
+            package_manifest("reg/util", "1.2.0", "util", json!([])),
+            &[(
+                "util.cinch",
+                crate::cinch_corpus::source("src_pkg", "dependencies_table_shorthand_installs_registry_path_and_git_deps"),
+            )],
+        )]));
+        let root = temp_dir("cinch-pkg-toml-shorthand");
+        let cache = root.path().join("cache");
+        GIT_CACHE_OVERRIDE.with(|cell| *cell.borrow_mut() = Some(cache));
+
+        let local = root.path().join("libs/local");
+        write_package(
+            &local,
+            package_manifest("acme/local", "0.1.0", "local", json!([])),
+            &[(
+                "local.cinch",
+                crate::cinch_corpus::source("src_pkg", "dependencies_table_shorthand_installs_registry_path_and_git_deps_2"),
+            )],
+        );
+
+        let repo = root.path().join("remote");
+        write_package(
+            &repo,
+            package_manifest("acme/gitlib", "0.3.0", "gitlib", json!([])),
+            &[(
+                "gitlib.cinch",
+                crate::cinch_corpus::source("src_pkg", "dependencies_table_shorthand_installs_registry_path_and_git_deps_3"),
+            )],
+        );
+        run_git(&repo, &["init", "--quiet"]);
+        run_git(&repo, &["config", "user.email", "test@example.com"]);
+        run_git(&repo, &["config", "user.name", "Cinch Test"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "--quiet", "-m", "release"]);
+        let rev = run_git(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+        let project = root.path().join("app");
+        std::fs::create_dir_all(&project).unwrap();
+        let repo_url = repo.to_str().expect("repo path");
+        std::fs::write(
+            project.join("package.toml"),
+            format!(
+                r#"
+schema = 2
+name = "acme/app"
+version = "0.1.0"
+
+[[modules]]
+name = "app"
+path = "app.cinch"
+[dependencies]
+"reg/util" = "^1.0"
+"acme/local" = {{ path = "../libs/local" }}
+"acme/gitlib" = {{ git = "{repo_url}", rev = "{rev}" }}
+"#
+            ),
+        )
+        .unwrap();
+
+        let installed = install_project(&project, &registry, false).expect("install shorthand deps");
+        assert_eq!(installed.len(), 3);
+        assert!(project
+            .join("vendor/reg/util/1.2.0/package.toml")
+            .is_file());
+        assert!(project
+            .join("vendor/acme/local/0.1.0/package.toml")
+            .is_file());
+        assert!(project
+            .join("vendor/acme/gitlib/0.3.0/package.toml")
+            .is_file());
+        assert_eq!(verify(&project).expect("verify shorthand install").packages, 3);
+        GIT_CACHE_OVERRIDE.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    #[test]
+    fn packages_toml_workspace_install_and_info() {
+        let root = temp_dir("cinch-pkg-workspace");
+        let ws = root.path().join("ws");
+        let ext = root.path().join("ext/shared");
+        write_package(
+            &ext,
+            package_manifest("acme/shared", "0.1.0", "shared", json!([])),
+            &[(
+                "shared.cinch",
+                crate::cinch_corpus::source("src_pkg", "packages_toml_workspace_install_and_info"),
+            )],
+        );
+
+        let pkg_a = ws.join("packages/a");
+        let pkg_b = ws.join("packages/b");
+        std::fs::create_dir_all(&pkg_a).unwrap();
+        std::fs::create_dir_all(&pkg_b).unwrap();
+        std::fs::write(
+            ws.join("packages.toml"),
+            r#"
+[workspace]
+members = ["packages/*"]
+
+[workspace.dependencies]
+"acme/shared" = { path = "../ext/shared" }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_b.join("package.toml"),
+            r#"
+schema = 2
+name = "acme/b"
+version = "0.2.0"
+
+[[modules]]
+name = "b"
+path = "b.cinch"
+
+[dependencies]
+"acme/shared" = { workspace = true }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_b.join("b.cinch"),
+            crate::cinch_corpus::source("src_pkg", "packages_toml_workspace_install_and_info_2"),
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_a.join("package.toml"),
+            r#"
+schema = 2
+name = "acme/a"
+version = "0.1.0"
+
+[[modules]]
+name = "a"
+path = "a.cinch"
+
+[dependencies]
+"acme/b" = "^0.2"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_a.join("a.cinch"),
+            crate::cinch_corpus::source("src_pkg", "packages_toml_workspace_install_and_info_3"),
+        )
+        .unwrap();
+
+        let installed =
+            install_project(&ws, "http://127.0.0.1:9", false).expect("install workspace");
+        assert_eq!(installed.len(), 2);
+        assert_eq!(verify(&ws).expect("verify workspace lock").packages, 2);
+
+        assert!(installed.iter().any(|p| p.name == "acme/b" && p.version == "0.2.0"));
+        assert!(installed.iter().any(|p| p.name == "acme/shared"));
+    }
+
+    #[test]
+    fn package_id_is_stable_across_toml_formatting_variations() {
+        let form_a = r#"
+schema = 2
+name = "acme/stable"
+version = "0.1.0"
+
+[[modules]]
+name = "core"
+path = "core.cinch"
+
+[dependencies]
+"z/dep" = "^1.0"
+"a/local" = { path = "../local" }
+"#;
+        let form_b = r#"
+version = "0.1.0"
+name = "acme/stable"
+schema = 2
+modules = [{ path = "core.cinch", name = "core" }]
+
+[[dependencies]]
+path = "../local"
+source = "path"
+name = "a/local"
+
+[[dependencies]]
+version = "^1.0"
+name = "z/dep"
+"#;
+        let manifest_a = crate::manifest::parse_manifest_json(form_a).unwrap();
+        let manifest_b = crate::manifest::parse_manifest_json(form_b).unwrap();
+        let mut files = BTreeMap::new();
+        files.insert("core.cinch".to_string(), crate::cinch_corpus::source("src_pkg", "package_id_core_source").as_bytes().to_vec());
+        let id_a = package_identity(&manifest_a, &files).unwrap();
+        let id_b = package_identity(&manifest_b, &files).unwrap();
+        assert_eq!(id_a, id_b);
+
+        // Round-tripping through `manifest_to_toml` also preserves identity.
+        let emitted = crate::manifest::manifest_to_toml(&manifest_a).unwrap();
+        let reparsed = crate::manifest::parse_manifest_json(&emitted).unwrap();
+        assert_eq!(package_identity(&reparsed, &files).unwrap(), id_a);
     }
 }

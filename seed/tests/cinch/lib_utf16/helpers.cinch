@@ -1,0 +1,55 @@
+import text/utf16 as utf16
+import data/list as list
+import data/bytes as bytes
+import data/string as string
+import data/nat as nat
+import text/utf16 (OddUtf16ByteCount, decode-bytes)
+import text/binary (ByteOrder, LittleEndian, BigEndian, u16)
+import text/hex as hex
+import data/machine hiding (BigEndian, LittleEndian)
+
+-- | Compare lists without relying on a machine-word Eq dictionary.
+equal: list/List U16 -> list/List U16 -> Bool
+equal a b = case (a,b) of
+  (list/Nil,list/Nil) -> True
+  (list/Cons x xs, list/Cons y ys) -> eq-u16 x y && equal xs ys
+  other -> False
+-- | Join two independent byte buffers.
+join: Bytes -> Bytes -> Bytes
+join a b = let n = bytes/len a in let out = bytes/new (n + bytes/len b) in
+  let first = copy-range out a 0 0 n in
+  let second = copy-range out b n 0 (bytes/len b) in out
+-- | Assemble the reference units using the separately tested integer wire codec.
+wire: ByteOrder -> list/List U16 -> Bytes
+wire order values = case values of
+  list/Nil -> bytes/new 0
+  list/Cons value rest -> join (u16 order value) (wire order rest)
+-- | Observe decoded output as hex, reserving a sentinel for unexpected failures.
+decode-hex: ByteOrder -> Bytes -> String
+decode-hex order input = case decode-bytes order input of
+  Err error -> "failure"
+  Ok text -> hex/encode (to-bytes text)
+-- | Round-trip valid text through the explicit-order byte codec.
+roundtrip: ByteOrder -> String -> Bool
+roundtrip order text = case decode-bytes order (utf16/encode-bytes order text) of
+  Err error -> False
+  Ok decoded -> decoded == text
+-- | Cover both sides of four-byte/eight-byte SWAR boundaries and embedded NUL.
+ascii-lengths: Nat -> Bool
+ascii-lengths n = if n > 33 then True else
+  let text = string/concat (repeat n "a") "\u{0}z" in
+  roundtrip LittleEndian text && roundtrip BigEndian text &&
+  bytes/len (utf16/encode-bytes LittleEndian text) == (n + 2) * 2 && ascii-lengths (n + 1)
+-- | Exhaust every single code unit, including every unpaired surrogate.
+all-units: Nat -> Bool
+all-units n = if n > 65535 then True else
+  let unit = wrapping-i64-to-u16 (nat/to-i64 n) in
+  case utf16/decode [unit] of
+    list/Cons c list/Nil -> code c == (if 55296 <= n && n < 57344 then 65533 else n) && all-units (n + 1)
+    other -> False
+-- | Odd inputs fail before decoding, with the exact final-byte offset.
+odd-lengths: Nat -> Bool
+odd-lengths n = if n > 35 then True else
+  case decode-bytes LittleEndian (bytes/new n) of
+    Err (OddUtf16ByteCount offset) -> offset + 1 == n && odd-lengths (n + 2)
+    other -> False

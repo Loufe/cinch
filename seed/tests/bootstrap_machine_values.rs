@@ -3,8 +3,8 @@ mod common;
 #[test]
 fn type_and_core_recheck_machine_ranges_and_actual_typed_scope() {
     let dir = common::project("machine_value_kernel", &[
-        ("Cinch.Type.cinch", include_str!("../../compiler/Cinch.Type.cinch")),
-        ("Cinch.Core.cinch", include_str!("../../compiler/Cinch.Core.cinch")),
+        ("cinch/type.cinch", include_str!("../../compiler/cinch/type.cinch")),
+        ("cinch/core.cinch", include_str!("../../compiler/cinch/core.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.MachineValues.cinch")),
     ]);
     let exe = common::build_executable(&dir, "Main.cinch", "machine-values").expect("build real machine-value Type/Core checker");
@@ -18,12 +18,12 @@ fn type_and_core_recheck_machine_ranges_and_actual_typed_scope() {
 #[test]
 fn source_machine_literals_and_refinements_keep_range_and_carrier() {
     let dir = common::project("machine_value_source", &[
-        ("Cinch.Check.cinch", include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.Resolve.cinch", include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
+        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/resolve.cinch", include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.SourceRefinements.cinch")),
     ]);
     let exe = common::build_refinement_checker(&dir, "machine-source").expect("build actual Cinch machine-value source checker");
@@ -38,29 +38,29 @@ fn source_machine_literals_and_refinements_keep_range_and_carrier() {
         ("U64", "0", "18446744073709551615", "-1", "18446744073709551616"),
     ] {
         for (literal, status) in [(low, 0), (high, 0), (below, 4), (above, 4)] {
-            let source = format!("module Main where\n  value :: {carrier}\n  value = {literal}\n  main :: Int\n  main = 0\n");
+            let source = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_machine_values", "source_machine_literals_and_refinements_keep_range_and_carrier"), &[("_n_carrier", &(carrier).to_string()), ("_n_literal", &(literal).to_string())]);
             std::fs::write(dir.join("source.cinch"), &source).unwrap();
             let result = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
             assert_eq!(result.status.code(), Some(status), "{carrier} literal {literal}; project {}\n{}", dir.display(), common::read_output(&dir, "refinement-report.txt"));
         }
     }
     for (name, body, status) in [
-        ("machine literal refinement", "value :: refined (out >= 0) I64\n  value = 0", 0),
-        ("machine negative literal refinement", "value :: refined (out < 0) I8\n  value = -128", 0),
-        ("false literal refinement", "value :: refined (out > 0) I64\n  value = 0", 4),
-        ("project machine refinement", "keep :: refined (n >= 0) I64 -> I64\n  keep n = n", 0),
-        ("weaken machine refinement", "keep :: refined (n >= 1) I64 -> refined (out >= 0) I64\n  keep n = n", 0),
-        ("machine value needs refinement evidence", "bad :: I64 -> refined (out > 0) I64\n  bad n = n", 4),
-        ("unsigned carrier supplies nonnegative bound", "keep :: U8 -> refined (out >= 0) U8\n  keep n = n", 0),
-        ("signed carrier supplies upper bound", "keep :: I8 -> refined (out <= 127) I8\n  keep n = n", 0),
-        ("carrier bound cannot strengthen", "bad :: I8 -> refined (out > -128) I8\n  bad n = n", 4),
-        ("case keeps expected machine carrier", "choose :: Bool -> I64\n  choose b = case b of\n    True -> -1\n    False -> 1", 0),
-        ("case checks machine literal range", "bad :: Bool -> I8\n  bad b = case b of\n    True -> 128\n    False -> 0", 4),
-        ("bounded literal pattern", "choose :: I8 -> Nat\n  choose 127 = 1\n  choose _ = 0", 0),
-        ("out of range literal pattern", "bad :: I8 -> Nat\n  bad 128 = 1\n  bad _ = 0", 4),
-        ("machine arithmetic stays opaque", "bad :: (n :: I64) -> refined (out > n + 1) I64\n  bad n = n", 4),
+        ("machine literal refinement", "value: { out: I64 | out >= 0 }\n  value = 0", 0),
+        ("machine negative literal refinement", "value: { out: I8 | out < 0 }\n  value = -128", 0),
+        ("false literal refinement", "value: { out: I64 | out > 0 }\n  value = 0", 4),
+        ("project machine refinement", "keep: { n: I64 | n >= 0 } -> I64\n  keep n = n", 0),
+        ("weaken machine refinement", "keep: { n: I64 | n >= 1 } -> { out: I64 | out >= 0 }\n  keep n = n", 0),
+        ("machine value needs refinement evidence", common::cinch_corpus::source("bootstrap_machine_values", "source_machine_literals_and_refinements_keep_range_and_carrier_2"), 4),
+        ("unsigned carrier supplies nonnegative bound", common::cinch_corpus::source("bootstrap_machine_values", "source_machine_literals_and_refinements_keep_range_and_carrier_3"), 0),
+        ("signed carrier supplies upper bound", common::cinch_corpus::source("bootstrap_machine_values", "source_machine_literals_and_refinements_keep_range_and_carrier_4"), 0),
+        ("carrier bound cannot strengthen", common::cinch_corpus::source("bootstrap_machine_values", "source_machine_literals_and_refinements_keep_range_and_carrier_5"), 4),
+        ("case keeps expected machine carrier", common::cinch_corpus::source("bootstrap_machine_values", "source_machine_literals_and_refinements_keep_range_and_carrier_6"), 0),
+        ("case checks machine literal range", common::cinch_corpus::source("bootstrap_machine_values", "source_machine_literals_and_refinements_keep_range_and_carrier_7"), 4),
+        ("bounded literal pattern", common::cinch_corpus::source("bootstrap_machine_values", "source_machine_literals_and_refinements_keep_range_and_carrier_8"), 0),
+        ("out of range literal pattern", common::cinch_corpus::source("bootstrap_machine_values", "source_machine_literals_and_refinements_keep_range_and_carrier_9"), 4),
+        ("machine arithmetic stays opaque", common::cinch_corpus::source("bootstrap_machine_values", "source_machine_literals_and_refinements_keep_range_and_carrier_10"), 4),
     ] {
-        let source = format!("module Main where\n  {body}\n  main :: Int\n  main = 0\n");
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_machine_values", "source_machine_literals_and_refinements_keep_range_and_carrier_11"), &[("_n_body", &(body).to_string())]);
         std::fs::write(dir.join("source.cinch"), &source).unwrap();
         let result = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
         assert_eq!(result.status.code(), Some(status), "{name}; project {}\n{source}\n{}", dir.display(), common::read_output(&dir, "refinement-report.txt"));

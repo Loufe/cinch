@@ -64,7 +64,7 @@ struct Sig {
 /// already saw, and to one that never reaches reference counting (an
 /// inspection emit of a checked program).
 pub fn with_edges(program: &Program) -> std::borrow::Cow<'_, Program> {
-    if !program.fns.iter().any(mentions_wide) {
+    if program.wide_edges_inserted || !program_mentions_wide(program) {
         return std::borrow::Cow::Borrowed(program);
     }
     let mut p = program.clone();
@@ -76,7 +76,11 @@ pub fn with_edges(program: &Program) -> std::borrow::Cow<'_, Program> {
 /// constructor when an edge needs it. A program with no wide value is
 /// returned unchanged.
 pub fn insert_edges(program: &mut Program) {
-    if !program.fns.iter().any(mentions_wide) {
+    if program.wide_edges_inserted {
+        return;
+    }
+    program.wide_edges_inserted = true;
+    if !program_mentions_wide(program) {
         return;
     }
     let sigs = signatures(program);
@@ -99,9 +103,9 @@ pub fn insert_edges(program: &mut Program) {
         let mut cx = Cx { sigs: &sigs, wide: &mut wide, joins: HashMap::new(), next: &mut next, boxed: &mut boxed };
         f.body = cx.go(body, want);
     }
-    if boxed && !program.fns.iter().any(|f| f.id.0 == WIDE_BOX) {
+    if boxed && !program.fns.iter().any(|f| f.id.symbol() == WIDE_BOX) {
         program.fns.push(FnDef {
-            id: GlobalId(WIDE_BOX.into()),
+            id: GlobalId::from_interned(WIDE_BOX.into()),
             params: vec!["v".into()],
             body: Core::Unit,
             prim: None,
@@ -131,14 +135,29 @@ fn mentions_wide(f: &FnDef) -> bool {
     found
 }
 
+/// Whether any local or imported unit boundary or body mentions a wide class.
+fn program_mentions_wide(program: &Program) -> bool {
+    program.fns.iter().any(mentions_wide)
+        || program
+            .imported_units
+            .values()
+            .any(|u| u.result == Some(Class::Wide) || u.params.contains(&Class::Wide))
+}
+
 /// Every callee's boundary, by unit name: functions and constructors from
 /// their classes, primitives over wide scalars from their signatures.
 fn signatures(program: &Program) -> HashMap<String, Sig> {
     let mut out = HashMap::new();
+    for (name, u) in &program.imported_units {
+        out.insert(
+            name.clone(),
+            Sig { params: u.params.iter().map(|c| rep(*c)).collect(), ret: u.result.map_or(Rep::Word, rep) },
+        );
+    }
     for f in &program.fns {
         let params = if f.ctor.is_some() { &f.repr.fields } else { &f.repr.params };
         out.insert(
-            f.id.0.clone(),
+            f.id.to_string(),
             Sig { params: params.iter().map(|c| rep(*c)).collect(), ret: f.repr.result.map_or(Rep::Word, rep) },
         );
     }
@@ -151,7 +170,7 @@ fn signatures(program: &Program) -> HashMap<String, Sig> {
             crate::core::AbiClass::Scalar(s) if s.is_wide() => Rep::Wide,
             _ => Rep::Word,
         };
-        out.insert(name.clone(), Sig { params: plan.params.iter().map(r).collect(), ret: r(&plan.result) });
+        out.insert(name.clone().into(), Sig { params: plan.params.iter().map(r).collect(), ret: r(&plan.result) });
     }
     out
 }
@@ -166,6 +185,7 @@ fn prim_sig(op: PrimOp) -> Option<Sig> {
         crate::types::Ty::Prim(s) if s.is_wide() => Rep::Wide,
         crate::types::Ty::Param(_) if matches!(op,
             PrimOp::MVar { classes, .. } | PrimOp::RwLock { classes, .. } | PrimOp::Channel { classes, .. } | PrimOp::Slots { classes, .. }
+                | PrimOp::Managed { classes, .. }
                 | PrimOp::Array { classes, packed: None, .. }
                 if classes[0] == Class::Wide) => Rep::Wide,
         _ => Rep::Word,
@@ -175,6 +195,7 @@ fn prim_sig(op: PrimOp) -> Option<Sig> {
 
 /// The first local id no binder or use in `f` takes.
 fn next_local(f: &FnDef) -> u32 {
+    #[crate::grows_stack]
     fn walk(e: &Core, m: &mut u32) {
         let mut see = |l: LocalId| *m = (*m).max(l.0 as u32 + 1);
         match e {
@@ -225,12 +246,12 @@ impl Cx<'_> {
         match (have, want) {
             (Rep::Wide, Rep::Word) => {
                 *self.boxed = true;
-                Core::App(Box::new(Core::Ctor(GlobalId(WIDE_BOX.into()), Vec::new())), vec![e])
+                Core::App(Box::new(Core::Ctor(GlobalId::from_interned(WIDE_BOX.into()), Vec::new())), vec![e])
             }
             (Rep::Word, Rep::Wide) => {
                 let b = self.fresh();
                 let field = ProjField { class: Class::Wide, ..ProjField::slot(0, Class::Wide) };
-                Core::Let(b, Class::Obj, Box::new(e), Box::new(Core::Proj(Box::new(Core::Var(b)), field)))
+                Core::Let(b, Class::Obj, Box::new(e), Box::new(Core::Proj(Box::new(Core::Var(b)), Box::new(field))))
             }
             _ => e,
         }
@@ -239,7 +260,7 @@ impl Cx<'_> {
     /// The saturated boundary of a call head, if the head is a known unit.
     fn direct(&self, f: &Core, n: usize) -> Option<Sig> {
         let sig = match f {
-            Core::Global(id, _) | Core::Ctor(id, _) => self.sigs.get(&id.0).cloned()?,
+            Core::Global(id, _) | Core::Ctor(id, _) => self.sigs.get(id.as_str()).cloned()?,
             Core::Foreign(name) => self.sigs.get(name).cloned()?,
             Core::Prim(op) => match prim_sig(*op) {
                 Some(s) => s,
@@ -252,6 +273,7 @@ impl Cx<'_> {
     }
 
     /// Rewrite `e` for a consumer wanting `want`.
+    #[crate::grows_stack]
     fn go(&mut self, e: Core, want: Rep) -> Core {
         match e {
             Core::Var(x) => {
@@ -291,8 +313,8 @@ impl Cx<'_> {
             }
             Core::If(c, mut t, mut f) => {
                 let c = self.go(*c, Rep::Word);
-                t.body = Box::new(self.go(*t.body, want));
-                f.body = Box::new(self.go(*f.body, want));
+                t.0.body = Box::new(self.go(*t.0.body, want));
+                f.0.body = Box::new(self.go(*f.0.body, want));
                 Core::If(Box::new(c), t, f)
             }
             Core::Case { scrut, mut alts } => {
@@ -365,14 +387,14 @@ impl Cx<'_> {
                 let c = if c == Class::Wide { Class::Obj } else { c };
                 self.coerce(Core::DictProj(Box::new(d), i, site, c), Rep::Word, want)
             }
-            Core::ClosureIs { closure, fn_id, env_len } => {
+            Core::ClosureIs { closure, fn_id, env_len, check_env_len } => {
                 let closure = self.go(*closure, Rep::Word);
-                self.coerce(Core::ClosureIs { closure: Box::new(closure), fn_id, env_len }, Rep::Word, want)
+                self.coerce(Core::ClosureIs { closure: Box::new(closure), fn_id, env_len, check_env_len }, Rep::Word, want)
             }
-            Core::ClosureEnv { closure, index, class } => {
+            Core::ClosureEnv { closure, index, class, borrowed } => {
                 let closure = self.go(*closure, Rep::Word);
                 let class = if class == Class::Wide { Class::Obj } else { class };
-                self.coerce(Core::ClosureEnv { closure: Box::new(closure), index, class }, Rep::Word, want)
+                self.coerce(Core::ClosureEnv { closure: Box::new(closure), index, class, borrowed }, Rep::Word, want)
             }
             Core::Demand(d, c) => {
                 let d = self.go(*d, Rep::Word);
@@ -405,9 +427,10 @@ impl Cx<'_> {
                 let body = self.go(*body, want);
                 Core::Drop(x, c, Box::new(body))
             }
-            Core::Release { block, moved, rest, token, body } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, moved, rest, token, body } = *rel;
                 let body = self.go(*body, want);
-                Core::Release { block, moved, rest, token, body: Box::new(body) }
+                Core::Release(Box::new(crate::core::CoreRelease { block, moved, rest, token, body: Box::new(body) }))
             }
             // A quotation's body is reified, not emitted; code generation
             // refuses a wide value in one.
@@ -436,6 +459,7 @@ impl Cx<'_> {
     }
 
     /// What an expression produces, without rewriting it.
+    #[crate::grows_stack]
     fn produces(&self, e: &Core) -> Rep {
         match e {
             Core::Wide(_) => Rep::Wide,

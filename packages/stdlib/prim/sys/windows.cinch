@@ -1,0 +1,191 @@
+-- Prim.Sys.Windows: Windows UCRT/MSVCRT filesystem calls, in Cinch.
+--
+-- Binds the standard Windows C runtime file descriptor layer (`_open`,
+-- `_creat`, `_read`, `_write`, `_close`, `_lseeki64`, `rename`, `_mkdir`,
+-- `_unlink`, `_commit`, `_fstat64`, `_getpid`, `_errno`) via `foreign import ccall`.
+-- Opens in binary mode (`_O_BINARY = 0x8000`) so byte streams are never
+-- altered by CRLF translation.
+
+import algebra/arithmetic
+import data/bytes
+import data/machine
+import data/nat
+import data/result hiding (from)
+import data/string hiding (
+  compare, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, load-le64-at,
+  load-u128-at, sb-len, sb-new
+)
+
+export Error, NotFound, PermissionDenied, AlreadyExists
+export NotADirectory, IsADirectory, InvalidName, IoError
+export error-of, errno
+export cpath, open-read, create, read, write
+export close, lseek, seek-set, seek-end, o-rdonly
+export rename, mkdir, unlink, fsync, fstat-into
+export getpid
+
+data Error
+  | NotFound: Error
+  | PermissionDenied: Error
+  | AlreadyExists: Error
+  | NotADirectory: Error
+  | IsADirectory: Error
+  | InvalidName: Error
+  | IoError: Error
+
+foreign import ccall "_open" c-open: I64 -> I64 -> [IO] I64
+foreign import ccall "_creat" c-creat: I64 -> I64 -> [IO] I64
+foreign import ccall "_read" c-read: I64 -> I64 -> I64 -> [IO] I64
+foreign import ccall "_write" c-write: I64 -> I64 -> I64 -> [IO] I64
+foreign import ccall "_close" c-close: I64 -> [IO] I64
+foreign import ccall "_lseeki64" c-lseek: I64 -> I64 -> I64 -> [IO] I64
+foreign import ccall "rename" c-rename: I64 -> I64 -> [IO] I64
+foreign import ccall "_mkdir" c-mkdir: I64 -> [IO] I64
+foreign import ccall "_unlink" c-unlink: I64 -> [IO] I64
+foreign import ccall "_commit" c-commit: I64 -> [IO] I64
+foreign import ccall "_fstat64" c-fstat: I64 -> I64 -> [IO] I64
+foreign import ccall "_getpid" c-getpid: [IO] I64
+foreign import ccall "_errno" c-errno-slot: [IO] I64
+
+prim load-i32: I64 -> I32
+  unsafe llvm {
+    %p = inttoptr i64 %0 to ptr
+    %v = load i32, ptr %p, align 4
+    ret i32 %v
+  }
+
+-- `_O_RDONLY | _O_BINARY` (0x0000 | 0x8000).
+o-rdonly: I64
+o-rdonly = 32768
+
+seek-set: I64
+seek-set = 0
+
+seek-end: I64
+seek-end = 2
+
+-- `_S_IREAD | _S_IWRITE` (0x0100 | 0x0080 = 384).
+sys-create-mode: I64
+sys-create-mode = 384
+
+errno: [IO] I32
+errno = load-i32 (c-errno-slot)
+
+-- Windows UCRT uses the same POSIX errno codes for ENOENT(2), EACCES(13),
+-- EEXIST(17), ENOTDIR(20), EISDIR(21), EINVAL(22).
+error-of: I32 -> Error
+error-of e = case e == 2 of
+  True -> NotFound
+  False -> case e == 13 of
+    True -> PermissionDenied
+    False -> case e == 17 of
+      True -> AlreadyExists
+      False -> case e == 20 of
+        True -> NotADirectory
+        False -> case e == 21 of
+          True -> IsADirectory
+          False -> case e == 22 of
+            True -> InvalidName
+            False -> IoError
+
+cpath: String -> Bytes
+cpath s =
+  let src = to-bytes s in
+  let out = new (len src + 1) in
+  let copied = copy-range out src 0 0 (len src) in
+  case set out (len src) 0 of
+    _ -> out
+
+foreign import ccall "cinch.runtime.keepAlive" sys-keep-alive: forall a. a -> Unit
+
+sys-held: forall a. Bytes -> a -> a
+sys-held b x = case sys-keep-alive b of
+  _ -> x
+
+open-read: String -> [IO] Result Error I64
+open-read path = do
+  let b = cpath path
+  r <- sys-held b (c-open (bytes-data b) o-rdonly)
+  case 0 <= r of
+    True -> Ok r
+    False -> Err (error-of (errno))
+
+create: String -> [IO] Result Error I64
+create path = do
+  let b = cpath path
+  r <- sys-held b (c-creat (bytes-data b) sys-create-mode)
+  case 0 <= r of
+    True -> Ok r
+    False -> Err (error-of (errno))
+
+read: I64 -> Bytes -> I64 -> I64 -> [IO] Result Error I64
+read fd buf at count = do
+  let addr = wrapping-add-i64 (bytes-data buf) at
+  r <- sys-held buf (c-read fd addr count)
+  case 0 <= r of
+    True -> Ok r
+    False -> Err (error-of (errno))
+
+write: I64 -> Bytes -> I64 -> I64 -> [IO] Result Error I64
+write fd buf at count = do
+  let addr = wrapping-add-i64 (bytes-data buf) at
+  r <- sys-held buf (c-write fd addr count)
+  case 0 <= r of
+    True -> Ok r
+    False -> Err (error-of (errno))
+
+close: I64 -> [IO] Result Error Unit
+close fd = do
+  r <- c-close fd
+  case 0 <= r of
+    True -> Ok ()
+    False -> Err (error-of (errno))
+
+lseek: I64 -> I64 -> I64 -> [IO] Result Error I64
+lseek fd off whence = do
+  r <- c-lseek fd off whence
+  case 0 <= r of
+    True -> Ok r
+    False -> Err (error-of (errno))
+
+rename: String -> String -> [IO] Result Error Unit
+rename from dst = do
+  let f = cpath from
+  let t = cpath dst
+  r <- sys-held f (sys-held t (c-rename (bytes-data f) (bytes-data t)))
+  case 0 <= r of
+    True -> Ok ()
+    False -> Err (error-of (errno))
+
+mkdir: String -> I64 -> [IO] Result Error Unit
+mkdir path mode = do
+  let b = cpath path
+  r <- sys-held b (c-mkdir (bytes-data b))
+  case 0 <= r of
+    True -> Ok ()
+    False -> Err (error-of (errno))
+
+unlink: String -> [IO] Result Error Unit
+unlink path = do
+  let b = cpath path
+  r <- sys-held b (c-unlink (bytes-data b))
+  case 0 <= r of
+    True -> Ok ()
+    False -> Err (error-of (errno))
+
+fsync: I64 -> [IO] Result Error Unit
+fsync fd = do
+  r <- c-commit fd
+  case 0 <= r of
+    True -> Ok ()
+    False -> Err (error-of (errno))
+
+fstat-into: I64 -> Bytes -> [IO] Result Error Unit
+fstat-into fd buf = do
+  r <- sys-held buf (c-fstat fd (bytes-data buf))
+  case 0 <= r of
+    True -> Ok ()
+    False -> Err (error-of (errno))
+
+getpid: [IO] I64
+getpid = c-getpid

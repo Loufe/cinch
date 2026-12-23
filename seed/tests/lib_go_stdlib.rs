@@ -14,7 +14,7 @@ fn field<'a>(v: &'a Value, key: &str) -> &'a str {
 }
 
 fn bytes(hex: &str) -> String {
-    let mut literal = String::from("(bytes-from-list ");
+    let mut literal = String::from("(bytes/from-list ");
     for pair in hex.as_bytes().chunks_exact(2) {
         let value = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
         write!(literal, "(Cons {value} ").unwrap();
@@ -28,112 +28,58 @@ fn run(name: &str, checks: Vec<String>) {
     run_with_profile(name, checks, None);
 }
 
-const HEX_CHECKS: &str = r#"  hex-is :: String -> Bytes -> Bool
-  hex-is s expected = case hex-decode s of
-    Err _ -> False
-    Ok b -> bytes-equal b expected
-"#;
+fn hex_checks_src() -> &'static str {
+    common::cinch_corpus::source("lib_go_stdlib", "hex_checks")
+}
 
-const BASE32_CHECKS: &str = r#"  base32-is :: Base32Alphabet -> String -> Bytes -> Bool
-  base32-is alphabet s expected = case base32-decode alphabet s of
-    Err _ -> False
-    Ok b -> bytes-equal b expected
+fn base32_checks_src() -> &'static str {
+    common::cinch_corpus::source("lib_go_stdlib", "base32_checks")
+}
 
-  raw-is :: Base32Alphabet -> String -> Bytes -> Bool
-  raw-is alphabet s expected = case base32-raw-decode alphabet s of
-    Err _ -> False
-    Ok b -> bytes-equal b expected
-"#;
+fn fixed_width_checks_src() -> &'static str {
+    common::cinch_corpus::source("lib_go_stdlib", "fixed_width_checks")
+}
 
-const FIXED_WIDTH_CHECKS: &str = r#"  read16-is :: ByteOrder -> Bytes -> Nat -> U16 -> Bool
-  read16-is order b pos expected = case binary-read-u16 order b pos of
-    Err _ -> False
-    Ok x -> eq-u16 x expected
-
-  read32-is :: ByteOrder -> Bytes -> Nat -> U32 -> Bool
-  read32-is order b pos expected = case binary-read-u32 order b pos of
-    Err _ -> False
-    Ok x -> eq-u32 x expected
-
-  read64-is :: ByteOrder -> Bytes -> Nat -> U64 -> Bool
-  read64-is order b pos expected = case binary-read-u64 order b pos of
-    Err _ -> False
-    Ok x -> eq-u64 x expected
-
-  put-ok :: Bool
-  put-ok =
-    let b = bytes-new 6 in
-    case binary-put-u32 BigEndian b 1 0x12345678 of
-      Err _ -> False
-      Ok _ -> bytes-equal b (bytes-from-list (Cons 0 (Cons 18 (Cons 52 (Cons 86 (Cons 120 (Cons 0 Nil)))))))
-
-  put-atomic :: Bool
-  put-atomic =
-    let b = bytes-from-list (Cons 1 (Cons 2 (Cons 3 Nil))) in
-    case binary-put-u32 LittleEndian b 0 0xFFFFFFFF of
-      Err UnexpectedBinaryEnd -> bytes-equal b (bytes-from-list (Cons 1 (Cons 2 (Cons 3 Nil))))
-      _ -> False
-"#;
-
-const VARINT_CHECKS: &str = r#"  uvarint-is :: Bytes -> Nat -> U64 -> Nat -> Bool
-  uvarint-is b pos expected consumed = case binary-read-uvarint b pos of
-    Err _ -> False
-    Ok (x, n) -> eq-u64 x expected && n == consumed
-
-  varint-is :: Bytes -> I64 -> Nat -> Bool
-  varint-is b expected consumed = case binary-read-varint b 0 of
-    Err _ -> False
-    Ok (x, n) -> eq-i64 x expected && n == consumed
-"#;
+fn varint_checks_src() -> &'static str {
+    common::cinch_corpus::source("lib_go_stdlib", "varint_checks")
+}
 
 /// Build a consumer under a selected instruction profile and inspect its IR.
 fn run_with_profile(name: &str, checks: Vec<String>, profile: Option<cinch::core::TargetProfile>) {
     let dir = tempfile::tempdir().unwrap();
     for (module, source) in [
-        ("Binary", include_str!("../prelude/Text/Binary.cinch")),
-        ("Hex", include_str!("../prelude/Text/Hex.cinch")),
-        ("Base32", include_str!("../prelude/Text/Base32.cinch")),
-        ("Checksum", include_str!("../prelude/Text/Checksum.cinch")),
-        ("Adler32", include_str!("../prelude/Text/Adler32.cinch")),
-        ("Crc64", include_str!("../prelude/Text/Crc64.cinch")),
-        ("Fnv", include_str!("../prelude/Text/Fnv.cinch")),
+        ("Binary", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("Base32", include_str!("../../packages/stdlib/text/base32.cinch")),
+        ("Checksum", include_str!("../../packages/stdlib/text/checksum.cinch")),
+        ("Adler32", include_str!("../../packages/stdlib/text/adler32.cinch")),
+        ("Crc64", include_str!("../../packages/stdlib/text/crc64.cinch")),
+        ("Fnv", include_str!("../../packages/stdlib/text/fnv.cinch")),
     ] {
         std::fs::write(dir.path().join(format!("Text.{module}.cinch")), source).unwrap();
     }
     std::fs::write(
-        dir.path().join("Data.Bytes.Word.cinch"),
-        include_str!("../prelude/Data/Bytes/Word.cinch"),
+        dir.path().join("data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
     )
     .unwrap();
     let (module, helpers, expected) = match name {
-        "fixed-width" => ("Text.Binary", FIXED_WIDTH_CHECKS, "@llvm.bswap.i64"),
-        "varints" => ("Text.Binary", VARINT_CHECKS, "lshr i64"),
-        "hex" => ("Text.Hex", HEX_CHECKS, "shufflevector <16 x i8>"),
-        "base32" => ("Text.Base32", BASE32_CHECKS, "icmp ugt <16 x i8>"),
-        "base32-long-prefix-tails" => ("Text.Base32", BASE32_CHECKS, "icmp ult <16 x i8>"),
+        "fixed-width" => ("Text.Binary", fixed_width_checks_src(), "@llvm.bswap.i64"),
+        "varints" => ("Text.Binary", varint_checks_src(), "lshr i64"),
+        "hex" => ("Text.Hex", hex_checks_src(), "shufflevector <16 x i8>"),
+        "base32" => ("Text.Base32", base32_checks_src(), "icmp ugt <16 x i8>"),
+        "base32-long-prefix-tails" => ("Text.Base32", base32_checks_src(), "icmp ult <16 x i8>"),
         "checksums" | "checksums-portable" => ("Text.Checksum", "", "load i128"),
         "fnv" => ("Text.Fnv", "", "mul i64"),
         _ => panic!("unknown consumer {name}"),
     };
-    let mut source = format!("module Main where\n  import {module}\n");
-    source.push_str(r#"  import Data.Bool
-  import Data.Bytes
-  import Data.Char
-  import Data.List
-  import Data.Machine
-  import Data.Nat
-  import Data.Result
-  import Data.String
-
-  bytes-equal :: Bytes -> Bytes -> Bool
-  bytes-equal a b = eq-i64 (bytes-compare a b) 0
-
-"#);
+    let mut source = common::cinch_corpus::fill(&common::cinch_corpus::source("lib_go_stdlib", "run_with_profile_2"), &[("_n_module", &(module).to_string())]);
+    source.push_str(common::cinch_corpus::source("lib_go_stdlib", "run_with_profile"));
     source.push_str(helpers);
     // Bound the depth of each expression without creating two globals for every vector.
     const CHUNK: usize = 8;
     for (batch, group) in checks.chunks(CHUNK).enumerate() {
-        write!(source, "\n  step{batch} :: Int\n  step{batch} = ").unwrap();
+        write!(source, "\n  step{batch}: Int\n  step{batch} = ").unwrap();
         for (index, check) in group.iter().enumerate() {
             let failure = (batch * CHUNK + index) % 250 + 1;
             write!(source, "if not ({check}) then {failure} else ").unwrap();
@@ -141,7 +87,7 @@ fn run_with_profile(name: &str, checks: Vec<String>, profile: Option<cinch::core
         writeln!(source, "step{}", batch + 1).unwrap();
     }
     let end = checks.len().div_ceil(CHUNK);
-    writeln!(source, "\n  step{end} :: Int\n  step{end} = 0\n  main :: Int\n  main = step0").unwrap();
+    writeln!(source, "\n  step{end}: Int\n  step{end} = 0\n  main: Int\n  main = step0").unwrap();
     std::fs::write(dir.path().join("Main.cinch"), source).unwrap();
     let executable = dir.path().join("consumer");
     match profile {
@@ -227,20 +173,20 @@ fn new_library_declarations_have_canonical_documentation() {
     for (name, source) in [
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
-        ("Text.Binary", include_str!("../prelude/Text/Binary.cinch")),
-        ("Text.Hex", include_str!("../prelude/Text/Hex.cinch")),
-        ("Text.Base32", include_str!("../prelude/Text/Base32.cinch")),
+        ("Text.Binary", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("Text.Base32", include_str!("../../packages/stdlib/text/base32.cinch")),
         (
             "Text.Checksum",
-            include_str!("../prelude/Text/Checksum.cinch"),
+            include_str!("../../packages/stdlib/text/checksum.cinch"),
         ),
-        ("Text.Crc32", include_str!("../prelude/Text/Crc32.cinch")),
-        ("Effect.Crc32", include_str!("../prelude/Effect/Crc32.cinch")),
-        ("Text.Fnv", include_str!("../prelude/Text/Fnv.cinch")),
+        ("Text.Crc32", include_str!("../../packages/stdlib/text/crc32.cinch")),
+        ("Effect.Crc32", include_str!("../../packages/stdlib/effect/crc32.cinch")),
+        ("Text.Fnv", include_str!("../../packages/stdlib/text/fnv.cinch")),
     ] {
-        let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+        let parsed = common::stage3_cli::doc_extract(source, Some(name), name).unwrap();
         assert!(parsed.doc.is_some(), "{name}: missing module documentation");
         assert!(
             parsed.diagnostics.is_empty(),
@@ -249,7 +195,7 @@ fn new_library_declarations_have_canonical_documentation() {
         );
         assert!(parsed.orphans.is_empty(), "{name}: {:?}", parsed.orphans);
         let mut declarations = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
         for declaration in declarations {
             let doc = declaration
                 .doc
@@ -276,49 +222,16 @@ fn new_library_declarations_have_canonical_documentation() {
 /// without claiming execution on foreign hardware.
 #[test]
 fn inline_kernels_compile_for_portable_arm_crc_and_big_endian_targets() {
-    let source = [
-        include_str!("../prelude/Data/Bytes/Word.cinch"),
-        include_str!("../prelude/Text/Binary.cinch"),
-        include_str!("../prelude/Text/Adler32.cinch"),
-        include_str!("../prelude/Text/Crc64.cinch"),
-        include_str!("../prelude/Text/Checksum.cinch"),
-        include_str!("../prelude/Text/Hex.cinch"),
-        include_str!("../prelude/Text/Base32.cinch"),
-        include_str!("../prelude/Text/Fnv.cinch"),
-        r#"-- | Root public checksum, hex, base32 and FNV workers in portable foreign objects.
-module Main where
-  import Data.Bool
-  import Data.Bytes
-  import Data.Machine
-  import Data.String
-  import Text.Adler32 as Adler
-  import Text.Crc64 as Crc64
-  import Text.Checksum as Checksum
-  import Text.Hex
-  import Text.Base32
-  import Text.Fnv
-
-  -- | Exercise Adler-32, slicing-by-4 CRC-32, CRC-64 tables, SIMD hex/base32 and FNV-64.
-  main :: Int
-  main =
-    let input = bytes-new 32 in
-    let a = Adler.adler32-sum input in
-    let c-ieee = Checksum.crc32-sum input in
-    let c-cast = Checksum.crc32-with Checksum.crc32-castagnoli input in
-    let c-koop = Checksum.crc32-with Checksum.crc32-koopman input in
-    let c-custom = Checksum.crc32-with 0x12345678 input in
-    let t = Crc64.crc64-table Crc64.crc64-iso in
-    let c64 = Crc64.crc64-table-sum t input in
-    let c64-short = Crc64.crc64-sum Crc64.crc64-ecma input in
-    let h = hex-encode input in
-    let b32 = base32-encode Base32Standard input in
-    let f = fnv64 input in
-    let mix32 = bit-xor-u32 (bit-xor-u32 a c-ieee) (bit-xor-u32 (bit-xor-u32 c-cast c-koop) c-custom) in
-    let mix64 = bit-xor-u64 (bit-xor-u64 c64 c64-short) f in
-    if ne-u32 mix32 0 && ne-u64 mix64 0 && not (h == b32) then 0 else 1
-"#,
-    ]
-    .join("\n");
+    let modules = [
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("text/adler32.cinch", include_str!("../../packages/stdlib/text/adler32.cinch")),
+        ("text/crc64.cinch", include_str!("../../packages/stdlib/text/crc64.cinch")),
+        ("text/checksum.cinch", include_str!("../../packages/stdlib/text/checksum.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/base32.cinch", include_str!("../../packages/stdlib/text/base32.cinch")),
+        ("text/fnv.cinch", include_str!("../../packages/stdlib/text/fnv.cinch")),
+    ];
     let dir = tempfile::tempdir().unwrap();
     for (name, triple, arch, endian, crc) in [
         (
@@ -365,18 +278,9 @@ module Main where
         if crc {
             profile.features.push("ArmCrc32".into());
         }
-        let source_copy = source.clone();
-        let program = std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn(move || {
-                cinch::driver::check_sources_profile(&source_copy, "kernels.cinch", &profile)
-                    .map(|program| (profile, program))
-            })
-            .unwrap()
-            .join()
-            .unwrap()
+        let main = common::cinch_corpus::source("lib_go_stdlib", "inline_kernels_compile_for_portable_arm_crc_and_big_endian_targets");
+        let ir = common::project_ir("lib_go_stdlib", &modules, main, &profile)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let ir = cinch::codegen::emit_for(&program.0, &program.1).unwrap();
         assert!(
             !ir.contains("crc32q"),
             "{name}: x86 instruction leaked into foreign target"
@@ -455,10 +359,10 @@ fn fixed_width_binary_matches_go_and_validates_writes() {
         }
     }
     checks.extend([
-        "case binary-read-u64 BigEndian (bytes-new 7) 0 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
-        "case binary-read-u16 LittleEndian (bytes-new 2) 3 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
-        "case binary-put-u16 LittleEndian (bytes-new 2) 3 1 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
-        "case binary-put-u64 LittleEndian (bytes-new 8) 0 0xFFFFFFFFFFFFFFFF of\n    Err _ -> False\n    Ok _ -> True".into(),
+        "case binary/read-u64 BigEndian (bytes/new 7) 0 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
+        "case binary/read-u16 LittleEndian (bytes/new 2) 3 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
+        "case binary/put-u16 LittleEndian (bytes/new 2) 3 1 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False".into(),
+        "case binary/put-u64 LittleEndian (bytes/new 8) 0 0xFFFFFFFFFFFFFFFF of\n    Err _ -> False\n    Ok _ -> True".into(),
     ]);
     run("fixed-width", checks);
 }
@@ -471,7 +375,7 @@ fn varints_match_go_including_signed_extrema_and_malformed_input() {
         let x = field(v, "value");
         let encoded = field(v, "uvarint");
         checks.push(format!(
-            "bytes-equal (binary-uvarint {x}) {}",
+            "bytes-equal (binary/uvarint {x}) {}",
             bytes(encoded)
         ));
         checks.push(format!(
@@ -484,7 +388,7 @@ fn varints_match_go_including_signed_extrema_and_malformed_input() {
         let x = field(v, "value");
         let encoded = field(v, "varint");
         checks.push(format!(
-            "bytes-equal (binary-varint ({x})) {}",
+            "bytes-equal (binary/varint ({x})) {}",
             bytes(encoded)
         ));
         checks.push(format!(
@@ -495,7 +399,7 @@ fn varints_match_go_including_signed_extrema_and_malformed_input() {
     }
     for h in ["", "80", "808080808080808080"] {
         checks.push(format!(
-            "case binary-read-uvarint {} 0 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False",
+            "case binary/read-uvarint {} 0 of\n    Err UnexpectedBinaryEnd -> True\n    _ -> False",
             bytes(h)
         ));
     }
@@ -504,7 +408,7 @@ fn varints_match_go_including_signed_extrema_and_malformed_input() {
         "ffffffffffffffffff80",
         "8080808080808080808000",
     ] {
-        checks.push(format!("case binary-read-uvarint {} 0 of\n    Err BinaryVarintOverflow -> True\n    _ -> False", bytes(h)));
+        checks.push(format!("case binary/read-uvarint {} 0 of\n    Err binary/VarintOverflow -> True\n    _ -> False", bytes(h)));
     }
     checks.push(format!("uvarint-is {} 0 0 2", bytes("8000")));
     run("varints", checks);
@@ -516,22 +420,22 @@ fn hexadecimal_matches_go_and_names_invalid_bytes() {
     let mut checks = Vec::new();
     for v in data["buffers"].as_array().unwrap() {
         let h = field(v, "hex");
-        checks.push(format!("hex-encode {} == {h:?}", bytes(h)));
+        checks.push(format!("hex/encode {} == {h:?}", bytes(h)));
         checks.push(format!("hex-is {h:?} {}", bytes(h)));
         checks.push(format!("hex-is {:?} {}", h.to_uppercase(), bytes(h)));
     }
     checks.extend([
-        "hex-encoded-length 3 == 6 && hex-decoded-length 7 == 3".into(),
-        "case hex-decode \"0\" of\n    Err OddHexLength -> True\n    _ -> False".into(),
-        "case hex-decode \"00x\" of\n    Err (InvalidHexByte i v) -> i == 2 && v == 120\n    _ -> False".into(),
-        "case hex-decode \"00é\" of\n    Err (InvalidHexByte i v) -> i == 2 && v == 195\n    _ -> False".into(),
-        "case hex-decode \"0x\" of\n    Err (InvalidHexByte i v) -> i == 1 && v == 120\n    _ -> False".into(),
-        "case hex-decode \" 0\" of\n    Err (InvalidHexByte i _) -> i == 0\n    _ -> False".into(),
+        "hex/encoded-length 3 == 6 && hex/decoded-length 7 == 3".into(),
+        "case hex/decode \"0\" of\n    Err OddHexLength -> True\n    _ -> False".into(),
+        "case hex/decode \"00x\" of\n    Err (InvalidHexByte i v) -> i == 2 && v == 120\n    _ -> False".into(),
+        "case hex/decode \"00é\" of\n    Err (InvalidHexByte i v) -> i == 2 && v == 195\n    _ -> False".into(),
+        "case hex/decode \"0x\" of\n    Err (InvalidHexByte i v) -> i == 1 && v == 120\n    _ -> False".into(),
+        "case hex/decode \" 0\" of\n    Err (InvalidHexByte i _) -> i == 0\n    _ -> False".into(),
     ]);
     for lane in 0..8 {
         let mut encoded = "0000000000000000".to_owned();
         encoded.replace_range(8 + lane..9 + lane, "!");
-        checks.push(format!("case hex-decode {encoded:?} of\n    Err (InvalidHexByte i v) -> i == {} && v == 33\n    _ -> False", 8 + lane));
+        checks.push(format!("case hex/decode {encoded:?} of\n    Err (InvalidHexByte i v) -> i == {} && v == 33\n    _ -> False", 8 + lane));
     }
     run("hex", checks);
 }
@@ -542,31 +446,31 @@ fn base32_matches_go_rfc4648_both_alphabets_and_raw_forms() {
     let mut checks = Vec::new();
     for v in data["buffers"].as_array().unwrap() {
         let b = bytes(field(v, "hex"));
-        for (key, alphabet) in [("base32", "Base32Standard"), ("base32_hex", "Base32Hex")] {
+        for (key, alphabet) in [("base32", "Standard"), ("base32_hex", "Hex")] {
             let encoded = field(v, key);
             let raw = encoded.trim_end_matches('=');
-            checks.push(format!("base32-encode {alphabet} {b} == {encoded:?}"));
+            checks.push(format!("base32/encode {alphabet} {b} == {encoded:?}"));
             checks.push(format!("base32-is {alphabet} {encoded:?} {b}"));
-            checks.push(format!("base32-raw-encode {alphabet} {b} == {raw:?}"));
+            checks.push(format!("base32/raw-encode {alphabet} {b} == {raw:?}"));
             checks.push(format!("raw-is {alphabet} {raw:?} {b}"));
         }
     }
     checks.push(format!(
-        "base32-is Base32Standard \"MZ======\" {}",
+        "base32-is base32/Standard \"MZ======\" {}",
         bytes("66")
     ));
     checks.push(format!(
-        "base32-is Base32Standard \"MZ\\r\\nXW6===\\n\" {}",
+        "base32-is base32/Standard \"MZ\\r\\nXW6===\\n\" {}",
         bytes("666f6f")
     ));
     checks.push(format!(
-        "base32-is Base32Standard \"MZXW6YTB\\r\\nOI======\\n\" {}",
+        "base32-is base32/Standard \"MZXW6YTB\\r\\nOI======\\n\" {}",
         bytes("666f6f626172")
     ));
     for lane in 0..8 {
         let mut encoded = "MZXW6YTBMZXW6YTB".to_owned();
         encoded.replace_range(8 + lane..9 + lane, "!");
-        checks.push(format!("case base32-decode Base32Standard {encoded:?} of\n    Err (InvalidBase32Character c) -> char-code c == 33\n    _ -> False"));
+        checks.push(format!("case base32/decode base32/Standard {encoded:?} of\n    Err (InvalidBase32Character c) -> char/code c == 33\n    _ -> False"));
     }
     for s in [
         "M",
@@ -582,12 +486,12 @@ fn base32_matches_go_rfc4648_both_alphabets_and_raw_forms() {
         "M!======",
     ] {
         checks.push(format!(
-            "case base32-decode Base32Standard {s:?} of\n    Err _ -> True\n    Ok _ -> False"
+            "case base32/decode base32/Standard {s:?} of\n    Err _ -> True\n    Ok _ -> False"
         ));
     }
     for s in ["M", "MZX", "MZXW6Y", "MY======", "my", "M!"] {
         checks.push(format!(
-            "case base32-raw-decode Base32Standard {s:?} of\n    Err _ -> True\n    Ok _ -> False"
+            "case base32/raw-decode base32/Standard {s:?} of\n    Err _ -> True\n    Ok _ -> False"
         ));
     }
     run("base32", checks);
@@ -599,23 +503,23 @@ fn base32_matches_go_rfc4648_both_alphabets_and_raw_forms() {
 fn base32_scalar_tails_follow_long_simd_prefixes() {
     let mut checks = Vec::new();
     for (alphabet, quantum, tail) in [
-        ("Base32Standard", "MZXW6YTB", "MY"),
-        ("Base32Hex", "CPNMUOJ1", "CO"),
+        ("Standard", "MZXW6YTB", "MY"),
+        ("Hex", "CPNMUOJ1", "CO"),
     ] {
-        let prefix = format!("(string-repeat 256 {quantum:?})");
-        let expected = "(string-to-bytes (string-concat (string-repeat 256 \"fooba\") \"f\"))";
+        let prefix = format!("(string/repeat 256 {quantum:?})");
+        let expected = "(string/to-bytes (string/concat (string/repeat 256 \"fooba\") \"f\"))";
         for suffix in [format!("{tail}======"), format!("\r\n{tail}===\r\n===\n")] {
-            checks.push(format!("base32-is {alphabet} (string-concat {prefix} {suffix:?}) {expected}"));
+            checks.push(format!("base32-is {alphabet} (string/concat {prefix} {suffix:?}) {expected}"));
         }
-        checks.push(format!("raw-is {alphabet} (string-concat {prefix} {tail:?}) {expected}"));
+        checks.push(format!("raw-is {alphabet} (string/concat {prefix} {tail:?}) {expected}"));
         for scalar in ['é', '€', '🦀'] {
             for lane in 0..8 {
                 let suffix = format!("{}{}", &quantum[..lane], scalar);
-                checks.push(format!("case base32-decode {alphabet} (string-concat {prefix} {suffix:?}) of\n    Err (InvalidBase32Character c) -> char-code c == {}\n    _ -> False", scalar as u32));
+                checks.push(format!("case base32/decode {alphabet} (string/concat {prefix} {suffix:?}) of\n    Err (InvalidBase32Character c) -> char/code c == {}\n    _ -> False", scalar as u32));
             }
         }
-        checks.push(format!("case base32-raw-decode {alphabet} (string-concat {prefix} \"M\") of\n    Err (InvalidBase32Length count) -> count == 2049\n    _ -> False"));
-        checks.push(format!("case base32-decode {alphabet} (string-concat {prefix} \"====\") of\n    Err InvalidBase32Padding -> True\n    _ -> False"));
+        checks.push(format!("case base32/raw-decode {alphabet} (string/concat {prefix} \"M\") of\n    Err (InvalidBase32Length count) -> count == 2049\n    _ -> False"));
+        checks.push(format!("case base32/decode {alphabet} (string/concat {prefix} \"====\") of\n    Err InvalidBase32Padding -> True\n    _ -> False"));
     }
     run("base32-long-prefix-tails", checks);
 }
@@ -626,7 +530,7 @@ fn checksums_match_go_and_update_over_every_split() {
     let mut checks = Vec::new();
     for v in data["buffers"].as_array().unwrap() {
         let b = bytes(field(v, "hex"));
-        checks.push(format!("eq-u32 (adler32-sum {b}) {}", field(v, "adler32")));
+        checks.push(format!("eq-u32 (adler32/sum {b}) {}", field(v, "adler32")));
         checks.push(format!("eq-u32 (crc32-sum {b}) {}", field(v, "crc32_ieee")));
         for poly in ["ieee", "castagnoli", "koopman"] {
             checks.push(format!(
@@ -636,7 +540,7 @@ fn checksums_match_go_and_update_over_every_split() {
         }
         for poly in ["iso", "ecma"] {
             checks.push(format!(
-                "eq-u64 (crc64-sum crc64-{poly} {b}) {}",
+                "eq-u64 (crc64/sum crc64-{poly} {b}) {}",
                 field(v, &format!("crc64_{poly}"))
             ));
         }
@@ -647,13 +551,13 @@ fn checksums_match_go_and_update_over_every_split() {
         let a = bytes(&h[..split * 2]);
         let b = bytes(&h[split * 2..]);
         checks.push(format!(
-            "eq-u32 (adler32-update (adler32-sum {a}) {b}) 152961502"
+            "eq-u32 (adler32/update (adler32/sum {a}) {b}) 152961502"
         ));
         for poly in ["ieee", "castagnoli", "koopman"] {
             checks.push(format!("eq-u32 (crc32-update crc32-{poly} (crc32-with crc32-{poly} {a}) {b}) (crc32-with crc32-{poly} {})", bytes(h)));
         }
         for poly in ["iso", "ecma"] {
-            checks.push(format!("eq-u64 (crc64-update crc64-{poly} (crc64-sum crc64-{poly} {a}) {b}) (crc64-sum crc64-{poly} {})", bytes(h)));
+            checks.push(format!("eq-u64 (crc64/update crc64-{poly} (crc64/sum crc64-{poly} {a}) {b}) (crc64/sum crc64-{poly} {})", bytes(h)));
         }
     }
     run("checksums", checks.clone());

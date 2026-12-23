@@ -304,10 +304,11 @@ fn parse_align(line: &str) -> Option<usize> {
     None
 }
 
+#[crate::grows_stack]
 fn prim_sig_is_pure(ty: &Type) -> bool {
     match ty {
-        Type::Fun { eff, res, .. } => eff.is_none() && prim_sig_is_pure(res),
-        Type::DepFun(_, _, _, eff, res, _) => eff.is_none() && prim_sig_is_pure(res),
+        Type::Fun { res, .. } => !matches!(res.as_ref(), Type::Comp(..)) && prim_sig_is_pure(res),
+        Type::DepFun(_, _, _, res, _) => !matches!(res.as_ref(), Type::Comp(..)) && prim_sig_is_pure(res),
         _ => true,
     }
 }
@@ -868,11 +869,12 @@ pub fn audit_source_contracts_for_word_bits(
     let parsed = crate::parser::parse_modules(&tokens, &base_fixities, &HashMap::new())
         .map_err(|e| format!("parse error: {e}"))?;
     let mut report = BoundaryAuditReport::default();
+    #[crate::grows_stack]
     fn visit(module: &str, decls: &[Decl], default_word_bits: u16, report: &mut BoundaryAuditReport) {
         for d in decls {
             match d {
                 Decl::Prim(p) => audit_prim_decl_for_word_bits(module, p, default_word_bits, report),
-                Decl::Attributed { inner, .. } | Decl::Conditional { inner, .. } => {
+                Decl::Attributed { inner, .. } => {
                     visit(module, std::slice::from_ref(inner.as_ref()), default_word_bits, report);
                 }
                 _ => {}
@@ -1157,11 +1159,71 @@ pub fn audit_cache_line_layouts(
     agg
 }
 
-/// Audit a `.cinchif` file (checking all `abi.layouts` entries whose `align >= 128` or whose
-/// name contains `Ring`/`Queue`/`Cursor`) or a standalone JSON array/object of `CacheLineStructLayout`.
+/// Audit a `CINCHPK1` `.cpk` package (checking all `abi.layouts` / `iface.layouts` entries
+/// whose `align >= 128` or whose name contains `Ring`/`Queue`/`Cursor`) or a standalone JSON
+/// array/object of `CacheLineStructLayout`.
 pub fn audit_cache_line_file(path: &Path, min_spacing: u64) -> Result<CacheLineAuditReport, String> {
-    let text = std::fs::read_to_string(path)
+    let raw = std::fs::read(path)
         .map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
+    if raw.starts_with(b"CINCHPK1") {
+        let (ifaces, abi) = crate::package_interfaces::read_interfaces_with_abi(path)
+            .map_err(|e| format!("failed to read CINCHPK1 `{}`: {e}", path.display()))?;
+        let mut selected = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for (iface, _) in ifaces {
+            for l in iface.layouts {
+                let lower = l.name.to_ascii_lowercase();
+                if l.align >= min_spacing
+                    || lower.contains("ring")
+                    || lower.contains("spsc")
+                    || lower.contains("mpsc")
+                    || lower.contains("mpmc")
+                {
+                    if seen.insert(l.name.clone()) {
+                        selected.push(CacheLineStructLayout {
+                            name: l.name,
+                            repr: l.repr,
+                            size: l.size,
+                            align: l.align,
+                            fields: l
+                                .fields
+                                .into_iter()
+                                .map(|f| CacheLineField {
+                                    name: f.name,
+                                    offset: f.offset,
+                                    size: f.size,
+                                    align: f.align,
+                                    is_atomic_cursor: false,
+                                })
+                                .collect(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(abi_val) = abi {
+            let serde_abi = crate::interface::iface_json_to_serde_json(&abi_val);
+            if let Some(arr) = serde_abi.get("layouts").and_then(|l| l.as_array()) {
+                for item in arr {
+                    let layout: CacheLineStructLayout = serde_json::from_value(item.clone())
+                        .map_err(|e| format!("malformed abi.layouts entry in `{}`: {e}", path.display()))?;
+                    let lower = layout.name.to_ascii_lowercase();
+                    if (layout.align >= min_spacing
+                        || lower.contains("ring")
+                        || lower.contains("spsc")
+                        || lower.contains("mpsc")
+                        || lower.contains("mpmc"))
+                        && seen.insert(layout.name.clone())
+                    {
+                        selected.push(layout);
+                    }
+                }
+            }
+        }
+        return Ok(audit_cache_line_layouts(&selected, min_spacing));
+    }
+    let text = String::from_utf8(raw)
+        .map_err(|e| format!("invalid UTF-8 in `{}`: {e}", path.display()))?;
     let val: serde_json::Value = serde_json::from_str(&text)
         .map_err(|e| format!("invalid JSON in `{}`: {e}", path.display()))?;
     let layouts: Vec<CacheLineStructLayout> = if let Some(arr) = val

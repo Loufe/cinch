@@ -1,0 +1,1045 @@
+-- cinch/interface: reading a compiled module interface as data.
+--
+-- A self-hosted compiler consumes its dependencies' `.cinchif` artifacts
+-- instead of re-parsing their sources (design/compiled-interface-metadata.md
+-- section 3, rule 1). This module is the reader: it takes an artifact's bytes
+-- and answers the questions a consumer must ask before it may rely on the
+-- artifact, so nothing about an interface has to be taken on trust.
+--
+-- WHAT IT ANSWERS
+--
+--   * the module name and the recorded interface schema version;
+--   * the recorded `source_hash`, and whether it is the FNV-1a 64 decimal of
+--     the module's own source bytes (the rule `interface::content_hash`
+--     applies when the driver writes the artifact);
+--   * the imported modules' names;
+--   * the exported values' names and their rendered scheme texts, whether
+--     those schemes are non-empty, and whether they are stable across two
+--     reads of the same bytes;
+--   * the recorded fixity rows (operator, associativity, precedence),
+--     rendered as `op assoc prec` so a consumer compares them as data;
+--   * the artifact's interface identity, recomputed from the artifact's own
+--     bytes by the rule the format states, so a consumer can tell a matching
+--     interface from a stale one.
+--
+-- THE IDENTITY RULE (reported, and the reason this module does text work)
+--
+-- `Iface::iface_hash` (seed/src/interface.rs) hashes the canonical
+-- serialization of a *clone* of the interface with `source_hash` and
+-- `compiler` emptied and `units` cleared: those fields are the input
+-- identity, the producing compiler and the instantiation representation, and
+-- none of them is part of the contract a dependent is invalidated by. The
+-- artifact on disk is `Iface::to_json`'s output, which is canonical JSON
+-- (`JsonValue::write_canonical`: keys in byte order, no insignificant
+-- whitespace, no trailing newline), so the contract is the artifact's bytes
+-- with exactly those three regions blanked. This module performs that
+-- substitution on the bytes (`blank-field-string`, `empty-array-field`) and
+-- runs FNV-1a 64 over the result, which is the whole rule. It is a text
+-- transformation and not a re-serialization on purpose: re-serializing would
+-- make this module a second implementation of the canonical printer, and the
+-- artifact's bytes are already canonical. The reader matches keys in the outer
+-- object and skips quoted values and nested containers, so a nested key with the same spelling stays in the hash.
+--
+-- THE SOURCE HASH IS NOT A SHA-256 (reported)
+--
+-- `source_hash` is `interface::content_hash`, i.e. FNV-1a 64 rendered as a
+-- decimal string, not a SHA-256. `iface-source-hash` therefore compares FNV
+-- against FNV and `fnv-source-hash` exposes that spelling. `sha256-hex` is
+-- provided as well, because the *package* identity in this design is a
+-- SHA-256 (`Text.Json.canonical-hash` over `canonical-bytes`), and a consumer
+-- that wants a cryptographic digest of an artifact has to take it there: the
+-- interface identity is a cache-invalidation hash, not a security boundary
+-- (interface.rs's own header says so).
+--
+-- WHAT IT DOES NOT MODEL (the honest boundary)
+--
+-- This reader interprets the fields the questions above name and nothing
+-- else. It reads but does not interpret: `params`, `abi.layouts` (sizes,
+-- alignments, offsets, discriminants), `assumptions`, `assertions`,
+-- `contracts`, `must_use`, `laws`, `upgrades`, `units`, and the `foreign`
+-- contract tables. It does not refuse them and it does not drop them: every
+-- one of them is inside the bytes the identity hash covers, so a change in
+-- one of them is still visible as a changed `iface_hash`, but a consumer that
+-- needs the ABI layout facts, the instance coherence tables or the
+-- assumption manifest must read that JSON itself. A scheme is reported as the
+-- text the artifact records, uninterpreted: nothing here checks that a scheme
+-- is well formed or that it means what the artifact claims.
+--
+-- Export discipline: this module exports only its reading surface, so the
+-- helpers it shares by name with another rung (`cinch/manifest` needs the
+-- same byte equality and array walking) stay private and a consumer that
+-- imports both rungs unqualified gets no ambiguity. See compiler/README.md
+-- for the ladder and the toolkit a project ships beside these artifacts.
+
+import cinch/document
+import data/bool
+import data/bytes
+import data/int
+import data/list
+import data/machine
+import data/nat hiding (
+  add, add-assoc, add-comm, add-zero-left, add-zero-right, checked-to-i64, cmp, div, from-i64, mul,
+  mul-assoc, mul-comm, mul-distrib, mul-one-left, mul-one-right, mul-zero-left, mul-zero-right, rem,
+  sub, to-i64
+)
+import data/nat as nat
+import data/option hiding (from-list, map)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import data/string as string
+import text/fnv (fnv64a, fnv64a-update)
+import text/json (digest-hex)
+import text/parse (Failed, Outcome, Parsed)
+import text/show (int-to-string, nat-to-string)
+
+export iface-schema-version
+export iface-parse, iface-module, iface-schema, iface-source-hash
+export iface-import-names, iface-value-names, iface-value-schemes, iface-fixity-rows
+export iface-hash, iface-contract, iface-report
+export iface-schema-supported, contract-document, iface-hash-document, iface-implementation-hash
+export iface-schemes-non-empty, iface-schemes-stable
+export iface-import-names-match, iface-value-names-match, iface-fixity-rows-match
+export fnv-source-hash, fnv-ordered-json, sha256-hex
+export fnv-byte, fnv-json-value, fnv-json-string, u64-decimal
+
+-- The interface schema this writer emits, and the newest contract rule this
+-- reader implements. They are different numbers on purpose.
+--
+-- `iface-schema-version` is what `cinch/export` stamps into a document. It
+-- stays 10 until the pinned library provider (`compiler/pins/
+-- library-provider.lock.json`) and the bootstrap tool's `validate_contract`
+-- move to 12 together; moving one without the other makes the ladder gate
+-- reject every document this compiler writes. That move is an integration
+-- (main) item, recorded in design/interface-checking.md section 3.1.
+--
+-- `iface-schema-contract` is the newest schema whose identity rule this
+-- module implements. The Rust seed writes 12 today
+-- (`interface::SCHEMA_VERSION`), so a consumer that reads a seed-written
+-- package must project the schema-12 contract even though this compiler does
+-- not yet write one. The two rules differ: schema 12 moved `provenance` out
+-- of the contract, moved the declaration table's bodies, `typed_templates`
+-- and `prim_evidence` to the implementation hash, dropped
+-- `family_layout.units`, and reduced `call_summary` to its digest. Applying
+-- the wrong rule gives a plausible-looking but wrong identity, so the schema
+-- is read from the document and never assumed.
+iface-schema-version: Nat
+iface-schema-version = 10
+
+iface-schema-contract: Nat
+iface-schema-contract = 12
+
+-- Whether this reader can recompute the identity of a document written at
+-- schema `n`.
+iface-schema-supported: Nat -> Bool
+iface-schema-supported n = nat/cmp n iface-schema-contract == 0 || nat/cmp n iface-schema-version == 0
+
+-- ----------------------------------------------------------------- bytes
+
+-- Do the `k` bytes at `hi` and `ni` agree? Used by the needle search,
+-- which only asks about ranges inside both buffers.
+bytes-equal-at: (hi + k <= len hay, ni + k <= len needle) => (hay: Bytes) -> (hi: Nat) -> (needle: Bytes) -> (ni: Nat) -> (k: Nat) -> Bool
+bytes-equal-at hay hi needle ni k =
+  if k == 0 then True
+  else if nat/cmp (get hay hi) (get needle ni) == 0 then bytes-equal-at hay (hi + 1) needle (ni + 1) (k - 1)
+  else False
+
+-- `hay` with the half-open range `[lo, hi)` replaced by `repl`: the prefix,
+-- the replacement and the suffix, copied into one fresh buffer. A range
+-- that is not inside `hay` (the callers never pass one) leaves it as is.
+bytes-splice: Bytes -> Nat -> Nat -> Bytes -> Bytes
+bytes-splice hay lo hi repl =
+  if lo <= hi && hi <= len hay then
+    let suffix = len hay - hi
+        out = new (suffix + lo + len repl)
+        u = copy-bytes-into out hay 0 0 lo
+        v = copy-bytes-into out repl lo 0 (len repl)
+        w = copy-bytes-into out hay (lo + len repl) hi suffix
+    in out
+  else hay
+
+-- Is this byte one of the JSON insignificant whitespace bytes?
+is-space-byte: Nat -> Bool
+is-space-byte n =
+  nat/cmp n 32 == 0 || nat/cmp n 10 == 0 || nat/cmp n 9 == 0 || nat/cmp n 13 == 0
+
+skip-spaces: Bytes -> Nat -> Nat
+skip-spaces b i =
+  if i < len b then
+    if is-space-byte (get b i) then skip-spaces b (i + 1)
+    else i
+  else i
+
+-- ------------------------------------------------- text surgery on bytes
+
+-- The index of the byte that closes the JSON string whose content starts at
+-- `i`, honoring the `\\` escape. The caller guarantees `i` is inside the
+-- buffer (`Iface::to_json` never emits an unterminated string); an
+-- escape that runs off the end stops at an index past it, which
+-- `bytes-splice` refuses as a range outside the buffer.
+string-stop: Bytes -> Nat -> Nat
+string-stop b i =
+  if i < len b then
+    if nat/cmp (get b i) 92 == 0 then string-stop b (i + 2)
+    else if nat/cmp (get b i) 34 == 0 then i
+    else string-stop b (i + 1)
+  else i
+
+-- The index of the `]` closing the array that the `[` at `open` opens, with
+-- brackets inside strings skipped, so a string containing `[` or `]` cannot
+-- end the scan early.
+array-stop: Bytes -> Nat -> Nat
+array-stop b open = brackets-scan b (open + 1) 1 0
+
+-- The scan runs inside `depth` open brackets, at least one (the
+-- array's own): the close at depth one ends it, so a deeper close has
+-- a level to drop.
+#[decreases(len b - i)]
+brackets-scan: (1 <= depth) => Bytes -> Nat -> (depth: Nat) -> Nat -> Nat
+brackets-scan b i depth in-str =
+  if i < len b then
+    let byte = get b i in
+    if in-str == 1 && byte == 92 then brackets-scan b (i + 2) depth 1
+    else if byte == 34 then brackets-scan b (i + 1) depth (if in-str == 1 then 0 else 1)
+    else if in-str == 1 then brackets-scan b (i + 1) depth 1
+    else if byte == 91 then brackets-scan b (i + 1) (depth + 1) 0
+    else if byte == 93 then
+      if depth == 1 then i else brackets-scan b (i + 1) (depth - 1) 0
+    else brackets-scan b (i + 1) depth 0
+  else i
+
+-- A top-level key's needle: the canonical printer writes a key as `"key":`
+-- with no whitespace at all, keys in byte order (interface.rs's `to_json`
+-- goes through `JsonValue::write_canonical`). It is a substring search and
+-- not a line search because the canonical form has no lines.
+key-needle: String -> String
+key-needle k = string/concat "\"" (string/concat k "\":")
+
+key-at: Bytes -> Bytes -> Nat -> Bool
+key-at hay needle at = at + len needle <= len hay
+  && bytes-equal-at hay at needle 0 (len needle)
+
+-- The compiler field precedes the exports. Only compare a needle at an
+-- outer string, skipping nested contracts and escaped quotes in values.
+#[decreases(len hay - i)]
+forward-key: Bytes -> Bytes -> Nat -> Nat -> Option Nat
+forward-key hay needle i depth = if i < len hay then
+  let byte = get hay i in
+  if byte == 34 then if depth == 1 && key-at hay needle i then Some i
+    else
+      let next = string-stop hay (i + 1) + 1 in
+      if i < next then forward-key hay needle next depth else None
+  else if byte == 123 || byte == 91 then forward-key hay needle (i + 1) (depth + 1)
+  else if byte == 125 || byte == 93 then if depth > 0 then forward-key hay needle (i + 1) (depth - 1) else None
+  else forward-key hay needle (i + 1) depth
+  else None
+
+-- A quote is escaped exactly when an odd run of backslashes precedes it.
+#[decreases(i)]
+quote-escaped: Bytes -> Nat -> Bool -> Bool
+quote-escaped hay i odd = if i > 0 && i <= len hay then
+  if get hay (i - 1) == 92 then quote-escaped hay (i - 1) (not odd) else odd
+  else odd
+
+#[decreases(end)]
+string-open: Bytes -> Nat -> Nat
+string-open hay end = if end > 0 && end <= len hay then
+  let i = end - 1 in
+  if get hay i == 34 && not (quote-escaped hay i False) then i else string-open hay i
+  else 0
+
+-- source_hash and units follow the exports in canonical files. Start at
+-- the end so a small suffix does not require scanning the export table.
+#[decreases(end)]
+backward-key: Bytes -> Bytes -> Nat -> Nat -> Option Nat
+backward-key hay needle end depth = if end > 0 && end <= len hay then
+  let i = end - 1 in let byte = get hay i in
+  if byte == 34 then let open = string-open hay i in
+    if depth == 1 && key-at hay needle open then Some open
+    else if open < end then backward-key hay needle open depth else None
+  else if byte == 125 || byte == 93 then backward-key hay needle i (depth + 1)
+  else if byte == 123 || byte == 91 then if depth > 0 then backward-key hay needle i (depth - 1) else None
+  else backward-key hay needle i depth
+  else None
+
+value-start: Bytes -> String -> Option Nat
+value-start hay key =
+  let needle = to-bytes (key-needle key) in
+  let position = if key == "compiler" then forward-key hay needle 0 0
+        else backward-key hay needle (len hay) 0 in
+  case position of
+    None -> None
+    Some p -> let at = skip-spaces hay (p + len needle) in
+      if at < len hay then Some at else None
+
+-- `hay` with the string value of top-level key `key` blanked: the bytes
+-- between the value's quotes are removed, so `"source_hash":"123"` becomes
+-- `"source_hash":""`, which is the text the identity rule hashes.
+blank-field-string: Bytes -> String -> Bytes
+blank-field-string hay key = case value-start hay key of
+  None -> hay
+  Some open ->
+    if open < len hay && nat/cmp (get hay open) 34 == 0 then
+      let close = string-stop hay (open + 1) in
+      if close == open + 1 then hay else bytes-splice hay (open + 1) close (new 0)
+    else hay
+
+-- `hay` with the value of top-level key `key` replaced by `[]`, whatever its
+-- length: the identity rule clears the `units` table, and an artifact that
+-- records instantiation units has a non-empty array there.
+empty-array-field: Bytes -> String -> Bytes
+empty-array-field hay key = case value-start hay key of
+  None -> hay
+  Some open ->
+    if open < len hay && nat/cmp (get hay open) 91 == 0 then
+      let close = array-stop hay open in
+      if nat/cmp close (len hay) < 0 then
+        if close == open + 1 then hay else bytes-splice hay open (close + 1) (to-bytes "[]")
+      else hay
+    else hay
+
+-- -------------------------------------------------------------------- fnv
+
+-- Interface hashes use the full unsigned decimal representation.
+u64-decimal: U64 -> String
+u64-decimal h = from-u64 h
+
+-- The FNV-1a 64 spelling the interface's `source_hash` must carry for these
+-- source bytes (`interface::content_hash`).
+fnv-source-hash: Bytes -> String
+fnv-source-hash src = u64-decimal (hash-source-blocks src 0 0xCBF29CE484222325)
+
+-- Object files and source slabs can be tens of MiB. Load eight bytes at
+-- once, in wire order, keeping the FNV dependency chain in registers.
+#[decreases(len src - i)]
+hash-source-blocks: Bytes -> Nat -> U64 -> U64
+hash-source-blocks src i h =
+  if i + 8 <= len src then
+    let word = load-le64 src i
+        a = fnv-byte h (bit-and-u64 word 255)
+        b = fnv-byte a (bit-and-u64 (wrapping-shr-u64 word 8) 255)
+        c = fnv-byte b (bit-and-u64 (wrapping-shr-u64 word 16) 255)
+        d = fnv-byte c (bit-and-u64 (wrapping-shr-u64 word 24) 255)
+        e = fnv-byte d (bit-and-u64 (wrapping-shr-u64 word 32) 255)
+        f = fnv-byte e (bit-and-u64 (wrapping-shr-u64 word 40) 255)
+        g = fnv-byte f (bit-and-u64 (wrapping-shr-u64 word 48) 255)
+    in hash-source-blocks src (i + 8) (fnv-byte g (wrapping-shr-u64 word 56))
+  else if i < len src then hash-source-blocks src (i + 1) (fnv-byte h (u8-to-u64 (get-u8 src i)))
+  else h
+
+-- Hash the same byte stream as ordered-json-bytes without assembling the
+-- complete document. The package decoder checks object key order.
+fnv-ordered-json: Json -> String
+fnv-ordered-json value = u64-decimal (fnv-json-value 0xCBF29CE484222325 value)
+
+fnv-byte: U64 -> U64 -> U64
+fnv-byte hash byte = wrapping-mul-u64 (bit-xor-u64 hash byte) 0x00000100000001B3
+
+fnv-json-value: U64 -> Json -> U64
+fnv-json-value hash value = case value of
+  JNull -> fnv-byte (fnv-byte (fnv-byte (fnv-byte hash 110) 117) 108) 108
+  JBool yes -> if yes
+    then fnv-byte (fnv-byte (fnv-byte (fnv-byte hash 116) 114) 117) 101
+    else fnv-byte (fnv-byte (fnv-byte (fnv-byte (fnv-byte hash 102) 97) 108) 115) 101
+  JNum number -> fnv64a-update hash (to-bytes (int-to-string number))
+  JFloat number -> fnv64a-update hash (ordered-json-bytes value)
+  JStr text -> fnv-json-string hash text
+  JArr first rest -> fnv-json-array (fnv-json-value (fnv-byte hash 91) first) rest
+  JArrEnd -> fnv-byte (fnv-byte hash 91) 93
+  JObj key entry rest ->
+    let field = fnv-json-value (fnv-byte (fnv-json-string (fnv-byte hash 123) key) 58) entry in
+    fnv-json-fields field rest
+  JObjEnd -> fnv-byte (fnv-byte hash 123) 125
+  JTerm _ -> fnv64a-update hash (ordered-json-bytes value)
+
+fnv-json-array: U64 -> Json -> U64
+fnv-json-array hash rest = case rest of
+  JArr value tail -> fnv-json-array (fnv-json-value (fnv-byte hash 44) value) tail
+  JArrEnd -> fnv-byte hash 93
+  other -> fnv-byte (fnv-json-value (fnv-byte hash 44) other) 93
+
+fnv-json-fields: U64 -> Json -> U64
+fnv-json-fields hash object = case object of
+  JObj key value rest ->
+    let field = fnv-json-value (fnv-byte (fnv-json-string (fnv-byte hash 44) key) 58) value in
+    fnv-json-fields field rest
+  JObjEnd -> fnv-byte hash 125
+  other ->
+    let prefix = fnv-byte (fnv-byte (fnv-byte (fnv-byte hash 44) 34) 34) 58 in
+    fnv-byte (fnv-json-value prefix other) 125
+
+fnv-json-string: U64 -> String -> U64
+fnv-json-string hash text =
+  let raw = to-bytes text
+      unescaped = hold-json-scan raw (json-string-unescaped (bytes-data raw) raw 0)
+  in if unescaped then fnv-byte (fnv64a-update (fnv-byte hash 34) raw) 34
+  else fnv64a-update hash (ordered-json-bytes (JStr text))
+
+hold-json-scan: Bytes -> Bool -> Bool
+hold-json-scan raw result = case len raw of _ -> result
+
+json-string-unescaped: I64 -> (raw: Bytes) -> (at: Nat) -> Bool
+json-string-unescaped address raw at =
+  let length = len raw in
+  if at + 8 <= length then
+    json-word-unescaped address (nat/to-i64 at) && json-string-unescaped address raw (at + 8)
+  else if at < len raw then
+    let byte = get raw at in
+    byte >= 32 && byte /= 34 && byte /= 92 && json-string-unescaped address raw (at + 1)
+  else True
+
+-- The caller retains the backing Bytes and bounds the eight loads.
+-- The comparisons work bytewise in either target endianness.
+prim json-word-unescaped: I64 -> I64 -> Bool
+  unsafe llvm {
+    %base = inttoptr i64 %0 to ptr
+    %at = getelementptr i8, ptr %base, i64 %1
+    %bytes = load <8 x i8>, ptr %at, align 1
+    %control = icmp ult <8 x i8> %bytes, <i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32, i8 32>
+    %quote = icmp eq <8 x i8> %bytes, <i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34, i8 34>
+    %backslash = icmp eq <8 x i8> %bytes, <i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92, i8 92>
+    %escape-a = or <8 x i1> %control, %quote
+    %escape = or <8 x i1> %escape-a, %backslash
+    %mask = bitcast <8 x i1> %escape to i8
+    %clear = icmp eq i8 %mask, 0
+    %result = zext i1 %clear to i8
+    ret i8 %result
+  }
+
+-- The SHA-256 of these bytes, lowercase hex. Not the interface's rule (see
+-- the header): this is the digest the package identity uses, exposed where a
+-- consumer wants a cryptographic one.
+sha256-hex: Bytes -> String
+sha256-hex src = digest-hex (sha256-bytes src)
+
+-- ------------------------------------------------------------- json walk
+
+-- Parse an interface document. `None` for bytes that are not a JSON document
+-- at all, so "this is not an interface" is distinguishable from "this
+-- interface lacks a field I need".
+iface-parse: Bytes -> Option Json
+iface-parse src = case parse-json "interface" src of
+  Parsed v soft -> Some v
+  Failed b -> None
+
+-- The value of an object's entry with exactly this key. A parsed document
+-- has unique keys (`Text.Json` refuses duplicates), so there is at most one.
+json-field: String -> Json -> Option Json
+json-field key v = case v of
+  JObj kk vv rest -> if key == kk then Some vv else json-field key rest
+  other -> None
+
+-- The items of an array spine. Anything that is not an array yields `Nil`.
+json-items: Json -> List Json
+json-items v = case v of
+  JArr h t -> h : (json-items t)
+  other -> []
+
+-- A string-valued field, or `None` when it is absent or not a string.
+string-field: String -> Json -> Option String
+string-field key doc = case json-field key doc of
+  Some v -> case v of
+    JStr s -> Some s
+    other -> None
+  None -> None
+
+-- A number-valued field as a `Nat`. The interface's integers (`schema`,
+-- `prec`) are non-negative; a negative one is no such field.
+nat-field: String -> Json -> Option Nat
+nat-field key doc = case json-field key doc of
+  Some v -> case v of
+    JNum n -> if n < 0 then None else Some (from-int n)
+    other -> None
+  None -> None
+
+-- One key of every item of an array of objects, in artifact order. A missing
+-- or non-string field reports the empty string rather than dropping the
+-- item, so a caller can tell "this value has no scheme text" from "this
+-- value is not here".
+field-strings-of: String -> List Json -> List String
+field-strings-of key items = map (\item -> item-field-string key item) items
+
+item-field-string: String -> Json -> String
+item-field-string key item = case string-field key item of
+  Some s -> s
+  None -> empty
+
+-- --------------------------------------------------------- the questions
+
+iface-module: Json -> Option String
+iface-module doc = string-field "module" doc
+
+iface-schema: Json -> Option Nat
+iface-schema doc = nat-field "schema" doc
+
+iface-source-hash: Json -> Option String
+iface-source-hash doc = string-field "source_hash" doc
+
+-- Every import's module name, in the artifact's (sorted) order.
+iface-import-names: Json -> Option (List String)
+iface-import-names doc = case json-field "imports" doc of
+  Some arr -> Some (field-strings-of "module" (json-items arr))
+  None -> None
+
+-- The exported values' names, in the artifact's (sorted) order.
+iface-value-names: Json -> Option (List String)
+iface-value-names doc = case json-field "exports" doc of
+  Some ex -> case json-field "values" ex of
+    Some arr -> Some (field-strings-of "name" (json-items arr))
+    None -> None
+  None -> None
+
+-- The exported values' rendered scheme texts, in the same order.
+iface-value-schemes: Json -> Option (List String)
+iface-value-schemes doc = case json-field "exports" doc of
+  Some ex -> case json-field "values" ex of
+    Some arr -> Some (field-strings-of "scheme" (json-items arr))
+    None -> None
+  None -> None
+
+-- A number-valued key of one item, as its decimal text (empty when absent).
+item-field-number: String -> Json -> String
+item-field-number key item = case nat-field key item of
+  Some n -> nat-to-string n
+  None -> empty
+
+fixity-row: Json -> String
+fixity-row item =
+  string/concat (item-field-string "op" item)
+    (string/concat " "
+      (string/concat (item-field-string "assoc" item)
+        (string/concat " " (item-field-number "prec" item))))
+
+-- The recorded fixity rows, or `None` when the interface carries no
+-- `fixities` table at all. An interface that carries the table but no rows
+-- answers `Some Nil`, which a caller must not confuse with `None`.
+iface-fixity-rows: Json -> Option (List String)
+iface-fixity-rows doc = case json-field "exports" doc of
+  Some ex -> case json-field "fixities" ex of
+    Some arr -> Some (map fixity-row (json-items arr))
+    None -> None
+  None -> None
+
+-- ------------------------------------------------------- the identity rule
+--
+-- Two schemas, two rules. `iface-contract` picks by the document's own
+-- `schema`, because the rules are not interchangeable and neither producer
+-- stamps a rule into the bytes.
+--
+-- Schema 10 (`Iface::iface_hash` before the contract/body split): the
+-- artifact's own bytes with `source_hash` and `compiler` blanked and `units`
+-- cleared. Nothing else moves, so a byte substitution is the whole rule.
+--
+-- Schema 12 (`Iface::iface_hash` now, design/interface-checking.md section
+-- 3.3, decision 3): the same three fields, plus
+--   * `provenance` removed (source positions are representation),
+--   * `exports.typed_templates` and `exports.prim_evidence` removed (checked
+--     instantiation bodies are implementation, covered by the body hash),
+--   * `exports.family_layout.units` removed (the closed-type copy list is
+--     implementation; `dependent` and the rest of the table stay),
+--   * `exports.native_module` reduced to its header half: the function
+--     bodies (`DFun` rows), `source_hash`, `bindings` and `unsupported` move
+--     to the body hash, so only `schema`, `module`, `declarations` (the
+--     non-`DFun` rows) and `unsupported_headers` remain,
+--   * `call_summary` reduced to `{summary_digest}` (the full call tables are
+--     analysis output, only the digest is a contract fact).
+-- Removals and nested edits cannot be expressed by splicing the artifact's
+-- bytes, so schema 12 is projected structurally and reprinted canonically.
+-- That reprint is the same canonical form the artifact was written in (the
+-- reader's own `fnv-ordered-json` check pins that), so the projection is
+-- byte-identical to the seed's `json_document(contract = true)`.
+--
+-- `None` when the schema is unknown or the three root fields the rule needs
+-- are absent or shaped differently from the schema: the identity cannot be
+-- recomputed from a document that does not record them.
+iface-contract: Bytes -> Json -> Option Bytes
+iface-contract src doc = case iface-schema doc of
+  None -> None
+  Some n ->
+    if nat/cmp n iface-schema-version == 0 then legacy-contract src doc
+    else if nat/cmp n iface-schema-contract == 0 then schema12-contract doc
+    else None
+
+-- The three root fields both rules blank, as a presence check and the
+-- substitution they need.
+identity-fields-present: Json -> Bool
+identity-fields-present doc = case string-field "source_hash" doc of
+  Some sh -> case string-field "compiler" doc of
+    Some cv -> case json-field "units" doc of
+      Some uv -> case uv of
+        JArr item rest -> True
+        JArrEnd -> True
+        other -> False
+      None -> False
+    None -> False
+  None -> False
+
+legacy-contract: Bytes -> Json -> Option Bytes
+legacy-contract src doc =
+  if identity-fields-present doc then
+    Some (empty-array-field (blank-field-string (blank-field-string src "source_hash") "compiler") "units")
+  else None
+
+schema12-contract: Json -> Option Bytes
+schema12-contract doc =
+  if identity-fields-present doc then Some (canonical-bytes (project-contract doc)) else None
+
+-- The contract projection of a document, as a document. The schema 12 rule
+-- is structural; the schema 10 rule is the same three blankings the byte
+-- substitution performs, applied to the parsed value. On a canonical
+-- document the two spellings are byte-identical (the writer reprints
+-- canonically), so a producer can use this one function for either schema and
+-- never keep a second copy of the rule. An unknown schema projects to
+-- itself, which no producer should rely on.
+contract-document: Json -> Json
+contract-document doc = case iface-schema doc of
+  None -> doc
+  Some n ->
+    if nat/cmp n iface-schema-contract == 0 then project-contract doc
+    else if nat/cmp n iface-schema-version == 0 then legacy-projection doc
+    else doc
+
+-- Schema 10's projection structurally: blank the two strings, clear `units`.
+legacy-projection: Json -> Json
+legacy-projection doc = case doc of
+  JObj key value rest -> JObj key (legacy-projection-value key value) (legacy-projection rest)
+  JObjEnd -> JObjEnd
+  other -> other
+
+legacy-projection-value: String -> Json -> Json
+legacy-projection-value key value =
+  if key == "compiler" || key == "source_hash" then JStr ""
+  else if key == "units" then JArrEnd
+  else value
+
+-- The contract identity of a document a producer holds in memory: the FNV-1a
+-- 64 of its projected canonical bytes. This is the rule the writer applies,
+-- so a producer and this reader cannot disagree about what the identity is.
+iface-hash-document: Json -> String
+iface-hash-document doc = fnv-source-hash (canonical-bytes (contract-document doc))
+
+-- Drop the object entry named `name`, keeping every other entry in order.
+drop-entry: String -> Json -> Json
+drop-entry name doc = case doc of
+  JObj key value rest -> if key == name then drop-entry name rest else JObj key value (drop-entry name rest)
+  JObjEnd -> JObjEnd
+  other -> other
+
+-- The root projection: `provenance` removed, `source_hash` and `compiler`
+-- blanked, `units` cleared, `exports` and `call_summary` projected.
+project-contract: Json -> Json
+project-contract doc = case doc of
+  JObj key value rest ->
+    if key == "provenance" then project-contract rest
+    else JObj key (project-root-value key value) (project-contract rest)
+  JObjEnd -> JObjEnd
+  other -> other
+
+project-root-value: String -> Json -> Json
+project-root-value key value =
+  if key == "compiler" || key == "source_hash" then JStr ""
+  else if key == "units" then JArrEnd
+  else if key == "exports" then project-exports value
+  else if key == "call_summary" then project-call-summary value
+  else value
+
+-- The exports projection: the two implementation tables removed,
+-- `family_layout.units` removed, `native_module` reduced to its headers.
+project-exports: Json -> Json
+project-exports doc = case doc of
+  JObj key value rest ->
+    if key == "typed_templates" || key == "prim_evidence" then project-exports rest
+    else JObj key (project-exports-value key value) (project-exports rest)
+  JObjEnd -> JObjEnd
+  other -> other
+
+project-exports-value: String -> Json -> Json
+project-exports-value key value =
+  if key == "family_layout" then drop-entry "units" value
+  else if key == "native_module" then native-header-table value
+  else value
+
+-- `{summary_digest: <digest>}`: the one call-summary field the contract
+-- keeps. The full tables live in the body document.
+project-call-summary: Json -> Json
+project-call-summary value = JObj "summary_digest" (call-summary-digest value) JObjEnd
+
+call-summary-digest: Json -> Json
+call-summary-digest value = case json-field "summary_digest" value of
+  Some digest -> digest
+  None -> JStr ""
+
+-- The declaration table's header half: `source_hash`, `bindings` and
+-- `unsupported` removed, and `declarations` reduced to the header rows.
+native-header-table: Json -> Json
+native-header-table table =
+  native-header-entries (drop-entry "unsupported" (drop-entry "bindings" (drop-entry "source_hash" table)))
+
+native-header-entries: Json -> Json
+native-header-entries doc = case doc of
+  JObj key value rest ->
+    if key == "declarations" then JObj key (header-declarations value) (native-header-entries rest)
+    else JObj key value (native-header-entries rest)
+  JObjEnd -> JObjEnd
+  other -> other
+
+header-declarations: Json -> Json
+header-declarations rows = case split-declarations (json-items rows) of
+  (headers, _) -> json-array headers
+
+row-tag: Json -> String
+row-tag row = case row of
+  JArr (JStr tag) _ -> tag
+  other -> ""
+
+-- The implementation half of the declaration table. The seed's
+-- `native_wire::split_implementation` puts exactly four keys in the body:
+-- `bindings`, `declarations` (the body rows), `source_hash` and
+-- `unsupported`. `schema`, `module` and `unsupported_headers` stay in the
+-- contract half, so they are not rebuilt here; the four keys are emitted in
+-- the canonical (byte) order the seed's `BTreeMap` produces.
+body-table: Json -> Json
+body-table table = case table of
+  JObj key value rest -> JObj "bindings" (field-of "bindings" table)
+    (JObj "declarations" (body-declarations (field-of "declarations" table))
+      (JObj "source_hash" (field-of "source_hash" table)
+        (JObj "unsupported" (field-of "unsupported" table) JObjEnd)))
+  other -> JNull
+
+body-declarations: Json -> Json
+body-declarations rows = case split-declarations (json-items rows) of
+  (_, bodies) -> json-array bodies
+
+-- ------------------------------------------------- the declaration partition
+--
+-- One pass over the module's declaration rows, reproducing
+-- `native_wire::split_implementation` and its `project_primitive` exactly:
+--
+--   * a `DFun` row (a portable function body) is implementation only;
+--   * a `DWorld` row (a checked world template) is implementation only;
+--   * a `DPrim` row whose every `PrimBody` is verified (its third field is
+--     `false`, not unverified) and justified (its fifth field, the proof, is
+--     not null) is split: the header keeps the row with each `PrimBody`'s
+--     target fragment (its third element) nulled, and the whole original row
+--     is implementation;
+--   * a `DAttributed` wrapper projects exactly when its inner declaration
+--     does, and the wrapper is kept around the projected inner row;
+--   * every other row is header only.
+--
+-- Order within each half is source order, as the seed's push loop produces.
+-- A `DPrim` whose bodies include an unverified or unjustified body is header
+-- only: an assumed target fragment stays in the contract.
+split-declarations: List Json -> (List Json, List Json)
+split-declarations rows = case split-declarations-into rows [] [] of
+  (headers, bodies) -> (reverse headers, reverse bodies)
+
+split-declarations-into: List Json -> List Json -> List Json -> (List Json, List Json)
+split-declarations-into rows headers bodies = case rows of
+  [] -> (headers, bodies)
+  row : rest ->
+    if row-tag row == "DFun" || row-tag row == "DWorld" then
+      split-declarations-into rest headers (row : bodies)
+    else case project-primitive row of
+      Some header -> split-declarations-into rest (header : headers) (row : bodies)
+      None -> split-declarations-into rest (row : headers) bodies
+
+-- The header form of a row whose target fragments move to the body, or
+-- `None` when the row is not a fully verified and justified primitive.
+--
+-- `DPrim` rows are `["DPrim", name, annotation, specification, bodies]` and
+-- `DAttributed` wrappers are `["DAttributed", attributes, inner]`, matching
+-- `native_wire`'s encoders. A wrapper projects exactly when its inner
+-- declaration does, keeping the wrapper and its attributes around the
+-- projected inner row (the seed recurses on the inner row and leaves the
+-- wrapper's own fields in place).
+--
+-- `DAttributed` wraps exactly one declaration and may nest, so the recursion
+-- descends on an explicit depth budget: each wrapper level consumes one unit
+-- of `fuel`, which is a strict decrease the termination checker can see. The
+-- seed's own recursion is unbounded in the same way; a row nested deeper than
+-- `projection-fuel` is left unprojected (header only), which keeps the
+-- target fragment in the contract rather than moving it to the body, so the
+-- fallback is conservative.
+projection-fuel: Nat
+projection-fuel = 64
+
+project-primitive: Json -> Option Json
+project-primitive row = project-elements projection-fuel (json-items row)
+
+#[decreases(fuel)]
+project-elements: (fuel: Nat) -> List Json -> Option Json
+project-elements fuel elements = case elements of
+  tag : name : annotation : specification : bodies : Nil ->
+    if tag == JStr "DPrim" && is-array bodies && all prim-body-justified (json-items bodies) then
+      Some (json-array [tag, name, annotation, specification, prim-bodies-header (json-items bodies)])
+    else None
+  tag : attributes : inner : Nil ->
+    if tag == JStr "DAttributed" && fuel > 0 then
+      case project-elements (fuel - 1) (json-items inner) of
+        Some projected -> Some (json-array [tag, attributes, projected])
+        None -> None
+    else None
+  other -> None
+
+-- Every `PrimBody` in the list is verified and justified.
+
+-- A `PrimBody` is `[tag, family, fragment, unverified, when, proof, uses,
+-- immarg]`. It is verified and justified when `unverified` is `false` and
+-- `proof` is not null, and the row is well formed only at exactly that
+-- length.
+prim-body-justified: Json -> Bool
+prim-body-justified body = case json-items body of
+  tag : _family : _fragment : unverified : _when : justification : _uses : _immarg : Nil ->
+    tag == JStr "PrimBody" && json-eq unverified (JBool False) && not-null justification
+  other -> False
+
+-- The `PrimBody` list with each body's target fragment nulled.
+prim-bodies-header: List Json -> Json
+prim-bodies-header bodies = json-array (map prim-body-header bodies)
+
+-- A JSON array is a `JArr` spine closed by `JArrEnd`; anything else is not
+-- an array. `json-items` cannot tell the two apart for an empty list, so the
+-- guard the seed's `J::Arr` pattern performs is spelled out here.
+is-array: Json -> Bool
+is-array value = case value of
+  JArr item rest -> is-array rest
+  JArrEnd -> True
+  other -> False
+
+prim-body-header: Json -> Json
+prim-body-header body = case json-items body of
+  tag : family : _fragment : unverified : when : justification : uses : immarg : Nil ->
+    json-array [tag, family, JNull, unverified, when, justification, uses, immarg]
+  other -> body
+
+not-null: Json -> Bool
+not-null value = case value of JNull -> False; other -> True
+
+-- Rebuild a JSON array spine from its elements.
+json-array: List Json -> Json
+json-array items = foldr JArr JArrEnd items
+
+-- The artifact's interface identity, recomputed from its own bytes.
+iface-hash: Bytes -> Json -> Option String
+iface-hash src doc = case iface-contract src doc of
+  Some c -> Some (u64-decimal (fnv64a c))
+  None -> None
+
+-- ------------------------------------------------- the implementation rule
+--
+-- The identity of a module's implementation, outside the contract hash
+-- (`Iface::body_hash`, design/interface-checking.md decision 3): the
+-- declaration table's body half, then `typed_templates` and `prim_evidence`
+-- when present, each as its key name followed by its canonical bytes, hashed
+-- with the same FNV-1a 64 as the contract. Only a build that lowers across
+-- the module boundary depends on it, so a body-only edit keeps every
+-- module-scope consumer's key stable.
+--
+-- Schema 10 has no body half (its contract kept every body), so the answer is
+-- `None`: a schema 10 artifact predates the split and cannot be keyed this
+-- way.
+iface-implementation-hash: Json -> Option String
+iface-implementation-hash doc = case iface-schema doc of
+  Some n ->
+    if nat/cmp n iface-schema-contract == 0 then
+      Some (fnv-source-hash (to-bytes (implementation-text (field-of "exports" doc))))
+    else None
+  None -> None
+
+-- The exact byte stream `Iface::body_hash` hashes: the declaration table's
+-- body half, then each implementation table as its key name followed by its
+-- canonical bytes, in the seed's order.
+implementation-text: Json -> String
+implementation-text exports = concat-all
+  [canonical-json (body-table (field-of "native_module" exports))
+  , implementation-tail "typed_templates" exports
+  , implementation-tail "prim_evidence" exports]
+
+-- `key ++ canonical(value)` when the table is present, else nothing. The
+-- seed appends exactly the key name and the canonical table, in that order.
+implementation-tail: String -> Json -> String
+implementation-tail key doc = case json-field key doc of
+  Some value -> string/concat key (canonical-json value)
+  None -> empty
+
+-- A root or nested object entry, or `JNull` when absent. `json-field`
+-- answers `Option`; the projection callers here want the value itself.
+field-of: String -> Json -> Json
+field-of key doc = case json-field key doc of
+  Some value -> value
+  None -> JNull
+
+-- --------------------------------------------------------- list predicates
+
+all-elem: List String -> List String -> Bool
+all-elem xs ys = all (\x -> elem x ys) xs
+
+-- Equal lengths plus containment both ways: a multiset comparison that does
+-- not build a second structure. Order-insensitive on purpose: a consumer
+-- asks whether the interface exports what it expects, not in what order the
+-- artifact sorted them.
+list-permutation: List String -> List String -> Bool
+list-permutation xs ys =
+  if nat/cmp (length-nat xs) (length-nat ys) == 0 then all-elem xs ys && all-elem ys xs
+  else False
+
+all-non-empty: List String -> Bool
+all-non-empty xs = all (\x -> x /= empty) xs
+
+-- ----------------------------------------------------- the answers as data
+
+-- Whether every exported value's rendered scheme text is present and
+-- non-empty.
+iface-schemes-non-empty: Json -> Bool
+iface-schemes-non-empty doc = case iface-value-schemes doc of
+  Some schemes -> all-non-empty schemes
+  None -> False
+
+-- Whether two reads of an artifact render the same scheme text. A consumer
+-- cannot read files, so a caller performs the reads (the artifact's bytes as
+-- the driver wrote them, and a second buffer for the same document) and this
+-- is the property it needs: the scheme text does not depend on which read it
+-- came from, so a scheme a consumer cached cannot disagree with the scheme a
+-- later read reports.
+iface-schemes-stable: Bytes -> Bytes -> Bool
+iface-schemes-stable a b = strings-both (schemes-of a) (schemes-of b)
+
+-- The schemes of one read of a document, or `None` when it does not parse or
+-- records no value table.
+schemes-of: Bytes -> Option (List String)
+schemes-of src = case iface-parse src of
+  None -> None
+  Some doc -> iface-value-schemes doc
+
+-- `Some`-equality under `strings-equal`: two absent reads are not stable.
+strings-both: Option (List String) -> Option (List String) -> Bool
+strings-both a b = case a of
+  None -> False
+  Some xs -> case b of
+    None -> False
+    Some ys -> xs == ys
+
+-- Whether the interface's exported value names are exactly `expected`.
+iface-value-names-match: Json -> List String -> Bool
+iface-value-names-match doc expected = case iface-value-names doc of
+  Some names -> list-permutation names expected
+  None -> False
+
+-- Whether the interface's imported module names are exactly `expected`.
+iface-import-names-match: Json -> List String -> Bool
+iface-import-names-match doc expected = case iface-import-names doc of
+  Some names -> list-permutation names expected
+  None -> False
+
+-- Whether the interface's fixity rows are exactly `expected`, in order. A
+-- missing table is a mismatch, not an empty one.
+iface-fixity-rows-match: Json -> List String -> Bool
+iface-fixity-rows-match doc expected = case iface-fixity-rows doc of
+  Some rows -> rows == expected
+  None -> False
+
+-- ------------------------------------------------------------- the report
+
+line-of: String -> String -> String
+line-of key value = string/concat key (string/concat " " (string/concat value "\n"))
+
+-- The rows of one table as a list of lines. A list and not a nested
+-- concatenation: a right-nested `string-concat` over a table is quadratic in
+-- the table's size (the prelude's own note), and an interface's export table
+-- is as long as the module is large. The rows are joined once, by the same
+-- `string-concat-all` the whole report goes through.
+prefixed-lines: String -> List String -> List String
+prefixed-lines prefix xs = map (\x -> line-of prefix x) xs
+
+value-lines: List String -> List String -> List String
+value-lines names schemes = zip-with (\n s -> line-of "value" (string/concat n (string/concat " :: " s))) names schemes
+
+option-text: Option String -> String
+option-text o = case o of
+  Some s -> s
+  None -> "-"
+
+option-number: Option Nat -> String
+option-number o = case o of
+  Some n -> nat-to-string n
+  None -> "-"
+
+list-length-text: Option (List String) -> String
+list-length-text o = case o of
+  Some xs -> nat-to-string (length-nat xs)
+  None -> "-"
+
+-- The whole reading as text: one `key value` line per fact, the value list
+-- one `value name :: scheme` line each, the module's own source bytes
+-- rendered as `source-hash-fnv`/`source-sha256`, then the contract text the
+-- identity was taken over between markers, so a caller can compare those
+-- bytes against the compiler's own text.
+iface-report: Bytes -> Bytes -> Bytes -> String
+iface-report src source copy = case iface-parse src of
+  None -> "iface-report: the artifact does not parse\n"
+  Some doc -> string/concat (facts-report src source copy doc) (contract-report src doc)
+
+facts-report: Bytes -> Bytes -> Bytes -> Json -> String
+facts-report src source copy doc = concat-all (report-lines src source copy doc)
+
+-- Every fact as one line (the `import`, `value` and `fixity` rows are
+-- already newline-terminated by their own renderers), so the report is one
+-- concatenation of a list rather than a hand-balanced nest of calls.
+report-lines: Bytes -> Bytes -> Bytes -> Json -> List String
+report-lines src source copy doc = (fact-module doc) : (fact-schema doc) : (fact-recorded-hash doc) : (fact-fnv-hash source) : (fact-sha256 source) : (fact-imports-line doc) : (fact-imports doc) : (fact-values-line doc) : (fact-values doc) : (fact-fixities-line doc) : (fact-fixities doc) : (fact-iface-hash src doc) : ([fact-stable src copy])
+
+fact-module: Json -> String
+fact-module doc = line-of "module" (option-text (iface-module doc))
+
+fact-schema: Json -> String
+fact-schema doc = line-of "schema" (option-number (iface-schema doc))
+
+fact-recorded-hash: Json -> String
+fact-recorded-hash doc = line-of "source-hash-recorded" (option-text (iface-source-hash doc))
+
+fact-fnv-hash: Bytes -> String
+fact-fnv-hash src = line-of "source-hash-fnv" (fnv-source-hash src)
+
+fact-sha256: Bytes -> String
+fact-sha256 src = line-of "source-sha256" (sha256-hex src)
+
+fact-imports-line: Json -> String
+fact-imports-line doc = line-of "imports" (list-length-text (iface-import-names doc))
+
+fact-imports: Json -> String
+fact-imports doc = concat-all (prefixed-lines "import" (option-list (iface-import-names doc)))
+
+fact-values-line: Json -> String
+fact-values-line doc = line-of "values" (list-length-text (iface-value-names doc))
+
+fact-values: Json -> String
+fact-values doc =
+  concat-all (value-lines (option-list (iface-value-names doc)) (option-list (iface-value-schemes doc)))
+
+fact-fixities-line: Json -> String
+fact-fixities-line doc = line-of "fixities" (list-length-text (iface-fixity-rows doc))
+
+fact-fixities: Json -> String
+fact-fixities doc = concat-all (prefixed-lines "fixity" (option-list (iface-fixity-rows doc)))
+
+fact-iface-hash: Bytes -> Json -> String
+fact-iface-hash src doc = line-of "iface-hash" (option-text (iface-hash src doc))
+
+fact-stable: Bytes -> Bytes -> String
+fact-stable src copy = line-of "schemes-stable" (yes-no (iface-schemes-stable src copy))
+
+option-list: Option (List String) -> List String
+option-list o = case o of
+  Some xs -> xs
+  None -> []
+
+yes-no: Bool -> String
+yes-no b = if b then "yes" else "no"
+
+contract-report: Bytes -> Json -> String
+contract-report src doc = case iface-contract src doc of
+  None -> "--- contract ---\nthe artifact does not record the identity fields\n--- end ---\n"
+  Some c -> case from-bytes c of
+    Some t -> string/concat "--- contract ---\n" (string/concat t "--- end ---\n")
+    None -> "--- contract ---\nthe contract is not text\n--- end ---\n"

@@ -50,7 +50,7 @@ pub fn verify_frontend(reference: &Path, binary: &Path) -> Result<(), String> {
         .map_err(|e| format!("create temp dir: {e}"))?;
     let root = scratch.path();
     let source = root.join("Main.cinch");
-    fs::write(&source, "module Main where\n  main :: Int\n  main = 2 + 3 * 4\n")
+    fs::write(&source, "main: Int\nmain = 2 + 3 * 4\n")
         .map_err(|e| format!("write source: {e}"))?;
     let defpath = "/bin:/usr/bin";
     let mut outputs = Vec::new();
@@ -72,7 +72,7 @@ pub fn verify_frontend(reference: &Path, binary: &Path) -> Result<(), String> {
     if outputs[0].is_empty() || outputs[0] != outputs[1] {
         return Err("published binary does not emit the checked Stage 3 IR".into());
     }
-    fs::write(&source, "module Main where\n  main :: Int\n  main = unknown-name\n")
+    fs::write(&source, "main: Int\nmain = unknown-name\n")
         .map_err(|e| format!("write refusal source: {e}"))?;
     let diagnostics = root.join("refusal");
     let refused = Command::new(binary)
@@ -90,6 +90,14 @@ pub fn verify_frontend(reference: &Path, binary: &Path) -> Result<(), String> {
     let diag_text = fs::read_to_string(&diag_file).unwrap_or_default();
     if refused.code() != Some(4) || !diag_text.contains("unknown-name") {
         return Err("published binary did not produce the expected named refusal".into());
+    }
+    let help = checked_cmd(&[binary.to_string_lossy().into_owned(), "--help".into()], Some(root), Some(defpath))?;
+    if !help.contains("Usage:") {
+        return Err("published binary --help did not print usage".into());
+    }
+    let version = checked_cmd(&[binary.to_string_lossy().into_owned(), "--version".into()], Some(root), Some(defpath))?;
+    if !version.starts_with("cinch ") {
+        return Err("published binary --version did not print version".into());
     }
     Ok(())
 }
@@ -649,12 +657,18 @@ pub fn prepare<G: GhRunner>(
     .map_err(|e| format!("write identity.json: {e}"))?;
     let notes = format!(
         "Native compiler distributions built from {revision}.\n\n\
+         Install the latest nightly on macOS (Apple Silicon) or Linux (x86-64 / ARM64):\n\n\
+         ```sh\n\
+         curl --proto '=https' --tlsv1.2 -fsSL https://cinch.systems/install.sh | sh\n\
+         ```\n\n\
          All three platforms passed the bootstrap fixed point, stage smokes, \
          interface consumption and changed-source checks.\n\n\
-         Download the native Stage 3 executable for your platform and make it executable \
-         with chmod +x. See README.md for usage. Each binary has a SHA-256 sidecar; \
-         SHA256SUMS covers all three. Linux binaries are statically linked; \
-         macOS uses only system libraries.\n\n\
+         For manual installation, download the native Stage 3 executable for your platform, \
+         verify its `.sha256` sidecar (or `SHA256SUMS`), and make it executable with `chmod +x`. \
+         See `README.md` for usage. Linux binaries are statically linked; \
+         macOS uses only system libraries. If you download `cinch-aarch64-darwin` in a web \
+         browser on macOS instead of using the installer above, clear browser quarantine \
+         before running it: `xattr -d com.apple.quarantine cinch-aarch64-darwin`.\n\n\
          Build: https://github.com/{repo}/actions/runs/{run_id}\n"
     );
     fs::write(directory.join("notes.md"), notes)

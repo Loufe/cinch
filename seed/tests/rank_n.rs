@@ -112,15 +112,7 @@ fn impredicative_instantiation_is_refused() {
 fn nested_using_constraints_work() {
     run_leak_checked(
         "rank-n-using",
-        r#"module Main where
-  import Data.String (String)
-
-  same-twice :: (forall a. using (e :: Eq a) => a -> a -> Bool) -> Bool
-  same-twice f = f 7 7 && f "hi" "hi" && not (f "hi" "bye")
-
-  main :: Int
-  main = if same-twice (\x y -> x == y) then 42 else 1
-"#,
+        common::cinch_corpus::source("rank_n", "nested_using_constraints_work"),
     );
 }
 
@@ -136,7 +128,7 @@ fn quantifier_mismatch_is_refused() {
 #[test]
 fn a_monomorphic_function_is_not_polymorphic() {
     refused_any("rank-n-mono", include_str!("fixtures/rank_n/bad_mono.cinch"),
-        &["type mismatch: expected I64, got a", "type mismatch: expected a, found I64"]);
+        &[common::cinch_corpus::source("rank_n", "a_monomorphic_function_is_not_polymorphic"), common::cinch_corpus::source("rank_n", "a_monomorphic_function_is_not_polymorphic_2")]);
 }
 
 #[test]
@@ -154,16 +146,7 @@ fn an_effectful_generalisation_body_is_refused() {
     // vector, so building it twice must be unobservable: the body is pure.
     refused(
         "rank-n-impure",
-        r#"module Main where
-  run :: (forall a. a -> a) -> I64
-  run f = f 1
-  loud :: forall r. using (io :: Io r) => Unit ->{IO r} (I64 -> I64)
-  loud u = do
-    written <- ioWrite (string-to-bytes "built")
-    pure (\x -> x)
-  main :: Unit ->{IO r} Int
-  main u = with (io = newIO ()) in int-from-i64 (run (let g = loud () in \x -> x))
-"#,
+        common::cinch_corpus::source("rank_n", "an_effectful_generalisation_body_is_refused"),
         "a polymorphic value must be pure to build",
     );
 }
@@ -172,12 +155,7 @@ fn an_effectful_generalisation_body_is_refused() {
 fn shadowing_an_outer_type_variable_is_refused() {
     refused(
         "rank-n-shadow",
-        r#"module Main where
-  shadow :: forall a. (forall a. a -> a) -> a -> a
-  shadow f x = f x
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("rank_n", "shadowing_an_outer_type_variable_is_refused"),
         "the nested forall binder `a` shadows a type variable already in scope",
     );
 }
@@ -190,13 +168,7 @@ fn a_rank_n_signature_renders_back_to_source() {
         "rank-n-interface",
         &[(
             "Main.cinch",
-            r#"module Main where
-  export both
-  both :: (forall a. a -> a) -> (I64, Bool) -> (I64, Bool)
-  both f p = case p of (n, b) -> (f n, f b)
-  main :: Int
-  main = 0
-"#,
+            common::cinch_corpus::source("rank_n", "a_rank_n_signature_renders_back_to_source"),
         )],
     );
     let ifaces = common::check_interfaces(&dir, "Main.cinch").expect("check");

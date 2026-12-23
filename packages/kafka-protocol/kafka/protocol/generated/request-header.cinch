@@ -1,0 +1,100 @@
+-- | Auto-generated Kafka wire protocol module: RequestHeader.
+-- Valid versions: 1-3 | Flexible versions: 2+
+
+import data/bool
+import data/bytes hiding (get-u8)
+import data/bytes-builder (BytesBuilder)
+import data/core
+import data/list hiding (Cons, List, Nil)
+import data/machine
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, get-u8-at, length, load-le64-at,
+  load-u128-at
+)
+import data/uuid (equal, nil)
+import kafka/protocol/message (Message, Meta, WireCodec)
+import kafka/protocol/primitives (
+  KafkaString, Uuid, empty-tagged-fields, insert-tagged-field, lookup-tagged-field,
+  null-kafka-string, null-uuid, un-kafka-uuid
+)
+import kafka/protocol/wire (
+  Error, UnsupportedVersion, get-i16-be, get-i32-be, put-i16-be, put-i32-be, run-get, run-put-with
+)
+import kafka/protocol/wire/primitives
+
+export RequestHeader (..), default, put, get, encode, decode
+export request-header-meta, min-version, max-version
+
+data RequestHeader = {
+  request-api-key: I16,
+  request-api-version: I16,
+  correlation-id: I32,
+  client-id: KafkaString,
+  client-instance-id: Uuid,
+}
+default: RequestHeader
+default = RequestHeader { request-api-key = 0, request-api-version = 0, correlation-id = 0, client-id = null-kafka-string, client-instance-id = null-uuid }
+
+put: I16 -> BytesBuilder %1 -> RequestHeader -> BytesBuilder
+put ver bb0 msg =
+  let bb1 = put-i16-be bb0 msg.request-api-key in
+  let bb2 = put-i16-be bb1 msg.request-api-version in
+  let bb3 = put-i32-be bb2 msg.correlation-id in
+  let bb4 = if ge-i16 ver 1 then put-kafka-string bb3 msg.client-id else bb3 in
+  if ge-i16 ver 2 then
+    let tf0 = empty-tagged-fields in
+    let tf1 = if (ge-i16 ver 3 && not (equal (un-kafka-uuid msg.client-instance-id) nil)) then insert-tagged-field 0 (run-put-with put-kafka-uuid msg.client-instance-id) tf0 else tf0 in
+    put-tagged-fields bb4 tf1
+  else bb4
+
+get: I16 -> Bytes -> I64 -> I64 -> Result Error (RequestHeader, I64)
+get ver buf p0 end =
+  case get-i16-be buf p0 end of
+    Err e -> Err e
+    Ok (v0, p1) ->
+      case get-i16-be buf p1 end of
+        Err e -> Err e
+        Ok (v1, p2) ->
+          case get-i32-be buf p2 end of
+            Err e -> Err e
+            Ok (v2, p3) ->
+              case (if ge-i16 ver 1 then get-kafka-string buf p3 end else Ok (null-kafka-string, p3)) of
+                Err e -> Err e
+                Ok (v3, p4) ->
+                  case (if ge-i16 ver 2 then get-tagged-fields buf p4 end else Ok (empty-tagged-fields, p4)) of
+                    Err e -> Err e
+                    Ok (tmap, p-tags) ->
+                      let tv0 = if ge-i16 ver 3 then (case lookup-tagged-field 0 tmap of None -> null-uuid; Some tb -> case run-get (\buf _p end -> get-kafka-uuid buf 0 end) tb of Ok x -> x; Err _ -> null-uuid) else null-uuid in
+                      Ok (RequestHeader { request-api-key = v0, request-api-version = v1, correlation-id = v2, client-id = v3, client-instance-id = tv0 }, p-tags)
+
+min-version: I16
+min-version = 1
+
+max-version: I16
+max-version = 3
+
+request-header-meta: Meta
+request-header-meta = Meta { api-key = -1, min-version = 1, max-version = 3, flexible-version = Some 2 }
+
+encode: I16 -> RequestHeader -> Result Error Bytes
+encode ver msg =
+  if ge-i16 ver 1 && le-i16 ver 3 then
+    Ok (run-put-with (put ver) msg)
+  else
+    Err (UnsupportedVersion "RequestHeader" ver)
+
+decode: I16 -> Bytes -> Result Error RequestHeader
+decode ver buf =
+  if ge-i16 ver 1 && le-i16 ver 3 then
+    run-get (get ver) buf
+  else
+    Err (UnsupportedVersion "RequestHeader" ver)
+
+instance KafkaMessage_RequestHeader: Message RequestHeader
+  message-meta _ = request-header-meta
+
+instance WireCodec_RequestHeader: WireCodec RequestHeader
+  wire-encode ver msg = encode ver msg
+  wire-decode ver buf = decode ver buf

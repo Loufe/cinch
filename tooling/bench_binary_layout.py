@@ -14,6 +14,11 @@ from bench_stdlib import source_closure
 ROOT=Path(__file__).resolve().parents[1]
 SOURCE=r'''-- | Public fixed-array encode and decode pipeline timing with observable exact bits.
 module Main where
+  import data/bytes as bytes
+  import data/nat as nat
+  import data/string as string
+  import effect/process as process
+  import text/hex as hex
   import Text.Binary.Layout as B
   import Text.Hex
   import Data.Bool
@@ -35,7 +40,7 @@ module Main where
   decimal-from chars n = case chars of Nil -> n; Cons first rest -> case digit-value first of None -> 0; Some digit -> let next = n * 10 + digit in decimal-from rest next
   -- | Convert the bounded benchmark position into its exact low word.
   index-word :: Nat -> U32
-  index-word i = if i <= 4294967295 then wrapping-i64-to-u32 (nat-to-i64 i) else 0
+  index-word i = if i <= 4294967295 then wrapping-i64-to-u32 (nat/to-i64 i) else 0
   -- | Construct independent arithmetic patterns outside the measured interval.
   values :: Nat -> Nat -> List U32 -> List U32
   values left i reversed = if left == 0 then reverse reversed else
@@ -57,26 +62,26 @@ module Main where
         (case B.binary-decode layout B.BinaryBigEndian encoded of
           Err error -> 1000000000
           Ok (decoded, used) -> u32-to-nat (wrapping-u64-to-u32 (sum-values decoded 0)) + used)
-        else if 4 <= bytes-len encoded then
-          case B.binary-read-u32 B.BinaryBigEndian encoded 0 of Ok value -> u32-to-nat value + bytes-len encoded; Err error -> 1000000000
-        else bytes-len encoded
+        else if 4 <= bytes/len encoded then
+          case B.binary-read-u32 B.BinaryBigEndian encoded 0 of Ok value -> u32-to-nat value + bytes/len encoded; Err error -> 1000000000
+        else bytes/len encoded
   -- | Sequence named observations before the measured tail call.
   repeat :: Bool -> B.BinaryLayout (List U32) -> List U32 -> Nat -> Nat -> Nat -> Nat
   repeat roundtrip layout input remaining i total = if remaining == 0 then total else
-    let observed = operation roundtrip layout input i in let next-total = nat-rem (total + observed) 1000000007 in
+    let observed = operation roundtrip layout input i in let next-total = nat/rem (total + observed) 1000000007 in
     let left = remaining - 1 in let next = i + 1 in repeat roundtrip layout input left next next-total
   -- | Initialize inputs before timing and print exact observable output bytes plus duration and checksum.
   measure :: forall r. using (io :: Io r) => Bool -> Nat -> Nat ->{IO r} Int
   measure roundtrip count iterations =
     let input = values count 0 Nil in let layout = B.binary-array count B.binary-u32 in
-    let digest = case B.binary-encode layout B.BinaryBigEndian input of Ok out -> hex-encode (sha256-bytes out); Err error -> "" in
+    let digest = case B.binary-encode layout B.BinaryBigEndian input of Ok out -> hex/encode (sha256-bytes out); Err error -> "" in
     let started = clock-monotonic-ns () in let checksum = repeat roundtrip layout input iterations 0 0 in
     let ended = clock-monotonic-ns () in
-    let printed = ioWrite (string-to-bytes (string-concat (nat-to-string (saturating-sub ended started)) (string-concat " " (string-concat (nat-to-string checksum) (string-concat " " (string-concat digest "\n")))))) in
-    if string-length digest == 64 then 0 else 1
+    let printed = ioWrite (string/to-bytes (string/concat (string/from-u64 (saturating-sub-u64 ended started)) (string/concat " " (string/concat (nat-to-string checksum) (string/concat " " (string/concat digest "\n")))))) in
+    if string/length digest == 64 then 0 else 1
   -- | Resolve validated workload and numeric arguments before the clock boundary.
   main :: Unit ->{IO r} Int
-  main unit = with (io = newIO ()) in case process-args () of
+  main unit = with (io = newIO ()) in case process/args () of
     Ok (Cons mode (Cons count (Cons iterations Nil))) -> measure (mode == "roundtrip") (decimal count) (decimal iterations)
     other -> 2
 '''
@@ -105,7 +110,7 @@ def main()->None:
     parser.add_argument('--cpu',type=int,default=0)
     parser.add_argument('--output',type=Path,required=True)
     args=parser.parse_args()
-    source=ROOT/'seed/prelude/Text/Binary/Layout.cinch'
+    source=ROOT/'packages/stdlib/text/binary/layout.cinch'
     scalar=source.read_text().replace('ScalarAtom width pack unpack -> put-atom-elements width pack order output start values','ScalarAtom width pack unpack -> put-elements size put order output start values').replace('ScalarAtom width pack unpack -> get-atom-elements count width unpack order input start Nil','ScalarAtom width pack unpack -> get-elements count size get order input start Nil')
     report={'compiler_sha256':digest(args.compiler),'driver_sha256':hashlib.sha256(SOURCE.encode()).hexdigest(),'source_sha256':digest(source),'baseline_sha256':hashlib.sha256(scalar.encode()).hexdigest(),'optimization':2,'cpu':args.cpu,'results':[],'executables':{}}
     executables={}

@@ -1,0 +1,323 @@
+-- | cinch/fmt/ast-eq: zero-trust lexical-tightness, span-erased AST roundtrip,
+-- and comment-preservation verification gate (`E-FMT-AST-DRIFT`) for `cinch fmt`.
+
+import algebra/semigroup ((<>))
+import cinch/ast (
+  ContractAssume, ContractAssumeFair, ContractAssumed, ContractClause, ContractDeadlockFree,
+  ContractFormula, ContractLeadsTo, DBenchAttr, DCapability, DClass, DCodata, DCompileFailAttr,
+  DConditional, DContract, DCorec, DData, DDataFamily, DDataInstance, DDataMult, DDecl,
+  DDeclarationMacro, DDeclsEnd, DEffect, DEmitMacro, DExport, DExtend, DExternal, DFixity, DForeign,
+  DFun, DGenerate, DGeneratedGroup, DHotpatch, DImport, DInlineHint, DInstance, DInterface, DLaw,
+  DMachine, DMacro, DMacroBinding, DMeta, DMethod, DModuleProfile, DMutateAttr, DNamedDeclaration,
+  DOpaque, DOpaqueData, DOpenData, DPrim, DProof, DProp, DRecord, DRefine, DRefines, DReprBuilder,
+  DReprJustify, DReprSpecialize, DResolve, DResolveClause, DRewrite, DSig, DSource, DSpec, DStage,
+  DStageBranch, DStageEmit, DStageEmitValue, DStageLet, DStatic, DTestAttr, DTypeFamily,
+  DTypeInstance, DTypeSlots, DUnmodeled, DUnpackFields, DUnrollHint, DUpgrade, DWrapperLayout, Decl,
+  ExportFull, ExportItem, ExportModule, ExportName, FactCell, FactPayload, FactRow, HotpatchSpec,
+  MachineSyntax, MetaAttr, MetaDecl, MetaFact, MetaFnEq, MetaFnSig, MetaLattice, MetaLint, MetaRule,
+  MetaSnapshot, MetaTable, MetaTest, MetaUse, MkHotpatchSpec, MkMachineSyntax, MkRefinesSyntax,
+  MkUpgradeSyntax, Module, MutateCheckKind, MutatePluginKind, MutateSkipKind, PrimBody, Program,
+  RefinesSyntax, RewriteJustification, RewriteLaw, RewriteSyntax, RewriteTerm, TypeFamilyEq,
+  UpgradeSyntax, bench-spec-is-bench, compile-fail-category, compile-fail-expected, decls-of,
+  module-decls, mutate-attr-kind, mutate-attr-mutators, test-spec-is-test
+)
+import cinch/ast/codec (
+  source-clauses-document, source-identity-expr, source-identity-pats, source-identity-tokens,
+  source-identity-type, source-law-document, source-law-parameters
+)
+import cinch/document (JArr, JArrEnd, JBool, JNull, JNum, JStr, Json, canonical-bytes)
+import cinch/exactprint/trivia (extract-comments, trim-trailing-ws)
+import cinch/parse (parse-program)
+import data/bool as bool
+import data/list (List, foldr, map, reverse, sort-by)
+import data/list as list
+import data/nat (saturating-sub, to-int)
+import data/option (None, Option, Some)
+import data/ordering (EQ, GT, LT, Ordering)
+import data/result (Err, Ok, Result)
+import data/string (from-bytes, to-bytes)
+import data/string as string
+import text/parse (Failed, Parsed, render-bundle)
+import text/scan (join, string-contains, string-lines, string-split-on)
+import text/show (nat-to-string)
+
+export verify-ast-roundtrip
+
+is-lower-hex-char?: Char -> Bool
+is-lower-hex-char? c = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+
+is-hex16?: String -> Nat -> Bool
+is-hex16? s i =
+  if i >= 16 then True
+  else case string/char-at s i of
+    Some c | is-lower-hex-char? c -> is-hex16? s (i + 1)
+    _ -> False
+
+scrub-island-tails: List String -> List String -> List String -> (List String, List String)
+scrub-island-tails pieces acc hexes = case pieces of
+  [] -> (reverse acc, reverse hexes)
+  p : rest ->
+    if string/length p >= 16 && is-hex16? p 0 then
+      let hx = string/slice p 0 16
+          rem = string/slice p 16 (string/length p)
+      in scrub-island-tails rest (rem : acc) (hx : hexes)
+    else
+      scrub-island-tails rest (p : acc) hexes
+
+scrub-hex-lits: String -> List String -> String
+scrub-hex-lits s hexes = case hexes of
+  [] -> s
+  hx : rest ->
+    let needle = "\"0x" <> hx <> "\""
+        s1 = if string-contains needle s then join "\"0x\"" (string-split-on needle s) else s
+    in scrub-hex-lits s1 rest
+
+scrub-island-site-ids: String -> String
+scrub-island-site-ids s =
+  if bool/not (string-contains "$syntax-island" s) then s
+  else case string-split-on "__island_" s of
+    [] -> s
+    first : tails ->
+      let (clean-tails, hexes) = scrub-island-tails tails [] []
+          s1 = join "__island_" (first : clean-tails)
+      in scrub-hex-lits s1 hexes
+
+json-text: Json -> String
+json-text doc = case from-bytes (canonical-bytes doc) of
+  Some s -> scrub-island-site-ids s
+  None -> ""
+
+str-cmp: String -> String -> Ordering
+str-cmp a b = if a < b then LT else if a > b then GT else EQ
+
+sort-dedup-strs: List String -> List String
+sort-dedup-strs xs = dedup-sorted (sort-by str-cmp xs)
+
+dedup-sorted: List String -> List String
+dedup-sorted xs = case xs of
+  [] -> []
+  [a] -> [a]
+  a : b : rest ->
+    if a == b then dedup-sorted (b : rest)
+    else a : dedup-sorted (b : rest)
+
+jarr-list: List Json -> Json
+jarr-list xs = foldr JArr JArrEnd xs
+
+jstr-list: List String -> Json
+jstr-list xs = jarr-list (map JStr xs)
+
+opt-str-json: Option String -> Json
+opt-str-json o = case o of
+  Some s -> JStr s
+  None -> JNull
+
+opt-expr-json: Option cinch/ast/Expr -> Json
+opt-expr-json o = case o of
+  Some e -> source-identity-expr e
+  None -> JNull
+
+ctors-json: List (String, cinch/ast/TypeExpr) -> Json
+ctors-json cs = jarr-list (map (\(n, ty) -> JArr (JStr n) (JArr (source-identity-type ty) JArrEnd)) cs)
+
+canonical-import-str: Decl -> Option String
+canonical-import-str d = case d of
+  DImport _ path mods alias members hidden args ->
+    let sorted-mods = sort-dedup-strs mods
+        sorted-members = sort-dedup-strs (map (\(m, as-opt) -> case as-opt of Some a -> m <> " as " <> a; None -> m) members)
+        sorted-hidden = sort-dedup-strs hidden
+        args-doc = jarr-list (map source-identity-expr args)
+        doc = jarr-list
+          [JStr path
+          , jstr-list sorted-mods
+          , opt-str-json alias
+          , jstr-list sorted-members
+          , jstr-list sorted-hidden
+          , args-doc
+          ]
+    in Some (json-text doc)
+  _ -> None
+
+export-item-json: ExportItem -> Json
+export-item-json it = case it of
+  ExportName _ parts -> JArr (JStr "Name") (JArr (JStr (join "/" parts)) JArrEnd)
+  ExportFull _ parts -> JArr (JStr "Full") (JArr (JStr (join "/" parts)) JArrEnd)
+  ExportModule _ m -> JArr (JStr "Module") (JArr (JStr m) JArrEnd)
+
+meta-decl-json: MetaDecl -> Json
+meta-decl-json md = case md of
+  MetaTable _ n fields -> jarr-list [JStr "MetaTable", JStr n, ctors-json fields]
+  MetaLattice _ n ps ty -> jarr-list [JStr "MetaLattice", JStr n, source-law-parameters ps, source-identity-type ty]
+  MetaAttr _ n ps payload targets ->
+    jarr-list [JStr "MetaAttr", JStr n, source-law-parameters ps, (case payload of Some t -> source-identity-type t; None -> JNull), jstr-list targets]
+  MetaRule _ sc n ty body ->
+    jarr-list [JStr "MetaRule", JBool sc, JStr n, (case ty of Some t -> source-identity-type t; None -> JNull), source-identity-expr body]
+  MetaLint _ sc n body _ ->
+    jarr-list [JStr "MetaLint", JBool sc, JStr n, source-identity-expr body]
+  MetaTest _ n body ->
+    jarr-list [JStr "MetaTest", JStr n, source-identity-expr body]
+  MetaFnSig _ n ty ->
+    jarr-list [JStr "MetaFnSig", JStr n, source-identity-type ty]
+  MetaFnEq _ n pats body ->
+    jarr-list [JStr "MetaFnEq", JStr n, source-identity-pats pats, source-identity-expr body]
+  MetaFact _ sc tbl payload ->
+    let pj = case payload of
+          FactRow fields -> jarr-list (JStr "Row" : map (\(k, v) -> jarr-list [JStr k, source-identity-expr v]) fields)
+          FactCell keys val -> jarr-list [JStr "Cell", jarr-list (map source-identity-expr keys), source-identity-expr val]
+    in jarr-list [JStr "MetaFact", JBool sc, JStr tbl, pj]
+  MetaUse _ p args alias ->
+    jarr-list [JStr "MetaUse", JStr p, jarr-list (map source-identity-expr args), opt-str-json alias]
+  MetaSnapshot _ n opts tbl src ->
+    jarr-list
+      [JStr "MetaSnapshot"
+      , JStr n
+      , jarr-list (map (\(k, v) -> jarr-list [JStr k, source-identity-expr v]) opts)
+      , opt-str-json tbl
+      , opt-expr-json src
+      ]
+
+contract-clause-json: ContractClause -> Json
+contract-clause-json c = case c of
+  ContractFormula _ op body -> jarr-list [JStr "Formula", JStr op, source-identity-expr body]
+  ContractLeadsTo _ op l r -> jarr-list [JStr "LeadsTo", JStr op, source-identity-expr l, source-identity-expr r]
+  ContractDeadlockFree _ op -> jarr-list [JStr "DeadlockFree", JStr op]
+  ContractAssume _ body -> jarr-list [JStr "Assume", source-identity-expr body]
+  ContractAssumed _ txt -> jarr-list [JStr "Assumed", JStr txt]
+  ContractAssumeFair _ st acts -> jarr-list [JStr "Fair", JBool st, jstr-list acts]
+
+rewrite-just-json: RewriteJustification -> Json
+rewrite-just-json rj = case rj of
+  RewriteTerm e -> jarr-list [JStr "Term", source-identity-expr e]
+  RewriteLaw _ m l args -> jarr-list [JStr "Law", JStr m, JStr l, jarr-list (map source-identity-expr args)]
+
+prim-body-json: PrimBody -> Json
+prim-body-json b = case b of
+  PrimBody _ kind txt safe conds _ just uses imms ->
+    jarr-list
+      [JStr kind
+      , JStr txt
+      , JBool safe
+      , jarr-list (map source-identity-expr conds)
+      , (case just of Some j -> rewrite-just-json j; None -> JNull)
+      , ctors-json uses
+      , jarr-list (map (\n -> JNum (to-int n)) imms)
+      ]
+
+#[diverges]
+decl-canonical-json: Decl -> Json
+decl-canonical-json d = case d of
+  DSig _ n ty -> jarr-list [JStr "DSig", JStr n, source-identity-type ty]
+  DFun _ n clauses -> jarr-list [JStr "DFun", JStr n, source-clauses-document clauses]
+  DMethod _ lbl n ty -> jarr-list [JStr "DMethod", JStr lbl, JStr n, source-identity-type ty]
+  DLaw _ n lw -> jarr-list [JStr "DLaw", JStr n, source-law-document lw]
+  DRewrite _ n (RewriteSyntax dir ps ty lhs rhs guard just) ->
+    jarr-list [JStr "DRewrite", JStr n, JBool dir, source-law-parameters ps, source-identity-type ty, source-identity-expr lhs, source-identity-expr rhs, opt-expr-json guard, rewrite-just-json just]
+  DData _ n ps ctors -> jarr-list [JStr "DData", JStr n, source-law-parameters ps, ctors-json ctors]
+  DRecord _ n ps fields -> jarr-list [JStr "DRecord", JStr n, source-law-parameters ps, ctors-json fields]
+  DCodata _ n ps fields -> jarr-list [JStr "DCodata", JStr n, source-law-parameters ps, ctors-json fields]
+  DEffect _ n ps ops -> jarr-list [JStr "DEffect", JStr n, source-law-parameters ps, ctors-json ops]
+  DOpenData _ n sc ps cs -> jarr-list [JStr "DOpenData", JStr n, JStr sc, source-law-parameters ps, ctors-json cs]
+  DExtend _ n cs -> jarr-list [JStr "DExtend", JStr n, ctors-json cs]
+  DOpaque _ n ps ty -> jarr-list [JStr "DOpaque", JStr n, source-law-parameters ps, source-identity-type ty]
+  DRefine _ n ps b ty -> jarr-list [JStr "DRefine", JStr n, source-law-parameters ps, source-law-parameters [b], source-identity-type ty]
+  DProp _ n ps ty -> jarr-list [JStr "DProp", JStr n, source-law-parameters ps, source-identity-type ty]
+  DClass _ n ps members -> jarr-list [JStr "DClass", JStr n, source-law-parameters ps, jarr-list (map decl-canonical-json (decls-of members))]
+  DInstance _ fl n ps ty members -> jarr-list [JStr "DInstance", JBool fl, JStr n, source-law-parameters ps, source-identity-type ty, jarr-list (map decl-canonical-json (decls-of members))]
+  DFixity _ assoc prec ops -> jarr-list [JStr "DFixity", JStr assoc, JNum (to-int prec), jstr-list ops]
+  DExport _ _ items -> jarr-list [JStr "DExport", jarr-list (map export-item-json items)]
+  DMeta _ md -> jarr-list [JStr "DMeta", meta-decl-json md]
+  DForeign _ dir abi sym n ty -> jarr-list [JStr "DForeign", JStr dir, JStr abi, JStr sym, JStr n, source-identity-type ty]
+  DStatic _ n ty tls align -> jarr-list [JStr "DStatic", JStr n, source-identity-type ty, (case tls of Some b -> JBool b; None -> JNull), JNum (to-int align)]
+  DPrim _ n ty sp-opt bodies -> jarr-list [JStr "DPrim", JStr n, source-identity-type ty, opt-expr-json sp-opt, jarr-list (map prim-body-json bodies)]
+  DModuleProfile _ p -> jarr-list [JStr "DModuleProfile", JStr p]
+  DProof _ inner -> jarr-list [JStr "DProof", decl-canonical-json inner]
+  DSpec _ inner -> jarr-list [JStr "DSpec", decl-canonical-json inner]
+  DCorec _ inner -> jarr-list [JStr "DCorec", decl-canonical-json inner]
+  DTypeFamily _ n ps ret closed eqs ->
+    let eqs-j = jarr-list (map (\(TypeFamilyEq _ h l r) -> jarr-list [JStr h, source-identity-type l, source-identity-type r]) eqs)
+    in jarr-list [JStr "DTypeFamily", JStr n, source-law-parameters ps, (case ret of Some t -> source-identity-type t; None -> JNull), JBool closed, eqs-j]
+  DTypeInstance _ n l r -> jarr-list [JStr "DTypeInstance", JStr n, source-identity-type l, source-identity-type r]
+  DDataFamily _ n ps -> jarr-list [JStr "DDataFamily", JStr n, source-law-parameters ps]
+  DDataInstance _ n ty cs -> jarr-list [JStr "DDataInstance", JStr n, source-identity-type ty, ctors-json cs]
+  DContract _ k n def cs -> jarr-list [JStr "DContract", JStr k, JStr n, JStr def, jarr-list (map contract-clause-json cs)]
+  DMachine _ n (MkMachineSyntax st init acts fair sf fe maxs obs) ->
+    jarr-list [JStr "DMachine", JStr n, source-identity-type st, source-identity-expr init, jstr-list acts, jstr-list fair, jstr-list sf, jstr-list fe, (case maxs of Some m -> JNum (to-int m); None -> JNull), opt-expr-json obs]
+  DRefines _ c (MkRefinesSyntax abs vw ms) -> jarr-list [JStr "DRefines", JStr c, JStr abs, source-identity-expr vw, opt-expr-json ms]
+  DUpgrade _ (MkUpgradeSyntax o nw mig rb rel strat) -> jarr-list [JStr "DUpgrade", JStr o, JStr nw, opt-expr-json mig, opt-expr-json rb, opt-expr-json rel, opt-str-json strat]
+  DHotpatch _ res -> jarr-list [JStr "DHotpatch", (case res of Err e -> JStr ("Err:" <> e); Ok (MkHotpatchSpec k n sl st sr vr) -> jarr-list [JStr k, JStr n, JStr sl, opt-str-json st])]
+  DConditional _ conds inner -> jarr-list [JStr "DConditional", jarr-list (map source-identity-expr conds), decl-canonical-json inner]
+  DWrapperLayout _ n k fs -> jarr-list [JStr "DWrapperLayout", JStr n, JStr k, jstr-list fs]
+  DCapability _ n -> jarr-list [JStr "DCapability", JStr n]
+  DTypeSlots _ n ps d0 -> jarr-list [JStr "DTypeSlots", JStr n, source-law-parameters ps, source-identity-type d0]
+  DDataMult _ n m -> jarr-list [JStr "DDataMult", JStr n, JStr m]
+  DOpaqueData _ n cs -> jarr-list [JStr "DOpaqueData", JStr n, jstr-list cs]
+  DUnpackFields _ n fs -> jarr-list [JStr "DUnpackFields", JStr n, jarr-list (map (\(f, b) -> jarr-list [JStr f, JBool b]) fs)]
+  DInlineHint _ n r -> jarr-list [JStr "DInlineHint", JStr n, (case r of Ok s -> JStr ("Ok:" <> s); Err e -> JStr ("Err:" <> e))]
+  DUnrollHint _ n r -> jarr-list [JStr "DUnrollHint", JStr n, (case r of Ok s -> JStr ("Ok:" <> s); Err e -> JStr ("Err:" <> e))]
+  DTestAttr _ n r -> jarr-list [JStr "DTestAttr", JStr n, (case r of Err e -> JStr ("Err:" <> e); Ok s -> jarr-list [JBool (test-spec-is-test s), JBool s.ignored, JBool s.should-fail, JBool s.serial, jstr-list s.tags])]
+  DBenchAttr _ n r -> jarr-list [JStr "DBenchAttr", JStr n, (case r of Err e -> JStr ("Err:" <> e); Ok s -> jarr-list [JBool (bench-spec-is-bench s), JBool s.ignored, opt-str-json s.group, jstr-list s.tags])]
+  DCompileFailAttr _ n r -> jarr-list [JStr "DCompileFailAttr", JStr n, (case r of Err e -> JStr ("Err:" <> e); Ok s -> jarr-list [opt-str-json (compile-fail-category s), opt-str-json (compile-fail-expected s)])]
+  DMutateAttr _ n r -> jarr-list [JStr "DMutateAttr", JStr n, (case r of Err e -> JStr ("Err:" <> e); Ok s -> jarr-list [JStr (case mutate-attr-kind s of MutateCheckKind -> "check"; MutateSkipKind -> "skip"; _ -> "plugin"), jstr-list (mutate-attr-mutators s)])]
+  DReprBuilder _ n ps e -> jarr-list [JStr "DReprBuilder", JStr n, source-identity-pats ps, source-identity-expr e]
+  DReprJustify _ n ps e -> jarr-list [JStr "DReprJustify", JStr n, source-identity-pats ps, source-identity-expr e]
+  DReprSpecialize _ n ps e o -> jarr-list [JStr "DReprSpecialize", JStr n, source-identity-pats ps, source-identity-expr e, opt-expr-json o]
+  DResolve _ fl n ps ty o inner -> jarr-list [JStr "DResolve", JBool fl, JStr n, source-law-parameters ps, source-identity-type ty, (case o of Some t -> source-identity-type t; None -> JNull), decl-canonical-json inner]
+  DResolveClause _ o ps ty inner -> jarr-list [JStr "DResolveClause", opt-str-json o, jarr-list (map (\(a, b) -> jarr-list [JStr a, JStr b]) ps), source-identity-type ty, decl-canonical-json inner]
+  DMacroBinding _ n -> jarr-list [JStr "DMacroBinding", JStr n]
+  DNamedDeclaration _ e inner -> jarr-list [JStr "DNamedDeclaration", source-identity-expr e, decl-canonical-json inner]
+  DDeclarationMacro _ n ps inner -> jarr-list [JStr "DDeclarationMacro", JStr n, source-identity-pats ps, decl-canonical-json inner]
+  DEmitMacro _ n toks -> jarr-list [JStr "DEmitMacro", JStr n, source-identity-tokens toks]
+  DGeneratedGroup _ a b inner -> jarr-list [JStr "DGeneratedGroup", JStr a, JStr b, decl-canonical-json inner]
+  DMacro _ inner -> jarr-list [JStr "DMacro", decl-canonical-json inner]
+  DStage _ inner -> jarr-list [JStr "DStage", decl-canonical-json inner]
+  DGenerate _ inner -> jarr-list [JStr "DGenerate", decl-canonical-json inner]
+  DStageLet _ e -> jarr-list [JStr "DStageLet", source-identity-expr e]
+  DStageEmitValue _ e -> jarr-list [JStr "DStageEmitValue", source-identity-expr e]
+  DStageEmit _ inner -> jarr-list [JStr "DStageEmit", decl-canonical-json inner]
+  DStageBranch _ c y n -> jarr-list [JStr "DStageBranch", source-identity-expr c, decl-canonical-json y, decl-canonical-json n]
+  DDecl _ a b -> jarr-list [JStr "DDecl", decl-canonical-json a, decl-canonical-json b]
+  DDeclsEnd _ -> JStr "DDeclsEnd"
+  DSource _ n _ -> jarr-list [JStr "DSource", JStr n]
+  DInterface _ n h _ -> jarr-list [JStr "DInterface", JStr n, JStr h]
+  DExternal _ n c _ _ -> jarr-list [JStr "DExternal", JStr n, JStr c]
+  DImport _ _ _ _ _ _ _ -> JStr "DImport"
+  DUnmodeled _ txt ->
+    let clean = join "\n" (map trim-trailing-ws (string-lines txt))
+    in jarr-list [JStr "DUnmodeled", JStr clean]
+
+module-canonical-fingerprint: Module -> (String, List String, List String)
+module-canonical-fingerprint m =
+  let ds = module-decls m
+      imps = sort-dedup-strs (list/filter-map canonical-import-str ds)
+      non-imps = list/filter-map (\d -> case canonical-import-str d of Some _ -> None; None -> Some (json-text (decl-canonical-json d))) ds
+  in (m.name, imps, non-imps)
+
+compare-modules: String -> Nat -> List Module -> List Module -> Result String Unit
+compare-modules path idx ms1 ms2 = case (ms1, ms2) of
+  ([], []) -> Ok ()
+  (m1 : r1, m2 : r2) ->
+    let (n1, i1, d1) = module-canonical-fingerprint m1
+        (n2, i2, d2) = module-canonical-fingerprint m2
+    in if n1 /= n2 then
+         Err ("[E-FMT-AST-DRIFT] `" <> path <> "` module #" <> nat-to-string idx <> " name changed (`" <> n1 <> "` -> `" <> n2 <> "`)")
+       else if i1 /= i2 then
+         Err ("[E-FMT-AST-DRIFT] `" <> path <> "` module `" <> n1 <> "` import set changed")
+       else if list/length-nat d1 /= list/length-nat d2 then
+         Err ("[E-FMT-AST-DRIFT] `" <> path <> "` module `" <> n1 <> "` declaration count changed (" <> nat-to-string (list/length-nat d1) <> " -> " <> nat-to-string (list/length-nat d2) <> ")")
+       else if d1 /= d2 then
+         Err ("[E-FMT-AST-DRIFT] `" <> path <> "` module `" <> n1 <> "` AST drifted")
+       else
+         compare-modules path (idx + 1) r1 r2
+  _ -> Err ("[E-FMT-AST-DRIFT] `" <> path <> "` module count changed")
+
+verify-ast-roundtrip: String -> String -> Program -> String -> Result String Unit
+verify-ast-roundtrip path orig-src orig-prog formatted-src =
+  let orig-comments = extract-comments orig-src
+      new-comments = extract-comments formatted-src
+  in if orig-comments /= new-comments then
+       Err ("[E-FMT-AST-DRIFT] comment stream changed in `" <> path <> "` (before: " <> nat-to-string (list/length-nat orig-comments) <> ", after: " <> nat-to-string (list/length-nat new-comments) <> ")")
+     else case parse-program path (to-bytes formatted-src) of
+       Failed bundle ->
+         Err ("[E-FMT-AST-DRIFT] formatted output for `" <> path <> "` failed to re-parse: " <> render-bundle bundle)
+       Parsed new-prog _ ->
+         compare-modules path 0 orig-prog.modules new-prog.modules

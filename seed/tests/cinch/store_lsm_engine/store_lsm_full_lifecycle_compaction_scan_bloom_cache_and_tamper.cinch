@@ -1,0 +1,280 @@
+
+import store/lsm/engine as lsm-engine
+import data/mutable/var as var
+import data/int as int
+import data/bool
+import data/bytes
+import data/machine
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/mutable/hash-table as hash-table
+import data/mutable/var (read, write)
+import engine/sim
+import engine/sim/faults
+import engine/types
+import prim/atomic
+import store/lsm/bloom as bloom
+import store/lsm/buffer-pool as buffer-pool
+import store/lsm/mem-table
+import store/lsm/compaction
+import store/lsm/engine (
+  ok, status-found, status-not-found, status-corrupt, StorageOps, sim-storage-ops, level-table-count,
+  bloom-skips, cache-hits, disk-reads, manifest, put-raw, delete-raw, get-raw, range-scan-raw, flush,
+  compact)
+import store/wal/engine as wal-engine
+
+-- Write fixed 8-byte sortable ASCII key "k0000000" .. "k0009999" into `buf`.
+#[no-alloc]
+write-key: I64 -> U32 -> [MVar] Unit
+write-key buf idx = do
+  let d3 = div-u32 idx 1000
+  let r3 = rem-u32 idx 1000
+  let d2 = div-u32 r3 100
+  let r2 = rem-u32 r3 100
+  let d1 = div-u32 r2 10
+  let d0 = rem-u32 r2 10
+  _0 <- raw-store-u8 buf 107
+  _1 <- raw-store-u8 (wrapping-add-i64 buf 1) 48
+  _2 <- raw-store-u8 (wrapping-add-i64 buf 2) 48
+  _3 <- raw-store-u8 (wrapping-add-i64 buf 3) 48
+  _4 <- raw-store-u8 (wrapping-add-i64 buf 4) (wrapping-add-u8 48 (wrapping-u32-to-u8 d3))
+  _5 <- raw-store-u8 (wrapping-add-i64 buf 5) (wrapping-add-u8 48 (wrapping-u32-to-u8 d2))
+  _6 <- raw-store-u8 (wrapping-add-i64 buf 6) (wrapping-add-u8 48 (wrapping-u32-to-u8 d1))
+  raw-store-u8 (wrapping-add-i64 buf 7) (wrapping-add-u8 48 (wrapping-u32-to-u8 d0))
+
+-- Insert keys [i .. end) with value = base + i.
+put-range: forall (r: Region). StorageOps r -> lsm-engine/Engine -> I64 -> I64 -> U32 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] Bool
+put-range ops eng kbuf vbuf i end base =
+  if ge-u32 i end then True
+  else do
+    _k <- write-key kbuf i
+    _v <- raw-store-u64 vbuf (wrapping-add-u64 base (u32-to-u64 i))
+    rc <- put-raw ops eng kbuf 8 vbuf 8
+    if ne-u32 rc ok then False
+      else put-range ops eng kbuf vbuf (wrapping-add-u32 i 1) end base
+
+-- Delete keys [i .. end).
+del-range: forall (r: Region). StorageOps r -> lsm-engine/Engine -> I64 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] Bool
+del-range ops eng kbuf i end =
+  if ge-u32 i end then True
+  else do
+    _k <- write-key kbuf i
+    rc <- delete-raw ops eng kbuf 8
+    if ne-u32 rc ok then False
+      else del-range ops eng kbuf (wrapping-add-u32 i 1) end
+
+-- Verify keys [i .. end) have exact value = base + idx.
+check-present-range: forall (r: Region). StorageOps r -> lsm-engine/Engine -> I64 -> I64 -> U32 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] Bool
+check-present-range ops eng kbuf obuf i end base =
+  if ge-u32 i end then True
+  else do
+    _k <- write-key kbuf i
+    r <- get-raw ops eng kbuf 8 obuf 64
+    if ne-u32 r.lg-status status-found || ne-u32 r.lg-val-len 8 then False
+      else if ne-u64 (raw-load-u64 obuf) (wrapping-add-u64 base (u32-to-u64 i)) then False
+      else check-present-range ops eng kbuf obuf (wrapping-add-u32 i 1) end base
+
+-- Verify keys [i .. end) are NOT FOUND.
+check-absent-range: forall (r: Region). StorageOps r -> lsm-engine/Engine -> I64 -> I64 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] Bool
+check-absent-range ops eng kbuf obuf i end =
+  if ge-u32 i end then True
+  else do
+    _k <- write-key kbuf i
+    r <- get-raw ops eng kbuf 8 obuf 64
+    if ne-u32 r.lg-status status-not-found then False
+      else check-absent-range ops eng kbuf obuf (wrapping-add-u32 i 1) end
+
+-- Probe absent odd keys "k0000001", "k0000003", ... inside SSTable [k0000000..k0000400] range.
+probe-bloom-negatives: forall (r: Region). StorageOps r -> lsm-engine/Engine -> I64 -> I64 -> U32 -> U32 -> [IO, IO r, MVar, Mut r] Bool
+probe-bloom-negatives ops eng kbuf obuf i end =
+  if ge-u32 i end then True
+  else do
+    _k <- write-key kbuf (wrapping-add-u32 (wrapping-shl-u32 i 1) 1)
+    r <- get-raw ops eng kbuf 8 obuf 64
+    if ne-u32 r.lg-status status-not-found then False
+      else probe-bloom-negatives ops eng kbuf obuf (wrapping-add-u32 i 1) end
+
+-- Put even keys 0, 2, 4, ..., 2*(n-1).
+put-even-keys: forall (r: Region). StorageOps r -> lsm-engine/Engine -> I64 -> I64 -> U32 -> U32 -> U64 -> [IO, IO r, MVar, Mut r] Bool
+put-even-keys ops eng kbuf vbuf i n base =
+  if ge-u32 i n then True
+  else do
+    let k = wrapping-shl-u32 i 1
+    _k <- write-key kbuf k
+    _v <- raw-store-u64 vbuf (wrapping-add-u64 base (u32-to-u64 k))
+    rc <- put-raw ops eng kbuf 8 vbuf 8
+    if ne-u32 rc ok then False
+      else put-even-keys ops eng kbuf vbuf (wrapping-add-u32 i 1) n base
+
+run-lifecycle: forall (r: Region). I64 -> [IO, IO r, MVar, Mut r] U32
+run-lifecycle scratch = do
+  let kbuf = scratch
+  let vbuf = wrapping-add-i64 scratch 64
+  let obuf = wrapping-add-i64 scratch 128
+  let sbuf = wrapping-add-i64 scratch 256
+  let ebuf = wrapping-add-i64 scratch 320
+  w <- world-new 0x123456789ABCDEF0 clean
+  wal-fd <- disk-open w 4096 4096
+  man-fd <- disk-open w 4096 16
+  sst-map <- hash-table/new
+  ops <- sim-storage-ops w 4096 1024 sst-map
+  let cfg = lsm-engine/Config 65536 60000 64 4 4 64 4194304 16384 1
+  case lsm-engine/new wal-fd man-fd cfg of
+    None -> 1
+    Some eng -> do
+      e-init <- lsm-engine/init ops eng
+      case io-error-is-ok e-init of
+        False -> do
+          _ <- lsm-engine/destroy eng
+          2
+        True -> do
+          -- Phase 1: Put keys 0..29 (base 1000) -> flush to L0 -> compact L0->L1 -> compact L1->L2!
+          ok1 <- put-range ops eng kbuf vbuf 0 30 1000
+          fl1 <- flush ops eng
+          c1 <- compact ops eng
+          c2 <- compact ops eng
+          case not ok1 || ne-u32 fl1 ok || ne-u32 c1.cres-status compact-ok || ne-u32 c2.cres-status compact-ok of
+            True -> do
+              _ <- lsm-engine/destroy eng
+              3
+            False ->
+              case ne-u32 (level-table-count eng 2) 1 || ne-u32 (level-table-count eng 0) 0 || ne-u32 (level-table-count eng 1) 0 of
+                True -> do
+                  _ <- lsm-engine/destroy eng
+                  4
+                False -> do
+                  -- Phase 2: Delete keys 10..19 AND overwrite keys 0..4 (base 2000) -> flush to L0 -> compact L0->L1!
+                  ok2 <- del-range ops eng kbuf 10 20 && put-range ops eng kbuf vbuf 0 5 2000
+                  fl2 <- flush ops eng
+                  c3 <- compact ops eng
+                  case not ok2 || ne-u32 fl2 ok || ne-u32 c3.cres-status compact-ok of
+                    True -> do
+                      _ <- lsm-engine/destroy eng
+                      5
+                    False ->
+                      case ne-u64 c3.cres-tombstones-dropped 0 || ne-u32 (level-table-count eng 1) 1 of
+                        True -> do
+                          _ <- lsm-engine/destroy eng
+                          6
+                        False -> do
+                          chk2 <- check-present-range ops eng kbuf obuf 0 5 2000 && check-present-range ops eng kbuf obuf 5 10 1000 && check-absent-range ops eng kbuf obuf 10 20 && check-present-range ops eng kbuf obuf 20 30 1000
+                          case not chk2 of
+                            True -> do
+                              _ <- lsm-engine/destroy eng
+                              7
+                            False -> do
+                              -- Phase 3: Compact L1->L2 (bottommost!): tombstones delete L2 keys 10..19 AND are GC'd!
+                              c4 <- compact ops eng
+                              case ne-u32 c4.cres-status compact-ok || ne-u64 c4.cres-tombstones-dropped 10 of
+                                True -> do
+                                  _ <- lsm-engine/destroy eng
+                                  8
+                                False -> do
+                                  chk3 <- check-present-range ops eng kbuf obuf 0 5 2000 && check-present-range ops eng kbuf obuf 5 10 1000 && check-absent-range ops eng kbuf obuf 10 20 && check-present-range ops eng kbuf obuf 20 30 1000
+                                  case not chk3 of
+                                    True -> do
+                                      _ <- lsm-engine/destroy eng
+                                      9
+                                    False -> do
+                                      -- Phase 4: Cross-level sorted Range Scan spanning L2 + L0 + Active MemTable!
+                                      ok4a <- put-range ops eng kbuf vbuf 12 16 3000
+                                      fl4 <- flush ops eng
+                                      ok4b <- del-range ops eng kbuf 22 25
+                                      _k14 <- write-key kbuf 14
+                                      _v14 <- raw-store-u64 vbuf 9999
+                                      rc14 <- put-raw ops eng kbuf 8 vbuf 8
+                                      case not ok4a || ne-u32 fl4 ok || not ok4b || ne-u32 rc14 ok of
+                                        True -> do
+                                          _ <- lsm-engine/destroy eng
+                                          10
+                                        False -> do
+                                          _ws <- write-key sbuf 3
+                                          _we <- write-key ebuf 25
+                                          scan-bad <- var/new False
+                                          prev-k <- var/new (0: U64)
+                                          sum-v <- var/new (0: U64)
+                                          scanned <- range-scan-raw ops eng sbuf 8 ebuf 8 (\ka kl va vl _sq ->
+                                            if ne-u32 kl 8 || ne-u32 vl 8 then do
+                                              _ <- write scan-bad True
+                                              False
+                                            else do
+                                              kv <- raw-load-u64 va
+                                              cur-sum <- read sum-v
+                                              _ <- write sum-v (wrapping-add-u64 cur-sum kv)
+                                              b6 <- raw-load-u8 (wrapping-add-i64 ka 6)
+                                              b7 <- raw-load-u8 (wrapping-add-i64 ka 7)
+                                              let knum = wrapping-add-u64 (wrapping-mul-u64 (u8-to-u64 (wrapping-sub-u8 b6 48)) 10) (u8-to-u64 (wrapping-sub-u8 b7 48))
+                                              pk <- read prev-k
+                                              case le-u64 knum pk of
+                                                True -> do
+                                                  _ <- write scan-bad True
+                                                  False
+                                                False -> do
+                                                  _ <- write prev-k knum
+                                                  True)
+                                          case read scan-bad || ne-u32 scanned 14 || ne-u64 (read sum-v) 31147 of
+                                            True -> do
+                                              _ <- lsm-engine/destroy eng
+                                              11
+                                            False -> do
+                                              -- Phase 5: Bloom negative lookup skip & S3-FIFO page cache hit verification
+                                              ok5 <- put-even-keys ops eng kbuf vbuf 100 300 50000
+                                              fl5 <- flush ops eng
+                                              skips-before <- bloom-skips eng
+                                              ok-neg <- probe-bloom-negatives ops eng kbuf obuf 100 300
+                                              skips-after <- bloom-skips eng
+                                              let skips-delta = wrapping-sub-u64 skips-after skips-before
+                                              _warm <- check-present-range ops eng kbuf obuf 0 5 2000
+                                              hits-before <- cache-hits eng
+                                              reads-before <- disk-reads eng
+                                              ok-hot <- check-present-range ops eng kbuf obuf 0 5 2000
+                                              hits-after <- cache-hits eng
+                                              reads-after <- disk-reads eng
+                                              case not ok5 || ne-u32 fl5 ok || not ok-neg || lt-u64 skips-delta 150 of
+                                                True -> do
+                                                  _ <- lsm-engine/destroy eng
+                                                  12
+                                                False ->
+                                                  case not ok-hot || le-u64 hits-after hits-before || ne-u64 reads-after reads-before of
+                                                    True -> do
+                                                      _ <- lsm-engine/destroy eng
+                                                      13
+                                                    False -> do
+                                                      -- Phase 6: Castagnoli CRC32C tamper detection on SSTable data block!
+                                                      vm <- manifest eng
+                                                      t0 <- version-manifest-get-table vm 0
+                                                      t0-fd <- sst-file-fd t0
+                                                      _d1 <- lsm-engine/destroy eng
+                                                      case disk-pread w t0-fd 0 4096 of
+                                                        Err _ -> 14
+                                                        Ok blk-bytes ->
+                                                          if 42 < len blk-bytes then do
+                                                            let orig = get-u8 blk-bytes 42
+                                                            let _flip = set-u8 blk-bytes 42 (bit-xor-u8 orig 1)
+                                                            _pw <- disk-pwrite w t0-fd 0 blk-bytes
+                                                            _fs <- disk-fsync w t0-fd
+                                                            case lsm-engine/new wal-fd man-fd cfg of
+                                                              None -> 15
+                                                              Some eng2 -> do
+                                                                rec <- lsm-engine/recover ops eng2
+                                                                case ne-u32 rec.status ok of
+                                                                  True -> do
+                                                                    _ <- lsm-engine/destroy eng2
+                                                                    16
+                                                                  False -> do
+                                                                    -- Key 0 lives in L2 SSTable page 0 (now tampered!)
+                                                                    _k0 <- write-key kbuf 0
+                                                                    r-corrupt <- get-raw ops eng2 kbuf 8 obuf 64
+                                                                    _d2 <- lsm-engine/destroy eng2
+                                                                    if ne-u32 r-corrupt.lg-status status-corrupt then 17
+                                                                      else 0
+                                                          else 18
+
+main: forall (r: Region). [IO, IO r, MVar, Mut r] Int
+main = do
+  s-u64 <- engine-dma-alloc 4096 4096
+  if eq-u64 s-u64 0 then 99
+    else do
+      rc <- run-lifecycle (wrapping-u64-to-i64 s-u64)
+      _f <- engine-dma-free s-u64 4096
+      int/from-i64 (u32-to-i64 rc)

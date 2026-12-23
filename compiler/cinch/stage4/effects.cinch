@@ -1,0 +1,125 @@
+-- | Self-hosted Cinch Stage 4 64-bit Effect Row Polymorphism, Koka-Style
+-- Evidence Passing & Algebraic Handler Verification (`effect`, `perform`, `handle`).
+--
+-- Mirrors `tools/cinch-stage4/src/effects.rs` with zero-cost bitmask operations.
+
+import cinch/soa/storable (
+  ArenaIndex, DenseCol, dcol-empty, dcol-foldl, dcol-length, dcol-push, idx-to-u64, u64-to-idx
+)
+import data/bool (not)
+import data/machine (
+  bit-and-u64, bit-not-u64, bit-or-u64, eq-u32, eq-u64, ne-u64, wrapping-shl-u64,
+  wrapping-u64-to-u32
+)
+import data/option (None, Option, Some)
+import data/string (from-u64)
+import relation/eq (Eq)
+import text/show (Show, show)
+
+export EffectId (..), effect-id-raw, EffectRow (..), EffectEntry (..), HandlerKind, TailResumptive,
+  AbortivePrompt
+export EffectCheckStatus, EffectRowOk, UnhandledEffects
+export EffectSlab (..), effect-slab-empty, effect-slab-register
+export effect-row-pure, effect-row-open, effect-row-with-bit, effect-row-discharge
+export effect-row-union, effect-row-subsumed-by, effect-row-missing
+export effect-check-fn, effect-handler-kind
+
+#[repr(unboxed)]
+data EffectId
+  | EffectId: U64 -> EffectId
+
+effect-id-raw: EffectId -> U64
+effect-id-raw (EffectId w) = w
+
+instance Eq_EffectId: Eq EffectId
+  (==) (EffectId a) (EffectId b) = eq-u64 a b
+  (/=) (EffectId a) (EffectId b) = ne-u64 a b
+
+instance Show_EffectId: Show EffectId
+  show (EffectId w) = from-u64 w
+
+instance ArenaIndex_EffectId: ArenaIndex EffectId
+  idx-to-u64 (EffectId w) = w
+  u64-to-idx w = EffectId w
+
+no-row-var: U32
+no-row-var = 4294967295
+
+-- | Compact 64-bit polymorphic effect row (`fixed-mask` + optional `tail-var`).
+data EffectRow = {
+  fixed-mask: U64,
+  tail-var: U32,
+}
+
+effect-row-pure: EffectRow
+effect-row-pure = EffectRow 0 no-row-var
+
+effect-row-open: U64 -> U32 -> EffectRow
+effect-row-open mask tv = EffectRow mask tv
+
+effect-row-is-open: EffectRow -> Bool
+effect-row-is-open r = not (eq-u32 r.tail-var no-row-var)
+
+effect-row-with-bit: EffectRow -> U64 -> EffectRow
+effect-row-with-bit r bit =
+  EffectRow (bit-or-u64 r.fixed-mask (wrapping-shl-u64 1 (wrapping-u64-to-u32 bit))) r.tail-var
+
+effect-row-discharge: EffectRow -> U64 -> EffectRow
+effect-row-discharge r bit =
+  let cleared = bit-and-u64 r.fixed-mask (bit-not-u64 (wrapping-shl-u64 1 (wrapping-u64-to-u32 bit))) in
+  EffectRow cleared r.tail-var
+
+effect-row-union: EffectRow -> EffectRow -> EffectRow
+effect-row-union a b =
+  let tv = if effect-row-is-open a then a.tail-var else b.tail-var in
+  EffectRow (bit-or-u64 a.fixed-mask b.fixed-mask) tv
+
+effect-row-missing: EffectRow -> EffectRow -> U64
+effect-row-missing inferred declared =
+  if effect-row-is-open declared then 0
+  else bit-and-u64 inferred.fixed-mask (bit-not-u64 declared.fixed-mask)
+
+effect-row-subsumed-by: EffectRow -> EffectRow -> Bool
+effect-row-subsumed-by inferred declared =
+  eq-u64 (effect-row-missing inferred declared) 0
+
+data HandlerKind
+  | TailResumptive: HandlerKind
+  | AbortivePrompt: HandlerKind
+
+data EffectEntry = {
+  eff-name-hash: U64,
+  eff-bit: U64,
+  eff-is-abortive: Bool,
+}
+
+data EffectCheckStatus
+  | EffectRowOk: EffectCheckStatus
+  | UnhandledEffects: U64 -> EffectCheckStatus
+
+data EffectSlab = {
+  effects: DenseCol EffectId EffectEntry,
+}
+
+effect-slab-empty: EffectSlab
+effect-slab-empty = EffectSlab dcol-empty
+
+effect-slab-register: EffectSlab -> U64 -> Bool -> (EffectSlab, EffectId)
+effect-slab-register s name-h is-abort =
+  let
+    next-bit = dcol-length s.effects
+    (es, eid) = dcol-push s.effects (EffectEntry name-h next-bit is-abort)
+  in (EffectSlab es, eid)
+
+effect-handler-kind: EffectSlab -> U64 -> HandlerKind
+effect-handler-kind s name-h =
+  dcol-foldl (\acc e ->
+    if eq-u64 e.eff-name-hash name-h && e.eff-is-abortive then AbortivePrompt else acc
+  ) TailResumptive s.effects
+
+effect-check-fn: EffectRow -> U64 -> EffectRow -> EffectCheckStatus
+effect-check-fn performed handled-mask declared =
+  let
+    net = EffectRow (bit-and-u64 performed.fixed-mask (bit-not-u64 handled-mask)) performed.tail-var
+    missing = effect-row-missing net declared
+  in if eq-u64 missing 0 then EffectRowOk else UnhandledEffects missing

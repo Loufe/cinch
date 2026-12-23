@@ -21,7 +21,7 @@ def consumer(expressions:list[str],extra:str)->str:
         number=first//8;name=f'checks{number}'
         source+=f'\n  -- | Observe independent constructor fixture batch {number}.\n  {name} :: Unit -> Bool\n  {name} unit = all [\n'+',\n'.join(f'    ({value})' for value in expressions[first:first+8])+'\n    ]\n'
         dispatch=f'if batch == "{number}" then {name} () else '+dispatch
-    return source+'\n  -- | Execute only the selected bounded poison-quarantine batch.\n  selected :: String -> Bool\n  selected batch = '+dispatch+'\n  -- | Observe one independent process batch.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n'
+    return source+'\n  -- | Execute only the selected bounded poison-quarantine batch.\n  selected :: String -> Bool\n  selected batch = '+dispatch+'\n  -- | Observe one independent process batch.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process/args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n'
 
 def checks(group:str,rows:list[dict])->list[str]:
     """Render exact independent scalar or raw-byte observations into actual public operations."""
@@ -36,8 +36,8 @@ def main()->None:
     """Compile exact selected String/Bytes epochs and run normal plus poisoned ownership checks."""
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler',type=Path,required=True)
-    parser.add_argument('--string-source',type=Path,default=ROOT/'seed/prelude/Data/String.cinch')
-    parser.add_argument('--bytes-source',type=Path,default=ROOT/'seed/prelude/Data/Bytes.cinch')
+    parser.add_argument('--string-source',type=Path,default=ROOT/'packages/stdlib/data/string.cinch')
+    parser.add_argument('--bytes-source',type=Path,default=ROOT/'packages/stdlib/data/bytes.cinch')
     parser.add_argument('--epoch',choices=['source-override','fresh-embedded'],default='source-override')
     parser.add_argument('--artifacts',type=Path,required=True)
     parser.add_argument('--output',type=Path,required=True)

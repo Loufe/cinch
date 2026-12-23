@@ -1,0 +1,320 @@
+-- | Flat Structure-of-Arrays (SoA) Byte-Scanning Cinch Lexer, FNV-1a Hasher,
+-- and Top-Level Declaration Splitter in Pure Self-Hosted Cinch.
+
+data TokSlab = {
+  ts-src: Int, -- ByteBuf of concatenated source bytes
+  ts-kind: Int, -- ByteBuf (U8 per token)
+  ts-flags: Int, -- ByteBuf (U8 per token)
+  ts-col: Int, -- ByteBuf (U32 per token)
+  ts-off: Int, -- ByteBuf (U32 per token)
+  ts-len: Int, -- ByteBuf (U32 per token)
+  ts-hash: Int, -- ByteBuf (U64 per token)
+  ts-decl-start: Int, -- ByteBuf (U32 per decl: start token index)
+  ts-decl-end: Int, -- ByteBuf (U32 per decl: end token index)
+}
+
+tok-slab-new-cap : Int -> Int -> TokSlab
+tok-slab-new-cap src byte-len =
+  let
+    est = sh-max (shr-u64 byte-len 2) 64
+    dest = sh-max (shr-u64 byte-len 5) 64
+    tk = buf-new est
+    tf = buf-new est
+    tc = buf-new (shl-u64 est 2)
+    to = buf-new (shl-u64 est 2)
+    tl = buf-new (shl-u64 est 2)
+    th = buf-new (shl-u64 est 3)
+    ds = buf-new (shl-u64 dest 2)
+    de = buf-new (shl-u64 dest 2)
+  in TokSlab src tk tf tc to tl th ds de
+
+tok-slab-new : Int -> TokSlab
+tok-slab-new src = tok-slab-new-cap src (buf-len src)
+
+tok-count : TokSlab -> Int
+tok-count ts = buf-len ts.ts-kind
+
+tok-is-colon : TokSlab -> Int -> Bool
+tok-is-colon ts idx =
+  let k = buf-get-u8 ts.ts-kind idx
+  in k == tk-colon || (k == tk-op && u32v-get ts.ts-len idx == 1 && buf-get-u8 ts.ts-src (u32v-get ts.ts-off idx) == 58)
+
+tok-push : TokSlab -> Int -> Int -> Int -> Int -> Int -> Int
+tok-push ts kind flags col off len =
+  let
+    h = buf-fnv1a ts.ts-src off len
+    _ = buf-push-u8 ts.ts-kind kind
+    _ = buf-push-u8 ts.ts-flags (if kind == tk-op then bor-u64 flags fl-operator else flags)
+    _ = buf-push-u32 ts.ts-col col
+    _ = buf-push-u32 ts.ts-off off
+    _ = buf-push-u32 ts.ts-len len
+    _ = buf-push-u64 ts.ts-hash h
+  in 0
+
+-- ── Character Class Predicates ──────────────────────────────────────────────
+
+is-digit : Int -> Bool
+is-digit c = c >= 48 && c <= 57
+
+is-hex : Int -> Bool
+is-hex c = (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+
+is-upper : Int -> Bool
+is-upper c = c >= 65 && c <= 90
+
+is-lower : Int -> Bool
+is-lower c = c >= 97 && c <= 122
+
+is-ident-start : Int -> Bool
+is-ident-start c = is-lower c || is-upper c || c == 95
+
+is-ident-cont : Int -> Bool
+is-ident-cont c = is-lower c || is-upper c || is-digit c || c == 95 || c == 39
+
+is-op-char : Int -> Bool
+is-op-char c =
+  c == 43 || c == 45 || c == 42 || c == 47 || c == 37 || c == 61 || c == 60 || c == 62
+  || c == 33 || c == 38 || c == 124 || c == 94 || c == 126 || c == 36 || c == 46
+  || c == 64 || c == 63 || c == 35
+
+-- ── Scanners (all tail-recursive -> O(1) stack native loops!) ───────────────
+
+scan-ident : Int -> Int -> Int -> Int
+scan-ident src pos end =
+  if pos >= end then pos
+  else
+    let c = buf-get-u8 src pos
+    in if is-ident-cont c then scan-ident src (pos + 1) end
+    else if c == 45 && pos + 1 < end && is-ident-cont (buf-get-u8 src (pos + 1)) then
+      -- Cinch kebab-case identifier `foo-bar-baz`!
+      scan-ident src (pos + 1) end
+    else pos
+
+scan-digits : Int -> Int -> Int -> Int
+scan-digits src pos end =
+  if pos >= end then pos
+  else
+    let c = buf-get-u8 src pos
+    in if is-digit c || c == 95 then scan-digits src (pos + 1) end
+    else pos
+
+scan-float-exp : Int -> Int -> Int -> Int
+scan-float-exp src pos end =
+  if pos < end && (buf-get-u8 src pos == 101 || buf-get-u8 src pos == 69) then
+    let
+      p1 = pos + 1
+      p2 = if p1 < end && (buf-get-u8 src p1 == 43 || buf-get-u8 src p1 == 45) then p1 + 1 else p1
+    in scan-digits src p2 end
+  else pos
+
+scan-number : Int -> Int -> Int -> Int
+scan-number src pos end =
+  if pos >= end then pos
+  else
+    let c = buf-get-u8 src pos
+    in if is-hex c || c == 95 || c == 120 || c == 88 then
+      scan-number src (pos + 1) end
+    else pos
+
+scan-op : Int -> Int -> Int -> Int
+scan-op src pos end =
+  if pos >= end then pos
+  else
+    let c = buf-get-u8 src pos
+    in if c == 45 && pos + 1 < end && buf-get-u8 src (pos + 1) == 45 then pos
+    else if is-op-char c then scan-op src (pos + 1) end
+    else pos
+
+-- ── Main Lexer Loop (TCO -> tight ARM64 loop over raw source bytes!) ────────
+
+lex-loop : TokSlab -> Int -> Int -> Int -> Int -> Int
+lex-loop ts pos end line-start seen-on-line =
+  if pos >= end then 0
+  else
+    let
+      src = ts.ts-src
+      c = buf-get-u8 src pos
+    in if c == 10 then
+      -- newline
+      lex-loop ts (pos + 1) end (pos + 1) 0
+    else if c == 32 || c == 9 || c == 13 then
+      lex-loop ts (pos + 1) end line-start seen-on-line
+    else if c == 45 && pos + 1 < end && buf-get-u8 src (pos + 1) == 45 then
+      let next-p = skip-line-comment src (pos + 2) end
+      in lex-loop ts next-p end line-start seen-on-line
+    else if c == 123 && pos + 1 < end && buf-get-u8 src (pos + 1) == 45 then
+      let next-p = skip-block-comment src (pos + 2) end 1
+      in lex-loop ts next-p end line-start seen-on-line
+    else
+      let
+        col = pos - line-start
+        fl0 = if seen-on-line == 0 then fl-line-start else 0
+        fl1 = if col == 0 && seen-on-line == 0 then bor-u64 fl0 fl-col0 else fl0
+      in if is-ident-start c then
+        let
+          e = scan-ident src (pos + 1) end
+          kind = if is-upper c then tk-con else tk-word
+          _ = tok-push ts kind fl1 col pos (e - pos)
+        in lex-loop ts e end line-start 1
+      else if is-digit c then
+        let
+          e0 = scan-number src (pos + 1) end
+          is-fl = e0 + 1 < end && buf-get-u8 src e0 == 46 && is-digit (buf-get-u8 src (e0 + 1))
+          e = if is-fl then scan-float-exp src (scan-digits src (e0 + 1) end) end else e0
+          nk = if is-fl then tk-float else tk-int
+          _ = tok-push ts nk fl1 col pos (e - pos)
+        in lex-loop ts e end line-start 1
+      else if c == 34 then
+        let
+          e = scan-quoted src (pos + 1) end 34
+          _ = tok-push ts tk-str fl1 col pos (e - pos)
+        in lex-loop ts e end line-start 1
+      else if c == 39 then
+        let
+          e = scan-quoted src (pos + 1) end 39
+          _ = tok-push ts tk-char fl1 col pos (e - pos)
+        in lex-loop ts e end line-start 1
+      else if c == 58 then
+        -- ':' or '::' (tight ':' is type-sig `tk-colon`; whitespace-preceded ':' is cons `tk-op`!)
+        if pos + 1 < end && buf-get-u8 src (pos + 1) == 58 then
+          let _ = tok-push ts tk-op fl1 col pos 2
+          in lex-loop ts (pos + 2) end line-start 1
+        else
+          let
+            k-col = if pos > 0 && buf-get-u8 src (pos - 1) > 32 && buf-get-u8 src (pos - 1) /= 40 then tk-colon else tk-op
+            _ = tok-push ts k-col fl1 col pos 1
+          in lex-loop ts (pos + 1) end line-start 1
+      else if is-op-char c then
+        let
+          e = if c == 46 && pos + 1 < end && buf-get-u8 src (pos + 1) /= 46 then
+            pos + 1
+          else
+            scan-op src (pos + 1) end
+          _ = tok-push ts tk-op fl1 col pos (e - pos)
+        in lex-loop ts e end line-start 1
+      else
+        let _ = tok-push ts tk-punct (bor-u64 fl1 (delimiter-flags c)) col pos 1
+        in lex-loop ts (pos + 1) end line-start 1
+
+-- ── Top-Level Declaration Splitter (col 0 && delim depth == 0) ──────────────
+
+split-decls-loop : TokSlab -> Int -> Int -> Int
+split-decls-loop ts i n =
+  if i >= n then 0
+  else
+    let
+      fl = buf-get-u8 ts.ts-flags i
+      depth = delimiter-depth fl 0 tok-flag-open tok-flag-close
+      end = scan-boundary ts.ts-flags (i + 1) n depth fl-col0 tok-flag-open tok-flag-close
+      _ = if band-u64 fl fl-col0 /= 0 then
+        let
+          _ = u32v-push ts.ts-decl-start i
+          _ = u32v-push ts.ts-decl-end end
+        in 0
+      else 0
+    in split-decls-loop ts end n
+
+lex-module-into : TokSlab -> Int -> Int -> Int
+lex-module-into ts mod-start mod-end =
+  let
+    t0 = tok-count ts
+    _ = lex-loop ts mod-start mod-end mod-start 0
+    t1 = tok-count ts
+    _ = split-decls-loop ts t0 t1
+  in t1 - t0
+
+-- ── Multi-Core `par-for` Parallel Module Lexing & Deterministic Merge ───────
+
+data ParLexCtx = {
+  plc-src: Int,
+  plc-starts: Int,
+  plc-ends: Int,
+  plc-nmods: Int,
+  plc-slabs: Int, -- U64Vec[nmods] of per-module TokSlab pointers
+}
+
+par-lex-worker-loop : ParLexCtx -> Int -> Int -> Int
+par-lex-worker-loop ctx i n =
+  if i >= n then 0
+  else
+    let
+      s0 = u32v-get ctx.plc-starts i
+      s1 = u32v-get ctx.plc-ends i
+      lts = tok-slab-new-cap ctx.plc-src (s1 - s0)
+      _ = lex-module-into lts s0 s1
+      _ = u64v-set ctx.plc-slabs i lts
+    in par-lex-worker-loop ctx (i + 1) n
+
+par-lex-worker : ParTask -> Int
+par-lex-worker task =
+  let
+    ctx = task.pt-ctx
+    tid = task.pt-tid
+    nt = task.pt-n
+    nmods = ctx.plc-nmods
+    m0 = (tid * nmods) / nt
+    m1 = ((tid + 1) * nmods) / nt
+  in par-lex-worker-loop ctx m0 m1
+
+merge-decl-spans-rebased : Int -> Int -> Int -> Int -> Int -> Int -> Int
+merge-decl-spans-rebased dst-s dst-e src-s src-e tok-base i =
+  if i >= u32v-len src-s then 0
+  else
+    let
+      _ = u32v-push dst-s (u32v-get src-s i + tok-base)
+      _ = u32v-push dst-e (u32v-get src-e i + tok-base)
+    in merge-decl-spans-rebased dst-s dst-e src-s src-e tok-base (i + 1)
+
+merge-tok-slab-into : TokSlab -> TokSlab -> Int
+merge-tok-slab-into dst src =
+  let
+    tbase = tok-count dst
+    _ = buf-push-buf dst.ts-kind src.ts-kind 0 (buf-len src.ts-kind)
+    _ = buf-push-buf dst.ts-flags src.ts-flags 0 (buf-len src.ts-flags)
+    _ = buf-push-buf dst.ts-col src.ts-col 0 (buf-len src.ts-col)
+    _ = buf-push-buf dst.ts-off src.ts-off 0 (buf-len src.ts-off)
+    _ = buf-push-buf dst.ts-len src.ts-len 0 (buf-len src.ts-len)
+    _ = buf-push-buf dst.ts-hash src.ts-hash 0 (buf-len src.ts-hash)
+    _ = merge-decl-spans-rebased dst.ts-decl-start dst.ts-decl-end src.ts-decl-start src.ts-decl-end tbase 0
+    _ = buf-free src.ts-kind
+    _ = buf-free src.ts-flags
+    _ = buf-free src.ts-col
+    _ = buf-free src.ts-off
+    _ = buf-free src.ts-len
+    _ = buf-free src.ts-hash
+    _ = buf-free src.ts-decl-start
+    _ = buf-free src.ts-decl-end
+  in 0
+
+merge-par-lex-loop : TokSlab -> Int -> Int -> Int -> Int
+merge-par-lex-loop dst slabs i n =
+  if i >= n then 0
+  else
+    let
+      lts = u64v-get slabs i
+      _ = merge-tok-slab-into dst lts
+    in merge-par-lex-loop dst slabs (i + 1) n
+
+lex-all-mods-par : TokSlab -> Int -> Int -> Int -> Int
+lex-all-mods-par ts mod-starts mod-ends n-mods =
+  if n-mods < 4 then
+    par-lex-seq ts mod-starts mod-ends 0 n-mods
+  else
+    let
+      slabs = buf-resize-zero (buf-new (shl-u64 n-mods 3)) (shl-u64 n-mods 3)
+      ctx = ParLexCtx ts.ts-src mod-starts mod-ends n-mods slabs
+      nw = sh-min n-mods 8
+      _ = par-for nw par-lex-worker ctx
+      _ = merge-par-lex-loop ts slabs 0 n-mods
+      _ = buf-free slabs
+    in 0
+
+par-lex-seq : TokSlab -> Int -> Int -> Int -> Int -> Int
+par-lex-seq ts mod-starts mod-ends i n =
+  if i >= n then 0
+  else
+    let
+      s0 = u32v-get mod-starts i
+      s1 = u32v-get mod-ends i
+      _ = lex-module-into ts s0 s1
+    in par-lex-seq ts mod-starts mod-ends (i + 1) n

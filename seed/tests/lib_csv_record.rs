@@ -9,16 +9,16 @@ fn run(source: &str) {
     for (name, contents) in [
         (
             "Text.Csv.Record",
-            include_str!("../prelude/Text/Csv/Record.cinch"),
+            include_str!("../../packages/stdlib/text/csv/record.cinch"),
         ),
-        ("Effect.Csv", include_str!("../prelude/Effect/Csv.cinch")),
+        ("Effect.Csv", include_str!("../../packages/stdlib/effect/csv.cinch")),
         (
             "Effect.Stream",
-            include_str!("../prelude/Effect/Stream.cinch"),
+            include_str!("../../packages/stdlib/effect/stream.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), contents).unwrap();
@@ -100,16 +100,16 @@ fn csv_record_declarations_have_canonical_documentation() {
     for (name, source) in [
         (
             "Text.Csv.Record",
-            include_str!("../prelude/Text/Csv/Record.cinch"),
+            include_str!("../../packages/stdlib/text/csv/record.cinch"),
         ),
-        ("Effect.Csv", include_str!("../prelude/Effect/Csv.cinch")),
+        ("Effect.Csv", include_str!("../../packages/stdlib/effect/csv.cinch")),
     ] {
-        let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+        let parsed = common::stage3_cli::doc_extract(source, Some(name), name).unwrap();
         assert!(parsed.doc.is_some());
         assert!(parsed.diagnostics.is_empty());
         assert!(parsed.orphans.is_empty());
         let mut declarations = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
         for declaration in declarations {
             let doc = declaration
                 .doc
@@ -149,18 +149,18 @@ fn rust_csv_kernels_compile_for_wasm_arm_and_big_endian_targets() {
         for (name, contents) in [
             (
                 "Text.Csv.Record",
-                include_str!("../prelude/Text/Csv/Record.cinch"),
+                include_str!("../../packages/stdlib/text/csv/record.cinch"),
             ),
             (
                 "Data.Bytes.Word",
-                include_str!("../prelude/Data/Bytes/Word.cinch"),
+                include_str!("../../packages/stdlib/data/bytes/word.cinch"),
             ),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), contents).unwrap();
         }
         std::fs::write(
             project.join("Main.cinch"),
-            "-- | Reachable public CSV reading and rendering paths for foreign targets.\nmodule Main where\n  import Text.Csv.Record\n  import Data.Bytes\n  import Data.List\n  import Data.Nat\n  import Data.Result\n\n  -- | Exercise public 16-byte SIMD field scanning and quoting paths across targets.\n  main :: Int\n  main =\n    let field = bytes-new 32 in\n    let rendered = csv-render-byte-record csv-default-options False [field, field] in\n    case csv-byte-reader-read-all (csv-byte-reader csv-default-options rendered) of\n      Ok rows -> if list-length rows == 1 then 0 else 1\n      Err err -> 1\n",
+            common::cinch_corpus::source("lib_csv_record", "rust_csv_kernels_compile_for_wasm_arm_and_big_endian_targets"),
         )
         .unwrap();
         let entry = project.join("Main.cinch");

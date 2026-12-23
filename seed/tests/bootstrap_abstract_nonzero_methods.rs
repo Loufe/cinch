@@ -25,7 +25,7 @@ fn manifest(source: &std::path::Path, target: &std::path::Path) {
 #[test]
 fn real_div_and_rem_contracts_keep_abstract_carriers_until_specialization() {
     let producer = common::project("abstract_nonzero_producer", &[
-        ("Main.cinch", "module Main where\n  import Algebra.Arithmetic\n  import Data.Nat\n  main :: Int\n  main = 0\n"),
+        ("Main.cinch", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization")),
     ]);
     common::check_library_fixture_native(&producer, "Main.cinch").expect("produce actual generic arithmetic contracts");
     let arithmetic = Iface::from_json(&std::fs::read_to_string(producer.join("build/Algebra.Arithmetic.cinchif")).unwrap()).unwrap();
@@ -36,36 +36,36 @@ fn real_div_and_rem_contracts_keep_abstract_carriers_until_specialization() {
         assert!(method.nominals.iter().any(|row| row.identity == "Algebra.Arithmetic.NonZero" && row.refinement.is_some()));
     }
     let dir = common::project("abstract_nonzero_consumer", &[
-        ("Cinch.Check.cinch", include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.Resolve.cinch", include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
+        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/resolve.cinch", include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.RefinementClosure.cinch")),
     ]);
     let exe = common::build_executable(&dir, "Main.cinch", "abstract-nonzero").expect("compile actual Cinch method consumer");
     manifest(&producer, &dir);
     for (name, body, status, diagnostic) in [
-        ("generic refined identity", "keep :: forall a. NonZero a -> NonZero a\n  keep d = d", 0, ""),
-        ("generic Div given", "forward :: forall a. using (dict :: Div a) => a -> NonZero a -> a\n  forward n d = n / d", 0, ""),
-        ("generic Rem given", "forward :: forall a. using (dict :: Rem a) => a -> NonZero a -> a\n  forward n d = n % d", 0, ""),
-        ("expected generic result checks first literal", "keep :: forall a. a -> a\n  keep x = x\n  probe :: Nat\n  probe = keep 7", 0, ""),
-        ("expected generic curried result", "first :: forall a. a -> a -> a\n  first x y = x\n  probe :: Nat\n  probe = first 7 3", 0, ""),
-        ("expected higher order result", "apply :: forall a. (a -> a) -> a -> a\n  apply f x = f x\n  keep :: forall a. a -> a\n  keep x = x\n  probe :: Nat\n  probe = apply keep 7", 0, ""),
-        ("explicit Int argument cannot become Nat", "bad :: Nat\n  bad = 7 / (3 :: Int)", 4, "mismatch"),
-        ("expected result retains effects", "keep :: Nat ->{Diverge} Nat\n  keep x = x\n  use :: Unit ->{Diverge} Nat\n  use unit = keep 7", 0, ""),
-        ("expected result cannot erase effects", "keep :: Nat ->{Diverge} Nat\n  keep x = x\n  bad :: Nat\n  bad = keep 7", 4, "effect"),
-        ("Nat Div specialization", "probe :: Nat\n  probe = 7 / 3", 0, ""),
-        ("Nat Rem specialization", "probe :: Nat\n  probe = 7 % 3", 0, ""),
-        ("Nat Div rejects zero", "bad :: Nat\n  bad = 7 / 0", 4, "refinement predicate is not established"),
-        ("Nat Rem rejects zero", "bad :: Nat\n  bad = 7 % 0", 4, "refinement predicate is not established"),
-        ("abstract carrier grants no Nat facts", "bad :: forall a. NonZero a -> refined (r > 0) Nat\n  bad d = 0", 4, "refinement predicate is not established"),
-        ("abstract carrier identities stay distinct", "bad :: forall a b. NonZero a -> NonZero b\n  bad d = d", 4, "mismatch"),
-        ("float carrier accepted", "ok :: NonZero F64 -> Nat\n  ok d = 0", 0, ""),
-        ("Bool carrier remains refused", "bad :: NonZero Bool -> Nat\n  bad d = 0", 4, "`NonZero` decides numeric values (`Nat`, `Int`, machine integers, `F32`, `F64`), not `Bool`"),
+        ("generic refined identity", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_2"), 0, ""),
+        ("generic Div given", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_3"), 0, ""),
+        ("generic Rem given", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_4"), 0, ""),
+        ("expected generic result checks first literal", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_5"), 0, ""),
+        ("expected generic curried result", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_6"), 0, ""),
+        ("expected higher order result", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_7"), 0, ""),
+        ("explicit Int argument cannot become Nat", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_15"), 4, "mismatch"),
+        ("expected result retains effects", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_8"), 0, ""),
+        ("expected result cannot erase effects", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_9"), 4, "effect"),
+        ("Nat Div specialization", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_16"), 0, ""),
+        ("Nat Rem specialization", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_17"), 0, ""),
+        ("Nat Div rejects zero", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_18"), 4, "refinement predicate is not established"),
+        ("Nat Rem rejects zero", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_19"), 4, "refinement predicate is not established"),
+        ("abstract carrier grants no Nat facts", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_10"), 4, "refinement predicate is not established"),
+        ("abstract carrier identities stay distinct", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_11"), 4, "mismatch"),
+        ("float carrier accepted", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_12"), 0, ""),
+        ("Bool carrier remains refused", common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_13"), 4, "`NonZero` decides numeric values (`Nat`, `Int`, machine integers, `F32`, `F64`), not `Bool`"),
     ] {
-        std::fs::write(dir.join("source.cinch"), format!("module Main where\n  import Algebra.Arithmetic (NonZero, Div, Rem, (/), (%))\n  import Data.Nat (nat-rem)\n  {body}\n  main :: Int\n  main = 0\n")).unwrap();
+        std::fs::write(dir.join("source.cinch"), common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_abstract_nonzero_methods", "real_div_and_rem_contracts_keep_abstract_carriers_until_specialization_14"), &[("_n_body", &(body).to_string())])).unwrap();
         let output = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
         let report = common::read_output(&dir, "refinement-report.txt");
         assert_eq!(output.status.code(), Some(status), "{name}: {report}\n{}", String::from_utf8_lossy(&output.stderr));

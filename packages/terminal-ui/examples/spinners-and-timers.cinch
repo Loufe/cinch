@@ -1,0 +1,214 @@
+-- | SpinnersAndTimers: live showcase of all 12 Charm spinner presets,
+-- animated `ProgressModel` (solid, gradient, Harmonica spring-eased),
+-- `StopwatchModel`, and countdown `TimerModel`.
+--
+-- Controls:
+--   Space : toggle stopwatch & timer
+--   r     : reset stopwatch & timer
+--   + / - : bump progress target by +15% / -15%
+--   0     : reset progress to 0%
+--   q     : quit
+
+import algebra/arithmetic
+import data/bool
+import data/list
+import data/nat
+import data/option hiding (map)
+import data/string hiding (concat, from-i64, from-int, length, sb-is-empty)
+import relation/eq
+import terminal-ui (
+  Cmd, Event, Key, Preset, StopwatchModel, align-left, align-top, apply-inline, bold, border,
+  border-fg, border-title, chars, cmd-batch, cmd-none, cmd-quit, cmd-set-title, cmd-tick,
+  config-fullscreen, dot, ellipsis, faint, fg, globe, hamburger, hex-or, join-horizontal,
+  join-lines, join-vertical, jump, key-event-to-string, meter, mini-dot, monkey, moon, padding-xy,
+  points, pulse, rounded, run-program-with, running, set-target, solid, start, stopwatch-new,
+  stopwatch-reset, stopwatch-running, stopwatch-start, stopwatch-tick, stopwatch-toggle,
+  stopwatch-view, style, timed-out, toggle, view-text
+)
+import terminal-ui/app as app
+import terminal-ui/progress as progress
+import terminal-ui/spinner as spinner
+import terminal-ui/style as style
+import terminal-ui/timer as timer
+import text/show
+
+data Msg
+  | OnEvent: Event -> Msg
+  | OnTick: Nat -> Msg
+  | Quit: Msg
+
+data Model = {
+  st-spinners: List (String, spinner/Model),
+  st-prog-solid: progress/Model,
+  st-prog-grad: progress/Model,
+  st-prog-spring: progress/Model,
+  st-stopwatch: StopwatchModel,
+  st-timer: timer/Model,
+  st-target: Nat,
+  st-tick-count: Nat,
+}
+mk-spin: String -> Preset -> String -> (String, spinner/Model)
+mk-spin label preset hex =
+  (label, spinner/new preset |> style (style/new |> bold True |> fg (hex-or hex)))
+
+init-spinners: List (String, spinner/Model)
+init-spinners =
+  [mk-spin "Line" spinner/line "#89B4FA"
+  , mk-spin "Dot" dot "#CBA6F7"
+  , mk-spin "MiniDot" mini-dot "#F5C2E7"
+  , mk-spin "Jump" jump "#A6E3A1"
+  , mk-spin "Pulse" pulse "#94E2D5"
+  , mk-spin "Points" points "#F9E2AF"
+  , mk-spin "Globe" globe "#74C7EC"
+  , mk-spin "Moon" moon "#B4BEFE"
+  , mk-spin "Monkey" monkey "#FAB387"
+  , mk-spin "Meter" meter "#F38BA8"
+  , mk-spin "Hamburger" hamburger "#EBA0AC"
+  , mk-spin "Ellipsis" ellipsis "#CDD6F4"
+  ]
+
+init-model: Model
+init-model =
+  let p-solid = progress/new |> progress/width 36 |> solid (hex-or "#89B4FA") |> set-target 65 in
+  let p-grad = progress/new |> progress/width 36 |> progress/gradient (hex-or "#FF6B6B") (hex-or "#A6E3A1") |> set-target 65 in
+  let p-spring = progress/new |> progress/width 36 |> progress/gradient (hex-or "#7D56F4") (hex-or "#F5C2E7") |> chars "━" "─" |> set-target 65 in
+  let sw = stopwatch-new 100 |> stopwatch-start in
+  let tm = timer/new 60000 100 |> start in
+  Model init-spinners p-solid p-grad p-spring sw tm 65 0
+
+tick-spinners: List (String, spinner/Model) -> List (String, spinner/Model)
+tick-spinners xs = case xs of
+  Nil -> Nil
+  Cons (lbl, sp) rest -> Cons (lbl, spinner/tick sp) (tick-spinners rest)
+
+render-spinner-cell: (String, spinner/Model) -> String
+render-spinner-cell pair = case pair of
+  (lbl, sp) ->
+    let text = concat (spinner/view sp) (concat " " lbl) in
+    style/new
+      |> border rounded
+      |> border-fg (hex-or "#45475A")
+      |> padding-xy 1 0
+      |> style/width 18
+      |> (\s -> style/render s text)
+
+render-spinner-grid: List (String, spinner/Model) -> String
+render-spinner-grid xs =
+  let r1 = take 4 xs in
+  let r2 = take 4 (drop 4 xs) in
+  let r3 = take 4 (drop 8 xs) in
+  join-vertical align-left
+    [join-horizontal align-top (map render-spinner-cell r1)
+    , join-horizontal align-top (map render-spinner-cell r2)
+    , join-horizontal align-top (map render-spinner-cell r3)
+    ]
+
+set-targets: Nat -> Model -> Model
+set-targets t m =
+  let clamped = if t > 100 then 100 else t in
+  Model
+    m.st-spinners
+    (set-target clamped m.st-prog-solid)
+    (set-target clamped m.st-prog-grad)
+    (set-target clamped m.st-prog-spring)
+    m.st-stopwatch
+    m.st-timer
+    clamped
+    m.st-tick-count
+
+update-model: Msg -> Model -> (Model, Cmd Msg)
+update-model msg m = case msg of
+  Quit -> (m, cmd-quit)
+  OnTick _ms ->
+    let next-tc = m.st-tick-count + 1 in
+    let next-spins = if (next-tc % 2) == 0 then tick-spinners m.st-spinners else m.st-spinners in
+    let next-sw = if (next-tc % 2) == 0 then stopwatch-tick 100 m.st-stopwatch else m.st-stopwatch in
+    let next-tm = if (next-tc % 2) == 0 then timer/tick 100 m.st-timer else m.st-timer in
+    let m2 = Model
+          next-spins
+          (progress/tick m.st-prog-solid)
+          (progress/tick m.st-prog-grad)
+          (progress/tick m.st-prog-spring)
+          next-sw
+          next-tm
+          m.st-target
+          next-tc
+    in
+    (m2, cmd-tick 50 (\t -> OnTick t))
+  OnEvent ev -> case ev of
+    Key ke ->
+      let k = key-event-to-string ke in
+      if k == "q" || k == "ctrl+c" || k == "esc" then (m, cmd-quit)
+      else if k == " " then
+        (Model m.st-spinners m.st-prog-solid m.st-prog-grad m.st-prog-spring (stopwatch-toggle m.st-stopwatch) (toggle m.st-timer) m.st-target m.st-tick-count, cmd-none)
+      else if k == "r" then
+        (Model m.st-spinners m.st-prog-solid m.st-prog-grad m.st-prog-spring (stopwatch-reset m.st-stopwatch |> stopwatch-start) (timer/reset m.st-timer |> start) m.st-target m.st-tick-count, cmd-none)
+      else if k == "+" || k == "right" || k == "l" then
+        (set-targets (m.st-target + 15) m, cmd-none)
+      else if k == "-" || k == "left" || k == "h" then
+        (set-targets (saturating-sub m.st-target 15) m, cmd-none)
+      else if k == "0" then
+        (set-targets 0 m, cmd-none)
+      else (m, cmd-none)
+    _ -> (m, cmd-none)
+
+view-model: Model -> app/View
+view-model m =
+  let title = style/new
+        |> bold True
+        |> fg (hex-or "#F5C2E7")
+        |> (\s -> apply-inline s "Charm Spinners (All 12 Presets), Spring Progress & Timers")
+  in
+  let spin-grid = render-spinner-grid m.st-spinners in
+  let prog-card = style/new
+        |> border rounded
+        |> border-fg (hex-or "#89B4FA")
+        |> border-title (concat "Harmonica Progress Bars (target " (concat (nat-to-string m.st-target) "%)"))
+        |> padding-xy 2 1
+        |> style/width 72
+        |> (\s -> style/render s (join-lines
+          [concat "Solid    : " (progress/view m.st-prog-solid)
+          , concat "Gradient : " (progress/view m.st-prog-grad)
+          , concat "Custom   : " (progress/view m.st-prog-spring)
+          ]))
+  in
+  let sw-status = if stopwatch-running m.st-stopwatch then "RUNNING" else "PAUSED" in
+  let tm-status = if timed-out m.st-timer then "TIMED OUT!" else if running m.st-timer then "COUNTING" else "PAUSED" in
+  let sw-card = style/new
+        |> border rounded
+        |> border-fg (hex-or "#A6E3A1")
+        |> border-title "Stopwatch"
+        |> padding-xy 2 0
+        |> style/width 35
+        |> (\s -> style/render s (join-lines
+          [concat "Elapsed : " (style/new |> bold True |> fg (hex-or "#A6E3A1") |> (\st -> apply-inline st (stopwatch-view m.st-stopwatch)))
+          , concat "State   : " sw-status
+          ]))
+  in
+  let tm-card = style/new
+        |> border rounded
+        |> border-fg (hex-or "#F9E2AF")
+        |> border-title "Countdown Timer (1m)"
+        |> padding-xy 2 0
+        |> style/width 35
+        |> (\s -> style/render s (join-lines
+          [concat "Left    : " (style/new |> bold True |> fg (hex-or "#F9E2AF") |> (\st -> apply-inline st (timer/view m.st-timer)))
+          , concat "State   : " tm-status
+          ]))
+  in
+  let clocks-row = join-horizontal align-top [sw-card, "  ", tm-card] in
+  let help = style/new
+        |> faint True
+        |> (\s -> apply-inline s "Space: pause/resume clocks  •  r: reset clocks  •  +/-: adjust target  •  0: zero  •  q: quit")
+  in
+  view-text (join-lines [title, "", spin-grid, "", prog-card, "", clocks-row, "", help])
+
+main: [IO] Int
+main = do
+  let app = app/new
+        (init-model, cmd-batch [cmd-set-title "Spinners, Progress & Timers", cmd-tick 50 (\t -> OnTick t)])
+        update-model
+        (\ev -> Some (OnEvent ev))
+        view-model
+  _ <- run-program-with config-fullscreen app
+  0

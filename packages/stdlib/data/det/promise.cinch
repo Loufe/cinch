@@ -1,0 +1,52 @@
+-- | Data.Det.Promise: write-once deterministic single-assignment cell (`Promise a`).
+--
+-- Known in PL literature as an `IVar` (a flat-lattice LVar: `Empty < Full a < Conflict`).
+-- Any number of parallel tasks may `promise-await` the cell; once a producer calls
+-- `promise-fulfill`, all waiters wake and observe the exact same value. Fulfilling
+-- twice with an equal value is idempotent (`Ok ()`); fulfilling with a distinct value
+-- returns `Err (DetConflict ...)`.
+
+import data/option (None, Option, Some)
+import data/result (Err, Ok, Result)
+import effect/concurrent/mvar (MVar, new-empty, put, read)
+import effect/concurrent/mvar as mvar
+import effect/det (Conflict, Error)
+import relation/eq (Eq)
+
+export Promise
+export new, fulfill, try-read, await
+
+-- | A write-once deterministic promise cell. Constructors are private.
+data Promise a
+  | MkPromise: MVar (Option a) -> MVar a -> Promise a
+
+-- | Allocate an empty `Promise`.
+new: forall a. [MVar] Promise a
+new = do
+  state <- mvar/new None
+  gate <- new-empty
+  MkPromise state gate
+
+-- | Fulfill `p` with `val`.
+-- Succeeds (`Ok ()`) if `p` was empty or already held an equal value;
+-- returns `Err (DetConflict ...)` if `p` was already fulfilled with a different value.
+fulfill: forall a. (eq: Eq a) => Promise a -> a -> [MVar] Result Error Unit
+fulfill (MkPromise state gate) val =
+  case mvar/take state of
+    None ->
+      case put gate val of
+        _ -> case put state (Some val) of
+          _ -> Ok ()
+    Some existing ->
+      case put state (Some existing) of
+        _ ->
+          if existing == val then Ok ()
+          else Err (Conflict "Data.Det.Promise: conflicting fulfill")
+
+-- | Non-blocking inspection of `p` (`None` if not yet fulfilled).
+try-read: forall a. Promise a -> [MVar] Option a
+try-read (MkPromise state _) = read state
+
+-- | Block the calling fiber until `p` is fulfilled, then return its value.
+await: forall a. (Nonempty a) => Promise a -> [MVar] a
+await (MkPromise _ gate) = read gate

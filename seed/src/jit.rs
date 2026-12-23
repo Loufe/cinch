@@ -166,6 +166,7 @@ extern "C" {
     fn LLVMDisposeErrorMessage(message: *mut c_char);
 }
 
+#[crate::grows_stack]
 fn initialize_llvm() {
     static INIT: Once = Once::new();
     INIT.call_once(|| unsafe {
@@ -220,6 +221,7 @@ pub struct JitEngine {
 impl JitEngine {
     /// Create an engine for the host. `runtime` is a shared runtime library
     /// whose exported `cinch_*` symbols should resolve in JIT'd code.
+    #[crate::grows_stack]
     pub fn new(runtime: Option<&Path>) -> Result<JitEngine> {
         initialize_llvm();
         unsafe {
@@ -953,13 +955,12 @@ mod tests {
                 let project = tempfile::tempdir().expect("project");
                 // `boxed` allocates a constructor, so the call proves the
                 // recorded layout prefix was registered, not merely read.
-                let source = b"module Library where\n  data Box where\n    Box :: Int -> Box\n  value :: Int\n  value = 42\n  boxed :: Box\n  boxed = Box 42\n";
+                let source = crate::cinch_corpus::source("src_jit", "installed_package_library").as_bytes();
                 let manifest = json!({
                     "schema": 2,
                     "name": "acme/library",
                     "version": "0.1.0",
                     "modules": [{"name": "Library", "path": "Library.cinch"}],
-                    "order": ["Library"],
                 });
                 let package_id = package_identity(&manifest, source);
                 let bundle = json!({
@@ -1014,13 +1015,12 @@ mod tests {
             .spawn(|| {
                 use serde_json::json;
                 let project = tempfile::tempdir().expect("project");
-                let base_source = b"module Base where\n  value :: Int\n  value = 7\n";
+                let base_source = crate::cinch_corpus::source("src_jit", "cross_object_base").as_bytes();
                 let base_manifest = json!({
                     "schema": 2,
                     "name": "acme/base",
                     "version": "0.1.0",
                     "modules": [{"name": "Base", "path": "Base.cinch"}],
-                    "order": ["Base"],
                 });
                 let base_id =
                     package_identity_files(&base_manifest, &[("Base.cinch", base_source)]);
@@ -1040,13 +1040,12 @@ mod tests {
                 )
                 .expect("install base");
                 let top_source =
-                    b"module Top where\n  import Base\n  answer :: Int\n  answer = value + 1\n";
+                    crate::cinch_corpus::source("src_jit", "cross_object_top").as_bytes();
                 let top_manifest = json!({
                     "schema": 2,
                     "name": "acme/top",
                     "version": "0.1.0",
                     "modules": [{"name": "Top", "path": "Top.cinch"}],
-                    "order": ["Top"],
                 });
                 let top_id = package_identity_files(&top_manifest, &[("Top.cinch", top_source)]);
                 let top_bundle = json!({

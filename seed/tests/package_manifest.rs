@@ -1,24 +1,26 @@
-//! The base package manifest: the module list and the resolution ORDER
-//! live in `seed/prelude/cinch-base.cinchpkg`, not in the driver's
-//! code (design/base-library.md, "Packages and the manifest"). These
-//! tests pin the manifest against the embedded source table, so drift
-//! is caught rather than trusted, and one of them proves the family
-//! still checks end to end with the order coming from the data.
+//! The base package manifest: the module list lives in
+//! `packages/stdlib/package.toml`, not in the driver's code
+//! (design/base-library.md, "Packages and the manifest"), and check order
+//! is derived from module imports. These tests pin the manifest against
+//! the loaded source table, so drift is caught rather than trusted, and
+//! one of them proves the family still checks end to end.
+
+mod common;
 
 use cinch::driver::{
     base_package, base_package_manifest, base_source, base_sources, check_sources,
-    prelude_module_names, prelude_sources, scan_file,
+    prelude_module_names, prelude_sources, scan_file_with_root,
 };
 use std::collections::BTreeSet;
 
 /// The generated WIT adapter vocabulary is appended to the facade
 /// source and has no `.cinch` file of its own.
-const GENERATED: &str = "Prelude.Generated";
+const GENERATED: &str = "prelude/generated";
 
 #[test]
 fn manifest_parses_and_names_match_the_embedded_sources() {
     let pkg = base_package();
-    assert_eq!(pkg.name, "cinch-base");
+    assert_eq!(pkg.name, "cinch/stdlib");
     assert!(!pkg.version.is_empty(), "the manifest names its version");
 
     let listed: BTreeSet<&str> = pkg.modules.iter().map(|m| m.path.as_str()).collect();
@@ -35,17 +37,51 @@ fn manifest_parses_and_names_match_the_embedded_sources() {
 }
 
 #[test]
-fn the_order_is_a_permutation_of_the_modules() {
+fn prelude_modules_are_in_topological_import_order() {
     let pkg = base_package();
-    let names: BTreeSet<&str> = pkg.modules.iter().map(|m| m.name.as_str()).collect();
-    let ordered: Vec<&str> = pkg.order.iter().map(|n| n.as_str()).collect();
+    let names: Vec<&str> = pkg.modules.iter().map(|m| m.name.as_str()).collect();
+    let unique: BTreeSet<&str> = names.iter().copied().collect();
     assert_eq!(
-        ordered.len(),
+        unique.len(),
         names.len(),
-        "the order must name every module exactly once"
+        "every module in the prelude closure must appear once"
     );
-    let ordered_set: BTreeSet<&str> = ordered.iter().copied().collect();
-    assert_eq!(ordered_set, names, "and name nothing else");
+    assert_eq!(
+        names.last().copied(),
+        Some("prelude"),
+        "the prelude facade must sit last in topological order"
+    );
+    let index_of: std::collections::HashMap<&str, usize> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (*n, i))
+        .collect();
+    for (idx, m) in pkg.modules.iter().enumerate() {
+        let (path, src) = base_source(&m.path).expect("a manifest path has source bytes on disk");
+        let scanned = scan_file_with_root(src, path, &m.name, &cinch::core::TargetProfile::native())
+            .expect("the family lexes and lays out");
+        let declared = scanned
+            .modules
+            .iter()
+            .find(|(name, _)| name == &m.name)
+            .unwrap_or_else(|| panic!("{} must declare {}", m.path, m.name));
+        for (import, _stage) in &declared.1 {
+            if import == GENERATED {
+                continue;
+            }
+            let dep_idx = index_of
+                .get(import.as_str())
+                .unwrap_or_else(|| panic!("{} imports unknown prelude module {}", m.name, import));
+            assert!(
+                *dep_idx < idx,
+                "{} (at {}) must follow its dependency {} (at {})",
+                m.name,
+                idx,
+                import,
+                dep_idx
+            );
+        }
+    }
 }
 
 #[test]
@@ -57,14 +93,15 @@ fn exactly_one_facade_splits_the_family() {
         .filter(|m| m.facade)
         .map(|m| m.name.as_str())
         .collect();
-    assert_eq!(facades, vec!["Prelude"], "one facade, named Prelude");
+    assert_eq!(facades, vec!["prelude"], "one facade, named prelude");
     let at = pkg.facade_index();
-    assert!(
-        at > 0 && at < pkg.order.len() - 1,
-        "the facade sits between the early homes and the late ones, got index {at} of {}",
-        pkg.order.len()
+    assert_eq!(
+        at,
+        pkg.modules.len() - 1,
+        "the facade sits last after its transitive dependencies, got index {at} of {}",
+        pkg.modules.len()
     );
-    assert_eq!(pkg.order[at], "Prelude", "and its index names it");
+    assert_eq!(pkg.modules[at].name, "prelude", "and its index names it");
 }
 
 #[test]
@@ -72,17 +109,17 @@ fn the_driver_reads_the_manifest() {
     let pkg = base_package();
     assert_eq!(
         prelude_module_names(),
-        pkg.order,
-        "the driver's module list is the manifest's order, not a copy"
+        pkg.module_names(),
+        "the driver's module list is the derived prelude closure, not a copy"
     );
     let sources = prelude_sources();
-    assert_eq!(sources.len(), pkg.order.len());
+    assert_eq!(sources.len(), pkg.modules.len());
     for (i, (path, src)) in sources.iter().enumerate() {
         let entry = base_source(path).expect("a manifest path has source bytes on disk");
         assert_eq!(*src, entry.1, "entry {i} ({path}) is the manifest's own source");
     }
     // The manifest lists the facade too; its source is the facade file.
-    assert!(pkg.order.iter().any(|n| n == "Prelude"));
+    assert!(pkg.modules.iter().any(|m| m.name == "prelude"));
 }
 
 #[test]
@@ -96,7 +133,8 @@ fn every_import_has_a_home_or_is_generated() {
     let mut missing: Vec<String> = Vec::new();
     for m in &pkg.modules {
         let (path, src) = base_source(&m.path).expect("a manifest path has source bytes on disk");
-        let scanned = scan_file(src, path).expect("the family lexes and lays out");
+        let scanned = scan_file_with_root(src, path, &m.name, &cinch::core::TargetProfile::native())
+            .expect("the family lexes and lays out");
         let declared: Vec<&(String, Vec<(String, bool)>)> = scanned
             .modules
             .iter()
@@ -131,20 +169,14 @@ fn the_family_still_checks_with_the_manifest_order() {
     // facade re-exports no class home, and an imported name is not
     // re-exported by the importing module, so `<>` needs
     // Algebra.Semigroup and `mempty` needs Algebra.Monoid.
-    let src = "module Main where\n\
-               \x20 import Algebra.Semigroup\n\
-               \x20 import Algebra.Monoid\n\
-               \n\
-               \x20 main :: Int\n\
-               \x20 main = case mempty <> (mempty :: Sum) of\n\
-               \x20   Sum n -> nat-to-int n\n";
+    let src = common::cinch_corpus::source("package_manifest", "the_manifest_ordered_family_still_checks");
     match check_sources(src, "<manifest-order>") {
         Ok(_) => {}
         Err(e) => panic!("the manifest-ordered family must still check: {e}"),
     }
     assert!(
-        base_package_manifest().contains("\"schema\": 1"),
-        "the base manifest is the canonical JSON document itself"
+        base_package_manifest().contains("schema = 2"),
+        "the base manifest is the TOML document itself"
     );
 }
 
@@ -169,36 +201,13 @@ fn facts(os: &str, arch: &str) -> TargetFacts {
     }
 }
 
-const SCHEMA2: &str = r#"{
-  "schema": 2,
-  "name": "acme/watch",
-  "version": "0.1.0",
-  "prelude": "Acme.Prelude",
-  "modules": [
-    { "name": "Watch", "path": "Watch.cinch" }
-  ],
-  "order": ["Watch"],
-  "link": { "libs": ["base-lib"], "pkgconfig": [ { "name": "gio", "min": "2.70" } ] },
-  "select": [
-    {
-      "when": { "os": ["darwin"] },
-      "modules": [
-        { "name": "Watch.Kqueue", "path": "darwin/kqueue.cinch" },
-        { "name": "Watch.Kevent", "path": "darwin/kevent.cinch", "exposed": true }
-      ],
-      "link": { "frameworks": ["CoreServices"] }
-    },
-    {
-      "when": { "os": ["linux"], "libc": ["glibc"] },
-      "modules": [ { "name": "Watch.Inotify", "path": "linux/inotify.cinch", "exposed": false } ],
-      "link": { "raw": { "ldflags": ["-Wl,--as-needed"] } }
-    }
-  ]
-}"#;
+fn schema2_src() -> &'static str {
+    common::cinch_corpus::source("package_manifest", "schema2")
+}
 
 #[test]
 fn schema_two_parses_its_fields() {
-    let pkg = Package::parse(SCHEMA2).expect("schema 2 parses");
+    let pkg = Package::parse(schema2_src()).expect("schema 2 parses");
     assert_eq!(pkg.schema, 2);
     assert_eq!(pkg.prelude, PreludeSpec::Module("Acme.Prelude".to_string()));
     assert_eq!(pkg.select.len(), 2);
@@ -211,7 +220,7 @@ fn schema_two_parses_its_fields() {
 
 #[test]
 fn resolve_selects_one_platform_and_keeps_the_rest_out() {
-    let pkg = Package::parse(SCHEMA2).expect("parses");
+    let pkg = Package::parse(schema2_src()).expect("parses");
     let darwin = pkg.resolve(&facts("darwin", "aarch64")).expect("darwin resolves");
     assert!(darwin.owns("Watch.Kevent"));
     assert!(!darwin.owns("Watch.Inotify"), "the linux branch does not apply");
@@ -232,10 +241,10 @@ fn resolve_selects_one_platform_and_keeps_the_rest_out() {
 }
 
 #[test]
-fn the_order_grows_with_the_selected_modules() {
-    let pkg = Package::parse(SCHEMA2).expect("parses");
+fn resolved_modules_grow_with_selected_entries() {
+    let pkg = Package::parse(schema2_src()).expect("parses");
     let darwin = pkg.resolve(&facts("darwin", "aarch64")).expect("resolves");
-    assert_eq!(darwin.order, vec![
+    assert_eq!(darwin.module_names(), vec![
         "Watch".to_string(),
         "Watch.Kqueue".to_string(),
         "Watch.Kevent".to_string(),
@@ -244,14 +253,7 @@ fn the_order_grows_with_the_selected_modules() {
 
 #[test]
 fn an_order_entry_the_target_drops_is_an_error() {
-    let text = r#"{
-      "schema": 2,
-      "name": "acme/oops",
-      "version": "0.1.0",
-      "modules": [ { "name": "Keep", "path": "Keep.cinch", "exposed": false } ],
-      "order": ["Keep"],
-      "select": [ { "when": { "os": ["darwin"] }, "modules": [] } ]
-    }"#;
+    let text = common::cinch_corpus::source("package_manifest", "an_order_entry_the_target_drops_is_an_error");
     // An entry with neither modules nor link words is refused outright.
     let err = Package::parse(text).expect_err("an empty select entry is a manifest bug");
     assert!(format!("{err}").contains("changes nothing"), "{err}");
@@ -259,7 +261,7 @@ fn an_order_entry_the_target_drops_is_an_error() {
 
 #[test]
 fn arch_spellings_are_normalised() {
-    let pkg = Package::parse(SCHEMA2).expect("parses");
+    let pkg = Package::parse(schema2_src()).expect("parses");
     // The manifest writes `arm64`, the triple writes `aarch64`.
     let arm = pkg.resolve(&facts("darwin", "arm64")).expect("arm64 resolves");
     assert!(arm.owns("Watch.Kevent"), "arm64 matches the darwin branch");
@@ -267,14 +269,7 @@ fn arch_spellings_are_normalised() {
 
 #[test]
 fn an_os_version_condition_refuses_without_a_target_version() {
-    let text = r#"{
-      "schema": 2,
-      "name": "acme/ver",
-      "version": "0.1.0",
-      "modules": [ { "name": "V", "path": "V.cinch" } ],
-      "order": ["V"],
-      "select": [ { "when": { "os_version": ">=15.0" }, "link": { "libs": ["extra"] } } ]
-    }"#;
+    let text = common::cinch_corpus::source("package_manifest", "an_os_version_condition_refuses_without_a_target_version");
     let pkg = Package::parse(text).expect("parses");
     let err = pkg
         .resolve(&facts("darwin", "aarch64"))
@@ -299,14 +294,7 @@ fn version_comparison_is_numeric_not_lexicographic() {
 
 #[test]
 fn duplicate_module_paths_across_entries_are_refused() {
-    let text = r#"{
-      "schema": 2,
-      "name": "acme/dup",
-      "version": "0.1.0",
-      "modules": [ { "name": "M", "path": "one.cinch" } ],
-      "order": ["M"],
-      "select": [ { "when": {}, "modules": [ { "name": "M", "path": "two.cinch" } ] } ]
-    }"#;
+    let text = common::cinch_corpus::source("package_manifest", "duplicate_module_paths_across_entries_are_refused");
     let pkg = Package::parse(text).expect("parses");
     let err = pkg.resolve(&facts("darwin", "aarch64")).expect_err("two paths, one name");
     assert!(format!("{err}").contains("different paths"), "{err}");
@@ -314,15 +302,7 @@ fn duplicate_module_paths_across_entries_are_refused() {
 
 #[test]
 fn the_same_module_path_twice_is_additive() {
-    let text = r#"{
-      "schema": 2,
-      "name": "acme/add",
-      "version": "0.1.0",
-      "modules": [ { "name": "M", "path": "one.cinch" } ],
-      "order": ["M"],
-      "select": [ { "when": {}, "modules": [ { "name": "M", "path": "one.cinch" } ],
-                    "link": { "libs": ["only-once"] } } ]
-    }"#;
+    let text = common::cinch_corpus::source("package_manifest", "the_same_module_path_twice_is_additive");
     let pkg = Package::parse(text).expect("parses");
     let resolved = pkg.resolve(&facts("darwin", "aarch64")).expect("additive");
     assert_eq!(resolved.modules.len(), 1);
@@ -331,30 +311,27 @@ fn the_same_module_path_twice_is_additive() {
 
 #[test]
 fn unknown_condition_and_link_keys_are_refused() {
-    let bad_when = r#"{
-      "schema": 2, "name": "a/b", "version": "0.1.0",
-      "modules": [ { "name": "M", "path": "M.cinch" } ], "order": ["M"],
-      "select": [ { "when": { "ostype": ["darwin"] }, "link": { "libs": ["x"] } } ]
-    }"#;
+    let bad_when = common::cinch_corpus::source("package_manifest", "unknown_condition_and_link_keys_are_refused");
     let err = Package::parse(bad_when).expect_err("a misspelled condition key");
     assert!(format!("{err}").contains("unknown condition"), "{err}");
 
-    let bad_link = r#"{
-      "schema": 2, "name": "a/b", "version": "0.1.0",
-      "modules": [ { "name": "M", "path": "M.cinch" } ], "order": ["M"],
-      "link": { "librarys": ["x"] }
-    }"#;
+    let bad_link = common::cinch_corpus::source("package_manifest", "unknown_condition_and_link_keys_are_refused_2");
     let err = Package::parse(bad_link).expect_err("a misspelled link key");
     assert!(format!("{err}").contains("unknown key"), "{err}");
+}
+
+#[test]
+fn embedded_module_key_is_refused() {
+    let bad = common::cinch_corpus::source("package_manifest", "embedded_module_key_is_refused");
+    let err = Package::parse(bad).expect_err("embedded is no longer a valid module key");
+    assert!(format!("{err}").contains("embedded"), "{err}");
 }
 
 #[test]
 fn prelude_takes_a_module_default_or_none() {
     let with = |value: &str| {
         format!(
-            r#"{{"schema": 2, "name": "a/b", "version": "0.1.0",
-                 "prelude": {value},
-                 "modules": [ {{ "name": "M", "path": "M.cinch" }} ], "order": ["M"]}}"#
+            "schema = 2\nname = \"a/b\"\nversion = \"0.1.0\"\nprelude = {value}\nmodules = [{{ name = \"M\", path = \"M.cinch\" }}]\n"
         )
     };
     assert_eq!(
@@ -371,15 +348,26 @@ fn prelude_takes_a_module_default_or_none() {
 
 #[test]
 fn a_schema_one_manifest_keeps_its_meaning() {
-    let pkg = Package::parse(base_package_manifest()).expect("the base manifest parses");
-    assert_eq!(pkg.schema, 1);
-    assert_eq!(pkg.prelude, PreludeSpec::Default);
-    assert!(pkg.select.is_empty());
+    let schema1 = "schema = 1\nname = \"acme/legacy\"\nversion = \"0.1.0\"\nmodules = [{ name = \"M\", path = \"M.cinch\" }]\n";
+    let legacy = Package::parse(schema1).expect("a schema 1 manifest parses");
+    assert_eq!(legacy.schema, 1);
+    assert_eq!(legacy.prelude, PreludeSpec::Default);
+    assert!(legacy.select.is_empty());
     assert!(LinkSpec::default().is_empty());
-    let resolved = pkg
+    let resolved_legacy = legacy
         .resolve(&facts("darwin", "aarch64"))
         .expect("a schema 1 manifest resolves to itself");
-    assert_eq!(resolved.order, pkg.order);
+    assert_eq!(resolved_legacy.module_names(), legacy.module_names());
+
+    let pkg = Package::parse(base_package_manifest()).expect("the base manifest parses");
+    assert_eq!(pkg.schema, 2);
+    assert_eq!(pkg.name, "cinch/stdlib");
+    assert_eq!(pkg.prelude, PreludeSpec::Default);
+    assert!(pkg.select.is_empty());
+    let resolved = pkg
+        .resolve(&facts("darwin", "aarch64"))
+        .expect("the base manifest resolves to itself");
+    assert_eq!(resolved.module_names(), pkg.module_names());
 }
 
 #[test]
@@ -412,12 +400,10 @@ fn stdlib_manifest_covers_every_module_under_prelude() {
     let declared: BTreeSet<String> = pkg.modules.iter().map(|m| m.path.clone()).collect();
     assert_eq!(
         declared, on_disk,
-        "every .cinch file in seed/prelude must be declared in seed/prelude/.cinchpkg"
+        "every .cinch file in packages/stdlib must be declared in packages/stdlib/package.toml"
     );
     let names: BTreeSet<&str> = pkg.modules.iter().map(|m| m.name.as_str()).collect();
-    let order: BTreeSet<&str> = pkg.order.iter().map(|n| n.as_str()).collect();
-    assert_eq!(pkg.order.len(), pkg.modules.len());
-    assert_eq!(order, names);
+    assert_eq!(names.len(), pkg.modules.len(), "module names must be unique");
 }
 
 #[test]
@@ -428,21 +414,9 @@ fn stdlib_modules_import_directly_without_copying_source_files() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let entry = dir.join("Main.cinch");
-    let src = "\
-module Main where
-  import Data.Rational (Rational, from-int, numerator)
-  import Text.Json (parse-json)
-
-  sample :: Rational
-  sample = from-int 42
-
-  main :: Int
-  main =
-    let parsed = parse-json \"<test>\" (string-to-bytes \"1\")
-    in numerator sample - 42
-";
-    std::fs::write(&entry, src).expect("write Main.cinch");
+    let entry = dir.join("main.cinch");
+    let src = common::cinch_corpus::source("package_manifest", "stdlib_modules_import_directly_without_copying_source_files");
+    std::fs::write(&entry, src).expect("write main.cinch");
     let result = cinch::driver::driver_opts(
         cinch::driver::Mode::Check,
         &entry,
@@ -450,13 +424,22 @@ module Main where
         &cinch::driver::DriverOptions::default(),
     );
     let _ = std::fs::remove_dir_all(&dir);
-    result.expect("stdlib modules Data.Rational and Text.Json must resolve directly without copying files");
+    result.expect("stdlib modules data/rational and text/json must resolve directly without copying files");
 }
 
 #[test]
 fn pkg_info_reports_cinch_stdlib() {
-    let args = vec!["info".to_string(), "cinch/stdlib".to_string()];
-    assert_eq!(cinch::pkg::cli(&args), 0, "cinch pkg info cinch/stdlib should succeed");
+    let out = std::process::Command::new(common::stage3_cli::stage3_compiler())
+        .args(["pkg", "info", "cinch/stdlib"])
+        .output()
+        .expect("run stage3 pkg info");
+    assert!(
+        out.status.success(),
+        "cinch pkg info cinch/stdlib should succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("cinch/stdlib"), "{stdout}");
 }
 
 #[test]
@@ -469,13 +452,13 @@ fn emit_ir_per_module_emits_and_assembles_separate_module_objects() {
     std::fs::create_dir_all(&dir).expect("create temp dir");
     std::fs::write(
         dir.join("Helper.cinch"),
-        "module Helper where\n  export sum-to\n  sum-to :: Int -> Int\n  sum-to n = if n <= 0 then 0 else n + sum-to (n - 1)\n",
+        common::cinch_corpus::source("package_manifest", "emit_ir_per_module_emits_and_assembles_separate_module_objects"),
     )
     .expect("write Helper.cinch");
     let entry = dir.join("Main.cinch");
     std::fs::write(
         &entry,
-        "module Main where\n  import Helper\n  main :: Int\n  main = sum-to 9\n",
+        common::cinch_corpus::source("package_manifest", "emit_ir_per_module_emits_and_assembles_separate_module_objects_2"),
     )
     .expect("write Main.cinch");
     let ir_dir = dir.join("ir-modules");
@@ -501,7 +484,6 @@ fn emit_ir_per_module_emits_and_assembles_separate_module_objects() {
     assert!(!helper_ir.contains("define i32 @main("));
     assert!(main_ir.contains("define i32 @main("));
     assert!(main_ir.contains("declare ") && main_ir.contains("\"Helper.sum-to\""));
-
     let index_text = std::fs::read_to_string(ir_dir.join("modules.json")).unwrap();
     let index = cinch_bootstrap::json::parse(&index_text).unwrap();
     let mods = index.get("modules").unwrap().as_array().unwrap();

@@ -13,7 +13,10 @@
 //!   with fresh metavariables, generalization quantifies the metavariables
 //!   that are not free in the environment.
 
+mod reduction;
+use reduction::FamilyTable;
 use crate::intern::Interned;
+use crate::lexer::Span;
 use crate::spelling::{Spell, Spelling};
 use std::collections::HashMap;
 use std::fmt;
@@ -35,6 +38,7 @@ use std::fmt;
 /// `Wide` representation class, never in a word. Their names are kernel
 /// types like every scalar's; their operations live in `Data.Wide`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Scalar {
     I8,
     I16,
@@ -322,6 +326,7 @@ pub struct RowMetaId(pub usize);
 /// A usage multiplicity on an arrow's parameter (ownership and usage
 /// design, section 2): erased, linear, affine or unrestricted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Mult {
     /// `%0`: never used at runtime.
     Zero,
@@ -359,6 +364,27 @@ impl Mult {
             _ => None,
         }
     }
+
+    /// Strictness join over runtime value multiplicities (`%many < %aff < %1`).
+    pub fn join_runtime(self, other: Mult) -> Mult {
+        if self == Mult::One || other == Mult::One {
+            Mult::One
+        } else if self == Mult::Aff || other == Mult::Aff {
+            Mult::Aff
+        } else {
+            Mult::Many
+        }
+    }
+
+    /// True when explicit runtime multiplicity `self` is at least as strict as
+    /// intrinsic type multiplicity `required` (`%many < %aff < %1`).
+    pub fn at_least_as_strict_as(self, required: Mult) -> bool {
+        match required {
+            Mult::One => self == Mult::One,
+            Mult::Aff => matches!(self, Mult::One | Mult::Aff),
+            _ => true,
+        }
+    }
 }
 
 impl fmt::Display for Mult {
@@ -371,7 +397,7 @@ impl fmt::Display for Mult {
 }
 
 /// One effect label, e.g. `IO`, `Eval r` (region arg), or `Throw ParseErr` (type arg).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 pub struct EffLabel {
     pub head: Interned,
     pub arg: Option<Interned>,
@@ -387,10 +413,21 @@ impl EffLabel {
         EffLabel { head: head.into(), arg: Some(arg.into()), ty_arg: None }
     }
 
+    /// A label as written in a row or read back from an interface, with the
+    /// region it names if it names one. `IO` takes no region: one written on
+    /// it (the retired `IO r` spelling) is dropped, so `IO r` and `IO` are one
+    /// effect.
+    pub fn written(head: impl Into<Interned>, region: Option<Interned>) -> EffLabel {
+        let head = head.into();
+        let arg = if head.as_str() == "IO" { None } else { region };
+        EffLabel { head, arg, ty_arg: None }
+    }
+
     pub fn with_ty(head: impl Into<Interned>, ty: Ty) -> EffLabel {
         EffLabel { head: head.into(), arg: None, ty_arg: Some(Box::new(ty)) }
     }
 
+    #[crate::grows_stack]
     pub fn free_metas(&self, out: &mut Vec<EitherMeta>) {
         if let Some(t) = &self.ty_arg {
             t.free_metas(out);
@@ -410,6 +447,46 @@ pub fn effect_label_hash(head: &str, ty_arg: Option<&Ty>) -> i64 {
         }
         h
     }
+    #[crate::grows_stack]
+    fn canon_eff_row(eff: &EffRow, out: &mut String) {
+        out.push('[');
+        for (i, l) in eff.labels.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(l.head.as_str());
+            if let Some(a) = &l.arg {
+                out.push(' ');
+                out.push_str(a.as_str());
+            } else if let Some(t) = &l.ty_arg {
+                out.push(' ');
+                canon_ty(t, out);
+            }
+        }
+        for (i, part) in eff.tail.parts().iter().enumerate() {
+            if i > 0 || !eff.labels.is_empty() { out.push_str(", "); }
+            out.push_str("..");
+            match part {
+                RowTail::Meta(m) => {
+                    use std::fmt::Write;
+                    let _ = write!(out, "?r{}", m.0);
+                }
+                RowTail::Rigid(r) => out.push_str(r.as_str()),
+                _ => unreachable!(),
+            }
+        }
+        out.push(']');
+    }
+    #[crate::grows_stack]
+    fn canon_mult(m: Mult, out: &mut String) {
+        if let Some(sp) = m.spelling() {
+            if !matches!(m, Mult::Many) {
+                out.push(' ');
+                out.push_str(sp);
+            }
+        }
+    }
+    #[crate::grows_stack]
     fn canon_ty(ty: &Ty, out: &mut String) {
         match ty {
             Ty::Int => out.push_str("Int"),
@@ -417,7 +494,7 @@ pub fn effect_label_hash(head: &str, ty_arg: Option<&Ty>) -> i64 {
             Ty::Bool => out.push_str("Bool"),
             Ty::Unit => out.push_str("Unit"),
             Ty::Bytes => out.push_str("Bytes"),
-            Ty::Sym => out.push_str("Sym"),
+            Ty::Sym => out.push_str("Symbol"),
             Ty::Prim(s) => out.push_str(s.name()),
             Ty::Param(p) => { out.push('\''); out.push_str(p.as_str()); }
             Ty::Adt(name, args) => {
@@ -434,6 +511,124 @@ pub fn effect_label_hash(head: &str, ty_arg: Option<&Ty>) -> i64 {
                     if i > 0 { out.push(','); }
                     canon_ty(it, out);
                 }
+                out.push(')');
+            }
+            Ty::App(h, args) => {
+                out.push_str("App(");
+                canon_ty(h, out);
+                for a in args {
+                    out.push(' ');
+                    canon_ty(a, out);
+                }
+                out.push(')');
+            }
+            Ty::Fun(a, m, e, b) => {
+                out.push_str("Fun(");
+                canon_ty(a, out);
+                canon_mult(*m, out);
+                if !e.is_pure() {
+                    out.push(' ');
+                    canon_eff_row(e, out);
+                }
+                out.push_str("->");
+                canon_ty(b, out);
+                out.push(')');
+            }
+            Ty::Pi { var, dom, mult, eff, cod } => {
+                out.push_str("Pi(");
+                out.push_str(var.as_str());
+                out.push(':');
+                canon_ty(dom, out);
+                canon_mult(*mult, out);
+                if !eff.is_pure() {
+                    out.push(' ');
+                    canon_eff_row(eff, out);
+                }
+                out.push_str("->");
+                canon_ty(cod, out);
+                out.push(')');
+            }
+            Ty::Sigma { var, dom, cod } => {
+                out.push_str("Sigma(");
+                out.push_str(var.as_str());
+                out.push(':');
+                canon_ty(dom, out);
+                out.push(',');
+                canon_ty(cod, out);
+                out.push(')');
+            }
+            Ty::Thunk { eff, inner } => {
+                out.push_str("Thunk(");
+                canon_eff_row(eff, out);
+                out.push(' ');
+                canon_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Lazy { eff, region, inner } => {
+                out.push_str("Lazy(");
+                canon_eff_row(eff, out);
+                out.push(' ');
+                out.push_str(region.as_str());
+                out.push(' ');
+                canon_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Row(eff) => canon_eff_row(eff, out),
+            Ty::Later { clock, inner } => {
+                out.push_str("Later(");
+                if let Some(c) = clock {
+                    out.push_str(c.as_str());
+                    out.push(' ');
+                }
+                canon_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Ref(r, inner) => {
+                out.push_str("Ref(");
+                out.push_str(r.as_str());
+                out.push(' ');
+                canon_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Mut(r, inner) => {
+                out.push_str("Mut(");
+                out.push_str(r.as_str());
+                out.push(' ');
+                canon_ty(inner, out);
+                out.push(')');
+            }
+            Ty::Via(inner, inst) => {
+                out.push_str("Via(");
+                canon_ty(inner, out);
+                out.push(' ');
+                out.push_str(inst.as_str());
+                out.push(')');
+            }
+            Ty::Ptr { role, pointee } => {
+                use std::fmt::Write;
+                let _ = write!(out, "Ptr({role} ");
+                canon_ty(pointee, out);
+                out.push(')');
+            }
+            Ty::Handler { label, input, output, eff, resumption } => {
+                out.push_str("Handler(");
+                out.push_str(label.head.as_str());
+                if let Some(a) = &label.arg {
+                    out.push(' ');
+                    out.push_str(a.as_str());
+                } else if let Some(t) = &label.ty_arg {
+                    out.push(' ');
+                    canon_ty(t, out);
+                }
+                out.push(' ');
+                canon_ty(input, out);
+                out.push_str("=>");
+                canon_ty(output, out);
+                if !eff.is_pure() {
+                    out.push(' ');
+                    canon_eff_row(eff, out);
+                }
+                canon_mult(*resumption, out);
                 out.push(')');
             }
             other => {
@@ -476,10 +671,44 @@ pub enum RowTail {
     Rigid(Interned),
     /// An inference variable.
     Meta(RowMetaId),
+    /// Set union of two or more independent open rows. Construct via join.
+    Join(Vec<RowTail>),
+}
+
+impl RowTail {
+    pub fn parts(&self) -> &[Self] {
+        match self {
+            Self::Join(parts) => parts,
+            Self::Closed => &[],
+            other => std::slice::from_ref(other),
+        }
+    }
+
+    pub fn join(tails: impl IntoIterator<Item = Self>) -> Self {
+        let mut parts = Vec::new();
+        for tail in tails {
+            for part in tail.parts() {
+                if !parts.contains(part) { parts.push(part.clone()); }
+            }
+        }
+        match parts.len() {
+            0 => Self::Closed,
+            1 => parts.pop().unwrap(),
+            _ => {
+                parts.sort_by(|a, b| match (a, b) {
+                    (Self::Rigid(l), Self::Rigid(r)) => l.as_str().cmp(r.as_str()),
+                    (Self::Meta(l), Self::Meta(r)) => l.0.cmp(&r.0),
+                    (Self::Rigid(_), _) => std::cmp::Ordering::Less,
+                    _ => std::cmp::Ordering::Greater,
+                });
+                Self::Join(parts)
+            }
+        }
+    }
 }
 
 /// An effect row: a set of labels plus a tail.
-#[derive(Clone, Debug, PartialEq, Default)]
+#[derive(crate::StackClone, Debug, PartialEq, Default)]
 pub struct EffRow {
     pub labels: Vec<EffLabel>,
     pub tail: RowTail,
@@ -495,9 +724,16 @@ impl EffRow {
     }
 
     pub fn closed(labels: Vec<EffLabel>) -> EffRow {
-        EffRow { labels, tail: RowTail::Closed }
+        let mut deduped = Vec::with_capacity(labels.len());
+        for l in labels {
+            if !deduped.contains(&l) {
+                deduped.push(l);
+            }
+        }
+        EffRow { labels: deduped, tail: RowTail::Closed }
     }
 
+    #[crate::grows_stack]
     pub fn contains(&self, label: &EffLabel) -> bool {
         self.labels.contains(label)
     }
@@ -514,41 +750,34 @@ impl EffRow {
                     ty_arg: l.ty_arg.clone(),
                 })
                 .collect(),
-            tail: match &self.tail {
+            tail: RowTail::join(self.tail.parts().iter().cloned().map(|part| match part {
                 RowTail::Rigid(t) => {
                     RowTail::Rigid(map.get(t.as_str()).cloned().unwrap_or_else(|| t.to_string()).into())
                 }
                 other => other.clone(),
-            },
+            })),
         }
     }
 }
 
 impl fmt::Display for EffRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{{")?;
+        write!(f, "[")?;
         for (i, l) in self.labels.iter().enumerate() {
             if i > 0 {
                 write!(f, ", ")?;
             }
             write!(f, "{l}")?;
         }
-        match &self.tail {
-            RowTail::Closed => {}
-            RowTail::Rigid(t) => {
-                if !self.labels.is_empty() {
-                    write!(f, " | ")?;
-                }
-                write!(f, "{t}")?;
-            }
-            RowTail::Meta(RowMetaId(m)) => {
-                if !self.labels.is_empty() {
-                    write!(f, " | ")?;
-                }
-                write!(f, "?r{m}")?;
+        for (i, part) in self.tail.parts().iter().enumerate() {
+            if i > 0 || !self.labels.is_empty() { write!(f, ", ")?; }
+            match part {
+                RowTail::Rigid(t) => write!(f, "..{t}")?,
+                RowTail::Meta(RowMetaId(m)) => write!(f, "..?r{m}")?,
+                _ => unreachable!(),
             }
         }
-        write!(f, "}}")
+        write!(f, "]")
     }
 }
 
@@ -629,7 +858,7 @@ pub(crate) const BYTE_LENGTH_INDEX: &str = "<intrinsic>.bytes-length";
 /// and values), numerals, mathematical arithmetic, and applications of
 /// named total definitions. Inference variables support implicit-argument
 /// solving (design section 2: elaboration is insert-and-solve).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 pub enum ITerm {
     Var(Interned),
     /// A checked runtime value, independent of spelling and of the dictionary
@@ -703,7 +932,7 @@ impl IndexSubstitution<'_> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq)]
 pub enum IndexHead {
     Function(String),
     Dictionary(String),
@@ -713,7 +942,7 @@ pub enum IndexHead {
     DeclarationPending(usize),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 pub struct IndexInstantiation {
     pub head: IndexHead,
     pub types: Vec<Ty>,
@@ -724,7 +953,7 @@ pub struct IndexInstantiation {
 /// The non-type portion of a checked global's quantified telescope. Value
 /// carriers select their actual runtime representation; erased arguments still
 /// contribute to type identity, substitution and metavariable ownership.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 pub enum IndexArgument {
     Value { value: ITerm, carrier: Ty, runtime: bool },
     Proposition(PTerm),
@@ -770,6 +999,7 @@ impl IndexArgument {
         }
     }
 
+    #[crate::grows_stack]
     fn map_types(&self, map: &mut impl FnMut(&Ty) -> Ty) -> Self {
         match self {
             Self::Value { value, carrier, runtime } => {
@@ -788,6 +1018,7 @@ impl IndexInstantiation {
             IndexArgument::Value { value, carrier, runtime: true } => Some((value, carrier)), _ => None,
         })
     }
+    #[crate::grows_stack]
     pub fn map(&self, ty: &mut impl FnMut(&Ty) -> Ty, term: &mut impl FnMut(&ITerm) -> ITerm) -> Self {
         Self {
             head: self.head.clone(),
@@ -813,6 +1044,7 @@ impl IndexInstantiation {
 }
 
 impl ITerm {
+    #[crate::grows_stack]
     pub fn has_declaration_pending(&self) -> bool {
         match self {
             Self::Inst(call) => matches!(call.head, IndexHead::DeclarationPending(_))
@@ -826,6 +1058,7 @@ impl ITerm {
         }
     }
     /// Visit embedded type arguments, including those in nested dictionaries.
+    #[crate::grows_stack]
     pub fn visit_types(&self, visit: &mut impl FnMut(&Ty)) {
         match self {
             ITerm::Inst(call) => {
@@ -844,6 +1077,7 @@ impl ITerm {
         }
     }
 
+    #[crate::grows_stack]
     pub fn map_types(&self, map: &mut impl FnMut(&Ty) -> Ty) -> Self {
         match self {
             ITerm::Inst(call) => {
@@ -882,6 +1116,7 @@ impl ITerm {
     }
 
     /// Free value names, in first-appearance order.
+    #[crate::grows_stack]
     pub fn free_vars(&self, out: &mut Vec<String>) {
         match self {
             ITerm::Var(n) => {
@@ -933,6 +1168,7 @@ impl ITerm {
         out.iter().any(|v| v == name)
     }
 
+    #[crate::grows_stack]
     pub fn free_mvars(&self, out: &mut Vec<usize>) {
         match self {
             ITerm::MVar(m) => {
@@ -969,9 +1205,53 @@ impl ITerm {
         }
     }
 
+    #[crate::grows_stack]
+    pub fn collect_idx_prop_metas(&self, idx_out: &mut Vec<usize>, prop_out: &mut Vec<usize>) {
+        match self {
+            ITerm::MVar(m) => {
+                if !idx_out.contains(m) {
+                    idx_out.push(*m);
+                }
+            }
+            ITerm::Var(_) | ITerm::LocalValue(_) | ITerm::Evidence(_) | ITerm::Num(_) | ITerm::Fn(_) => {}
+            ITerm::Inst(call) => {
+                for ty in call.embedded_types() {
+                    ty.collect_idx_prop_metas(idx_out, prop_out);
+                }
+                for term in call.terms() {
+                    term.collect_idx_prop_metas(idx_out, prop_out);
+                }
+            }
+            ITerm::Lam(_, body) | ITerm::Proj(body, _) | ITerm::Force(body) | ITerm::Delay(body) => {
+                body.collect_idx_prop_metas(idx_out, prop_out);
+            }
+            ITerm::Codata(_, fields) => {
+                for (_, v) in fields {
+                    v.collect_idx_prop_metas(idx_out, prop_out);
+                }
+            }
+            ITerm::App(f, args) => {
+                f.collect_idx_prop_metas(idx_out, prop_out);
+                for a in args {
+                    a.collect_idx_prop_metas(idx_out, prop_out);
+                }
+            }
+            ITerm::Bin(_, a, b) => {
+                a.collect_idx_prop_metas(idx_out, prop_out);
+                b.collect_idx_prop_metas(idx_out, prop_out);
+            }
+            ITerm::TyFamily(_, args) => {
+                for ty in args {
+                    ty.collect_idx_prop_metas(idx_out, prop_out);
+                }
+            }
+        }
+    }
+
     /// Substitute a value name (beta at the index level): capture
     /// avoiding under lambdas (a shadowed binder stops the walk; a
     /// binder the substitution would capture renames apart).
+    #[crate::grows_stack]
     pub fn subst(&self, name: &str, by: &ITerm) -> ITerm {
         self.substitute(IndexSubstitution::Value(name, by))
     }
@@ -984,6 +1264,7 @@ impl ITerm {
         self.substitute(IndexSubstitution::LocalValues(bindings))
     }
 
+    #[crate::grows_stack]
     pub fn local_values(&self, out: &mut Vec<crate::core::LocalId>) {
         match self {
             Self::LocalValue(local) => { if !out.contains(local) { out.push(*local); } }
@@ -1000,6 +1281,7 @@ impl ITerm {
         }
     }
 
+    #[crate::grows_stack]
     fn substitute(&self, substitution: IndexSubstitution<'_>) -> ITerm {
         if let Some(value) = substitution.replacement(self) { return value; }
         match self {
@@ -1046,6 +1328,7 @@ impl ITerm {
         self.normalize_fuel(64)
     }
 
+    #[crate::grows_stack]
     fn normalize_fuel(&self, fuel: u32) -> ITerm {
         if fuel == 0 {
             return self.clone();
@@ -1122,6 +1405,7 @@ impl ITerm {
     /// elaboration), iota on numerals, alpha for lambdas, and syntactic
     /// equality elsewhere. Stuck terms compare syntactically; conversion
     /// never unfolds user definitions (decision D28).
+    #[crate::grows_stack]
     pub fn eq(&self, other: &ITerm) -> bool {
         match (self.normalize(), other.normalize()) {
             (ITerm::Var(x), ITerm::Var(y)) => x == y,
@@ -1183,7 +1467,7 @@ impl Spell for ITerm {
             ITerm::Fn(n) => {
                 // The baked measure vocabulary reads as its spelling
                 // (`length xs > 100`, never `<builtin>.length xs > 100`).
-                let n = if n == BYTE_LENGTH_INDEX { "Data.Bytes.bytes-len" }
+                let n = if n == BYTE_LENGTH_INDEX { "data/bytes.len" }
                     else { n.strip_prefix("<builtin>.").unwrap_or(n) };
                 write!(f, "{n}")
             }
@@ -1250,7 +1534,7 @@ impl Spell for ITerm {
 /// comparisons and equality over index values, negation, conjunction
 /// and disjunction (the refinement lattice: compound predicates), and
 /// inference variables for implicit solving.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 pub enum PTerm {
     /// Logical constants in Prop, distinct from Bool values.
     Lit(bool),
@@ -1429,6 +1713,7 @@ fn neg_cmp(op: IdxCmp) -> IdxCmp {
 /// folded into their positive forms (`Not (x < 5)` is `x >= 5`) so the
 /// interval rows see every bound the predicate carries.
 pub fn pred_conjuncts(p: &PTerm) -> Vec<PTerm> {
+    #[crate::grows_stack]
     fn go(p: &PTerm, out: &mut Vec<PTerm>) {
         match p {
             PTerm::And(a, b) => {
@@ -1486,6 +1771,7 @@ pub fn pred_measure_bounds(p: &PTerm, measure: &ITerm) -> (Option<i128>, Option<
 
 /// Whether `p` mentions any float-exclusive predicate (`NotNaN`, `Finite`,
 /// `Positive`, `NonNegative`).
+#[crate::grows_stack]
 pub fn pred_has_float_pred(p: &PTerm) -> bool {
     match p {
         PTerm::Pred(pf, _) => pf.is_float_only(),
@@ -1618,6 +1904,7 @@ impl FloatInterval {
 /// Flatten conjunctions and double negations WITHOUT flipping `Not(Cmp(..))`
 /// (IEEE-754: `not (x < y)` does not imply `x >= y` without `NotNaN x && NotNaN y`).
 pub fn float_pred_conjuncts(p: &PTerm) -> Vec<PTerm> {
+    #[crate::grows_stack]
     fn go(p: &PTerm, out: &mut Vec<PTerm>) {
         match p {
             PTerm::And(a, b) => {
@@ -1810,6 +2097,7 @@ fn as_ordered_pair(p: &PTerm) -> Option<(bool, ITerm, ITerm)> {
     }
 }
 
+#[crate::grows_stack]
 fn float_atom_implied_by(conj: &[PTerm], qa: &PTerm) -> bool {
     let expanded = float_expand_conj(conj);
     if expanded.iter().any(|pa| pa.eq(qa)) {
@@ -1897,6 +2185,7 @@ fn float_atom_implied_by(conj: &[PTerm], qa: &PTerm) -> bool {
     }
 }
 
+#[crate::grows_stack]
 fn float_pred_implies_canon(p: &PTerm, q: &PTerm) -> bool {
     if matches!(q, PTerm::Lit(true)) || matches!(p, PTerm::Lit(false)) || p.eq(q) {
         return true;
@@ -1911,6 +2200,7 @@ fn float_pred_implies_canon(p: &PTerm, q: &PTerm) -> bool {
     }
 }
 
+#[crate::grows_stack]
 fn pred_implies_canon(p: &PTerm, q: &PTerm) -> bool {
     if matches!(q, PTerm::Lit(true)) || matches!(p, PTerm::Lit(false)) || p.eq(q) {
         return true;
@@ -1997,6 +2287,7 @@ impl Interval {
 
 /// The numeral value of a bound index term (numerals and arithmetic
 /// over them).
+#[crate::grows_stack]
 fn bound_value(t: &ITerm) -> Option<i128> {
     match t.normalize() {
         ITerm::Num(d) => d.parse::<i128>().ok(),
@@ -2063,6 +2354,7 @@ fn interval_over(conj: &[PTerm], measure: &ITerm) -> Interval {
 
 /// The table rows that justify one atomic consequent from the
 /// hypothesis conjuncts (row 1 is syntactic identity).
+#[crate::grows_stack]
 fn atom_implied_by(conj: &[PTerm], qa: &PTerm) -> bool {
     if conj.iter().any(|pa| pa.eq(qa)) {
         return true;
@@ -2231,8 +2523,19 @@ pub struct Sorts {
 }
 
 impl Sorts {
-    /// A term's sort: a local's, a function result's, or arithmetic's
-    /// operands' (both operands of `+` have the result's type).
+    /// A term's sort: a local's, a function result's, or arithmetic's.
+    ///
+    /// Machine arithmetic is opaque and keeps its carrier's sort. Exact
+    /// arithmetic is `Nat` only when it cannot leave the naturals: a sum or
+    /// product of `Nat` operands (a numeral counts by its sign). A
+    /// difference is never `Nat`, whatever its operands: `Bin(Sub, ..)` is
+    /// the true difference, and a reader that drops a conversion
+    /// (`nat-to-int i - 5`) or reads a truncating step under a side
+    /// condition (`saturating-sub-u64 n 1`) states it from operands that
+    /// say nothing of its sign. Taking the first operand's sort recorded
+    /// `k >= 0` for a difference that is negative, and that contradiction
+    /// proved anything.
+    #[crate::grows_stack]
     pub fn term(&self, t: &ITerm) -> Option<IntSort> {
         match t {
             ITerm::Var(n) => self.vars.iter().rev().find(|(m, _)| m == n).map(|(_, s)| *s),
@@ -2243,14 +2546,39 @@ impl Sorts {
                 _ => None,
             },
             ITerm::App(f, args) => match &**f {
-                ITerm::Fn(h) => self.fun(h, args.len()),
+                ITerm::Fn(h) | ITerm::Var(h) => {
+                    if h == "<builtin>.div"
+                        && args.len() == 2
+                        && (matches!(
+                            self.term(&args[0]),
+                            Some(IntSort::Nat | IntSort::WideUnsigned)
+                        ) || matches!(self.term(&args[0]), Some(IntSort::Bounded(lo, _)) if lo >= 0))
+                        && matches!(&args[1], ITerm::Num(k) if k.parse::<i128>().is_ok_and(|k| k >= 1))
+                    {
+                        return Some(IntSort::Nat);
+                    }
+                    self.fun(h, args.len())
+                }
                 ITerm::Inst(call) => match &call.head {
                     IndexHead::Function(head) => self.fun(head, args.len()),
                     _ => None,
                 },
                 _ => None,
             },
-            ITerm::Bin(_, a, b) => self.term(a).or_else(|| self.term(b)),
+            ITerm::Bin(op, a, b) => {
+                let (sa, sb) = (self.term(a), self.term(b));
+                if sa.is_none() && sb.is_none() {
+                    return None;
+                }
+                if let Some(machine) = [sa, sb].into_iter().flatten().find(|s| !s.exact()) {
+                    return Some(machine);
+                }
+                let natural = |sort: Option<IntSort>, t: &ITerm| match sort {
+                    Some(sort) => sort == IntSort::Nat,
+                    None => matches!(t, ITerm::Num(n) if !n.starts_with("-")),
+                };
+                Some(if *op != IdxOp::Sub && natural(sa, a) && natural(sb, b) { IntSort::Nat } else { IntSort::Int })
+            }
             ITerm::TyFamily(h, args) => self.fun(h, args.len()).or(Some(IntSort::Nat)),
             ITerm::Num(_) | ITerm::Evidence(_) | ITerm::Lam(..) | ITerm::Proj(..) | ITerm::Force(_) | ITerm::Delay(_) | ITerm::Codata(..) | ITerm::MVar(_) => None,
         }
@@ -2306,7 +2634,7 @@ pub struct DiffStep {
 /// goal's negation, checkable without search: a cycle's constraints sum
 /// to `0 <= c` with `c < 0` (every term cancels), and a split refutes
 /// both alternatives of a disequality.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 pub enum DiffCert {
     Cycle(Vec<DiffStep>),
     /// The disequality cited by `on` (a hypothesis `l /= r`, or the
@@ -2346,7 +2674,7 @@ pub struct LinStep {
 /// of the cited constraints cancels every term and leaves `0 <= c` with
 /// `c < 0` (a Farkas certificate), or a split of a disequality whose
 /// two strict alternatives are each refuted.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 pub enum LinCert {
     Farkas(Vec<(i128, LinStep)>),
     Split { on: DiffWhy, lt: Box<LinCert>, gt: Box<LinCert> },
@@ -2371,6 +2699,7 @@ impl LinearProof {
                 }
             }
         }
+        #[crate::grows_stack]
         fn go(c: &DiffCert, out: &mut Vec<usize>) {
             match c {
                 DiffCert::Cycle(steps) => steps.iter().for_each(|s| why(&s.why, out)),
@@ -2382,6 +2711,7 @@ impl LinearProof {
                 DiffCert::Linear(l) => lin(l, out),
             }
         }
+        #[crate::grows_stack]
         fn lin(c: &LinCert, out: &mut Vec<usize>) {
             match c {
                 LinCert::Farkas(steps) => steps.iter().for_each(|(_, s)| why(&s.why, out)),
@@ -2431,6 +2761,7 @@ impl Lin {
 
 /// A normalized term as a linear form: exact arithmetic linearizes,
 /// anything else (and every compound term of an opaque sort) is a key.
+#[crate::grows_stack]
 fn lin_of(t: &ITerm, exact: bool) -> Option<Lin> {
     if let ITerm::Num(d) = t {
         return Some(Lin { terms: Vec::new(), c: d.parse().ok()? });
@@ -2533,6 +2864,7 @@ fn read_cmp(op: IdxCmp, l: &ITerm, r: &ITerm, sorts: &Sorts) -> DiffReading {
 
 /// An atom as one comparison over normalized terms: `NonZero x` is `x
 /// /= 0`, `NotNull x` is `length x >= 1`, and `Not` flips the operator.
+#[crate::grows_stack]
 fn diff_lit(a: &PTerm) -> Option<(IdxCmp, ITerm, ITerm)> {
     match a {
         PTerm::Lit(true) => Some((IdxCmp::Le, ITerm::num(0), ITerm::num(0))),
@@ -2569,6 +2901,7 @@ fn read_negated(g: &PTerm, sorts: &Sorts) -> DiffReading {
 /// difference, whose exact value may be negative), a machine integer or
 /// `Char` lies in its range.
 fn sort_domain(t: &ITerm, sorts: &Sorts) -> Vec<DiffLe> {
+    #[crate::grows_stack]
     fn has_sub(t: &ITerm) -> bool {
         match t {
             ITerm::Bin(IdxOp::Sub, ..) => true,
@@ -2587,6 +2920,7 @@ fn sort_domain(t: &ITerm, sorts: &Sorts) -> Vec<DiffLe> {
 }
 
 /// A goal's disjuncts when it is a disjunction of atoms.
+#[crate::grows_stack]
 fn goal_disjuncts(g: &PTerm, out: &mut Vec<PTerm>) -> bool {
     match g {
         PTerm::Or(a, b) => goal_disjuncts(a, out) && goal_disjuncts(b, out),
@@ -2604,6 +2938,7 @@ fn goal_disjuncts(g: &PTerm, out: &mut Vec<PTerm>) -> bool {
 /// satisfies every readable hypothesis and violates the goal. Of equal
 /// hypotheses only the last (innermost) is read, so a fact re-derived
 /// after a write is the one a proof cites.
+#[crate::grows_stack]
 pub fn linear_entails(hyps: &[PTerm], goal: &PTerm, sorts: &Sorts) -> Option<Vec<LinearProof>> {
     if let PTerm::And(a, b) = goal {
         let mut p = linear_entails(hyps, a, sorts)?;
@@ -2673,6 +3008,7 @@ pub fn linear_entails(hyps: &[PTerm], goal: &PTerm, sorts: &Sorts) -> Option<Vec
 }
 
 /// Refute `steps` together with one alternative of every disequality.
+#[crate::grows_stack]
 fn diff_refute(
     steps: &mut Vec<DiffStep>,
     diseqs: &[(DiffWhy, DiffLe, DiffLe)],
@@ -2782,6 +3118,7 @@ pub fn check_linear_proof(hyps: &[PTerm], proof: &LinearProof, sorts: &Sorts) ->
             DiffWhy::Case(_) => None,
         }
     };
+    #[crate::grows_stack]
     fn go(
         cert: &DiffCert,
         cited: &dyn Fn(&DiffWhy) -> Option<DiffReading>,
@@ -3027,6 +3364,7 @@ fn lin_prove(hyps: &[PTerm], disjuncts: &[PTerm], sorts: &Sorts) -> Option<LinCe
     lin_refute(&mut rows, &diseqs, 0)
 }
 
+#[crate::grows_stack]
 fn lin_refute(rows: &mut Vec<LinStep>, diseqs: &[(DiffWhy, LinLe, LinLe)], depth: usize) -> Option<LinCert> {
     if let Some(m) = fourier_motzkin(rows) {
         let mut cert: Vec<(i128, LinStep)> = Vec::new();
@@ -3042,7 +3380,7 @@ fn lin_refute(rows: &mut Vec<LinStep>, diseqs: &[(DiffWhy, LinLe, LinLe)], depth
         let (on, lt, gt) = diseqs[k].clone();
         let rest: Vec<(DiffWhy, LinLe, LinLe)> =
             diseqs.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, d)| d.clone()).collect();
-        let mut side = |le: LinLe, rows: &mut Vec<LinStep>| {
+        let side = |le: LinLe, rows: &mut Vec<LinStep>| {
             rows.push(LinStep { le, why: DiffWhy::Case(depth) });
             let c = lin_refute(rows, &rest, depth + 1);
             rows.pop();
@@ -3154,6 +3492,7 @@ fn fourier_motzkin(rows: &[LinStep]) -> Option<Vec<(usize, i128)>> {
     }
 
     impl RowSet {
+        #[crate::grows_stack]
         fn new(limit: usize) -> Self {
             Self { rows: Vec::new(), dirs: HashMap::new(), limit }
         }
@@ -3417,6 +3756,7 @@ fn check_lin_cert(hyps: &[PTerm], disjuncts: &[PTerm], cert: &LinCert, sorts: &S
             DiffWhy::Case(_) => None,
         }
     };
+    #[crate::grows_stack]
     fn go(cert: &LinCert, cited: &dyn Fn(&DiffWhy) -> Option<LinReading>, cases: &mut Vec<LinLe>) -> bool {
         match cert {
             LinCert::Farkas(steps) => {
@@ -3467,6 +3807,7 @@ fn check_lin_cert(hyps: &[PTerm], disjuncts: &[PTerm], cert: &LinCert, sorts: &S
 }
 
 impl PTerm {
+    #[crate::grows_stack]
     pub fn has_declaration_pending(&self) -> bool {
         match self {
             Self::Eq(left, right) | Self::Cmp(_, left, right) => left.has_declaration_pending() || right.has_declaration_pending(),
@@ -3483,6 +3824,7 @@ impl PTerm {
             _ => false,
         }
     }
+    #[crate::grows_stack]
     pub fn visit_types(&self, visit: &mut impl FnMut(&Ty)) {
         match self {
             PTerm::Cmp(_, a, b) | PTerm::Eq(a, b) => { a.visit_types(visit); b.visit_types(visit); }
@@ -3506,6 +3848,7 @@ impl PTerm {
         }
     }
 
+    #[crate::grows_stack]
     pub fn map_types(&self, map: &mut impl FnMut(&Ty) -> Ty) -> Self {
         match self {
             PTerm::Cmp(op, a, b) => PTerm::Cmp(*op, Box::new(a.map_types(map)), Box::new(b.map_types(map))),
@@ -3524,6 +3867,7 @@ impl PTerm {
         }
     }
 
+    #[crate::grows_stack]
     pub fn free_vars(&self, out: &mut Vec<String>) {
         match self {
             PTerm::Cmp(_, a, b) => {
@@ -3579,6 +3923,7 @@ impl PTerm {
 
     /// Free index metavariables in the proposition's operands. Proposition
     /// metavariables have a separate namespace and are not index variables.
+    #[crate::grows_stack]
     pub fn free_mvars(&self, out: &mut Vec<usize>) {
         match self {
             PTerm::Lit(_) | PTerm::MVar(_) | PTerm::Var(_) => {}
@@ -3609,6 +3954,43 @@ impl PTerm {
         }
     }
 
+    #[crate::grows_stack]
+    pub fn collect_idx_prop_metas(&self, idx_out: &mut Vec<usize>, prop_out: &mut Vec<usize>) {
+        match self {
+            PTerm::MVar(m) => {
+                if !prop_out.contains(m) {
+                    prop_out.push(*m);
+                }
+            }
+            PTerm::Lit(_) | PTerm::Var(_) => {}
+            PTerm::Cmp(_, a, b) | PTerm::Eq(a, b) => {
+                a.collect_idx_prop_metas(idx_out, prop_out);
+                b.collect_idx_prop_metas(idx_out, prop_out);
+            }
+            PTerm::Bisim(ty, a, b) => {
+                ty.collect_idx_prop_metas(idx_out, prop_out);
+                a.collect_idx_prop_metas(idx_out, prop_out);
+                b.collect_idx_prop_metas(idx_out, prop_out);
+            }
+            PTerm::Not(p) => p.collect_idx_prop_metas(idx_out, prop_out),
+            PTerm::And(a, b) | PTerm::Or(a, b) | PTerm::Implies(a, b) | PTerm::Iff(a, b) => {
+                a.collect_idx_prop_metas(idx_out, prop_out);
+                b.collect_idx_prop_metas(idx_out, prop_out);
+            }
+            PTerm::Forall(_, ty, body) | PTerm::Exists(_, ty, body) => {
+                ty.collect_idx_prop_metas(idx_out, prop_out);
+                body.collect_idx_prop_metas(idx_out, prop_out);
+            }
+            PTerm::App(_, args) => {
+                for a in args {
+                    a.collect_idx_prop_metas(idx_out, prop_out);
+                }
+            }
+            PTerm::Pred(_, a) => a.collect_idx_prop_metas(idx_out, prop_out),
+        }
+    }
+
+    #[crate::grows_stack]
     pub fn subst(&self, name: &str, by: &ITerm) -> PTerm {
         self.substitute(IndexSubstitution::Value(name, by))
     }
@@ -3621,6 +4003,7 @@ impl PTerm {
         self.substitute(IndexSubstitution::LocalValues(bindings))
     }
 
+    #[crate::grows_stack]
     pub fn local_values(&self, out: &mut Vec<crate::core::LocalId>) {
         match self {
             Self::Cmp(_, left, right) | Self::Eq(left, right) => { left.local_values(out); right.local_values(out); }
@@ -3644,6 +4027,7 @@ impl PTerm {
         }
     }
 
+    #[crate::grows_stack]
     fn substitute(&self, substitution: IndexSubstitution<'_>) -> PTerm {
         match self {
             PTerm::Cmp(op, a, b) => PTerm::Cmp(
@@ -3719,6 +4103,7 @@ impl PTerm {
         }
     }
 
+    #[crate::grows_stack]
     pub fn normalize(&self) -> PTerm {
         match self {
             PTerm::Cmp(op, a, b) => PTerm::Cmp(
@@ -3741,6 +4126,7 @@ impl PTerm {
         }
     }
 
+    #[crate::grows_stack]
     pub fn eq(&self, other: &PTerm) -> bool {
         match (self.normalize(), other.normalize()) {
             (PTerm::Cmp(op, a, b), PTerm::Cmp(op2, c, d)) => {
@@ -3800,8 +4186,8 @@ impl Spell for PTerm {
             PTerm::Or(a, b) => write!(f, "({} || {})", s.of(a), s.of(b)),
             PTerm::Implies(a, b) => write!(f, "({} ==> {})", s.of(a), s.of(b)),
             PTerm::Iff(a, b) => write!(f, "({} <-> {})", s.of(a), s.of(b)),
-            PTerm::Forall(x, ty, body) => write!(f, "(forall ({x} :: {}). {})", s.of(ty), s.of(body)),
-            PTerm::Exists(x, ty, body) => write!(f, "(exists ({x} :: {}). {})", s.of(ty), s.of(body)),
+            PTerm::Forall(x, ty, body) => write!(f, "(forall ({x}: {}). {})", s.of(ty), s.of(body)),
+            PTerm::Exists(x, ty, body) => write!(f, "(exists ({x}: {}). {})", s.of(ty), s.of(body)),
             PTerm::App(name, args) => {
                 if args.is_empty() {
                     write!(f, "{name}")
@@ -3901,7 +4287,7 @@ pub fn c_abi_scalar(name: &str) -> Option<Scalar> {
 /// multiplicities, affine thunks, memo cells and borrows, plus the
 /// dependent core: universes, embedded index values, propositions, and
 /// dependent function and pair types.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 pub enum Ty {
     /// The mathematical `Int`: a boxed bignum word (sign-magnitude),
     /// distinct from the machine `Prim` scalars (primitive types
@@ -3915,7 +4301,7 @@ pub enum Ty {
     Unit,
     /// `Bytes`: a boxed byte buffer word.
     Bytes,
-    /// `Sym`: a one-word handle to a process-wide interned name cell
+    /// `Symbol`: a one-word handle to a process-wide interned name cell
     /// (primitive types specification, section 9). Not a machine scalar:
     /// `Eq` is identity, `Ord` is lexicographic by name.
     Sym,
@@ -3935,8 +4321,10 @@ pub enum Ty {
     Tuple(Vec<Ty>),
     /// `a %m ->{|e} b`: the multiplicity is the parameter's usage class.
     Fun(Box<Ty>, Mult, EffRow, Box<Ty>),
-    /// `Thunk {e} a`.
+    /// `[e] a`.
     Thunk { eff: EffRow, inner: Box<Ty> },
+    /// Effect row value in row-kinded constraint position (`Direct [IO r, ..e]`).
+    Row(EffRow),
     /// `Later a` or clocked `Later k a`: the guarded observation modality
     /// (core language specification section 9). When `clock` is `Some(k)`,
     /// `k` is a rigid/quantified clock variable preventing guarded values
@@ -3957,10 +4345,10 @@ pub enum Ty {
     /// handler's type), and `resumption` the clause's promise about its
     /// one-shot continuation: `%aff` at most once, `%1` exactly once.
     Handler {
-        label: EffLabel,
+        label: Box<EffLabel>,
         input: Box<Ty>,
         output: Box<Ty>,
-        eff: EffRow,
+        eff: Box<EffRow>,
         resumption: Mult,
     },
     /// A universe as a type: `Type i` or `Prop` (the kind of types and of
@@ -4042,6 +4430,7 @@ impl Former {
 }
 
 impl Ty {
+    #[crate::grows_stack]
     pub fn has_declaration_pending(&self) -> bool {
         match self {
             Self::Idx(index) => index.has_declaration_pending(),
@@ -4059,6 +4448,7 @@ impl Ty {
     }
     /// Free value names inside type arguments. Pi/Sigma bind only their
     /// codomain; they must not hide an outer name in their own domain.
+    #[crate::grows_stack]
     pub fn free_index_vars(&self, out: &mut Vec<String>) {
         match self {
             Ty::Idx(term) => term.free_vars(out),
@@ -4223,6 +4613,7 @@ impl Ty {
     }
 
     /// Count the arrows of a function type.
+    #[crate::grows_stack]
     pub fn arity(&self) -> usize {
         match self {
             Ty::Fun(_, _, _, b) => 1 + b.arity(),
@@ -4270,6 +4661,7 @@ impl Ty {
 
     /// Alpha-rename a dependent binder before an index substitution, when
     /// needed to prevent capture of a free name in the replacement.
+    #[crate::grows_stack]
     fn substituted_codomain(var: &str, dom: &Ty, cod: &Ty, substitution: IndexSubstitution<'_>) -> (String, Ty) {
         if substitution.shadows_value(var) { return (var.to_owned(), cod.clone()); }
         if !substitution.captures_value(var) { return (var.to_owned(), cod.substitute_index(substitution)); }
@@ -4283,6 +4675,7 @@ impl Ty {
 
     /// Substitute the index-level variable `name` by the index term `by`
     /// (beta for dependent application and elimination).
+    #[crate::grows_stack]
     pub fn subst_idx(&self, name: &str, by: &ITerm) -> Ty {
         self.substitute_index(IndexSubstitution::Value(name, by))
     }
@@ -4295,6 +4688,7 @@ impl Ty {
         self.substitute_index(IndexSubstitution::LocalValues(bindings))
     }
 
+    #[crate::grows_stack]
     pub fn local_values(&self, out: &mut Vec<crate::core::LocalId>) {
         match self {
             Self::Idx(value) => value.local_values(out),
@@ -4322,6 +4716,7 @@ impl Ty {
         *self != self.subst_evidence(&HashMap::from([(binding.clone(), ITerm::num(0))]))
     }
 
+    #[crate::grows_stack]
     fn substitute_index(&self, substitution: IndexSubstitution<'_>) -> Ty {
         match self {
             Ty::Idx(t) => Ty::Idx(Box::new(t.substitute(substitution))),
@@ -4359,6 +4754,7 @@ impl Ty {
                 eff: eff.clone(),
                 inner: Box::new(inner.substitute_index(substitution)),
             },
+            Ty::Row(eff) => Ty::Row(eff.clone()),
             Ty::Later { clock, inner } => Ty::Later {
                 clock: *clock,
                 inner: Box::new(inner.substitute_index(substitution)),
@@ -4393,6 +4789,7 @@ impl Ty {
     }
 
     /// Collect the index metavariables free in this type.
+    #[crate::grows_stack]
     pub fn free_idx_metas(&self, out: &mut Vec<usize>) {
         match self {
             Ty::Idx(t) => t.free_mvars(out),
@@ -4434,6 +4831,7 @@ impl Ty {
     }
 
     /// Collect the metavariables and row metavariables free in this type.
+    #[crate::grows_stack]
     pub fn free_metas(&self, out: &mut Vec<EitherMeta>) {
         match self {
             Ty::Meta(m) => out.push(EitherMeta::Type(*m)),
@@ -4458,7 +4856,14 @@ impl Ty {
                 dom.free_metas(out);
                 cod.free_metas(out);
             }
-            Ty::Forall(scheme) => scheme.ty.free_metas(out),
+            Ty::Forall(scheme) => {
+                for (_, c) in &scheme.ctx {
+                    for a in &c.args {
+                        a.free_metas(out);
+                    }
+                }
+                scheme.ty.free_metas(out);
+            }
             Ty::Qual(ctx, body) => {
                 for (_, c) in ctx { for a in &c.args { a.free_metas(out); } }
                 body.free_metas(out);
@@ -4467,6 +4872,7 @@ impl Ty {
                 eff.free_metas(out);
                 inner.free_metas(out);
             }
+            Ty::Row(eff) => eff.free_metas(out),
             Ty::Later { inner, .. } => {
                 inner.free_metas(out);
             }
@@ -4486,6 +4892,122 @@ impl Ty {
                 h.free_metas(out);
                 for a in args {
                     a.free_metas(out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[crate::grows_stack]
+    pub fn collect_idx_prop_metas(&self, idx_out: &mut Vec<usize>, prop_out: &mut Vec<usize>) {
+        match self {
+            Ty::Idx(term) => term.collect_idx_prop_metas(idx_out, prop_out),
+            Ty::Prp(prop) => prop.collect_idx_prop_metas(idx_out, prop_out),
+            Ty::Forall(scheme) => {
+                for (_, c) in &scheme.ctx {
+                    for a in &c.args {
+                        a.collect_idx_prop_metas(idx_out, prop_out);
+                    }
+                }
+                scheme.ty.collect_idx_prop_metas(idx_out, prop_out);
+            }
+            _ => self.visit_shallow(&mut |inner| inner.collect_idx_prop_metas(idx_out, prop_out)),
+        }
+    }
+
+    #[crate::grows_stack]
+    pub(crate) fn collect_regions(&self, out: &mut Vec<Interned>) {
+        fn push_region(out: &mut Vec<Interned>, r: Interned) {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+        fn walk_row(r: &EffRow, out: &mut Vec<Interned>) {
+            for l in &r.labels {
+                if let Some(a) = &l.arg {
+                    push_region(out, a.clone());
+                }
+                if let Some(t) = &l.ty_arg {
+                    t.collect_regions(out);
+                }
+            }
+        }
+        match self {
+            Ty::Region(r) => push_region(out, *r),
+            Ty::Ref(r, inner) | Ty::Mut(r, inner) => {
+                push_region(out, *r);
+                inner.collect_regions(out);
+            }
+            Ty::Lazy { eff, region, inner } => {
+                walk_row(eff, out);
+                push_region(out, *region);
+                inner.collect_regions(out);
+            }
+            Ty::Later { clock, inner } => {
+                if let Some(k) = clock {
+                    push_region(out, *k);
+                }
+                inner.collect_regions(out);
+            }
+            Ty::Handler { label, input, output, eff, .. } => {
+                if let Some(a) = &label.arg {
+                    push_region(out, a.clone());
+                }
+                if let Some(t) = &label.ty_arg {
+                    t.collect_regions(out);
+                }
+                walk_row(eff, out);
+                input.collect_regions(out);
+                output.collect_regions(out);
+            }
+            Ty::Thunk { eff, inner } => {
+                walk_row(eff, out);
+                inner.collect_regions(out);
+            }
+            Ty::Row(eff) => walk_row(eff, out),
+            Ty::Fun(a, _, eff, b) | Ty::Pi { dom: a, eff, cod: b, .. } => {
+                a.collect_regions(out);
+                walk_row(eff, out);
+                b.collect_regions(out);
+            }
+            Ty::Sigma { dom, cod, .. } => {
+                dom.collect_regions(out);
+                cod.collect_regions(out);
+            }
+            Ty::Adt(_, args) | Ty::Tuple(args) => {
+                for a in args {
+                    a.collect_regions(out);
+                }
+            }
+            Ty::App(h, args) => {
+                h.collect_regions(out);
+                for a in args {
+                    a.collect_regions(out);
+                }
+            }
+            Ty::Via(inner, _) | Ty::Ptr { pointee: inner, .. } => inner.collect_regions(out),
+            Ty::Idx(term) => term.visit_types(&mut |ty| ty.collect_regions(out)),
+            Ty::Prp(prop) => prop.visit_types(&mut |ty| ty.collect_regions(out)),
+            Ty::Qual(ctx, body) => {
+                for (_, c) in ctx {
+                    for a in &c.args {
+                        a.collect_regions(out);
+                    }
+                }
+                body.collect_regions(out);
+            }
+            Ty::Forall(scheme) => {
+                let mut inner = Vec::new();
+                for (_, c) in &scheme.ctx {
+                    for a in &c.args {
+                        a.collect_regions(&mut inner);
+                    }
+                }
+                scheme.ty.collect_regions(&mut inner);
+                for r in inner {
+                    if !scheme.region_params.iter().any(|p| p == r.as_str()) {
+                        push_region(out, r);
+                    }
                 }
             }
             _ => {}
@@ -4519,6 +5041,7 @@ pub fn default_mult(ty: &Ty) -> Mult {
 /// Whether a type mentions a `Task` handle anywhere inside it (so its
 /// binders default to the handle discipline: consumed exactly once by
 /// joining).
+#[crate::grows_stack]
 pub fn mentions_task(ty: &Ty) -> bool {
     match ty {
         Ty::Adt(n, args) => n == "Task" || args.iter().any(mentions_task),
@@ -4545,6 +5068,7 @@ pub fn mentions_task(ty: &Ty) -> bool {
 /// Whether a type mentions a `Lazy {e} r a` memo cell anywhere inside it.
 /// A memo cell is single-threaded by construction and does not cross its
 /// region's thread (lazy specification, sections 5 and 9).
+#[crate::grows_stack]
 pub fn mentions_memo(ty: &Ty) -> bool {
     match ty {
         Ty::Lazy { .. } => true,
@@ -4574,20 +5098,21 @@ pub enum EitherMeta {
 }
 
 impl EffRow {
+    #[crate::grows_stack]
     pub fn free_metas(&self, out: &mut Vec<EitherMeta>) {
         for l in &self.labels {
             l.free_metas(out);
         }
-        if let RowTail::Meta(m) = self.tail {
-            out.push(EitherMeta::Row(m));
+        for part in self.tail.parts() {
+            if let RowTail::Meta(m) = part { out.push(EitherMeta::Row(*m)); }
         }
     }
 }
 
 /// Canonical promoted type identities for `Data.Core.Nil` and `Data.Core.Cons`
 /// used when desugaring type-level list literals (`[]`, `[a, b, c]`).
-pub const PROMOTED_NIL: &str = "ctor:Data.Core.Nil";
-pub const PROMOTED_CONS: &str = "ctor:Data.Core.Cons";
+pub const PROMOTED_NIL: &str = "ctor:data/core.Nil";
+pub const PROMOTED_CONS: &str = "ctor:data/core.Cons";
 
 /// If `ty` is a proper promoted type-level list (`Nil` or right-nested `Cons`
 /// ending in `Nil`), return its element slice in order.
@@ -4650,7 +5175,7 @@ impl Spell for Ty {
             Ty::Bool => write!(f, "Bool"),
             Ty::Unit => write!(f, "Unit"),
             Ty::Bytes => write!(f, "Bytes"),
-            Ty::Sym => write!(f, "Sym"),
+            Ty::Sym => write!(f, "Symbol"),
             Ty::Prim(scalar) => write!(f, "{scalar}"),
             Ty::Param(p) => write!(f, "{p}"),
             Ty::Region(r) => write!(f, "{r}"),
@@ -4680,12 +5205,8 @@ impl Spell for Ty {
                     p.free_vars(&mut free);
                     let mut binder = "r".to_string();
                     while free.contains(&binder) { binder.push_str("-r"); }
-                    let p = p.subst("$it", &ITerm::Var(binder.into()));
-                    return if needs_parens_as_argument(base) {
-                        write!(f, "refined ({}) ({})", s.of(&p), s.of(base))
-                    } else {
-                        write!(f, "refined ({}) {}", s.of(&p), s.of(base))
-                    };
+                    let p = p.subst("$it", &ITerm::Var(binder.clone().into()));
+                    return write!(f, "{{ {binder}: {} | {} }}", s.of(base), s.of(&p));
                 }
                 // Zero-cost runtime singleton prints as `Sing <val>` (hiding the internal carrier).
                 if let (true, [_, val]) = (t == "Sing", args.as_slice()) {
@@ -4758,12 +5279,13 @@ impl Spell for Ty {
                 }
                 match (m, e.is_pure()) {
                     (Mult::Many, true) => write!(f, "({} -> {})", s.of(a), s.of(b)),
-                    (Mult::Many, false) => write!(f, "({} ->{e} {})", s.of(a), s.of(b)),
+                    (Mult::Many, false) => write!(f, "({} -> {e} {})", s.of(a), s.of(b)),
                     (_, true) => write!(f, "({} {m} -> {})", s.of(a), s.of(b)),
-                    (_, false) => write!(f, "({} {m} ->{e} {})", s.of(a), s.of(b)),
+                    (_, false) => write!(f, "({} {m} -> {e} {})", s.of(a), s.of(b)),
                 }
             }
-            Ty::Thunk { eff, inner } => write!(f, "Thunk {eff} {}", s.of(inner)),
+            Ty::Thunk { eff, inner } => write!(f, "{eff} {}", s.of(inner)),
+            Ty::Row(eff) => write!(f, "{eff}"),
             Ty::Later { clock: None, inner } => write!(f, "Later {}", s.of(inner)),
             Ty::Later { clock: Some(k), inner } => write!(f, "Later {k} {}", s.of(inner)),
             Ty::Lazy { eff, region, inner } => write!(f, "Lazy {eff} {region} {}", s.of(inner)),
@@ -4783,13 +5305,17 @@ impl Spell for Ty {
             Ty::Prp(p) => write!(f, "{}", s.of(p)),
             Ty::Pi { var, dom, mult, eff, cod } => {
                 if *mult == Mult::Many && eff.is_pure() {
-                    write!(f, "(({var} :: {}) -> {})", s.of(dom), s.of(cod))
+                    write!(f, "(({var}: {}) -> {})", s.of(dom), s.of(cod))
+                } else if eff.is_pure() {
+                    write!(f, "(({var}: {}) {mult} -> {})", s.of(dom), s.of(cod))
+                } else if *mult == Mult::Many {
+                    write!(f, "(({var}: {}) -> {eff} {})", s.of(dom), s.of(cod))
                 } else {
-                    write!(f, "(({var} :: {}) {mult} ->{eff} {})", s.of(dom), s.of(cod))
+                    write!(f, "(({var}: {}) {mult} -> {eff} {})", s.of(dom), s.of(cod))
                 }
             }
             Ty::Sigma { var, dom, cod } => {
-                write!(f, "(Sigma ({var} :: {}). {})", s.of(dom), s.of(cod))
+                write!(f, "(Sigma ({var}: {}). {})", s.of(dom), s.of(cod))
             }
             Ty::Forall(scheme) => {
                 // Binders print by their source spelling, renamed apart from
@@ -4797,37 +5323,79 @@ impl Spell for Ty {
                 // interface's scheme text) parses back to the same polytype.
                 let mut renaming = VarRenaming::default();
                 let mut spelled: Vec<String> = Vec::new();
-                let mut write_binder = |f: &mut fmt::Formatter<'_>, name: &String, kind: u8| -> fmt::Result {
+                let mut write_binder = |f: &mut fmt::Formatter<'_>, name: &str, slot: QuantSlot, spec: Specificity| -> fmt::Result {
                     let base = skolem_spelling(name).to_string();
                     let mut candidate = base.clone();
                     let mut n = 0;
-                    while spelled.contains(&candidate) || (candidate != *name && scheme.ty.mentions_param(&candidate)) {
+                    while spelled.contains(&candidate) || (candidate != name && scheme.ty.mentions_param(&candidate)) {
                         n += 1;
                         candidate = format!("{base}{n}");
                     }
                     let target: Interned = candidate.clone().into();
-                    match kind {
-                        0 => { renaming.types.insert(name.clone(), target); }
-                        1 => { renaming.rows.insert(name.clone(), target); }
-                        _ => { renaming.regions.insert(name.clone(), target); }
+                    let kind_ann = match slot {
+                        QuantSlot::Row(_) => {
+                            renaming.rows.insert(name.to_string(), target);
+                            None
+                        }
+                        QuantSlot::Region(_) => {
+                            renaming.regions.insert(name.to_string(), target);
+                            None
+                        }
+                        QuantSlot::Con(ci) => {
+                            renaming.types.insert(name.to_string(), target);
+                            let arity = scheme.con_params.get(ci).map(|(_, k)| *k).unwrap_or(0);
+                            (arity > 0).then(|| vec!["Type"; arity + 1].join(" -> "))
+                        }
+                        _ => {
+                            renaming.types.insert(name.to_string(), target);
+                            None
+                        }
+                    };
+                    match (spec, kind_ann) {
+                        (Specificity::Inferred, Some(k)) => write!(f, " {{{candidate}: {k}}}")?,
+                        (Specificity::Inferred, None) => write!(f, " {{{candidate}}}")?,
+                        (Specificity::Specified, Some(k)) => write!(f, " ({candidate}: {k})")?,
+                        (Specificity::Specified, None) => write!(f, " {candidate}")?,
                     }
-                    write!(f, " {candidate}")?;
                     spelled.push(candidate);
                     Ok(())
                 };
                 write!(f, "(forall")?;
-                for name in &scheme.params { write_binder(f, name, 0)?; }
-                for name in &scheme.row_params { write_binder(f, name, 1)?; }
-                for name in &scheme.region_params { write_binder(f, name, 2)?; }
+                if !scheme.quantifiers.is_empty() {
+                    for q in &scheme.quantifiers {
+                        write_binder(f, &q.name, q.slot, q.specificity)?;
+                    }
+                } else {
+                    for (i, name) in scheme.params.iter().enumerate() {
+                        let slot = scheme.con_params.iter().position(|(n, _)| n == name)
+                            .map(QuantSlot::Con).unwrap_or(QuantSlot::Type(i));
+                        write_binder(f, name, slot, Specificity::Specified)?;
+                    }
+                    for (i, name) in scheme.row_params.iter().enumerate() {
+                        write_binder(f, name, QuantSlot::Row(i), Specificity::Specified)?;
+                    }
+                    for (i, name) in scheme.region_params.iter().enumerate() {
+                        write_binder(f, name, QuantSlot::Region(i), Specificity::Specified)?;
+                    }
+                }
                 write!(f, ". {})", s.of(&scheme.ty.rename_vars(&renaming)))
             }
             Ty::Qual(ctx, body) => {
-                write!(f, "(using (")?;
-                for (i, (name, class)) in ctx.iter().enumerate() {
-                    if i > 0 { write!(f, ", ")?; }
-                    write!(f, "{name} :: {}", s.of(class))?;
+                let has_named = ctx.iter().any(|(n, _)| !n.is_empty() && n != "_");
+                if ctx.len() == 1 && !has_named {
+                    write!(f, "({} => {})", s.of(&ctx[0].1), s.of(body))
+                } else {
+                    write!(f, "((")?;
+                    for (i, (name, class)) in ctx.iter().enumerate() {
+                        if i > 0 { write!(f, ", ")?; }
+                        if name.is_empty() || name == "_" {
+                            write!(f, "{}", s.of(class))?;
+                        } else {
+                            write!(f, "{name}: {}", s.of(class))?;
+                        }
+                    }
+                    write!(f, ") => {})", s.of(body))
                 }
-                write!(f, ") => {})", s.of(body))
             }
             Ty::Via(inner, inst) => write!(f, "({} via {inst})", s.of(inner)),
         }
@@ -4864,6 +5432,7 @@ impl VarRenaming {
         self.regions.get(r.as_str()).cloned().unwrap_or_else(|| r.clone())
     }
 
+    #[crate::grows_stack]
     fn row(&self, row: &EffRow) -> EffRow {
         EffRow {
             labels: row.labels.iter().map(|l| EffLabel {
@@ -4871,10 +5440,10 @@ impl VarRenaming {
                 arg: l.arg.as_ref().map(|a| self.region(a)),
                 ty_arg: l.ty_arg.as_ref().map(|t| Box::new(t.rename_vars(self))),
             }).collect(),
-            tail: match &row.tail {
+            tail: RowTail::join(row.tail.parts().iter().cloned().map(|part| match part {
                 RowTail::Rigid(t) => RowTail::Rigid(self.rows.get(t.as_str()).cloned().unwrap_or_else(|| t.clone())),
                 other => other.clone(),
-            },
+            })),
         }
     }
 }
@@ -4882,6 +5451,7 @@ impl VarRenaming {
 impl Ty {
     /// Whether a polytype occurs anywhere inside this type (the
     /// predicativity check of design/rank-n-polymorphism.md section 3).
+    #[crate::grows_stack]
     pub fn contains_forall(&self) -> bool {
         let mut found = false;
         self.visit_shallow(&mut |t| found |= matches!(t, Ty::Forall(_) | Ty::Qual(_, _)) || t.contains_forall());
@@ -4889,6 +5459,7 @@ impl Ty {
     }
 
     /// Whether a rigid type parameter of this name occurs free.
+    #[crate::grows_stack]
     pub fn mentions_param(&self, name: &str) -> bool {
         match self {
             Ty::Param(p) => p.as_str() == name,
@@ -4901,21 +5472,100 @@ impl Ty {
         }
     }
 
+    /// Whether any rigid type parameter occurs free: a `forall` binder or a
+    /// signature's type variable, never solved by unification. An index or a
+    /// handler label carrying one names a family of types rather than one,
+    /// so nothing can be concluded from a failed unification against it.
+    #[crate::grows_stack]
+    pub fn mentions_rigid_parameter(&self) -> bool {
+        self.mentions_rigid_parameter_bound(&[])
+    }
+
+    #[crate::grows_stack]
+    fn mentions_rigid_parameter_bound(&self, bound: &[&str]) -> bool {
+        match self {
+            Ty::Param(p) => !bound.contains(&p.as_str()),
+            Ty::Forall(scheme) => {
+                let mut inner_bound = bound.to_vec();
+                for p in &scheme.params {
+                    inner_bound.push(p.as_str());
+                }
+                scheme.ctx.iter().any(|(_, c)| c.args.iter().any(|a| a.mentions_rigid_parameter_bound(&inner_bound)))
+                    || scheme.ty.mentions_rigid_parameter_bound(&inner_bound)
+            }
+            Ty::Idx(term) => {
+                let mut found = false;
+                term.visit_types(&mut |t| found |= t.mentions_rigid_parameter_bound(bound));
+                found
+            }
+            Ty::Prp(prop) => {
+                let mut found = false;
+                prop.visit_types(&mut |t| found |= t.mentions_rigid_parameter_bound(bound));
+                found
+            }
+            _ => {
+                let mut found = false;
+                self.visit_shallow(&mut |t| found |= t.mentions_rigid_parameter_bound(bound));
+                found
+            }
+        }
+    }
+
     /// Whether a rigid type or region skolem of this name occurs free.
+    #[crate::grows_stack]
     pub fn mentions_skolem(&self, name: &str) -> bool {
+        let row_mentions = |row: &EffRow| -> bool {
+            row.tail.parts().iter().any(|t| matches!(t, RowTail::Rigid(r) if r.as_str() == name))
+                || row.labels.iter().any(|l| {
+                    l.arg.as_ref().is_some_and(|r| r.as_str() == name)
+                        || l.ty_arg.as_ref().is_some_and(|t| t.mentions_skolem(name))
+                })
+        };
         match self {
             Ty::Param(p) => p.as_str() == name,
             Ty::Region(r) => r.as_str() == name,
             Ty::Ref(r, inner) | Ty::Mut(r, inner) => r.as_str() == name || inner.mentions_skolem(name),
-            Ty::Lazy { region, inner, .. } => region.as_str() == name || inner.mentions_skolem(name),
+            Ty::Fun(a, _, eff, b) | Ty::Pi { dom: a, eff, cod: b, .. } => {
+                a.mentions_skolem(name) || row_mentions(eff) || b.mentions_skolem(name)
+            }
+            Ty::Thunk { eff, inner } => row_mentions(eff) || inner.mentions_skolem(name),
+            Ty::Lazy { eff, region, inner } => {
+                region.as_str() == name || row_mentions(eff) || inner.mentions_skolem(name)
+            }
             Ty::Later { clock, inner } => {
                 clock.as_ref().is_some_and(|c| c.as_str() == name) || inner.mentions_skolem(name)
             }
+            Ty::Row(eff) => row_mentions(eff),
+            Ty::Handler { label, input, output, eff, .. } => {
+                label.arg.as_ref().is_some_and(|r| r.as_str() == name)
+                    || label.ty_arg.as_ref().is_some_and(|t| t.mentions_skolem(name))
+                    || row_mentions(eff)
+                    || input.mentions_skolem(name)
+                    || output.mentions_skolem(name)
+            }
             Ty::Forall(scheme)
                 if scheme.params.iter().any(|p| p == name)
-                    || scheme.region_params.iter().any(|r| r == name) =>
+                    || scheme.region_params.iter().any(|r| r == name)
+                    || scheme.row_params.iter().any(|r| r == name) =>
             {
                 false
+            }
+            Ty::Forall(scheme) => {
+                scheme
+                    .ctx
+                    .iter()
+                    .any(|(_, c)| c.args.iter().any(|a| a.mentions_skolem(name)))
+                    || scheme.ty.mentions_skolem(name)
+            }
+            Ty::Idx(term) => {
+                let mut found = false;
+                term.visit_types(&mut |t| found |= t.mentions_skolem(name));
+                found
+            }
+            Ty::Prp(prop) => {
+                let mut found = false;
+                prop.visit_types(&mut |t| found |= t.mentions_skolem(name));
+                found
             }
             _ => {
                 let mut found = false;
@@ -4940,6 +5590,7 @@ impl Ty {
             Ty::Fun(a, _, eff, b) | Ty::Pi { dom: a, eff, cod: b, .. } => { f(a); visit_row(eff, f); f(b); }
             Ty::Sigma { dom: a, cod: b, .. } => { f(a); f(b); }
             Ty::Thunk { eff, inner } | Ty::Lazy { eff, inner, .. } => { visit_row(eff, f); f(inner); }
+            Ty::Row(eff) => visit_row(eff, f),
             Ty::Later { inner, .. } | Ty::Ref(_, inner) | Ty::Mut(_, inner) | Ty::Via(inner, _) => f(inner),
             Ty::Ptr { pointee, .. } => f(pointee),
             Ty::Handler { label, input, output, eff, .. } => {
@@ -4960,6 +5611,7 @@ impl Ty {
     /// Rename free type parameters, rigid row variables and region names.
     /// A nested quantifier's own binders shadow the renaming. The new
     /// names are always fresh skolems, so no capture can occur.
+    #[crate::grows_stack]
     pub fn rename_vars(&self, r: &VarRenaming) -> Ty {
         let go = |t: &Ty| t.rename_vars(r);
         match self {
@@ -4972,6 +5624,7 @@ impl Ty {
             Ty::Pi { var, dom, mult, eff, cod } => Ty::Pi { var: var.clone(), dom: Box::new(go(dom)), mult: *mult, eff: r.row(eff), cod: Box::new(go(cod)) },
             Ty::Sigma { var, dom, cod } => Ty::Sigma { var: var.clone(), dom: Box::new(go(dom)), cod: Box::new(go(cod)) },
             Ty::Thunk { eff, inner } => Ty::Thunk { eff: r.row(eff), inner: Box::new(go(inner)) },
+            Ty::Row(eff) => Ty::Row(r.row(eff)),
             Ty::Later { clock, inner } => Ty::Later {
                 clock: clock.map(|k| r.region(&k)),
                 inner: Box::new(go(inner)),
@@ -4982,12 +5635,12 @@ impl Ty {
             Ty::Via(inner, inst) => Ty::Via(Box::new(go(inner)), inst.clone()),
             Ty::Ptr { role, pointee } => Ty::Ptr { role: role.clone(), pointee: Box::new(go(pointee)) },
             Ty::Handler { label, input, output, eff, resumption } => Ty::Handler {
-                label: EffLabel {
+                label: Box::new(EffLabel {
                     head: label.head.clone(),
                     arg: label.arg.as_ref().map(|a| r.region(a)),
                     ty_arg: label.ty_arg.as_ref().map(|t| Box::new(go(t))),
-                },
-                input: Box::new(go(input)), output: Box::new(go(output)), eff: r.row(eff), resumption: *resumption,
+                }),
+                input: Box::new(go(input)), output: Box::new(go(output)), eff: Box::new(r.row(eff)), resumption: *resumption,
             },
             Ty::Idx(term) => Ty::Idx(Box::new(term.map_types(&mut |t| t.rename_vars(r)))),
             Ty::Prp(prop) => Ty::Prp(Box::new(prop.map_types(&mut |t| t.rename_vars(r)))),
@@ -5006,6 +5659,7 @@ impl Ty {
 
 /// Whether an arrow chain's final result mentions a positional argument
 /// name (`$a{i}`) whose index `i` falls within the `depth` arrows traversed.
+#[crate::grows_stack]
 fn mentions_positional_result(t: &Ty, depth: usize) -> bool {
     match t {
         Ty::Fun(_, _, _, c) | Ty::Pi { cod: c, .. } => mentions_positional_result(c, depth + 1),
@@ -5027,6 +5681,7 @@ fn mentions_positional_result(t: &Ty, depth: usize) -> bool {
 
 /// The arrow chain with each positionally named argument (`$a{i}`) bound
 /// by a dependent arrow named `a{i}`, for display.
+#[crate::grows_stack]
 fn name_positional(t: &Ty, i: usize) -> Ty {
     match t {
         Ty::Fun(a, m, e, b) => {
@@ -5057,7 +5712,7 @@ fn name_positional(t: &Ty, i: usize) -> Ty {
 }
 
 /// A class application in a constraint, e.g. `Add a`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 pub struct ClassApp {
     pub class: String,
     pub args: Vec<Ty>,
@@ -5089,7 +5744,7 @@ impl Spell for ClassApp {
 /// `idx_params` are schema-level index and proposition parameters
 /// (constructor family parameters and constructor-local `forall` binders);
 /// they elaborate to metavariables and take no runtime argument.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 pub enum IxParam {
     /// `forall k.` or `forall (n :: Nat).`, with its value type.
     Val(String, Ty),
@@ -5109,7 +5764,7 @@ impl IxParam {
 /// design, "instance heads at refinements"): either a decidable
 /// predicate over the carrier values (`Ordered xs`, `Sorted xs`) or the
 /// generic transfer's preservation obligation (`Preserves (<>) p`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 pub enum PropOblig {
     /// Every carrier-typed argument must establish the predicate (the
     /// binder is the predicate's own: the obligation names no argument).
@@ -5119,13 +5774,38 @@ pub enum PropOblig {
     Preserves { method: String, pred: PTerm },
 }
 
+pub use crate::ast::Specificity;
+
+/// Which per-kind parameter vector in [`Scheme`] a [`QuantParam`] indexes into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuantSlot {
+    Type(usize),
+    Con(usize),
+    Idx(usize),
+    Val(usize),
+    Prop(usize),
+    Row(usize),
+    Region(usize),
+}
+
+/// A single quantified parameter of a [`Scheme`] in canonical declaration /
+/// first-occurrence order, carrying its source name, per-kind slot, and
+/// positional `@` specificity (`Specified` vs `{Inferred}`).
+#[derive(crate::StackClone, Debug, PartialEq, Eq, Hash)]
+pub struct QuantParam {
+    pub name: String,
+    pub slot: QuantSlot,
+    pub specificity: Specificity,
+}
+
 /// A polymorphic scheme. `params`, `row_params` and `region_params` are the
-/// quantified type, row and region variables; `ctx` holds `using`
+/// quantified type, row and region variables; `ctx` holds `=>`
 /// constraints. `val_params` are implicit value arguments (a
-/// `forall (n :: Nat)`): inserted at every call and passed at runtime
+/// `forall (n: Nat)`): inserted at every call and passed at runtime
 /// (core specification section 3: witnesses execution needs are retained);
-/// `prop_params` are erased proposition binders.
-#[derive(Clone, Debug, PartialEq)]
+/// `prop_params` are erased proposition binders. `quantifiers` preserves
+/// exact left-to-right binder order and specificity across all kinds.
+#[derive(crate::StackClone, Debug, PartialEq)]
 pub struct Scheme {
     pub params: Vec<String>,
     /// Erased dictionary identities quantified by a native Code carrier.
@@ -5138,12 +5818,14 @@ pub struct Scheme {
     pub idx_params: Vec<IxParam>,
     /// Implicit runtime value arguments, name and type.
     pub val_params: Vec<(String, Ty)>,
-    /// Implicit proposition binders (`forall (p :: Prop)`): erased.
+    /// Implicit proposition binders (`forall (p: Prop)`): erased.
     pub prop_params: Vec<String>,
     pub row_params: Vec<String>,
     pub region_params: Vec<String>,
+    /// Canonical ordered quantifier table (for `@T`, `@{...}`, equality, and interfaces).
+    pub quantifiers: Vec<QuantParam>,
     pub ctx: Vec<(String, ClassApp)>,
-    /// Refinement obligations of the signature's `using` context (the
+    /// Refinement obligations of the signature's `=>` context (the
     /// caller discharges them through the `Dec` evidence path).
     pub obligs: Vec<PropOblig>,
     pub ty: Ty,
@@ -5162,6 +5844,65 @@ impl Scheme {
             && self.prop_params.is_empty() && self.ctx.is_empty() && self.obligs.is_empty()
     }
 
+    /// Populate `quantifiers` from the legacy per-kind vectors when empty,
+    /// deduplicating `con_params` from `params` so each HKT binder receives one
+    /// `QuantSlot::Con(i)` entry.
+    pub fn sync_legacy_quantifiers(mut self) -> Self {
+        if self.quantifiers.is_empty() {
+            for (i, p) in self.params.iter().enumerate() {
+                let slot = if let Some(ci) = self.con_params.iter().position(|(n, _)| n == p) {
+                    QuantSlot::Con(ci)
+                } else {
+                    QuantSlot::Type(i)
+                };
+                self.quantifiers.push(QuantParam {
+                    name: p.clone(),
+                    slot,
+                    specificity: Specificity::Specified,
+                });
+            }
+            for (i, p) in self.idx_params.iter().enumerate() {
+                let name = match p {
+                    IxParam::Val(n, _) | IxParam::Prop(n) => n.to_string(),
+                };
+                self.quantifiers.push(QuantParam {
+                    name,
+                    slot: QuantSlot::Idx(i),
+                    specificity: Specificity::Specified,
+                });
+            }
+            for (i, (n, _)) in self.val_params.iter().enumerate() {
+                self.quantifiers.push(QuantParam {
+                    name: n.clone(),
+                    slot: QuantSlot::Val(i),
+                    specificity: Specificity::Specified,
+                });
+            }
+            for (i, n) in self.prop_params.iter().enumerate() {
+                self.quantifiers.push(QuantParam {
+                    name: n.clone(),
+                    slot: QuantSlot::Prop(i),
+                    specificity: Specificity::Specified,
+                });
+            }
+            for (i, n) in self.row_params.iter().enumerate() {
+                self.quantifiers.push(QuantParam {
+                    name: n.clone(),
+                    slot: QuantSlot::Row(i),
+                    specificity: Specificity::Specified,
+                });
+            }
+            for (i, n) in self.region_params.iter().enumerate() {
+                self.quantifiers.push(QuantParam {
+                    name: n.clone(),
+                    slot: QuantSlot::Region(i),
+                    specificity: Specificity::Specified,
+                });
+            }
+        }
+        self
+    }
+
     pub fn mono(ty: Ty) -> Scheme {
         Scheme {
             evidence_params: Vec::new(),
@@ -5172,6 +5913,7 @@ impl Scheme {
             prop_params: Vec::new(),
             row_params: Vec::new(),
             region_params: Vec::new(),
+            quantifiers: Vec::new(),
             ctx: Vec::new(),
             obligs: Vec::new(),
             ty,
@@ -5183,6 +5925,7 @@ impl Scheme {
 /// runtime identities: `Io r`'s argument and effect label arguments are
 /// regions, so a parameter used in those positions is a region everywhere
 /// it appears in argument position (decision D21).
+#[crate::grows_stack]
 pub fn regionize(t: &Ty, regions: &[String]) -> Ty {
     match t {
         Ty::Idx(term) => Ty::Idx(Box::new(term.map_types(&mut |ty| regionize(ty, regions)))),
@@ -5246,6 +5989,7 @@ pub fn regionize(t: &Ty, regions: &[String]) -> Ty {
 }
 
 /// [`regionize`] for a class application.
+#[crate::grows_stack]
 pub fn regionize_class(c: &ClassApp, regions: &[String]) -> ClassApp {
     ClassApp {
         class: c.class.clone(),
@@ -5255,6 +5999,7 @@ pub fn regionize_class(c: &ClassApp, regions: &[String]) -> ClassApp {
 
 /// Collect the row-variable and region names a type mentions (used to
 /// classify `forall` binders after conversion).
+#[crate::grows_stack]
 pub fn collect_row_names(t: &Ty, rows: &mut Vec<String>, regions: &mut Vec<String>) {
     let note_row = |r: &EffRow, rows: &mut Vec<String>, regions: &mut Vec<String>| {
         for l in &r.labels {
@@ -5264,7 +6009,8 @@ pub fn collect_row_names(t: &Ty, rows: &mut Vec<String>, regions: &mut Vec<Strin
                 }
             }
         }
-        if let RowTail::Rigid(t) = &r.tail {
+        for part in r.tail.parts() {
+            let RowTail::Rigid(t) = part else { continue };
             if !rows.iter().any(|r| r.as_str() == t.as_str()) {
                 rows.push(t.clone().to_string());
             }
@@ -5282,6 +6028,7 @@ pub fn collect_row_names(t: &Ty, rows: &mut Vec<String>, regions: &mut Vec<Strin
             note_row(eff, rows, regions);
             collect_row_names(inner, rows, regions);
         }
+        Ty::Row(eff) => note_row(eff, rows, regions),
         Ty::Later { clock, inner } => {
             if let Some(k) = clock {
                 if !regions.iter().any(|present| present.as_str() == k.as_str()) {
@@ -5360,7 +6107,7 @@ pub fn collect_row_names(t: &Ty, rows: &mut Vec<String>, regions: &mut Vec<Strin
 
 /// Multiplicity unification: the internal `Flex` takes the other side's
 /// class; otherwise two arrows must agree on their parameter's usage.
-fn unify_mults(a: Mult, b: Mult) -> std::result::Result<(), String> {
+pub(crate) fn unify_mults(a: Mult, b: Mult) -> std::result::Result<(), String> {
     if a == b || a == Mult::Flex || b == Mult::Flex {
         Ok(())
     } else {
@@ -5382,6 +6129,18 @@ pub(crate) struct MetaWatermarks {
     pub row_subst: usize,
     pub idx_subst: usize,
     pub prop_subst: usize,
+    pub flex_regions: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SkolemScope {
+    id: usize,
+    depth: usize,
+    subst_wm: usize,
+    row_wm: usize,
+    idx_wm: usize,
+    prop_wm: usize,
+    names: Vec<String>,
 }
 
 #[derive(Clone, Default)]
@@ -5394,8 +6153,10 @@ pub struct Unifier {
     /// Region-name substitution: a flexible name (created when a scheme
     /// is instantiated) may be identified with one rigid region.
     region_subst: HashMap<Interned, Interned>,
-    /// Region names that may still be identified with another region.
-    flex_regions: Vec<Interned>,
+    /// Region names that may still be identified with another region, along
+    /// with `skolem_scopes` stack depth when noted (outer flex regions cannot
+    /// capture inner region skolems).
+    flex_regions: Vec<(Interned, usize)>,
     /// Inference variables for index values (implicit index arguments).
     idx_subst: ChunkVec<Option<ITerm>>,
     /// Inference variables for propositions (implicit evidence types).
@@ -5408,12 +6169,16 @@ pub struct Unifier {
     undo: Vec<Undo>,
     /// Number of snapshots taken and not yet rolled back or committed.
     open_snapshots: usize,
-    /// Skolem scopes now open, innermost last: polytype comparisons and
-    /// generalisation sites. A metavariable created before a scope opened
-    /// (its id is below the scope's watermark) may not be bound to a type
-    /// mentioning that scope's skolems (design/rank-n-polymorphism.md
+    /// Skolem scopes now open, innermost last. A metavariable created before a
+    /// scope opened may not be bound to a type, effect row, index, or
+    /// proposition mentioning that scope's skolems (design/rank-n-polymorphism.md
     /// section 3).
-    skolem_scopes: Vec<(usize, Vec<String>)>,
+    skolem_scopes: Vec<SkolemScope>,
+    /// Closed skolem scopes within the current definition, retained until
+    /// deferred constraint solving (`finish_fn`) verifies no skolem escaped.
+    closed_skolem_scopes: Vec<SkolemScope>,
+    /// Strictly monotonic identifier assigned to each `enter_skolems` call.
+    next_skolem_scope_id: usize,
     /// Names the next polytype comparison's skolems.
     forall_counter: usize,
     /// Metavariables promoted to an older level: binding an outer
@@ -5421,6 +6186,12 @@ pub struct Unifier {
     /// as old as the outer, so it cannot later carry a skolem out by the
     /// back door (level adjustment, as in OCaml's generalisation).
     level_floor: HashMap<usize, usize>,
+    /// Earliest constraining skolem `scope_id` for promoted type/row/index/prop
+    /// metavariables.
+    type_scope_floor: HashMap<usize, usize>,
+    row_scope_floor: HashMap<usize, usize>,
+    idx_scope_floor: HashMap<usize, usize>,
+    prop_scope_floor: HashMap<usize, usize>,
     /// Compiled rewrite rules for closed and open type families (both
     /// `Type`-returning and `Nat`/index-returning). Shared by `Arc` so
     /// cloning a `Unifier` is O(1).
@@ -5430,6 +6201,11 @@ pub struct Unifier {
     pub active_reprs: HashMap<String, String>,
     /// Native compile-time evaluator for promoted pure functions.
     promoted: crate::promote::PromotedEnv,
+    /// When enabled, `unify` defers stuck type-family equations (e.g.
+    /// `Join ?k1 ?k2 ~ K_Lens`, `IxTuple ?is ~ Nat`) until pending optics resolve.
+    defer_stuck_families: bool,
+    pending_family_eqs: Vec<(Ty, Ty, Option<Span>)>,
+    family_eq_span: Option<Span>,
 }
 
 /// The right-hand side of a compiled type family equation.
@@ -5481,6 +6257,7 @@ pub fn type_family_patterns_overlap(
     true
 }
 
+#[crate::grows_stack]
 fn tys_disjoint_patterns(
     a: &Ty,
     pv1: &[String],
@@ -5529,12 +6306,51 @@ fn idxs_disjoint_patterns(a: &ITerm, pv1: &[String], b: &ITerm, pv2: &[String]) 
     }
 }
 
+fn join_compatible_rows(a: &EffRow, b: &EffRow) -> Option<EffRow> {
+    let a_only = a.labels.iter().any(|l| !b.labels.contains(l));
+    let b_only = b.labels.iter().any(|l| !a.labels.contains(l));
+    if a_only || b_only || a.tail != b.tail {
+        return None;
+    }
+    Some(a.clone())
+}
+
+fn match_row_pat(
+    pat: &EffRow,
+    arg: &EffRow,
+    pat_vars: &[String],
+    row_env: &mut HashMap<String, EffRow>,
+) -> bool {
+    if pat.labels.is_empty() {
+        if let RowTail::Rigid(v) = &pat.tail {
+            if pat_vars.iter().any(|p| p == v.as_str()) {
+                if let Some(prev) = row_env.get(v.as_str()).cloned() {
+                    let Some(joined) = join_compatible_rows(&prev, arg) else {
+                        return false;
+                    };
+                    row_env.insert(v.to_string(), joined);
+                    return true;
+                } else {
+                    row_env.insert(v.to_string(), arg.clone());
+                    return true;
+                }
+            }
+        }
+    }
+    if pat.is_pure() {
+        return arg.is_pure();
+    }
+    pat == arg
+}
+
+#[crate::grows_stack]
 fn match_ty_pat(
     pat: &Ty,
     arg: &Ty,
     pat_vars: &[String],
     ty_env: &mut HashMap<String, Ty>,
     idx_env: &mut HashMap<String, ITerm>,
+    row_env: &mut HashMap<String, EffRow>,
 ) -> bool {
     match (pat, arg) {
         (Ty::Param(v), _) if pat_vars.iter().any(|p| p == v.as_str()) => {
@@ -5548,18 +6364,21 @@ fn match_ty_pat(
                 true
             }
         }
-        (Ty::Idx(p), Ty::Idx(a)) => match_idx_pat(p, a, pat_vars, ty_env, idx_env),
+        (Ty::Idx(p), Ty::Idx(a)) => match_idx_pat(p, a, pat_vars, ty_env, idx_env, row_env),
         (Ty::Adt(n1, a1), Ty::Adt(n2, a2)) if n1 == n2 && a1.len() == a2.len() => a1
             .iter()
             .zip(a2.iter())
-            .all(|(x, y)| match_ty_pat(x, y, pat_vars, ty_env, idx_env)),
+            .all(|(x, y)| match_ty_pat(x, y, pat_vars, ty_env, idx_env, row_env)),
         (Ty::Tuple(a1), Ty::Tuple(a2)) if a1.len() == a2.len() => a1
             .iter()
             .zip(a2.iter())
-            .all(|(x, y)| match_ty_pat(x, y, pat_vars, ty_env, idx_env)),
-        (Ty::Fun(a1, m1, _, r1), Ty::Fun(a2, m2, _, r2)) if m1 == m2 => {
-            match_ty_pat(a1, a2, pat_vars, ty_env, idx_env)
-                && match_ty_pat(r1, r2, pat_vars, ty_env, idx_env)
+            .all(|(x, y)| match_ty_pat(x, y, pat_vars, ty_env, idx_env, row_env)),
+        (Ty::Fun(a1, m1, e1, r1), Ty::Fun(a2, m2, e2, r2))
+            if m1 == m2 || *m1 == Mult::Flex || *m2 == Mult::Flex =>
+        {
+            match_row_pat(e1, e2, pat_vars, row_env)
+                && match_ty_pat(a1, a2, pat_vars, ty_env, idx_env, row_env)
+                && match_ty_pat(r1, r2, pat_vars, ty_env, idx_env, row_env)
         }
         (Ty::Prim(s1), Ty::Prim(s2)) => s1 == s2,
         (Ty::Int, Ty::Int) | (Ty::Nat, Ty::Nat) | (Ty::Bool, Ty::Bool)
@@ -5569,12 +6388,14 @@ fn match_ty_pat(
     }
 }
 
+#[crate::grows_stack]
 fn match_idx_pat(
     pat: &ITerm,
     arg: &ITerm,
     pat_vars: &[String],
     ty_env: &mut HashMap<String, Ty>,
     idx_env: &mut HashMap<String, ITerm>,
+    row_env: &mut HashMap<String, EffRow>,
 ) -> bool {
     let p = pat.normalize();
     let a = arg.normalize();
@@ -5589,19 +6410,20 @@ fn match_idx_pat(
         }
         (ITerm::Num(n1), ITerm::Num(n2)) => n1 == n2,
         (ITerm::Bin(op1, l1, r1), ITerm::Bin(op2, l2, r2)) if op1 == op2 => {
-            match_idx_pat(l1, l2, pat_vars, ty_env, idx_env)
-                && match_idx_pat(r1, r2, pat_vars, ty_env, idx_env)
+            match_idx_pat(l1, l2, pat_vars, ty_env, idx_env, row_env)
+                && match_idx_pat(r1, r2, pat_vars, ty_env, idx_env, row_env)
         }
         (ITerm::TyFamily(f1, a1), ITerm::TyFamily(f2, a2)) if f1 == f2 && a1.len() == a2.len() => a1
             .iter()
             .zip(a2.iter())
-            .all(|(x, y)| match_ty_pat(x, y, pat_vars, ty_env, idx_env)),
+            .all(|(x, y)| match_ty_pat(x, y, pat_vars, ty_env, idx_env, row_env)),
         _ => p.eq(&a),
     }
 }
 
 /// Apartness check for closed type families: returns `true` iff `actual` can
 /// NEVER match `pat` under any instantiation of free parameters or metavariables.
+#[crate::grows_stack]
 fn ty_apart(
     pat: &Ty,
     actual: &Ty,
@@ -5647,35 +6469,52 @@ fn idx_apart(pat: &ITerm, actual: &ITerm, pat_vars: &[String]) -> bool {
     }
 }
 
-fn subst_family_ty(ty: &Ty, ty_env: &HashMap<String, Ty>, idx_env: &HashMap<String, ITerm>) -> Ty {
+fn subst_family_row(row: &EffRow, row_env: &HashMap<String, EffRow>) -> EffRow {
+    if row.labels.is_empty() {
+        if let RowTail::Rigid(v) = &row.tail {
+            if let Some(bound) = row_env.get(v.as_str()) {
+                return bound.clone();
+            }
+        }
+    }
+    row.clone()
+}
+
+#[crate::grows_stack]
+fn subst_family_ty(
+    ty: &Ty,
+    ty_env: &HashMap<String, Ty>,
+    idx_env: &HashMap<String, ITerm>,
+    row_env: &HashMap<String, EffRow>,
+) -> Ty {
     match ty {
         Ty::Param(v) => ty_env.get(v.as_str()).cloned().unwrap_or_else(|| ty.clone()),
         Ty::Adt(n, args) => Ty::Adt(
             n.clone(),
-            args.iter().map(|a| subst_family_ty(a, ty_env, idx_env)).collect(),
+            args.iter().map(|a| subst_family_ty(a, ty_env, idx_env, row_env)).collect(),
         ),
         Ty::App(h, args) => Ty::apply_spine(
-            subst_family_ty(h, ty_env, idx_env),
-            args.iter().map(|a| subst_family_ty(a, ty_env, idx_env)).collect::<Vec<_>>(),
+            subst_family_ty(h, ty_env, idx_env, row_env),
+            args.iter().map(|a| subst_family_ty(a, ty_env, idx_env, row_env)).collect::<Vec<_>>(),
         ),
         Ty::Tuple(args) => Ty::Tuple(
-            args.iter().map(|a| subst_family_ty(a, ty_env, idx_env)).collect(),
+            args.iter().map(|a| subst_family_ty(a, ty_env, idx_env, row_env)).collect(),
         ),
         Ty::Fun(a, m, e, b) => Ty::fun_mult(
-            subst_family_ty(a, ty_env, idx_env),
+            subst_family_ty(a, ty_env, idx_env, row_env),
             *m,
-            e.clone(),
-            subst_family_ty(b, ty_env, idx_env),
+            subst_family_row(e, row_env),
+            subst_family_ty(b, ty_env, idx_env, row_env),
         ),
         Ty::Pi { var, dom, mult, eff, cod } => {
             let mut next_idx = idx_env.clone();
             next_idx.remove(var.as_str());
             Ty::Pi {
                 var: var.clone(),
-                dom: Box::new(subst_family_ty(dom, ty_env, idx_env)),
+                dom: Box::new(subst_family_ty(dom, ty_env, idx_env, row_env)),
                 mult: *mult,
-                eff: eff.clone(),
-                cod: Box::new(subst_family_ty(cod, ty_env, &next_idx)),
+                eff: subst_family_row(eff, row_env),
+                cod: Box::new(subst_family_ty(cod, ty_env, &next_idx, row_env)),
             }
         }
         Ty::Sigma { var, dom, cod } => {
@@ -5683,115 +6522,128 @@ fn subst_family_ty(ty: &Ty, ty_env: &HashMap<String, Ty>, idx_env: &HashMap<Stri
             next_idx.remove(var.as_str());
             Ty::Sigma {
                 var: var.clone(),
-                dom: Box::new(subst_family_ty(dom, ty_env, idx_env)),
-                cod: Box::new(subst_family_ty(cod, ty_env, &next_idx)),
+                dom: Box::new(subst_family_ty(dom, ty_env, idx_env, row_env)),
+                cod: Box::new(subst_family_ty(cod, ty_env, &next_idx, row_env)),
             }
         }
-        Ty::Idx(t) => Ty::Idx(Box::new(subst_family_idx(t, ty_env, idx_env))),
-        Ty::Prp(p) => Ty::Prp(Box::new(subst_family_prop(p, ty_env, idx_env))),
+        Ty::Idx(t) => Ty::Idx(Box::new(subst_family_idx(t, ty_env, idx_env, row_env))),
+        Ty::Prp(p) => Ty::Prp(Box::new(subst_family_prop(p, ty_env, idx_env, row_env))),
         Ty::Thunk { eff, inner } => Ty::Thunk {
-            eff: eff.clone(),
-            inner: Box::new(subst_family_ty(inner, ty_env, idx_env)),
+            eff: subst_family_row(eff, row_env),
+            inner: Box::new(subst_family_ty(inner, ty_env, idx_env, row_env)),
         },
         Ty::Later { clock, inner } => Ty::Later {
             clock: *clock,
-            inner: Box::new(subst_family_ty(inner, ty_env, idx_env)),
+            inner: Box::new(subst_family_ty(inner, ty_env, idx_env, row_env)),
         },
         Ty::Lazy { eff, region, inner } => Ty::Lazy {
-            eff: eff.clone(),
+            eff: subst_family_row(eff, row_env),
             region: *region,
-            inner: Box::new(subst_family_ty(inner, ty_env, idx_env)),
+            inner: Box::new(subst_family_ty(inner, ty_env, idx_env, row_env)),
         },
-        Ty::Ref(r, inner) => Ty::Ref(*r, Box::new(subst_family_ty(inner, ty_env, idx_env))),
-        Ty::Mut(r, inner) => Ty::Mut(*r, Box::new(subst_family_ty(inner, ty_env, idx_env))),
+        Ty::Row(eff) => Ty::Row(subst_family_row(eff, row_env)),
+        Ty::Ref(r, inner) => Ty::Ref(*r, Box::new(subst_family_ty(inner, ty_env, idx_env, row_env))),
+        Ty::Mut(r, inner) => Ty::Mut(*r, Box::new(subst_family_ty(inner, ty_env, idx_env, row_env))),
         Ty::Ptr { role, pointee } => Ty::Ptr {
             role: role.clone(),
-            pointee: Box::new(subst_family_ty(pointee, ty_env, idx_env)),
+            pointee: Box::new(subst_family_ty(pointee, ty_env, idx_env, row_env)),
         },
         _ => ty.clone(),
     }
 }
 
-fn subst_family_idx(term: &ITerm, ty_env: &HashMap<String, Ty>, idx_env: &HashMap<String, ITerm>) -> ITerm {
+#[crate::grows_stack]
+fn subst_family_idx(
+    term: &ITerm,
+    ty_env: &HashMap<String, Ty>,
+    idx_env: &HashMap<String, ITerm>,
+    row_env: &HashMap<String, EffRow>,
+) -> ITerm {
     match term {
         ITerm::Var(v) => idx_env.get(v.as_str()).cloned().unwrap_or_else(|| term.clone()),
         ITerm::Bin(op, a, b) => ITerm::Bin(
             *op,
-            Box::new(subst_family_idx(a, ty_env, idx_env)),
-            Box::new(subst_family_idx(b, ty_env, idx_env)),
+            Box::new(subst_family_idx(a, ty_env, idx_env, row_env)),
+            Box::new(subst_family_idx(b, ty_env, idx_env, row_env)),
         ),
         ITerm::App(f, args) => ITerm::App(
-            Box::new(subst_family_idx(f, ty_env, idx_env)),
-            args.iter().map(|a| subst_family_idx(a, ty_env, idx_env)).collect(),
+            Box::new(subst_family_idx(f, ty_env, idx_env, row_env)),
+            args.iter().map(|a| subst_family_idx(a, ty_env, idx_env, row_env)).collect(),
         ),
         ITerm::Lam(x, body) => {
             let mut next_idx = idx_env.clone();
             next_idx.remove(x.as_str());
-            ITerm::Lam(x.clone(), Box::new(subst_family_idx(body, ty_env, &next_idx)))
+            ITerm::Lam(x.clone(), Box::new(subst_family_idx(body, ty_env, &next_idx, row_env)))
         }
         ITerm::TyFamily(name, args) => ITerm::TyFamily(
             name.clone(),
-            args.iter().map(|a| subst_family_ty(a, ty_env, idx_env)).collect(),
+            args.iter().map(|a| subst_family_ty(a, ty_env, idx_env, row_env)).collect(),
         ),
-        ITerm::Proj(base, field) => ITerm::Proj(Box::new(subst_family_idx(base, ty_env, idx_env)), field.clone()),
-        ITerm::Force(inner) => ITerm::Force(Box::new(subst_family_idx(inner, ty_env, idx_env))),
-        ITerm::Delay(body) => ITerm::Delay(Box::new(subst_family_idx(body, ty_env, idx_env))),
+        ITerm::Proj(base, field) => ITerm::Proj(Box::new(subst_family_idx(base, ty_env, idx_env, row_env)), field.clone()),
+        ITerm::Force(inner) => ITerm::Force(Box::new(subst_family_idx(inner, ty_env, idx_env, row_env))),
+        ITerm::Delay(body) => ITerm::Delay(Box::new(subst_family_idx(body, ty_env, idx_env, row_env))),
         ITerm::Codata(name, fields) => ITerm::Codata(
             name.clone(),
-            fields.iter().map(|(k, v)| (k.clone(), subst_family_idx(v, ty_env, idx_env))).collect(),
+            fields.iter().map(|(k, v)| (k.clone(), subst_family_idx(v, ty_env, idx_env, row_env))).collect(),
         ),
         _ => term.clone(),
     }
 }
 
-fn subst_family_prop(prop: &PTerm, ty_env: &HashMap<String, Ty>, idx_env: &HashMap<String, ITerm>) -> PTerm {
+#[crate::grows_stack]
+fn subst_family_prop(
+    prop: &PTerm,
+    ty_env: &HashMap<String, Ty>,
+    idx_env: &HashMap<String, ITerm>,
+    row_env: &HashMap<String, EffRow>,
+) -> PTerm {
     match prop {
         PTerm::Cmp(op, a, b) => PTerm::Cmp(
             *op,
-            Box::new(subst_family_idx(a, ty_env, idx_env)),
-            Box::new(subst_family_idx(b, ty_env, idx_env)),
+            Box::new(subst_family_idx(a, ty_env, idx_env, row_env)),
+            Box::new(subst_family_idx(b, ty_env, idx_env, row_env)),
         ),
         PTerm::Eq(a, b) => PTerm::Eq(
-            Box::new(subst_family_idx(a, ty_env, idx_env)),
-            Box::new(subst_family_idx(b, ty_env, idx_env)),
+            Box::new(subst_family_idx(a, ty_env, idx_env, row_env)),
+            Box::new(subst_family_idx(b, ty_env, idx_env, row_env)),
         ),
         PTerm::Bisim(ty, a, b) => PTerm::Bisim(
-            Box::new(subst_family_ty(ty, ty_env, idx_env)),
-            Box::new(subst_family_idx(a, ty_env, idx_env)),
-            Box::new(subst_family_idx(b, ty_env, idx_env)),
+            Box::new(subst_family_ty(ty, ty_env, idx_env, row_env)),
+            Box::new(subst_family_idx(a, ty_env, idx_env, row_env)),
+            Box::new(subst_family_idx(b, ty_env, idx_env, row_env)),
         ),
-        PTerm::Not(q) => PTerm::Not(Box::new(subst_family_prop(q, ty_env, idx_env))),
+        PTerm::Not(q) => PTerm::Not(Box::new(subst_family_prop(q, ty_env, idx_env, row_env))),
         PTerm::And(a, b) => PTerm::And(
-            Box::new(subst_family_prop(a, ty_env, idx_env)),
-            Box::new(subst_family_prop(b, ty_env, idx_env)),
+            Box::new(subst_family_prop(a, ty_env, idx_env, row_env)),
+            Box::new(subst_family_prop(b, ty_env, idx_env, row_env)),
         ),
         PTerm::Or(a, b) => PTerm::Or(
-            Box::new(subst_family_prop(a, ty_env, idx_env)),
-            Box::new(subst_family_prop(b, ty_env, idx_env)),
+            Box::new(subst_family_prop(a, ty_env, idx_env, row_env)),
+            Box::new(subst_family_prop(b, ty_env, idx_env, row_env)),
         ),
         PTerm::Implies(a, b) => PTerm::Implies(
-            Box::new(subst_family_prop(a, ty_env, idx_env)),
-            Box::new(subst_family_prop(b, ty_env, idx_env)),
+            Box::new(subst_family_prop(a, ty_env, idx_env, row_env)),
+            Box::new(subst_family_prop(b, ty_env, idx_env, row_env)),
         ),
         PTerm::Iff(a, b) => PTerm::Iff(
-            Box::new(subst_family_prop(a, ty_env, idx_env)),
-            Box::new(subst_family_prop(b, ty_env, idx_env)),
+            Box::new(subst_family_prop(a, ty_env, idx_env, row_env)),
+            Box::new(subst_family_prop(b, ty_env, idx_env, row_env)),
         ),
         PTerm::Forall(x, ty, body) => PTerm::Forall(
             x.clone(),
-            Box::new(subst_family_ty(ty, ty_env, idx_env)),
-            Box::new(subst_family_prop(body, ty_env, idx_env)),
+            Box::new(subst_family_ty(ty, ty_env, idx_env, row_env)),
+            Box::new(subst_family_prop(body, ty_env, idx_env, row_env)),
         ),
         PTerm::Exists(x, ty, body) => PTerm::Exists(
             x.clone(),
-            Box::new(subst_family_ty(ty, ty_env, idx_env)),
-            Box::new(subst_family_prop(body, ty_env, idx_env)),
+            Box::new(subst_family_ty(ty, ty_env, idx_env, row_env)),
+            Box::new(subst_family_prop(body, ty_env, idx_env, row_env)),
         ),
         PTerm::App(name, args) => PTerm::App(
             name.clone(),
-            args.iter().map(|a| subst_family_idx(a, ty_env, idx_env)).collect(),
+            args.iter().map(|a| subst_family_idx(a, ty_env, idx_env, row_env)).collect(),
         ),
-        PTerm::Pred(pf, a) => PTerm::Pred(*pf, Box::new(subst_family_idx(a, ty_env, idx_env))),
+        PTerm::Pred(pf, a) => PTerm::Pred(*pf, Box::new(subst_family_idx(a, ty_env, idx_env, row_env))),
         _ => prop.clone(),
     }
 }
@@ -5810,6 +6662,7 @@ struct ChunkVec<T> {
 }
 
 impl<T> Default for ChunkVec<T> {
+    #[crate::grows_stack]
     fn default() -> Self {
         Self { chunks: Vec::new(), len: 0 }
     }
@@ -5824,6 +6677,7 @@ impl<T: Clone> ChunkVec<T> {
         if index < self.len { Some(&self.chunks[index / CHUNK][index % CHUNK]) } else { None }
     }
 
+    #[crate::grows_stack]
     fn push(&mut self, value: T) {
         if self.len % CHUNK == 0 {
             self.chunks.push(std::sync::Arc::new(Vec::with_capacity(CHUNK)));
@@ -5832,6 +6686,7 @@ impl<T: Clone> ChunkVec<T> {
         self.len += 1;
     }
 
+    #[crate::grows_stack]
     fn pop(&mut self) -> Option<T> {
         let last = self.chunks.last_mut()?;
         let value = std::sync::Arc::make_mut(last).pop();
@@ -5842,6 +6697,24 @@ impl<T: Clone> ChunkVec<T> {
         value
     }
 
+    #[crate::grows_stack]
+    fn truncate(&mut self, new_len: usize) {
+        while self.len > new_len {
+            let chunk_start = ((self.len - 1) / CHUNK) * CHUNK;
+            if new_len <= chunk_start {
+                self.chunks.pop();
+                self.len = chunk_start;
+            } else {
+                let keep = new_len - chunk_start;
+                if let Some(last) = self.chunks.last_mut() {
+                    std::sync::Arc::make_mut(last).truncate(keep);
+                }
+                self.len = new_len;
+            }
+        }
+    }
+
+    #[crate::grows_stack]
     fn iter(&self) -> impl Iterator<Item = &T> {
         self.chunks.iter().flat_map(|chunk| chunk.iter())
     }
@@ -5867,6 +6740,11 @@ impl<T: Clone> std::ops::IndexMut<usize> for ChunkVec<T> {
 enum Undo {
     /// A metavariable's level before a skolem-scope promotion.
     Promote(usize, Option<usize>),
+    PromoteTypeScope(usize, Option<usize>),
+    PromoteRowScope(usize, Option<usize>),
+    PromoteIdxScope(usize, Option<usize>),
+    PromotePropScope(usize, Option<usize>),
+    PromoteFlexRegion(usize, usize),
     Provisional(bool),
     NewType,
     BindType(usize, Option<Ty>),
@@ -5880,6 +6758,8 @@ enum Undo {
     ReplaceLacks(Vec<(RowMetaId, EffLabel)>),
     BindRegion(Interned, Option<Interned>),
     NewFlexRegion,
+    PushFamilyEq,
+    PushClosedSkolemScope,
 }
 
 /// An open speculation scope on a `Unifier`. It must be closed exactly
@@ -5909,6 +6789,25 @@ impl Unifier {
                     Some(level) => { self.level_floor.insert(id, level); }
                     None => { self.level_floor.remove(&id); }
                 },
+                Undo::PromoteTypeScope(id, old) => match old {
+                    Some(scope_id) => { self.type_scope_floor.insert(id, scope_id); }
+                    None => { self.type_scope_floor.remove(&id); }
+                },
+                Undo::PromoteRowScope(id, old) => match old {
+                    Some(scope_id) => { self.row_scope_floor.insert(id, scope_id); }
+                    None => { self.row_scope_floor.remove(&id); }
+                },
+                Undo::PromoteIdxScope(id, old) => match old {
+                    Some(scope_id) => { self.idx_scope_floor.insert(id, scope_id); }
+                    None => { self.idx_scope_floor.remove(&id); }
+                },
+                Undo::PromotePropScope(id, old) => match old {
+                    Some(scope_id) => { self.prop_scope_floor.insert(id, scope_id); }
+                    None => { self.prop_scope_floor.remove(&id); }
+                },
+                Undo::PromoteFlexRegion(idx, old_depth) => {
+                    self.flex_regions[idx].1 = old_depth;
+                }
                 Undo::NewType => { self.subst.pop(); }
                 Undo::BindType(id, old) => { self.set_type(id, old); }
                 Undo::NewRow => { self.row_subst.pop(); }
@@ -5924,6 +6823,8 @@ impl Unifier {
                     None => { self.region_subst.remove(&name); }
                 },
                 Undo::NewFlexRegion => { self.flex_regions.pop(); }
+                Undo::PushFamilyEq => { self.pending_family_eqs.pop(); }
+                Undo::PushClosedSkolemScope => { self.closed_skolem_scopes.pop(); }
             }
         }
         self.open_snapshots -= 1;
@@ -5966,9 +6867,18 @@ impl Unifier {
             Undo::BindType(id, old) => old.is_none()
                 && (*id >= solver_types || owned.iter().any(|range| range.contains(id))),
             Undo::BindIndex(id, old) => old.is_none() && evidence_index == Some(*id),
-            Undo::Promote(..) | Undo::Provisional(_) | Undo::NewRow | Undo::BindRow(..)
+            Undo::Promote(..)
+            | Undo::PromoteTypeScope(..)
+            | Undo::PromoteRowScope(..)
+            | Undo::PromoteIdxScope(..)
+            | Undo::PromotePropScope(..)
+            | Undo::PromoteFlexRegion(..)
+            | Undo::Provisional(_)
+            | Undo::NewRow
+            | Undo::BindRow(..)
             | Undo::NewIndex | Undo::NewProp | Undo::BindProp(..) | Undo::PushLacks
-            | Undo::ReplaceLacks(_) | Undo::BindRegion(..) | Undo::NewFlexRegion => false,
+            | Undo::ReplaceLacks(_) | Undo::BindRegion(..) | Undo::NewFlexRegion | Undo::PushFamilyEq
+            | Undo::PushClosedSkolemScope => false,
         })
     }
 
@@ -6027,6 +6937,7 @@ impl Unifier {
         );
         self.pending_bindings > 0
     }
+    #[crate::grows_stack]
     pub fn new() -> Self {
         Self::default()
     }
@@ -6075,8 +6986,8 @@ impl Unifier {
     /// the rigid region they are used at; rigid names never merge.
     pub fn note_flex_region(&mut self, name: impl Into<Interned>) {
         let name = name.into();
-        if !self.flex_regions.contains(&name) {
-            self.flex_regions.push(name);
+        if !self.flex_regions.iter().any(|(n, _)| *n == name) {
+            self.flex_regions.push((name, self.skolem_scopes.len()));
             self.log(|| Undo::NewFlexRegion);
         }
     }
@@ -6085,16 +6996,31 @@ impl Unifier {
     /// rigid identity?
     pub fn is_flex_region(&self, name: impl Into<Interned>) -> bool {
         let r = self.resolve_region(name.into());
-        self.flex_regions.contains(&r)
+        self.flex_regions.iter().any(|(n, _)| *n == r)
     }
 
     /// Follow the region-name substitution.
+    #[crate::grows_stack]
     pub fn resolve_region(&self, r: impl Into<Interned>) -> Interned {
         let r = r.into();
         match self.region_subst.get(&r) {
             Some(next) => self.resolve_region(*next),
             None => r,
         }
+    }
+
+    fn region_skolem_escapes(&self, flex_depth: usize, rigid: Interned) -> Option<String> {
+        let start = flex_depth.min(self.skolem_scopes.len());
+        let target = rigid.as_str();
+        for scope in &self.skolem_scopes[start..] {
+            if scope.names.iter().any(|k| k == target) {
+                return Some(format!(
+                    "the region/clock variable `{}` would escape its `forall`",
+                    skolem_spelling(target)
+                ));
+            }
+        }
+        None
     }
 
     /// Identify two region names. Equal names agree; a flexible name takes
@@ -6106,16 +7032,32 @@ impl Unifier {
         if ra == rb {
             return Ok(());
         }
-        let a_flex = self.flex_regions.contains(&ra);
-        let b_flex = self.flex_regions.contains(&rb);
-        if a_flex {
-            self.bind_region(ra, rb);
-            Ok(())
-        } else if b_flex {
-            self.bind_region(rb, ra);
-            Ok(())
-        } else {
-            Err(format!("regions do not match: {ra} vs {rb}"))
+        let a_depth = self.flex_regions.iter().find(|(n, _)| *n == ra).map(|(_, d)| *d);
+        let b_depth = self.flex_regions.iter().find(|(n, _)| *n == rb).map(|(_, d)| *d);
+        match (a_depth, b_depth) {
+            (Some(da), Some(db)) => {
+                if da <= db {
+                    self.bind_region(rb, ra);
+                } else {
+                    self.bind_region(ra, rb);
+                }
+                Ok(())
+            }
+            (Some(da), None) => {
+                if let Some(msg) = self.region_skolem_escapes(da, rb) {
+                    return Err(msg);
+                }
+                self.bind_region(ra, rb);
+                Ok(())
+            }
+            (None, Some(db)) => {
+                if let Some(msg) = self.region_skolem_escapes(db, ra) {
+                    return Err(msg);
+                }
+                self.bind_region(rb, ra);
+                Ok(())
+            }
+            (None, None) => Err(format!("regions do not match: {ra} vs {rb}")),
         }
     }
 
@@ -6174,8 +7116,58 @@ impl Unifier {
         Ok(())
     }
 
+    /// Like a closed family equation, an earlier dictionary head only
+    /// stops blocking a later one when no future substitution can match.
+    pub(crate) fn class_apart(&self, head: &ClassApp, params: &[String], wanted: &ClassApp) -> bool {
+        head.class != wanted.class || head.args.len() != wanted.args.len()
+            || head.args.iter().zip(&wanted.args)
+                .any(|(pat, actual)| ty_apart(pat, actual, params, &self.type_families))
+    }
+
     pub fn is_type_family(&self, identity: &str) -> bool {
         self.type_families.contains_key(identity)
+    }
+
+    pub fn has_type_families(&self) -> bool {
+        !self.type_families.is_empty()
+    }
+
+    pub fn defer_stuck_families(&self) -> bool {
+        self.defer_stuck_families
+    }
+
+    pub fn set_defer_stuck_families(&mut self, enabled: bool) {
+        self.defer_stuck_families = enabled;
+    }
+
+    pub fn family_eq_span(&self) -> Option<Span> {
+        self.family_eq_span
+    }
+
+    pub fn set_family_eq_span(&mut self, span: Option<Span>) -> Option<Span> {
+        std::mem::replace(&mut self.family_eq_span, span)
+    }
+
+    pub fn take_pending_family_eqs(&mut self) -> Vec<(Ty, Ty, Option<Span>)> {
+        std::mem::take(&mut self.pending_family_eqs)
+    }
+
+    pub fn pending_family_eqs_empty(&self) -> bool {
+        self.pending_family_eqs.is_empty()
+    }
+
+    pub fn set_pending_family_eqs(&mut self, eqs: Vec<(Ty, Ty, Option<Span>)>) {
+        self.pending_family_eqs = eqs;
+    }
+
+    pub fn is_stuck_family_ty(&self, ty: &Ty) -> bool {
+        let z = self.shallow_ref(ty);
+        match z {
+            Ty::Adt(head, args) if self.type_families.contains_key(head.as_str()) => {
+                args.iter().any(|a| !self.free_metas(a).is_empty())
+            }
+            _ => false,
+        }
     }
 
     pub fn type_family_rules(&self, identity: &str) -> Option<&TypeFamilyRuleSet> {
@@ -6185,6 +7177,11 @@ impl Unifier {
     /// Register a promoted pure function for native compile-time evaluation.
     pub fn register_promoted_fn(&mut self, func: crate::promote::PromotedFn) {
         self.promoted.register(func);
+    }
+
+    /// Remove a promoted pure function (e.g., if body checking finds uncancellable divergence).
+    pub fn unregister_promoted_fn(&mut self, identity: &str) {
+        self.promoted.unregister(identity);
     }
 
     pub fn promoted_fn(&self, identity: &str) -> Option<&crate::promote::PromotedFn> {
@@ -6203,15 +7200,16 @@ impl Unifier {
         for rule in &set.rules {
             let mut ty_env = HashMap::new();
             let mut idx_env = HashMap::new();
+            let mut row_env = HashMap::new();
             let matched = rule
                 .lhs_args
                 .iter()
                 .zip(args.iter())
-                .all(|(p, a)| match_ty_pat(p, a, &rule.pat_vars, &mut ty_env, &mut idx_env));
+                .all(|(p, a)| match_ty_pat(p, a, &rule.pat_vars, &mut ty_env, &mut idx_env, &mut row_env));
             if matched {
                 return Some(match &rule.rhs {
-                    TypeFamilyRhs::Type(t) => TypeFamilyRhs::Type(subst_family_ty(t, &ty_env, &idx_env)),
-                    TypeFamilyRhs::Idx(i) => TypeFamilyRhs::Idx(subst_family_idx(i, &ty_env, &idx_env)),
+                    TypeFamilyRhs::Type(t) => TypeFamilyRhs::Type(subst_family_ty(t, &ty_env, &idx_env, &row_env)),
+                    TypeFamilyRhs::Idx(i) => TypeFamilyRhs::Idx(subst_family_idx(i, &ty_env, &idx_env, &row_env)),
                 });
             }
             if set.closed {
@@ -6239,13 +7237,9 @@ impl Unifier {
             let cur = self.shallow_ref(&ty).clone();
             match cur {
                 Ty::Adt(ref head, ref args) if self.type_families.contains_key(head.as_str()) => {
-                    let zargs: Vec<Ty> = args.iter().map(|a| self.zonk(a)).collect();
-                    if let Some(TypeFamilyRhs::Type(next)) = self.match_family_rule(head.as_str(), &zargs) {
-                        ty = next;
-                        fuel -= 1;
-                        continue;
-                    }
-                    return Ty::Adt(head.clone(), zargs);
+                    let table = FamilyTable::new();
+                    let zargs = args.iter().map(|a| self.zonk_in(a, None, fuel, &table)).collect();
+                    return self.zonk_family_fuel(head, zargs, None, fuel, &table);
                 }
                 Ty::Adt(ref head, ref args) => {
                     if let Some(fn_id) = head.as_str().strip_prefix(crate::promote::PROMOTED_FN_PREFIX) {
@@ -6290,112 +7284,90 @@ impl Unifier {
         self.resolve_idx_types(t, &mut |ty| self.zonk(ty))
     }
 
+    #[crate::grows_stack]
     fn resolve_idx_types(&self, t: &ITerm, map: &mut dyn FnMut(&Ty) -> Ty) -> ITerm {
+        self.resolve_idx_types_fuel(t, map, TYPE_FAMILY_FUEL, &FamilyTable::new())
+    }
+
+    #[crate::grows_stack]
+    fn resolve_idx_types_fuel(
+        &self, t: &ITerm, map: &mut dyn FnMut(&Ty) -> Ty, fuel: u32, table: &FamilyTable<ITerm>,
+    ) -> ITerm {
         match t {
             ITerm::Inst(call) => {
                 let types = call.types.iter().map(&mut *map).collect();
-                let dictionaries = call.dictionaries.iter().map(|term| self.resolve_idx_types(term, map)).collect();
+                let dictionaries = call.dictionaries.iter().map(|term| self.resolve_idx_types_fuel(term, map, fuel, table)).collect();
                 let arguments = call.arguments.iter().map(|argument| match argument {
                     IndexArgument::Value { value, carrier, runtime } => {
                         let carrier = map(carrier);
-                        IndexArgument::Value { value: self.resolve_idx_types(value, map), carrier, runtime: *runtime }
+                        IndexArgument::Value { value: self.resolve_idx_types_fuel(value, map, fuel, table), carrier, runtime: *runtime }
                     }
-                    IndexArgument::Evidence(value) => IndexArgument::Evidence(self.resolve_idx_types(value, map)),
+                    IndexArgument::Evidence(value) => IndexArgument::Evidence(self.resolve_idx_types_fuel(value, map, fuel, table)),
                     _ => argument.map(map, &mut |term| term.clone()),
                 }).collect();
                 ITerm::Inst(Box::new(IndexInstantiation { head: call.head.clone(), types, dictionaries, arguments }))
             }
-            ITerm::Lam(name, body) => ITerm::Lam(name.clone(), Box::new(self.resolve_idx_types(body, map))),
+            ITerm::Lam(name, body) => ITerm::Lam(name.clone(), Box::new(self.resolve_idx_types_fuel(body, map, fuel, table))),
             ITerm::MVar(m) => match self.idx_subst.get(*m).and_then(|s| s.as_ref()) {
-                Some(next) => self.resolve_idx_types(next, map),
+                Some(next) => self.resolve_idx_types_fuel(next, map, fuel, table),
                 None => t.clone(),
             },
             ITerm::App(f, args) => {
                 ITerm::App(
-                    Box::new(self.resolve_idx_types(f, map)),
-                    args.iter().map(|a| self.resolve_idx_types(a, map)).collect(),
+                    Box::new(self.resolve_idx_types_fuel(f, map, fuel, table)),
+                    args.iter().map(|a| self.resolve_idx_types_fuel(a, map, fuel, table)).collect(),
                 )
             }
             ITerm::Bin(op, a, b) => ITerm::Bin(
                 *op,
-                Box::new(self.resolve_idx_types(a, map)),
-                Box::new(self.resolve_idx_types(b, map)),
+                Box::new(self.resolve_idx_types_fuel(a, map, fuel, table)),
+                Box::new(self.resolve_idx_types_fuel(b, map, fuel, table)),
             ),
             ITerm::TyFamily(name, args) => {
                 let zargs: Vec<Ty> = args.iter().map(&mut *map).collect();
-                self.reduce_idx_family_fuel(name, zargs, map, TYPE_FAMILY_FUEL)
+                table.reduce(name, &zargs, fuel, false,
+                    || ITerm::TyFamily(*name, zargs.clone()),
+                    || self.reduce_idx_family_fuel(name, &zargs, map, fuel, table))
             }
-            ITerm::Proj(base, field) => ITerm::Proj(Box::new(self.resolve_idx_types(base, map)), field.clone()),
-            ITerm::Force(inner) => ITerm::Force(Box::new(self.resolve_idx_types(inner, map))),
-            ITerm::Delay(body) => ITerm::Delay(Box::new(self.resolve_idx_types(body, map))),
+            ITerm::Proj(base, field) => ITerm::Proj(Box::new(self.resolve_idx_types_fuel(base, map, fuel, table)), field.clone()),
+            ITerm::Force(inner) => ITerm::Force(Box::new(self.resolve_idx_types_fuel(inner, map, fuel, table))),
+            ITerm::Delay(body) => ITerm::Delay(Box::new(self.resolve_idx_types_fuel(body, map, fuel, table))),
             ITerm::Codata(name, fields) => ITerm::Codata(
                 name.clone(),
-                fields.iter().map(|(k, v)| (k.clone(), self.resolve_idx_types(v, map))).collect(),
+                fields.iter().map(|(k, v)| (k.clone(), self.resolve_idx_types_fuel(v, map, fuel, table))).collect(),
             ),
             other => other.clone(),
         }
     }
 
+    #[crate::grows_stack]
     fn reduce_idx_family_fuel(
         &self,
         name: &Interned,
-        zargs: Vec<Ty>,
+        zargs: &[Ty],
         map: &mut dyn FnMut(&Ty) -> Ty,
         fuel: u32,
+        table: &FamilyTable<ITerm>,
     ) -> ITerm {
         if fuel == 0 {
-            return ITerm::TyFamily(name.clone(), zargs);
+            return ITerm::TyFamily(name.clone(), zargs.to_vec());
         }
         if let Some(fn_id) = name.as_str().strip_prefix(crate::promote::PROMOTED_FN_PREFIX) {
-            if let Some(next) = self.promoted.eval_to_iterm(fn_id, &zargs) {
-                let unchanged = ITerm::TyFamily(name.clone(), zargs.clone());
+            if let Some(next) = self.promoted.eval_to_iterm(fn_id, zargs) {
+                let unchanged = ITerm::TyFamily(name.clone(), zargs.to_vec());
                 if next != unchanged {
-                    return self.resolve_idx_types_fuel(&next, map, fuel - 1).normalize();
+                    return self.resolve_idx_types_fuel(&next, map, fuel - 1, table).normalize();
                 }
             }
-            return ITerm::TyFamily(name.clone(), zargs);
+            return ITerm::TyFamily(name.clone(), zargs.to_vec());
         }
         if self.type_families.is_empty() {
-            return ITerm::TyFamily(name.clone(), zargs);
+            return ITerm::TyFamily(name.clone(), zargs.to_vec());
         }
-        if let Some(TypeFamilyRhs::Idx(next)) = self.match_family_rule(name.as_str(), &zargs) {
-            return self.resolve_idx_types_fuel(&next, map, fuel - 1).normalize();
+        if let Some(TypeFamilyRhs::Idx(next)) = self.match_family_rule(name.as_str(), zargs) {
+            return self.resolve_idx_types_fuel(&next, map, fuel - 1, table).normalize();
         }
-        ITerm::TyFamily(name.clone(), zargs)
-    }
-
-    fn resolve_idx_types_fuel(
-        &self,
-        t: &ITerm,
-        map: &mut dyn FnMut(&Ty) -> Ty,
-        fuel: u32,
-    ) -> ITerm {
-        if fuel == 0 {
-            return t.clone();
-        }
-        match t {
-            ITerm::TyFamily(name, args) => {
-                let zargs: Vec<Ty> = args.iter().map(&mut *map).collect();
-                self.reduce_idx_family_fuel(name, zargs, map, fuel)
-            }
-            ITerm::Bin(op, a, b) => ITerm::Bin(
-                *op,
-                Box::new(self.resolve_idx_types_fuel(a, map, fuel)),
-                Box::new(self.resolve_idx_types_fuel(b, map, fuel)),
-            ),
-            ITerm::App(f, args) => ITerm::App(
-                Box::new(self.resolve_idx_types_fuel(f, map, fuel)),
-                args.iter().map(|a| self.resolve_idx_types_fuel(a, map, fuel)).collect(),
-            ),
-            ITerm::Proj(base, field) => ITerm::Proj(Box::new(self.resolve_idx_types_fuel(base, map, fuel)), field.clone()),
-            ITerm::Force(inner) => ITerm::Force(Box::new(self.resolve_idx_types_fuel(inner, map, fuel))),
-            ITerm::Delay(body) => ITerm::Delay(Box::new(self.resolve_idx_types_fuel(body, map, fuel))),
-            ITerm::Codata(name, fields) => ITerm::Codata(
-                name.clone(),
-                fields.iter().map(|(k, v)| (k.clone(), self.resolve_idx_types_fuel(v, map, fuel))).collect(),
-            ),
-            _ => self.resolve_idx_types(t, map),
-        }
+        ITerm::TyFamily(name.clone(), zargs.to_vec())
     }
 
     /// Follow proposition metavariable bindings.
@@ -6403,6 +7375,7 @@ impl Unifier {
         self.resolve_prop_types(p, &mut |ty| self.zonk(ty))
     }
 
+    #[crate::grows_stack]
     fn resolve_prop_types(&self, p: &PTerm, map: &mut dyn FnMut(&Ty) -> Ty) -> PTerm {
         match p {
             PTerm::MVar(m) => match self.prop_subst.get(*m).and_then(|s| s.as_ref()) {
@@ -6458,6 +7431,7 @@ impl Unifier {
         }
     }
 
+    #[crate::grows_stack]
     fn idx_occurs(&self, id: usize, t: &ITerm) -> bool {
         match self.resolve_idx(t) {
             ITerm::Inst(call) => {
@@ -6483,6 +7457,7 @@ impl Unifier {
         }
     }
 
+    #[crate::grows_stack]
     fn prop_occurs(&self, id: usize, p: &PTerm) -> bool {
         match self.resolve_prop(p) {
             PTerm::MVar(m) => m == id,
@@ -6505,12 +7480,14 @@ impl Unifier {
         }
     }
 
+    #[crate::grows_stack]
     fn prop_occurs_index(&self, id: usize, term: &ITerm) -> bool {
         let mut found = false;
         self.resolve_idx(term).visit_types(&mut |ty| found |= self.prop_occurs_type(id, ty));
         found
     }
 
+    #[crate::grows_stack]
     fn prop_occurs_type(&self, id: usize, ty: &Ty) -> bool {
         match self.shallow_ref(ty) {
             Ty::Prp(prop) => self.prop_occurs(id, &prop),
@@ -6539,6 +7516,28 @@ impl Unifier {
                 "cannot construct infinite index: ?i{} in {}", id, t
             ));
         }
+        if !self.skolem_scopes.is_empty() {
+            let floor = self.idx_scope_floor.get(&id).copied();
+            if let Some(start_idx) = self
+                .skolem_scopes
+                .iter()
+                .position(|scope| id < scope.idx_wm || floor.is_some_and(|f| f <= scope.id))
+            {
+                let z = self.zonk(&Ty::Idx(Box::new(t.clone())));
+                if let Some(skolem) = self.skolem_scopes[start_idx..]
+                    .iter()
+                    .flat_map(|scope| &scope.names)
+                    .find(|k| z.mentions_skolem(k))
+                {
+                    return Err(crate::diagnostic!(
+                        "the polymorphic type variable `{}` would escape its `forall` (through {})",
+                        skolem_spelling(skolem),
+                        z
+                    ));
+                }
+                self.promote_metas_scope(&z, start_idx, None);
+            }
+        }
         let old = self.set_index(id, Some(t));
         self.log(|| Undo::BindIndex(id, old));
         Ok(())
@@ -6556,6 +7555,28 @@ impl Unifier {
                 "cannot construct infinite proposition: ?p{} in {}", id, p
             ));
         }
+        if !self.skolem_scopes.is_empty() {
+            let floor = self.prop_scope_floor.get(&id).copied();
+            if let Some(start_idx) = self
+                .skolem_scopes
+                .iter()
+                .position(|scope| id < scope.prop_wm || floor.is_some_and(|f| f <= scope.id))
+            {
+                let z = self.zonk(&Ty::Prp(Box::new(p.clone())));
+                if let Some(skolem) = self.skolem_scopes[start_idx..]
+                    .iter()
+                    .flat_map(|scope| &scope.names)
+                    .find(|k| z.mentions_skolem(k))
+                {
+                    return Err(crate::diagnostic!(
+                        "the polymorphic type variable `{}` would escape its `forall` (through {})",
+                        skolem_spelling(skolem),
+                        z
+                    ));
+                }
+                self.promote_metas_scope(&z, start_idx, None);
+            }
+        }
         let old = self.set_prop(id, Some(p));
         self.log(|| Undo::BindProp(id, old));
         Ok(())
@@ -6565,6 +7586,7 @@ impl Unifier {
     /// structural with definitional-equality validation. Heuristic
     /// bindings (inverting `?k + 1` against a numeral) are guesses that
     /// the final conversion check must confirm.
+    #[crate::grows_stack]
     pub fn unify_idx(&mut self, a: &ITerm, b: &ITerm) -> std::result::Result<(), String> {
         let snapshot = self.snapshot();
         if let Err(error) = self.unify_idx_raw(a, b) {
@@ -6586,6 +7608,7 @@ impl Unifier {
         }
     }
 
+    #[crate::grows_stack]
     fn unify_idx_raw(&mut self, a: &ITerm, b: &ITerm) -> std::result::Result<(), String> {
         let a = self.resolve_idx(a);
         let b = self.resolve_idx(b);
@@ -6654,6 +7677,7 @@ impl Unifier {
     }
 
     /// Unify two propositions (validated like index terms).
+    #[crate::grows_stack]
     pub fn unify_prop(&mut self, a: &PTerm, b: &PTerm) -> std::result::Result<(), String> {
         let snapshot = self.snapshot();
         if let Err(error) = self.unify_prop_raw(a, b) {
@@ -6675,6 +7699,7 @@ impl Unifier {
         }
     }
 
+    #[crate::grows_stack]
     fn unify_prop_raw(&mut self, a: &PTerm, b: &PTerm) -> std::result::Result<(), String> {
         let a = self.resolve_prop(a);
         let b = self.resolve_prop(b);
@@ -6748,6 +7773,7 @@ impl Unifier {
     /// labels a bound tail contributes. Label region arguments follow the
     /// region-name substitution, so two labels of one head and one resolved
     /// identity collapse.
+    #[crate::grows_stack]
     pub fn resolve_row(&self, row: &EffRow) -> EffRow {
         let canon = |l: &EffLabel| EffLabel {
             head: l.head.clone(),
@@ -6763,6 +7789,18 @@ impl Unifier {
         }
         let mut tail = row.tail.clone();
         loop {
+            if let RowTail::Join(parts) = &tail {
+                let mut tails = Vec::new();
+                for part in parts {
+                    let sub = self.resolve_row(&EffRow { labels: vec![], tail: part.clone() });
+                    for label in sub.labels {
+                        if !labels.contains(&label) { labels.push(label); }
+                    }
+                    tails.push(sub.tail);
+                }
+                tail = RowTail::join(tails);
+                break;
+            }
             match tail {
                 RowTail::Meta(m) => match self.row_subst.get(m.0).and_then(|s| s.as_ref()) {
                     Some(r) => {
@@ -6793,11 +7831,35 @@ impl Unifier {
             row_subst: self.row_subst.len(),
             idx_subst: self.idx_subst.len(),
             prop_subst: self.prop_subst.len(),
+            flex_regions: self.flex_regions.len(),
         }
     }
 
-    pub(crate) fn owns_type_metas(&self, ty: &Ty) -> bool {
-        self.owns_type_metas_before(ty, &self.watermarks())
+    /// Reclaim metavariables allocated after `wm` once no surviving type,
+    /// scheme, or constraint references them.
+    pub(crate) fn reclaim_to(&mut self, wm: &MetaWatermarks) {
+        if self.open_snapshots > 0
+            || self.pending_bindings > 0
+            || !self.skolem_scopes.is_empty()
+            || !self.closed_skolem_scopes.is_empty()
+        {
+            return;
+        }
+        self.subst.truncate(wm.subst);
+        self.row_subst.truncate(wm.row_subst);
+        self.idx_subst.truncate(wm.idx_subst);
+        self.prop_subst.truncate(wm.prop_subst);
+        self.lacks.retain(|(id, _)| id.0 < wm.row_subst);
+        self.level_floor.retain(|&id, _| id < wm.subst);
+        self.type_scope_floor.retain(|&id, _| id < wm.subst);
+        self.row_scope_floor.retain(|&id, _| id < wm.row_subst);
+        self.idx_scope_floor.retain(|&id, _| id < wm.idx_subst);
+        self.prop_scope_floor.retain(|&id, _| id < wm.prop_subst);
+        if wm.flex_regions < self.flex_regions.len() {
+            for (r, _) in self.flex_regions.drain(wm.flex_regions..) {
+                self.region_subst.remove(&r);
+            }
+        }
     }
 
     pub(crate) fn owns_type_metas_before(&self, ty: &Ty, wm: &MetaWatermarks) -> bool {
@@ -6819,6 +7881,7 @@ impl Unifier {
         self.owns_type_metas_before(ty, wm) && self.owns_value_metas_in_type_before(ty, wm)
     }
 
+    #[crate::grows_stack]
     fn owns_value_metas_in_type_before(&self, ty: &Ty, wm: &MetaWatermarks) -> bool {
         match ty {
             Ty::Idx(term) => self.owns_index_metas_before(term, wm),
@@ -6835,6 +7898,7 @@ impl Unifier {
         }
     }
 
+    #[crate::grows_stack]
     fn owns_index_metas_before(&self, term: &ITerm, wm: &MetaWatermarks) -> bool {
         match term {
             ITerm::MVar(id) => *id < wm.idx_subst,
@@ -6848,6 +7912,7 @@ impl Unifier {
         }
     }
 
+    #[crate::grows_stack]
     fn owns_proposition_metas_before(&self, prop: &PTerm, wm: &MetaWatermarks) -> bool {
         match prop {
             PTerm::MVar(id) => *id < wm.prop_subst,
@@ -6867,8 +7932,9 @@ impl Unifier {
     }
 
     /// Resolve all metavar bindings.
+    #[crate::grows_stack]
     pub fn zonk(&self, ty: &Ty) -> Ty {
-        self.zonk_in(ty, None, TYPE_FAMILY_FUEL)
+        self.zonk_in(ty, None, TYPE_FAMILY_FUEL, &FamilyTable::new())
     }
 
     /// Resolve the ordinary arrow being consumed and leave its result for
@@ -6889,43 +7955,46 @@ impl Unifier {
     /// one instantiation of a let-generalized local's quantified
     /// metavariables.
     pub fn subst_metas(&self, ty: &Ty, map: &HashMap<MetaId, Ty>) -> Ty {
-        self.zonk_in(ty, Some(map), TYPE_FAMILY_FUEL)
+        self.zonk_in(ty, Some(map), TYPE_FAMILY_FUEL, &FamilyTable::new())
     }
 
+    #[crate::grows_stack]
     fn zonk_family_fuel(
         &self,
         head: &Interned,
         zargs: Vec<Ty>,
         map: Option<&HashMap<MetaId, Ty>>,
         fuel: u32,
+        table: &FamilyTable<Ty>,
     ) -> Ty {
-        if fuel == 0 {
-            return Ty::Adt(head.clone(), zargs);
-        }
-        if let Some(TypeFamilyRhs::Type(next)) = self.match_family_rule(head.as_str(), &zargs) {
-            return self.zonk_in(&next, map, fuel - 1);
-        }
-        Ty::Adt(head.clone(), zargs)
+        let stuck = || Ty::Adt(*head, zargs.clone());
+        table.reduce(head, &zargs, fuel, map.is_some(), stuck, || {
+            match self.match_family_rule(head.as_str(), &zargs) {
+                Some(TypeFamilyRhs::Type(next)) => self.zonk_in(&next, map, fuel - 1, table),
+                _ => stuck(),
+            }
+        })
     }
 
-    fn zonk_in(&self, ty: &Ty, map: Option<&HashMap<MetaId, Ty>>, fuel: u32) -> Ty {
-        let z = |t: &Ty| self.zonk_in(t, map, fuel);
+    #[crate::grows_stack]
+    fn zonk_in(&self, ty: &Ty, map: Option<&HashMap<MetaId, Ty>>, fuel: u32, table: &FamilyTable<Ty>) -> Ty {
+        let z = |t: &Ty| self.zonk_in(t, map, fuel, table);
         match self.shallow_ref(ty) {
             Ty::Meta(m) => match map.and_then(|mp| mp.get(m)) {
-                Some(t) => self.zonk_in(t, None, fuel),
+                Some(t) => self.zonk_in(t, None, fuel, table),
                 None => Ty::Meta(*m),
             },
             Ty::Adt(t, args) => {
                 let zargs: Vec<Ty> = args.iter().map(z).collect();
-                if fuel > 0 && !self.type_families.is_empty() && self.type_families.contains_key(t.as_str()) {
-                    return self.zonk_family_fuel(t, zargs, map, fuel);
+                if !self.type_families.is_empty() && self.type_families.contains_key(t.as_str()) {
+                    return self.zonk_family_fuel(t, zargs, map, fuel, table);
                 }
                 if fuel > 0 {
                     if let Some(fn_id) = t.as_str().strip_prefix(crate::promote::PROMOTED_FN_PREFIX) {
                         let unchanged = Ty::Adt(t.clone(), zargs.clone());
                         if let Some(next) = self.promoted.eval_to_ty(fn_id, &zargs) {
                             if next != unchanged {
-                                return self.zonk_in(&next, map, fuel - 1);
+                                return self.zonk_in(&next, map, fuel - 1, table);
                             }
                         }
                         return unchanged;
@@ -6953,12 +8022,13 @@ impl Unifier {
                 ctx.iter().map(|(n, c)| (n.clone(), ClassApp { class: c.class.clone(), args: c.args.iter().map(&z).collect() })).collect(),
                 Box::new(z(body)),
             ),
-            Ty::Idx(t) => Ty::Idx(Box::new(self.resolve_idx_types(&t, &mut |ty| self.zonk_in(ty, map, fuel)))),
-            Ty::Prp(p) => Ty::Prp(Box::new(self.resolve_prop_types(&p, &mut |ty| self.zonk_in(ty, map, fuel)))),
+            Ty::Idx(t) => Ty::Idx(Box::new(self.resolve_idx_types(&t, &mut |ty| self.zonk_in(ty, map, fuel, table)))),
+            Ty::Prp(p) => Ty::Prp(Box::new(self.resolve_prop_types(&p, &mut |ty| self.zonk_in(ty, map, fuel, table)))),
             Ty::Thunk { eff, inner } => Ty::Thunk {
                 eff: self.resolve_row(&eff),
                 inner: Box::new(z(&inner)),
             },
+            Ty::Row(eff) => Ty::Row(self.resolve_row(&eff)),
             Ty::Later { clock, inner } => Ty::Later {
                 clock: clock.map(|k| self.resolve_region(k)),
                 inner: Box::new(z(&inner)),
@@ -6974,14 +8044,14 @@ impl Unifier {
             Ty::Ptr { role, pointee } => Ty::Ptr { role: role.clone(), pointee: Box::new(z(&pointee)) },
             Ty::Region(r) => Ty::Region(self.resolve_region(*r)),
             Ty::Handler { label, input, output, eff, resumption } => Ty::Handler {
-                label: EffLabel {
+                label: Box::new(EffLabel {
                     head: label.head.clone(),
                     arg: label.arg.as_ref().map(|a| self.resolve_region(a)),
                     ty_arg: label.ty_arg.as_ref().map(|t| Box::new(z(t))),
-                },
+                }),
                 input: Box::new(z(&input)),
                 output: Box::new(z(&output)),
-                eff: self.resolve_row(&eff),
+                eff: Box::new(self.resolve_row(&eff)),
                 resumption: *resumption,
             },
             t => t.clone(),
@@ -6995,7 +8065,12 @@ impl Unifier {
         }
     }
 
+    pub fn zonk_row(&self, r: &EffRow) -> EffRow {
+        self.resolve_row(r)
+    }
+
     /// The metavariables free in a type after resolution.
+    #[crate::grows_stack]
     pub fn free_metas(&self, ty: &Ty) -> Vec<EitherMeta> {
         let mut out = Vec::new();
         self.zonk(ty).free_metas(&mut out);
@@ -7004,27 +8079,62 @@ impl Unifier {
         out
     }
 
+    /// The metavariables free in a type after resolution, in left-to-right
+    /// syntactic first-occurrence order.
+    pub fn free_metas_ordered(&self, ty: &Ty) -> Vec<EitherMeta> {
+        let mut raw = Vec::new();
+        self.zonk(ty).free_metas(&mut raw);
+        let mut out = Vec::new();
+        for m in raw {
+            if !out.contains(&m) {
+                out.push(m);
+            }
+        }
+        out
+    }
+
     /// Replace free metavariables with bound variables, producing the body
-    /// of a generalized scheme. Returns the quantified type and row names.
-    pub fn generalize(&self, ty: &Ty, metas: &[EitherMeta]) -> (Ty, Vec<String>, Vec<String>) {
+    /// of a generalized scheme. Returns the quantified type, row names, and
+    /// canonical `QuantParam` list in `metas` order.
+    pub fn generalize_quantified(&self, ty: &Ty, metas: &[EitherMeta]) -> (Ty, Vec<String>, Vec<String>, Vec<QuantParam>) {
         let mut names: HashMap<EitherMeta, String> = HashMap::new();
         let mut ty_params = Vec::new();
         let mut row_params = Vec::new();
+        let mut quantifiers = Vec::new();
         for (i, m) in metas.iter().enumerate() {
             match m {
                 EitherMeta::Type(_) => {
                     let n = format!("a${i}");
+                    let idx = ty_params.len();
                     names.insert(*m, n.clone());
-                    ty_params.push(n);
+                    ty_params.push(n.clone());
+                    quantifiers.push(QuantParam {
+                        name: n,
+                        slot: QuantSlot::Type(idx),
+                        specificity: Specificity::Specified,
+                    });
                 }
                 EitherMeta::Row(_) => {
                     let n = format!("e${i}");
+                    let idx = row_params.len();
                     names.insert(*m, n.clone());
-                    row_params.push(n);
+                    row_params.push(n.clone());
+                    quantifiers.push(QuantParam {
+                        name: n,
+                        slot: QuantSlot::Row(idx),
+                        specificity: Specificity::Specified,
+                    });
                 }
             }
         }
-        (self.gen_ty(ty, &names), ty_params, row_params)
+        (self.gen_ty(ty, &names), ty_params, row_params, quantifiers)
+    }
+
+    /// Replace free metavariables with bound variables, producing the body
+    /// of a generalized scheme. Returns the quantified type and row names.
+    pub fn generalize(&self, ty: &Ty, metas: &[EitherMeta]) -> (Ty, Vec<String>, Vec<String>) {
+        let (body, ty_params, row_params, _) = self.generalize_quantified(ty, metas);
+        (body, ty_params, row_params)
     }
 
     /// Interpreter-local inference identities. The same metavariable in two
@@ -7051,6 +8161,7 @@ impl Unifier {
         (self.gen_ty(ty, &names), parameters, rows)
     }
 
+    #[crate::grows_stack]
     fn gen_ty(&self, ty: &Ty, names: &HashMap<EitherMeta, String>) -> Ty {
         match self.shallow_ref(ty) {
             Ty::Meta(m) => match names.get(&EitherMeta::Type(*m)) {
@@ -7096,6 +8207,7 @@ impl Unifier {
                 eff: self.gen_row(&eff, names),
                 inner: Box::new(self.gen_ty(&inner, names)),
             },
+            Ty::Row(eff) => Ty::Row(self.gen_row(&eff, names)),
             Ty::Later { clock, inner } => Ty::Later {
                 clock: *clock,
                 inner: Box::new(self.gen_ty(&inner, names)),
@@ -7122,7 +8234,7 @@ impl Unifier {
                 label: label.clone(),
                 input: Box::new(self.gen_ty(&input, names)),
                 output: Box::new(self.gen_ty(&output, names)),
-                eff: self.gen_row(&eff, names),
+                eff: Box::new(self.gen_row(&eff, names)),
                 resumption: *resumption,
             },
             t => t.clone(),
@@ -7133,16 +8245,17 @@ impl Unifier {
         let r = self.resolve_row(row);
         EffRow {
             labels: r.labels,
-            tail: match r.tail {
+            tail: RowTail::join(r.tail.parts().iter().cloned().map(|part| match part {
                 RowTail::Meta(m) => match names.get(&EitherMeta::Row(m)) {
                     Some(n) => RowTail::Rigid(n.clone().into()),
                     None => RowTail::Meta(m),
                 },
                 t => t,
-            },
+            })),
         }
     }
 
+    #[crate::grows_stack]
     fn occurs(&self, id: MetaId, ty: &Ty) -> bool {
         match self.shallow_ref(ty) {
             Ty::Meta(m) => *m == id,
@@ -7178,17 +8291,36 @@ impl Unifier {
 
     fn row_occurs(&self, id: RowMetaId, row: &EffRow) -> bool {
         let r = self.resolve_row(row);
-        match r.tail {
-            RowTail::Meta(m) => m == id,
-            _ => false,
-        }
+        r.tail.parts().contains(&RowTail::Meta(id))
     }
 
-    /// Bind a row metavariable to a row, enforcing lacks constraints.
+    /// Bind a row metavariable to a row, enforcing lacks and skolem-escape constraints.
     fn bind_row(&mut self, id: RowMetaId, row: EffRow) -> std::result::Result<(), String> {
         let row = self.resolve_row(&row);
         if self.row_occurs(id, &row) {
             return Err("cannot construct infinite effect row".to_string());
+        }
+        if !self.skolem_scopes.is_empty() {
+            let floor = self.row_scope_floor.get(&id.0).copied();
+            if let Some(start_idx) = self
+                .skolem_scopes
+                .iter()
+                .position(|scope| id.0 < scope.row_wm || floor.is_some_and(|f| f <= scope.id))
+            {
+                let z = self.zonk(&Ty::Row(row.clone()));
+                if let Some(skolem) = self.skolem_scopes[start_idx..]
+                    .iter()
+                    .flat_map(|scope| &scope.names)
+                    .find(|k| z.mentions_skolem(k))
+                {
+                    return Err(crate::diagnostic!(
+                        "the polymorphic effect/region variable `{}` would escape its `forall` (through {})",
+                        skolem_spelling(skolem),
+                        z
+                    ));
+                }
+                self.promote_metas_scope(&z, start_idx, None);
+            }
         }
         // Pushes below append past `existing`, so only the constraints
         // present on entry are visited.
@@ -7201,8 +8333,9 @@ impl Unifier {
                     self.lacks[i].1
                 ));
             }
-            if let RowTail::Meta(other) = row.tail {
-                if other != m {
+            for part in row.tail.parts() {
+                let RowTail::Meta(other) = *part else { continue };
+                if m == id && other != m {
                     // Propagate the lacks constraint to the new tail.
                     let label = self.lacks[i].1.clone();
                     self.lacks.push((other, label));
@@ -7237,6 +8370,8 @@ impl Unifier {
                 }
                 Ok(())
             }
+            RowTail::Join(parts) => parts.into_iter().try_for_each(|tail|
+                self.require_lacks(&EffRow { labels: vec![], tail }, label.clone())),
             RowTail::Rigid(_) | RowTail::Closed => Ok(()),
         }
     }
@@ -7244,40 +8379,40 @@ impl Unifier {
     /// Do two labels denote one effect? Heads must agree and the region
     /// identities must be unifiable; a flexible name takes the other side's
     /// identity on success (committed).
+    #[crate::grows_stack]
     fn label_matches(&mut self, a: &EffLabel, b: &EffLabel) -> bool {
         if a.head != b.head {
             return false;
         }
+        let snap = self.snapshot();
         let arg_ok = match (&a.arg, &b.arg) {
             (None, None) => true,
-            // A failed region unification changes nothing, so no trial
-            // scope is needed.
             (Some(x), Some(y)) => self.unify_regions(x, y).is_ok(),
             _ => false,
         };
         if !arg_ok {
+            self.rollback_to(snap);
             return false;
         }
-        match (&a.ty_arg, &b.ty_arg) {
+        let ty_ok = match (&a.ty_arg, &b.ty_arg) {
             (None, None) => true,
-            (Some(x), Some(y)) => {
-                let snap = self.snapshot();
-                if self.unify(x, y).is_ok() {
-                    self.commit(snap);
-                    true
-                } else {
-                    self.rollback_to(snap);
-                    false
-                }
-            }
+            (Some(x), Some(y)) => self.unify(x, y).is_ok(),
             _ => false,
+        };
+        if ty_ok {
+            self.commit(snap);
+            true
+        } else {
+            self.rollback_to(snap);
+            false
         }
     }
 
     /// Match definite identities first, then solve remaining flexible regions.
     /// Rows are sets: two labels may collapse after a region binding, so a
     /// previously matched label can still constrain a remaining duplicate.
-    fn split_rows(&mut self, ra: &EffRow, rb: &EffRow) -> (Vec<EffLabel>, Vec<EffLabel>) {
+    #[crate::grows_stack]
+    pub fn split_rows(&mut self, ra: &EffRow, rb: &EffRow) -> (Vec<EffLabel>, Vec<EffLabel>) {
         let mut matched_a = vec![false; ra.labels.len()];
         let mut matched_b = vec![false; rb.labels.len()];
         for (i, la) in ra.labels.iter().enumerate() {
@@ -7319,6 +8454,7 @@ impl Unifier {
 
     /// Row unification with extension: the extra labels of each row must be
     /// absorbed by the other row's tail.
+    #[crate::grows_stack]
     pub fn unify_rows(
         &mut self,
         a: &EffRow,
@@ -7327,9 +8463,30 @@ impl Unifier {
         let ra = self.resolve_row(a);
         let rb = self.resolve_row(b);
         let (mut a_only, mut b_only) = self.split_rows(&ra, &rb);
+        let ra = self.resolve_row(&ra);
+        let rb = self.resolve_row(&rb);
         a_only.sort_by(|x, y| x.to_string().cmp(&y.to_string()));
         b_only.sort_by(|x, y| x.to_string().cmp(&y.to_string()));
         match (&ra.tail, &rb.tail) {
+            // Once all labels agree with a closed row, every residual
+            // inference variable has the empty row as its least solution.
+            // Never distribute missing labels arbitrarily among open tails.
+            (RowTail::Join(parts), RowTail::Closed) | (RowTail::Closed, RowTail::Join(parts))
+                if a_only.is_empty() && b_only.is_empty()
+                    && parts.iter().all(|t| matches!(t, RowTail::Meta(_))) => {
+                for part in parts {
+                    if let RowTail::Meta(m) = part { self.bind_row(*m, EffRow::pure())?; }
+                }
+                Ok(())
+            }
+            (RowTail::Join(_), RowTail::Meta(m)) if b_only.is_empty() =>
+                self.bind_row(*m, EffRow { labels: a_only, tail: ra.tail }),
+            (RowTail::Meta(m), RowTail::Join(_)) if a_only.is_empty() =>
+                self.bind_row(*m, EffRow { labels: b_only, tail: rb.tail }),
+            (RowTail::Join(_), _) | (_, RowTail::Join(_)) => {
+                if ra.tail == rb.tail && a_only.is_empty() && b_only.is_empty() { Ok(()) }
+                else { Err(format!("effect rows do not match: {ra} vs {rb}")) }
+            }
             (RowTail::Closed, RowTail::Closed) => {
                 if a_only.is_empty() && b_only.is_empty() {
                     Ok(())
@@ -7409,6 +8566,7 @@ impl Unifier {
     /// `Tuple` decompose onto their type formers (the arrow's
     /// multiplicity and row are re-checked by unifying the reconstructed
     /// image), and anything else is a head with no arguments.
+    #[crate::grows_stack]
     fn spine(&self, ty: &Ty) -> (Ty, Vec<Ty>) {
         match self.shallow(ty) {
             Ty::Adt(n, args) => (Ty::Adt(n, Vec::new()), args),
@@ -7431,6 +8589,7 @@ impl Unifier {
     /// solved image is re-unified with the original side, so a former's
     /// beta image (the pure total arrow) still checks multiplicity and
     /// effect row against the observed shape.
+    #[crate::grows_stack]
     fn unify_spines(
         &mut self,
         a: &Ty,
@@ -7524,41 +8683,139 @@ impl Unifier {
             return Ok(());
         }
         let level = self.level_floor.get(&m.0).copied().unwrap_or(m.0);
-        if !self.skolem_scopes.iter().any(|(watermark, _)| level < *watermark) {
+        let floor = self.type_scope_floor.get(&m.0).copied();
+        let Some(start_idx) = self
+            .skolem_scopes
+            .iter()
+            .position(|scope| {
+                level < scope.subst_wm || floor.is_some_and(|f| f <= scope.id)
+            })
+        else {
             return Ok(());
-        }
+        };
         let z = self.zonk(t);
-        let outer = self.skolem_scopes.iter().filter(|(watermark, _)| level < *watermark);
-        if let Some(skolem) = outer.flat_map(|(_, names)| names).find(|k| z.mentions_skolem(k)) {
+        if let Some(skolem) = self.skolem_scopes[start_idx..]
+            .iter()
+            .flat_map(|scope| &scope.names)
+            .find(|k| z.mentions_skolem(k))
+        {
             return Err(crate::diagnostic!(
                 "the polymorphic type variable `{}` would escape its `forall` (through {})",
                 skolem_spelling(skolem),
                 z
             ));
         }
-        let mut metas = Vec::new();
-        z.free_metas(&mut metas);
-        for meta in metas {
-            if let EitherMeta::Type(n) = meta {
-                let current = self.level_floor.get(&n.0).copied().unwrap_or(n.0);
-                if current > level {
-                    let old = self.level_floor.insert(n.0, level);
-                    self.log(|| Undo::Promote(n.0, old));
-                }
-            }
-        }
+        self.promote_metas_scope(&z, start_idx, Some(level));
         Ok(())
     }
 
-    /// Two polytypes are equal when their binders agree in number and kind
-    /// and their bodies unify under one shared set of fresh skolems.
-    /// Polytypes are invariant: there is no subsumption between them.
+    fn promote_metas_scope(&mut self, z: &Ty, start_idx: usize, level_opt: Option<usize>) {
+        let min_scope_id = self.skolem_scopes[start_idx].id;
+        let mut metas = Vec::new();
+        z.free_metas(&mut metas);
+        for meta in metas {
+            match meta {
+                EitherMeta::Type(n) => {
+                    if let Some(level) = level_opt {
+                        let current = self.level_floor.get(&n.0).copied().unwrap_or(n.0);
+                        if current > level {
+                            let old = self.level_floor.insert(n.0, level);
+                            self.log(|| Undo::Promote(n.0, old));
+                        }
+                    }
+                    let should_update = self
+                        .type_scope_floor
+                        .get(&n.0)
+                        .is_none_or(|&cur| min_scope_id < cur);
+                    if should_update {
+                        let old = self.type_scope_floor.insert(n.0, min_scope_id);
+                        self.log(|| Undo::PromoteTypeScope(n.0, old));
+                    }
+                }
+                EitherMeta::Row(rm) => {
+                    let should_update = self
+                        .row_scope_floor
+                        .get(&rm.0)
+                        .is_none_or(|&cur| min_scope_id < cur);
+                    if should_update {
+                        let old = self.row_scope_floor.insert(rm.0, min_scope_id);
+                        self.log(|| Undo::PromoteRowScope(rm.0, old));
+                    }
+                }
+            }
+        }
+        let (mut idx_metas, mut prop_metas) = (Vec::new(), Vec::new());
+        z.collect_idx_prop_metas(&mut idx_metas, &mut prop_metas);
+        for im in idx_metas {
+            let should_update = self
+                .idx_scope_floor
+                .get(&im)
+                .is_none_or(|&cur| min_scope_id < cur);
+            if should_update {
+                let old = self.idx_scope_floor.insert(im, min_scope_id);
+                self.log(|| Undo::PromoteIdxScope(im, old));
+            }
+        }
+        for pm in prop_metas {
+            let should_update = self
+                .prop_scope_floor
+                .get(&pm)
+                .is_none_or(|&cur| min_scope_id < cur);
+            if should_update {
+                let old = self.prop_scope_floor.insert(pm, min_scope_id);
+                self.log(|| Undo::PromotePropScope(pm, old));
+            }
+        }
+        let mut regions = Vec::new();
+        z.collect_regions(&mut regions);
+        for r in regions {
+            let r_res = self.resolve_region(r);
+            if let Some(flex_idx) = self.flex_regions.iter().position(|(n, _)| *n == r_res) {
+                let cur_depth = self.flex_regions[flex_idx].1;
+                if cur_depth > start_idx {
+                    self.flex_regions[flex_idx].1 = start_idx;
+                    self.log(|| Undo::PromoteFlexRegion(flex_idx, cur_depth));
+                }
+            }
+        }
+    }
+
+    /// Two polytypes are equal when their binders agree in number, order,
+    /// specificity, and kind, and their bodies unify under one shared set of
+    /// fresh skolems. Polytypes are invariant: there is no subsumption between them.
+    #[crate::grows_stack]
     fn unify_foralls(&mut self, s1: &Scheme, s2: &Scheme, a: &Ty, b: &Ty) -> std::result::Result<(), String> {
         let arity = |s: &Scheme, p: &String| s.con_params.iter().find(|(n, _)| n == p).map_or(0, |(_, k)| *k);
-        let same_shape = s1.params.len() == s2.params.len()
-            && s1.row_params.len() == s2.row_params.len()
-            && s1.region_params.len() == s2.region_params.len()
-            && s1.params.iter().zip(&s2.params).all(|(x, y)| arity(s1, x) == arity(s2, y));
+        let use_quantifiers = !s1.quantifiers.is_empty() || !s2.quantifiers.is_empty();
+        let same_shape = if use_quantifiers {
+            s1.quantifiers.len() == s2.quantifiers.len()
+                && s1.quantifiers.iter().zip(&s2.quantifiers).all(|(q1, q2)| {
+                    if q1.specificity != q2.specificity {
+                        return false;
+                    }
+                    match (q1.slot, q2.slot) {
+                        (QuantSlot::Type(_), QuantSlot::Type(_))
+                        | (QuantSlot::Row(_), QuantSlot::Row(_))
+                        | (QuantSlot::Region(_), QuantSlot::Region(_))
+                        | (QuantSlot::Val(_), QuantSlot::Val(_))
+                        | (QuantSlot::Prop(_), QuantSlot::Prop(_)) => true,
+                        (QuantSlot::Con(i1), QuantSlot::Con(i2)) => {
+                            s1.con_params.get(i1).map(|(_, k)| *k) == s2.con_params.get(i2).map(|(_, k)| *k)
+                        }
+                        (QuantSlot::Idx(i1), QuantSlot::Idx(i2)) => matches!(
+                            (s1.idx_params.get(i1), s2.idx_params.get(i2)),
+                            (Some(IxParam::Val(..)), Some(IxParam::Val(..)))
+                                | (Some(IxParam::Prop(_)), Some(IxParam::Prop(_)))
+                        ),
+                        _ => false,
+                    }
+                })
+        } else {
+            s1.params.len() == s2.params.len()
+                && s1.row_params.len() == s2.row_params.len()
+                && s1.region_params.len() == s2.region_params.len()
+                && s1.params.iter().zip(&s2.params).all(|(x, y)| arity(s1, x) == arity(s2, y))
+        };
         if !same_shape {
             return Err(crate::diagnostic!(
                 "polymorphic types differ in their quantifiers: expected {}, got {}",
@@ -7570,22 +8827,55 @@ impl Unifier {
         self.forall_counter += 1;
         let (mut r1, mut r2) = (VarRenaming::default(), VarRenaming::default());
         let mut skolems = Vec::new();
-        for (i, (x, y)) in s1.params.iter().zip(&s2.params).enumerate() {
-            let k = format!("$q{base}.{}", x.split('#').next().unwrap_or(x));
-            let k = if i == 0 { k } else { format!("{k}{i}") };
-            r1.types.insert(x.clone(), k.clone().into());
-            r2.types.insert(y.clone(), k.clone().into());
-            skolems.push(k);
-        }
-        for (i, (x, y)) in s1.row_params.iter().zip(&s2.row_params).enumerate() {
-            let k: Interned = format!("$q{base}.row{i}").into();
-            r1.rows.insert(x.clone(), k.clone());
-            r2.rows.insert(y.clone(), k);
-        }
-        for (i, (x, y)) in s1.region_params.iter().zip(&s2.region_params).enumerate() {
-            let k: Interned = format!("$q{base}.region{i}").into();
-            r1.regions.insert(x.clone(), k.clone());
-            r2.regions.insert(y.clone(), k);
+        if use_quantifiers {
+            for (i, (q1, q2)) in s1.quantifiers.iter().zip(&s2.quantifiers).enumerate() {
+                match q1.slot {
+                    QuantSlot::Type(_) | QuantSlot::Con(_) => {
+                        let k = format!("$q{base}.{}", q1.name.split('#').next().unwrap_or(&q1.name));
+                        let k = if i == 0 { k } else { format!("{k}{i}") };
+                        r1.types.insert(q1.name.clone(), k.clone().into());
+                        r2.types.insert(q2.name.clone(), k.clone().into());
+                        skolems.push(k);
+                    }
+                    QuantSlot::Row(_) => {
+                        let k_str = format!("$q{base}.row{i}");
+                        let k: Interned = k_str.clone().into();
+                        r1.rows.insert(q1.name.clone(), k.clone());
+                        r2.rows.insert(q2.name.clone(), k);
+                        skolems.push(k_str);
+                    }
+                    QuantSlot::Region(_) => {
+                        let k_str = format!("$q{base}.region{i}");
+                        let k: Interned = k_str.clone().into();
+                        r1.regions.insert(q1.name.clone(), k.clone());
+                        r2.regions.insert(q2.name.clone(), k);
+                        skolems.push(k_str);
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            for (i, (x, y)) in s1.params.iter().zip(&s2.params).enumerate() {
+                let k = format!("$q{base}.{}", x.split('#').next().unwrap_or(x));
+                let k = if i == 0 { k } else { format!("{k}{i}") };
+                r1.types.insert(x.clone(), k.clone().into());
+                r2.types.insert(y.clone(), k.clone().into());
+                skolems.push(k);
+            }
+            for (i, (x, y)) in s1.row_params.iter().zip(&s2.row_params).enumerate() {
+                let k_str = format!("$q{base}.row{i}");
+                let k: Interned = k_str.clone().into();
+                r1.rows.insert(x.clone(), k.clone());
+                r2.rows.insert(y.clone(), k);
+                skolems.push(k_str);
+            }
+            for (i, (x, y)) in s1.region_params.iter().zip(&s2.region_params).enumerate() {
+                let k_str = format!("$q{base}.region{i}");
+                let k: Interned = k_str.clone().into();
+                r1.regions.insert(x.clone(), k.clone());
+                r2.regions.insert(y.clone(), k);
+                skolems.push(k_str);
+            }
         }
         let mark = self.enter_skolems(skolems);
         let result = self.unify(&s1.ty.rename_vars(&r1), &s2.ty.rename_vars(&r2));
@@ -7597,17 +8887,130 @@ impl Unifier {
     /// not be bound to a type mentioning them until [`Self::exit_skolems`].
     pub fn enter_skolems(&mut self, names: Vec<String>) -> usize {
         let mark = self.skolem_scopes.len();
-        self.skolem_scopes.push((self.subst.len(), names));
+        let id = self.next_skolem_scope_id;
+        self.next_skolem_scope_id += 1;
+        self.skolem_scopes.push(SkolemScope {
+            id,
+            depth: mark,
+            subst_wm: self.subst.len(),
+            row_wm: self.row_subst.len(),
+            idx_wm: self.idx_subst.len(),
+            prop_wm: self.prop_subst.len(),
+            names,
+        });
         mark
     }
 
     pub fn exit_skolems(&mut self, mark: usize) {
-        self.skolem_scopes.truncate(mark);
+        let drained: Vec<SkolemScope> = self.skolem_scopes.drain(mark..).collect();
+        for scope in drained {
+            self.closed_skolem_scopes.push(scope);
+            self.log(|| Undo::PushClosedSkolemScope);
+        }
     }
 
+    pub(crate) fn take_closed_skolem_scopes(&mut self) -> Vec<SkolemScope> {
+        std::mem::take(&mut self.closed_skolem_scopes)
+    }
+
+    pub(crate) fn restore_closed_skolem_scopes(&mut self, prev: Vec<SkolemScope>) {
+        self.closed_skolem_scopes = prev;
+    }
+
+    pub(crate) fn check_closed_skolem_escapes(&mut self) -> std::result::Result<(), String> {
+        let scopes = std::mem::take(&mut self.closed_skolem_scopes);
+        for scope in scopes {
+            for m in 0..self.subst.len() {
+                if self.subst[m].is_none() {
+                    continue;
+                }
+                let level = self.level_floor.get(&m).copied().unwrap_or(m);
+                let floor = self.type_scope_floor.get(&m).copied();
+                if level < scope.subst_wm || floor.is_some_and(|f| f <= scope.id) {
+                    let z = self.zonk(&Ty::Meta(MetaId(m)));
+                    if let Some(skolem) = scope.names.iter().find(|k| z.mentions_skolem(k)) {
+                        return Err(crate::diagnostic!(
+                            "the polymorphic type variable `{}` would escape its `forall` (through {})",
+                            skolem_spelling(skolem),
+                            z
+                        ));
+                    }
+                }
+            }
+            for r in 0..self.row_subst.len() {
+                if self.row_subst[r].is_none() {
+                    continue;
+                }
+                let floor = self.row_scope_floor.get(&r).copied();
+                if r < scope.row_wm || floor.is_some_and(|f| f <= scope.id) {
+                    let z = self.zonk(&Ty::Row(EffRow { labels: Vec::new(), tail: RowTail::Meta(RowMetaId(r)) }));
+                    if let Some(skolem) = scope.names.iter().find(|k| z.mentions_skolem(k)) {
+                        return Err(crate::diagnostic!(
+                            "the polymorphic effect/region variable `{}` would escape its `forall` (through {})",
+                            skolem_spelling(skolem),
+                            z
+                        ));
+                    }
+                }
+            }
+            for i in 0..self.idx_subst.len() {
+                if self.idx_subst[i].is_none() {
+                    continue;
+                }
+                let floor = self.idx_scope_floor.get(&i).copied();
+                if i < scope.idx_wm || floor.is_some_and(|f| f <= scope.id) {
+                    let z = self.zonk(&Ty::Idx(Box::new(ITerm::MVar(i))));
+                    if let Some(skolem) = scope.names.iter().find(|k| z.mentions_skolem(k)) {
+                        return Err(crate::diagnostic!(
+                            "the polymorphic type variable `{}` would escape its `forall` (through {})",
+                            skolem_spelling(skolem),
+                            z
+                        ));
+                    }
+                }
+            }
+            for p in 0..self.prop_subst.len() {
+                if self.prop_subst[p].is_none() {
+                    continue;
+                }
+                let floor = self.prop_scope_floor.get(&p).copied();
+                if p < scope.prop_wm || floor.is_some_and(|f| f <= scope.id) {
+                    let z = self.zonk(&Ty::Prp(Box::new(PTerm::MVar(p))));
+                    if let Some(skolem) = scope.names.iter().find(|k| z.mentions_skolem(k)) {
+                        return Err(crate::diagnostic!(
+                            "the polymorphic type variable `{}` would escape its `forall` (through {})",
+                            skolem_spelling(skolem),
+                            z
+                        ));
+                    }
+                }
+            }
+            for &(r, depth) in &self.flex_regions {
+                if depth <= scope.depth {
+                    let resolved = self.resolve_region(r);
+                    if let Some(skolem) = scope.names.iter().find(|k| k.as_str() == resolved.as_str()) {
+                        return Err(format!(
+                            "the region/clock variable `{}` would escape its `forall`",
+                            skolem_spelling(skolem)
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[crate::grows_stack]
     pub fn unify(&mut self, a: &Ty, b: &Ty) -> std::result::Result<(), String> {
         let a = self.shallow(a);
         let b = self.shallow(b);
+        // An identical constraint cannot refine the unifier. Keep its
+        // unfoldings intact rather than traversing both sides again; this
+        // follows the controlled-unfolding design in Kovacs, WITS 2024:
+        // https://andraskovacs.github.io/pdfs/wits24abstract.pdf
+        if a == b {
+            return Ok(());
+        }
         match (&a, &b) {
             (Ty::Int, Ty::Int) | (Ty::Nat, Ty::Nat) | (Ty::Bytes, Ty::Bytes) | (Ty::Bool, Ty::Bool)
             | (Ty::Sym, Ty::Sym) | (Ty::Unit, Ty::Unit) => Ok(()),
@@ -7622,18 +9025,41 @@ impl Unifier {
                         return Ok(());
                     }
                 }
-                self.check_predicative(*m, t)?;
-                if self.occurs(*m, t) {
+                // Two unbound variables: bind the newer to the older. A
+                // variable made later joins an existing group directly, so
+                // a chain of fresh variables unified one after another (a
+                // long `let` chain, an operator chain) stays one link deep
+                // instead of growing a link per step for every later
+                // resolution to walk.
+                let older;
+                let (m, t) = match t {
+                    Ty::Meta(m2) if m2.0 > m.0 => {
+                        older = Ty::Meta(*m);
+                        (*m2, &older)
+                    }
+                    _ => (*m, t),
+                };
+                self.check_predicative(m, t)?;
+                if self.occurs(m, t) {
                     return Err(crate::diagnostic!(
                         "cannot construct infinite type: {} in {}",
-                        m_display(*m),
+                        m_display(m),
                         self.zonk(t)
                     ));
                 }
                 self.bind_type(m.0, t.clone());
                 Ok(())
             }
-            (Ty::Adt(t1, a1), Ty::Adt(t2, a2)) if t1 == t2 && a1.len() == a2.len() => {
+            _ if self.defer_stuck_families && (self.is_stuck_family_ty(&a) || self.is_stuck_family_ty(&b)) => {
+                if !self.conv_eq(&a, &b) {
+                    self.pending_family_eqs.push((a, b, self.family_eq_span));
+                    self.log(|| Undo::PushFamilyEq);
+                }
+                Ok(())
+            }
+            (Ty::Adt(t1, a1), Ty::Adt(t2, a2))
+                if t1 == t2 && a1.len() == a2.len() && !self.type_families.contains_key(t1.as_str()) =>
+            {
                 for (x, y) in a1.iter().zip(a2) {
                     self.unify(x, y)?;
                 }
@@ -7663,14 +9089,15 @@ impl Unifier {
             }
             (Ty::Fun(a1, m1, e1, b1), Ty::Fun(a2, m2, e2, b2)) => {
                 unify_mults(*m1, *m2)?;
-                self.unify_rows(e1, e2)?;
                 self.unify(a1, a2)?;
+                self.unify_rows(e1, e2)?;
                 self.unify(b1, b2)
             }
             (Ty::Thunk { eff: e1, inner: i1 }, Ty::Thunk { eff: e2, inner: i2 }) => {
                 self.unify_rows(e1, e2)?;
                 self.unify(i1, i2)
             }
+            (Ty::Row(e1), Ty::Row(e2)) => self.unify_rows(e1, e2),
             (Ty::Later { clock: c1, inner: i1 }, Ty::Later { clock: c2, inner: i2 }) => {
                 match (c1, c2) {
                     (Some(k1), Some(k2)) => self.unify_regions(k1, k2)?,
@@ -7860,6 +9287,7 @@ impl Unifier {
     /// Unify two function shapes (plain arrows and dependent Pis) up to
     /// the binder name: the codomains are compared under one fresh
     /// binder.
+    #[crate::grows_stack]
     fn unify_fun_shapes(
         &mut self,
         v1: &str,
@@ -7874,8 +9302,12 @@ impl Unifier {
         c2: &Ty,
     ) -> std::result::Result<(), String> {
         unify_mults(m1, m2)?;
-        self.unify_rows(e1, e2)?;
+        // A mismatched domain decides this constraint before row matching can
+        // commit label-argument metas.  Keep seed and Stage 3 in the same
+        // order; see Kovacs, "Efficient Evaluation with Controlled Definition
+        // Unfolding" (WITS 2024).
         self.unify(d1, d2)?;
+        self.unify_rows(e1, e2)?;
         let mut fresh = format!("$pi{}", self.subst.len());
         while self.zonk(c1).mentions_idx(&fresh) || self.zonk(c2).mentions_idx(&fresh) || fresh == v1 || fresh == v2 { fresh.push('$'); }
         self.unify(
@@ -7903,14 +9335,8 @@ impl Unifier {
             (RowTail::Closed, RowTail::Closed) => RowTail::Closed,
             (t @ RowTail::Rigid(_), RowTail::Closed)
             | (RowTail::Closed, t @ RowTail::Rigid(_)) => t.clone(),
-            (RowTail::Rigid(x), RowTail::Rigid(y)) => {
-                if x != y {
-                    return Err(format!(
-                        "cannot join distinct row variables {x} and {y}"
-                    ));
-                }
-                RowTail::Rigid(x.clone())
-            }
+            (RowTail::Rigid(_), RowTail::Rigid(_)) | (RowTail::Join(_), _) | (_, RowTail::Join(_)) =>
+                RowTail::join([ra.tail, rb.tail]),
             (RowTail::Meta(m), RowTail::Closed) | (RowTail::Closed, RowTail::Meta(m)) => {
                 RowTail::Meta(*m)
             }
@@ -7945,6 +9371,8 @@ impl Unifier {
         }
         match r.tail {
             RowTail::Closed => true,
+            RowTail::Join(parts) => parts.into_iter().all(|tail|
+                self.lacks_label(&EffRow { labels: vec![], tail }, label)),
             RowTail::Rigid(_) => false,
             RowTail::Meta(m) => self.lacks.contains(&(m, label.clone())),
         }
@@ -7985,6 +9413,7 @@ fn m_display(MetaId(m): MetaId) -> String {
 /// reduction (iota), and everything else is structural. This procedure is
 /// total by construction: it never unfolds a user definition (decision
 /// D28), so it cannot loop.
+#[crate::grows_stack]
 pub fn ty_eq(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (Ty::Idx(x), Ty::Idx(y)) => x.eq(y),
@@ -8020,7 +9449,33 @@ pub fn ty_eq(a: &Ty, b: &Ty) -> bool {
             ty_eq(&c1.subst_idx(&v1, &ITerm::Var(fresh.clone().into())), &c2.subst_idx(&v2, &ITerm::Var(fresh.into())))
         }
         (Ty::Forall(s1), Ty::Forall(s2)) => {
-            if s1.params.len() != s2.params.len() || s1.row_params.len() != s2.row_params.len()
+            let use_quantifiers = !s1.quantifiers.is_empty() || !s2.quantifiers.is_empty();
+            if use_quantifiers {
+                let shape_ok = s1.quantifiers.len() == s2.quantifiers.len()
+                    && s1.quantifiers.iter().zip(&s2.quantifiers).all(|(q1, q2)| {
+                        q1.specificity == q2.specificity
+                            && match (q1.slot, q2.slot) {
+                                (QuantSlot::Type(_), QuantSlot::Type(_))
+                                | (QuantSlot::Row(_), QuantSlot::Row(_))
+                                | (QuantSlot::Region(_), QuantSlot::Region(_))
+                                | (QuantSlot::Val(_), QuantSlot::Val(_))
+                                | (QuantSlot::Prop(_), QuantSlot::Prop(_)) => true,
+                                (QuantSlot::Con(i1), QuantSlot::Con(i2)) => {
+                                    s1.con_params.get(i1).map(|(_, k)| *k)
+                                        == s2.con_params.get(i2).map(|(_, k)| *k)
+                                }
+                                (QuantSlot::Idx(i1), QuantSlot::Idx(i2)) => matches!(
+                                    (s1.idx_params.get(i1), s2.idx_params.get(i2)),
+                                    (Some(IxParam::Val(..)), Some(IxParam::Val(..)))
+                                        | (Some(IxParam::Prop(_)), Some(IxParam::Prop(_)))
+                                ),
+                                _ => false,
+                            }
+                    });
+                if !shape_ok {
+                    return false;
+                }
+            } else if s1.params.len() != s2.params.len() || s1.row_params.len() != s2.row_params.len()
                 || s1.region_params.len() != s2.region_params.len() || s1.con_params.len() != s2.con_params.len() {
                 return false;
             }
@@ -8029,17 +9484,37 @@ pub fn ty_eq(a: &Ty, b: &Ty) -> bool {
             static COMPARISONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             let n = COMPARISONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let (mut r1, mut r2) = (VarRenaming::default(), VarRenaming::default());
-            for (i, (x, y)) in s1.params.iter().zip(&s2.params).enumerate() {
-                r1.types.insert(x.clone(), format!("$conv{n}.{i}").into());
-                r2.types.insert(y.clone(), format!("$conv{n}.{i}").into());
-            }
-            for (i, (x, y)) in s1.row_params.iter().zip(&s2.row_params).enumerate() {
-                r1.rows.insert(x.clone(), format!("$conv{n}.row{i}").into());
-                r2.rows.insert(y.clone(), format!("$conv{n}.row{i}").into());
-            }
-            for (i, (x, y)) in s1.region_params.iter().zip(&s2.region_params).enumerate() {
-                r1.regions.insert(x.clone(), format!("$conv{n}.region{i}").into());
-                r2.regions.insert(y.clone(), format!("$conv{n}.region{i}").into());
+            if use_quantifiers {
+                for (i, (q1, q2)) in s1.quantifiers.iter().zip(&s2.quantifiers).enumerate() {
+                    match q1.slot {
+                        QuantSlot::Type(_) | QuantSlot::Con(_) => {
+                            r1.types.insert(q1.name.clone(), format!("$conv{n}.{i}").into());
+                            r2.types.insert(q2.name.clone(), format!("$conv{n}.{i}").into());
+                        }
+                        QuantSlot::Row(_) => {
+                            r1.rows.insert(q1.name.clone(), format!("$conv{n}.row{i}").into());
+                            r2.rows.insert(q2.name.clone(), format!("$conv{n}.row{i}").into());
+                        }
+                        QuantSlot::Region(_) => {
+                            r1.regions.insert(q1.name.clone(), format!("$conv{n}.region{i}").into());
+                            r2.regions.insert(q2.name.clone(), format!("$conv{n}.region{i}").into());
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                for (i, (x, y)) in s1.params.iter().zip(&s2.params).enumerate() {
+                    r1.types.insert(x.clone(), format!("$conv{n}.{i}").into());
+                    r2.types.insert(y.clone(), format!("$conv{n}.{i}").into());
+                }
+                for (i, (x, y)) in s1.row_params.iter().zip(&s2.row_params).enumerate() {
+                    r1.rows.insert(x.clone(), format!("$conv{n}.row{i}").into());
+                    r2.rows.insert(y.clone(), format!("$conv{n}.row{i}").into());
+                }
+                for (i, (x, y)) in s1.region_params.iter().zip(&s2.region_params).enumerate() {
+                    r1.regions.insert(x.clone(), format!("$conv{n}.region{i}").into());
+                    r2.regions.insert(y.clone(), format!("$conv{n}.region{i}").into());
+                }
             }
             ty_eq(&s1.ty.rename_vars(&r1), &s2.ty.rename_vars(&r2))
         }
@@ -8064,6 +9539,7 @@ pub fn ty_eq(a: &Ty, b: &Ty) -> bool {
             Ty::Thunk { eff: e1, inner: i1 },
             Ty::Thunk { eff: e2, inner: i2 },
         ) => e1 == e2 && ty_eq(i1, i2),
+        (Ty::Row(e1), Ty::Row(e2)) => e1 == e2,
         (Ty::Later { clock: c1, inner: i1 }, Ty::Later { clock: c2, inner: i2 }) => {
             c1 == c2 && ty_eq(i1, i2)
         }
@@ -8093,7 +9569,7 @@ pub fn repr_type_key(ty: &Ty) -> String {
         Ty::Bool => "Bool".into(),
         Ty::Unit => "Unit".into(),
         Ty::Bytes => "Bytes".into(),
-        Ty::Sym => "Sym".into(),
+        Ty::Sym => "Symbol".into(),
         Ty::Prim(s) => s.name().into(),
         Ty::Param(p) => format!("#{p}"),
         Ty::Adt(name, args) => {
@@ -8181,6 +9657,25 @@ mod tests {
     }
 
     #[test]
+    fn failed_function_domain_does_not_constrain_effect_label_types() {
+        let mut u = Unifier::new();
+        let label_ty = u.fresh();
+        let left = Ty::fun_eff(
+            Ty::Bool,
+            EffRow::closed(vec![EffLabel::with_ty("Throw", label_ty.clone())]),
+            Ty::Unit,
+        );
+        let right = Ty::fun_eff(
+            Ty::Int,
+            EffRow::closed(vec![EffLabel::with_ty("Throw", Ty::Int)]),
+            Ty::Unit,
+        );
+
+        assert!(u.unify(&left, &right).is_err());
+        assert_eq!(u.zonk(&label_ty), label_ty);
+    }
+
+    #[test]
     fn tuples_unify_componentwise() {
         let mut u = Unifier::new();
         let a = u.fresh();
@@ -8203,6 +9698,20 @@ mod tests {
         let mut u = Unifier::new();
         let m = u.fresh();
         u.unify(&m, &Ty::Tuple(vec![Ty::Int, m.clone()])).unwrap_err();
+    }
+
+    #[test]
+    fn identical_nested_type_does_not_constrain_its_metas() {
+        let mut u = Unifier::new();
+        let m = u.fresh();
+        let ty = Ty::fun(
+            Ty::Adt("Tree".into(), vec![m.clone()]),
+            Ty::Tuple(vec![m.clone(), Ty::Int]),
+        );
+        u.unify(&ty, &ty).unwrap();
+        // The fast path must not accidentally bind the repeated flexible
+        // variable while checking a reflexive constraint.
+        assert_eq!(u.zonk(&m), m);
     }
 
     #[test]
@@ -8310,6 +9819,36 @@ mod tests {
                 else { uni.unify_rows(&both, &one) }.is_err());
             assert!(uni.unify_regions("r", "s").is_err());
         }
+    }
+
+    #[test]
+    fn joined_row_tails_remain_independent_until_instantiated() {
+        let mut u = Unifier::new();
+        let left = u.fresh_row();
+        let right = u.fresh_row();
+        let both = EffRow { labels: vec![], tail: RowTail::join([left.tail.clone(), right.tail.clone()]) };
+        let read = EffRow::closed(vec![EffLabel::with_arg("Read", "r")]);
+        u.unify_rows(&left, &read).unwrap();
+        assert_eq!(u.resolve_row(&right), right);
+        u.unify_rows(&right, &io()).unwrap();
+        assert_eq!(u.resolve_row(&both), u.union_rows(&read, &io()).unwrap());
+        assert!(u.unify_rows(&both, &read).is_err());
+    }
+
+    #[test]
+    fn joined_rows_close_only_inferred_tails() {
+        let mut u = Unifier::new();
+        let left = u.fresh_row();
+        let right = u.fresh_row();
+        let both = EffRow { labels: vec![], tail: RowTail::join([left.tail.clone(), right.tail.clone()]) };
+        assert!(u.unify_rows(&left, &both).is_err());
+        u.unify_rows(&both, &EffRow::pure()).unwrap();
+        assert!(u.resolve_row(&left).is_pure() && u.resolve_row(&right).is_pure());
+        let rigid = |t: &str| EffRow { labels: vec![], tail: RowTail::Rigid(t.into()) };
+        let joined = u.union_rows(&rigid("e"), &rigid("clean")).unwrap();
+        assert_eq!(joined, u.union_rows(&rigid("clean"), &rigid("e")).unwrap());
+        assert!(u.unify_rows(&joined, &rigid("e")).is_err());
+        assert!(u.unify_rows(&joined, &EffRow::pure()).is_err());
     }
 
     #[test]
@@ -9013,6 +10552,69 @@ mod fourier_motzkin_tests {
         let two_arrows = Ty::fun(Ty::Nat, refined);
         let two_arrows = Ty::fun(Ty::Nat, two_arrows);
         let formatted_two = format!("{two_arrows}");
-        assert!(formatted_two.contains("a1 :: Nat"));
+        assert!(formatted_two.contains("a1: Nat"));
+    }
+
+    #[test]
+    fn ambient_io_regions_coalesce_without_merging_mut_regions() {
+        let mut u = Unifier::new();
+
+        // 1. Saturated labels that resolve to the exact same type collapse (including after
+        //    type-family reduction `F Int = Bool`).
+        u.register_type_family(TypeFamilyRuleSet {
+            identity: "TestFam".to_string(),
+            arity: 1,
+            closed: true,
+            returns_idx: false,
+            rules: vec![TypeFamilyRule {
+                pat_vars: Vec::new(),
+                lhs_args: vec![Ty::Int],
+                rhs: TypeFamilyRhs::Type(Ty::Bool),
+            }],
+        });
+        let fam_row = EffRow::closed(vec![EffLabel::with_ty(
+            "State",
+            Ty::Adt("TestFam".into(), vec![Ty::Int]),
+        )]);
+        let concrete_row = EffRow::closed(vec![EffLabel::with_ty("State", Ty::Bool)]);
+        let merged_state = u.union_rows(&fam_row, &concrete_row).expect("union_rows State");
+        assert_eq!(
+            merged_state.labels,
+            vec![EffLabel::with_ty("State", Ty::Bool)],
+            "saturated effects resolving to the same type must coalesce"
+        );
+
+        // 2. Distinct flexible region metas (`IO r#2347` vs `IO r#2348`) do NOT merge in `union_rows`
+        //    without a real unifying constraint.
+        u.note_flex_region("r#2347");
+        u.note_flex_region("r#2348");
+        let row_sleep = EffRow::closed(vec![
+            EffLabel::with_arg("IO", "r#2347"),
+            EffLabel::with_arg("Cancel", "r#2347"),
+        ]);
+        let row_write = EffRow::closed(vec![EffLabel::with_arg("IO", "r#2348")]);
+        let merged = u.union_rows(&row_sleep, &row_write).expect("union_rows");
+        let resolved = u.resolve_row(&merged);
+        let io_count = resolved.labels.iter().filter(|l| l.head == "IO").count();
+        assert_eq!(io_count, 2, "distinct flexible IO metas must remain distinct until constrained: {resolved}");
+        assert_ne!(u.resolve_region("r#2347"), u.resolve_region("r#2348"));
+
+        // 3. Once a real constraint unifies them (e.g. checking against declared `[IO r#2346]`),
+        //    both metas bind to `r#2346` and the saturated `IO r#2346` labels coalesce to one.
+        let declared = EffRow::closed(vec![EffLabel::with_arg("IO", "r#2346")]);
+        let err = u.unify_rows(&declared, &merged).expect_err("missing Cancel r#2346");
+        assert_eq!(u.resolve_region("r#2347"), Interned::from("r#2346"));
+        assert_eq!(u.resolve_region("r#2348"), Interned::from("r#2346"));
+        assert_eq!(err, "effect rows do not match: [IO r#2346] vs [Cancel r#2346, IO r#2346]");
+
+        // 4. Distinct local heap regions `[Mut m#1, Mut m#2]` also remain independent.
+        u.note_flex_region("m#1");
+        u.note_flex_region("m#2");
+        let mut1 = EffRow::closed(vec![EffLabel::with_arg("Mut", "m#1")]);
+        let mut2 = EffRow::closed(vec![EffLabel::with_arg("Mut", "m#2")]);
+        let merged_mut = u.union_rows(&mut1, &mut2).expect("union_rows Mut");
+        let resolved_mut = u.resolve_row(&merged_mut);
+        assert_eq!(resolved_mut.labels.len(), 2, "Mut regions must remain independent: {resolved_mut}");
+        assert_ne!(u.resolve_region("m#1"), u.resolve_region("m#2"));
     }
 }

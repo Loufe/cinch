@@ -1,0 +1,1541 @@
+-- | Zero-allocation (`#[no-alloc]`) DMA-backed QUIC RFC 9000 §2-§4 bidirectional
+-- & unidirectional stream manager (`Net.Quic.Stream`).
+--
+-- Memory & performance contract:
+--   * `QuicStreamTable` is an 8-byte `#[repr(C, value)]` POD handle pointing to
+--     a single page-aligned DMA slab (`engine-dma-alloc`) containing:
+--       - Table header (512B): connection-level flow control (`MAX_DATA`),
+--         stream-count limits (`MAX_STREAMS` bidi/uni), round-robin TX cursor.
+--       - Fixed `max-slots` stream metadata entries (512B stride each):
+--         RFC 9000 §3 send/recv states, flow-control offsets, and three inline
+--         8-segment sorted disjoint range tables (`recv-segs`, `rtx-segs`,
+--         `acked-segs`) for exact out-of-order receive reassembly, lost-range
+--         retransmission, and out-of-order ACK compaction with zero heap allocs.
+--       - Per-slot power-of-two send & receive byte ring buffers (`2 * buf-cap`
+--         bytes per slot) enabling zero-copy in-place offset reassembly.
+--   * Every steady-state operation (`quic-stream-open-local`,
+--     `quic-stream-get-or-open-remote`, `quic-stream-write-raw`,
+--     `quic-stream-read-raw`, `quic-stream-on-recv-frame`,
+--     `quic-stream-on-reset-frame`, `quic-stream-poll-tx`,
+--     `quic-stream-copy-send-raw`, `quic-stream-mark-acked`,
+--     `quic-stream-mark-lost`, `quic-stream-poll-flow-control`) is `#[no-alloc]`.
+
+import data/bool
+import data/core
+import data/machine
+import data/option
+import engine/types
+import net/quic/types
+import prim/atomic
+
+-- RFC 9000 §3 Stream state constants & auto-niched enums
+export send-ready, send-send, send-data-sent
+export send-reset-sent, send-data-recvd, send-reset-recvd, send-closed
+export recv-recv, recv-size-known, recv-data-recvd
+export recv-reset-recvd, recv-data-read, recv-reset-read, recv-closed
+export SendState, SendReady, SendSend, SendDataSent
+export SendResetSent, SendDataRecvd, SendResetRecvd, SendClosed
+export RecvState, RecvRecv, RecvSizeKnown, RecvDataRecvd
+export RecvResetRecvd, RecvDataRead, RecvResetRead, RecvClosed
+export send-state-from-u8, recv-state-from-u8
+
+-- Frame ingress status codes
+export rx-ok, rx-flow-control-err, rx-final-size-err
+export rx-state-err, rx-limit-err, rx-buf-full
+export slot-none
+
+-- Flow control update kinds
+export fc-kind-none, fc-kind-max-data, fc-kind-max-stream-data
+export fc-kind-max-streams-bidi, fc-kind-max-streams-uni, fc-kind-reset
+
+-- POD handles & views
+export Table (..), stream-table-empty, table-is-valid
+export TxChunk (..), stream-tx-chunk-empty, tx-chunk-ok
+export FlowCtrlUpdate (..), flow-ctrl-none
+
+-- Lifecycle & configuration
+export table-new, table-destroy
+export table-set-peer-limits
+export table-on-max-data, table-on-max-stream-data
+export table-on-max-streams
+
+-- Stream lookup, open, write, read, reset (#[no-alloc])
+export stream-find-slot, stream-open-local, stream-get-or-open-remote
+export stream-write-raw, stream-read-raw, stream-reset
+
+-- Frame ingress, TX scheduling, ACK & loss recovery (#[no-alloc])
+export stream-on-recv-frame, stream-on-reset-frame, stream-on-stop-sending
+export stream-poll-tx, stream-copy-send-raw
+export stream-mark-acked, stream-mark-lost
+export stream-poll-flow-control, stream-mark-max-data-dirty
+export stream-mark-stream-fc-dirty, stream-mark-reset-pending
+export stream-has-pending-tx, stream-requeue-unacked-probe
+
+-- Telemetry & accessors (#[no-alloc])
+export stream-active-count, stream-id-at
+export stream-send-state, stream-recv-state
+export stream-send-write-off, stream-send-sent-off, stream-send-acked-off
+export stream-send-max-data, stream-recv-read-off, stream-recv-contig-off
+export stream-recv-max-data, stream-readable-bytes, stream-recv-fin-reached
+export stream-conn-send-data, stream-conn-send-max-data
+export stream-conn-recv-data, stream-conn-recv-max-data
+export stream-rtx-count, stream-recv-seg-count
+
+-- =========================================================================
+-- 0. Constants & internal #[no-alloc] helpers
+-- =========================================================================
+
+#[inline(always)] #[no-alloc] b-true: Bool
+b-true = eq-u32 0 0
+
+#[inline(always)] #[no-alloc] b-false: Bool
+b-false = eq-u32 0 1
+
+#[inline(always)] #[no-alloc] both: Bool -> Bool -> Bool
+both a b = if a then b else b-false
+
+#[inline(always)] #[no-alloc] either: Bool -> Bool -> Bool
+either a b = if a then b-true else b
+
+#[inline(always)] #[no-alloc] u64-unset: U64
+u64-unset = 18446744073709551615
+
+#[inline(always)] #[no-alloc] slot-none: U32
+slot-none = 4294967295
+
+#[inline(always)] #[no-alloc] addr-at: U64 -> U64 -> I64
+addr-at base off = wrapping-u64-to-i64 (wrapping-add-u64 base off)
+
+#[inline(always)] #[no-alloc] min-u64: U64 -> U64 -> U64
+min-u64 a b = if lt-u64 a b then a else b
+
+#[inline(always)] #[no-alloc] max-u64: U64 -> U64 -> U64
+max-u64 a b = if gt-u64 a b then a else b
+
+#[inline(always)] #[no-alloc] is-pow2-u32: U32 -> Bool
+is-pow2-u32 n =
+  if lt-u32 n 1024 then b-false
+  else eq-u32 (bit-and-u32 n (wrapping-sub-u32 n 1)) 0
+
+-- RFC 9000 §3.1 Sending Stream States
+#[inline(always)] #[no-alloc] send-ready: U8
+send-ready = 0
+#[inline(always)] #[no-alloc] send-send: U8
+send-send = 1
+#[inline(always)] #[no-alloc] send-data-sent: U8
+send-data-sent = 2
+#[inline(always)] #[no-alloc] send-reset-sent: U8
+send-reset-sent = 3
+#[inline(always)] #[no-alloc] send-data-recvd: U8
+send-data-recvd = 4
+#[inline(always)] #[no-alloc] send-reset-recvd: U8
+send-reset-recvd = 5
+#[inline(always)] #[no-alloc] send-closed: U8
+send-closed = 6
+
+-- RFC 9000 §3.2 Receiving Stream States
+#[inline(always)] #[no-alloc] recv-recv: U8
+recv-recv = 0
+#[inline(always)] #[no-alloc] recv-size-known: U8
+recv-size-known = 1
+#[inline(always)] #[no-alloc] recv-data-recvd: U8
+recv-data-recvd = 2
+#[inline(always)] #[no-alloc] recv-reset-recvd: U8
+recv-reset-recvd = 3
+#[inline(always)] #[no-alloc] recv-data-read: U8
+recv-data-read = 4
+#[inline(always)] #[no-alloc] recv-reset-read: U8
+recv-reset-read = 5
+#[inline(always)] #[no-alloc] recv-closed: U8
+recv-closed = 6
+
+data SendState
+  | SendReady: SendState
+  | SendSend: SendState
+  | SendDataSent: SendState
+  | SendResetSent: SendState
+  | SendDataRecvd: SendState
+  | SendResetRecvd: SendState
+  | SendClosed: SendState
+
+data RecvState
+  | RecvRecv: RecvState
+  | RecvSizeKnown: RecvState
+  | RecvDataRecvd: RecvState
+  | RecvResetRecvd: RecvState
+  | RecvDataRead: RecvState
+  | RecvResetRead: RecvState
+  | RecvClosed: RecvState
+
+send-state-from-u8: U8 -> SendState
+send-state-from-u8 s =
+  if eq-u8 s 0 then SendReady
+  else if eq-u8 s 1 then SendSend
+  else if eq-u8 s 2 then SendDataSent
+  else if eq-u8 s 3 then SendResetSent
+  else if eq-u8 s 4 then SendDataRecvd
+  else if eq-u8 s 5 then SendResetRecvd
+  else SendClosed
+
+recv-state-from-u8: U8 -> RecvState
+recv-state-from-u8 s =
+  if eq-u8 s 0 then RecvRecv
+  else if eq-u8 s 1 then RecvSizeKnown
+  else if eq-u8 s 2 then RecvDataRecvd
+  else if eq-u8 s 3 then RecvResetRecvd
+  else if eq-u8 s 4 then RecvDataRead
+  else if eq-u8 s 5 then RecvResetRead
+  else RecvClosed
+
+-- Frame ingress status codes
+#[inline(always)] #[no-alloc] rx-ok: U8
+rx-ok = 0
+#[inline(always)] #[no-alloc] rx-flow-control-err: U8
+rx-flow-control-err = 1
+#[inline(always)] #[no-alloc] rx-final-size-err: U8
+rx-final-size-err = 2
+#[inline(always)] #[no-alloc] rx-state-err: U8
+rx-state-err = 3
+#[inline(always)] #[no-alloc] rx-limit-err: U8
+rx-limit-err = 4
+#[inline(always)] #[no-alloc] rx-buf-full: U8
+rx-buf-full = 5
+
+-- Flow control update kinds
+#[inline(always)] #[no-alloc] fc-kind-none: U8
+fc-kind-none = 0
+#[inline(always)] #[no-alloc] fc-kind-max-data: U8
+fc-kind-max-data = 1
+#[inline(always)] #[no-alloc] fc-kind-max-stream-data: U8
+fc-kind-max-stream-data = 2
+#[inline(always)] #[no-alloc] fc-kind-max-streams-bidi: U8
+fc-kind-max-streams-bidi = 3
+#[inline(always)] #[no-alloc] fc-kind-max-streams-uni: U8
+fc-kind-max-streams-uni = 4
+#[inline(always)] #[no-alloc] fc-kind-reset: U8
+fc-kind-reset = 5
+
+-- =========================================================================
+-- 1. POD Types & DMA Slab Layout
+-- =========================================================================
+
+#[repr(C, value)]
+data Table = {
+  base: U64,
+}
+#[inline(always)] #[no-alloc] stream-table-empty: Unit -> Table
+stream-table-empty _ = Table 0
+
+#[inline(always)] #[no-alloc] table-is-valid: Table -> Bool
+table-is-valid t = ne-u64 t.base 0
+
+#[repr(C, value)]
+data TxChunk = {
+  stx-stream-id: U64,
+  stx-offset: U64,
+  stx-slot: U32,
+  stx-len: U32,
+  stx-fin: U8,
+  stx-is-rtx: U8,
+  stx-ok: U8,
+  stx-pad0: U8,
+  stx-pad1: U32,
+}
+#[inline(always)] #[no-alloc] stream-tx-chunk-empty: Unit -> TxChunk
+stream-tx-chunk-empty _ = TxChunk 0 0 slot-none 0 0 0 0 0 0
+
+#[inline(always)] #[no-alloc] tx-chunk-ok: TxChunk -> Bool
+tx-chunk-ok c = ne-u8 c.stx-ok 0
+
+#[repr(C, value)]
+data FlowCtrlUpdate = {
+  qfc-stream-id: U64,
+  qfc-limit: U64,
+  qfc-slot: U32,
+  qfc-kind: U8,
+  qfc-pad0: U8,
+  qfc-pad1: U16,
+}
+#[inline(always)] #[no-alloc] flow-ctrl-none: Unit -> FlowCtrlUpdate
+flow-ctrl-none _ = FlowCtrlUpdate 0 0 slot-none fc-kind-none 0 0
+
+-- Table header offsets (bytes 0..511)
+#[inline(always)] #[no-alloc] t-off-slab: U64
+t-off-slab = 0
+#[inline(always)] #[no-alloc] t-off-max-slots: U64
+t-off-max-slots = 8
+#[inline(always)] #[no-alloc] t-off-buf-cap: U64
+t-off-buf-cap = 12
+#[inline(always)] #[no-alloc] t-off-buf-mask: U64
+t-off-buf-mask = 16
+#[inline(always)] #[no-alloc] t-off-active: U64
+t-off-active = 20
+#[inline(always)] #[no-alloc] t-off-is-server: U64
+t-off-is-server = 24
+#[inline(always)] #[no-alloc] t-off-max-data-dirty: U64
+t-off-max-data-dirty = 25
+#[inline(always)] #[no-alloc] t-off-ms-bidi-dirty: U64
+t-off-ms-bidi-dirty = 26
+#[inline(always)] #[no-alloc] t-off-ms-uni-dirty: U64
+t-off-ms-uni-dirty = 27
+#[inline(always)] #[no-alloc] t-off-rr-cursor: U64
+t-off-rr-cursor = 28
+#[inline(always)] #[no-alloc] t-off-conn-send: U64
+t-off-conn-send = 32
+#[inline(always)] #[no-alloc] t-off-conn-send-max: U64
+t-off-conn-send-max = 40
+#[inline(always)] #[no-alloc] t-off-conn-recv: U64
+t-off-conn-recv = 48
+#[inline(always)] #[no-alloc] t-off-conn-consumed: U64
+t-off-conn-consumed = 56
+#[inline(always)] #[no-alloc] t-off-conn-recv-max: U64
+t-off-conn-recv-max = 64
+#[inline(always)] #[no-alloc] t-off-init-sd-local: U64
+t-off-init-sd-local = 72
+#[inline(always)] #[no-alloc] t-off-init-sd-remote: U64
+t-off-init-sd-remote = 80
+#[inline(always)] #[no-alloc] t-off-init-sd-uni: U64
+t-off-init-sd-uni = 88
+#[inline(always)] #[no-alloc] t-off-next-bidi: U64
+t-off-next-bidi = 96
+#[inline(always)] #[no-alloc] t-off-next-uni: U64
+t-off-next-uni = 104
+#[inline(always)] #[no-alloc] t-off-peer-ms-bidi: U64
+t-off-peer-ms-bidi = 112
+#[inline(always)] #[no-alloc] t-off-peer-ms-uni: U64
+t-off-peer-ms-uni = 120
+#[inline(always)] #[no-alloc] t-off-local-ms-bidi: U64
+t-off-local-ms-bidi = 128
+#[inline(always)] #[no-alloc] t-off-local-ms-uni: U64
+t-off-local-ms-uni = 136
+#[inline(always)] #[no-alloc] t-off-rings-off: U64
+t-off-rings-off = 144
+#[inline(always)] #[no-alloc] t-off-local-sd-win: U64
+t-off-local-sd-win = 152
+#[inline(always)] #[no-alloc] t-off-conn-recv-win: U64
+t-off-conn-recv-win = 160
+#[inline(always)] #[no-alloc] t-off-slots: U64
+t-off-slots = 512
+
+-- Per-stream slot stride = 512 bytes
+#[inline(always)] #[no-alloc] slot-stride: U64
+slot-stride = 512
+
+#[inline(always)] #[no-alloc] s-off-id: U64
+s-off-id = 0
+#[inline(always)] #[no-alloc] s-off-in-use: U64
+s-off-in-use = 8
+#[inline(always)] #[no-alloc] s-off-send-st: U64
+s-off-send-st = 9
+#[inline(always)] #[no-alloc] s-off-recv-st: U64
+s-off-recv-st = 10
+#[inline(always)] #[no-alloc] s-off-is-local: U64
+s-off-is-local = 11
+#[inline(always)] #[no-alloc] s-off-is-uni: U64
+s-off-is-uni = 12
+#[inline(always)] #[no-alloc] s-off-fin-sent: U64
+s-off-fin-sent = 13
+#[inline(always)] #[no-alloc] s-off-has-recv-fin: U64
+s-off-has-recv-fin = 14
+#[inline(always)] #[no-alloc] s-off-reset-pend: U64
+s-off-reset-pend = 15
+#[inline(always)] #[no-alloc] s-off-send-write: U64
+s-off-send-write = 16
+#[inline(always)] #[no-alloc] s-off-send-sent: U64
+s-off-send-sent = 24
+#[inline(always)] #[no-alloc] s-off-send-acked: U64
+s-off-send-acked = 32
+#[inline(always)] #[no-alloc] s-off-send-max: U64
+s-off-send-max = 40
+#[inline(always)] #[no-alloc] s-off-send-fin-off: U64
+s-off-send-fin-off = 48
+#[inline(always)] #[no-alloc] s-off-send-reset-err: U64
+s-off-send-reset-err = 56
+#[inline(always)] #[no-alloc] s-off-fin-acked: U64
+s-off-fin-acked = 64
+#[inline(always)] #[no-alloc] s-off-fin-rtx: U64
+s-off-fin-rtx = 65
+#[inline(always)] #[no-alloc] s-off-fc-dirty: U64
+s-off-fc-dirty = 66
+#[inline(always)] #[no-alloc] s-off-stop-send: U64
+s-off-stop-send = 67
+#[inline(always)] #[no-alloc] s-off-rtx-cnt: U64
+s-off-rtx-cnt = 68
+#[inline(always)] #[no-alloc] s-off-acked-cnt: U64
+s-off-acked-cnt = 72
+#[inline(always)] #[no-alloc] s-off-recv-cnt: U64
+s-off-recv-cnt = 76
+#[inline(always)] #[no-alloc] s-off-recv-read: U64
+s-off-recv-read = 80
+#[inline(always)] #[no-alloc] s-off-recv-contig: U64
+s-off-recv-contig = 88
+#[inline(always)] #[no-alloc] s-off-recv-max-off: U64
+s-off-recv-max-off = 96
+#[inline(always)] #[no-alloc] s-off-recv-fin-off: U64
+s-off-recv-fin-off = 104
+#[inline(always)] #[no-alloc] s-off-recv-max-data: U64
+s-off-recv-max-data = 112
+#[inline(always)] #[no-alloc] s-off-recv-reset-err: U64
+s-off-recv-reset-err = 120
+#[inline(always)] #[no-alloc] s-off-recv-segs: U64
+s-off-recv-segs = 128
+#[inline(always)] #[no-alloc] s-off-rtx-segs: U64
+s-off-rtx-segs = 256
+#[inline(always)] #[no-alloc] s-off-acked-segs: U64
+s-off-acked-segs = 384
+
+#[inline(always)] #[no-alloc] max-segs: U32
+max-segs = 8
+
+#[inline(always)] #[no-alloc] slot-base: U64 -> U32 -> U64
+slot-base base idx = wrapping-add-u64 (wrapping-add-u64 base t-off-slots) (wrapping-shl-u64 (u32-to-u64 idx) 9)
+
+#[inline(always)] #[no-alloc] send-ring-base: U64 -> U32 -> [MVar] U64
+send-ring-base base idx = do
+  roff <- raw-load-u64 (addr-at base t-off-rings-off)
+  bcap-u32 <- raw-load-u32 (addr-at base t-off-buf-cap)
+  let bcap = u32-to-u64 bcap-u32
+  let pair-sz = wrapping-shl-u64 bcap 1
+  wrapping-add-u64 (wrapping-add-u64 base roff) (wrapping-mul-u64 (u32-to-u64 idx) pair-sz)
+
+#[inline(always)] #[no-alloc] recv-ring-base: U64 -> U32 -> [MVar] U64
+recv-ring-base base idx = do
+  bcap-u32 <- raw-load-u32 (addr-at base t-off-buf-cap)
+  let bcap = u32-to-u64 bcap-u32
+  wrapping-add-u64 (send-ring-base base idx) bcap
+
+-- =========================================================================
+-- 2. Lifecycle & Configuration
+-- =========================================================================
+
+-- | Allocate a DMA-backed `QuicStreamTable` for up to `max-slots` concurrent
+-- streams (`1..=64`), each with power-of-two `buf-cap` (`>= 1024`) send and
+-- receive ring buffers. `is-server`: `0` = client, `1` = server.
+table-new: U8 -> U32 -> U32 -> [IO, MVar] Table
+table-new is-server max-slots buf-cap =
+  if eq-u32 max-slots 0 || gt-u32 max-slots 64 then stream-table-empty ()
+  else if not (is-pow2-u32 buf-cap) then stream-table-empty ()
+  else do
+    let slots-bytes = wrapping-shl-u64 (u32-to-u64 max-slots) 9
+    let rings-off = wrapping-add-u64 t-off-slots slots-bytes
+    let rings-bytes = wrapping-mul-u64 (u32-to-u64 max-slots) (wrapping-shl-u64 (u32-to-u64 buf-cap) 1)
+    let raw-bytes = wrapping-add-u64 rings-off rings-bytes
+    let aligned = bit-and-u64 (wrapping-add-u64 raw-bytes 4095) (bit-not-u64 4095)
+    base <- engine-dma-alloc aligned 4096
+    case eq-u64 base 0 of
+      True -> stream-table-empty ()
+      False -> do
+        let init-sd = u32-to-u64 buf-cap
+        let init-cd = wrapping-mul-u64 init-sd (u32-to-u64 max-slots)
+        _ <- raw-store-u64 (addr-at base t-off-slab) aligned
+        _ <- raw-store-u32 (addr-at base t-off-max-slots) max-slots
+        _ <- raw-store-u32 (addr-at base t-off-buf-cap) buf-cap
+        _ <- raw-store-u32 (addr-at base t-off-buf-mask) (wrapping-sub-u32 buf-cap 1)
+        _ <- raw-store-u32 (addr-at base t-off-active) 0
+        _ <- raw-store-u8 (addr-at base t-off-is-server) (if ne-u8 is-server 0 then 1 else 0)
+        _ <- raw-store-u8 (addr-at base t-off-max-data-dirty) 0
+        _ <- raw-store-u8 (addr-at base t-off-ms-bidi-dirty) 0
+        _ <- raw-store-u8 (addr-at base t-off-ms-uni-dirty) 0
+        _ <- raw-store-u32 (addr-at base t-off-rr-cursor) 0
+        _ <- raw-store-u64 (addr-at base t-off-conn-send) 0
+        _ <- raw-store-u64 (addr-at base t-off-conn-send-max) init-cd
+        _ <- raw-store-u64 (addr-at base t-off-conn-recv) 0
+        _ <- raw-store-u64 (addr-at base t-off-conn-consumed) 0
+        _ <- raw-store-u64 (addr-at base t-off-conn-recv-max) init-cd
+        _ <- raw-store-u64 (addr-at base t-off-init-sd-local) init-sd
+        _ <- raw-store-u64 (addr-at base t-off-init-sd-remote) init-sd
+        _ <- raw-store-u64 (addr-at base t-off-init-sd-uni) init-sd
+        _ <- raw-store-u64 (addr-at base t-off-next-bidi) 0
+        _ <- raw-store-u64 (addr-at base t-off-next-uni) 0
+        _ <- raw-store-u64 (addr-at base t-off-peer-ms-bidi) (u32-to-u64 max-slots)
+        _ <- raw-store-u64 (addr-at base t-off-peer-ms-uni) (u32-to-u64 max-slots)
+        _ <- raw-store-u64 (addr-at base t-off-local-ms-bidi) (u32-to-u64 max-slots)
+        _ <- raw-store-u64 (addr-at base t-off-local-ms-uni) (u32-to-u64 max-slots)
+        _ <- raw-store-u64 (addr-at base t-off-rings-off) rings-off
+        _ <- raw-store-u64 (addr-at base t-off-local-sd-win) init-sd
+        _ <- raw-store-u64 (addr-at base t-off-conn-recv-win) init-cd
+        Table base
+
+table-destroy: Table -> [IO, MVar] Unit
+table-destroy tbl =
+  if eq-u64 tbl.base 0 then ()
+  else do
+    sz <- raw-load-u64 (addr-at tbl.base t-off-slab)
+    _ <- engine-dma-free tbl.base sz
+    ()
+
+-- | Apply peer's transport parameter flow-control and stream-count limits.
+#[no-alloc]
+table-set-peer-limits: Table -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> [MVar] Unit
+table-set-peer-limits tbl max-data sd-bidi-local sd-bidi-remote sd-uni max-bidi max-uni =
+  let base = tbl.base in
+  if eq-u64 base 0 then ()
+  else do
+    _ <- raw-store-u64 (addr-at base t-off-conn-send-max) (max-u64 (raw-load-u64 (addr-at base t-off-conn-send-max)) max-data)
+    _ <- raw-store-u64 (addr-at base t-off-init-sd-local) sd-bidi-local
+    _ <- raw-store-u64 (addr-at base t-off-init-sd-remote) sd-bidi-remote
+    _ <- raw-store-u64 (addr-at base t-off-init-sd-uni) sd-uni
+    _ <- raw-store-u64 (addr-at base t-off-peer-ms-bidi) max-bidi
+    _ <- raw-store-u64 (addr-at base t-off-peer-ms-uni) max-uni
+    ()
+
+-- =========================================================================
+-- 3. Ring Buffer Copy & Inline Sorted Disjoint Range Table Helpers (#[no-alloc])
+-- =========================================================================
+
+-- Copy `len` bytes from flat `src-addr` into power-of-two ring `ring-base`
+-- starting at logical byte offset `byte-off`.
+#[no-alloc]
+ring-write-loop: U64 -> U64 -> I64 -> U64 -> U32 -> [MVar] Unit
+ring-write-loop ring-base mask src-addr byte-off rem =
+  if eq-u32 rem 0 then ()
+  else do
+    let pos = bit-and-u64 byte-off mask
+    b <- raw-load-u8 src-addr
+    _ <- raw-store-u8 (addr-at ring-base pos) b
+    ring-write-loop ring-base mask (wrapping-add-i64 src-addr 1) (wrapping-add-u64 byte-off 1) (wrapping-sub-u32 rem 1)
+
+-- Copy `len` bytes from power-of-two ring `ring-base` starting at logical
+-- byte offset `byte-off` into flat `dst-addr`.
+#[no-alloc]
+ring-read-loop: U64 -> U64 -> I64 -> U64 -> U32 -> [MVar] Unit
+ring-read-loop ring-base mask dst-addr byte-off rem =
+  if eq-u32 rem 0 then ()
+  else do
+    let pos = bit-and-u64 byte-off mask
+    b <- raw-load-u8 (addr-at ring-base pos)
+    _ <- raw-store-u8 dst-addr b
+    ring-read-loop ring-base mask (wrapping-add-i64 dst-addr 1) (wrapping-add-u64 byte-off 1) (wrapping-sub-u32 rem 1)
+
+#[inline(always)] #[no-alloc] seg-start: U64 -> U32 -> [MVar] U64
+seg-start arr i = raw-load-u64 (addr-at arr (wrapping-shl-u64 (u32-to-u64 i) 4))
+
+#[inline(always)] #[no-alloc] seg-end: U64 -> U32 -> [MVar] U64
+seg-end arr i = raw-load-u64 (addr-at arr (wrapping-add-u64 (wrapping-shl-u64 (u32-to-u64 i) 4) 8))
+
+#[inline(always)] #[no-alloc] seg-store: U64 -> U32 -> U64 -> U64 -> [MVar] Unit
+seg-store arr i s e = do
+  let off = wrapping-shl-u64 (u32-to-u64 i) 4
+  _ <- raw-store-u64 (addr-at arr off) s
+  raw-store-u64 (addr-at arr (wrapping-add-u64 off 8)) e
+
+-- Shift segments left: `arr[dst..dst+len) = arr[src..src+len)` where `dst < src`.
+#[no-alloc]
+seg-shift-left: U64 -> U32 -> U32 -> U32 -> [MVar] Unit
+seg-shift-left arr dst src count =
+  if ge-u32 src count then ()
+  else do
+    _ <- seg-store arr dst (seg-start arr src) (seg-end arr src)
+    seg-shift-left arr (wrapping-add-u32 dst 1) (wrapping-add-u32 src 1) count
+
+-- Shift segments right by 1 from `idx` up to `count - 1` (backwards from `last`).
+#[no-alloc]
+seg-shift-right1: U64 -> U32 -> U32 -> [MVar] Unit
+seg-shift-right1 arr idx cur =
+  if lt-u32 cur idx then ()
+  else do
+    _ <- seg-store arr (wrapping-add-u32 cur 1) (seg-start arr cur) (seg-end arr cur)
+    case eq-u32 cur 0 of
+      True -> ()
+      False -> seg-shift-right1 arr idx (wrapping-sub-u32 cur 1)
+
+-- Find first index `i` where `seg-end arr i >= new-s` (so `i` may overlap/touch or lie after `[new-s, new-e)`).
+#[no-alloc]
+seg-find-first: U64 -> U32 -> U32 -> U64 -> [MVar] U32
+seg-find-first arr i count new-s =
+  if ge-u32 i count then count
+  else if ge-u64 (seg-end arr i) new-s then i
+  else seg-find-first arr (wrapping-add-u32 i 1) count new-s
+
+-- Find first index `i >= start-i` where `seg-start arr i > new-e` (strictly past merge region).
+#[no-alloc]
+seg-find-after: U64 -> U32 -> U32 -> U64 -> [MVar] U32
+seg-find-after arr i count new-e =
+  if ge-u32 i count then count
+  else if gt-u64 (seg-start arr i) new-e then i
+  else seg-find-after arr (wrapping-add-u32 i 1) count new-e
+
+-- Insert `[new-s, new-e)` into sorted disjoint `arr[0..*cnt-addr)` (max 8 entries),
+-- merging any overlapping or adjacent segments. Returns updated count.
+#[no-alloc]
+seg-insert-merge: U64 -> U64 -> U64 -> U64 -> [MVar] U32
+seg-insert-merge arr cnt-addr new-s new-e = do
+  cnt <- raw-load-u32 (addr-at cnt-addr 0)
+  case ge-u64 new-s new-e of
+    True -> cnt
+    False -> do
+      first <- seg-find-first arr 0 cnt new-s
+      after <- seg-find-after arr first cnt new-e
+      case eq-u32 first after of
+        True ->
+          -- Disjoint insert at `first`
+          case ge-u32 cnt max-segs of
+            True ->
+              -- Table full: keep lowest-offset segments by dropping highest if `first < max-segs`
+              case lt-u32 first max-segs of
+                True -> do
+                  let last = wrapping-sub-u32 max-segs 2
+                  _ <- case le-u32 first last of
+                    True -> seg-shift-right1 arr first last
+                    False -> ()
+                  _ <- seg-store arr first new-s new-e
+                  cnt
+                False -> cnt
+            False -> do
+              _ <- case lt-u32 first cnt of
+                True -> seg-shift-right1 arr first (wrapping-sub-u32 cnt 1)
+                False -> ()
+              _ <- seg-store arr first new-s new-e
+              let ncnt = wrapping-add-u32 cnt 1
+              _ <- raw-store-u32 (addr-at cnt-addr 0) ncnt
+              ncnt
+        False -> do
+          -- Merge `[first .. after)` with `[new-s, new-e)`
+          s-first <- seg-start arr first
+          e-last <- seg-end arr (wrapping-sub-u32 after 1)
+          let ms = min-u64 new-s s-first
+          let me = max-u64 new-e e-last
+          _ <- seg-store arr first ms me
+          let dst = wrapping-add-u32 first 1
+          _ <- case lt-u32 dst after of
+            True -> seg-shift-left arr dst after cnt
+            False -> ()
+          let absorbed = wrapping-sub-u32 after first
+          let ncnt = wrapping-add-u32 (wrapping-sub-u32 cnt absorbed) 1
+          _ <- raw-store-u32 (addr-at cnt-addr 0) ncnt
+          ncnt
+
+-- Pop segment 0 from `arr[0..*cnt-addr)`.
+#[no-alloc]
+seg-pop-front: U64 -> U64 -> [MVar] U32
+seg-pop-front arr cnt-addr = do
+  cnt <- raw-load-u32 (addr-at cnt-addr 0)
+  case eq-u32 cnt 0 of
+    True -> 0
+    False -> do
+      _ <- seg-shift-left arr 0 1 cnt
+      let ncnt = wrapping-sub-u32 cnt 1
+      _ <- raw-store-u32 (addr-at cnt-addr 0) ncnt
+      ncnt
+
+-- Remove `[rem-s, rem-e)` from all segments in `arr[0..*cnt-addr)`.
+#[no-alloc]
+#[diverges]
+seg-remove-loop: U64 -> U64 -> U32 -> U64 -> U64 -> [MVar] Unit
+seg-remove-loop arr cnt-addr i rem-s rem-e = do
+  cnt <- raw-load-u32 (addr-at cnt-addr 0)
+  case ge-u32 i cnt of
+    True -> ()
+    False -> do
+      s <- seg-start arr i
+      e <- seg-end arr i
+      case le-u64 e rem-s of
+        True -> seg-remove-loop arr cnt-addr (wrapping-add-u32 i 1) rem-s rem-e
+        False ->
+          case ge-u64 s rem-e of
+            True -> ()
+            False ->
+              case both (ge-u64 s rem-s) (le-u64 e rem-e) of
+                True -> do
+                  -- Entire segment covered: delete at i
+                  _ <- seg-shift-left arr i (wrapping-add-u32 i 1) cnt
+                  _ <- raw-store-u32 (addr-at cnt-addr 0) (wrapping-sub-u32 cnt 1)
+                  seg-remove-loop arr cnt-addr i rem-s rem-e
+                False ->
+                  case both (lt-u64 s rem-s) (gt-u64 e rem-e) of
+                    True -> do
+                      -- Strictly inside segment: split into [s, rem-s) and [rem-e, e)
+                      _ <- seg-store arr i s rem-s
+                      _ <- case lt-u32 cnt max-segs of
+                        True -> do
+                          let ins = wrapping-add-u32 i 1
+                          _ <- case lt-u32 ins cnt of
+                            True -> seg-shift-right1 arr ins (wrapping-sub-u32 cnt 1)
+                            False -> ()
+                          _ <- seg-store arr ins rem-e e
+                          raw-store-u32 (addr-at cnt-addr 0) (wrapping-add-u32 cnt 1)
+                        False -> ()
+                      ()
+                    False ->
+                      case lt-u64 s rem-s of
+                        True -> do
+                          -- Trim right end to rem-s
+                          _ <- seg-store arr i s rem-s
+                          seg-remove-loop arr cnt-addr (wrapping-add-u32 i 1) rem-s rem-e
+                        False -> do
+                          -- Trim left end to rem-e
+                          _ <- seg-store arr i rem-e e
+                          ()
+
+-- =========================================================================
+-- 4. Stream Lookup & Allocation (#[no-alloc])
+-- =========================================================================
+
+#[no-alloc]
+find-slot-loop: U64 -> U32 -> U32 -> U64 -> [MVar] U32
+find-slot-loop base i max-slots sid-raw =
+  if ge-u32 i max-slots then slot-none
+  else do
+    let sb = slot-base base i
+    used <- raw-load-u8 (addr-at sb s-off-in-use)
+    case both (ne-u8 used 0) (eq-u64 (raw-load-u64 (addr-at sb s-off-id)) sid-raw) of
+      True -> i
+      False -> find-slot-loop base (wrapping-add-u32 i 1) max-slots sid-raw
+
+#[no-alloc]
+find-free-slot-loop: U64 -> U32 -> U32 -> [MVar] U32
+find-free-slot-loop base i max-slots =
+  if ge-u32 i max-slots then slot-none
+  else
+    let sb = slot-base base i in
+    if eq-u8 (raw-load-u8 (addr-at sb s-off-in-use)) 0 then i
+    else find-free-slot-loop base (wrapping-add-u32 i 1) max-slots
+
+#[no-alloc]
+stream-find-slot: Table -> StreamId -> [MVar] U32
+stream-find-slot tbl sid =
+  let base = tbl.base in
+  if eq-u64 base 0 then slot-none
+  else find-slot-loop base 0 (raw-load-u32 (addr-at base t-off-max-slots)) sid.stream-id-raw
+
+#[no-alloc]
+init-stream-slot: U64 -> U32 -> StreamId -> U8 -> U8 -> [MVar] U32
+init-stream-slot base slot sid is-local is-uni = do
+  let sb = slot-base base slot
+  send-max <- case ne-u8 is-uni 0 of
+    True ->
+      case ne-u8 is-local 0 of
+        True -> raw-load-u64 (addr-at base t-off-init-sd-uni)
+        False -> 0
+    False ->
+      case ne-u8 is-local 0 of
+        True -> raw-load-u64 (addr-at base t-off-init-sd-remote)
+        False -> raw-load-u64 (addr-at base t-off-init-sd-local)
+  recv-max <- case both (ne-u8 is-uni 0) (ne-u8 is-local 0) of
+    True -> 0
+    False -> raw-load-u64 (addr-at base t-off-local-sd-win)
+  let init-send-st = if both (ne-u8 is-uni 0) (eq-u8 is-local 0) then send-closed else send-ready
+  let init-recv-st = if both (ne-u8 is-uni 0) (ne-u8 is-local 0) then recv-closed else recv-recv
+  _ <- raw-store-u64 (addr-at sb s-off-id) sid.stream-id-raw
+  _ <- raw-store-u8 (addr-at sb s-off-in-use) 1
+  _ <- raw-store-u8 (addr-at sb s-off-send-st) init-send-st
+  _ <- raw-store-u8 (addr-at sb s-off-recv-st) init-recv-st
+  _ <- raw-store-u8 (addr-at sb s-off-is-local) is-local
+  _ <- raw-store-u8 (addr-at sb s-off-is-uni) is-uni
+  _ <- raw-store-u8 (addr-at sb s-off-fin-sent) 0
+  _ <- raw-store-u8 (addr-at sb s-off-has-recv-fin) 0
+  _ <- raw-store-u8 (addr-at sb s-off-reset-pend) 0
+  _ <- raw-store-u64 (addr-at sb s-off-send-write) 0
+  _ <- raw-store-u64 (addr-at sb s-off-send-sent) 0
+  _ <- raw-store-u64 (addr-at sb s-off-send-acked) 0
+  _ <- raw-store-u64 (addr-at sb s-off-send-max) send-max
+  _ <- raw-store-u64 (addr-at sb s-off-send-fin-off) u64-unset
+  _ <- raw-store-u64 (addr-at sb s-off-send-reset-err) 0
+  _ <- raw-store-u8 (addr-at sb s-off-fin-acked) 0
+  _ <- raw-store-u8 (addr-at sb s-off-fin-rtx) 0
+  _ <- raw-store-u8 (addr-at sb s-off-fc-dirty) 0
+  _ <- raw-store-u8 (addr-at sb s-off-stop-send) 0
+  _ <- raw-store-u32 (addr-at sb s-off-rtx-cnt) 0
+  _ <- raw-store-u32 (addr-at sb s-off-acked-cnt) 0
+  _ <- raw-store-u32 (addr-at sb s-off-recv-cnt) 0
+  _ <- raw-store-u64 (addr-at sb s-off-recv-read) 0
+  _ <- raw-store-u64 (addr-at sb s-off-recv-contig) 0
+  _ <- raw-store-u64 (addr-at sb s-off-recv-max-off) 0
+  _ <- raw-store-u64 (addr-at sb s-off-recv-fin-off) u64-unset
+  _ <- raw-store-u64 (addr-at sb s-off-recv-max-data) recv-max
+  _ <- raw-store-u64 (addr-at sb s-off-recv-reset-err) 0
+  act <- raw-load-u32 (addr-at base t-off-active)
+  _ <- raw-store-u32 (addr-at base t-off-active) (wrapping-add-u32 act 1)
+  slot
+
+-- | Open the next locally-initiated bidirectional (`is-uni = 0`) or
+-- unidirectional (`is-uni = 1`) stream respecting peer's `MAX_STREAMS`.
+-- Returns the stream slot index, or `stream-slot-none` if blocked/full.
+#[no-alloc]
+stream-open-local: Table -> U8 -> [MVar] U32
+stream-open-local tbl is-uni =
+  let base = tbl.base in
+  if eq-u64 base 0 then slot-none
+  else do
+    let uni = ne-u8 is-uni 0
+    let seq-off = if uni then t-off-next-uni else t-off-next-bidi
+    let lim-off = if uni then t-off-peer-ms-uni else t-off-peer-ms-bidi
+    seq <- raw-load-u64 (addr-at base seq-off)
+    lim <- raw-load-u64 (addr-at base lim-off)
+    case ge-u64 seq lim of
+      True -> slot-none
+      False -> do
+        max-slots <- raw-load-u32 (addr-at base t-off-max-slots)
+        slot <- find-free-slot-loop base 0 max-slots
+        case eq-u32 slot slot-none of
+          True -> slot-none
+          False -> do
+            srv-b <- raw-load-u8 (addr-at base t-off-is-server)
+            let is-srv = ne-u8 srv-b 0
+            let sid = stream-id-make seq is-srv uni
+            _ <- raw-store-u64 (addr-at base seq-off) (wrapping-add-u64 seq 1)
+            init-stream-slot base slot sid 1 (if uni then 1 else 0)
+
+-- | Look up an existing stream or open a remote-initiated stream if `sid`
+-- obeys RFC 9000 §2.1 directionality and `local-max-streams`.
+#[no-alloc]
+stream-get-or-open-remote: Table -> StreamId -> [MVar] U32
+stream-get-or-open-remote tbl sid =
+  let base = tbl.base in
+  if eq-u64 base 0 then slot-none
+  else do
+    existing <- stream-find-slot tbl sid
+    case ne-u32 existing slot-none of
+      True -> existing
+      False -> do
+        srv-b <- raw-load-u8 (addr-at base t-off-is-server)
+        let is-srv = ne-u8 srv-b 0
+        let sid-is-srv = stream-id-is-server sid
+        -- Remote stream must be initiated by the peer (not us)
+        let is-remote = if is-srv then (if sid-is-srv then b-false else b-true) else sid-is-srv
+        case is-remote of
+          True -> do
+            let uni = stream-id-is-uni sid
+            let seq = stream-id-seq sid
+            lim <- raw-load-u64 (addr-at base (if uni then t-off-local-ms-uni else t-off-local-ms-bidi))
+            case ge-u64 seq lim of
+              True -> slot-none
+              False -> do
+                max-slots <- raw-load-u32 (addr-at base t-off-max-slots)
+                slot <- find-free-slot-loop base 0 max-slots
+                case eq-u32 slot slot-none of
+                  True -> slot-none
+                  False -> init-stream-slot base slot sid 0 (if uni then 1 else 0)
+          False -> slot-none
+
+-- =========================================================================
+-- 5. Application Write / Read / Reset (#[no-alloc])
+-- =========================================================================
+
+-- | Append up to `len` bytes from `src-addr` into stream `slot`'s send ring
+-- buffer, optionally marking FIN (`fin /= 0`). Returns bytes queued (`0..=len`).
+#[no-alloc]
+stream-write-raw: Table -> U32 -> I64 -> U32 -> U8 -> [MVar] U32
+stream-write-raw tbl slot src-addr len fin =
+  let base = tbl.base in
+  if eq-u64 base 0 then 0
+  else if ge-u32 slot (raw-load-u32 (addr-at base t-off-max-slots)) then 0
+  else do
+    let sb = slot-base base slot
+    case eq-u8 (raw-load-u8 (addr-at sb s-off-in-use)) 0 of
+      True -> 0
+      False -> do
+        st <- raw-load-u8 (addr-at sb s-off-send-st)
+        -- Can only write in Ready or Send states
+        case gt-u8 st send-send of
+          True -> 0
+          False -> do
+            write-off <- raw-load-u64 (addr-at sb s-off-send-write)
+            acked-off <- raw-load-u64 (addr-at sb s-off-send-acked)
+            bcap-u32 <- raw-load-u32 (addr-at base t-off-buf-cap)
+            bmask-u32 <- raw-load-u32 (addr-at base t-off-buf-mask)
+            let bcap = u32-to-u64 bcap-u32
+            let bmask = u32-to-u64 bmask-u32
+            let used = saturating-sub-u64 write-off acked-off
+            let free = saturating-sub-u64 bcap used
+            let take = wrapping-u64-to-u32 (min-u64 (u32-to-u64 len) free)
+            _ <- case gt-u32 take 0 of
+              True -> ring-write-loop (send-ring-base base slot) bmask src-addr write-off take
+              False -> ()
+            let new-write = wrapping-add-u64 write-off (u32-to-u64 take)
+            _ <- raw-store-u64 (addr-at sb s-off-send-write) new-write
+            let all-written = eq-u32 take len
+            _ <- case both (ne-u8 fin 0) all-written of
+              True -> do
+                _0 <- raw-store-u64 (addr-at sb s-off-send-fin-off) new-write
+                raw-store-u8 (addr-at sb s-off-send-st) send-data-sent
+              False ->
+                case eq-u8 st send-ready of
+                  True -> raw-store-u8 (addr-at sb s-off-send-st) send-send
+                  False -> ()
+            take
+
+-- | Read up to `out-cap` contiguous, in-order reassembled bytes from stream
+-- `slot` into `out-addr`. Automatically replenishes `MAX_STREAM_DATA` and
+-- `MAX_DATA` when >= 50% of the receive window has been consumed.
+#[no-alloc]
+stream-read-raw: Table -> U32 -> I64 -> U32 -> [MVar] U32
+stream-read-raw tbl slot out-addr out-cap =
+  let base = tbl.base in
+  if eq-u64 base 0 then 0
+  else if ge-u32 slot (raw-load-u32 (addr-at base t-off-max-slots)) then 0
+  else do
+    let sb = slot-base base slot
+    case eq-u8 (raw-load-u8 (addr-at sb s-off-in-use)) 0 of
+      True -> 0
+      False -> do
+        read-off <- raw-load-u64 (addr-at sb s-off-recv-read)
+        contig <- raw-load-u64 (addr-at sb s-off-recv-contig)
+        let avail = saturating-sub-u64 contig read-off
+        let take = wrapping-u64-to-u32 (min-u64 (u32-to-u64 out-cap) avail)
+        bmask-u32 <- raw-load-u32 (addr-at base t-off-buf-mask)
+        let bmask = u32-to-u64 bmask-u32
+        _ <- case gt-u32 take 0 of
+          True -> ring-read-loop (recv-ring-base base slot) bmask out-addr read-off take
+          False -> ()
+        let new-read = wrapping-add-u64 read-off (u32-to-u64 take)
+        _ <- raw-store-u64 (addr-at sb s-off-recv-read) new-read
+        -- Transition DataRecvd -> DataRead once all bytes up to final size are read
+        rst <- raw-load-u8 (addr-at sb s-off-recv-st)
+        fin-off <- raw-load-u64 (addr-at sb s-off-recv-fin-off)
+        has-rfin <- raw-load-u8 (addr-at sb s-off-has-recv-fin)
+        _ <- case both (eq-u8 rst recv-data-recvd) (both (ne-u8 has-rfin 0) (ge-u64 new-read fin-off)) of
+          True -> raw-store-u8 (addr-at sb s-off-recv-st) recv-data-read
+          False -> ()
+        -- Auto-advance per-stream MAX_STREAM_DATA when >= 50% of window consumed
+        sd-win <- raw-load-u64 (addr-at base t-off-local-sd-win)
+        cur-smax <- raw-load-u64 (addr-at sb s-off-recv-max-data)
+        let new-smax = saturating-add-u64 new-read sd-win
+        let half-sd = wrapping-shr-u64 sd-win 1
+        _ <- case both (eq-u8 has-rfin 0) (ge-u64 (saturating-sub-u64 new-smax cur-smax) half-sd) of
+          True -> do
+            _0 <- raw-store-u64 (addr-at sb s-off-recv-max-data) new-smax
+            raw-store-u8 (addr-at sb s-off-fc-dirty) 1
+          False -> ()
+        -- Auto-advance connection MAX_DATA when >= 50% of connection window consumed
+        prev-cons <- raw-load-u64 (addr-at base t-off-conn-consumed)
+        let consumed = saturating-add-u64 prev-cons (u32-to-u64 take)
+        _ <- raw-store-u64 (addr-at base t-off-conn-consumed) consumed
+        cwin <- raw-load-u64 (addr-at base t-off-conn-recv-win)
+        cur-cmax <- raw-load-u64 (addr-at base t-off-conn-recv-max)
+        let new-cmax = saturating-add-u64 consumed cwin
+        let half-cw = wrapping-shr-u64 cwin 1
+        _ <- case ge-u64 (saturating-sub-u64 new-cmax cur-cmax) half-cw of
+          True -> do
+            _0 <- raw-store-u64 (addr-at base t-off-conn-recv-max) new-cmax
+            raw-store-u8 (addr-at base t-off-max-data-dirty) 1
+          False -> ()
+        take
+
+-- | Initiate RFC 9000 §3.1 local `RESET_STREAM` on `slot` with `app-err`.
+#[no-alloc]
+stream-reset: Table -> U32 -> U64 -> [MVar] Bool
+stream-reset tbl slot app-err =
+  let base = tbl.base in
+  if eq-u64 base 0 then b-false
+  else if ge-u32 slot (raw-load-u32 (addr-at base t-off-max-slots)) then b-false
+  else do
+    let sb = slot-base base slot
+    case eq-u8 (raw-load-u8 (addr-at sb s-off-in-use)) 0 of
+      True -> b-false
+      False -> do
+        st <- raw-load-u8 (addr-at sb s-off-send-st)
+        case ge-u8 st send-reset-sent of
+          True -> b-false
+          False -> do
+            _ <- raw-store-u64 (addr-at sb s-off-send-reset-err) app-err
+            _ <- raw-store-u8 (addr-at sb s-off-send-st) send-reset-sent
+            _ <- raw-store-u8 (addr-at sb s-off-reset-pend) 1
+            _ <- raw-store-u32 (addr-at sb s-off-rtx-cnt) 0
+            b-true
+
+-- =========================================================================
+-- 6. Incoming Frame Handlers (STREAM, RESET_STREAM, STOP_SENDING, Flow Ctrl)
+-- =========================================================================
+
+-- Absorb any leading `recv-segs` overlapping/touching `recv-contig-off`.
+#[no-alloc]
+#[diverges]
+advance-recv-contig: U64 -> [MVar] Unit
+advance-recv-contig sb = do
+  cnt <- raw-load-u32 (addr-at sb s-off-recv-cnt)
+  case eq-u32 cnt 0 of
+    True -> ()
+    False -> do
+      let arr = wrapping-add-u64 sb s-off-recv-segs
+      contig <- raw-load-u64 (addr-at sb s-off-recv-contig)
+      s0 <- seg-start arr 0
+      case le-u64 s0 contig of
+        True -> do
+          e0 <- seg-end arr 0
+          _ <- raw-store-u64 (addr-at sb s-off-recv-contig) (max-u64 contig e0)
+          _ <- seg-pop-front arr (wrapping-add-u64 sb s-off-recv-cnt)
+          advance-recv-contig sb
+        False -> ()
+
+-- | Process an incoming RFC 9000 `STREAM` frame (`sid`, `offset`, `data-addr`,
+-- `data-len`, `is-fin`). Performs flow-control validation, final-size checks,
+-- and exact zero-alloc out-of-order reassembly.
+#[no-alloc]
+stream-on-recv-frame: Table -> StreamId -> U64 -> I64 -> U32 -> U8 -> [MVar] U8
+stream-on-recv-frame tbl sid off data-addr data-len is-fin =
+  let base = tbl.base in
+  if eq-u64 base 0 then rx-state-err
+  else do
+    slot <- stream-get-or-open-remote tbl sid
+    case eq-u32 slot slot-none of
+      True -> rx-limit-err
+      False -> do
+        let sb = slot-base base slot
+        rst <- raw-load-u8 (addr-at sb s-off-recv-st)
+        case eq-u8 rst recv-closed of
+          True -> rx-state-err
+          False -> do
+            let end-off = saturating-add-u64 off (u32-to-u64 data-len)
+            -- RFC 9000 §4.5 final size validation
+            rfin-b <- raw-load-u8 (addr-at sb s-off-has-recv-fin)
+            let had-fin = ne-u8 rfin-b 0
+            prev-fin <- raw-load-u64 (addr-at sb s-off-recv-fin-off)
+            prev-max <- raw-load-u64 (addr-at sb s-off-recv-max-off)
+            case both had-fin (gt-u64 end-off prev-fin) of
+              True -> rx-final-size-err
+              False ->
+                case both (ne-u8 is-fin 0) (both had-fin (ne-u64 end-off prev-fin)) of
+                  True -> rx-final-size-err
+                  False ->
+                    case both (ne-u8 is-fin 0) (lt-u64 end-off prev-max) of
+                      True -> rx-final-size-err
+                      False -> do
+                        -- Stream & connection flow control checks
+                        smax <- raw-load-u64 (addr-at sb s-off-recv-max-data)
+                        case gt-u64 end-off smax of
+                          True -> rx-flow-control-err
+                          False -> do
+                            let new-bytes = if gt-u64 end-off prev-max then wrapping-sub-u64 end-off prev-max else 0
+                            cur-crecv <- raw-load-u64 (addr-at base t-off-conn-recv)
+                            let next-crecv = saturating-add-u64 cur-crecv new-bytes
+                            cmax <- raw-load-u64 (addr-at base t-off-conn-recv-max)
+                            case gt-u64 next-crecv cmax of
+                              True -> rx-flow-control-err
+                              False -> do
+                                -- Check receive ring buffer capacity relative to unread tail
+                                read-off <- raw-load-u64 (addr-at sb s-off-recv-read)
+                                bcap-u32 <- raw-load-u32 (addr-at base t-off-buf-cap)
+                                let bcap = u32-to-u64 bcap-u32
+                                case gt-u64 (saturating-sub-u64 end-off read-off) bcap of
+                                  True -> rx-buf-full
+                                  False -> do
+                                    _ <- case gt-u64 new-bytes 0 of
+                                      True -> do
+                                        _0 <- raw-store-u64 (addr-at sb s-off-recv-max-off) end-off
+                                        raw-store-u64 (addr-at base t-off-conn-recv) next-crecv
+                                      False -> ()
+                                    _ <- case ne-u8 is-fin 0 of
+                                      True -> do
+                                        _0 <- raw-store-u8 (addr-at sb s-off-has-recv-fin) 1
+                                        _1 <- raw-store-u64 (addr-at sb s-off-recv-fin-off) end-off
+                                        case eq-u8 rst recv-recv of
+                                          True -> raw-store-u8 (addr-at sb s-off-recv-st) recv-size-known
+                                          False -> ()
+                                      False -> ()
+                                    -- Copy only bytes at or above `recv-contig-off` into receive ring
+                                    contig <- raw-load-u64 (addr-at sb s-off-recv-contig)
+                                    _ <- case gt-u64 end-off contig of
+                                      True -> do
+                                        let skip = if lt-u64 off contig then wrapping-sub-u64 contig off else 0
+                                        let copy-off = wrapping-add-u64 off skip
+                                        let copy-len = wrapping-u64-to-u32 (wrapping-sub-u64 end-off copy-off)
+                                        let src-p = wrapping-add-i64 data-addr (wrapping-u64-to-i64 skip)
+                                        bmask-u32 <- raw-load-u32 (addr-at base t-off-buf-mask)
+                                        let bmask = u32-to-u64 bmask-u32
+                                        _c <- ring-write-loop (recv-ring-base base slot) bmask src-p copy-off copy-len
+                                        case eq-u64 copy-off contig of
+                                          True -> do
+                                            _a <- raw-store-u64 (addr-at sb s-off-recv-contig) end-off
+                                            advance-recv-contig sb
+                                          False -> do
+                                            _i <- seg-insert-merge (wrapping-add-u64 sb s-off-recv-segs) (wrapping-add-u64 sb s-off-recv-cnt) copy-off end-off
+                                            advance-recv-contig sb
+                                      False -> ()
+                                    -- Transition SizeKnown -> DataRecvd once contig == fin-off
+                                    contig2 <- raw-load-u64 (addr-at sb s-off-recv-contig)
+                                    rfin-b2 <- raw-load-u8 (addr-at sb s-off-has-recv-fin)
+                                    let has-f2 = ne-u8 rfin-b2 0
+                                    fin2 <- raw-load-u64 (addr-at sb s-off-recv-fin-off)
+                                    rst2 <- raw-load-u8 (addr-at sb s-off-recv-st)
+                                    _ <- case both has-f2 (both (eq-u64 contig2 fin2) (le-u8 rst2 recv-size-known)) of
+                                      True -> raw-store-u8 (addr-at sb s-off-recv-st) recv-data-recvd
+                                      False -> ()
+                                    rx-ok
+
+-- | Process incoming `RESET_STREAM` frame (`sid`, `app-err`, `final-size`).
+#[no-alloc]
+stream-on-reset-frame: Table -> StreamId -> U64 -> U64 -> [MVar] U8
+stream-on-reset-frame tbl sid app-err final-size =
+  let base = tbl.base in
+  if eq-u64 base 0 then rx-state-err
+  else do
+    slot <- stream-get-or-open-remote tbl sid
+    case eq-u32 slot slot-none of
+      True -> rx-limit-err
+      False -> do
+        let sb = slot-base base slot
+        prev-max <- raw-load-u64 (addr-at sb s-off-recv-max-off)
+        smax <- raw-load-u64 (addr-at sb s-off-recv-max-data)
+        case lt-u64 final-size prev-max of
+          True -> rx-final-size-err
+          False ->
+            case gt-u64 final-size smax of
+              True -> rx-flow-control-err
+              False -> do
+                rfin-b <- raw-load-u8 (addr-at sb s-off-has-recv-fin)
+                let had-fin = ne-u8 rfin-b 0
+                prev-fin <- raw-load-u64 (addr-at sb s-off-recv-fin-off)
+                case both had-fin (ne-u64 final-size prev-fin) of
+                  True -> rx-final-size-err
+                  False -> do
+                    _ <- raw-store-u64 (addr-at sb s-off-recv-reset-err) app-err
+                    _ <- raw-store-u64 (addr-at sb s-off-recv-fin-off) final-size
+                    _ <- raw-store-u8 (addr-at sb s-off-has-recv-fin) 1
+                    _ <- raw-store-u8 (addr-at sb s-off-recv-st) recv-reset-recvd
+                    rx-ok
+
+-- | Process incoming `STOP_SENDING` frame: trigger `RESET_STREAM` on send side.
+#[no-alloc]
+stream-on-stop-sending: Table -> StreamId -> U64 -> [MVar] Unit
+stream-on-stop-sending tbl sid app-err = do
+  slot <- stream-find-slot tbl sid
+  case eq-u32 slot slot-none of
+    True -> ()
+    False -> do
+      _ <- stream-reset tbl slot app-err
+      ()
+
+-- | Process incoming `MAX_DATA` frame.
+#[no-alloc]
+table-on-max-data: Table -> U64 -> [MVar] Unit
+table-on-max-data tbl new-max =
+  let base = tbl.base in
+  if eq-u64 base 0 then ()
+  else do
+    cur <- raw-load-u64 (addr-at base t-off-conn-send-max)
+    case gt-u64 new-max cur of
+      True -> raw-store-u64 (addr-at base t-off-conn-send-max) new-max
+      False -> ()
+
+-- | Process incoming `MAX_STREAM_DATA` frame.
+#[no-alloc]
+table-on-max-stream-data: Table -> StreamId -> U64 -> [MVar] Unit
+table-on-max-stream-data tbl sid new-max = do
+  slot <- stream-find-slot tbl sid
+  case eq-u32 slot slot-none of
+    True -> ()
+    False -> do
+      let sb = slot-base tbl.base slot
+      cur <- raw-load-u64 (addr-at sb s-off-send-max)
+      case gt-u64 new-max cur of
+        True -> raw-store-u64 (addr-at sb s-off-send-max) new-max
+        False -> ()
+
+-- | Process incoming `MAX_STREAMS` (`is-uni`: `0` = bidi, `1` = uni) frame.
+#[no-alloc]
+table-on-max-streams: Table -> U8 -> U64 -> [MVar] Unit
+table-on-max-streams tbl is-uni new-max =
+  let base = tbl.base in
+  if eq-u64 base 0 then ()
+  else do
+    let off = if ne-u8 is-uni 0 then t-off-peer-ms-uni else t-off-peer-ms-bidi
+    cur <- raw-load-u64 (addr-at base off)
+    case gt-u64 new-max cur of
+      True -> raw-store-u64 (addr-at base off) new-max
+      False -> ()
+
+-- =========================================================================
+-- 7. Round-Robin Stream TX Scheduler, Retransmission & ACK Compaction (#[no-alloc])
+-- =========================================================================
+
+-- Try to pull one TX chunk (prioritizing `rtx-segs` over fresh data) from `slot`.
+#[no-alloc]
+try-poll-slot-tx: U64 -> U32 -> U32 -> [MVar] TxChunk
+try-poll-slot-tx base slot max-len =
+  let sb = slot-base base slot in
+  if eq-u8 (raw-load-u8 (addr-at sb s-off-in-use)) 0 then stream-tx-chunk-empty ()
+  else do
+    st <- raw-load-u8 (addr-at sb s-off-send-st)
+    case ge-u8 st send-reset-sent of
+      True -> stream-tx-chunk-empty ()
+      False -> do
+        sid-raw <- raw-load-u64 (addr-at sb s-off-id)
+        fin-off <- raw-load-u64 (addr-at sb s-off-send-fin-off)
+        let has-fin = eq-u8 st send-data-sent
+        -- 1. Retransmission ranges take strict priority (already counted in flow control)
+        rtx-cnt <- raw-load-u32 (addr-at sb s-off-rtx-cnt)
+        case gt-u32 rtx-cnt 0 of
+          True -> do
+            let arr = wrapping-add-u64 sb s-off-rtx-segs
+            s0 <- seg-start arr 0
+            e0 <- seg-end arr 0
+            let seg-len = saturating-sub-u64 e0 s0
+            let take = wrapping-u64-to-u32 (min-u64 seg-len (u32-to-u64 max-len))
+            let next-s = wrapping-add-u64 s0 (u32-to-u64 take)
+            _ <- case ge-u64 next-s e0 of
+              True -> do
+                _p <- seg-pop-front arr (wrapping-add-u64 sb s-off-rtx-cnt)
+                ()
+              False -> seg-store arr 0 next-s e0
+            is-fin <- case both has-fin (eq-u64 next-s fin-off) of
+              True -> do
+                _f <- raw-store-u8 (addr-at sb s-off-fin-rtx) 0
+                (1: U8)
+              False -> 0
+            TxChunk sid-raw s0 slot take is-fin 1 1 0 0
+          False -> do
+            fin-rtx <- raw-load-u8 (addr-at sb s-off-fin-rtx)
+            case ne-u8 fin-rtx 0 of
+              True -> do
+                _f <- raw-store-u8 (addr-at sb s-off-fin-rtx) 0
+                TxChunk sid-raw fin-off slot 0 1 1 1 0 0
+              False -> do
+                -- 2. Fresh unsent stream data bounded by stream MAX_STREAM_DATA & connection MAX_DATA
+                sent-off <- raw-load-u64 (addr-at sb s-off-send-sent)
+                write-off <- raw-load-u64 (addr-at sb s-off-send-write)
+                smax <- raw-load-u64 (addr-at sb s-off-send-max)
+                conn-sent <- raw-load-u64 (addr-at base t-off-conn-send)
+                conn-max <- raw-load-u64 (addr-at base t-off-conn-send-max)
+                let avail-data = saturating-sub-u64 write-off sent-off
+                let avail-sfc = saturating-sub-u64 smax sent-off
+                let avail-cfc = saturating-sub-u64 conn-max conn-sent
+                let budget = min-u64 avail-data (min-u64 avail-sfc avail-cfc)
+                let take = wrapping-u64-to-u32 (min-u64 budget (u32-to-u64 max-len))
+                let new-sent = wrapping-add-u64 sent-off (u32-to-u64 take)
+                fin-sent-b <- raw-load-u8 (addr-at sb s-off-fin-sent)
+                let send-fin-now = both has-fin (both (eq-u8 fin-sent-b 0) (eq-u64 new-sent fin-off))
+                case either (gt-u32 take 0) send-fin-now of
+                  True -> do
+                    _0 <- raw-store-u64 (addr-at sb s-off-send-sent) new-sent
+                    _1 <- raw-store-u64 (addr-at base t-off-conn-send) (saturating-add-u64 conn-sent (u32-to-u64 take))
+                    _2 <- case send-fin-now of
+                      True -> raw-store-u8 (addr-at sb s-off-fin-sent) 1
+                      False -> ()
+                    TxChunk sid-raw sent-off slot take (if send-fin-now then 1 else 0) 0 1 0 0
+                  False -> stream-tx-chunk-empty ()
+
+#[no-alloc]
+poll-tx-rr-loop: U64 -> U32 -> U32 -> U32 -> U32 -> [MVar] TxChunk
+poll-tx-rr-loop base start tried max-slots max-len =
+  if ge-u32 tried max-slots then stream-tx-chunk-empty ()
+  else do
+    let raw-s = wrapping-add-u32 start tried
+    let slot = if ge-u32 raw-s max-slots then wrapping-sub-u32 raw-s max-slots else raw-s
+    chunk <- try-poll-slot-tx base slot max-len
+    case ne-u8 chunk.stx-ok 0 of
+      True -> do
+        let nxt0 = wrapping-add-u32 slot 1
+        let nxt = if ge-u32 nxt0 max-slots then 0 else nxt0
+        _ <- raw-store-u32 (addr-at base t-off-rr-cursor) nxt
+        chunk
+      False -> poll-tx-rr-loop base start (wrapping-add-u32 tried 1) max-slots max-len
+
+-- | Round-robin schedule the next `STREAM` chunk (up to `max-len` bytes)
+-- ready for transmission or retransmission across all active streams.
+#[no-alloc]
+stream-poll-tx: Table -> U32 -> [MVar] TxChunk
+stream-poll-tx tbl max-len =
+  let base = tbl.base in
+  if eq-u64 base 0 then stream-tx-chunk-empty ()
+  else do
+    max-slots <- raw-load-u32 (addr-at base t-off-max-slots)
+    cursor0 <- raw-load-u32 (addr-at base t-off-rr-cursor)
+    let cursor = if ge-u32 cursor0 max-slots then 0 else cursor0
+    poll-tx-rr-loop base cursor 0 max-slots max-len
+
+-- | Copy `len` bytes from stream `slot`'s send ring at logical `offset` into `dst-addr`.
+#[no-alloc]
+stream-copy-send-raw: Table -> U32 -> U64 -> I64 -> U32 -> [MVar] Unit
+stream-copy-send-raw tbl slot offset dst-addr len =
+  let base = tbl.base in
+  if either (eq-u64 base 0) (eq-u32 len 0) then ()
+  else do
+    bmask-u32 <- raw-load-u32 (addr-at base t-off-buf-mask)
+    let bmask = u32-to-u64 bmask-u32
+    ring-read-loop (send-ring-base base slot) bmask dst-addr offset len
+
+-- Absorb leading `acked-segs` touching `send-acked-off`.
+#[no-alloc]
+#[diverges]
+advance-send-acked: U64 -> [MVar] Unit
+advance-send-acked sb = do
+  cnt <- raw-load-u32 (addr-at sb s-off-acked-cnt)
+  case eq-u32 cnt 0 of
+    True -> ()
+    False -> do
+      let arr = wrapping-add-u64 sb s-off-acked-segs
+      acked <- raw-load-u64 (addr-at sb s-off-send-acked)
+      s0 <- seg-start arr 0
+      case le-u64 s0 acked of
+        True -> do
+          e0 <- seg-end arr 0
+          _ <- raw-store-u64 (addr-at sb s-off-send-acked) (max-u64 acked e0)
+          _ <- seg-pop-front arr (wrapping-add-u64 sb s-off-acked-cnt)
+          advance-send-acked sb
+        False -> ()
+
+-- | Mark range `[offset, offset + len)` (and optional `fin`) on `slot` as
+-- acknowledged. Removes it from `rtx-segs`, advances `send-acked-off` across
+-- contiguous acked prefixes, and transitions `DataSent -> DataRecvd`.
+#[no-alloc]
+stream-mark-acked: Table -> U32 -> U64 -> U32 -> U8 -> [MVar] Unit
+stream-mark-acked tbl slot offset len fin =
+  let base = tbl.base in
+  if eq-u64 base 0 then ()
+  else if ge-u32 slot (raw-load-u32 (addr-at base t-off-max-slots)) then ()
+  else do
+    let sb = slot-base base slot
+    let end-off = wrapping-add-u64 offset (u32-to-u64 len)
+    _ <- case gt-u32 len 0 of
+      True -> do
+        _r <- seg-remove-loop (wrapping-add-u64 sb s-off-rtx-segs) (wrapping-add-u64 sb s-off-rtx-cnt) 0 offset end-off
+        acked <- raw-load-u64 (addr-at sb s-off-send-acked)
+        case gt-u64 end-off acked of
+          True -> do
+            let s = max-u64 offset acked
+            _i <- seg-insert-merge (wrapping-add-u64 sb s-off-acked-segs) (wrapping-add-u64 sb s-off-acked-cnt) s end-off
+            advance-send-acked sb
+          False -> ()
+      False -> ()
+    _ <- case ne-u8 fin 0 of
+      True -> do
+        _0 <- raw-store-u8 (addr-at sb s-off-fin-acked) 1
+        raw-store-u8 (addr-at sb s-off-fin-rtx) 0
+      False -> ()
+    -- Transition DataSent -> DataRecvd once all bytes up to fin-off and FIN are acked
+    st <- raw-load-u8 (addr-at sb s-off-send-st)
+    fin-acked-b <- raw-load-u8 (addr-at sb s-off-fin-acked)
+    let fin-acked = ne-u8 fin-acked-b 0
+    fin-off <- raw-load-u64 (addr-at sb s-off-send-fin-off)
+    acked2 <- raw-load-u64 (addr-at sb s-off-send-acked)
+    case both (eq-u8 st send-data-sent) (both fin-acked (ge-u64 acked2 fin-off)) of
+      True -> raw-store-u8 (addr-at sb s-off-send-st) send-data-recvd
+      False -> ()
+
+-- | Queue lost `STREAM` range `[offset, offset + len)` (and optional `fin`)
+-- on `slot` for immediate retransmission.
+#[no-alloc]
+stream-mark-lost: Table -> U32 -> U64 -> U32 -> U8 -> [MVar] Unit
+stream-mark-lost tbl slot offset len fin =
+  let base = tbl.base in
+  if eq-u64 base 0 then ()
+  else if ge-u32 slot (raw-load-u32 (addr-at base t-off-max-slots)) then ()
+  else do
+    let sb = slot-base base slot
+    st <- raw-load-u8 (addr-at sb s-off-send-st)
+    case ge-u8 st send-reset-sent of
+      True -> ()
+      False -> do
+        acked <- raw-load-u64 (addr-at sb s-off-send-acked)
+        let end-off = wrapping-add-u64 offset (u32-to-u64 len)
+        _ <- case gt-u64 end-off acked of
+          True -> do
+            let s = max-u64 offset acked
+            _i <- seg-insert-merge (wrapping-add-u64 sb s-off-rtx-segs) (wrapping-add-u64 sb s-off-rtx-cnt) s end-off
+            ()
+          False -> ()
+        fin-acked-b <- raw-load-u8 (addr-at sb s-off-fin-acked)
+        case both (ne-u8 fin 0) (eq-u8 fin-acked-b 0) of
+          True -> raw-store-u8 (addr-at sb s-off-fin-rtx) 1
+          False -> ()
+
+-- | Re-queue the oldest unacknowledged range on any active stream for a PTO probe
+-- when `rtx-segs` is empty, preventing tail-loss stalls.
+#[no-alloc]
+requeue-probe-loop: U64 -> U32 -> U32 -> [MVar] U8
+requeue-probe-loop base i max-slots =
+  if ge-u32 i max-slots then 0
+  else do
+    let sb = slot-base base i
+    case eq-u8 (raw-load-u8 (addr-at sb s-off-in-use)) 0 of
+      True -> requeue-probe-loop base (wrapping-add-u32 i 1) max-slots
+      False -> do
+        st <- raw-load-u8 (addr-at sb s-off-send-st)
+        case ge-u8 st send-reset-sent of
+          True -> requeue-probe-loop base (wrapping-add-u32 i 1) max-slots
+          False -> do
+            acked <- raw-load-u64 (addr-at sb s-off-send-acked)
+            sent <- raw-load-u64 (addr-at sb s-off-send-sent)
+            fin-sent-b <- raw-load-u8 (addr-at sb s-off-fin-sent)
+            fin-acked-b <- raw-load-u8 (addr-at sb s-off-fin-acked)
+            let need-fin = both (eq-u8 st send-data-sent) (both (ne-u8 fin-sent-b 0) (eq-u8 fin-acked-b 0))
+            case gt-u64 sent acked of
+              True -> do
+                let probe-end = min-u64 sent (wrapping-add-u64 acked 1024)
+                _0 <- seg-insert-merge (wrapping-add-u64 sb s-off-rtx-segs) (wrapping-add-u64 sb s-off-rtx-cnt) acked probe-end
+                _1 <- case need-fin of
+                  True -> raw-store-u8 (addr-at sb s-off-fin-rtx) 1
+                  False -> ()
+                1
+              False ->
+                case need-fin of
+                  True -> do
+                    _ <- raw-store-u8 (addr-at sb s-off-fin-rtx) 1
+                    1
+                  False -> requeue-probe-loop base (wrapping-add-u32 i 1) max-slots
+
+#[inline(always)]
+#[no-alloc]
+stream-requeue-unacked-probe: Table -> [MVar] U8
+stream-requeue-unacked-probe tbl =
+  let base = tbl.base in
+  if eq-u64 base 0 then 0
+  else requeue-probe-loop base 0 (raw-load-u32 (addr-at base t-off-max-slots))
+
+-- =========================================================================
+-- 8. Flow-Control & Control-Frame Polling (#[no-alloc])
+-- =========================================================================
+
+#[no-alloc]
+poll-slot-fc-loop: U64 -> U32 -> U32 -> [MVar] FlowCtrlUpdate
+poll-slot-fc-loop base i max-slots =
+  if ge-u32 i max-slots then flow-ctrl-none ()
+  else
+    let sb = slot-base base i in
+    if eq-u8 (raw-load-u8 (addr-at sb s-off-in-use)) 0 then
+      poll-slot-fc-loop base (wrapping-add-u32 i 1) max-slots
+    else if ne-u8 (raw-load-u8 (addr-at sb s-off-reset-pend)) 0 then do
+      _ <- raw-store-u8 (addr-at sb s-off-reset-pend) 0
+      FlowCtrlUpdate (raw-load-u64 (addr-at sb s-off-id)) (raw-load-u64 (addr-at sb s-off-send-reset-err)) i fc-kind-reset 0 0
+    else if ne-u8 (raw-load-u8 (addr-at sb s-off-fc-dirty)) 0 then do
+      _ <- raw-store-u8 (addr-at sb s-off-fc-dirty) 0
+      FlowCtrlUpdate (raw-load-u64 (addr-at sb s-off-id)) (raw-load-u64 (addr-at sb s-off-recv-max-data)) i fc-kind-max-stream-data 0 0
+    else poll-slot-fc-loop base (wrapping-add-u32 i 1) max-slots
+
+-- | Poll the next pending `MAX_DATA`, `MAX_STREAM_DATA`, `MAX_STREAMS`, or
+-- `RESET_STREAM` control update to emit.
+#[no-alloc]
+stream-poll-flow-control: Table -> [MVar] FlowCtrlUpdate
+stream-poll-flow-control tbl =
+  let base = tbl.base in
+  if eq-u64 base 0 then flow-ctrl-none ()
+  else if ne-u8 (raw-load-u8 (addr-at base t-off-max-data-dirty)) 0 then do
+    _ <- raw-store-u8 (addr-at base t-off-max-data-dirty) 0
+    FlowCtrlUpdate 0 (raw-load-u64 (addr-at base t-off-conn-recv-max)) slot-none fc-kind-max-data 0 0
+  else if ne-u8 (raw-load-u8 (addr-at base t-off-ms-bidi-dirty)) 0 then do
+    _ <- raw-store-u8 (addr-at base t-off-ms-bidi-dirty) 0
+    FlowCtrlUpdate 0 (raw-load-u64 (addr-at base t-off-local-ms-bidi)) slot-none fc-kind-max-streams-bidi 0 0
+  else if ne-u8 (raw-load-u8 (addr-at base t-off-ms-uni-dirty)) 0 then do
+    _ <- raw-store-u8 (addr-at base t-off-ms-uni-dirty) 0
+    FlowCtrlUpdate 0 (raw-load-u64 (addr-at base t-off-local-ms-uni)) slot-none fc-kind-max-streams-uni 0 0
+  else poll-slot-fc-loop base 0 (raw-load-u32 (addr-at base t-off-max-slots))
+
+#[no-alloc]
+stream-mark-max-data-dirty: Table -> [MVar] Unit
+stream-mark-max-data-dirty tbl =
+  if eq-u64 tbl.base 0 then ()
+  else raw-store-u8 (addr-at tbl.base t-off-max-data-dirty) 1
+
+#[no-alloc]
+stream-mark-stream-fc-dirty: Table -> U32 -> [MVar] Unit
+stream-mark-stream-fc-dirty tbl slot =
+  let base = tbl.base in
+  if either (eq-u64 base 0) (ge-u32 slot (raw-load-u32 (addr-at base t-off-max-slots))) then ()
+  else raw-store-u8 (addr-at (slot-base base slot) s-off-fc-dirty) 1
+
+#[no-alloc]
+stream-mark-reset-pending: Table -> U32 -> [MVar] Unit
+stream-mark-reset-pending tbl slot =
+  let base = tbl.base in
+  if either (eq-u64 base 0) (ge-u32 slot (raw-load-u32 (addr-at base t-off-max-slots))) then ()
+  else raw-store-u8 (addr-at (slot-base base slot) s-off-reset-pend) 1
+
+#[no-alloc]
+has-pending-tx-loop: U64 -> U32 -> U32 -> [MVar] U8
+has-pending-tx-loop base i max-slots =
+  if ge-u32 i max-slots then 0
+  else
+    let sb = slot-base base i in
+    if eq-u8 (raw-load-u8 (addr-at sb s-off-in-use)) 0 then
+      has-pending-tx-loop base (wrapping-add-u32 i 1) max-slots
+    else if either (ne-u8 (raw-load-u8 (addr-at sb s-off-reset-pend)) 0) (ne-u8 (raw-load-u8 (addr-at sb s-off-fc-dirty)) 0) then 1
+    else do
+      st <- raw-load-u8 (addr-at sb s-off-send-st)
+      case ge-u8 st send-reset-sent of
+        True -> has-pending-tx-loop base (wrapping-add-u32 i 1) max-slots
+        False ->
+          case either (gt-u32 (raw-load-u32 (addr-at sb s-off-rtx-cnt)) 0) (ne-u8 (raw-load-u8 (addr-at sb s-off-fin-rtx)) 0) of
+            True -> 1
+            False -> do
+              sent-off <- raw-load-u64 (addr-at sb s-off-send-sent)
+              write-off <- raw-load-u64 (addr-at sb s-off-send-write)
+              smax <- raw-load-u64 (addr-at sb s-off-send-max)
+              conn-sent <- raw-load-u64 (addr-at base t-off-conn-send)
+              conn-max <- raw-load-u64 (addr-at base t-off-conn-send-max)
+              let can-fresh = both (gt-u64 write-off sent-off) (both (gt-u64 smax sent-off) (gt-u64 conn-max conn-sent))
+              fin-off <- raw-load-u64 (addr-at sb s-off-send-fin-off)
+              fin-sent-b <- raw-load-u8 (addr-at sb s-off-fin-sent)
+              let can-fin = both (eq-u8 st send-data-sent) (both (eq-u8 fin-sent-b 0) (eq-u64 sent-off fin-off))
+              case either can-fresh can-fin of
+                True -> 1
+                False -> has-pending-tx-loop base (wrapping-add-u32 i 1) max-slots
+
+#[inline(always)]
+#[no-alloc]
+stream-has-pending-tx: Table -> [MVar] U8
+stream-has-pending-tx tbl =
+  let base = tbl.base in
+  if eq-u64 base 0 then 0
+  else if either (ne-u8 (raw-load-u8 (addr-at base t-off-max-data-dirty)) 0)
+    (either (ne-u8 (raw-load-u8 (addr-at base t-off-ms-bidi-dirty)) 0) (ne-u8 (raw-load-u8 (addr-at base t-off-ms-uni-dirty)) 0)) then 1
+  else has-pending-tx-loop base 0 (raw-load-u32 (addr-at base t-off-max-slots))
+
+-- =========================================================================
+-- 9. Accessors & Telemetry (#[no-alloc])
+-- =========================================================================
+
+#[inline(always)] #[no-alloc] stream-active-count: Table -> [MVar] U32
+stream-active-count tbl = raw-load-u32 (addr-at tbl.base t-off-active)
+
+#[inline(always)] #[no-alloc] stream-id-at: Table -> U32 -> [MVar] StreamId
+stream-id-at tbl slot = StreamId (raw-load-u64 (addr-at (slot-base tbl.base slot) s-off-id))
+
+#[inline(always)] #[no-alloc] stream-send-state: Table -> U32 -> [MVar] U8
+stream-send-state tbl slot = raw-load-u8 (addr-at (slot-base tbl.base slot) s-off-send-st)
+
+#[inline(always)] #[no-alloc] stream-recv-state: Table -> U32 -> [MVar] U8
+stream-recv-state tbl slot = raw-load-u8 (addr-at (slot-base tbl.base slot) s-off-recv-st)
+
+#[inline(always)] #[no-alloc] stream-send-write-off: Table -> U32 -> [MVar] U64
+stream-send-write-off tbl slot = raw-load-u64 (addr-at (slot-base tbl.base slot) s-off-send-write)
+
+#[inline(always)] #[no-alloc] stream-send-sent-off: Table -> U32 -> [MVar] U64
+stream-send-sent-off tbl slot = raw-load-u64 (addr-at (slot-base tbl.base slot) s-off-send-sent)
+
+#[inline(always)] #[no-alloc] stream-send-acked-off: Table -> U32 -> [MVar] U64
+stream-send-acked-off tbl slot = raw-load-u64 (addr-at (slot-base tbl.base slot) s-off-send-acked)
+
+#[inline(always)] #[no-alloc] stream-send-max-data: Table -> U32 -> [MVar] U64
+stream-send-max-data tbl slot = raw-load-u64 (addr-at (slot-base tbl.base slot) s-off-send-max)
+
+#[inline(always)] #[no-alloc] stream-recv-read-off: Table -> U32 -> [MVar] U64
+stream-recv-read-off tbl slot = raw-load-u64 (addr-at (slot-base tbl.base slot) s-off-recv-read)
+
+#[inline(always)] #[no-alloc] stream-recv-contig-off: Table -> U32 -> [MVar] U64
+stream-recv-contig-off tbl slot = raw-load-u64 (addr-at (slot-base tbl.base slot) s-off-recv-contig)
+
+#[inline(always)] #[no-alloc] stream-recv-max-data: Table -> U32 -> [MVar] U64
+stream-recv-max-data tbl slot = raw-load-u64 (addr-at (slot-base tbl.base slot) s-off-recv-max-data)
+
+#[inline(always)] #[no-alloc] stream-readable-bytes: Table -> U32 -> [MVar] U64
+stream-readable-bytes tbl slot =
+  let sb = slot-base tbl.base slot in
+  saturating-sub-u64 (raw-load-u64 (addr-at sb s-off-recv-contig)) (raw-load-u64 (addr-at sb s-off-recv-read))
+
+#[inline(always)] #[no-alloc] stream-recv-fin-reached: Table -> U32 -> [MVar] Bool
+stream-recv-fin-reached tbl slot = do
+  let sb = slot-base tbl.base slot
+  rfin-b <- raw-load-u8 (addr-at sb s-off-has-recv-fin)
+  let has-fin = ne-u8 rfin-b 0
+  fin-off <- raw-load-u64 (addr-at sb s-off-recv-fin-off)
+  read-off <- raw-load-u64 (addr-at sb s-off-recv-read)
+  both has-fin (ge-u64 read-off fin-off)
+
+#[inline(always)] #[no-alloc] stream-conn-send-data: Table -> [MVar] U64
+stream-conn-send-data tbl = raw-load-u64 (addr-at tbl.base t-off-conn-send)
+
+#[inline(always)] #[no-alloc] stream-conn-send-max-data: Table -> [MVar] U64
+stream-conn-send-max-data tbl = raw-load-u64 (addr-at tbl.base t-off-conn-send-max)
+
+#[inline(always)] #[no-alloc] stream-conn-recv-data: Table -> [MVar] U64
+stream-conn-recv-data tbl = raw-load-u64 (addr-at tbl.base t-off-conn-recv)
+
+#[inline(always)] #[no-alloc] stream-conn-recv-max-data: Table -> [MVar] U64
+stream-conn-recv-max-data tbl = raw-load-u64 (addr-at tbl.base t-off-conn-recv-max)
+
+#[inline(always)] #[no-alloc] stream-rtx-count: Table -> U32 -> [MVar] U32
+stream-rtx-count tbl slot = raw-load-u32 (addr-at (slot-base tbl.base slot) s-off-rtx-cnt)
+
+#[inline(always)] #[no-alloc] stream-recv-seg-count: Table -> U32 -> [MVar] U32
+stream-recv-seg-count tbl slot = raw-load-u32 (addr-at (slot-base tbl.base slot) s-off-recv-cnt)

@@ -1,0 +1,331 @@
+-- | cinch/library/plugin: codemod plugin registry and meta evaluator host.
+--
+-- Plugins are ordinary Cinch modules declaring a `meta` function with type
+-- `CodemodNode -> List CodemodEdit`. Registration lives in package manifests:
+--
+--   [[codemod_plugins]]
+--   module = "tools/rename-legacy"
+--   entry = "rename-legacy"
+--   allow = ["rename", "replace"]
+--
+-- The host parses and checks the plugin with the compiler library, evaluates
+-- the entry over each AST node through `cinch/meta/eval`, and converts the
+-- returned `CodemodEdit` values into exactprint edits. Missing capabilities
+-- reject the run before any write.
+
+import algebra/semigroup ((<>))
+import cinch/ast (DMeta, Decl, EApp, EVar, MetaFnEq, MetaFnSig, Module, Program, module-decls)
+import cinch/exactprint/format (format-replacement)
+import cinch/exactprint/types (DeleteSpan, ExactEdit, InsertAt, NodeEntry, ReplaceSpan)
+import cinch/library/syntax (parse-module, tokens-of-module)
+import cinch/library/types
+import cinch/library/workspace (workspace-module-for-name)
+import cinch/meta/eval (MetaEvalState, build-fn-env, eval-meta-expr)
+import cinch/meta/types (
+  MVCon, MVDeclAst, MVExprAst, MVList, MVNat, MVRecord, MVSpan, MVString, MVTypeDeclAst, MVTypeExpr,
+  MVValueDeclAst, MetaSiteCtx, MetaTableStore, MetaVal, empty-table-store
+)
+import data/bool (not)
+import data/list (Cons, List, Nil, elem, map, reverse)
+import data/machine (checked-u64-to-i64, gt-u64)
+import data/nat (from-i64)
+import data/option (None, Option, Some)
+import data/result (Err, Ok, Result)
+import data/string (concat, from-bytes, length, slice)
+import text/lex (span-col, span-end, span-start)
+import text/lex as lex
+import text/lex/token (Span)
+import text/scan (string-contains, string-split-on, string-starts-with, string-strip)
+
+export registered-plugins, find-registered-plugin, resolve-selected-plugin, all-selected-plugins
+export run-plugin-module, run-plugins-module, run-plugin-module-with-store,
+  run-plugins-module-with-store, has-meta-entry
+
+-- ---------------------------------------------------------------- manifests
+
+data ManifestState = {
+  ms-active: Bool,
+  ms-module: String,
+  ms-entry: String,
+  ms-allow: List String,
+}
+
+quoted-parts: List String -> Bool -> List String -> List String
+quoted-parts pieces inside acc = case pieces of
+  [] -> reverse acc
+  piece : rest ->
+    if inside then quoted-parts rest False (piece : acc)
+    else quoted-parts rest True acc
+
+extract-quoted: String -> List String
+extract-quoted line = quoted-parts (string-split-on "\"" line) False []
+
+parse-manifest-lines: List String -> ManifestState -> List RegisteredPlugin -> List RegisteredPlugin
+parse-manifest-lines lines st acc = case lines of
+  [] -> flush-plugin st acc
+  raw : rest ->
+    let line = string-strip raw
+    in if line == "" || string-starts-with "#" line then parse-manifest-lines rest st acc
+    else if line == "[[codemod_plugins]]" then
+      let flushed = flush-plugin st acc
+      in parse-manifest-lines rest (ManifestState True "" "" []) flushed
+    else if st.ms-active then
+      if string-starts-with "module" line && string-contains "=" line then
+        let next = case extract-quoted line of m : _ -> ManifestState True m st.ms-entry st.ms-allow; [] -> st
+        in parse-manifest-lines rest next acc
+      else if string-starts-with "entry" line && string-contains "=" line then
+        let next = case extract-quoted line of e : _ -> ManifestState True st.ms-module e st.ms-allow; [] -> st
+        in parse-manifest-lines rest next acc
+      else if string-starts-with "allow" line && string-contains "=" line then
+        parse-manifest-lines rest (ManifestState True st.ms-module st.ms-entry (extract-quoted line)) acc
+      else parse-manifest-lines rest st acc
+    else parse-manifest-lines rest st acc
+
+flush-plugin: ManifestState -> List RegisteredPlugin -> List RegisteredPlugin
+flush-plugin st acc =
+  if st.ms-active && st.ms-module /= "" && st.ms-entry /= "" then
+    RegisteredPlugin st.ms-module st.ms-entry st.ms-allow "" : acc
+  else acc
+
+manifest-plugins: String -> String -> List RegisteredPlugin
+manifest-plugins path text =
+  let raw = parse-manifest-lines (string-split-on "\n" text) (ManifestState False "" "" []) []
+  in map (\p -> RegisteredPlugin p.registered-module p.registered-entry p.registered-allow path) raw
+
+registered-plugins: Workspace -> List RegisteredPlugin
+registered-plugins ws = concat-plugin-lists ws.workspace-manifests
+
+#[diverges]
+concat-plugin-lists: List (String, String) -> List RegisteredPlugin
+concat-plugin-lists ms = case ms of
+  [] -> []
+  (path, text) : rest -> manifest-plugins path text <> concat-plugin-lists rest
+
+find-registered-plugin: Workspace -> String -> String -> Option RegisteredPlugin
+find-registered-plugin ws mod-name entry = find-plugin-in (registered-plugins ws) mod-name entry
+
+find-plugin-in: List RegisteredPlugin -> String -> String -> Option RegisteredPlugin
+find-plugin-in plugins mod-name entry = case plugins of
+  [] -> None
+  p : rest ->
+    if p.registered-module == mod-name && p.registered-entry == entry then Some p
+    else find-plugin-in rest mod-name entry
+
+resolve-selected-plugin: Workspace -> SelectedPlugin -> Result String SelectedPlugin
+resolve-selected-plugin ws sel = case find-registered-plugin ws sel.selected-module sel.selected-entry of
+  None -> Err ("plugin not registered: " <> sel.selected-module <> ":" <> sel.selected-entry)
+  Some reg -> Ok (SelectedPlugin reg.registered-module reg.registered-entry reg.registered-allow)
+
+all-selected-plugins: Workspace -> List SelectedPlugin
+all-selected-plugins ws = map (\p -> SelectedPlugin p.registered-module p.registered-entry p.registered-allow) (registered-plugins ws)
+
+-- ---------------------------------------------------------------- plugin eval
+
+has-meta-entry: Program -> String -> Bool
+has-meta-entry prog entry = has-entry-mods prog.modules entry
+
+has-entry-mods: List Module -> String -> Bool
+has-entry-mods mods entry = case mods of
+  [] -> False
+  m : rest -> has-entry-decls (module-decls m) entry || has-entry-mods rest entry
+
+has-entry-decls: List Decl -> String -> Bool
+has-entry-decls ds entry = case ds of
+  [] -> False
+  d : rest -> case d of
+    DMeta _ (MetaFnEq s name pats body) -> name == entry || has-entry-decls rest entry
+    DMeta _ (MetaFnSig s name ty) -> name == entry || has-entry-decls rest entry
+    _ -> has-entry-decls rest entry
+
+find-node: Nat -> List NodeEntry -> Option NodeEntry
+find-node id nodes = case nodes of
+  [] -> None
+  n : rest -> if n.node-id == id then Some n else find-node id rest
+
+direct-children: Nat -> List NodeEntry -> List NodeEntry
+direct-children parent nodes = case nodes of
+  [] -> []
+  n : rest -> if n.node-parent == parent then n : direct-children parent rest else direct-children parent rest
+
+struct-span-meta: Span -> MetaVal
+struct-span-meta sp = MVSpan (u64-nat (lex/span-line sp)) (u64-nat (span-col sp))
+
+u64-nat: U64 -> Nat
+u64-nat u = case checked-u64-to-i64 u of
+  Some i -> if 0 <= i then from-i64 i else 0
+  None -> 0
+
+node-to-meta: Nat -> List NodeEntry -> NodeEntry -> MetaVal
+node-to-meta fuel all-nodes n =
+  if fuel == 0 then MVRecord
+    [("id", MVNat n.node-id)
+    , ("module", MVString n.node-module)
+    , ("kind", MVString n.node-kind)
+    , ("name", MVString n.node-name)
+    , ("parent", MVNat n.node-parent)
+    , ("span", struct-span-meta n.node-span)
+    , ("text", MVString n.node-text)
+    , ("children", MVList [])
+    ]
+  else
+    let children = direct-children n.node-id all-nodes
+        child-vals = map (\c -> node-to-meta (fuel - 1) all-nodes c) children
+    in MVRecord
+      [("id", MVNat n.node-id)
+      , ("module", MVString n.node-module)
+      , ("kind", MVString n.node-kind)
+      , ("name", MVString n.node-name)
+      , ("parent", MVNat n.node-parent)
+      , ("span", struct-span-meta n.node-span)
+      , ("text", MVString n.node-text)
+      , ("children", MVList child-vals)
+      ]
+
+node-meta-val: List NodeEntry -> NodeEntry -> MetaVal
+node-meta-val all-nodes n = node-to-meta 64 all-nodes n
+
+edit-capability: String -> String
+edit-capability ctor = case ctor of
+  "RenameNode" -> "rename"
+  "ReplaceExpr" -> "replace"
+  "ReplaceType" -> "replace"
+  "ReplaceDecls" -> "replace"
+  "InsertBefore" -> "insert"
+  "InsertAfter" -> "insert"
+  "DeleteNode" -> "delete"
+  _ -> "unknown"
+
+ast-text: MetaVal -> Option String
+ast-text v = case v of
+  MVExprAst s -> Some s
+  MVValueDeclAst origin s -> Some s
+  MVTypeExpr s -> Some s
+  MVTypeDeclAst origin s -> Some s
+  MVDeclAst origin s -> Some s
+  MVString s -> Some s
+  other -> None
+
+filter-node-tokens: Span -> List TokenView -> List TokenView -> List TokenView
+filter-node-tokens sp toks acc = case toks of
+  [] -> reverse acc
+  t : rest ->
+    if token-in-span t.token-view-span sp then filter-node-tokens sp rest (t : acc)
+    else filter-node-tokens sp rest acc
+
+token-in-span: Span -> Span -> Bool
+token-in-span inner outer =
+  not (gt-u64 (span-start inner) (span-end outer)) && not (gt-u64 (span-start outer) (span-end inner))
+    && not (gt-u64 (span-end inner) (span-end outer)) && not (gt-u64 (span-start outer) (span-start inner))
+
+first-name-edit: String -> String -> List TokenView -> Option ExactEdit
+first-name-edit old-name replacement toks = case toks of
+  [] -> None
+  t : rest ->
+    if t.token-view-spelling == old-name then Some (ReplaceSpan t.token-view-span replacement)
+    else first-name-edit old-name replacement rest
+
+node-token-edit: WorkspaceModule -> NodeEntry -> String -> Option ExactEdit
+node-token-edit wm n replacement =
+  let tokens = tokens-of-module wm
+      inside = filter-node-tokens n.node-span tokens []
+  in first-name-edit n.node-name replacement inside
+
+replace-node-edit: WorkspaceModule -> NodeEntry -> String -> ExactEdit
+replace-node-edit wm n text =
+  let formatted = format-replacement wm.workspace-module-bytes n.node-span text
+  in ReplaceSpan n.node-span formatted
+
+insert-before-edit: WorkspaceModule -> NodeEntry -> String -> ExactEdit
+insert-before-edit wm n text =
+  let formatted = format-replacement wm.workspace-module-bytes n.node-span text
+  in InsertAt (span-start n.node-span) (formatted <> "\n")
+
+insert-after-edit: WorkspaceModule -> NodeEntry -> String -> ExactEdit
+insert-after-edit wm n text =
+  let formatted = format-replacement wm.workspace-module-bytes n.node-span text
+  in InsertAt (span-end n.node-span) ("\n" <> formatted)
+
+decode-edit-args: WorkspaceModule -> List NodeEntry -> List String -> String -> List MetaVal -> Result String (List ExactEdit)
+decode-edit-args wm nodes allow ctor args = case (ctor, args) of
+  ("RenameNode", MVNat id : MVString repl : rest) -> case find-node id nodes of
+    None -> Err "plugin edit target node not found"
+    Some n -> case node-token-edit wm n repl of
+      None -> Err "plugin rename target token not found"
+      Some edit -> Ok [edit]
+  ("DeleteNode", MVNat id : rest) -> case find-node id nodes of
+    None -> Err "plugin edit target node not found"
+    Some n -> Ok [DeleteSpan n.node-span]
+  (name, MVNat id : ast : rest) -> case find-node id nodes of
+    None -> Err "plugin edit target node not found"
+    Some n -> case ast-text ast of
+      None -> Err "plugin replacement is not quoted syntax"
+      Some text ->
+        if name == "ReplaceExpr" || name == "ReplaceType" || name == "ReplaceDecls" then
+          Ok [replace-node-edit wm n text]
+        else if name == "InsertBefore" then Ok [insert-before-edit wm n text]
+        else if name == "InsertAfter" then Ok [insert-after-edit wm n text]
+        else Err ("unknown plugin edit constructor `" <> name <> "`")
+  _ -> Err ("malformed plugin edit `" <> ctor <> "`")
+
+decode-edit: WorkspaceModule -> List NodeEntry -> String -> List String -> MetaVal -> Result String (List ExactEdit)
+decode-edit wm nodes entry allow v = case v of
+  MVCon ctor args ->
+    let cap = edit-capability ctor
+    in if not (elem cap allow) then Err ("E-CODEMOD-CAPABILITY: plugin `" <> entry <> "` used `" <> ctor <> "` without `" <> cap <> "`")
+       else decode-edit-args wm nodes allow ctor args
+  other -> Err ("plugin `" <> entry <> "` returned a non-CodemodEdit value")
+
+decode-edits: WorkspaceModule -> List NodeEntry -> String -> List String -> List MetaVal -> List ExactEdit -> Result String (List ExactEdit)
+decode-edits wm nodes entry allow items acc = case items of
+  [] -> Ok (reverse acc)
+  item : rest -> case decode-edit wm nodes entry allow item of
+    Err e -> Err e
+    Ok edits -> decode-edits wm nodes entry allow rest (reverse edits <> acc)
+
+run-nodes: MetaEvalState -> String -> List String -> WorkspaceModule -> List NodeEntry -> List NodeEntry -> List ExactEdit -> Result String (List ExactEdit)
+run-nodes st entry allow wm all-nodes nodes acc = case nodes of
+  [] -> Ok acc
+  n : rest ->
+    let sp = Span 0 0 1 1
+        call = EApp sp (EVar sp entry) (EVar sp "$node")
+        node-val = node-meta-val all-nodes n
+        env = [("$node", node-val)]
+        (result, next-st) = eval-meta-expr 200000 st env call
+    in case result of
+      MVList items -> case decode-edits wm all-nodes entry allow items [] of
+        Err e -> Err e
+        Ok more -> run-nodes next-st entry allow wm all-nodes rest (acc <> more)
+      other -> Err ("plugin `" <> entry <> "` did not return a list of edits")
+
+run-plugin-module: Workspace -> SelectedPlugin -> WorkspaceModule -> Result String (List ExactEdit)
+run-plugin-module ws sel wm = run-plugin-module-with-store empty-table-store ws sel wm
+
+run-plugin-module-with-store: MetaTableStore -> Workspace -> SelectedPlugin -> WorkspaceModule -> Result String (List ExactEdit)
+run-plugin-module-with-store store ws sel wm =
+  case workspace-module-for-name ws sel.selected-module of
+    None -> Err ("plugin module not found: " <> sel.selected-module)
+    Some plugin-wm -> case parse-module plugin-wm of
+      Err e -> Err ("cannot parse plugin module " <> sel.selected-module)
+      Ok parsed ->
+        if not (has-meta-entry parsed.parse-result-program sel.selected-entry) then
+          Err ("plugin entry not found: " <> sel.selected-module <> ":" <> sel.selected-entry)
+        else case parse-module wm of
+          Err e -> Err ("cannot parse plugin target " <> wm.workspace-module-path)
+          Ok target ->
+            let fn-env = build-fn-env parsed.parse-result-program
+                st = MetaEvalState fn-env store (MetaSiteCtx sel.selected-module (Span 0 0 1 1))
+                nodes = target.parse-result-concrete.concrete-nodes
+            in run-nodes st sel.selected-entry sel.selected-allow wm nodes nodes []
+
+run-plugins-module: Workspace -> List SelectedPlugin -> WorkspaceModule -> Result String (List ExactEdit)
+run-plugins-module ws plugins wm = run-plugins-module-with-store empty-table-store ws plugins wm
+
+run-plugins-module-with-store: MetaTableStore -> Workspace -> List SelectedPlugin -> WorkspaceModule -> Result String (List ExactEdit)
+run-plugins-module-with-store store ws plugins wm = run-plugins-loop store ws plugins wm []
+
+run-plugins-loop: MetaTableStore -> Workspace -> List SelectedPlugin -> WorkspaceModule -> List ExactEdit -> Result String (List ExactEdit)
+run-plugins-loop store ws plugins wm acc = case plugins of
+  [] -> Ok acc
+  sel : rest -> case run-plugin-module-with-store store ws sel wm of
+    Err e -> Err e
+    Ok edits -> run-plugins-loop store ws rest wm (acc <> edits)

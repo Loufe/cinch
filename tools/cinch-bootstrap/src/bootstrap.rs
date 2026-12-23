@@ -19,12 +19,13 @@ use crate::sha256;
 use crate::shard_ir;
 use crate::stdlib_closure;
 use crate::sys::{self, flock_file, LOCK_EX, LOCK_NB, LOCK_SH};
+use crate::toml;
 
 #[path = "../../../seed/runtime/abi_source_manifest.rs"]
 pub mod runtime_abi_manifest;
 
-pub const TOOLKIT: &[&str] = &["Lex", "Scan", "Parse", "Json", "Builder", "StringBuilder"];
-pub const COMPILER_PRELUDE: &[&str] = &["Data.Array", "Data.Bytes.Word", "Text.Fnv"];
+pub const TOOLKIT: &[&str] = &["text/lex", "text/scan", "text/parse", "text/json", "text/builder", "text/string-builder"];
+pub const COMPILER_PRELUDE: &[&str] = &["data/array", "data/bytes/word", "text/fnv"];
 pub const PROTOCOL: i64 = 4;
 pub const RUNTIME_ABIS: &[i64] = &[5, 6, 7, 8, 9, 10];
 pub const DEFAULT_STABLE_SHARDS: usize = 24;
@@ -36,6 +37,9 @@ pub const NATIVE_BUILD_SCRIPT: &str = "compiler/build.rs";
 pub const NATIVE_GRAMMAR: &str = "tooling/tree-sitter-cinch";
 pub const SEED_TREE: &str = "compiler";
 pub const SEED_WORKING_TREE: &str = "seed";
+/// Where the base library lives. A revision from before it moved here keeps
+/// it at `<seed>/prelude`, and a pinned stage 0 or library provider can be one.
+pub const BASE_LIBRARY_TREE: &str = "packages/stdlib";
 pub const NATIVE_GRAMMAR_INPUTS: &[&str] = &["grammar.js", "tree-sitter.json", "src/scanner.c"];
 pub const NATIVE_GRAMMAR_BINDINGS: &[&str] =
     &["Cargo.toml", "bindings/rust/build.rs", "bindings/rust/lib.rs"];
@@ -80,7 +84,7 @@ pub struct BootstrapContext {
     pub override_library_lock: Option<Json>,
     pub override_seed_runtime: Option<PathBuf>,
     pub override_build_seed: Option<PathBuf>,
-    pub override_seed_inputs: Option<(Json, Vec<u8>)>,
+    pub override_seed_inputs: Option<Json>,
     pub override_seed_sources: Option<BTreeMap<String, Vec<u8>>>,
 }
 
@@ -88,6 +92,14 @@ pub struct BootstrapContext {
 pub struct LinkShardCache {
     pub key: Option<(PathBuf, String, usize, bool)>,
     pub files: Vec<(PathBuf, String)>,
+}
+
+/// A preceding build of the same sources can supply specialization requests
+/// even when a different seed means its generated IR may legitimately differ.
+#[derive(Clone, Copy)]
+pub enum PreviousStage<'a> {
+    RootsOnly(&'a Path),
+    Compare(&'a Path),
 }
 
 impl BootstrapContext {
@@ -191,6 +203,17 @@ impl BootstrapContext {
             SEED_TREE
         };
         let mut paths = vec![tree.to_string()];
+        let has_base = Command::new("git")
+            .args(["ls-tree", "--name-only", revision, "--", BASE_LIBRARY_TREE])
+            .current_dir(&where_dir)
+            .output()
+            .map_err(|e| format!("git ls-tree base library: {e}"))?;
+        if !has_base.status.success() {
+            return Err("git ls-tree base library failed".into());
+        }
+        if !has_base.stdout.is_empty() {
+            paths.push(BASE_LIBRARY_TREE.into());
+        }
         let manifest = Command::new("git")
             .args(["show", &format!("{revision}:{tree}/Cargo.toml")])
             .current_dir(&where_dir).output()
@@ -283,7 +306,7 @@ impl BootstrapContext {
         run_subprocess_measured(command, cwd, log, append, env_extra)
     }
 
-    pub fn seed_inputs(&self) -> Result<(Json, Vec<u8>), String> {
+    pub fn seed_inputs(&self) -> Result<Json, String> {
         if let Some(ref over) = self.override_seed_inputs {
             return Ok(over.clone());
         }
@@ -291,17 +314,10 @@ impl BootstrapContext {
         if lock.get_i64("schema") != Some(1) {
             return Err("unsupported or missing compiler/pins/stage0.lock.json".into());
         }
-        let patch_rel = lock
-            .get_str("patch")
-            .ok_or("stage0 lock missing patch field")?;
-        let patch = fs::read(self.root.join(patch_rel))
-            .map_err(|e| format!("read {}: {e}", patch_rel))?;
-        if Some(sha256::digest(&patch).as_str()) != lock.get_str("patch_sha256") {
-            return Err(
-                "the stage-0 patch differs from its lock; update the seed intentionally".into(),
-            );
+        if lock.get("patch").is_some() || lock.get("patch_sha256").is_some() {
+            return Err("stage-0 lock must identify an unmodified seed revision".into());
         }
-        Ok((lock, patch))
+        Ok(lock)
     }
 
     pub fn library_provider_lock(&self) -> Result<Json, String> {
@@ -324,7 +340,7 @@ impl BootstrapContext {
         if !schema_ok || !abi_ok || !rev_ok || !src_ok {
             return Err("unsupported or missing library producer lock".into());
         }
-        let source_abi = self.root.join("compiler/Cinch.RuntimeAbi.cinch");
+        let source_abi = self.root.join("compiler/cinch/runtime-abi.cinch");
         let expected_abi_src = runtime_abi_source(abi.unwrap())?;
         if !source_abi.is_file() || fs::read(&source_abi).ok().as_deref() != Some(&expected_abi_src)
         {
@@ -365,7 +381,7 @@ impl BootstrapContext {
         if let Some(ref over) = self.override_build_seed {
             return Ok(over.clone());
         }
-        let (lock, patch) = self.seed_inputs()?;
+        let lock = self.seed_inputs()?;
         let inputs = json::obj([
             ("protocol", Json::Int(PROTOCOL as i128)),
             ("host", self.host.clone()),
@@ -384,28 +400,6 @@ impl BootstrapContext {
             fs::create_dir_all(&temporary)
                 .map_err(|e| format!("create {}: {e}", temporary.display()))?;
             crate::tar::extract_safe(&archive, &temporary)?;
-            let mut child = Command::new("patch")
-                .args(["--batch", "-p1"])
-                .current_dir(&temporary)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .map_err(|e| format!("spawn patch: {e}"))?;
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(&patch);
-            }
-            let out = child
-                .wait_with_output()
-                .map_err(|e| format!("wait patch: {e}"))?;
-            if !out.status.success() {
-                let mut msg = out.stdout;
-                msg.extend_from_slice(&out.stderr);
-                return Err(format!(
-                    "could not apply the pinned seed patch: {}",
-                    String::from_utf8_lossy(&msg)
-                ));
-            }
             fs::rename(&temporary, &snapshot)
                 .map_err(|e| format!("rename {} -> {}: {e}", temporary.display(), snapshot.display()))?;
         }
@@ -473,7 +467,7 @@ impl BootstrapContext {
         if let Some(ref over) = self.override_seed_runtime {
             return Ok((over.clone(), None));
         }
-        let (lock, _) = self.seed_inputs()?;
+        let lock = self.seed_inputs()?;
         let snapshot_id = sha256::digest(lock.to_python_default().as_bytes());
         let snapshot = self.build.join("seed-sources").join(snapshot_id);
         let expected_sha = lock.get_str("source_sha256").unwrap_or("");
@@ -594,7 +588,7 @@ impl BootstrapContext {
     }
 
     pub(crate) fn current_pin_keys(&self) -> (Option<(String, String)>, Option<(String, String)>) {
-        let stage0_keys = self.seed_inputs().ok().map(|(lock, _)| {
+        let stage0_keys = self.seed_inputs().ok().map(|lock| {
             let snapshot_id = sha256::digest(lock.to_python_default().as_bytes());
             let inputs = json::obj([
                 ("protocol", Json::Int(PROTOCOL as i128)),
@@ -608,12 +602,18 @@ impl BootstrapContext {
             let source_sha = lock.get_str("source_sha256")?.to_string();
             let roots_path = self.root.join("compiler/pins/library-object-roots.json");
             let roots = fs::read(&roots_path).ok()?;
+            let entry_bytes = bootstrap_objects::provider_entry_for_roots(
+                &self.root,
+                &self.root.join("packages/stdlib/package.toml"),
+                &roots,
+            )
+            .unwrap_or_else(|_| bootstrap_objects::ENTRY.to_vec());
             let inputs = json::obj([
                 ("protocol", Json::Int(3)),
                 ("host", self.host.clone()),
                 ("producer", lock),
                 ("roots_sha256", Json::Str(sha256::digest(&roots))),
-                ("entry_sha256", Json::Str(sha256::digest(bootstrap_objects::ENTRY))),
+                ("entry_sha256", Json::Str(sha256::digest(&entry_bytes))),
             ]);
             let dir_id = sha256::digest(inputs.to_canonical().as_bytes());
             Some((source_sha, dir_id))
@@ -667,7 +667,7 @@ impl BootstrapContext {
             );
             // Only hydrate stage0 if local stage0 is missing or stale for the current pin.
             let local_stage0 = self.build.join("stage0");
-            let stage0_inputs = self.seed_inputs().ok().map(|(lock, _)| {
+            let stage0_inputs = self.seed_inputs().ok().map(|lock| {
                 json::obj([
                     ("protocol", Json::Int(PROTOCOL as i128)),
                     ("host", self.host.clone()),
@@ -740,7 +740,7 @@ impl BootstrapContext {
                 pins.join("seed-sources").join(&snapshot_id),
             );
             let local_stage0 = self.build.join("stage0");
-            if let Ok((lock, _)) = self.seed_inputs() {
+            if let Ok(lock) = self.seed_inputs() {
                 let inputs = json::obj([
                     ("protocol", Json::Int(PROTOCOL as i128)),
                     ("host", self.host.clone()),
@@ -852,49 +852,36 @@ impl BootstrapContext {
         let abi = lock.get_i64("runtime_abi").ok_or("missing runtime_abi")?;
         let mut files = BTreeMap::new();
         let compiler_dir = self.root.join("compiler");
-        let mut compiler_entries: Vec<PathBuf> = fs::read_dir(&compiler_dir)
-            .map_err(|e| format!("read {}: {e}", compiler_dir.display()))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                name.starts_with("Cinch.") && name.ends_with(".cinch") && p.is_file()
-            })
-            .collect();
-        compiler_entries.sort();
-        for p in compiler_entries {
-            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        for p in compiler_modules(&compiler_dir)? {
+            let rel = p
+                .strip_prefix(&compiler_dir)
+                .map_err(|e| e.to_string())?
+                .to_string_lossy()
+                .into_owned();
             let data = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-            files.insert(name, data);
+            files.insert(rel, data);
         }
-        let mut abi_source = runtime_abi_source_for_root(&self.root, abi)?;
+        // Keep the logical version independent of the target and artifact
+        // readers. Name resolution and type syntax need only this leaf.
+        files.insert("cinch/runtime-abi.cinch".into(), runtime_abi_source(abi)?);
         // A genuine origin is not permission to bind a different root's native
         // inputs. Compare the one captured snapshot through the producer's
         // canonical framing; unavailable inputs leave logical collection intact.
         let selected = selected.filter(|artifact| self.seed_sources(&self.root).is_ok_and(
             |sources| artifact.matches_compiler_inputs(&sources, abi as u32, &self.host)));
-        let runtime_identity = selected.map(|artifact| {
-            let receipt = artifact.receipt();
-            (receipt.runtime_abi(), receipt.archive_sha256(), receipt.source_sha256(), receipt.target())
-        });
-        let runtime_record = selected.map(|artifact| artifact.receipt().to_json().to_canonical());
-        abi_source.extend_from_slice(runtime_abi_manifest::cinch_selected_runtime_declarations(
-            runtime_identity, runtime_record.as_deref(),
-        ).as_bytes());
-        files.insert("Cinch.RuntimeAbi.cinch".into(), abi_source);
+        files.insert("cinch/runtime-artifact.cinch".into(),
+            selected_runtime_artifact_source(&self.root, abi, selected)?);
         let host_cinch = match target_triple {
             Some(triple) => host_source_for_triple(triple)?,
             None => host_source(&self.host)?,
         };
-        files.insert("Cinch.Host.cinch".into(), host_cinch);
-        for &module in TOOLKIT {
-            let p = self.root.join(format!("seed/prelude/Text/{module}.cinch"));
-            let data = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-            files.insert(format!("Text.{module}.cinch"), data);
-        }
-        for &module in COMPILER_PRELUDE {
-            let p = self
-                .root
-                .join(format!("seed/prelude/{}.cinch", module.replace('.', "/")));
+        files.insert("cinch/host.cinch".into(), host_cinch);
+        let base_mods = stdlib_closure::base_package_modules(&self.root)?;
+        for &module in TOOLKIT.iter().chain(COMPILER_PRELUDE) {
+            if base_mods.contains(module) {
+                continue;
+            }
+            let p = self.root.join(format!("packages/stdlib/{module}.cinch"));
             let data = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
             files.insert(format!("{module}.cinch"), data);
         }
@@ -905,10 +892,11 @@ impl BootstrapContext {
         );
         files = stdlib_closure::resolve_stdlib_closure(&self.root, &files)?;
 
-        let header = b"module Main where\n";
+        // The entry's module name is its file name (`Main.cinch` -> `Main`), so
+        // the source carries no root header of its own.
         let main_bytes = files.get("Main.cinch").ok_or("missing Main.cinch")?;
-        if count_subslice(main_bytes, header) != 1 {
-            return Err("the compiler entry must have one Main module header".into());
+        if main_bytes.is_empty() || count_subslice(main_bytes, b"\nmodule ") != 0 {
+            return Err("the compiler entry must hold the root module's declarations directly".into());
         }
 
         let mut epoch_inputs = vec![source_hash(&files), lock.to_python_default()];
@@ -919,16 +907,14 @@ impl BootstrapContext {
             );
         }
         let epoch = sha256::digest(epoch_inputs.join("\n").as_bytes());
-        let host_bytes = files.get("Cinch.Host.cinch").unwrap().clone();
-        let mut updated_host = replace_once_bytes(
-            &host_bytes,
-            b"  export host-triple, host-os, host-arch, host-libc\n",
-            b"  export host-triple, host-os, host-arch, host-libc, compiler-epoch\n",
+        // Emit `compiler-epoch` in its own leaf module `cinch/epoch` rather than
+        // injecting it into `cinch/host`, so editing any compiler file only
+        // invalidates the 3 pipeline/query-cache modules that read `compiler-epoch`
+        // instead of all ~147 modules that transitively import `cinch/host`.
+        let epoch_cinch = format!(
+            "export compiler-epoch\n\ncompiler-epoch: String\ncompiler-epoch = \"{epoch}\"\n"
         );
-        updated_host.extend_from_slice(
-            format!("  compiler-epoch :: String\n  compiler-epoch = \"{epoch}\"\n").as_bytes(),
-        );
-        files.insert("Cinch.Host.cinch".into(), updated_host);
+        files.insert("cinch/epoch.cinch".into(), epoch_cinch.into_bytes());
         Ok(files)
     }
 
@@ -953,13 +939,22 @@ impl BootstrapContext {
         }
     }
 
-    pub fn pgo_workload(&self) -> Result<(PathBuf, String), String> {
-        let data = pgo::workload_source(&self.root)?;
-        let workload = sha256::digest(&data);
+    pub fn pgo_workload(&self, family: &str) -> Result<(PathBuf, String), String> {
+        // Self-hosted training imports the selected provider's interfaces.
+        // Its sources must come from the same revision, including on cold CI.
+        // Seed training and checkout-built library artifacts use local sources.
+        let root = if family == "cinch" && self.library_artifact.is_none() && self.provider_hook.is_none() {
+            bootstrap_objects::provider_snapshot(self, &self.library_provider_lock()?)?
+        } else {
+            self.root.clone()
+        };
+        let (data, workload) = pgo::workload_source(&root)?;
+        // A shared cache must never send the trainer into another checkout.
+        let manifest_id = sha256::digest(&data);
         let path = self
             .pgo_dir()
             .join("workload")
-            .join(format!("toolkit-{workload}.cinch"));
+            .join(format!("toolkit-{manifest_id}.cinch"));
         if !path.is_file() {
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)
@@ -976,7 +971,7 @@ impl BootstrapContext {
         source: &str,
         ir: Option<&Path>,
     ) -> Result<Option<Json>, String> {
-        let (_, workload) = self.pgo_workload()?;
+        let (_, workload) = self.pgo_workload(family)?;
         let (_, version) = pgo::profdata_tool()?;
         let exact = pgo::load(&self.pgo_dir(), source, family, &workload, &version);
         if let Some(prof) = exact {
@@ -1036,7 +1031,7 @@ impl BootstrapContext {
         instrumented_seconds: Option<f64>,
         package: &Path,
     ) -> Result<(Json, StepTelemetry), String> {
-        let (workload, workload_sha) = self.pgo_workload()?;
+        let (workload, workload_sha) = self.pgo_workload(family)?;
         let (_, version) = pgo::profdata_tool()?;
         let work = directory.join("pgo");
         let env_map = environment()?;
@@ -1240,10 +1235,32 @@ impl BootstrapContext {
             .unwrap_or(false)
     }
 
+    // The pinned seed reads its prelude from disk. Checkout modules can use
+    // intrinsics introduced after that seed was built.
+    fn stage1_prelude(&self, vars: &BTreeMap<String, String>) -> Result<PathBuf, String> {
+        for key in ["CINCH_BASE", "CINCH_STDLIB"] {
+            if let Some(dir) = vars.get(key).map(PathBuf::from) {
+                if dir.join("package.toml").is_file() {
+                    return Ok(sys::resolve_path(&dir));
+                }
+            }
+        }
+        if self.override_build_seed.is_some() {
+            return Ok(self.root.join(BASE_LIBRARY_TREE));
+        }
+        let lock = self.seed_inputs()?;
+        let snapshot_id = sha256::digest(lock.to_python_default().as_bytes());
+        let dir = base_library_root(&self.build.join("seed-sources").join(snapshot_id));
+        if !dir.join("package.toml").is_file() {
+            return Err(format!("missing pinned seed prelude in {}", dir.display()));
+        }
+        Ok(dir)
+    }
+
     fn seed_env(&self, extra: Option<&BTreeMap<String, String>>) -> BTreeMap<String, String> {
         let mut map = extra.cloned().unwrap_or_else(|| environment().unwrap_or_default());
-        let prelude_dir = self.root.join("seed/prelude");
-        if prelude_dir.join("cinch-base.cinchpkg").is_file() {
+        let prelude_dir = self.root.join("packages/stdlib");
+        if prelude_dir.join("package.toml").is_file() {
             map.entry("CINCH_BASE".into())
                 .or_insert_with(|| prelude_dir.to_string_lossy().into_owned());
         }
@@ -1271,13 +1288,14 @@ impl BootstrapContext {
         let mut compile_lls = Vec::new();
         let mut compile_objs = Vec::new();
         for (mod_name, ll_path) in module_lls {
+            let file_stem = shard_ir::module_file_stem(mod_name);
             let size = fs::metadata(ll_path).map(|m| m.len()).unwrap_or(0);
             let sub_count = size.div_ceil(crate::module_build::SHARD_BYTES).max(1) as usize;
             if sub_count == 1 {
                 compile_lls.push(ll_path.clone());
-                compile_objs.push(obj_dir.join(format!("{mod_name}.o")));
+                compile_objs.push(obj_dir.join(format!("{file_stem}.o")));
             } else {
-                let sub_dir = ir_modules_dir.join(format!("{mod_name}.shards"));
+                let sub_dir = ir_modules_dir.join(format!("{file_stem}.shards"));
                 fs::create_dir_all(&sub_dir)
                     .map_err(|e| format!("create {}: {e}", sub_dir.display()))?;
                 let tag = format!("s1{}", &sha256::digest(mod_name.as_bytes())[..10]);
@@ -1285,13 +1303,13 @@ impl BootstrapContext {
                     ll_path,
                     &sub_dir,
                     sub_count + 1,
-                    mod_name,
+                    &file_stem,
                     true,
                     Some(&tag),
                 )?;
                 for (i, shard) in shards.into_iter().enumerate() {
                     compile_lls.push(shard);
-                    compile_objs.push(obj_dir.join(format!("{mod_name}.shard{i}.o")));
+                    compile_objs.push(obj_dir.join(format!("{file_stem}.shard{i}.o")));
                 }
             }
         }
@@ -1555,10 +1573,11 @@ impl BootstrapContext {
             } else {
                 None
             };
-            let compare_ir_with = if stage == 3 && !n_minus_1 {
-                Some(self.build.join("stage2"))
-            } else {
-                None
+            let previous_dir = self.build.join(format!("stage{}", stage - 1));
+            let previous = match (stage, n_minus_1) {
+                (3, true) => Some(PreviousStage::RootsOnly(&previous_dir)),
+                (3, false) => Some(PreviousStage::Compare(&previous_dir)),
+                _ => None,
             };
             return self.build_self_checked(
                 builder,
@@ -1571,7 +1590,7 @@ impl BootstrapContext {
                 true,
                 Some(&selected),
                 seed_kind,
-                compare_ir_with.as_deref(),
+                previous,
             );
         }
         let stage_started = Instant::now();
@@ -1603,7 +1622,8 @@ impl BootstrapContext {
             "seed_runtime_sha256".into(),
             Json::Str(sha256::file_hash(&runtime).map_err(|e| format!("hash runtime: {e}"))?),
         );
-        if let Some(prelude_sha) = base_prelude_hash_for_stage1(&self.root)? {
+        let prelude = self.stage1_prelude(&environment()?)?;
+        if let Some(prelude_sha) = base_prelude_hash_dir(&prelude)? {
             input_map.insert("base_prelude_sha256".into(), Json::Str(prelude_sha));
         }
         let directory = self.build.join(format!("stage{stage}"));
@@ -1627,11 +1647,17 @@ impl BootstrapContext {
         }
         fs::create_dir_all(&sources).map_err(|e| format!("create {}: {e}", sources.display()))?;
         for (name, data) in &files {
-            fs::write(sources.join(name), data)
+            let dest = sources.join(name);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            }
+            fs::write(&dest, data)
                 .map_err(|e| format!("write {name}: {e}"))?;
         }
 
         let mut link_env = BTreeMap::new();
+        link_env.insert("CINCH_BASE".into(), prelude.to_string_lossy().into_owned());
         let existing_profile = if guided {
             self.pgo_profile("seed", &src_sha, None)?
         } else {
@@ -1829,7 +1855,7 @@ impl BootstrapContext {
         publish_interfaces: bool,
         selected: Option<&crate::base_artifact::AdmittedSelectedProvider>,
         seed_kind: Option<&str>,
-        compare_ir_with: Option<&Path>,
+        previous: Option<PreviousStage<'_>>,
     ) -> Result<PathBuf, String> {
         let fallback;
         let provider = match selected {
@@ -1886,6 +1912,20 @@ impl BootstrapContext {
             "frontend_mode".into(),
             Json::Str("per-module-objects".into()),
         );
+        // A whole-stage hit bypasses the per-module root keys. Include
+        // the pinned requests here too, invalidating receipts produced
+        // before fresh and resumed passes used the same unit order.
+        let root_pin = self.root.join("compiler/pins/module-object-roots.json");
+        let roots_hash = if root_pin.is_file() {
+            Json::Str(sha256::file_hash(&root_pin).map_err(|e| format!("hash module roots: {e}"))?)
+        } else {
+            Json::Null
+        };
+        input_map.insert("module_object_roots_sha256".into(), roots_hash);
+        let import_scalars = opt_level > 0 && env::var("CINCH_SCALAR_IMPORTS").as_deref() == Ok("1");
+        if import_scalars {
+            input_map.insert("scalar_imports".into(), Json::Int(1));
+        }
         input_map.insert(
             "interface_package_sha256".into(),
             Json::Str(package_hash.clone()),
@@ -1960,8 +2000,20 @@ impl BootstrapContext {
                 );
             }
         }
-        let base = crate::module_build::Base::from_provider(provider, directory, &clang)?;
-        let graph = crate::module_build::module_graph(files.clone())?;
+        let base = if import_scalars {
+            crate::module_build::Base::with_scalar_imports(provider, directory, &clang)?
+        } else {
+            crate::module_build::Base::from_provider(provider, directory, &clang)?
+        };
+        let filtered_files: BTreeMap<String, Vec<u8>> = files
+            .iter()
+            .filter(|(rel, _)| {
+                rel.strip_suffix(".cinch")
+                    .map_or(true, |m| !base.rows.contains_key(m))
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let graph = crate::module_build::module_graph(filtered_files)?;
         let obj_cache_dir = env::var("CINCH_SHARD_CACHE")
             .ok()
             .filter(|s| !s.is_empty() && !matches!(s.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "none"))
@@ -1970,6 +2022,11 @@ impl BootstrapContext {
             .unwrap_or_else(|| self.build.join("shard-cache"));
         let cache = std::sync::Arc::new(shard_ir::ObjectCache::new(obj_cache_dir, &clang)?);
 
+        let (roots_from, compare_ir_with) = match previous {
+            Some(PreviousStage::Compare(dir)) => (Some(dir), Some(dir)),
+            Some(PreviousStage::RootsOnly(dir)) => (Some(dir), None),
+            None => (None, None),
+        };
         let (compare_modules, compare_main_ir) = if let Some(prev_dir) = compare_ir_with {
             let prev_manifest = prev_dir.join("modules.json");
             if prev_manifest.is_file() {
@@ -2001,7 +2058,7 @@ impl BootstrapContext {
         }
 
         let mut extra_roots = Vec::new();
-        if let Some(prev_dir) = compare_ir_with {
+        if let Some(prev_dir) = roots_from {
             let prev_roots = prev_dir.join("discovered-roots.json");
             if prev_roots.is_file() {
                 extra_roots.push(prev_roots);
@@ -2021,6 +2078,7 @@ impl BootstrapContext {
                 clang: clang.clone(),
                 clang_flags: gen_flags,
                 output_bin: Some(instrumented.clone()),
+                prebuilt_stage: None,
                 extra_roots: extra_roots.clone(),
                 compare_modules: None,
                 compare_main_ir: None,
@@ -2093,6 +2151,7 @@ impl BootstrapContext {
                 clang: clang.clone(),
                 clang_flags: use_fl,
                 output_bin: Some(exe.clone()),
+                prebuilt_stage: None,
                 extra_roots,
                 compare_modules,
                 compare_main_ir,
@@ -2221,12 +2280,12 @@ impl BootstrapContext {
             ("fib", &fib_src, Some(0)),
             (
                 "precedence",
-                "module Main where\n  main :: Int\n  main = 2 + 3 * 4\n",
+                "main: Int\nmain = 2 + 3 * 4\n",
                 Some(14),
             ),
             (
                 "refusal",
-                "module Main where\n  main :: Int\n  main = unknown-name\n",
+                "main: Int\nmain = unknown-name\n",
                 None,
             ),
         ];
@@ -2467,15 +2526,15 @@ impl BootstrapContext {
         let candidate = self.runtime_provider()?;
         let selected = crate::base_artifact::selected_provider(self, &candidate.configuration, &candidate.identity)?;
         let mut files = self.compiler_sources(selected.runtime_artifact())?;
-        let marker = b"  rung = \"bootstrap.check\"";
-        let changed_marker = b"  rung = \"bootstrap.check.changed-source\"";
-        let name = "Cinch.Check.cinch";
+        let marker = b"rung = \"bootstrap.check\"";
+        let changed_marker = b"rung = \"bootstrap.check.changed-source\"";
+        let name = "cinch/check.cinch";
         let check_bytes = files
             .get(name)
-            .ok_or("update the changed-source probe for Cinch.Check's diagnostic label")?;
+            .ok_or("update the changed-source probe for cinch/check's diagnostic label")?;
         if count_subslice(check_bytes, marker) != 1 {
             return Err(
-                "update the changed-source probe for Cinch.Check's diagnostic label".into(),
+                "update the changed-source probe for cinch/check's diagnostic label".into(),
             );
         }
         let updated = replace_once_bytes(check_bytes, marker, changed_marker);
@@ -2506,7 +2565,7 @@ impl BootstrapContext {
         let evidence = case.join("checked.json");
         let _ = fs::remove_file(&evidence);
         let source = case.join("Main.cinch");
-        fs::write(&source, "module Main where\n  main :: Int\n  main = True\n")
+        fs::write(&source, "main: Int\nmain = True\n")
             .map_err(|e| format!("write {}: {e}", source.display()))?;
         let exe = case.join("program");
         let ir = case.join("program.ll");
@@ -2616,7 +2675,7 @@ impl BootstrapContext {
                     true,
                     Some(&selected),
                     None,
-                    Some(&second),
+                    Some(PreviousStage::Compare(&second)),
                 )?;
                 converged = self.stages_match(&second, &third)?;
             }
@@ -2754,7 +2813,7 @@ impl BootstrapContext {
                 status = "stale sources".into();
             } else if status == "built"
                 && stage == 0
-                && inputs.get("seed") != Some(&self.seed_inputs()?.0)
+                && inputs.get("seed") != Some(&self.seed_inputs()?)
             {
                 status = "stale seed".into();
             } else if status == "built"
@@ -2857,11 +2916,23 @@ pub fn seed_source_root(directory: &Path) -> PathBuf {
     }
 }
 
+/// The base library's directory in the source tree at `directory`.
+pub fn base_library_root(directory: &Path) -> PathBuf {
+    let shared = directory.join(BASE_LIBRARY_TREE);
+    if shared.is_dir() {
+        shared
+    } else {
+        seed_source_root(directory).join("prelude")
+    }
+}
+
 pub fn collect_seed_sources(directory: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     let root = seed_source_root(directory);
     let mut files = BTreeMap::new();
+    // The base library is keyed as `prelude` wherever it lives, so moving the
+    // directory does not change a source hash.
     for part in ["src", "prelude", "runtime/src"] {
-        let base = root.join(part);
+        let base = if part == "prelude" { base_library_root(directory) } else { root.join(part) };
         for path in sys::walk_files(&base).map_err(|e| format!("walk {}: {e}", base.display()))? {
             let rel = path
                 .strip_prefix(&base)
@@ -2953,12 +3024,12 @@ pub fn source_hash_iter<'a>(files: impl IntoIterator<Item = (&'a str, &'a [u8])>
     h.hexdigest()
 }
 
-/// Content hash of the disk-loaded `cinch-base` prelude directory (`cinch-base.cinchpkg`,
-/// every module listed under `"modules"`, and `Prelude.cinch` when present).
+/// Content hash of the disk-loaded `cinch/stdlib` prelude directory (`package.toml`,
+/// every module listed under `"modules"`, and `prelude.cinch` / `Prelude.cinch` when present).
 /// Stage 0 (`seed`) loads these files from disk at runtime rather than embedding them, so
 /// Stage 1's input map includes this hash to invalidate cached `stage1/cinch` on prelude edits.
 pub fn base_prelude_hash_dir(prelude_dir: &Path) -> Result<Option<String>, String> {
-    let manifest_path = prelude_dir.join("cinch-base.cinchpkg");
+    let manifest_path = prelude_dir.join("package.toml");
     if !manifest_path.is_file() {
         return Ok(None);
     }
@@ -2966,7 +3037,7 @@ pub fn base_prelude_hash_dir(prelude_dir: &Path) -> Result<Option<String>, Strin
         .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
     let manifest_text = std::str::from_utf8(&manifest_bytes)
         .map_err(|e| format!("{} is not UTF-8: {e}", manifest_path.display()))?;
-    let doc = json::parse(manifest_text)
+    let doc = toml::parse(manifest_text)
         .map_err(|e| format!("parse {}: {e}", manifest_path.display()))?;
     let mut rel_paths: BTreeSet<String> = BTreeSet::new();
     if let Some(mods) = doc.get("modules").and_then(Json::as_array) {
@@ -2976,12 +3047,14 @@ pub fn base_prelude_hash_dir(prelude_dir: &Path) -> Result<Option<String>, Strin
             }
         }
     }
-    let facade_path = prelude_dir.join("Prelude.cinch");
-    if facade_path.is_file() {
-        rel_paths.insert("Prelude.cinch".to_string());
+    for facade_name in ["Prelude.cinch", "prelude.cinch"] {
+        let facade_path = prelude_dir.join(facade_name);
+        if facade_path.is_file() {
+            rel_paths.insert(facade_name.to_string());
+        }
     }
     let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    files.insert("cinch-base.cinchpkg".into(), manifest_bytes);
+    files.insert("package.toml".into(), manifest_bytes);
     for rel in rel_paths {
         let full = prelude_dir.join(&rel);
         let bytes = fs::read(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
@@ -2991,19 +3064,33 @@ pub fn base_prelude_hash_dir(prelude_dir: &Path) -> Result<Option<String>, Strin
 }
 
 pub fn base_prelude_hash(root: &Path) -> Result<Option<String>, String> {
-    base_prelude_hash_dir(&root.join("seed/prelude"))
+    base_prelude_hash_dir(&root.join("packages/stdlib"))
 }
 
-fn base_prelude_hash_for_stage1(root: &Path) -> Result<Option<String>, String> {
-    for var in ["CINCH_BASE", "CINCH_STDLIB"] {
-        if let Some(val) = env::var_os(var) {
-            let dir = PathBuf::from(val);
-            if dir.join("cinch-base.cinchpkg").is_file() {
-                return base_prelude_hash_dir(&dir);
+/// Every `.cinch` source under `compiler/`, keyed by its path relative to
+/// that directory (a module's own slash path plus `.cinch`).
+pub fn compiler_modules(compiler_dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut found = Vec::new();
+    let mut pending = vec![compiler_dir.join("cinch")];
+    while let Some(directory) = pending.pop() {
+        if !directory.is_dir() {
+            continue;
+        }
+        let mut entries = fs::read_dir(&directory)
+            .map_err(|e| format!("read {}: {e}", directory.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect::<Vec<_>>();
+        entries.sort();
+        for entry in entries {
+            if entry.is_dir() {
+                pending.push(entry);
+            } else if entry.extension().and_then(|e| e.to_str()) == Some("cinch") {
+                found.push(entry);
             }
         }
     }
-    base_prelude_hash(root)
+    found.sort();
+    Ok(found)
 }
 
 pub fn bundle(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
@@ -3074,6 +3161,13 @@ pub fn read_json(path: &Path) -> Json {
     }
 }
 
+pub fn read_toml(path: &Path) -> Json {
+    match fs::read_to_string(path).ok().and_then(|t| toml::parse(&t).ok()) {
+        Some(v) => v,
+        None => Json::Object(BTreeMap::new()),
+    }
+}
+
 pub fn write_json(path: &Path, value: &Json) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
@@ -3134,7 +3228,12 @@ pub fn default_jobs() -> Result<usize, String> {
     let cores = sys::cpu_count();
     let active = build_slots::status().map(|v| v.len()).unwrap_or(0);
     let share = (cores / (active + 1)).max(1);
-    Ok(((cores * 2) / 3).min(12).min(share).max(1))
+    let budget = if cores <= 3 && active == 0 {
+        cores
+    } else {
+        ((cores * 2) / 3).min(12)
+    };
+    Ok(budget.min(share).max(1))
 }
 
 pub fn resolve_jobs(flag: Option<i64>) -> Result<usize, String> {
@@ -3476,9 +3575,19 @@ pub fn runtime_abi_source(abi: i64) -> Result<Vec<u8>, String> {
 
 /// Retain the actual runtime implementation identity in generated compiler inputs.
 /// Missing source inputs disable physical observations without changing logical ABI checks.
-pub fn runtime_abi_source_for_root(root: &Path, abi: i64) -> Result<Vec<u8>, String> {
-    let mut source = runtime_abi_source(abi)?;
-    source.extend_from_slice(runtime_abi_manifest::cinch_runtime_binding_code().as_bytes());
+pub fn runtime_artifact_source(root: &Path, abi: i64) -> Result<Vec<u8>, String> {
+    selected_runtime_artifact_source(root, abi, None)
+}
+
+fn selected_runtime_artifact_source(
+    root: &Path,
+    abi: i64,
+    selected: Option<&crate::runtime_build::RuntimeArtifactAuthority>,
+) -> Result<Vec<u8>, String> {
+    if !RUNTIME_ABIS.contains(&abi) {
+        return Err(format!("unsupported compiler runtime ABI: {abi}"));
+    }
+    let mut source = runtime_abi_manifest::cinch_runtime_binding_code().as_bytes().to_vec();
     source.extend_from_slice(runtime_abi_manifest::cinch_foreign_operation_declarations().as_bytes());
     source.extend_from_slice(runtime_abi_manifest::cinch_builtin_operation_declarations().as_bytes());
     source.extend_from_slice(runtime_abi_manifest::cinch_builtin_cabi_declarations().as_bytes());
@@ -3499,6 +3608,14 @@ pub fn runtime_abi_source_for_root(root: &Path, abi: i64) -> Result<Vec<u8>, Str
     source.extend_from_slice(
         runtime_abi_manifest::cinch_identity_declarations(implementation.as_deref()).as_bytes()
     );
+    let runtime_identity = selected.map(|artifact| {
+        let receipt = artifact.receipt();
+        (receipt.runtime_abi(), receipt.archive_sha256(), receipt.source_sha256(), receipt.target())
+    });
+    let runtime_record = selected.map(|artifact| artifact.receipt().to_json().to_canonical());
+    source.extend_from_slice(runtime_abi_manifest::cinch_selected_runtime_declarations(
+        runtime_identity, runtime_record.as_deref(),
+    ).as_bytes());
     Ok(source)
 }
 
@@ -3539,16 +3656,15 @@ pub fn host_source(host: &Json) -> Result<Vec<u8>, String> {
          -- this module from the build host before hashing the complete sources,\n\
          -- because `--target` defaults to the host and a compiled program cannot\n\
          -- ask Rust for its own triple. Nothing derives the target from it.\n\
-         module Cinch.Host where\n\
-         \x20 export host-triple, host-os, host-arch, host-libc\n\
-         \x20 host-triple :: String\n\
-         \x20 host-triple = \"{arch}-{vendor}-{family}\"\n\
-         \x20 host-os :: String\n\
-         \x20 host-os = \"{os}\"\n\
-         \x20 host-arch :: String\n\
-         \x20 host-arch = \"{arch}\"\n\
-         \x20 host-libc :: String\n\
-         \x20 host-libc = \"{libc}\"\n"
+         export host-triple, host-os, host-arch, host-libc\n\
+         host-triple: String\n\
+         host-triple = \"{arch}-{vendor}-{family}\"\n\
+         host-os: String\n\
+         host-os = \"{os}\"\n\
+         host-arch: String\n\
+         host-arch = \"{arch}\"\n\
+         host-libc: String\n\
+         host-libc = \"{libc}\"\n"
     )
     .into_bytes())
 }
@@ -3597,16 +3713,15 @@ pub fn host_source_for_triple(triple: &str) -> Result<Vec<u8>, String> {
     };
     Ok(format!(
         "-- The machine this compiler was built for (cross-compiled target host).\n\
-         module Cinch.Host where\n\
-         \x20 export host-triple, host-os, host-arch, host-libc\n\
-         \x20 host-triple :: String\n\
-         \x20 host-triple = \"{triple}\"\n\
-         \x20 host-os :: String\n\
-         \x20 host-os = \"{os}\"\n\
-         \x20 host-arch :: String\n\
-         \x20 host-arch = \"{arch}\"\n\
-         \x20 host-libc :: String\n\
-         \x20 host-libc = \"{libc}\"\n"
+         export host-triple, host-os, host-arch, host-libc\n\
+         host-triple: String\n\
+         host-triple = \"{triple}\"\n\
+         host-os: String\n\
+         host-os = \"{os}\"\n\
+         host-arch: String\n\
+         host-arch = \"{arch}\"\n\
+         host-libc: String\n\
+         host-libc = \"{libc}\"\n"
     )
     .into_bytes())
 }
@@ -4421,12 +4536,12 @@ mod telemetry_tests {
         let dir = sys::TempDir::new("telemetry-per-mod-").unwrap();
         let build = dir.path().join("build/bootstrap");
         let stage2 = build.join("stage2");
-        let mod_a = stage2.join("modules/Cinch.A");
+        let mod_a = stage2.join("modules/alpha");
         let mod_main = stage2.join("modules/Main");
         fs::create_dir_all(mod_a.join("objects.bk1")).unwrap();
         fs::create_dir_all(&mod_main).unwrap();
 
-        let ir_a = "@ga = global i64 0\ndefine i64 @\"Cinch.A.big\"() {\n  %1 = add i64 1, 2\n  %2 = add i64 %1, 3\n  ret i64 %2\n}\n";
+        let ir_a = "@ga = global i64 0\ndefine i64 @\"alpha.big\"() {\n  %1 = add i64 1, 2\n  %2 = add i64 %1, 3\n  ret i64 %2\n}\n";
         let ir_main = "@gm = global i64 1\ndefine i64 @main() {\n  ret i64 0\n}\n";
         fs::write(mod_a.join("unit.ll"), ir_a).unwrap();
         fs::write(mod_a.join("objects.bk1/unit.shard0.o"), vec![0u8; 321]).unwrap();
@@ -4483,7 +4598,7 @@ mod telemetry_tests {
         let ir = tele.get("ir_stats").unwrap();
         assert_eq!(ir.get_u64("define_count"), Some(2));
         assert_eq!(ir.get_u64("global_count"), Some(2));
-        assert_eq!(ir.get_str("max_fn_name"), Some("Cinch.A.big"));
+        assert_eq!(ir.get_str("max_fn_name"), Some("alpha.big"));
         assert_eq!(ir.get_u64("pgo_hash_mismatch_warnings"), Some(3));
 
         // Also check Stage 1 `ir-modules/` layout.
@@ -4499,17 +4614,44 @@ mod telemetry_tests {
     }
 
     #[test]
+    fn stage1_uses_the_seed_snapshot_unless_overridden() {
+        let temp = sys::TempDir::new("stage1-prelude-").unwrap();
+        let mut ctx = BootstrapContext::from_env();
+        ctx.build = temp.path().join("build");
+        ctx.root = temp.path().join("checkout");
+        ctx.override_build_seed = None;
+        let lock = json::obj([("revision", Json::Str("test".into()))]);
+        let id = sha256::digest(lock.to_python_default().as_bytes());
+        ctx.override_seed_inputs = Some(lock);
+        let pinned = ctx.build.join("seed-sources").join(id).join(BASE_LIBRARY_TREE);
+        let current = ctx.root.join(BASE_LIBRARY_TREE);
+        let mut vars = BTreeMap::new();
+        fs::create_dir_all(&current).unwrap();
+        fs::write(current.join("package.toml"), "schema = 2").unwrap();
+        assert!(ctx.stage1_prelude(&vars).is_err());
+        fs::create_dir_all(&pinned).unwrap();
+        fs::write(pinned.join("package.toml"), "schema = 2").unwrap();
+        assert_eq!(ctx.stage1_prelude(&vars).unwrap(), pinned);
+        vars.insert("CINCH_STDLIB".into(), current.to_string_lossy().into_owned());
+        assert_eq!(ctx.stage1_prelude(&vars).unwrap(), sys::resolve_path(&current));
+        vars.insert("CINCH_BASE".into(), pinned.to_string_lossy().into_owned());
+        assert_eq!(ctx.stage1_prelude(&vars).unwrap(), sys::resolve_path(&pinned));
+        ctx.override_build_seed = Some(temp.path().join("custom-seed"));
+        assert_eq!(ctx.stage1_prelude(&BTreeMap::new()).unwrap(), current);
+    }
+
+    #[test]
     fn base_prelude_hash_invalidates_on_module_or_facade_edit() {
         let dir = sys::TempDir::new("base-prelude-hash-").unwrap();
-        let prelude = dir.path().join("seed/prelude");
-        fs::create_dir_all(prelude.join("Data")).unwrap();
+        let prelude = dir.path().join("packages/stdlib");
+        fs::create_dir_all(prelude.join("data")).unwrap();
         fs::write(
-            prelude.join("cinch-base.cinchpkg"),
-            r#"{"schema":1,"name":"cinch-base","modules":[{"name":"Data.Core","path":"Data/Core.cinch"}]}"#,
+            prelude.join("package.toml"),
+            "schema = 2\nname = \"cinch/stdlib\"\nmodules = [{ path = \"data/core.cinch\" }]\n",
         )
         .unwrap();
-        fs::write(prelude.join("Data/Core.cinch"), "module Data.Core where\n").unwrap();
-        fs::write(prelude.join("Prelude.cinch"), "module Prelude where\n").unwrap();
+        fs::write(prelude.join("data/core.cinch"), "x: Int\nx = 0\n").unwrap();
+        fs::write(prelude.join("Prelude.cinch"), "main: Int\nmain = 0\n").unwrap();
 
         let h1 = base_prelude_hash(dir.path()).unwrap().expect("hash present");
         let h1_again = base_prelude_hash(dir.path()).unwrap().unwrap();
@@ -4517,8 +4659,8 @@ mod telemetry_tests {
 
         // Editing a listed module changes the hash.
         fs::write(
-            prelude.join("Data/Core.cinch"),
-            "module Data.Core where\n  x = 1\n",
+            prelude.join("data/core.cinch"),
+            "x: Int\nx = 1\n",
         )
         .unwrap();
         let h2 = base_prelude_hash(dir.path()).unwrap().unwrap();
@@ -4527,7 +4669,7 @@ mod telemetry_tests {
         // Editing Prelude.cinch also changes the hash.
         fs::write(
             prelude.join("Prelude.cinch"),
-            "module Prelude where\n  import Data.Core\n",
+            "import data/core\nmain: Int\nmain = x\n",
         )
         .unwrap();
         let h3 = base_prelude_hash(dir.path()).unwrap().unwrap();

@@ -28,7 +28,7 @@ pub fn build_core_proof_obligation_at_local_with_context(
 ) -> Result<Obligation, String> {
     let target = context.target().ok_or("source proof has no checked target profile")?;
     let bits = u16::try_from(target.word_size).map_err(|_| "source proof target width exceeds u16")?;
-    build_core_assertion_obligation_impl(context.program(), &request.owner.0, bits,
+    build_core_assertion_obligation_impl(context.program(), &request.owner.symbol(), bits,
         Some(context), None, false, &[], Some(request), None, CoreActivationContract::AllAmbientStates)
 }
 
@@ -39,7 +39,7 @@ struct ProofSiteEvaluation<'a, 'b> {
     values: HashMap<LocalId, CoreVal>,
     local_types: &'a [(LocalId, Ty)],
     reach: NodeId,
-    prim_bodies: &'a HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &'a PrimBodies,
     all_fns: &'a HashMap<String, &'b FnDef>,
     llvm_sigs: &'a HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &'a HashSet<String>,
@@ -49,6 +49,7 @@ struct ProofSiteEvaluation<'a, 'b> {
 }
 
 impl ProofSiteEvaluation<'_, '_> {
+    #[crate::grows_stack]
     fn index_primitive(&self, name: &str) -> Result<Option<(PrimOp, &crate::types::Scheme)>, String> {
         proof_index_primitive(self.pod, name)
     }
@@ -59,9 +60,10 @@ impl ProofSiteEvaluation<'_, '_> {
         } else {
             self.pod.source.ok_or("checked proposition has no actual source metadata")?.scheme(identity)
         };
-        result.map_err(|error| format!("{error} (source index identity={})", identity.0))
+        result.map_err(|error| format!("{error} (source index identity={})", identity.symbol()))
     }
 
+    #[crate::grows_stack]
     fn boolean_literal(&self, head: &str) -> Result<Option<(bool, &crate::types::Scheme)>, String> {
         let Some((module, name)) = head.rsplit_once('.') else { return Ok(None); };
         let declaration = if let Some(view) = self.pod.production {
@@ -87,6 +89,7 @@ impl ProofSiteEvaluation<'_, '_> {
         }
     }
 
+    #[crate::grows_stack]
     fn carrier(&self, term: &crate::types::ITerm) -> Result<Option<Ty>, String> {
         use crate::types::{ITerm, IndexHead};
         let ty = match term {
@@ -99,7 +102,7 @@ impl ProofSiteEvaluation<'_, '_> {
             } else {
                 match self.index_primitive(head)? {
                     Some((_, scheme)) => scheme.ty.clone(),
-                    None => self.index_scheme(&crate::core::GlobalId(head.to_string()))?.ty.clone(),
+                    None => self.index_scheme(&crate::core::GlobalId::from_interned(head.to_string().into()))?.ty.clone(),
                 }
             }),
             ITerm::Inst(call) => match &call.head {
@@ -108,7 +111,7 @@ impl ProofSiteEvaluation<'_, '_> {
                     Some(if let Some((_, scheme)) = self.boolean_literal(head)? {
                         scheme.ty.clone()
                     } else {
-                        self.index_scheme(&crate::core::GlobalId(head.clone()))?.ty.clone()
+                        self.index_scheme(&crate::core::GlobalId::from_interned(head.clone().into()))?.ty.clone()
                     }),
                 _ => return Err("source proof index instantiation requires its actual checked telescope".into()),
             },
@@ -149,6 +152,7 @@ impl ProofSiteEvaluation<'_, '_> {
         }
     }
 
+    #[crate::grows_stack]
     fn value(&mut self, term: &crate::types::ITerm, expected: Option<&Ty>) -> Result<CoreVal, String> {
         use crate::types::{ITerm, IndexHead};
         match term {
@@ -206,6 +210,7 @@ impl ProofSiteEvaluation<'_, '_> {
         }
     }
 
+    #[crate::grows_stack]
     fn proposition(&mut self, prop: &crate::types::PTerm) -> Result<NodeId, String> {
         use crate::types::{PTerm, IdxCmp};
         match prop {
@@ -258,7 +263,7 @@ impl ProofSiteEvaluation<'_, '_> {
 #[allow(clippy::too_many_arguments)]
 fn check_core_proof_checkpoint<'a>(
     graph: &mut SemGraph, local: LocalId, env: &HashMap<LocalId, CoreVal>, reach: NodeId,
-    memory: &mut DmaMem, prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    memory: &mut DmaMem, prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &'a FnDef>, llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'a>, visiting: &mut HashSet<String>,
     word_bits: u16, uf: &mut UfRegistry,
@@ -306,6 +311,7 @@ fn check_core_proof_checkpoint<'a>(
     result
 }
 
+#[crate::grows_stack]
 fn proof_index_primitive<'a>(pod: PodContext<'a>, name: &str)
     -> Result<Option<(PrimOp, &'a crate::types::Scheme)>, String> {
     if let Some(view) = pod.production {
@@ -315,6 +321,7 @@ fn proof_index_primitive<'a>(pod: PodContext<'a>, name: &str)
     }
 }
 
+#[crate::grows_stack]
 fn proof_entry_term_is_total(
     term: &crate::types::ITerm, pod: PodContext<'_>,
 ) -> Result<bool, String> {
@@ -344,6 +351,7 @@ fn proof_entry_term_is_total(
     })
 }
 
+#[crate::grows_stack]
 fn proof_entry_prop_is_total(
     proposition: &crate::types::PTerm, pod: PodContext<'_>,
 ) -> Result<bool, String> {
@@ -365,7 +373,7 @@ fn proof_entry_prop_is_total(
 #[allow(clippy::too_many_arguments)]
 fn core_proof_entry_domain<'a>(
     graph: &mut SemGraph, env: &HashMap<LocalId, CoreVal>, reach: NodeId,
-    memory: &mut DmaMem, prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    memory: &mut DmaMem, prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &'a FnDef>, llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'a>, visiting: &mut HashSet<String>,
     word_bits: u16, uf: &mut UfRegistry,

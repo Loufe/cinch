@@ -1,94 +1,142 @@
-# Cinch
+<div align="center">
+  <img src="website/public/brand/cinch-wordmark-instrument-v2.webp" alt="Cinch" width="540">
+</div>
 
-Cinch is a strict functional systems language with dependent and refinement types, row-typed effects, linear ownership, precise reference counting (no garbage collector), and native LLVM and WebAssembly compilation.
+<p align="center">
+  <strong>Strict functional systems language with dependent and refinement types, row-typed effects, linear ownership, and precise reference counting.</strong><br>
+  Compiles through LLVM and WebAssembly to native binaries without a garbage collector.
+</p>
 
-The repository contains both the **Rust bootstrap compiler** (`seed/`) and the **self-hosted Cinch compiler** (`compiler/`), together with the runtime (`seed/runtime/`), standard library (`seed/prelude/`, 444 registered stdlib modules), official packages (`packages/`, e.g. `cinch/terminal-ui`), pure-Rust verification/benchmark tooling (`tools/cinch-gates-bench/`), editor tooling (`tooling/`), package registry prototype (`registry/`), and documentation site (`website/`, published at [cinch.systems](https://cinch.systems)).
+<p align="center">
+  <a href="https://cinch.systems">Website</a> &middot;
+  <a href="https://cinch.systems/documentation/">Documentation</a> &middot;
+  <a href="learn/00-tutorial.md">Tutorial</a> &middot;
+  <a href="reference/00-guide.md">User guide</a> &middot;
+  <a href="https://cinch.systems/downloads/">Downloads</a>
+</p>
+
+This repository contains the language, the Rust bootstrap compiler (`seed/`), the self-hosted Cinch compiler (`compiler/`), the runtime and standard library, first-party packages, tooling, and the source for [cinch.systems](https://cinch.systems).
 
 ## Highlights
 
-- **Dependent types, refinements, tactics, & model checking:** stratified universes (`Type 0 : Type 1 : ...`, `Prop`), dependent functions and pairs (`Sigma`), indexed inductive families (`Vec`, `Fin`, `Dec`) with rigid-index GADT refinement, type/data families and `DataKinds`/singletons, zero-cost refinements (`NonEmpty`, `NonZero`, `InRange`), first-class proof tactics (`by decide`, `by omega`, `by simp`, `by grind`, `by bv_decide`, `by todo`, pluggable macro tactics) with LSP interactive proof goal inspection, compile-time `SizeOf`/`AlignOf`/`OffsetOf`, and built-in TLA+-style `machine` explicit-state model checking (`always`, `deadlock_free`, `eventually`, `leads_to`, `recur`, `stable`, fairness, POR/symmetry, stuttering `refines`).
-- **Memory safety without a GC:** path-sensitive `%0`/`%1`/`%aff`/`%many` usage checking, region-scoped borrows (`Ref r a`, `Mut r a`), Perceus precise reference counting with worklist borrow inference, cross-object lent borrow ABI, and in-place reuse, ABI 10 self-describing block headers, Tiers 1–4 niche fusion/pointer tagging, `#[repr(value)]` POD structs & `FixedArray`, stack/frame allocation, and region-delimited arenas with typed byte budgets (`Effect.Arena`).
-- **Row-typed effects & lexical capabilities:** algebraic effect rows, generalized `#[capability]`, one-shot and cross-call tail-resumptive/abortive handlers (`Effect.Throw`), lexically passed capabilities (`using (io :: Io r)`, `Effect.Reader`, `with (io = ...) in`), and selectable `do` sequencing modules.
-- **Concurrency, data parallelism, & GPUs:** stackful green threads (`sched.rs`), linear `Task` handles (`withScope`, `spawn`, `joinAllOrCancel`), fair `MVar`, TL2 `Effect.Stm`, forward/reverse-mode automatic differentiation (`jvp`/`vjp`), and shape-indexed data-parallel arrays with Typed Array IR fusion across Apple Metal, OpenCL, NVIDIA CUDA, AMD HIP, WebGPU (WGSL), ISPC/SIMD, and multicore CPU backends.
-- **Native LLVM, verified inline `prim`s, & runtime CPU multiversioning:** LLVM IR codegen with selective `tailcc` guaranteed tail calls, contification, Flambda-2 benefit inlining, call-pattern specialization, constructed product results, inline `prim` (`llvm`/`asm`) bodies formally verified via `cinch verify-prims` (LRAT `KernelCert` + `cvc5` Alethe SMT) and `cinch verify-codegen` translation validation, 23-bit runtime CPU ISA detection (`cinch_cpu_features()`), Core Clone-Then-Inline multi-tier multiversioning (`#[multiversion]`, ARM64 SME2/SVE2/SHA3/AES + x86-64 AVX-512/VAES/VPCLMULQDQ/SHA-NI) with two-layer `SIGILL` soundness, ORC LLJIT host-ISA specialization and atomic `musttail` slot hot-patching, pure-Cinch `Engine.Audit` LLVM IR & Mach-O/ELF spill auditing, C/C++ (`#[trust-contract]`) and Godot GDExtension interop (`cinch cxx`), `wasm32` / WIT targets, and compile-time safety assertions (`#[no-alloc]`, `#[profile("jpl")]`).
-- **Self-hosting:** the Cinch compiler in `compiler/` (73 `Cinch.*.cinch` modules) compiles itself through a four-stage bootstrap ladder to a byte-for-byte Stage 2/Stage 3 fixed point on interface schema 10 and runtime ABI 10, with Stage 3 parity across tactics, LSP proof goals, `SizeOf`/`AlignOf`/`OffsetOf`, rigid-index GADTs, AD, and multi-tier wide-ISA multiversioning.
+Cinch lets you put a rule in a type and have the compiler enforce it at every call site:
 
-## Quick start
+```cinch
+import data/nat as nat
+import data/non-zero as non-zero
 
-Enter the [devenv](https://devenv.sh) shell for Rust, LLVM/`clang`, Tree-sitter, and Node 24:
+ratio: Nat -> Nat -> Option Nat
+ratio n d = case non-zero/nat d of
+  None -> None
+  Some divisor -> Some (nat/div n divisor)
+```
+
+`nat/div` accepts only a `NonZero Nat` divisor, so `ratio` validates `d` once and passes the evidence along. Proofs and indices are erased before code generation, and the same type system covers dependent types (`Fin n`, `Vec n a`), proof tactics, and built-in `machine` model checking.
+
+- **Memory without a garbage collector.** Linear and affine multiplicities (`%1`, `%aff`), region-scoped borrows, and Perceus reference counting manage memory, with stack allocation and typed arenas for predictable allocation.
+- **Effects in every signature.** A row such as `[IO r]` states what a function may do; pure code cannot perform I/O. Handlers and lexical capabilities keep errors, state, and environment access explicit and composable.
+- **Native code and wider targets.** LLVM generates native binaries for Linux and macOS and compiles to WebAssembly; `foreign import` and `cinch cxx` connect C and C++; structured concurrency, STM, automatic differentiation, and data-parallel GPU backends are built in.
+- **A compiler that builds itself.** `compiler/` is written in Cinch and bootstraps through four stages to a verified Stage 2/Stage 3 fixed point, starting from the Rust compiler in `seed/`.
+
+> [!NOTE]
+> Cinch is under active development. The [support matrix](reference/16-support-and-roadmap.md) records the current implementation boundary.
+
+## Get started
+
+### Install a nightly binary
+
+Install the latest checked Stage 3 compiler on Apple Silicon macOS or Linux (x86-64, ARM64):
+
+```sh
+curl --proto '=https' --tlsv1.2 -fsSL https://cinch.systems/install.sh | sh
+```
+
+This verifies the SHA-256 checksum, installs `cinch` to `~/.local/bin/cinch`, and avoids macOS browser quarantine. Manual downloads and checksums are also available on the [downloads page](https://cinch.systems/downloads/).
+
+### Build from source
+
+To build the self-hosted Stage 3 compiler from source, you need Rust with Cargo and `clang` 19 or newer (`devenv shell` supplies these along with LLVM, Tree-sitter, and Node 24):
 
 ```sh
 devenv shell
+
+# Builds the self-hosted compiler at build/bootstrap/stage3/cinch:
+tooling/bootstrap.sh build --stage 3
+export PATH="$PWD/build/bootstrap/stage3:$PATH"
+
+cinch check examples/compiler/fib.cinch
+cinch run examples/compiler/fib.cinch
 ```
 
-Build the Rust compiler and run an example:
+If the toolchain is already installed, skip `devenv shell`. To also run the full fixed-point verification check, use `tooling/bootstrap.sh check` (see [tooling/README.md](tooling/README.md) for caching and build options). Note that the Rust compiler in `seed/` is only an internal bootstrap seed for building the self-hosted compiler from scratch and is not intended for direct user consumption. Next, work through [Chapter 1: Build and run your first program](learn/01-first-program.md).
 
-```sh
-cargo build --manifest-path seed/Cargo.toml --release --bin cinch
-seed/target/release/cinch run examples/compiler/fib.cinch
-```
+Common commands:
 
-Common workflows:
+| Task | Command |
+| --- | --- |
+| Check a program | `cinch check main.cinch` (add `--lint` or `-w` to re-check on save) |
+| Run a program | `cinch run main.cinch` |
+| Build an executable | `cinch build main.cinch -o main` |
+| Format source files | `cinch fmt` (use `--check` in CI) |
+| Lint source files | `cinch lint` |
+| Apply safe automated fixes | `cinch fix` (add `--dry-run` to preview) |
+| Emit LLVM IR or Core IR | `cinch emit ir main.cinch -o main.ll` / `cinch emit core main.cinch` |
+| Start the REPL or language server | `cinch repl` / `cinch lsp` |
 
-```sh
-# Check, build, or inspect Core/LLVM IR
-cinch check path/to/Main.cinch
-cinch build path/to/Main.cinch -o main
-cinch core emit path/to/Main.cinch
-cinch repl
-cinch lsp
-
-# Run the Rust compiler and runtime test suites
-cargo test --manifest-path seed/Cargo.toml --lib
-cargo test --manifest-path seed/runtime/Cargo.toml
-
-# Run the four-stage self-hosting bootstrap ladder (full cold build)
-tooling/bootstrap.sh check
-
-# Fast inner-loop compiler iteration (per-module incremental build + shared cache)
-tooling/module-build.sh
-tooling/module-build.sh --fixpoint
-tooling/bootstrap.sh --seed-stage3 auto check
-
-# Inspect or prune the cross-lane shared bootstrap cache (~/.cache/cinch-bootstrap)
-tooling/bootstrap.sh cache status
-tooling/bootstrap.sh cache gc --dry-run
-tooling/bootstrap.sh cache gc
-
-# One-time clone setup for conflict-free 3-way merges on compiler/pins/*-roots.json
-tooling/setup-git-drivers.sh
-
-# Queue a PR onto the CI integration release train or check train status
-tooling/integration-train.sh board <PR_NUMBER>
-tooling/integration-train.sh status
-```
-
-See [`tooling/README.md`](tooling/README.md) for full bootstrap, caching, PGO, and staged testing workflows. Standalone Stage 3 nightly binaries for Linux (`x86_64`, `aarch64`) and macOS (Apple Silicon) are published via GitHub prereleases and documented in [`tooling/nightly-release.md`](tooling/nightly-release.md).
+See [Using the compiler](reference/01-using-the-compiler.md) for the full command reference, compiler flags, targets, and build artifacts.
 
 ## Documentation
 
-| Guide | Contents |
+| Resource | Use it for |
 | --- | --- |
-| [**Documentation hub**](documentation.md) | Entry point for readers (served at `/documentation/`) |
-| [**Language tutorial**](learn/00-tutorial.md) | 24-chapter hands-on tutorial with checked examples and exercises |
-| [**Compiler user's guide**](reference/00-guide.md) | 31-chapter reference manual covering CLI, syntax, types, effects, FFI, layout, memory, TLA+ models, REPL, LSP, and packages |
-| [**Support matrix & roadmap**](reference/16-support-and-roadmap.md) | Per-feature implementation status in `seed/` |
-| [**Standard library reference**](library/00-index.md) | Generated API reference for all checked stdlib modules (published with Hoogle-style search at `/packages/stdlib/`) |
-| [**Specifications**](specifications/) | Normative language, grammar, primitive, FFI, concurrency, Wasm, and runtime evolution specs |
-| [**Design architecture**](design/README.md) | Consolidated architecture docs covering type system, reclamation, concurrency, codegen, self-hosting, and roadmap |
+| [Documentation hub](documentation.md) | Entry point for all guides and task-based links (published at [cinch.systems/documentation](https://cinch.systems/documentation/)) |
+| [Language tutorial](learn/00-tutorial.md) | Guided 25-chapter introduction from your first native binary through proofs, concurrency, and model checking |
+| [Compiler user's guide](reference/00-guide.md) | Exact syntax, types, effects, memory model, CLI, FFI, packages, and diagnostics |
+| [Standard library reference](library/00-index.md) | Generated API reference for `cinch/stdlib`, also searchable at [cinch.systems/packages/search](https://cinch.systems/packages/search/) |
+| [Support matrix](reference/16-support-and-roadmap.md) | What each compiler stage implements today |
+| [Specifications](specifications/) | Normative language, grammar, FFI, concurrency, runtime, and Wasm specifications |
+| [Design notes](design/README.md) | Architecture, compilation modes, ownership, runtime design, and roadmap |
 
 ## Repository layout
 
-| Path | Description |
+| Path | Contents |
 | --- | --- |
-| [`seed/`](seed/README.md) | Rust bootstrap compiler (Stage 0), CLI (`repl`, `lsp`, `doc`, `pkg`, `jit`, `cxx`, `verify-prims`, `verify-codegen`, `model`), `cinchruntime` (`seed/runtime/`), and standard library sources (`seed/prelude/`, 444 modules) |
-| [`compiler/`](compiler/README.md) | Self-hosted Cinch compiler (`Cinch.*.cinch`, 73 modules), bootstrap pins (`pins/`), conformance log (`CONFORMANCE.md`), and verification evidence (`evidence/`) |
-| [`packages/`](packages/) | First-party Cinch packages (`cinch/terminal-ui`) |
-| [`tools/`](tools/) | Pure-Rust std verification, conformance, and benchmark drivers (`tools/cinch-gates-bench/`) |
-| [`tooling/`](tooling/README.md) | Per-module bootstrap ladder driver, shared cache & GC, roots merge driver, modular build/profiling scripts, Nix cache derivations ([`tooling/nix/`](tooling/nix/README.md)), Tree-sitter grammars, and editor integrations |
-| [`registry/`](registry/README.md) | Zero-dependency Node 24 + SQLite package registry prototype with public/private namespaces, DSSE statements, and SLSA verification |
-| [`website/`](website/README.md) | Astro + Starlight documentation site, package catalogue, nightly downloads, and live WebAssembly Game of Life demo |
-| [`examples/`](examples/catalogue.md) | Language examples, C/C++ interop ([`examples/cxx/`](examples/cxx/README.md)), Godot GDExtension ([`examples/godot/`](examples/godot/README.md)), and Metal GPU pipeline ([`examples/gpu-pipeline/`](examples/gpu-pipeline/README.md)) |
-| [`benchmarks/`](benchmarks/stdlib/README.md) | Standard library and array/Futhark benchmark suites |
-| [`learn/`](learn/00-tutorial.md), [`reference/`](reference/00-guide.md), [`library/`](library/00-index.md) | Published tutorial, reference manual, and generated stdlib API docs |
-| [`specifications/`](specifications/), [`design/`](design/README.md) | Normative specifications and consolidated architecture docs |
+| [`seed/`](seed/README.md) | Internal Rust bootstrap seed (Stage 0, not for end-user consumption) and the `cinchruntime` runtime crate |
+| [`compiler/`](compiler/README.md) | Self-hosted Cinch compiler, bootstrap pins, conformance notes, and verification evidence |
+| `learn/`, `reference/`, `library/` | Tutorial, compiler user's guide, and generated standard library reference |
+| `specifications/`, [`design/`](design/README.md) | Normative specifications and architecture documentation |
+| `examples/` | Runnable examples and the [example catalogue](examples/catalogue.md) |
+| `packages/` | First-party Cinch packages and package catalogue |
+| [`tooling/`](tooling/README.md), `tools/` | Bootstrap and build scripts, Tree-sitter grammars, editor integrations, and verification/benchmark drivers |
+| [`website/`](website/README.md) | Astro + Starlight site published at [cinch.systems](https://cinch.systems) |
+| `registry/`, `benchmarks/`, `tests/` | Package registry prototype, benchmarks, and cross-cutting tests |
+
+## Building and testing
+
+The self-hosted compiler is built by a four-stage ladder: the Rust seed compiles the Stage 1 Cinch compiler, then Stage 1 compiles Stage 2 and Stage 2 compiles Stage 3. Stage 2 and Stage 3 must produce byte-identical output.
+
+```mermaid
+flowchart LR
+    seed["Rust seed (seed/)"] --> stage1["Stage 1"]
+    sources["Cinch compiler sources (compiler/)"] --> stage1
+    stage1 --> stage2["Stage 2"]
+    stage2 -->|"byte-identical check"| stage3["Stage 3 (fixed point)"]
+```
+
+```sh
+# Rust compiler and runtime tests
+cargo test --manifest-path seed/Cargo.toml --lib
+cargo test --manifest-path seed/runtime/Cargo.toml
+
+# Full four-stage self-hosting bootstrap ladder, including the fixed-point check
+tooling/bootstrap.sh check
+
+# Fast incremental build of the self-hosted compiler
+tooling/module-build.sh
+```
+
+[tooling/README.md](tooling/README.md) covers per-module builds, the shared bootstrap cache, PGO, nightly publishing, and CI tooling. Compiler internals are in [compiler/README.md](compiler/README.md) and [seed/README.md](seed/README.md); website development is in [website/README.md](website/README.md).
+
+## License
+
+Cinch is licensed under the [Apache License, Version 2.0 with the LLVM Exception](LICENSE) (`Apache-2.0 WITH LLVM-exception`).

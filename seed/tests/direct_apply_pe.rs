@@ -82,24 +82,7 @@ fn has_pe_clone(text: &str, base: &str) -> bool {
 
 #[test]
 fn imported_polymorphic_and_conditional_instance_methods_call_directly() {
-    let source = r#"module Main where
-  import Algebra.Semigroup
-
-  sum-list :: List I64 -> I64
-  sum-list xs = case xs of
-    [] -> 0
-    x : rest -> wrapping-add-i64 x (sum-list rest)
-
-  compute :: I64 -> I64
-  compute k =
-    let a = Cons 10 (Cons 12 Nil) in
-    let b = Cons k (Cons 15 Nil) in
-    let c = a <> b in
-    sum-list c
-
-  main :: Int
-  main = int-from-i64 (compute 5)
-"#;
+    let source = common::cinch_corpus::source("direct_apply_pe", "imported_polymorphic_and_conditional_instance_methods_call_directly");
     let opts = DriverOptions::default();
     build_and_run("direct-imported-methods-run", source, &opts);
     let text = ir("direct-imported-methods-ir", source, &opts);
@@ -112,28 +95,7 @@ fn imported_polymorphic_and_conditional_instance_methods_call_directly() {
 
 #[test]
 fn local_conditional_instance_and_self_method_call_directly() {
-    let source = r#"module Main where
-  signature Score a where
-    score :: a -> I64
-    double-score :: a -> I64
-
-  implicit instance Score_I64 :: Score I64 where
-    score x = wrapping-add-i64 x 1
-    double-score x = wrapping-add-i64 (score x) (score x)
-
-  implicit instance Score_Option a :: using (sa :: Score a) => Score (Option a) where
-    score opt = case opt of
-      None -> 0
-      Some v -> wrapping-add-i64 (score v) 10
-    double-score opt = wrapping-add-i64 (score opt) (score opt)
-
-  #[inline(never)]
-  compute :: I64 -> I64
-  compute x = double-score (Some x)
-
-  main :: Int
-  main = int-from-i64 (compute 10)
-"#;
+    let source = common::cinch_corpus::source("direct_apply_pe", "local_conditional_instance_and_self_method_call_directly");
     let opts = DriverOptions::default();
     build_and_run("direct-local-cond-method-run", source, &opts);
     let text = ir("direct-local-cond-method-ir", source, &opts);
@@ -171,17 +133,7 @@ fn local_conditional_instance_and_self_method_call_directly() {
 
 #[test]
 fn monomorphic_local_lambda_and_let_rec_call_directly() {
-    let source = r#"module Main where
-  compute :: I64 -> I64
-  compute n =
-    let f = \x y -> wrapping-add-i64 (wrapping-mul-i64 x 2) y in
-    let immediate = (\a b -> wrapping-add-i64 a b) 4 6 in
-    letrec sum-n = \k -> if k == 0 then 0 else wrapping-add-i64 k (sum-n (wrapping-sub-i64 k 1)) in
-    wrapping-add-i64 (f (sum-n n) immediate) 2
-
-  main :: Int
-  main = int-from-i64 (compute 5)
-"#;
+    let source = common::cinch_corpus::source("direct_apply_pe", "monomorphic_local_lambda_and_let_rec_call_directly");
     let opts = DriverOptions::default();
     build_and_run("direct-local-lambda-rec-run", source, &opts);
     let text = ir("direct-local-lambda-rec-ir", source, &opts);
@@ -194,20 +146,7 @@ fn monomorphic_local_lambda_and_let_rec_call_directly() {
 
 #[test]
 fn point_free_wrapper_calls_directly() {
-    let source = r#"module Main where
-  add-pair :: I64 -> I64 -> I64
-  add-pair a b = wrapping-add-i64 a b
-
-  add-ten :: I64 -> I64
-  add-ten = add-pair 10
-
-  #[inline(never)]
-  compute :: I64 -> I64
-  compute x = add-ten x
-
-  main :: Int
-  main = int-from-i64 (compute 32)
-"#;
+    let source = common::cinch_corpus::source("direct_apply_pe", "point_free_wrapper_calls_directly");
     let opts = DriverOptions::default();
     build_and_run("direct-point-free-run", source, &opts);
     let text = ir("direct-point-free-ir", source, &opts);
@@ -224,58 +163,37 @@ fn point_free_wrapper_calls_directly() {
 
 #[test]
 fn indirect_multi_arg_apply_is_batched() {
-    let source = r#"module Main where
-  #[inline(never)]
-  apply3 :: (I64 -> I64 -> I64 -> I64) -> I64 -> I64 -> I64 -> I64
-  apply3 f a b c = f a b c
-
-  make-adder :: I64 -> (I64 -> I64 -> I64 -> I64)
-  make-adder k = \a b c -> wrapping-add-i64 k (wrapping-add-i64 a (wrapping-add-i64 b c))
-
-  main :: Int
-  main = int-from-i64 (apply3 (make-adder 10) 11 12 9)
-"#;
+    let source = common::cinch_corpus::source("direct_apply_pe", "indirect_multi_arg_apply_is_batched");
     let opts = DriverOptions { no_specialise_arguments: true, no_inline: true, ..DriverOptions::default() };
     build_and_run("batched-apply-run", source, &opts);
     let text = ir("batched-apply-ir", source, &opts);
-    let apply3_def = main_user_defs(&text)
+    assert_batched(&text, "apply3", 3);
+}
+
+#[test]
+fn indirect_apply_retains_a_reused_word_without_a_partial_closure() {
+    // Exercise both a binary function and a unary function returning a
+    // closure. The second argument is also read after the application.
+    let source = common::cinch_corpus::source("direct_apply_pe", "retained_word");
+    let opts = DriverOptions { no_specialise_arguments: true, no_inline: true, ..DriverOptions::default() };
+    build_and_run("retained-apply-run", source, &opts);
+    assert_batched(&ir("retained-apply-ir", source, &opts), "comparepair", 2);
+}
+
+fn assert_batched(text: &str, name: &str, arity: usize) {
+    let calls: Vec<_> = main_user_defs(text)
         .into_iter()
-        .find(|d| {
-            let h = d.lines().next().unwrap_or("");
-            h.contains("apply3")
-        })
-        .expect("apply3 definition in IR");
-    let calls: Vec<&str> = apply3_def
-        .lines()
-        .filter(|l| l.contains("call i64 @__apply("))
+        .filter(|def| def.lines().next().unwrap_or("").contains(name))
+        .flat_map(str::lines)
+        .filter(|line| line.contains("call i64 @__apply("))
         .collect();
-    assert_eq!(
-        calls.len(),
-        1,
-        "apply3 should issue a single batched @__apply call, got:\n{}\nfull IR:\n{apply3_def}",
-        calls.join("\n")
-    );
-    assert!(
-        calls[0].contains(", i64 3, ptr "),
-        "batched @__apply should pass argc = 3, got: {}",
-        calls[0]
-    );
+    assert_eq!(calls.len(), 1, "{name} should issue one batched application: {calls:?}");
+    assert!(calls[0].contains(&format!(", i64 {arity}, ptr ")), "{name}: {}", calls[0]);
 }
 
 #[test]
 fn tier1_pe_specializes_static_booleans_polyvariantly() {
-    let source = r#"module Main where
-  #[inline(never)]
-  loop-mode :: Bool -> I64 -> I64 -> I64
-  loop-mode fast n acc =
-    if n == 0 then acc
-    else
-      let step = if fast then 3 else 1 in
-      loop-mode fast (wrapping-sub-i64 n 1) (wrapping-add-i64 acc step)
-
-  main :: Int
-  main = int-from-i64 (wrapping-add-i64 (loop-mode True 10 0) (loop-mode False 12 0))
-"#;
+    let source = common::cinch_corpus::source("direct_apply_pe", "tier1_pe_specializes_static_booleans_polyvariantly");
     let opts = DriverOptions::default();
     build_and_run("pe-bool-poly-run", source, &opts);
     let text = ir("pe-bool-poly-ir", source, &opts);
@@ -287,26 +205,7 @@ fn tier1_pe_specializes_static_booleans_polyvariantly() {
 
 #[test]
 fn tier1_pe_specializes_static_constructors_and_records() {
-    let source = r#"module Main where
-  data Mode where
-    Scale :: I64 -> Mode
-    Offset :: I64 -> Mode
-
-  #[inline(never)]
-  run-mode :: Mode -> I64 -> I64 -> I64
-  run-mode mode n acc =
-    if n == 0 then acc
-    else
-      case mode of
-        Scale k -> run-mode mode (wrapping-sub-i64 n 1) (wrapping-add-i64 acc (wrapping-mul-i64 k 2))
-        Offset k -> run-mode mode (wrapping-sub-i64 n 1) (wrapping-add-i64 acc k)
-
-  main :: Int
-  main =
-    let cfg1 = Scale 3 in
-    let cfg2 = Offset 2 in
-    int-from-i64 (wrapping-add-i64 (run-mode cfg1 5 0) (run-mode cfg2 6 0))
-"#;
+    let source = common::cinch_corpus::source("direct_apply_pe", "tier1_pe_specializes_static_constructors_and_records");
     let opts = DriverOptions::default();
     build_and_run("pe-ctor-poly-run", source, &opts);
     let text = ir("pe-ctor-poly-ir", source, &opts);
@@ -318,18 +217,7 @@ fn tier1_pe_specializes_static_constructors_and_records() {
 
 #[test]
 fn tier1_pe_specializes_static_int_without_unrolling_recursion() {
-    let source = r#"module Main where
-  #[inline(never)]
-  stride-sum :: I64 -> I64 -> I64 -> I64
-  stride-sum stride n acc =
-    if n == 0 then acc
-    else
-      let next = wrapping-add-i64 acc (if stride == 3 then 4 else 1) in
-      stride-sum stride (wrapping-sub-i64 n 1) next
-
-  main :: Int
-  main = int-from-i64 (wrapping-add-i64 (stride-sum 3 10 0) (stride-sum 1 2 0))
-"#;
+    let source = common::cinch_corpus::source("direct_apply_pe", "tier1_pe_specializes_static_int_without_unrolling_recursion");
     let opts = DriverOptions::default();
     build_and_run("pe-int-bounded-run", source, &opts);
     let text = ir("pe-int-bounded-ir", source, &opts);
@@ -341,19 +229,7 @@ fn tier1_pe_specializes_static_int_without_unrolling_recursion() {
 
 #[test]
 fn tier1_pe_specializes_higher_order_function_argument() {
-    let source = r#"module Main where
-  inc2 :: I64 -> I64
-  inc2 x = wrapping-add-i64 x 2
-
-  #[inline(never)]
-  repeat-apply :: (I64 -> I64) -> I64 -> I64 -> I64
-  repeat-apply f n acc =
-    if n == 0 then acc
-    else repeat-apply f (wrapping-sub-i64 n 1) (f acc)
-
-  main :: Int
-  main = int-from-i64 (repeat-apply inc2 21 0)
-"#;
+    let source = common::cinch_corpus::source("direct_apply_pe", "tier1_pe_specializes_higher_order_function_argument");
     let opts = DriverOptions::default();
     build_and_run("pe-hof-run", source, &opts);
     let text = ir("pe-hof-ir", source, &opts);

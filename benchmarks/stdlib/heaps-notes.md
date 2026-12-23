@@ -50,7 +50,7 @@ and zero leaks. That frontend was compiled by the frozen Rust compiler; its
 full self-built fixed point and the parent Cargo typing gates remain pending.
 The package remains partial until those compiler repair gates pass.
 
-The [retained boundary patch](heaps-before-owner-retention.patch) reverses only
+The [retained boundary patch](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib/heaps-before-owner-retention.patch) reverses only
 the post-clock owner observations in both drivers. Applying it to temporary
 copies with `git apply --unidiff-zero` reconstructs both recorded initial source
 hashes exactly.

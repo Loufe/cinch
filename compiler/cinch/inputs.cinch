@@ -1,0 +1,130 @@
+-- Read a closed interface set before lexing the source's operator chains.
+
+import cinch/document
+import cinch/load (
+  LoadedInterface, ValidatedInterfaces, load-validated-interfaces, load-validated-package-contracts
+)
+import cinch/package (PackageSnapshot, read-ir-snapshot, read-package-snapshot)
+import data/list (elem, map)
+import data/list as list
+import data/path (from-string)
+import data/string as string
+import effect/fs (read)
+import effect/sequencing (ResultSequencing)
+import text/parse (Failed, Outcome, Parsed)
+import text/scan (string-ends-with)
+
+export read-interfaces, embedded-library-home
+export InterfaceInputs, read-interface-inputs, interface-input-files
+export load-client-interface-inputs, interface-package-file
+export read-client-interfaces, read-validated-interfaces
+
+data InterfaceInputs
+  | InterfaceFiles: list/List (String, String, String) -> InterfaceInputs
+  | InterfacePackage: String -> InterfaceInputs
+
+-- Source replacement is reserved for defining homes in the pinned
+-- compiler-owned base package. Ordinary interface collisions still refuse.
+embedded-library-home: String -> Bool
+embedded-library-home name = elem name embedded-homes
+embedded-homes: list/List String
+embedded-homes =
+  ["data/core", "data/ordering", "relation/eq", "relation/ord",
+  "algebra/arithmetic", "algebra/bits", "function/combinators", "data/nat",
+  "data/int", "data/option", "data/result", "data/list",
+  "data/enum", "data/char", "data/bool", "data/machine",
+  "data/bytes", "data/bytes-builder", "data/map", "data/string",
+  "data/json", "data/producer", "data/target", "data/path",
+  "effect/sequencing", "effect/concurrent", "effect/clock", "effect/fs",
+  "effect/process", "effect/io", "data/from-list", "data/from-map",
+  "text/show", "data/symbol", "prelude", "algebra/semigroup",
+  "algebra/group", "algebra/semiring", "algebra/monoid", "category/functor",
+  "category/applicative", "category/monad", "category/alternative", "category/foldable",
+  "category/traversable", "data/identity", "data/const", "data/compose",
+  "data/non-empty", "data/sorted", "data/non-zero", "data/ascii",
+  "data/set", "data/hash", "text/codec", "data/hash-map",
+  "effect/reader", "effect/arena", "effect/allocator", "effect/throw",
+  "algebra/commutative", "data/finite", "effect/test/property", "effect/test/mutate"]
+field: String -> Json -> Json
+field name doc = case doc of
+  JObj key value rest -> if name == key then value else field name rest
+  other -> JNull
+
+rows: (seq: ResultSequencing String) => Json -> Result String (list/List (String, String, String))
+rows items = case items of
+  JArr (JArr (JStr name) (JArr (JStr hash) (JArr (JStr path) JArrEnd))) rest -> do
+    more <- rows rest
+    Ok ((name, hash, path) : more)
+  JArrEnd -> Ok []
+  other -> Err "malformed interface manifest rows"
+
+read-files: (seq: ResultSequencing String) => list/List (String, String, String) -> [IO] Result String (list/List (String, String, Bytes))
+read-files inputs = case inputs of
+  [] -> Ok []
+  (name, hash, path) : rest -> case read (from-string path) of
+    Err _ -> Err (string/concat "cannot read interface: " path)
+    Ok src -> do
+      others <- read-files rest
+      Ok ((name, hash, src) : others)
+
+read-interface-references: String -> [IO] Result String (list/List (String, String, String))
+read-interface-references path = case read (from-string path) of
+  Err _ -> Err (string/concat "cannot read interface manifest: " path)
+  Ok src -> case parse-json path src of
+    Parsed doc [] -> case field "schema" doc of
+      JNum version ->
+        if version == 1 then rows (field "interfaces" doc)
+        else Err "unsupported interface manifest schema"
+      other -> Err "missing interface manifest schema"
+    other -> Err "interface manifest is not valid JSON"
+
+load-interface-references: (seq: ResultSequencing String) => list/List (String, String, String) -> [IO] Result String ValidatedInterfaces
+load-interface-references inputs = do
+  files <- read-files inputs
+  load-validated-interfaces files
+
+read-interface-inputs: (seq: ResultSequencing String) => String -> [IO] Result String InterfaceInputs
+read-interface-inputs path =
+  if string-ends-with ".cpk" path then Ok (InterfacePackage path)
+  else do
+    inputs <- read-interface-references path
+    Ok (InterfaceFiles inputs)
+
+interface-input-files: InterfaceInputs -> list/List String
+interface-input-files inputs = case inputs of
+  InterfaceFiles rows -> map (\triple -> case triple of (home, digest, path) -> path) rows
+  InterfacePackage path -> [path]
+
+interface-package-file: InterfaceInputs -> Option String
+interface-package-file inputs = case inputs of
+  InterfacePackage path -> Some path
+  other -> None
+
+load-client-interface-inputs: (seq: ResultSequencing String) => Bool -> InterfaceInputs -> Option String -> [IO] Result String (ValidatedInterfaces, Option PackageSnapshot)
+load-client-interface-inputs ir-only inputs metadata = case inputs of
+  InterfacePackage path -> do
+    pair <- if ir-only then read-ir-snapshot path else read-package-snapshot path
+    case pair of
+      (documents, package-snapshot) -> do
+        checked <- load-validated-package-contracts documents
+        case metadata of
+          Some file | path == file -> Ok (checked, Some package-snapshot)
+          _ -> Ok (checked, None)
+  InterfaceFiles rows -> do
+    checked <- load-interface-references rows
+    Ok (checked, None)
+
+read-validated-interfaces: (seq: ResultSequencing String) => String -> [IO] Result String ValidatedInterfaces
+read-validated-interfaces path = read-client-interfaces False path
+
+read-client-interfaces: (seq: ResultSequencing String) => Bool -> String -> [IO] Result String ValidatedInterfaces
+read-client-interfaces ir-only path = do
+  inputs <- read-interface-inputs path
+  pair <- load-client-interface-inputs ir-only inputs None
+  case pair of
+    (checked, _) -> Ok checked
+
+read-interfaces: (seq: ResultSequencing String) => String -> [IO] Result String (list/List LoadedInterface)
+read-interfaces path = do
+  checked <- read-validated-interfaces path
+  Ok checked.interfaces-members

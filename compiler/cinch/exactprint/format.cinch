@@ -1,0 +1,84 @@
+-- | cinch/exactprint/format: format only newly written syntax fragments.
+--
+-- New fragments come from meta quotations or plugin replacements. The
+-- surrounding module is never reformatted. Formatting strips any template
+-- indentation and prefixes continuation lines with the anchor line's
+-- existing indentation, preserving line endings from the source.
+
+import algebra/semigroup ((<>))
+import cinch/exactprint/types
+import data/bytes (get, len)
+import data/bytes as bytes
+import data/char (code)
+import data/list (Cons, List, Nil, map, reverse)
+import data/machine (checked-u64-to-i64, wrapping-i64-to-u64)
+import data/nat (from-i64)
+import data/nat as nat
+import data/string (char-at, concat, concat-all, empty, from-bytes)
+import text/lex (bytes-slice, span-start)
+import text/lex/token (Span)
+import text/scan (string-drop, string-split-on)
+
+export anchor-indent, format-fragment, format-replacement
+
+u64-nat: U64 -> Nat
+u64-nat u = case checked-u64-to-i64 u of
+  Some i -> if 0 <= i then from-i64 i else 0
+  None -> 0
+
+byte-eq: Bytes -> Nat -> Nat -> Bool
+byte-eq b i v = case decide (i < bytes/len b) of
+  Yes w -> get b i == v
+  No w -> False
+
+-- Walk backward to the beginning of the line containing `offset`.
+line-start: Bytes -> Nat -> Nat
+line-start src at =
+  if at == 0 then 0
+  else if byte-eq src (at - 1) 10 then at
+  else line-start src (at - 1)
+
+line-prefix-at: Bytes -> U64 -> Bytes
+line-prefix-at src offset =
+  let at = u64-nat offset
+      len = bytes/len src
+      safe-at = if at <= len then at else len
+      begin = line-start src safe-at
+      indent-len = count-indent src begin safe-at 0
+  in bytes-slice src (nat-to-u64 begin) (nat-to-u64 (begin + indent-len))
+
+count-indent: Bytes -> Nat -> Nat -> Nat -> Nat
+count-indent src at end n =
+  if at >= end then n
+  else if byte-eq src at 32 || byte-eq src at 9 then count-indent src (at + 1) end (n + 1)
+  else n
+
+nat-to-u64: Nat -> U64
+nat-to-u64 n = case nat/checked-to-i64 n of
+  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
+  None -> 0
+
+anchor-indent: Bytes -> Span -> String
+anchor-indent src sp =
+  case from-bytes (line-prefix-at src (span-start sp)) of
+    Some s -> s
+    None -> empty
+
+#[diverges]
+lstrip-line: String -> String
+lstrip-line s =
+  case char-at s 0 of
+    Some c -> if code c == 32 || code c == 9 then lstrip-line (string-drop 1 s) else s
+    None -> s
+
+-- Prefix every continuation line with the anchor. The first line begins at
+-- the replacement span and inherits whatever indentation already precedes
+-- that span in the source.
+format-fragment: String -> String -> String
+format-fragment anchor fragment =
+  case string-split-on "\n" fragment of
+    [] -> ""
+    first : rest -> concat-all (lstrip-line first : map (\line -> if line == "" then "" else anchor <> lstrip-line line) rest)
+
+format-replacement: Bytes -> Span -> String -> String
+format-replacement src sp fragment = format-fragment (anchor-indent src sp) fragment

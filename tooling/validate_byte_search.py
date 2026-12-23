@@ -27,7 +27,7 @@ def consumer(expressions:list[str],width:int=64)->str:
         number=first//width;name=f'checks{number}'
         source+=f'\n  -- | Observe independent public query fixture batch {number}.\n  {name} :: Unit -> Bool\n  {name} unit = all [\n'+',\n'.join(f'    ({value})' for value in expressions[first:first+width])+'\n    ]\n'
         dispatch=f'if batch == "{number}" then {name} () else '+dispatch
-    return source+'\n  -- | Execute only the selected bounded poison-quarantine batch.\n  selected :: String -> Bool\n  selected batch = '+dispatch+'\n  -- | Observe one independent process batch.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n'
+    return source+'\n  -- | Execute only the selected bounded poison-quarantine batch.\n  selected :: String -> Bool\n  selected batch = '+dispatch+'\n  -- | Observe one independent process batch.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process/args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n'
 
 
 def run(command:list[str],**kwargs)->subprocess.CompletedProcess:
@@ -50,7 +50,7 @@ def main()->None:
     args=parser.parse_args()
     fixture_path=ROOT/'seed/tests/fixtures/byte-search-vectors.json';fixture=json.loads(fixture_path.read_text())
     compiler=args.compiler.parent/'cinch' if args.native_interfaces else args.compiler
-    report={'compiler_sha256':digest(compiler),'frontend_sha256':digest(args.compiler),'source_sha256':digest(ROOT/'seed/prelude/Data/Bytes/Search.cinch'),'fixture_sha256':digest(fixture_path),'source_distributed_kernel':True,'changed_embedded_constructor_validation_claimed':False,'native_base_interfaces_sha256':digest(args.native_interfaces) if args.native_interfaces else None,'results':[]}
+    report={'compiler_sha256':digest(compiler),'frontend_sha256':digest(args.compiler),'source_sha256':digest(ROOT/'packages/stdlib/data/bytes/search.cinch'),'fixture_sha256':digest(fixture_path),'source_distributed_kernel':True,'changed_embedded_constructor_validation_claimed':False,'native_base_interfaces_sha256':digest(args.native_interfaces) if args.native_interfaces else None,'results':[]}
     for group in args.groups:
         work=args.artifacts/group;work.mkdir(parents=True,exist_ok=True)
         rows=fixture.get(group,[None])[args.first:]

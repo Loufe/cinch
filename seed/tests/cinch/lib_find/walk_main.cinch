@@ -1,0 +1,163 @@
+
+
+-- `<>` (the curated list append the expectations are built with) is
+-- not in the facade's surface, so the class module is imported; the
+-- `infixr 6 <>` that `Algebra.Semigroup` declares travels with that
+-- import, so this module parses it infix with no local declaration.
+import data/path as path
+import data/list as list
+import algebra/semigroup
+import data/path (Path, from-string, to-string)
+import effect/fs
+import effect/find
+
+root: Path
+root = from-string __DIR__
+
+under: Path -> String -> Path
+under p n = path/join p (from-string n)
+
+a-dir: Path
+a-dir = under root "a"
+
+b-dir: Path
+b-dir = under root "b"
+
+empty-dir: Path
+empty-dir = under root "empty"
+
+nested: Path
+nested = under a-dir "nested"
+
+f1: Path
+f1 = under a-dir "f1.txt"
+
+zed: Path
+zed = under a-dir "z.txt"
+
+deep: Path
+deep = under nested "deep.txt"
+
+deep2: Path
+deep2 = under nested "deep2.txt"
+
+f2: Path
+f2 = under b-dir "f2.txt"
+
+-- The file this program writes through `Fs`: the walk must report it,
+-- so the seed is what makes the tree the capability's, not Rust's.
+seed: forall r. [IO r] Bool
+seed = case write f2 (to-bytes "f2") of
+  Ok _ -> True
+  Err e -> False
+
+-- Path identity for the checks: the texts the walk reports.
+same-paths: list/List Path -> list/List Path -> Bool
+same-paths xs ys = case xs of
+  list/Nil -> case ys of
+    list/Nil -> True
+    list/Cons b bs -> False
+  list/Cons x xr -> case ys of
+    list/Nil -> False
+    list/Cons y yr -> case to-string x == to-string y of
+      True -> same-paths xr yr
+      False -> False
+
+continue-all: Path -> Step
+continue-all p = Continue
+
+-- The pre-order expectation in the pieces the checks share: the head
+-- [root, a, a/f1.txt], then [nested, nested/deep.txt,
+-- nested/deep2.txt], then [a/z.txt, b, b/f2.txt, empty].
+order-head: list/List Path
+order-head = list/Cons root (list/Cons a-dir (list/Cons f1 list/Nil))
+
+order-nested: list/List Path
+order-nested = list/Cons nested (list/Cons deep (list/Cons deep2 list/Nil))
+
+order-tail: list/List Path
+order-tail = list/Cons zed (list/Cons b-dir (list/Cons f2 (list/Cons empty-dir list/Nil)))
+
+expected-order: list/List Path
+expected-order = order-head <> order-nested <> order-tail
+
+check-root-first: forall r. [IO r] Bool
+check-root-first = case find root continue-all of
+  Err e -> False
+  Ok ps -> case ps of
+    list/Nil -> False
+    list/Cons p rest -> to-string p == to-string root
+
+check-order: forall r. [IO r] Bool
+check-order = case find root continue-all of
+  Err e -> False
+  Ok ps -> same-paths ps expected-order
+
+-- Pruning `nested` drops its contents; pruning a FILE (`a/f1.txt`)
+-- must keep reporting it, so one visitor pins both.
+pruner: Path -> Step
+pruner p = case to-string p == to-string nested of
+  True -> Prune
+  False -> case to-string p == to-string f1 of
+    True -> Prune
+    False -> Continue
+
+prune-order: list/List Path
+prune-order = list/Cons root (list/Cons a-dir (list/Cons f1 (list/Cons nested list/Nil))) <> order-tail
+
+check-prune: forall r. [IO r] Bool
+check-prune = case find root pruner of
+  Err e -> False
+  Ok ps -> same-paths ps prune-order
+
+stopper: Path -> Step
+stopper p = case to-string p == to-string deep of
+  True -> Stop
+  False -> Continue
+
+stop-order: list/List Path
+stop-order = order-head <> list/Cons nested (list/Cons deep list/Nil)
+
+check-stop: forall r. [IO r] Bool
+check-stop = case find root stopper of
+  Err e -> False
+  Ok ps -> same-paths ps stop-order
+
+prune-every: Path -> Step
+prune-every p = Prune
+
+-- Pruning at the root reports the root and nothing else.
+check-root-prune: forall r. [IO r] Bool
+check-root-prune = case find root prune-every of
+  Err e -> False
+  Ok ps -> same-paths ps (list/Cons root list/Nil)
+
+files-order: list/List Path
+files-order = list/Cons f1 (list/Cons deep (list/Cons deep2 list/Nil)) <> list/Cons zed (list/Cons f2 list/Nil)
+
+dirs-order: list/List Path
+dirs-order = list/Cons root (list/Cons a-dir (list/Cons nested list/Nil)) <> list/Cons b-dir (list/Cons empty-dir list/Nil)
+
+check-filters: forall r. [IO r] Bool
+check-filters = case files root of
+  Err e -> False
+  Ok fs -> case same-paths fs files-order of
+    False -> False
+    True -> case dirs root of
+      Err e -> False
+      Ok ds -> same-paths ds dirs-order
+
+checks: forall r. [IO r] Int
+checks =
+  let c1 = if check-root-first () then 0 else 2 in
+  let c2 = if check-order () then 0 else 4 in
+  let c3 = if check-prune () then 0 else 8 in
+  let c4 = if check-stop () then 0 else 16 in
+  let c5 = if check-root-prune () then 0 else 32 in
+  let c6 = if check-filters () then 0 else 64 in
+  c1 + c2 + c3 + c4 + c5 + c6
+
+main: [IO r] Int
+main = case seed () of
+    False -> 1
+    True -> checks

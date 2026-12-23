@@ -1,0 +1,66 @@
+import effect/watch as watch
+import algebra/semigroup
+import data/bytes
+import data/int
+import data/option hiding (from-list)
+import data/path (from-string)
+import data/result hiding (from, map)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, get-u8-at, from-i64, compare)
+import effect/fs (write)
+import effect/watch (
+  error-message, clock-text, batch-json, filter-suffix, open, close, clock, sync, query-since)
+import text/scan (string-index-of)
+
+foreign import ccall "write" raw-c-write: I32 -> I64 -> I64 -> [Global, IO] I64
+
+#[inline(never)]
+hold-bytes: forall a. Bytes -> a -> a
+hold-bytes b res =
+  let _ = len b in
+  res
+
+println: String -> [Global, IO] Unit
+println s = do
+  let bs = to-bytes (s <> "\n")
+  _ <- hold-bytes bs (raw-c-write 1 (bytes-data bs) (len-i64 bs))
+  ()
+
+main: [Global, IO, IO r] Int
+main =
+  let root-dir = "{{_n_watched_escaped}}" in
+  let cfg = watch/Config
+        { settle-ms = 15
+        , max-settle-ms = 150
+        , ignore-unchanged-content = True
+        , use-default-ignores = True
+        , load-project-config = True
+        } in
+  case open root-dir cfg of
+    Err e -> do
+      _ <- println ("open failed: " <> error-message e)
+      1
+    Ok w ->
+      case clock w of
+        Err e -> do
+          _ <- close w
+          2
+        Ok c0 -> do
+          _ <- println ("clock0=" <> clock-text c0)
+          _ <- ignore (write (from-string (root-dir <> "/Live.cinch")) (to-bytes "module Live where\n"))
+          case sync w 2000 of
+            Err e -> do
+              _ <- close w
+              3
+            Ok c1 -> do
+              _ <- println ("clock1=" <> clock-text c1)
+              case query-since w c0 (filter-suffix "cinch") of
+                Err e -> do
+                  _ <- close w
+                  4
+                Ok batch -> do
+                  let js = batch-json batch
+                  _ <- println ("batch=" <> js)
+                  _ <- close w
+                  case string-index-of "Live.cinch" js of
+                    Some _ -> 0
+                    None -> 5

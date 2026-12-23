@@ -9,11 +9,11 @@ fn run(source: &str) {
     for (name, source) in [
         (
             "Data.Bytes.Utf8",
-            include_str!("../prelude/Data/Bytes/Utf8.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), source).unwrap();
@@ -65,17 +65,77 @@ fn utf8_bounded_spans_preserve_exact_fringe_and_alias_semantics() {
     run(include_str!("fixtures/utf8-span-controls.cinch"));
 }
 
+/// Whole-buffer checks agree with Rust for every byte pair and mixed-width scalar boundaries.
+#[test]
+fn utf8_validation_and_first_error_agree_with_rust() {
+    fn observe(input: &[u8]) -> u64 {
+        match std::str::from_utf8(input) {
+            Ok(_) => 1,
+            Err(error) => 2 + error.valid_up_to() as u64,
+        }
+    }
+
+    let mut expected = 0u64;
+    let mut buffer = [0; 48];
+    for pair in 0..=u16::MAX {
+        let start = usize::from(pair % 33);
+        buffer[start..start + 2].copy_from_slice(&pair.to_le_bytes());
+        expected = expected
+            .wrapping_mul(1099511628211)
+            .wrapping_add(observe(&buffer));
+        buffer[start..start + 2].fill(0);
+    }
+
+    let vectors: &[&[u8]] = &[
+        b"",
+        b"\xc2\x80",
+        b"\xdf\xbf",
+        b"\xe0\xa0\x80",
+        b"\xed\x9f\xbf",
+        b"\xee\x80\x80",
+        b"\xf0\x90\x80\x80",
+        b"\xf4\x8f\xbf\xbf",
+        b"\xc0\xbf",
+        b"\xe0\x9f\xbf",
+        b"\xed\xa0\x80",
+        b"\xf0\x8f\xbf\xbf",
+        b"\xf4\x90\x80\x80",
+        b"\xf5\x80\x80\x80",
+        b"\xf0\x90A\x80",
+        b"\xc2\xa2\xe2\x82\xac\xf0\x9f\x9a\x80",
+    ];
+    let mut cases = String::new();
+    for vector in vectors {
+        for width in 0..=vector.len() {
+            let partial = &vector[..width];
+            let literal = partial.iter().map(u8::to_string).collect::<Vec<_>>().join(",");
+            let mut input = [0; 16].to_vec();
+            input.extend_from_slice(partial);
+            let final_code = observe(&input);
+            input.resize(48, 0);
+            let padded_code = observe(&input);
+            cases.push_str(&format!(
+                " && vector-ok (bytes/from-u8s [{literal}]) {final_code} {padded_code}"
+            ));
+        }
+    }
+
+    run(&include_str!("fixtures/utf8-validation-consumer.cinch")
+        .replace("PAIR_CHECKSUM", &expected.to_string())
+        .replace("VECTOR_CASES", &cases));
+}
+
 /// Every byte-layer declaration, constructor and arithmetic helper has canonical documentation.
 #[test]
 fn utf8_declarations_have_canonical_documentation() {
-    let source = include_str!("../prelude/Data/Bytes/Utf8.cinch");
-    let name = "Data.Bytes.Utf8";
-    let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+    let source = include_str!("../../packages/stdlib/data/bytes/utf8.cinch");
+    let name = "data/bytes/utf8";
+    let parsed = common::stage3_cli::doc_extract(source, Some(name), name).unwrap();
     assert!(parsed.doc.is_some());
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc
@@ -91,32 +151,8 @@ fn utf8_declarations_have_canonical_documentation() {
 #[test]
 fn utf8_readonly_kernels_compile_for_foreign_targets() {
     let kernels = [
-        include_str!("../prelude/Data/Bytes/Utf8.cinch"),
-        r#"-- | Root complete public UTF-8 validation, decoding, counting, encoding and repair kernels.
-module Main where
-  import Data.Bool
-  import Data.Bytes
-  import Data.Bytes.Utf8
-  import Data.Machine
-  import Data.Nat
-  import Data.Option
-
-  -- | Exercise SIMD ASCII scanning, 4-byte multibyte decode, rune encoding and repair.
-  main :: Int
-  main =
-    let raw = bytes-from-u8s [97,98,99,100,101,102,103,104,105,106,107,108,109,110,111,112,240,159,166,128] in
-    let ok = utf8-valid raw in
-    let count = utf8-count raw in
-    let between = utf8-count-between raw 0 20 in
-    let step = utf8-decode-at raw 16 in
-    let last = utf8-last raw in
-    let full = utf8-full-rune raw in
-    let encoded = utf8-encode-rune 129408 in
-    let repaired = utf8-repair raw encoded in
-    let width-ok = utf8-step-width step == 4 && utf8-step-width last == 4 in
-    let between-ok = case between of Some n -> n == 17; None -> False in
-    if ok && count == 17 && between-ok && width-ok && full && bytes-len repaired == 20 then 0 else 1
-"#,
+        include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
+        common::cinch_corpus::source("lib_utf8", "utf8_readonly_kernels_compile_for_foreign_targets"),
     ]
     .join("\n");
     let directory = tempfile::tempdir().unwrap();

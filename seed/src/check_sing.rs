@@ -18,6 +18,7 @@ impl Checker {
 
     /// Replace exact occurrences of a rigid singleton target (`Ty::Param`,
     /// `Ty::Idx(ITerm::Var)`, or `Ty::Idx(ITerm::LocalValue)`) inside `ty`.
+    #[crate::grows_stack]
     fn subst_sing_target(ty: &Ty, target: &Ty, replacement: &Ty) -> Ty {
         if ty == target {
             return replacement.clone();
@@ -79,6 +80,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn subst_iterm_exact(it: &ITerm, target: &ITerm, replacement: &ITerm) -> ITerm {
         if it == target {
             return replacement.clone();
@@ -138,6 +140,7 @@ impl Checker {
     /// Uses constants/constructors directly when `val` is concrete, or reuses
     /// in-scope `Sing` witnesses from `env.locals` when `val` contains rigid
     /// promoted variables.
+    #[crate::grows_stack]
     fn synthesize_sing(
         &mut self,
         env: &mut Env,
@@ -227,7 +230,7 @@ impl Checker {
                         for (ft, av) in runtime_fields.iter().zip(args.iter()) {
                             cores.push(self.synthesize_sing(env, ft, av, span)?);
                         }
-                        let gid = GlobalId(format!("{}.{}", val_info.module, val_info.name));
+                        let gid = GlobalId::from_interned(format!("{}.{}", val_info.module, val_info.name).into());
                         let inst: Vec<Ty> = if let ValueKind::Ctor { ty_params, .. } = &val_info.kind {
                             ty_args.into_iter().take(ty_params.len()).collect()
                         } else {
@@ -280,6 +283,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn synthesize_sing_idx(
         &mut self,
         env: &mut Env,
@@ -360,6 +364,7 @@ impl Checker {
     /// Emit a runtime call to an already-compiled promoted function `pfn` on
     /// `arg_cores` (whose runtime types are `arg_carriers`), resolving any
     /// polymorphic type arguments through `self.infer_variable`.
+    #[crate::grows_stack]
     fn emit_promoted_runtime_call(
         &mut self,
         pfn: &crate::promote::PromotedFn,
@@ -412,6 +417,7 @@ impl Checker {
     /// Emit a runtime binary operator (`+`, `-`, `*`, `==`, `<`, `&&`, etc.)
     /// on two already-elaborated runtime values by checking the synthetic call
     /// through Cinch's own operator/class resolution.
+    #[crate::grows_stack]
     fn emit_sing_binop_runtime(
         &mut self,
         op_name: &str,
@@ -466,6 +472,7 @@ impl Checker {
     /// Emit a runtime boolean equality test `l1 == l2` for ANY carrier type
     /// (works for scalars, `String`, tuples, `List`, `Option`, and user `data`
     /// types even without an explicit `Eq` instance!).
+    #[crate::grows_stack]
     fn emit_sing_eq_bool(
         &mut self,
         l1: LocalId,
@@ -558,14 +565,14 @@ impl Checker {
                     let con_pat = |c: &str, ps: Vec<ast::Pat>| {
                         ast::Pat::Con(ast::ConPath { segments: vec![nm(c)] }, ps, span)
                     };
-                    let alt = |pat: ast::Pat, body: ast::Term| ast::Alt {
+                    let alt = |pat: ast::Pat, body: ast::Term| ast::Alt::Arm(ast::AltArm {
                         attrs: Vec::new(),
                         pat,
                         guard: None,
                         guard_attrs: Vec::new(),
                         body,
                         span,
-                    };
+                    });
                     let bool_con = |b: &str| ast::Term::Con(ast::ConPath { segments: vec![nm(b)] });
                     let nil_branch = ast::Term::Case(
                         Box::new(var("$ys")),
@@ -593,9 +600,9 @@ impl Checker {
                                         span,
                                     )),
                                     els: Box::new(bool_con("False")),
-                                    cond_attrs: Vec::new(),
-                                    then_attrs: Vec::new(),
-                                    else_attrs: Vec::new(),
+                                    cond_attrs: crate::core::CompactVec::new(),
+                                    then_attrs: crate::core::CompactVec::new(),
+                                    else_attrs: crate::core::CompactVec::new(),
                                     span,
                                 },
                             ),
@@ -713,6 +720,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn try_emit_eq_class(
         &mut self,
         l1: LocalId,
@@ -752,11 +760,7 @@ impl Checker {
                 for w in &self.wants[wants_len..] {
                     let wanted = self.uni.zonk_class(&w.class);
                     let (_, _guard) = self.uni.enter_snapshot();
-                    let mut resolver = DictionaryResolver {
-                        checker: self,
-                        uni: ResolverUni::Shared(&self.uni),
-                        transfers: Vec::new(),
-                    };
+                    let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
                     if resolver.solve(&wanted, &w.scope, 0, w.span).is_err() {
                         ok = false;
                         break;
@@ -794,6 +798,7 @@ impl Checker {
     /// Check a term directly against an expected `Sing carrier val` type.
     /// Returns `Some(Ok(core))` or `Some(Err(e))` if handled, or `None` to fall
     /// back to normal bidirectional checking.
+    #[crate::grows_stack]
     fn try_check_against_sing(
         &mut self,
         env: &mut Env,
@@ -883,8 +888,8 @@ impl Checker {
                 if let Err(m) = self.uni.unify(&list_val, &zval) {
                     return Some(Err(Error::at(*lspan, m)));
                 }
-                let nil_gid = GlobalId(format!("{}.Nil", "Data.Core"));
-                let cons_gid = GlobalId(format!("{}.Cons", "Data.Core"));
+                let nil_gid = GlobalId::from_interned(format!("{}.Nil", "data/core").into());
+                let cons_gid = GlobalId::from_interned(format!("{}.Cons", "data/core").into());
                 let mut acc = ECore::Ctor(nil_gid, vec![elem_carrier.clone()]);
                 for ic in item_cores.into_iter().rev() {
                     acc = app_spine(
@@ -963,7 +968,7 @@ impl Checker {
                     self.uni
                         .unify(&ctor_val, &zval)
                         .map_err(|m| Error::at(*aspan, m))?;
-                    let gid = GlobalId(format!("{}.{}", val_info.module, val_info.name));
+                    let gid = GlobalId::from_interned(format!("{}.{}", val_info.module, val_info.name).into());
                     let inst: Vec<Ty> = if let ValueKind::Ctor { ty_params, .. } = &val_info.kind {
                         ty_args.into_iter().take(ty_params.len()).collect()
                     } else {
@@ -978,6 +983,7 @@ impl Checker {
 
     /// Recursive GADT equality refinement for `Refl :: Same a a` matched
     /// against `Same lhs rhs` (works for types, promoted data, and indices).
+    #[crate::grows_stack]
     fn match_refl_eq(
         &mut self,
         lhs: &Ty,
@@ -1067,6 +1073,7 @@ impl Checker {
     /// - `from-sing s` -> `(s_core, carrier)` (zero instructions!)
     /// - `with-sing v (\s -> body)` -> `let s = v in body` (zero copy, zero closure!)
     /// - `sing-eq s1 s2` -> `Option (Same v1 v2)`
+    #[crate::grows_stack]
     fn try_sing_builtin_app(
         &mut self,
         env: &mut Env,
@@ -1233,13 +1240,13 @@ impl Checker {
 
                     let same_ty = Ty::Adt("Same".into(), vec![self.uni.zonk(&v1), self.uni.zonk(&v2)]);
                     let opt_ty = Ty::Adt(crate::known::OPTION.into(), vec![same_ty.clone()]);
-                    let refl_core = ECore::Ctor(GlobalId("<builtin>.Refl".into()), vec![self.uni.zonk(&v1)]);
+                    let refl_core = ECore::Ctor(GlobalId::new("<builtin>.Refl"), vec![self.uni.zonk(&v1)]);
                     let some_core = app_spine(
-                        ECore::Ctor(GlobalId(format!("{}.Some", "Data.Core")), vec![same_ty.clone()]),
+                        ECore::Ctor(GlobalId::from_interned(format!("{}.Some", "data/core").into()), vec![same_ty.clone()]),
                         vec![refl_core],
                     );
                     let none_core = ECore::Ctor(
-                        GlobalId(format!("{}.None", "Data.Core")),
+                        GlobalId::from_interned(format!("{}.None", "data/core").into()),
                         vec![same_ty],
                     );
                     let branch = ECore::If(
@@ -1261,6 +1268,7 @@ impl Checker {
 
     /// Cheap syntactic peek to decide if any call argument is clearly a `Sing`
     /// value, so normal non-singleton calls pay zero overhead.
+    #[crate::grows_stack]
     fn term_looks_like_sing(&self, env: &Env, term: &ast::Term) -> bool {
         match term {
             ast::Term::Var(vp) => {
@@ -1274,8 +1282,8 @@ impl Checker {
                 }
                 false
             }
-            ast::Term::Ann(_, ast::Type::App(h, _, _), _) => {
-                matches!(h.as_ref(), ast::Type::Con(cp, _) if cp.parts().as_slice() == ["Sing"])
+            ast::Term::Ann(_, ty, _) => {
+                matches!(ty.as_ref(), ast::Type::App(h, _, _) if matches!(h.as_ref(), ast::Type::Con(cp, _) if cp.parts().as_slice() == ["Sing"]))
             }
             ast::Term::App(head, args, _) => {
                 if let ast::Term::Var(vp) = head.as_ref() {
@@ -1296,7 +1304,7 @@ impl Checker {
                                 .iter()
                                 .map(|q| q.text.as_str())
                                 .collect::<Vec<_>>()
-                                .join("."),
+                                .join("/"),
                         )
                     };
                     if let Ok(v) = self.lookup_value(qual_str.as_deref(), &vp.name.text) {
@@ -1318,13 +1326,13 @@ impl Checker {
                         let is_promoted_or_op = self.uni.has_promoted_fn(&id)
                             || (vp.quals.is_empty()
                                 && (vp.name.text == "not"
-                                    || Self::promoted_binop_of(&vp.name.text).is_some()));
+                                    || self.promoted_binop(&vp.quals, &vp.name.text).is_some()));
                         if !is_promoted_or_op {
                             return false;
                         }
                     } else if vp.quals.is_empty()
                         && vp.name.text != "not"
-                        && Self::promoted_binop_of(&vp.name.text).is_none()
+                        && self.promoted_binop(&vp.quals, &vp.name.text).is_none()
                     {
                         return false;
                     }
@@ -1336,6 +1344,7 @@ impl Checker {
     }
 
     /// Infer or check one argument of a singleton-lifted call as `Sing carrier val`.
+    #[crate::grows_stack]
     fn check_sing_lifted_arg(
         &mut self,
         env: &mut Env,
@@ -1373,6 +1382,7 @@ impl Checker {
     /// 2. Any promoted binary/unary operator (`+`, `-`, `*`, `==`, `<`, `&&`, `not`)
     ///    on `Sing` arguments.
     /// 3. Any data constructor `C s1 s2 ...` applied to `Sing` arguments.
+    #[crate::grows_stack]
     fn try_infer_sing_lifted_app(
         &mut self,
         env: &mut Env,
@@ -1420,7 +1430,7 @@ impl Checker {
                     }
                     let res_carrier = self.uni.zonk(&Self::subst_ty(parent_ty, &param_map));
                     let inst: Vec<Ty> = fresh_params.into_iter().map(|t| self.uni.zonk(&t)).collect();
-                    let gid = GlobalId(format!("{}.{}", val_info.module, val_info.name));
+                    let gid = GlobalId::from_interned(format!("{}.{}", val_info.module, val_info.name).into());
                     let core = app_spine(ECore::Ctor(gid, inst), arg_cores);
                     let res_val = Ty::Adt(ci.identity.clone().into(), arg_vals);
                     Ok((core, Ty::Adt("Sing".into(), vec![res_carrier, res_val])))
@@ -1441,13 +1451,13 @@ impl Checker {
                                 CBranch::new(ECore::Bool(true)),
                             );
                             let res_val = self.uni.zonk(&Ty::Adt(
-                                format!("{}Data.Bool.not", crate::promote::PROMOTED_FN_PREFIX).into(),
+                                format!("{}data/bool.not", crate::promote::PROMOTED_FN_PREFIX).into(),
                                 vec![av],
                             ));
                             Ok((core, Ty::Adt("Sing".into(), vec![Ty::Bool, res_val])))
                         })());
                     }
-                    if let Some(op) = Self::promoted_binop_of(&vp.name.text) {
+                    if let Some(op) = self.promoted_binop(&vp.quals, &vp.name.text) {
                         if args.len() == 2 {
                             return Some((|| {
                                 use crate::promote::PBinOp;
@@ -1528,7 +1538,7 @@ impl Checker {
                             .iter()
                             .map(|q| q.text.as_str())
                             .collect::<Vec<_>>()
-                            .join("."),
+                            .join("/"),
                     )
                 };
                 let pfn = self.lookup_promoted_fn(qual_str.as_deref(), &vp.name.text, span).ok().flatten()?;
@@ -1574,6 +1584,7 @@ impl Checker {
     /// Uses ordinary constructors, booleans, tuples, and literals; refines
     /// `val` in every branch; statically refutes impossible arms; and emits
     /// the exact same runtime `Case`/`If` on `carrier` with zero wrapper unboxing!
+    #[crate::grows_stack]
     fn compile_sing_rows(
         &mut self,
         rows: Vec<Row>,
@@ -1921,7 +1932,7 @@ impl Checker {
                                     *span,
                                     format!(
                                         "constructor {} expects {} field patterns, got {}",
-                                        p.parts().join("."),
+                                        p.parts().join("/"),
                                         arity,
                                         args.len()
                                     ),

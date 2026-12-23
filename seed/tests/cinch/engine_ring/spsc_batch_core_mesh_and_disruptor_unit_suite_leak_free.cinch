@@ -1,0 +1,131 @@
+
+import engine/ring/spsc as spsc
+import engine/ring/disruptor as disruptor
+import data/bool as bool
+import data/int as int
+import data/list
+import data/machine
+import data/option hiding (map)
+import engine/types
+import engine/ring/spsc (
+  pop-envelope-is-some, pop-envelope-msg, try-push, try-pop-unboxed, is-full, core-mesh-new,
+  core-mesh-destroy, core-mesh-ring-for, core-mesh-send, core-mesh-recv-unboxed)
+import engine/ring/disruptor (
+  Single, Disruptor, ClaimToken, YieldSpin, published-cursor-addr, try-claim, with-claim,
+  claim-write-msg, publish, write-and-publish, read-slot, commit-consumer, barrier-new,
+  barrier-wait-for)
+
+make-msg: U64 -> MsgEnvelope
+make-msg seq =
+  msg-envelope-make 7 (core-id 1) (core-id 2) seq
+    (wrapping-mul-u64 seq 3)
+    (wrapping-add-u64 seq 11)
+    (wrapping-xor-u64 seq 0xCAFEBABE)
+    4 5 6
+
+wrapping-xor-u64: U64 -> U64 -> U64
+wrapping-xor-u64 a b = bit-xor-u64 a b
+
+test-spsc-basic: [IO, MVar] I64
+test-spsc-basic =
+  case spsc/new 3 of
+    Some _ -> 10
+    None ->
+      case spsc/new 4 of
+        None -> 11
+        Some r ->
+          if bool/not (spsc/is-empty r) then 12
+          else if is-full r then 13
+          else do
+            p0 <- try-push r (make-msg 100)
+            p1 <- try-push r (make-msg 101)
+            p2 <- try-push r (make-msg 102)
+            p3 <- try-push r (make-msg 103)
+            p4 <- try-push r (make-msg 104)
+            if bool/not p0 || bool/not p1 || bool/not p2 || bool/not p3 || p4 then 14
+              else if bool/not (is-full r) || ne-u64 (spsc/len r) 4 then 15
+              else do
+                r0 <- try-pop-unboxed r
+                if bool/not (pop-envelope-is-some r0) then 16
+                  else if bool/not (msg-envelope-eq (pop-envelope-msg r0) (make-msg 100)) then 17
+                  else do
+                    p5 <- try-push r (make-msg 104)
+                    if bool/not p5 then 18
+                      else do
+                        r1 <- try-pop-unboxed r
+                        r2 <- try-pop-unboxed r
+                        r3 <- try-pop-unboxed r
+                        r4 <- try-pop-unboxed r
+                        r5 <- try-pop-unboxed r
+                        emp <- spsc/is-empty r
+                        let ok = pop-envelope-is-some r1 && eq-u64 r1.pop-seq 101 && pop-envelope-is-some r2 && eq-u64 r2.pop-seq 102 && pop-envelope-is-some r3 && eq-u64 r3.pop-seq 103 && pop-envelope-is-some r4 && eq-u64 r4.pop-seq 104 && bool/not (pop-envelope-is-some r5) && emp
+                        freed <- spsc/destroy r
+                        if ok && io-error-is-ok freed then 0 else 19
+
+test-core-mesh: [IO, MVar] I64
+test-core-mesh =
+  case core-mesh-new 4 16 of
+    None -> 20
+    Some mesh ->
+      -- Diagonal (same core) must return None
+      case core-mesh-ring-for mesh (core-id 2) (core-id 2) of
+        Some _ -> 21
+        None -> do
+          ok01 <- core-mesh-send mesh (core-id 0) (core-id 1) (make-msg 10)
+          ok03 <- core-mesh-send mesh (core-id 0) (core-id 3) (make-msg 30)
+          ok30 <- core-mesh-send mesh (core-id 3) (core-id 0) (make-msg 300)
+          ok21 <- core-mesh-send mesh (core-id 2) (core-id 1) (make-msg 210)
+          r01 <- core-mesh-recv-unboxed mesh (core-id 0) (core-id 1)
+          r03 <- core-mesh-recv-unboxed mesh (core-id 0) (core-id 3)
+          r30 <- core-mesh-recv-unboxed mesh (core-id 3) (core-id 0)
+          r21 <- core-mesh-recv-unboxed mesh (core-id 2) (core-id 1)
+          rempty <- core-mesh-recv-unboxed mesh (core-id 1) (core-id 2)
+          let ok = ok01 && ok03 && ok30 && ok21 && pop-envelope-is-some r01 && eq-u64 r01.pop-seq 10 && pop-envelope-is-some r03 && eq-u64 r03.pop-seq 30 && pop-envelope-is-some r30 && eq-u64 r30.pop-seq 300 && pop-envelope-is-some r21 && eq-u64 r21.pop-seq 210 && bool/not (pop-envelope-is-some rempty)
+          freed <- core-mesh-destroy mesh
+          if ok && io-error-is-ok freed then 0 else 22
+
+write-and-pub-step: Disruptor -> MsgEnvelope -> ClaimToken %1 -> [MVar] Unit
+write-and-pub-step d msg tok = do
+  tok1 <- claim-write-msg msg tok
+  publish d tok1
+
+#[diverges]
+test-disruptor-sp: [IO, MVar] I64
+test-disruptor-sp =
+  case disruptor/new 8 Single of
+    None -> 30
+    Some d ->
+      case try-claim d of
+        None -> 31
+        Some tok0 -> do
+          _ <- write-and-publish d (make-msg 500) tok0
+          case try-claim d of
+            None -> 32
+            Some tok1 -> do
+              _ <- write-and-pub-step d (make-msg 501) tok1
+              r2 <- with-claim d (publish d)
+              case r2 of
+                None -> 33
+                Some _ -> do
+                  let bar = barrier-new d (Cons (published-cursor-addr d) Nil)
+                  hi <- barrier-wait-for bar (YieldSpin 4) 0
+                  if hi /= 2 then 34
+                    else do
+                      m0 <- read-slot d 0
+                      m1 <- read-slot d 1
+                      _ <- commit-consumer d 2
+                      let ok = msg-envelope-eq m0 (make-msg 500) && msg-envelope-eq m1 (make-msg 501)
+                      freed <- disruptor/destroy d
+                      if ok && io-error-is-ok freed then 0 else 35
+
+#[diverges]
+main: [IO, MVar] Int
+main = do
+  c1 <- test-spsc-basic
+  if ne-i64 c1 0 then int/from-i64 c1
+    else do
+      c2 <- test-core-mesh
+      if ne-i64 c2 0 then int/from-i64 c2
+        else do
+          c3 <- test-disruptor-sp
+          int/from-i64 c3

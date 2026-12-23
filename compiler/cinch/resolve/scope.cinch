@@ -1,0 +1,1406 @@
+import algebra/semigroup
+import category/foldable (elem, find, foldl, foldr)
+import cinch/ast
+import cinch/ast as ast
+import cinch/ast/codec (lower-cons-pattern, lower-list-pattern)
+import cinch/builtin (builtin-bindings, cell-effect-name)
+import cinch/contracts (PreparedExternals)
+import cinch/contracts (public-global, reference-index, referenced)
+import cinch/document
+import cinch/load (LoadedInterface, loaded-identities, loaded-names)
+import cinch/nominal (
+  global-algebra-arithmetic-nonzero, global-data-core-cons, global-data-core-nil, interface-global,
+  kernel-type-name, raw-interface-global, source-global
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/report (Diagnostic)
+import cinch/soa/index (nat-to-u64-clamped)
+import cinch/soa/table (index-by, index-by-into)
+import data/array as array
+import data/bool as bool
+import data/hash-map (HashMap, empty, to-list)
+import data/hash-map as hash-map
+import data/list (map)
+import data/list as list
+import data/string as string
+import function/combinators (snd)
+import relation/eq (Eq)
+import text/lex/token (Span)
+import text/scan (
+  join, string-contains, string-drop, string-ends-with, string-split-on, string-starts-with,
+  string-strip, string-take
+)
+
+export QualifiedName (..), qualified-name, interface-id, GlobalId (..), binding-symbol,
+  binding-owner, Binding (..), BindingRows (..), CallerScope, CallerScopes, LexicalScope (..),
+  NoCaller, PreparedDeclarations (..), Scoped (..), View (..), Visible (..)
+export collect-implicit-ctors, import-views, reference-names
+export annotation-type-locals, binding-index, bound-names, branch-literal, branch-predicate-former
+export build-exports, builtin-decision-use, c-scalar-name, cat, context-field, declares-macros
+export defining-symbol, duplicate-group-sites, export-items, exports-identity, fail, find-home,
+  global-name
+export group-binding-sites, group-memo-names, group-signature-sites, group-site-name,
+  has-export-declaration
+export abstract-field-message, abstract-surface, abstract-symbols, exported-full, has-name,
+  hide-mutation-selectors, imported-abstracts, instance-head-names, interface-bindings,
+  lookup-binding
+export macro-binding, method-scopes, module-order, module-visibility, name-qualifier,
+  opaque-name-reserved
+export orphan-group-signatures, own-bindings, pattern-names, patterns-names, qualify, rename-pat,
+  rename-pats
+export rename-predicate, rename-proof-bounds, rename-type, resolve-tactic-plan, resolve-use,
+  scope-index
+export select-phase, short-name, source-effect-name, stage-type-name, type-name, validate-modules
+export vector-alternative, view-index, visible-abstracts, visible-lookup, visible-origin,
+  visible-scopes, split-symbol-slash
+
+-- A scope entry has a visible spelling and a definition-site identity.
+-- Qualifying, importing under an alias and re-exporting only change the
+-- spelling. Keep the emitted symbol cached for Core and interface writers.
+data GlobalId = {
+  owner: String,
+  member: String,
+  symbol: GlobalSymbol,
+}
+
+data Binding = {
+  name: String,
+  origin: String, -- The supplying interface can re-export another module.
+  target: GlobalId,
+}
+
+binding-symbol: Binding -> String
+binding-symbol binding = case (binding.target).symbol of GlobalSymbol symbol -> symbol
+
+binding-owner: Binding -> String
+binding-owner binding = binding.origin
+
+declared-binding: String -> String -> String -> Binding
+declared-binding owner name symbol = Binding name owner (GlobalId owner name (GlobalSymbol symbol))
+
+instance Eq_Binding: Eq Binding
+  (==) a b = a.name == b.name && a.origin == b.origin && same-declaration a b
+  (/=) a b = bool/not (a == b)
+-- Imported path, visible qualifier, alias-only, selected surface.
+data View = {
+  s: Span,
+  path: String,
+  qualifier: String,
+  only: Bool,
+  selected: list/List Binding,
+}
+-- An already processed module's export surface and elaborated body, plus
+-- the type symbols it exports abstractly: a plain `export T` names the
+-- type alone, so its constructor, `{ ..x }` update, constructor patterns
+-- and field reads stay the declaring module's own.
+data Scoped = {
+  name: String,
+  surface: list/List Binding,
+  body: list/List Decl,
+  bindings: list/List Binding,
+  abstract: HashMap String (String, String),
+}
+data PreparedDeclarations = {
+  field0: PreparedExternals,
+  field1: list/List String,
+  field2: HashMap String Bool,
+  field3: HashMap String Module,
+  field4: HashMap String Bool,
+  field5: HashMap String Scoped,
+}
+cat: list/List String -> String
+cat parts = concat-all parts
+
+fail: Span -> String -> list/List Diagnostic
+fail sp text = [Diagnostic "bootstrap.resolve" sp text]
+
+has-name: String -> list/List String -> Bool
+has-name = elem
+
+resolve-tactic-lemma-item: Span -> Visible -> list/List String -> String -> String
+resolve-tactic-lemma-item sp visible locals raw =
+  let s = string-strip raw in
+  let (rev, name) = if string-starts-with "<-" s then (True, string-strip (string-drop 2 s)) else (False, s) in
+  let resolved = if string/length name == 0 then name
+        else case resolve-use sp False visible locals name of
+          (sym, []) -> sym
+          other -> name in
+  if rev then "<-" <> resolved else resolved
+
+resolve-tactic-lemma-items: Span -> Visible -> list/List String -> list/List String -> list/List String
+resolve-tactic-lemma-items sp visible locals = map (resolve-tactic-lemma-item sp visible locals)
+
+resolve-tactic-step: Span -> Visible -> list/List String -> String -> String
+resolve-tactic-step sp visible locals raw =
+  let s = string-strip raw
+      n = string/length s
+  in if string-starts-with "simp_only[" s && string-ends-with "]" s && n >= 11 then
+    let inner = string-strip (string-take (nat-to-u64-clamped (n - 11)) (string-drop 10 s)) in
+    if string/length inner == 0 then "simp_only[]"
+    else cat ["simp_only[", join "," (resolve-tactic-lemma-items sp visible locals (string-split-on "," inner)), "]"]
+  else if string-starts-with "simp[" s && string-ends-with "]" s && n >= 6 then
+    let inner = string-strip (string-take (nat-to-u64-clamped (n - 6)) (string-drop 5 s)) in
+    if string/length inner == 0 then "simp"
+    else cat ["simp[", join "," (resolve-tactic-lemma-items sp visible locals (string-split-on "," inner)), "]"]
+  else if string-starts-with "rw[" s && string-ends-with "]" s && n >= 4 then
+    let inner = string-strip (string-take (nat-to-u64-clamped (n - 4)) (string-drop 3 s)) in
+    if string/length inner == 0 then s
+    else cat ["rw[", join "," (resolve-tactic-lemma-items sp visible locals (string-split-on "," inner)), "]"]
+  else s
+
+resolve-tactic-steps: Span -> Visible -> list/List String -> list/List String -> list/List String
+resolve-tactic-steps sp visible locals = map (resolve-tactic-step sp visible locals)
+
+resolve-tactic-plan: Span -> Visible -> list/List String -> String -> String
+resolve-tactic-plan sp visible locals plan =
+  if bool/not (string-contains "[" plan) then plan
+  else if string-contains ";" plan then
+    join "; " (resolve-tactic-steps sp visible locals (string-split-on ";" plan))
+  else
+    join " " (resolve-tactic-steps sp visible locals (string-split-on " " plan))
+
+lookup-binding: String -> list/List Binding -> Option Binding
+lookup-binding name = find (\(Binding visible _ _) -> name == visible)
+
+-- A module's visible surface during renaming: the ordered list the passes
+-- carry for shadowing order, and a name index so reaching a binding is one
+-- hash probe instead of a scan of every visible declaration. The index
+-- keeps the front-most binding of a repeated spelling, which is the one
+-- the scan would find.
+data LexicalScope = {
+  field0: String,
+  field1: Bool,
+  field2: list/List Binding,
+  field3: HashMap String Binding,
+  field4: list/List (String, String),
+}
+data CallerScopes
+  | NoCaller: CallerScopes
+  | CallerScope: LexicalScope -> list/List String -> CallerScopes -> CallerScopes
+-- A type the declaring module exports abstractly: importers may name it
+-- in signatures but cannot construct it, update it, match on it, or read
+-- its fields. Keyed by the type's global symbol, holding the module that
+-- declared it and the name it wrote, so a facade re-export keeps the
+-- declaring module's answer and its diagnostics name both.
+data Visible = {
+  lexical: LexicalScope,
+  homes: list/List (String, LexicalScope),
+  caller: CallerScopes,
+  scopes: HashMap String Scoped,
+  abstracts: HashMap String (String, String),
+}
+binding-index: list/List Binding -> HashMap String Binding
+binding-index = index-by (\(Binding n _ _) -> n)
+
+visible-lookup: String -> Visible -> Option Binding
+visible-lookup name entries = case entries of
+  Visible (LexicalScope origin captured order index bindings) homes caller scopes abstracts -> hash-map/lookup name index
+
+visible-order: Visible -> list/List Binding
+visible-order entries = case entries of Visible (LexicalScope origin captured order index bindings) homes caller scopes abstracts -> order
+
+visible-origin: Visible -> String
+visible-origin entries = case entries of Visible (LexicalScope origin _ _ _ _) _ _ _ _ -> origin
+
+visible-scopes: Visible -> HashMap String Scoped
+visible-scopes entries = case entries of Visible _ _ _ scopes abstracts -> scopes
+
+visible-abstracts: Visible -> HashMap String (String, String)
+visible-abstracts entries = case entries of Visible _ _ _ scopes abstracts -> abstracts
+
+kernel-bindings: list/List (String, String) -> list/List Binding
+kernel-bindings = map (\(name, symbol) -> declared-binding "<builtin>" name symbol)
+
+-- The module names a source set declares.
+reference-names: list/List Module -> HashMap String Bool
+reference-names modules = reference-index (map (\m -> (m: Module).name) modules)
+
+scope-index: list/List Scoped -> HashMap String Scoped -> HashMap String Scoped
+scope-index scopes indexed = foldl (\acc sc -> hash-map/insert (sc: Scoped).name sc acc) indexed scopes
+
+-- The identity spelling (cinch/nominal.source-global): plain
+-- identifier characters are themselves and everything else, including the
+-- dot, is a `$` escape. A bare dot is therefore always the boundary
+-- between the two components this prefix joins, which keeps `m.` globals
+-- distinct from every lexical identifier and from each other. Every
+-- character of the result is legal in an unquoted LLVM name.
+global-name: String -> String -> String
+global-name home name = if home == "Main" && name == "main" then "main"
+  else source-global home name
+
+-- A written qualifier is not necessarily the defining module. Keep it
+-- separate from GlobalId until the scope has resolved it.
+data QualifiedName = {
+  qualifier: String,
+  member: String,
+}
+
+qualified-name: String -> QualifiedName
+qualified-name text = split-member (reverse (unpack text)) []
+
+split-member: list/List Char -> list/List Char -> QualifiedName
+split-member chars member = case chars of
+  [] -> QualifiedName "" (pack member)
+  c : rest -> if code c == 46 || code c == 47 then QualifiedName (pack (reverse rest)) (pack member)
+              else split-member rest (c : member)
+
+decoded-identity: String -> String
+decoded-identity text = case raw-interface-global text of
+  Some plain -> plain
+  None -> text
+short-name: String -> String
+short-name text = (qualified-name (decoded-identity text)).member
+
+name-qualifier: String -> String
+name-qualifier text = (qualified-name text).qualifier
+
+interface-id: String -> String -> String -> GlobalId
+interface-id home label identity =
+  let symbol = interface-global identity in
+  case split-symbol-dot identity of
+    Some (owner, member) -> GlobalId owner member (GlobalSymbol symbol)
+    None -> GlobalId home label (GlobalSymbol symbol)
+
+qualify: String -> list/List Binding -> list/List Binding
+qualify prefix = map (\(Binding name origin target) -> Binding (cat [prefix, "/", name]) origin target)
+
+-- A module's signature and equations name the same binding. Duplicate
+-- declarations stay in the body for the checker to diagnose.
+data BindingRows = {
+  rows: list/List Binding,
+  index: HashMap String Binding,
+}
+own-bindings: String -> list/List Decl -> list/List Binding -> list/List Binding
+own-bindings home ds initial = case collect-own-bindings home ds (BindingRows initial (binding-index initial)) of
+  BindingRows rows index -> rows
+#[diverges]
+collect-own-bindings: String -> list/List Decl -> BindingRows -> BindingRows
+collect-own-bindings home ds acc = case ds of
+  [] -> case acc of BindingRows reversed index -> BindingRows (reverse reversed) index
+  d : rest -> case d of
+    DImport s path mods alias members hidden args -> collect-own-bindings home rest acc
+    DExport s text items -> collect-own-bindings home rest acc
+    DMeta s mdecl -> case mdecl of
+      MetaFnSig _ name _ -> collect-own-bindings home rest (add-own home name acc)
+      MetaFnEq _ name _ _ -> collect-own-bindings home rest (add-own home name acc)
+      other -> collect-own-bindings home rest acc
+    DGeneratedGroup s owner macro-name template -> collect-own-bindings home rest (collect-own-bindings home (decls-of template) acc)
+    DMacroBinding s name -> collect-own-bindings home rest (add-macro home name acc)
+    DInstance s only name params class-app members -> collect-own-bindings home rest (add-own home name acc)
+    DClass s name params members -> collect-own-bindings home rest (own-class-methods home (decls-of members) (add-own home name acc))
+    DData s name params ctors -> collect-own-bindings home rest (own-ctors home ctors (add-own home name acc))
+    DTypeFamily s name params rk closed eqs -> collect-own-bindings home rest (add-own home name acc)
+    DDataFamily s name params -> collect-own-bindings home rest (add-own home name acc)
+    DExtend s owner ctors -> collect-own-bindings home rest (own-ctors home ctors acc)
+    DDataInstance s fam args ctors -> collect-own-bindings home rest (own-ctors home ctors acc)
+    DEffect s name params ops -> collect-own-bindings home rest (own-ctors home ops (add-own-effect home name acc))
+    DForeign s direction abi symbol name ty -> collect-own-bindings home rest (if direction == "import" then add-own home name acc else acc)
+    other -> case decl-name other of
+      None -> collect-own-bindings home rest acc
+      Some name -> collect-own-bindings home rest (add-own home name acc)
+
+add-declared: String -> String -> (() -> String) -> BindingRows -> BindingRows
+add-declared label owner symbol entries = case entries of
+  BindingRows rows index -> case hash-map/lookup label index of
+    Some binding -> entries
+    None ->
+      let binding = declared-binding owner label (symbol ()) in
+      BindingRows (binding : rows) (hash-map/insert label binding index)
+add-macro: String -> String -> BindingRows -> BindingRows
+add-macro home name entries = add-declared name home (\unit -> "#macro." <> name) entries
+macro-binding: Binding -> Bool
+macro-binding binding = string-starts-with "#macro." (binding-symbol binding)
+-- Global symbols include their module. Stage symbols carry it in the owner.
+same-declaration: Binding -> Binding -> Bool
+same-declaration left right = case (left.target, right.target) of
+  (GlobalId owner _ (GlobalSymbol symbol), GlobalId other _ (GlobalSymbol key)) -> symbol == key && (bool/not (macro-binding left) || owner == other)
+
+select-phase: Bool -> list/List Binding -> list/List Binding
+select-phase macros = list/filter (\first -> macro-binding first == macros)
+
+#[diverges]
+declares-macros: list/List Decl -> Bool
+declares-macros declarations = case declarations of
+  [] -> False
+  (DMacroBinding s name) : rest -> True
+  (DMeta _ _) : rest -> True
+  (DGeneratedGroup _ _ _ inner) : rest -> declares-macros (decls-of inner) || declares-macros rest
+  other : rest -> declares-macros rest
+
+-- A resolved method already names its binding; re-deriving the symbol from
+-- the home would rebind it to a name the checker never registered.
+add-own-symbol: String -> String -> BindingRows -> BindingRows
+add-own-symbol label symbol entries = add-declared label "<builtin>" (\unit -> symbol) entries
+add-own: String -> String -> BindingRows -> BindingRows
+add-own home name entries = add-declared name home (\unit -> global-name home name) entries
+-- A handler and an operation compiled in different modules must hash
+-- the same defining identity. Keep the effect marker so source labels
+-- cannot confer kernel capabilities even when the spellings coincide.
+source-effect-name: String -> String -> String
+source-effect-name home name = "#effect." <> global-name home name
+add-own-effect: String -> String -> BindingRows -> BindingRows
+add-own-effect home name entries = add-declared name home (\unit -> source-effect-name home name) entries
+
+-- A class member is visible under its label whether it is still in source
+-- form (`DSig`, which `rename-class-members` turns into a `DMethod`) or
+-- already resolved. The kernel's classes are declared after renaming, so
+-- they arrive as `DMethod` and would otherwise contribute no name.
+own-class-methods: String -> list/List Decl -> BindingRows -> BindingRows
+own-class-methods home ds acc = case ds of
+  [] -> acc
+  (DSig s name ty) : rest -> own-class-methods home rest (add-own home name acc)
+  (DMethod s label symbol ty) : rest -> own-class-methods home rest (add-own-symbol label symbol acc)
+  other : rest -> own-class-methods home rest acc
+
+own-ctors: String -> list/List (String, TypeExpr) -> BindingRows -> BindingRows
+own-ctors home ctors acc = foldl (\acc2 (name, ty) -> add-own home name acc2) acc ctors
+
+validate-modules: HashMap String Bool -> HashMap String Bool -> list/List Module -> HashMap String Bool -> list/List Diagnostic
+validate-modules sources interfaces remaining seen = case remaining of
+  [] -> []
+  m : rest -> let home = m.name in
+    (if referenced home seen then fail (m.span) (cat ["duplicate module: ", home]) else [])
+    <> (if referenced home interfaces then fail (m.span) "source module conflicts with a loaded interface" else [])
+    <> validate-imports sources interfaces (module-decls m)
+    <> validate-modules sources interfaces rest (hash-map/insert home True seen)
+
+validate-imports: HashMap String Bool -> HashMap String Bool -> list/List Decl -> list/List Diagnostic
+validate-imports sources interfaces ds = case ds of
+  [] -> []
+  d : rest -> (case d of
+    DImport s path mods alias members hidden args ->
+      (if referenced path sources || referenced path interfaces then []
+       else fail s (cat ["missing source module or checked interface: ", path]))
+      <> (case mods of [] -> []; [mode] | (mode == "stage") -> []; other -> fail s "modified imports require stage/module-argument elaboration")
+      <> (case args of [] -> []; arg : more -> fail s "applied imports require module-argument elaboration")
+    other -> []) <> validate-imports sources interfaces rest
+
+-- Keep the earliest ready module in source order, including when a newly
+-- ready importer precedes a module already in the queue. The leftist heap
+-- bounds insertion and removal by the height of its short right spine.
+data ReadyModules
+  | ReadyEnd: ReadyModules
+  | ReadyNode: Nat -> Nat -> Module -> ReadyModules -> ReadyModules -> ReadyModules
+ready-rank: ReadyModules -> Nat
+ready-rank queue = case queue of ReadyEnd -> 0; ReadyNode rank ordinal m left right -> rank
+ready-branch: Nat -> Module -> ReadyModules -> ReadyModules -> ReadyModules
+ready-branch ordinal m left right =
+  let a = ready-rank left in let b = ready-rank right in
+  if a < b then ReadyNode (a + 1) ordinal m right left else ReadyNode (b + 1) ordinal m left right
+merge-ready: ReadyModules -> ReadyModules -> ReadyModules
+merge-ready a b = case (a, b) of
+  (ReadyEnd, other) -> other
+  (other, ReadyEnd) -> other
+  (ReadyNode ra ia ma la pa, ReadyNode rb ib mb lb pb) ->
+    if ia < ib then ready-branch ia ma la (merge-ready pa b)
+    else ready-branch ib mb lb (merge-ready a pb)
+push-ready: Nat -> Module -> ReadyModules -> ReadyModules
+push-ready ordinal m queue = merge-ready (ReadyNode 1 ordinal m ReadyEnd ReadyEnd) queue
+
+nested-parent-of: Module -> Option String
+nested-parent-of m = nested-parent-in-decls (module-decls m)
+
+nested-parent-in-decls: list/List Decl -> Option String
+nested-parent-in-decls ds = case ds of
+  [] -> None
+  (DSource _ "#nested-parent" (JStr p)) : _ -> Some p
+  _ : rest -> nested-parent-in-decls rest
+
+imports-module-path: String -> list/List Decl -> Bool
+imports-module-path wanted ds = any (\d -> case d of DImport _ path _ _ _ _ _ -> path == wanted; other -> False) ds
+
+module-order: list/List Module -> HashMap String Bool -> (list/List Module, list/List Module)
+module-order modules available =
+  let source-names = reference-index (map (\r -> (r: Module).name) modules) in
+  index-module-imports (array/from-list modules) available source-names modules 0 empty empty ReadyEnd
+index-module-imports: Array Module -> HashMap String Bool -> HashMap String Bool -> list/List Module -> Nat -> HashMap Nat Nat -> HashMap String (list/List Nat) -> ReadyModules -> (list/List Module, list/List Module)
+index-module-imports modules available source-names remaining ordinal waiting edges queue = case remaining of
+  [] -> order-ready-modules modules waiting edges queue []
+  m : rest ->
+    let (count0, edges0) = index-import-edges available source-names ordinal (module-decls m) 0 edges in
+    let (count, dependents) = case nested-parent-of m of
+          Some parent ->
+            if referenced parent source-names
+              && bool/not (referenced parent available)
+              && bool/not (imports-module-path parent (module-decls m))
+            then
+              let existing = case hash-map/lookup parent edges0 of Some rows -> rows; None -> [] in
+              (count0 + 1, hash-map/insert parent (ordinal : existing) edges0)
+            else (count0, edges0)
+          None -> (count0, edges0) in
+    case count of
+      0 -> index-module-imports modules available source-names rest (ordinal + 1) waiting dependents (push-ready ordinal m queue)
+      _ -> index-module-imports modules available source-names rest (ordinal + 1)
+        (hash-map/insert ordinal count waiting) dependents queue
+index-member-edge: HashMap String Bool -> HashMap String Bool -> Nat -> String -> list/List (String, Option String) -> Nat -> HashMap String (list/List Nat) -> (Nat, HashMap String (list/List Nat))
+index-member-edge available source-names ordinal home members count edges = case members of
+  [] -> (count, edges)
+  (mname, _) : rest ->
+    let child = cat [home, "/", mname] in
+    if referenced child source-names && bool/not (referenced child available) then
+      let dependents = (case hash-map/lookup child edges of Some rows -> rows; None -> []) in
+      index-member-edge available source-names ordinal home rest (count + 1) (hash-map/insert child (ordinal : dependents) edges)
+    else index-member-edge available source-names ordinal home rest count edges
+index-import-edges: HashMap String Bool -> HashMap String Bool -> Nat -> list/List Decl -> Nat -> HashMap String (list/List Nat) -> (Nat, HashMap String (list/List Nat))
+index-import-edges available source-names ordinal declarations count edges = case declarations of
+  [] -> (count, edges)
+  (DImport site home mods alias members hidden args) : rest ->
+    case (if bool/not (referenced home available) then
+            let dependents = (case hash-map/lookup home edges of Some rows -> rows; None -> []) in
+            (count + 1, hash-map/insert home (ordinal : dependents) edges)
+          else (count, edges)) of
+      (c1, e1) -> case index-member-edge available source-names ordinal home members c1 e1 of
+        (c2, e2) -> index-import-edges available source-names ordinal rest c2 e2
+  other : rest -> index-import-edges available source-names ordinal rest count edges
+#[diverges]
+order-ready-modules: Array Module -> HashMap Nat Nat -> HashMap String (list/List Nat) -> ReadyModules -> list/List Module -> (list/List Module, list/List Module)
+order-ready-modules modules waiting edges queue ordered = case queue of
+  ReadyEnd -> (reverse ordered, waiting-modules modules waiting 0)
+  ReadyNode rank ordinal m left right ->
+    let home = m.name
+        rest = merge-ready left right
+    in (case hash-map/lookup home edges of
+      None -> order-ready-modules modules waiting edges rest (m : ordered)
+      Some dependents -> (case release-importers modules dependents waiting rest of
+        (still-waiting, ready) -> order-ready-modules modules still-waiting (hash-map/insert home [] edges) ready (m : ordered)))
+release-importers: Array Module -> list/List Nat -> HashMap Nat Nat -> ReadyModules -> (HashMap Nat Nat, ReadyModules)
+release-importers modules dependents waiting queue = case dependents of
+  [] -> (waiting, queue)
+  ordinal : rest -> case hash-map/lookup ordinal waiting of
+    Some 1 -> (case array/get modules ordinal of
+      Some m -> release-importers modules rest (hash-map/insert ordinal 0 waiting) (push-ready ordinal m queue)
+      None -> release-importers modules rest waiting queue)
+    Some count | count > 1 -> release-importers modules rest (hash-map/insert ordinal (count - 1) waiting) queue
+    other -> release-importers modules rest waiting queue
+#[diverges]
+waiting-modules: Array Module -> HashMap Nat Nat -> Nat -> list/List Module
+waiting-modules modules waiting ordinal = case array/get modules ordinal of
+  None -> []
+  Some m -> case hash-map/lookup ordinal waiting of
+    Some count | count > 0 -> m : (waiting-modules modules waiting (ordinal + 1))
+    other -> waiting-modules modules waiting (ordinal + 1)
+
+json-field: String -> Json -> Json
+json-field wanted doc = case doc of
+  JObj key value rest -> if wanted == key then value else json-field wanted rest
+  other -> JNull
+
+last-dot-seg: String -> String
+last-dot-seg s = last-part (string-split-on "." s)
+
+json-ctor-bindings: Json -> HashMap String Binding -> list/List Binding
+json-ctor-bindings ctors surface-index = case ctors of
+  JArr (JStr cid) rest ->
+    let more = json-ctor-bindings rest surface-index in
+    (case hash-map/lookup (last-dot-seg cid) surface-index of
+      Some cb -> if (binding-symbol cb) == interface-global cid then cb : more else more
+      other -> more)
+  JArr row rest ->
+    let more = json-ctor-bindings rest surface-index in
+    case json-field "private" row of
+      JBool True -> more
+      other -> case (json-field "name" row, json-field "symbol" row) of
+        (JStr cname, JStr csym) ->
+          (case hash-map/lookup cname surface-index of
+            Some cb -> if (binding-symbol cb) == interface-global csym then cb : more else more
+            other -> more)
+        other -> more
+  other -> []
+
+source-ctor-bindings: list/List (String, TypeExpr) -> HashMap String Binding -> list/List Binding
+source-ctor-bindings ctors surface-index = case ctors of
+  [] -> []
+  (csym, _) : rest ->
+    let more = source-ctor-bindings rest surface-index in
+    (case hash-map/lookup (last-dot-seg csym) surface-index of
+      Some cb -> if (binding-symbol cb) == csym then cb : more else more
+      other -> more)
+
+#[diverges]
+data-exported-constructors: String -> list/List Decl -> HashMap String Binding -> list/List Binding
+data-exported-constructors symbol ds surface-index = case ds of
+  [] -> []
+  d : rest -> case d of
+    DExternal sp dsym category scheme mdoc ->
+      if (category == "type" || category == "data") && dsym == symbol then
+        json-ctor-bindings (json-field "ctors" mdoc) surface-index
+          <> json-ctor-bindings (json-field "constructors" mdoc) surface-index
+      else data-exported-constructors symbol rest surface-index
+    DData sp dsym params ctors ->
+      if dsym == symbol then source-ctor-bindings ctors surface-index
+      else data-exported-constructors symbol rest surface-index
+    DGeneratedGroup sp owner tag inner ->
+      data-exported-constructors symbol (decls-of inner <> rest) surface-index
+    other -> data-exported-constructors symbol rest surface-index
+
+member-implicit-ctors: list/List (String, Option String) -> list/List Decl -> HashMap String Binding -> list/List Binding
+member-implicit-ctors members body surface-index = concat-map (\(name, alias) -> case alias of
+  None -> (case hash-map/lookup name surface-index of
+    Some (Binding bname bowner (GlobalId _ _ (GlobalSymbol symbol))) -> data-exported-constructors symbol body surface-index
+    None -> [])
+  Some renamed -> []) members
+
+collect-implicit-ctors: list/List Decl -> HashMap String Scoped -> list/List Binding
+collect-implicit-ctors ds done = case ds of
+  [] -> []
+  d : rest -> case d of
+    DImport sp path mods None members [] args ->
+      let is-stage = case mods of ["stage"] -> True; other -> False in
+      let here = if is-stage then [] else case (members, hash-map/lookup path done) of
+            (first : more, Some (Scoped shome surface body sbindings sabstract)) -> member-implicit-ctors members body (binding-index surface)
+            other -> [] in
+      here <> collect-implicit-ctors rest done
+    other -> collect-implicit-ctors rest done
+
+count-distinct-ctor-symbols: list/List Binding -> HashMap String String -> HashMap String Bool -> HashMap String Bool
+count-distinct-ctor-symbols xs seen ambig = case xs of
+  [] -> ambig
+  (Binding name _ (GlobalId _ _ (GlobalSymbol sym))) : rest -> case hash-map/lookup name seen of
+    None -> count-distinct-ctor-symbols rest (hash-map/insert name sym seen) ambig
+    Some prev ->
+      let next-ambig = if prev == sym then ambig else hash-map/insert name True ambig in
+      count-distinct-ctor-symbols rest seen next-ambig
+
+filter-implicit-ctors: list/List Binding -> HashMap String Bool -> HashMap String Binding -> HashMap String Bool -> list/List Binding
+filter-implicit-ctors xs ambig taken seen = case xs of
+  [] -> []
+  (Binding name origin target) : rest ->
+    let b = Binding name origin target in
+    let keep = bool/not (referenced name ambig) && (case hash-map/lookup name taken of None -> True; Some _ -> False) && bool/not (referenced name seen) in
+    if keep then b : filter-implicit-ctors rest ambig taken (hash-map/insert name True seen)
+    else filter-implicit-ctors rest ambig taken seen
+
+unambiguous-implicit-ctors: list/List Binding -> list/List Binding -> list/List Binding -> list/List Binding
+unambiguous-implicit-ctors declared bare raw =
+  let ambig = count-distinct-ctor-symbols raw empty empty
+      taken = binding-index (declared <> bare)
+  in filter-implicit-ctors raw ambig taken empty
+
+select-members: Span -> String -> list/List (String, Option String) -> HashMap String Binding -> HashMap String Scoped -> (list/List Binding, list/List Diagnostic)
+select-members sp path members surface done = case members of
+  [] -> ([], [])
+  (name, alias) : rest -> case select-members sp path rest surface done of
+    (others, errors) -> case hash-map/lookup name surface of
+      None ->
+        let sub-path = cat [path, "/", name] in
+        (case hash-map/lookup sub-path done of
+          Some (Scoped _ child-surface _ _ _) ->
+            let qual-name = case alias of None -> name; Some renamed -> renamed in
+            (qualify qual-name child-surface <> others, errors)
+          None ->
+            (others, fail sp (cat ["`", path, "` has no member `", name, "` to import (as `", (case alias of None -> name; Some renamed -> renamed), "`)"]) <> errors))
+      Some (Binding visible origin target) ->
+        ((Binding (case alias of None -> name; Some renamed -> renamed) origin target) : others, errors)
+
+-- A hidden name must be a member of the source's surface: a misspelled one
+-- would otherwise hide nothing, silently.
+hidden-errors: Span -> String -> list/List String -> HashMap String Binding -> list/List Diagnostic
+hidden-errors sp path hidden surface = concat-map (\name -> case hash-map/lookup name surface of
+  None -> fail sp (cat ["`", path, "` has no member `", name, "` to hide"])
+  Some b -> []) hidden
+
+without-hidden: HashMap String Bool -> list/List Binding -> list/List Binding
+without-hidden hidden surface = list/filter (\b -> bool/not (referenced ((b: Binding).name) hidden)) surface
+
+-- The surface one import contributes. A hidden member is out of the
+-- surface the view carries, so it is out of scope bare and under the
+-- qualifier alike: `import A hiding (shared)` leaves `A.shared` unknown
+-- in exactly the way a name A never exported is unknown, and the refusal
+-- names the spelling the program used.
+import-surface: Span -> String -> list/List (String, Option String) -> list/List String -> list/List Binding -> HashMap String Scoped -> (list/List Binding, list/List Diagnostic)
+import-surface sp path members hidden surface done = case (members, hidden) of
+  ([], []) -> (surface, [])
+  (first : more, []) -> select-members sp path members (binding-index surface) done
+  ([], first : more) -> (without-hidden (reference-index hidden) surface, hidden-errors sp path hidden (binding-index surface))
+  -- The pairing is refused. The view still carries the hidden surface, the
+  -- same best-effort a failed selection returns, so the refusal is one
+  -- message about the import rather than that message plus an unknown-name
+  -- cascade from every name the line was meant to bring in.
+  (first : more, name : rest) ->
+    (without-hidden (reference-index hidden) surface,
+      fail sp "an import either selects members or hides them: `import X (a, b)` names what comes in, `import X hiding (a, b)` what stays out")
+
+import-views: list/List Decl -> HashMap String Scoped -> (list/List View, list/List Diagnostic)
+import-views ds done = case ds of
+  [] -> ([], [])
+  d : rest -> case import-views rest done of
+    (views, errors) -> case d of
+      DImport s path mods alias members hidden args -> case hash-map/lookup path done of
+        None -> (views, fail s (cat ["module was not resolved before its importer: ", path]) <> errors)
+        Some (Scoped home surface body bindings sabstract) -> case import-surface s path members hidden surface done of
+          (selected, failures) ->
+            ((View s path (case alias of None -> short-name path; Some qualifier -> qualifier)
+              (case alias of None -> False; Some qualifier -> case members of [] -> True; item : more -> False) (case mods of [mode] | (mode == "stage") -> select-phase True selected; other -> selected)) : views, failures <> errors)
+      other -> (views, errors)
+
+-- Explicit imports have an eager duplicate-name rule even when an declared
+-- declaration shadows the name. Qualified-only aliases add no bare names.
+bare-imports: list/List View -> list/List Binding -> HashMap String Binding -> (list/List Binding, list/List Diagnostic)
+bare-imports views acc indexed = case views of
+  [] -> (reverse acc, [])
+  (View s path qualifier only selected) : rest -> if only then bare-imports rest acc indexed
+    else case merge-imports s selected acc indexed of
+      (entries, names, errors) -> case bare-imports rest entries names of
+        (all, more) -> (all, errors <> more)
+
+merge-imports: Span -> list/List Binding -> list/List Binding -> HashMap String Binding -> (list/List Binding, HashMap String Binding, list/List Diagnostic)
+merge-imports sp incoming acc indexed = case incoming of
+  [] -> (acc, indexed, [])
+  b : rest -> case b of
+    Binding name home (GlobalId _ _ (GlobalSymbol symbol)) -> case hash-map/lookup name indexed of
+      None -> merge-imports sp rest (b : acc) (hash-map/insert name b indexed)
+      -- A wildcard import may include generated implementation names.
+      -- Generated instances select the right class through a unique alias.
+      Some _ | string-starts-with "View$" name || string-starts-with "Shape$" name ||
+               string-starts-with "view$" name || string-starts-with "change$" name ->
+        merge-imports sp rest acc indexed
+      Some prior | same-declaration prior b -> merge-imports sp rest acc indexed
+      Some (Binding old previous (GlobalId _ _ (GlobalSymbol symbol-before))) -> case merge-imports sp rest acc indexed of
+        -- Both ways out are named, as the seed's refusal does: a selection
+        -- renames one side, and a hiding list leaves one out.
+        (entries, names, errors) -> (entries, names, fail sp (cat ["the name `", name, "` is imported from both ", previous, " and ", home
+          , ": rename one (a selection like `import ", home, " (", name, " as ...)`) or leave one out (`import ", home, " hiding (", name, ")`)"]) <> errors)
+
+qualified-imports: list/List View -> list/List Binding
+qualified-imports views = concat-map (\v -> case v of
+  View s path qualifier only selected ->
+    if path == qualifier then qualify qualifier selected else qualify qualifier selected <> qualify path selected) views
+
+qualified-duplicates: Span -> list/List Binding -> HashMap String Binding -> list/List Diagnostic
+qualified-duplicates sp incoming seen = case incoming of
+  [] -> []
+  b : rest -> case hash-map/lookup (b.name) seen of
+    None -> qualified-duplicates sp rest (hash-map/insert (b.name) b seen)
+    Some old -> (if same-declaration old b then [] else fail sp (cat ["ambiguous qualified import: ", b.name]))
+      <> qualified-duplicates sp rest seen
+
+-- A type another module exports abstractly: its constructor, its
+-- `{ ..x }` update and its constructor patterns are that module's own.
+first-of: (String, String) -> String
+first-of pair = case pair of (first, second) -> first
+second-of: (String, String) -> String
+second-of pair = case pair of (first, second) -> second
+
+-- The constructor's identity is the declaring module and the written
+-- name, which is how a checked type names its declaration.
+abstract-constructor-message: String -> String -> String
+abstract-constructor-message declaring named =
+  cat ["constructor ", named, " is not exported by ", declaring, ": ", declaring, ".", named,
+    " is exported abstractly; write `export ", named, " (..)` in ", declaring, " to export its constructors"]
+
+-- A field read on a value of such a type names the same remedy.
+abstract-field-message: String -> String -> String -> String
+abstract-field-message declaring field named = cat ["field ", field, " of ", named,
+  " is not readable here: ", declaring, " exports ", named, " abstractly; write `export ", named, " (..)` in ",
+  declaring, " to export its fields"]
+
+-- A type whose declaring module exports it abstractly: importers may
+-- name it in signatures but cannot construct it, update it, match on it,
+-- or read its fields. `inherited` holds the declaring answer for every
+-- symbol already exported abstractly by some module of this program.
+inherited-abstract: String -> HashMap String (String, String) -> Option (String, String)
+inherited-abstract symbol inherited = hash-map/lookup symbol inherited
+
+-- One binding's contribution. `declared-full` is what this module wrote
+-- for the name in its own export list; a name it re-exports keeps the
+-- declaring module's abstract answer, so `(..)` cannot widen it.
+abstract-binding: String -> HashMap String Bool -> HashMap String Scoped -> Binding -> Option (String, (String, String))
+abstract-binding home exposure scopes binding = case binding of
+  Binding name owner (GlobalId _ _ (GlobalSymbol symbol)) ->
+    if owner == home then
+      (if exported-full name exposure then None else Some (symbol, (home, short-name name)))
+    else case hash-map/lookup owner scopes of
+      Some (Scoped _ _ _ _ inherited) -> (case inherited-abstract symbol inherited of
+        Some declared -> Some (symbol, declared)
+        None -> None)
+      None -> None
+
+-- What this module's export surface tells its importers: its own plain
+-- items, plus whatever it re-exports of a type some module keeps abstract.
+abstract-surface: String -> list/List Decl -> list/List Binding -> HashMap String Bool -> HashMap String Scoped -> HashMap String (String, String)
+abstract-surface home declarations bindings exposure scopes =
+  let types = declared-types declarations empty in
+  foldl (add types exposure) empty bindings
+  where
+    add types declared acc binding = case abstract-binding home declared scopes binding of
+      Some (symbol, declaring) ->
+        if binding.origin == home && bool/not (referenced binding.name types) then acc
+        else hash-map/insert symbol declaring acc
+      None -> acc
+
+-- The rows the checker consumes: one `module|type|symbol` per abstract
+-- type, so membership and the diagnostic both come from recorded data.
+abstract-symbols: HashMap String (String, String) -> list/List String
+abstract-symbols abstracts = map render (to-list abstracts)
+  where
+    render entry = case entry of
+      (symbol, (declaring, named)) -> cat [declaring, "|", named, "|", symbol]
+
+-- A nested body inherits its lexical parent's private constructors. Test
+-- the recorded declaring module, not an import path or a re-exporter.
+imported-abstracts: Module -> list/List Binding -> HashMap String Scoped -> HashMap String (String, String)
+imported-abstracts m bindings scopes = foldl (add (nested-parent-of m)) empty bindings
+  where
+    add parent acc binding = case binding of
+      Binding name owner (GlobalId _ _ (GlobalSymbol symbol)) ->
+        if owner == m.name then acc
+        else (case abstract-binding (m.name) empty scopes binding of
+          Some (symbol, declaring) -> case parent of
+            Some p | p == first-of declaring -> acc
+            _ -> hash-map/insert symbol declaring acc
+          None -> acc)
+
+export-items: list/List Decl -> list/List ExportItem
+export-items ds = concat-map (\d -> case d of DExport s text items -> items; other -> []) ds
+
+-- A name absent from the export list is full: a module with no `export`
+-- declaration exports everything it declares.
+exported-full: String -> HashMap String Bool -> Bool
+exported-full name exposure = case hash-map/lookup name exposure of
+  Some full -> full
+  None -> True
+
+has-export-declaration: list/List Decl -> Bool
+has-export-declaration declarations = any (\d -> case d of DExport site text items -> True; other -> False) declarations
+
+view-index: list/List View -> HashMap String View
+view-index views = foldr (\view acc -> case view of
+  View s path qualifier only selected -> hash-map/insert path view (hash-map/insert qualifier view acc)) empty views
+
+join-parts: list/List String -> String
+join-parts parts = case parts of
+  [] -> ""
+  [first] -> first
+  first : rest -> cat [first, "/", join-parts rest]
+
+last-part: list/List String -> String
+last-part parts = case parts of
+  [] -> ""
+  [first] -> first
+  first : rest -> last-part rest
+
+add-exports: Span -> list/List Binding -> BindingRows -> (BindingRows, list/List Diagnostic)
+add-exports sp incoming acc = case incoming of
+  [] -> (acc, [])
+  b : rest -> case acc of
+    BindingRows rows index -> case hash-map/lookup (b.name) index of
+      None -> add-exports sp rest (BindingRows (b : rows) (hash-map/insert (b.name) b index))
+      Some old -> case add-exports sp rest acc of
+        (entries, errors) -> (entries, (if same-declaration old b then [] else fail sp (cat ["duplicate export: ", b.name])) <> errors)
+
+build-exports: String -> HashMap String Bool -> list/List Decl -> list/List ExportItem -> HashMap String Binding -> HashMap String View -> BindingRows -> HashMap String Scoped -> (list/List Binding, list/List Diagnostic)
+build-exports home all-sources declarations items visible views acc scopes = case items of
+  [] -> case acc of BindingRows rows index -> (reverse rows, [])
+  item : rest -> case item of
+    ExportName s parts -> let name = join-parts parts in case hash-map/lookup name visible of
+      None -> case build-exports home all-sources declarations rest visible views acc scopes of
+        (entries, errors) -> (entries, fail s (cat ["`", name, "` is not a name in scope to export"]) <> errors)
+      Some (Binding name origin target) -> case add-exports s ([Binding (last-part parts) origin target]) acc of
+        (entries, errors) -> case build-exports home all-sources declarations rest visible views entries scopes of
+          (surface, more) -> (surface, errors <> more)
+    -- `T (..)` names the type and everything that names it: the
+    -- constructors of a data type declared here, and for a record its
+    -- own constructor (which carries the type's name). Field access
+    -- reads the type table rather than the surface, so it needs no row.
+    -- A name that is not a type declaration is refused with the remedy,
+    -- because `(..)` has no constructors to add to it.
+    ExportFull s parts -> let name = join-parts parts in case hash-map/lookup name visible of
+      None -> case build-exports home all-sources declarations rest visible views acc scopes of
+        (entries, errors) -> (entries, fail s (cat ["`", name, "` is not a name in scope to export with `(..)`"]) <> errors)
+      Some (Binding name origin target) ->
+        let home-owner = origin in
+        let symbol = (case target.symbol of GlobalSymbol key -> key) in
+        if bool/not (exported-type-name home (last-part parts) home-owner symbol declarations scopes) then
+          case build-exports home all-sources declarations rest visible views acc scopes of
+            (entries, errors) -> (entries, fail s (cat ["`", name, " (..)` names a value, not a type; write `export ", name, "` to export it, since `(..)` exports a type's constructors"]) <> errors)
+        else case add-exports s ([Binding (last-part parts) origin target] <> full-export-constructors home (last-part parts) home-owner symbol declarations visible scopes) acc of
+          (entries, errors) -> case build-exports home all-sources declarations rest visible views entries scopes of
+            (surface, more) -> (surface, errors <> more)
+    ExportModule s name -> case hash-map/lookup name views of
+      None ->
+        if referenced (cat [home, "/", name]) all-sources then
+          build-exports home all-sources declarations rest visible views acc scopes
+        else case build-exports home all-sources declarations rest visible views acc scopes of
+          (entries, errors) -> (entries, fail s (cat ["module is not imported to export: ", name]) <> errors)
+      Some (View sp path qualifier only selected) -> case add-exports s selected acc of
+        (entries, errors) -> case build-exports home all-sources declarations rest visible views entries scopes of
+          (surface, more) -> (surface, errors <> more)
+
+-- A dependency's elaborated body names its declarations globally, so a
+-- type is matched by the short name it was written with.
+declared-name: String -> String -> Bool
+declared-name owner name = owner == name || short-name owner == name
+
+-- Imported symbols encode the whole identity. Splitting one on dots
+-- cannot recover the spelling of a type such as text/lex/token.Span.
+-- A type and its constructor can also share an overloaded binding.
+imported-type-row: String -> String -> list/List Decl -> Bool
+imported-type-row name symbol declarations = case declarations of
+  [] -> False
+  DExternal _ owner category _ metadata : rest ->
+    let matches = owner == symbol || (case json-field "name" metadata of JStr label -> label == name; _ -> False)
+    in ((category == "type" || category == "data") && matches) || imported-type-row name symbol rest
+  _ : rest -> imported-type-row name symbol rest
+
+-- Whether `name` names a type here: one this module declares, or one it
+-- imported from a module that exports it. `(..)` adds that type's
+-- constructors; a value, a class, or a constructor is not a type.
+exported-type-name: String -> String -> String -> String -> list/List Decl -> HashMap String Scoped -> Bool
+exported-type-name home name owner symbol declarations scopes =
+  let local = short-name name
+  in if type-declaration-name local declarations then True
+  else if owner == home then False
+  else case hash-map/lookup owner scopes of
+    -- A module loaded from an interface has external rows for a body,
+    -- so a type row answers as well as a source declaration.
+    Some (Scoped _ _ body _ _) -> type-declaration-name local body || imported-type-row local symbol body
+    -- A single-module build sees its imports as interface rows, so the
+    -- declaring body is absent and the row itself answers for the name.
+    None -> imported-type-row local symbol declarations
+
+capitalized: String -> Bool
+capitalized name = case unpack name of
+  c : _ -> 65 <= code c && code c <= 90
+  [] -> False
+
+-- Whether this module declares `name` as a type. `(..)` adds constructors
+-- to a type declaration; a value, a class, or an imported name has none
+-- to add. Constructors themselves are not types either.
+#[diverges]
+type-declaration-name: String -> list/List Decl -> Bool
+type-declaration-name name declarations = case declarations of
+  [] -> False
+  DGeneratedGroup sp owner tag inner : rest -> type-declaration-name name (decls-of inner <> rest)
+  declaration : rest -> case declared-type declaration of
+    Some owner -> declared-name owner name || type-declaration-name name rest
+    None -> type-declaration-name name rest
+
+-- Only type declarations can be abstract. A separately named constructor
+-- exported by name is a value, even when its spelling is capitalized.
+#[diverges]
+declared-types: list/List Decl -> HashMap String Bool -> HashMap String Bool
+declared-types declarations index = case declarations of
+  [] -> index
+  DGeneratedGroup sp owner tag inner : rest -> declared-types rest (declared-types (decls-of inner) index)
+  declaration : rest -> case declared-type declaration of
+    Some owner -> declared-types rest (hash-map/insert (short-name owner) True index)
+    None -> declared-types rest index
+
+declared-type: Decl -> Option String
+declared-type declaration = case declaration of
+  DData sp owner params ctors -> Some owner
+  DRecord sp owner params fields -> Some owner
+  DCodata sp owner params observations -> Some owner
+  DOpenData sp owner scope params ctors -> Some owner
+  DRefine sp owner params binder predicate -> Some owner
+  DOpaque sp owner params kind -> Some owner
+  DTypeFamily sp owner params rkind closed eqs -> Some owner
+  DDataFamily sp owner params -> Some owner
+  DEffect sp owner params ops -> Some owner
+  DExternal sp owner category ty metadata | category == "type" || category == "data" -> Some owner
+  other -> None
+
+-- The constructor bindings `T (..)` adds beside `T`. Only a data
+-- declaration contributes names: a record's constructor is the type's
+-- own name, already in the surface, and a codata type's observations
+-- are methods. A re-export takes the constructors from the declaring
+-- module's own body, so `export T (..)` of an imported type is full.
+#[diverges]
+full-export-constructors: String -> String -> String -> String -> list/List Decl -> HashMap String Binding -> HashMap String Scoped -> list/List Binding
+full-export-constructors home name owner symbol declarations visible scopes =
+  if owner == "" || owner == home then full-export-constructors-in (short-name name) symbol declarations visible
+  else case hash-map/lookup owner scopes of
+    Some (Scoped _ surface body _ _) -> full-export-constructors-in (short-name name) symbol body (binding-index surface)
+    None -> []
+#[diverges]
+full-export-constructors-in: String -> String -> list/List Decl -> HashMap String Binding -> list/List Binding
+full-export-constructors-in name symbol declarations visible = case declarations of
+  [] -> []
+  declaration : rest -> case declaration of
+    DData sp owner params ctors -> if declared-name owner name then ctor-bindings ctors visible else full-export-constructors-in name symbol rest visible
+    -- An imported type's own row lists its constructors. A constructor
+    -- that only takes the type as a field belongs to another type.
+    DExternal sp owner category declared metadata | (category == "type" || category == "data") && owner == symbol ->
+      json-ctor-bindings (json-field "ctors" metadata) visible
+        <> json-ctor-bindings (json-field "constructors" metadata) visible
+    DGeneratedGroup sp owner tag inner -> full-export-constructors-in name symbol (decls-of inner <> rest) visible
+    other -> full-export-constructors-in name symbol rest visible
+ctor-bindings: list/List (String, TypeExpr) -> HashMap String Binding -> list/List Binding
+ctor-bindings ctors visible = case ctors of
+  [] -> []
+  (ctor, ty) : rest ->
+    let more = ctor-bindings rest visible in
+    -- The declaration names its constructors globally; the surface
+    -- indexes the spelling the source wrote.
+    (case hash-map/lookup (last-dot-seg ctor) visible of
+      Some binding -> binding : more
+      None -> more)
+
+-- A base source home may share a signature with its object consumers only
+-- after the driver has rechecked its full interface against the provider.
+-- Source methods, values and instances keep their own implementations.
+shared-signatures: String -> list/List Decl -> list/List LoadedInterface -> list/List Binding
+shared-signatures home declarations checked = case find (\c -> home == (c: LoadedInterface).name) checked of
+
+  Some found -> signature-bindings home declarations found
+  None -> []
+
+signature-bindings: String -> list/List Decl -> LoadedInterface -> list/List Binding
+signature-bindings home declarations checked = case declarations of
+  [] -> []
+  (DClass sp name params members) : rest -> let identity = home <> "." <> name in
+    let more = signature-bindings home rest checked in
+    if exports-identity "signature" identity (checked.exports) then
+      (Binding name home (interface-id home name identity)) : (signature-method-bindings home identity (decls-of members) checked more) else more
+  other : rest -> signature-bindings home rest checked
+
+signature-method-bindings: String -> String -> list/List Decl -> LoadedInterface -> list/List Binding -> list/List Binding
+signature-method-bindings home owner ds checked bindings = filter-map (\d -> case d of
+  DSig sp name syntax ->
+    let identity = owner <> "." <> name in
+    if exports-identity "method" identity (checked.exports) then Some (Binding name home (interface-id home name identity)) else None
+  other -> None) ds <> bindings
+
+defining-symbol: String -> String -> Visible -> String
+defining-symbol home name visible = case visible-lookup name visible of
+  Some (Binding label source (GlobalId _ _ (GlobalSymbol symbol))) | (source == home) && string-starts-with "i." symbol -> symbol
+  other -> global-name home name
+
+module-visibility: Module -> HashMap String Scoped -> list/List Binding -> list/List LoadedInterface -> (list/List Binding, list/List Binding, list/List View, list/List Diagnostic)
+module-visibility m done base checked =
+  let home = m.name in
+  let declared = own-bindings home (module-decls m) (shared-signatures home (module-decls m) checked) in
+  let (views, errors) = import-views (module-decls m) done in
+  let (bare, clashes) = bare-imports views [] empty in
+  let implicit-ctors = unambiguous-implicit-ctors declared bare (collect-implicit-ctors (module-decls m) done) in
+  let qualified = qualified-imports views in
+  let parent-bindings = case nested-parent-of m of
+        Some parent -> case hash-map/lookup parent done of
+          Some pscope -> pscope.bindings
+          None -> []
+        None -> [] in
+  let prelude-bindings = case hash-map/lookup "prelude" done of
+        Some (Scoped n surface body bindings sabstract) -> surface
+        None -> base in
+  let implicit-mutation = if mutation-requested (module-decls m) then mutation-api-bindings done checked else []
+      visible = declared <> qualify home declared <> bare <> implicit-ctors <> qualified <> parent-bindings <> prelude-bindings <> implicit-mutation <> kernel-bindings builtin-bindings
+  in (declared, visible, views, errors <> clashes <> qualified-duplicates (m.span) qualified empty)
+
+hide-mutation-selectors: list/List Decl -> list/List Binding -> list/List Binding
+hide-mutation-selectors body bindings = list/filter (\b -> case b of Binding name owner (GlobalId _ _ (GlobalSymbol symbol)) -> bool/not (mutation-selector-symbol symbol body || opaque-data-ctor-symbol symbol body)) bindings
+
+opaque-data-ctor-symbol: String -> list/List Decl -> Bool
+opaque-data-ctor-symbol symbol declarations = any (\d -> case d of
+  DOpaqueData _ _ ctors -> elem symbol ctors
+  other -> False) declarations
+
+mutation-selector-symbol: String -> list/List Decl -> Bool
+mutation-selector-symbol symbol declarations = any (\d -> case d of
+  DSource sp "#mutation-targets" metadata -> (case context-field "helper" metadata of JStr helper -> symbol == helper; other -> False)
+  other -> False) declarations
+
+mutation-requested: list/List Decl -> Bool
+mutation-requested declarations = any (\d -> case d of
+  DMutateAttr sp name (Ok attribute) -> (case mutate-attr-kind attribute of MutateCheckKind -> True; other -> False)
+  DSource sp "#mutation-targets" metadata -> True
+  other -> False) declarations
+
+mutation-api-bindings: HashMap String Scoped -> list/List LoadedInterface -> list/List Binding
+mutation-api-bindings scopes checked = case hash-map/lookup "effect/test/mutate" scopes of
+  Some scope -> let bindings = (case scope.surface of [] -> mutation-interface-bindings checked; other -> other) in bindings <> qualify "effect/test/mutate" bindings
+  None -> case hash-map/lookup "effect/test/mutate" scopes of
+    Some scope -> let bindings = (case scope.surface of [] -> mutation-interface-bindings checked; other -> other) in bindings <> qualify "effect/test/mutate" bindings
+    None -> let bindings = mutation-interface-bindings checked in bindings <> qualify "effect/test/mutate" bindings <> qualify "effect/test/mutate" bindings
+mutation-interface-bindings: list/List LoadedInterface -> list/List Binding
+mutation-interface-bindings interfaces = case find (\interface -> (interface: LoadedInterface).name == "effect/test/mutate" || (interface: LoadedInterface).name == "effect/test/mutate") interfaces of
+
+  Some interface -> interface-bindings interface
+  None -> []
+
+find-home: String -> list/List (String, LexicalScope) -> Option LexicalScope
+find-home name homes = list/lookup name homes
+
+-- Index the macro spelling chosen by the same imports and exports the
+-- resolver uses for values. Source and interface validation still runs on
+-- the complete program before any generated code can be accepted.
+c-scalar-name: String -> String
+c-scalar-name name = if name == "SizeT" then "Usize" else if bool/not (string-starts-with "C" name) then name
+  else if name == "CInt" then "I32" else if name == "CUint" then "U32"
+  else if name == "CChar" then "I8" else if name == "CUchar" then "U8"
+  else if name == "CShort" then "I16" else if name == "CUshort" then "U16"
+  else if name == "CLong" || name == "CLongLong" then "I64"
+  else if name == "CULong" || name == "CULongLong" then "U64"
+  else if name == "CSize" then "Usize" else if name == "CSsize" then "Isize"
+  else if name == "CFloat" then "F32" else if name == "CDouble" then "F64"
+  else if name == "CVoid" then "Unit" else name
+split-symbol: String -> String -> Option (String, String)
+split-symbol separator sym =
+  if bool/not (string-contains separator sym) then None
+  else case reverse (string-split-on separator sym) of
+    mem : rev-mod -> Some (join separator (reverse rev-mod), mem)
+    [] -> None
+
+split-symbol-slash: String -> Option (String, String)
+split-symbol-slash = split-symbol "/"
+
+split-symbol-dot: String -> Option (String, String)
+split-symbol-dot = split-symbol "."
+
+owned-by: Binding -> String -> String -> Bool
+owned-by binding home name = case binding.target of
+  GlobalId owner member (GlobalSymbol symbol) -> binding.origin == home || (owner == home && member == name)
+
+lookup-owned-binding: String -> String -> list/List Binding -> Option Binding
+lookup-owned-binding mod-part mem-part xs =
+  find (\b -> let bb = (b: Binding) in bb.name == mem-part && (owned-by bb mod-part mem-part)) xs
+
+lookup-qualified-type-symbol: Visible -> String -> String -> Option String
+lookup-qualified-type-symbol visible mod-part mem-part =
+  if mod-part == visible-origin visible then
+    case lookup-owned-binding mod-part mem-part (visible-order visible) of
+      Some b -> Some (binding-symbol b)
+      None -> (case visible-lookup mem-part visible of
+        Some b -> Some (binding-symbol b)
+        None -> None)
+  else case hash-map/lookup mod-part (visible-scopes visible) of
+    Some (Scoped _ surface _ _ _) -> case lookup-binding mem-part surface of
+      Some b -> Some (binding-symbol b)
+      None -> None
+    None -> case visible-lookup mem-part visible of
+      Some b ->
+        if owned-by b mod-part mem-part then Some (binding-symbol b)
+        else None
+      None -> None
+
+-- No declaration can redefine these types, so a binding of the same name
+-- is some type's constructor (`data/reflect.Symbol`), never the type.
+builtin-value-type: String -> Bool
+builtin-value-type name = has-name name ["Int", "Nat", "Bool", "Unit", "Bytes", "Symbol", "Char"]
+
+-- Type variables and dependent binders remain local. Only names in the
+-- module's visible global surface are rewritten here; the checker owns
+-- kind checking and unknown type diagnostics.
+type-name: Visible -> list/List String -> String -> String
+type-name visible locals name = if has-name name locals then name else case visible-lookup name visible of
+  None ->
+    if has-name (annotation-type-local name) locals then name
+    else case split-symbol-dot name of
+      Some (mod-part, mem-part) -> (case lookup-qualified-type-symbol visible mod-part mem-part of
+        Some s -> s
+        None -> c-scalar-name name)
+      None -> case split-symbol-slash name of
+        Some (mod-part, mem-part) -> (case lookup-qualified-type-symbol visible mod-part mem-part of
+          Some s -> s
+          None -> c-scalar-name name)
+        None -> c-scalar-name name
+  Some b -> if has-name (annotation-type-local name) locals || builtin-value-type name then name else (binding-symbol b)
+
+-- A term annotation can shadow a type name while the same spelling
+-- still resolves to a value in its body.
+annotation-type-local: String -> String
+annotation-type-local name = string/concat "#type:" name
+annotation-type-locals: TypeExpr -> list/List String
+annotation-type-locals ty = case ty of
+  TForall sp binders body -> map annotation-type-local (bound-names binders)
+  other -> []
+
+bound-names: TypeExpr -> list/List String
+bound-names t = case t of
+  TBound s name kind rest -> name : (bound-names rest)
+  TQuantifier s name only kind rest -> name : (bound-names rest)
+  other -> []
+
+-- A leading precondition can mention any named argument of this
+-- function. Names belonging to a callback's own arguments stay inside
+-- that callback and must not hide module globals in the outer context.
+argument-names: TypeExpr -> list/List String
+argument-names t = case t of
+  TFun s domain result -> bound-names domain <> argument-names result
+  TFunEff s domain row result -> bound-names domain <> argument-names result
+  TUsageArrow s usage arrow -> argument-names arrow
+  TUsing s bounds body -> argument-names body
+  TForall s binders body -> argument-names body
+  other -> []
+
+-- The closed structural predicate vocabulary is syntax in a predicate
+-- position. A same-spelled refinement constructor in carrier position
+-- still resolves to its real defining module.
+rename-predicate: Visible -> list/List String -> TypeExpr -> TypeExpr
+rename-predicate visible locals syntax = case syntax of
+  TIndexLambda s name body -> TIndexLambda s name (rename-predicate visible (name : locals) body)
+  TName s name -> if name == "NonZero" then syntax else rename-type visible locals syntax
+  TApp s (TName at name) (TArg arg input (TArgsEnd end)) ->
+    if has-name name ["NonZero", "NotNull", "Ascii", "Ordered", "SizeOf", "AlignOf"]
+      || (has-name name ["NotNaN", "Finite", "Positive", "NonNegative"] && branch-predicate-former visible name)
+    then TApp s (TName at name) (TArg arg (rename-type visible locals input) (TArgsEnd end))
+    else rename-type visible locals syntax
+  TApp s (TName at name) (TArg first ty (TArg second (TName fsp fname) (TArgsEnd end))) | (name == "OffsetOf") ->
+    TApp s (TName at name) (TArg first (rename-type visible locals ty) (TArg second (TName fsp fname) (TArgsEnd end)))
+  TInfix s op first second -> TInfix s op (rename-predicate visible locals first) (rename-predicate visible locals second)
+  other -> rename-type visible locals syntax
+rename-proof-bounds: Visible -> list/List String -> TypeExpr -> TypeExpr
+rename-proof-bounds visible locals syntax = case syntax of
+  TBound s name app rest -> TBound s name (rename-predicate visible locals app) (rename-proof-bounds visible (name : locals) rest)
+  other -> rename-type visible locals syntax
+
+-- A free name of generated syntax can bind in its defining module or in
+-- its own declaration group. A binding visible only at insertion cannot
+-- supply the missing type or index, even if it has the expected kind.
+insertion-only-name: Visible -> list/List String -> String -> Bool
+insertion-only-name visible locals name = case visible of
+  Visible definition homes (CallerScope insertion captured parent) scopes abstracts -> (case visible-lookup name visible of
+    Some binding -> False
+    None -> case visible-lookup name (Visible insertion homes parent scopes abstracts) of
+      Some binding -> bool/not (has-name name locals || has-name (annotation-type-local name) locals || opaque-name-reserved name)
+      None -> False)
+  other -> False
+
+scope-diagnostic: Visible -> String -> String
+scope-diagnostic visible message = case visible of
+  Visible (LexicalScope origin True order index aliases) homes caller scopes abstracts -> message <> " (not bound in captured source scope " <> origin <> ")"
+  other -> message
+
+-- Field labels do not bind variables in the other arguments.
+rename-slot-fields: Visible -> list/List String -> TypeExpr -> TypeExpr
+rename-slot-fields visible locals fields = case fields of
+  TBound s label ty rest -> TBound s label (rename-type visible locals ty) (rename-slot-fields visible locals rest)
+  _ -> fields
+
+rename-type: Visible -> list/List String -> TypeExpr -> TypeExpr
+rename-type visible locals t = case t of
+  TNamed s name fields rest -> TNamed s (type-name visible locals name) (rename-slot-fields visible locals fields) rest
+  TName s name -> if insertion-only-name visible locals name then TUnmodeled s (scope-diagnostic visible ("unknown type " <> name <> " does not resolve where this template was defined"))
+    else TName s (type-name visible locals name)
+  TIndex s digits -> t
+  TNegate s x -> TNegate s (rename-type visible locals x)
+  TIndexLambda s name body -> TIndexLambda s name (rename-type visible (name : locals) body)
+  TProj s base field -> TProj s (rename-type visible locals base) field
+  TInfix s op a b -> TInfix s op (rename-type visible locals a) (rename-type visible locals b)
+  TRefined s predicate carrier -> TRefined s (rename-predicate visible locals predicate) (rename-type visible locals carrier)
+  TApp s (TName at name) (TArg first a (TArg second b (TArgsEnd end))) | (name == "Eq" || name == "Bisim") ->
+    TApp s (TName at name) (TArg first (rename-predicate visible locals a) (TArg second (rename-predicate visible locals b) (TArgsEnd end)))
+  TApp s (TName at name) (TArg arg ty (TArgsEnd end)) | (name == "SizeOf") || name == "AlignOf" ->
+    TApp s (TName at name) (TArg arg (rename-type visible locals ty) (TArgsEnd end))
+  TApp s (TName at name) (TArg first ty (TArg second (TName fsp fname) (TArgsEnd end))) | (name == "OffsetOf") ->
+    TApp s (TName at name) (TArg first (rename-type visible locals ty) (TArg second (TName fsp fname) (TArgsEnd end)))
+  -- D29 reserves these spellings in value-index applications. Keep the
+  -- operand in its lexical scope, including inside captured annotations.
+  TApp s (TName at name) args | (name == "length") || name == "toNat" ->
+    TApp s (TName at name) (rename-type visible locals args)
+  TApp s (TName at name) args | insertion-only-name visible locals name -> TUnmodeled s (scope-diagnostic visible (name <> " does not resolve where this template was defined"))
+  TApp s head args -> TApp s (rename-type visible locals head) (rename-type visible locals args)
+  TFun s a b -> TFun s (rename-type visible locals a) (rename-type visible (bound-names a <> locals) b)
+  TFunEff s a row b -> TFunEff s (rename-type visible locals a) (rename-type visible (bound-names a <> locals) row) (rename-type visible (bound-names a <> locals) b)
+  TUsageArrow s usage arrow -> TUsageArrow s usage (rename-type visible locals arrow)
+  TEvidenceField s name ty -> TEvidenceField s name (rename-type visible locals ty)
+  TUnpackField s enabled ty -> rename-type visible locals ty
+  TAttrField s attr ty -> rename-type visible locals ty
+  TMultishotOp s ty -> TMultishotOp s (rename-type visible locals ty)
+  TRow s labels tail -> TRow s (rename-cell-effects visible locals labels) tail
+  TTuple s args -> TTuple s (rename-type visible locals args)
+  TList s args -> TList s (rename-type visible locals args)
+  TStrLit s text -> t
+  TSigma s name dom body -> TSigma s name (rename-type visible locals dom) (rename-type visible (name : locals) body)
+  TExists s name dom body -> TExists s name (rename-type visible locals dom) (rename-predicate visible (name : locals) body)
+  TForall s binders body -> TForall s (rename-type visible locals binders) (rename-type visible (bound-names binders <> locals) body)
+  TQuantifier s name only kind rest -> TQuantifier s name only (rename-type visible locals kind) (rename-type visible (name : locals) rest)
+  TUsing s bounds body -> TUsing s (rename-proof-bounds visible (argument-names body <> locals) bounds) (rename-type visible (bound-names bounds <> locals) body)
+  TArg s a rest -> TArg s (rename-type visible locals a) (rename-type visible locals rest)
+  TBound s name kind rest -> TBound s name (rename-type visible locals kind) (rename-type visible (name : locals) rest)
+  TVia s base inst -> TVia s (rename-type visible locals base) (type-name visible [] inst)
+  other -> t
+
+-- | Keep kernel cell effects separate from ordinary public datatypes of the same spelling.
+-- An actual source-effect binding retains its own identity and cannot authorize an intrinsic.
+rename-cell-effects: Visible -> list/List String -> TypeExpr -> TypeExpr
+rename-cell-effects visible locals labels = case labels of
+  TArg sp (TName at name) rest -> TArg sp (if cell-effect-name name && bool/not (case visible-lookup name visible of Some binding -> string-starts-with "#effect." (binding-symbol binding); None -> False) then TName at ("#kernel." <> name) else rename-type visible locals (TName at name)) (rename-cell-effects visible locals rest)
+  TArg sp label rest -> TArg sp (rename-type visible locals label) (rename-cell-effects visible locals rest)
+  other -> rename-type visible locals labels
+
+pattern-names: Pat -> list/List String
+pattern-names p = case p of
+  PVar s name -> [name]
+  PCon s name args -> pattern-names args
+  PRecord s name fields -> pattern-names fields
+  PRecordField s name value rest -> pattern-names value <> pattern-names rest
+  PTuple s args -> pattern-names args
+  PList s args -> pattern-names args
+  PCons s head tail -> pattern-names head <> pattern-names tail
+  PAs s name inner -> name : (pattern-names inner)
+  PAnn s inner ty -> pattern-names inner
+  PArg s first rest -> pattern-names first <> pattern-names rest
+  other -> []
+
+patterns-names: list/List Pat -> list/List String
+patterns-names ps = concat-map pattern-names ps
+
+visible-qualifier: String -> list/List Binding -> Bool
+visible-qualifier qualifier bindings = any (\binding -> qualifier == name-qualifier ((binding: Binding).name)) bindings
+
+resolve-use: Span -> Bool -> Visible -> list/List String -> String -> (String, list/List Diagnostic)
+resolve-use sp constructor visible locals name = if has-name name locals && bool/not constructor then (name, [])
+  else case visible of
+    Visible (LexicalScope origin captured order index aliases) homes caller scopes abstracts -> (case (constructor, list/lookup name aliases) of
+      (False, Some key) -> (key, [])
+      other -> resolve-global-use sp constructor visible name)
+
+resolve-global-use: Span -> Bool -> Visible -> String -> (String, list/List Diagnostic)
+resolve-global-use sp constructor visible name = case visible-lookup name visible of
+    Some b | macro-binding b -> (name, fail sp (cat ["compile-time macro requires an invocation: ", name]))
+    -- A type another module exports abstractly keeps its name here and
+    -- nothing else: construction, `{ ..x }` update and constructor
+    -- patterns all resolve the constructor, so they are refused together.
+    -- The declaring module itself uses its own type freely.
+    Some b -> case hash-map/lookup (binding-symbol b) (visible-abstracts visible) of
+      Some declared | constructor -> ((binding-symbol b), fail sp (abstract-constructor-message (first-of declared) (second-of declared)))
+      other -> ((binding-symbol b), [])
+    None | has-name name ["Syntax.apply", "Syntax.capture", "Syntax.captureUnder", "Syntax.newBinding", "Syntax.reference", "Syntax.letIn", "Syntax.definition", "Syntax.recordValue", "Syntax.recordDeclaration", "Syntax.lambda", "Syntax.captureType"] ->
+      (name, fail sp (cat [name, " is compile-time only"]))
+    None -> if constructor && (name == "True" || name == "False" || name == "Refl") then (name, [])
+      else if bool/not constructor && has-name name ["sing", "from-sing", "with-sing", "sing-eq", "_"] then (name, [])
+      else let qualifier = name-qualifier name in
+        if constructor && string/length qualifier > 0 && visible-qualifier qualifier (visible-order visible) then
+          (name, fail sp (scope-diagnostic visible (cat ["unknown constructor ", name, ": not exported into this scope"])))
+        else (name, fail sp (scope-diagnostic visible (cat ["name is not in scope: ", name])))
+
+-- Qualified and explicitly resolved constructors have one identity. Only a
+-- bare prelude list constructor also denotes an indexed Vec constructor.
+vector-alternative: String -> String -> Option String
+vector-alternative written resolved =
+  if written == "Nil" && (resolved == global-data-core-nil || resolved == "m.data/core.Nil") then Some "b.Vec.Nil"
+  else if written == "Cons" && (resolved == global-data-core-cons || resolved == "m.data/core.Cons") then Some "b.Vec.Cons"
+  else None
+
+list-pattern: Span -> Pat -> Pat
+list-pattern sp fields = lower-list-pattern sp global-data-core-nil global-data-core-cons fields
+rename-pat: Visible -> Pat -> (Pat, list/List Diagnostic)
+rename-pat visible p = case p of
+  PRecord s name fields -> case resolve-use s True visible [] name of
+    (symbol, errors) -> case rename-pat visible fields of
+      (renamed, more) -> (PRecord s symbol renamed, errors <> more)
+  PRecordField s name value rest -> case rename-pat visible value of
+    (renamed, errors) -> case rename-pat visible rest of
+      (more, others) -> (PRecordField s name renamed more, errors <> others)
+  PCon s name args -> case resolve-use s True visible [] name of
+    (symbol, errors) -> case rename-pat visible args of
+      (renamed, more) -> (case vector-alternative name symbol of
+        Some candidate -> (PFamilyCon s symbol candidate renamed, errors <> more)
+        None -> (PCon s symbol renamed, errors <> more))
+  PTuple s args -> case rename-pat visible args of
+    (renamed, errors) -> (PTuple s renamed, errors)
+  PList s args -> case rename-pat visible args of
+    (renamed, errors) -> (list-pattern s renamed, errors)
+  PCons s head tail -> case rename-pat visible head of
+    (rh, e1) -> case rename-pat visible tail of
+      (rt, e2) -> (lower-cons-pattern s global-data-core-cons rh rt, e1 <> e2)
+  PAs s name inner -> case rename-pat visible inner of
+    (renamed, errors) -> (PAs s name renamed, errors)
+  PAnn s inner ty -> case rename-pat visible inner of
+    (renamed, errors) -> (PAnn s renamed (rename-type visible (pattern-names inner) ty), errors)
+  PArg s first rest -> case rename-pat visible first of
+    (a, errors) -> case rename-pat visible rest of
+      (b, more) -> (PArg s a b, errors <> more)
+  PUnmodeled s text -> (p, fail s (cat ["unmodeled pattern: ", text]))
+  other -> (p, [])
+
+rename-pats: Visible -> list/List Pat -> (list/List Pat, list/List Diagnostic)
+rename-pats visible ps = case ps of
+  [] -> ([], [])
+  p : rest -> case rename-pat visible p of
+    (renamed, errors) -> case rename-pats visible rest of
+      (others, more) -> (renamed : others, errors <> more)
+
+group-binding-sites: Expr -> list/List (Span, String)
+group-binding-sites bindings = case bindings of
+  ELocalStrict sp pattern value rest -> group-pattern-sites sp (pattern-names pattern) (group-binding-sites rest)
+  ELocalMemo sp name value rest -> (sp, name) : (group-binding-sites rest)
+  ELocalSignature sp name ty rest -> group-binding-sites rest
+  other -> []
+group-pattern-sites: Span -> list/List String -> list/List (Span, String) -> list/List (Span, String)
+group-pattern-sites sp names rest = map (\name -> (sp, name)) names <> rest
+
+group-site-name: (Span, String) -> String
+group-site-name pair = snd pair
+
+group-memo-names: Expr -> list/List String
+group-memo-names bindings = case bindings of
+  ELocalMemo sp name value rest -> name : (group-memo-names rest)
+  ELocalStrict sp pattern value rest -> group-memo-names rest
+  ELocalSignature sp name ty rest -> group-memo-names rest
+  other -> []
+group-signature-sites: Expr -> list/List (Span, String)
+group-signature-sites bindings = case bindings of
+  ELocalSignature sp name ty rest -> (sp, name) : (group-signature-sites rest)
+  ELocalMemo sp name value rest -> group-signature-sites rest
+  ELocalStrict sp pattern value rest -> group-signature-sites rest
+  other -> []
+duplicate-group-sites: String -> list/List String -> list/List (Span, String) -> list/List Diagnostic
+duplicate-group-sites description seen sites = case sites of
+  [] -> []
+  (sp, name) : rest -> let more = duplicate-group-sites description (name : seen) rest in
+    if has-name name seen then fail sp (if description == "do binding" then cat ["duplicate binding `", name, "` in the `let` group"] else cat ["duplicate local ", description, " ", name]) <> more else more
+orphan-group-signatures: list/List String -> list/List (Span, String) -> list/List Diagnostic
+orphan-group-signatures declared sites = concat-map (\(sp, name) ->
+  if elem name declared then [] else fail sp (cat ["local signature has no binding for ", name])) sites
+
+builtin-decision-use: Visible -> list/List String -> Expr -> Bool
+builtin-decision-use visible locals expression = case expression of
+  EVar sp name -> bool/not (has-name name locals) && (case visible-lookup name visible of Some binding -> (binding-symbol binding) == "b.decide"; None -> False)
+  other -> False
+-- In a branch test, the structural former may also have the standard
+-- refinement constructor in scope. A distinct constructor keeps its
+-- ordinary binding and type.
+branch-predicate-former: Visible -> String -> Bool
+branch-predicate-former visible name =
+  (has-name name ["NonZero", "NotNull", "Ascii", "Ordered", "NotNaN", "Finite", "Positive", "NonNegative"]) && (case visible-lookup name visible of
+    Some binding ->
+      (name == "NonZero" && (binding-symbol binding) == global-algebra-arithmetic-nonzero)
+      || (name == "NotNaN" && ((binding-symbol binding) == "i.data$2fmachine$2eNotNaN" || (binding-symbol binding) == "s.data$2fmachine$2eNotNaN" || (binding-symbol binding) == global-name "data/machine" "NotNaN"))
+      || (name == "Finite" && ((binding-symbol binding) == "i.data$2fmachine$2eFinite" || (binding-symbol binding) == "s.data$2fmachine$2eFinite" || (binding-symbol binding) == global-name "data/machine" "Finite"))
+      || (name == "Positive" && ((binding-symbol binding) == "i.data$2ffloat$2ePositive" || (binding-symbol binding) == "s.data$2ffloat$2ePositive" || (binding-symbol binding) == global-name "data/float" "Positive"))
+      || (name == "NonNegative" && ((binding-symbol binding) == "i.data$2ffloat$2eNonNegative" || (binding-symbol binding) == "s.data$2ffloat$2eNonNegative" || (binding-symbol binding) == global-name "data/float" "NonNegative"))
+    None -> True)
+branch-literal: String -> Expr -> Bool
+branch-literal expected syntax = case syntax of
+  ECon sp name (EArgsEnd end) -> name == expected
+  other -> False
+instance-head-names: TypeExpr -> list/List String
+instance-head-names ty = case ty of
+  TForall sp binders body -> bound-names binders <> instance-head-names body
+  TUsing sp bounds body -> bound-names bounds <> instance-head-names body
+  other -> []
+-- A signature's binders scope its equations. An earlier signature wins
+-- even if it binds no names, as in the declaration-order lookup.
+method-scopes: list/List Decl -> HashMap String (list/List String)
+method-scopes declarations = foldr (\d acc -> case d of
+  DSig sp member ty -> hash-map/insert member (instance-head-names ty) acc
+  other -> acc) empty declarations
+
+stage-type-name: String -> Bool
+stage-type-name name = has-name name ["Code", "Syntax", "SyntaxBinding", "TypeSyntax", "PackedCode", "Declarations", "Name"]
+-- These source heads have compiler-owned runtime representations, including
+-- the C spellings of machine scalars. An unrelated nominal cannot own one.
+opaque-name-reserved: String -> Bool
+opaque-name-reserved name = kernel-type-name name || stage-type-name name || has-name name
+  ["Array", "Tensor", "Columnar", "Type", "Prop", "Secret", "Sing", "Same"
+  , "IoCap", "FileReadCap", "FileWriteCap", "ProcCap", "Scope", "Task", "RawPtr", "Borrowed", "Retained", "Owned", "Out", "MaybeNull", "Managed", "LocalManaged"
+  , "CChar", "CUchar", "CShort", "CUshort", "CInt", "CUint", "CLong", "CULong", "CLongLong", "CULongLong", "CSize", "SizeT"
+  , "CSsize", "CFloat", "CDouble", "CVoid", "SchemaSnapshot", "Database", "SchemaRead"]
+-- The compiler owns Copy and Share, including their evidence: a source
+-- instance would claim a structural fact the compiler cannot verify.
+interface-bindings: LoadedInterface -> list/List Binding
+interface-bindings i = let home = i.name in
+  map (\name -> case loaded-identities i name of
+    [identity] -> Binding name home (interface-id home name identity)
+    other -> declared-binding home name (public-global i name)) (loaded-names i)
+
+exports-identity: String -> String -> list/List (String, String, String) -> Bool
+exports-identity kind identity exports = any (\(name, category, symbol) -> kind == category && identity == symbol) exports
+
+context-field: String -> Json -> Json
+context-field wanted doc = case doc of
+  JObj key value rest -> if wanted == key then value else context-field wanted rest
+  other -> JNull
+
+-- This is the exact lexical scope already used for normal renaming.

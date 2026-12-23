@@ -10,16 +10,148 @@ use crate::json::{self, Json};
 use crate::pack_interfaces::{self, PackedInterfaces};
 use crate::sha256;
 use crate::sys::{self, flock_file, LOCK_EX, LOCK_SH};
+use crate::toml;
 
 pub const ENTRY: &[u8] =
-    b"module CinchBaseObject where\n  export marker\n  marker :: Unit -> Unit\n  marker unit = unit\n";
+    b"export marker\nmarker: Unit -> Unit\nmarker unit = unit\n";
 
 pub const ARTIFACT_ENTRY: &[u8] = concat!(
     "-- | Root a complete explicit base artifact without introducing an implementation override.\n",
-    "module CinchBaseObject where\n  export marker\n",
-    "  -- | Retain one closed executable artifact root.\n  marker :: Unit -> Unit\n  marker unit = unit\n",
+    "export marker\n",
+    "-- | Retain one closed executable artifact root.\nmarker: Unit -> Unit\nmarker unit = unit\n",
 )
 .as_bytes();
+
+fn root_modules_set(roots: &Json) -> BTreeSet<String> {
+    let mut mods = BTreeSet::new();
+    for section in ["units", "dictionaries"] {
+        if let Some(arr) = roots.get(section).and_then(Json::as_array) {
+            for row in arr {
+                if let Some((m, _)) = row.get_str("symbol").and_then(|s| s.split_once('.')) {
+                    mods.insert(m.to_string());
+                }
+            }
+        }
+    }
+    if let Some(arr) = roots.get("methods").and_then(Json::as_array) {
+        for row in arr {
+            if let Some((m, _)) = row.get_str("class").and_then(|s| s.split_once('.')) {
+                mods.insert(m.to_string());
+            }
+        }
+    }
+    mods
+}
+
+pub fn artifact_entry_for_roots(
+    roots: &Json,
+    base_modules: &BTreeSet<String>,
+    extra_sources: &BTreeMap<String, Vec<u8>>,
+) -> Vec<u8> {
+    let mut mods: BTreeSet<String> = root_modules_set(roots)
+        .into_iter()
+        .filter(|m| base_modules.contains(m))
+        .collect();
+    for m in ["data/string"] {
+        if base_modules.contains(m) {
+            mods.insert(m.to_string());
+        }
+    }
+    for src in extra_sources.values() {
+        for imp in crate::stdlib_closure::imported_modules(src) {
+            if base_modules.contains(&imp) {
+                mods.insert(imp);
+            }
+        }
+    }
+    let mut text = String::new();
+    for (idx, m) in mods.iter().enumerate() {
+        text.push_str(&format!("import {m} as BaseM{idx}\n"));
+    }
+    if !mods.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(std::str::from_utf8(ARTIFACT_ENTRY).unwrap());
+    text.into_bytes()
+}
+
+pub fn provider_entry_for_roots(
+    repo_root: &Path,
+    prelude_pkg: &Path,
+    roots: &[u8],
+) -> Result<Vec<u8>, String> {
+    let roots_text = std::str::from_utf8(roots).map_err(|e| format!("roots UTF-8: {e}"))?;
+    let roots_doc = json::parse_unique(roots_text).map_err(|e| e.0)?;
+    let pkg_text = fs::read_to_string(prelude_pkg)
+        .map_err(|e| format!("read {}: {e}", prelude_pkg.display()))?;
+    let package = toml::parse(&pkg_text)
+        .map_err(|e| format!("parse {}: {e}", prelude_pkg.display()))?;
+    let mut base_mods = BTreeSet::new();
+    for module in package
+        .get("modules")
+        .and_then(Json::as_array)
+        .ok_or("base package has no modules")?
+    {
+        let name = module_name(module).ok_or("base module has no name or path")?;
+        base_mods.insert(name.to_owned());
+    }
+    let mut compiler_sources = BTreeMap::new();
+    let comp_cinch_dir = repo_root.join("compiler/cinch");
+    if comp_cinch_dir.is_dir() {
+        for path in sys::walk_files(&comp_cinch_dir)
+            .map_err(|e| format!("walk {}: {e}", comp_cinch_dir.display()))?
+        {
+            if path.extension().and_then(|s| s.to_str()) == Some("cinch") {
+                if let Ok(bytes) = fs::read(&path) {
+                    compiler_sources.insert(path.to_string_lossy().into_owned(), bytes);
+                }
+            }
+        }
+    }
+    let comp_main = repo_root.join("compiler/Main.cinch");
+    if comp_main.is_file() {
+        if let Ok(bytes) = fs::read(&comp_main) {
+            compiler_sources.insert(comp_main.to_string_lossy().into_owned(), bytes);
+        }
+    }
+    let compiler_sources = if !compiler_sources.is_empty()
+        && repo_root.join("packages/stdlib/package.toml").is_file()
+    {
+        crate::stdlib_closure::resolve_stdlib_closure(repo_root, &compiler_sources)?
+    } else {
+        compiler_sources
+    };
+    Ok(artifact_entry_for_roots(&roots_doc, &base_mods, &compiler_sources))
+}
+
+fn valid_artifact_entry_bytes(entry_bytes: &[u8], allowed: &BTreeSet<&str>) -> bool {
+    if entry_bytes == ARTIFACT_ENTRY {
+        return true;
+    }
+    let Ok(text) = std::str::from_utf8(entry_bytes) else {
+        return false;
+    };
+    let tail = std::str::from_utf8(ARTIFACT_ENTRY).unwrap();
+    let Some(prefix) = text.strip_suffix(tail) else {
+        return false;
+    };
+    for line in prefix.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("import ") else {
+            return false;
+        };
+        let Some((mod_name, alias)) = rest.split_once(" as ") else {
+            return false;
+        };
+        if !allowed.contains(mod_name.trim()) || !alias.trim().starts_with("BaseM") {
+            return false;
+        }
+    }
+    true
+}
 
 pub fn canonical(value: &Json) -> Vec<u8> {
     value.to_canonical().into_bytes()
@@ -230,7 +362,7 @@ pub fn source_snapshot(ctx: &BootstrapContext, lock: &Json) -> Result<PathBuf, S
     Ok(snapshot)
 }
 
-fn is_generated_tuple_symbol(symbol: &str) -> bool {
+fn is_generated_tuple_symbol(symbol: &str, unit: &Json) -> bool {
     let Some(rest) = symbol.strip_prefix("Tuple.") else {
         return false;
     };
@@ -241,10 +373,41 @@ fn is_generated_tuple_symbol(symbol: &str) -> bool {
     if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return false;
     }
-    match suffix {
-        None => true,
-        Some(s) => !s.is_empty() && s.bytes().all(|b| matches!(b, b'R' | b'O' | b'T')),
+    let Some(mut suffix) = suffix else { return true };
+    let Some(params) = unit.get("params").and_then(Json::as_array) else { return false };
+    if params.is_empty() || digits.parse::<usize>() != Ok(params.len()) {
+        return false;
     }
+    // A value class is a whole V<size>a<align> token, not one character.
+    // Use the ABI's parameter boundaries and require an exact name match.
+    for param in params {
+        let Some(class) = param.as_str() else { return false };
+        if !matches!(class, "R" | "O" | "T" | "W") {
+            let Some((size, align)) = class.strip_prefix('V').and_then(|s| s.split_once('a')) else {
+                return false;
+            };
+            if !size.bytes().all(|b| b.is_ascii_digit()) || size.parse::<u32>().is_err()
+                || !align.bytes().all(|b| b.is_ascii_digit())
+                || !align.parse::<u16>().is_ok_and(u16::is_power_of_two)
+            {
+                return false;
+            }
+        }
+        let Some(rest) = suffix.strip_prefix(class) else { return false };
+        suffix = rest;
+    }
+    suffix.is_empty()
+}
+
+#[test]
+fn tuple_specializations_must_match_their_abi() {
+    let unit = json::parse_unique(r#"{"params":["W","V32a8"]}"#).unwrap();
+    assert!(is_generated_tuple_symbol("Tuple.2@WV32a8", &unit));
+    for name in ["Tuple.3@WV32a8", "Tuple.2@WV32a4", "Tuple.2@WV32a8O", "Tuple.2@W"] {
+        assert!(!is_generated_tuple_symbol(name, &unit));
+    }
+    let invalid = json::parse_unique(r#"{"params":["V32a0","W"]}"#).unwrap();
+    assert!(!is_generated_tuple_symbol("Tuple.2@V32a0W", &invalid));
 }
 
 /// Reserved multiversion probes synthesized by seed/src/multiversion.rs.
@@ -272,6 +435,11 @@ fn is_generated_cpu_probe(unit: &Json, metadata: &Json) -> bool {
             params.len() == 1 && params[0].as_str() == Some("R"))
 }
 
+fn module_name(row: &Json) -> Option<&str> {
+    row.get_str("name")
+        .or_else(|| row.get_str("path").map(|p| p.strip_suffix(".cinch").unwrap_or(p)))
+}
+
 pub fn admitted_interface_identities(
     metadata: &Json,
     package: &Json,
@@ -279,15 +447,16 @@ pub fn admitted_interface_identities(
     let mut allowed: BTreeSet<String> = BTreeSet::new();
     if let Some(mods) = package.get("modules").and_then(|v| v.as_array()) {
         for row in mods {
-            if let Some(name) = row.get_str("name") {
+            if let Some(name) = module_name(row) {
                 allowed.insert(name.to_string());
             }
         }
     }
     allowed.insert("Prelude.Generated".into());
+    allowed.insert("prelude/generated".into());
     if allowed
         .iter()
-        .any(|name| name == "Cinch" || name.starts_with("Cinch.")
+        .any(|name| name == "cinch" || name.starts_with("cinch/")
             || name == "__cinch" || name.starts_with("__cinch."))
     {
         return Err("base package contains compiler implementation modules".into());
@@ -336,7 +505,7 @@ pub fn admitted_interface_identities(
             let generated = symbol.starts_with("<builtin>.")
                 || symbol.starts_with("cinch.prim.")
                 || symbol.starts_with("cinch.runtime.")
-                || is_generated_tuple_symbol(symbol)
+                || is_generated_tuple_symbol(symbol, unit)
                 || is_generated_cpu_probe(unit, metadata);
             if !generated
                 && !closure
@@ -503,7 +672,7 @@ fn admit_artifact(
         "library.ll",
         "library.cpk",
         "libcinchruntime.a",
-        "base/cinch-base.cinchpkg",
+        "base/package.toml",
         "roots.json",
         "library/CinchBaseObject.cinch",
     ];
@@ -528,7 +697,7 @@ fn admit_artifact(
         return refuse("producer compiler is not executable");
     }
     let packed = directory.join("library.cpk");
-    let package = read_document(&directory.join("base/cinch-base.cinchpkg"))
+    let package = toml::read_file(&directory.join("base/package.toml"))
         .map_err(|e| format!("explicit library artifact: invalid receipt or checked metadata: {e}"))?;
     let metadata = packed_provider_metadata(&packed, &package)
         .map_err(|e| format!("explicit library artifact: invalid receipt or checked metadata: {e}"))?;
@@ -576,11 +745,11 @@ fn admit_artifact(
     if !producer_ok {
         return refuse("producer identity is incomplete or inconsistent");
     }
-    let seed_prelude = crate::bootstrap::seed_source_root(&ctx.root).join("prelude");
+    let base_library = crate::bootstrap::base_library_root(&ctx.root);
     if selected.is_none() {
-        let live_pkg_hash = sha256::file_hash(&seed_prelude.join("cinch-base.cinchpkg"))
+        let live_pkg_hash = sha256::file_hash(&base_library.join("package.toml"))
             .map_err(|e| format!("explicit library artifact: invalid receipt or checked metadata: {e}"))?;
-        if artifacts["base/cinch-base.cinchpkg"].as_str() != Some(&live_pkg_hash) {
+        if artifacts["base/package.toml"].as_str() != Some(&live_pkg_hash) {
             return refuse("base package differs from current sources");
         }
     }
@@ -592,7 +761,7 @@ fn admit_artifact(
         .get("sources")
         .and_then(|v| v.as_object())
         .ok_or_else(|| "explicit library artifact: base source manifest is incomplete or duplicated".to_string())?;
-    let mod_names: BTreeSet<&str> = modules.iter().filter_map(|r| r.get_str("name")).collect();
+    let mod_names: BTreeSet<&str> = modules.iter().filter_map(module_name).collect();
     let src_names: BTreeSet<&str> = sources.keys().map(String::as_str).collect();
     if mod_names.len() != modules.len() || src_names != mod_names {
         return refuse("base source manifest is incomplete or duplicated");
@@ -620,13 +789,11 @@ fn admit_artifact(
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|r| r.get_str("symbol")).collect())
         .unwrap_or_default();
-    if !units_set.contains("Data.String.string-repeat")
-        || !units_set.contains("Data.String.string-concat-all")
-    {
+    if !["data/string.repeat", "data/string.concat-all"].iter().all(|unit| units_set.contains(unit)) {
         return refuse("String construction bodies are absent from the object");
     }
     for module in modules {
-        let name = module.get_str("name").unwrap_or("");
+        let name = module_name(module).unwrap_or("");
         let m_path = module.get_str("path").unwrap_or("");
         let relative = format!("base/{m_path}");
         let expected_src = json::obj([
@@ -640,39 +807,38 @@ fn admit_artifact(
             return refuse(&format!("unretained base source: {name}"));
         }
         if selected.is_none() {
-            let live_mod_hash = sha256::file_hash(&seed_prelude.join(m_path))
+            let live_mod_hash = sha256::file_hash(&base_library.join(m_path))
                 .map_err(|e| format!("explicit library artifact: invalid receipt or checked metadata: {e}"))?;
             if artifacts[&relative].as_str() != Some(&live_mod_hash) {
                 return refuse(&format!("base module differs from current sources: {name}"));
             }
         }
-        let retained_bytes = fs::read(directory.join(&relative))
-            .map_err(|e| format!("explicit library artifact: invalid receipt or checked metadata: {e}"))?;
-        if documents
-            .get(name)
-            .and_then(|d| d.get_str("source_hash"))
-            != Some(&content_hash(&retained_bytes))
-        {
-            return refuse(&format!("interface source hash mismatch: {name}"));
+        if let Some(doc) = documents.get(name) {
+            let retained_bytes = fs::read(directory.join(&relative))
+                .map_err(|e| format!("explicit library artifact: invalid receipt or checked metadata: {e}"))?;
+            if doc.get_str("source_hash") != Some(&content_hash(&retained_bytes)) {
+                return refuse(&format!("interface source hash mismatch: {name}"));
+            }
         }
+    }
+    if !documents.contains_key("data/string") && !documents.contains_key("Data.String") {
+        return refuse("base package interface set is missing string module");
     }
     let entry_bytes = fs::read(directory.join("library/CinchBaseObject.cinch"))
         .map_err(|e| format!("explicit library artifact: invalid receipt or checked metadata: {e}"))?;
-    if entry_bytes != ARTIFACT_ENTRY
+    if !valid_artifact_entry_bytes(&entry_bytes, &mod_names)
         || documents
             .get("CinchBaseObject")
             .and_then(|d| d.get_str("source_hash"))
-            != Some(&content_hash(ARTIFACT_ENTRY))
+            != Some(&content_hash(&entry_bytes))
     {
         return refuse("artifact root source differs from its checked interface");
     }
-    let roots_authority = if selected.is_some() {
-        directory.join("roots.json")
+    let roots_sha256 = if selected.is_some() {
+        sha256::file_hash(&directory.join("roots.json")).map_err(|e| e.to_string())?
     } else {
-        ctx.root.join("compiler/pins/library-object-roots.json")
+        sha256::digest(&current_library_roots(&ctx.root)?)
     };
-    let roots_sha256 = sha256::file_hash(&roots_authority)
-        .map_err(|e| format!("explicit library artifact: invalid receipt or checked metadata: {e}"))?;
     if artifacts["roots.json"].as_str() != Some(&roots_sha256) {
         return refuse("requested object roots differ from this compiler");
     }
@@ -773,23 +939,45 @@ fn admit_artifact(
     })
 }
 
+/// A new library API may have slots absent from the pinned producer.
+/// Only the current source artifact can implement those extra requests.
+/// Commit the exact merged bytes to its receipt and verify them on admission.
+pub fn current_library_roots(root: &Path) -> Result<Vec<u8>, String> {
+    let pins = root.join("compiler/pins");
+    let base = fs::read(pins.join("library-object-roots.json")).map_err(|e| e.to_string())?;
+    let additions = match fs::read_to_string(pins.join("current-library-object-roots.json")) {
+        Ok(text) => json::parse_unique(&text).map_err(|e| e.0)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(base),
+        Err(e) => return Err(e.to_string()),
+    };
+    let roots = json::parse_unique(std::str::from_utf8(&base).map_err(|e| e.to_string())?)
+        .map_err(|e| e.0)?;
+    let (merged, _) = crate::roots_merge::union_roots_json(&roots, &additions)?;
+    Ok(format!("{}\n", merged.to_pretty()).into_bytes())
+}
+
+pub(crate) fn provider_snapshot(ctx: &BootstrapContext, lock: &Json) -> Result<PathBuf, String> {
+    match &ctx.override_library_snapshot {
+        Some(custom) => Ok(custom.clone()),
+        None => source_snapshot(ctx, lock),
+    }
+}
+
 pub fn provider(ctx: &BootstrapContext) -> Result<ProviderInfo, String> {
     let lock = ctx.library_provider_lock()?;
     let roots_path = ctx.root.join("compiler/pins/library-object-roots.json");
     let roots = fs::read(&roots_path)
         .map_err(|e| format!("read {}: {e}", roots_path.display()))?;
+    let snapshot = provider_snapshot(ctx, &lock)?;
+    let prelude_pkg = crate::bootstrap::base_library_root(&snapshot).join("package.toml");
+    let entry_bytes = provider_entry_for_roots(&ctx.root, &prelude_pkg, &roots)?;
     let inputs = json::obj([
         ("protocol", Json::Int(3)),
         ("host", ctx.host.clone()),
         ("producer", lock.clone()),
         ("roots_sha256", Json::Str(sha256::digest(&roots))),
-        ("entry_sha256", Json::Str(sha256::digest(ENTRY))),
+        ("entry_sha256", Json::Str(sha256::digest(&entry_bytes))),
     ]);
-    let snapshot = if let Some(ref custom) = ctx.override_library_snapshot {
-        custom.clone()
-    } else {
-        source_snapshot(ctx, &lock)?
-    };
     let dir_id = sha256::digest(&canonical(&inputs));
     let directory = ctx.build.join("library-provider").join(dir_id);
     fs::create_dir_all(&directory).map_err(|e| format!("create {}: {e}", directory.display()))?;
@@ -803,7 +991,7 @@ pub fn provider(ctx: &BootstrapContext) -> Result<ProviderInfo, String> {
     if !provider_cached(&directory, &inputs) {
         flock_file(&guard, LOCK_EX).map_err(|e| format!("flock {}: {e}", lock_path.display()))?;
         if !provider_cached(&directory, &inputs) {
-            build_provider(ctx, &directory, &inputs, &snapshot, &lock, &roots)?;
+            build_provider(ctx, &directory, &inputs, &snapshot, &lock, &roots, &entry_bytes)?;
         }
     }
     provider_artifacts(&directory, &inputs)
@@ -816,6 +1004,7 @@ fn build_provider(
     snapshot: &Path,
     lock: &Json,
     roots: &[u8],
+    entry_bytes: &[u8],
 ) -> Result<(), String> {
     let log = directory.join("build.log");
     let toolchain_doc = json::obj([
@@ -887,7 +1076,7 @@ fn build_provider(
     let library = directory.join("library");
     fs::create_dir_all(&library).map_err(|e| format!("create {}: {e}", library.display()))?;
     let source = library.join("CinchBaseObject.cinch");
-    fs::write(&source, ENTRY).map_err(|e| format!("write {}: {e}", source.display()))?;
+    fs::write(&source, entry_bytes).map_err(|e| format!("write {}: {e}", source.display()))?;
     let requested = directory.join("roots.json");
     fs::write(&requested, roots).map_err(|e| format!("write {}: {e}", requested.display()))?;
     let producer = directory.join("cinch");
@@ -903,7 +1092,12 @@ fn build_provider(
         "-o".into(),
         directory.join("library.o").to_string_lossy().into_owned(),
     ];
-    let code = ctx.run_cmd(&emit_cmd, &library, &log, true, None)?;
+    let mut emit_env = BTreeMap::new();
+    emit_env.insert(
+        "CINCH_BASE".to_string(),
+        crate::bootstrap::base_library_root(snapshot).to_string_lossy().into_owned(),
+    );
+    let code = ctx.run_cmd(&emit_cmd, &library, &log, true, Some(&emit_env))?;
     if code != 0 {
         return Err(format!(
             "library object did not emit (exit {code}): {}",
@@ -911,7 +1105,7 @@ fn build_provider(
         ));
     }
 
-    let package = crate::bootstrap::read_json(&seed_root.join("prelude/cinch-base.cinchpkg"));
+    let package = crate::bootstrap::read_toml(&crate::bootstrap::base_library_root(snapshot).join("package.toml"));
     let metadata = packed_provider_metadata(&directory.join("library.cpk"), &package)
         .map_err(|e| format!("invalid packed library producer output: {e}"))?;
     let expected_abi = lock.get_i64("runtime_abi");

@@ -10,55 +10,36 @@ fn symbol(module: &str, name: &str) -> String { format!("cinch.typed.{}", global
 #[test]
 fn checked_library_roots_emit_linkable_owned_and_specialized_workers() {
     let dir = common::project("runtime_library", &[
-        ("Cinch.Check.cinch", include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.RuntimeIr.cinch", include_str!("../../compiler/Cinch.RuntimeIr.cinch")),
-        ("Cinch.Resolve.cinch", include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
+        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/runtime-ir.cinch", include_str!("../../compiler/cinch/runtime-ir.cinch")),
+        ("cinch/resolve.cinch", include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.RuntimeLibrary.cinch")),
     ]);
     let emitter = common::build_executable(&dir, "Main.cinch", "library-emitter").expect("build actual Cinch library emitter");
-    let source = r#"module Library where
-  data Parcel a where
-    Parcel :: a -> Parcel a
-  identity :: forall a. a -> a
-  identity x = x
-  wrap :: Int -> Parcel Int
-  wrap x = Parcel x
-  unwrap :: Parcel Int -> Int
-  unwrap p = case p of Parcel x -> x
-  helper :: Int -> Int
-  helper n = n + 1
-  answer :: Int
-  answer = helper 41
-  partial :: Int -> Int -> Int
-  partial n = \x -> n + x
-  apply :: (Int -> Int) -> Int -> Int
-  apply f n = f n
-  dead :: Int
-  dead = 99
-"#;
+    let source = common::cinch_corpus::source("bootstrap_runtime_library", "checked_library_roots_emit_linkable_owned_and_specialized_workers");
     let cases = [
         (source, r#"[["answer",[]],["identity",[0]],["identity",[1]],["identity",[2]],["wrap",[]],["unwrap",[]],["partial",[]],["apply",[]],["answer",[]]]"#, 0, ""),
-        ("module Other where\n  other :: Int\n  other = 42\n", r#"[["other",[]]]"#, 0, ""),
+        (common::cinch_corpus::source("bootstrap_runtime_library", "checked_library_roots_emit_linkable_owned_and_specialized_workers_2"), r#"[["other",[]]]"#, 0, ""),
         (source, r#"[["missing",[]]]"#, 5, "demanded runtime definition is absent"),
         (source, r#"[["identity",[]]]"#, 5, "first-order runtime representation specialization"),
         (source, r#"[["identity",[3]]]"#, 5, "first-order runtime representation specialization"),
         (source, r#"[["answer",[0]]]"#, 5, "first-order runtime representation specialization"),
-        ("module Broken where\n  wrong :: Int\n  wrong = True\n", r#"[["wrong",[]]]"#, 4, ""),
+        (common::cinch_corpus::source("bootstrap_runtime_library", "checked_library_roots_emit_linkable_owned_and_specialized_workers_3"), r#"[["wrong",[]]]"#, 4, ""),
     ];
     for (index, (source, roots, _, _)) in cases.iter().enumerate() {
         std::fs::write(dir.join(format!("input-{index}.source")), source).unwrap();
         // Roots are the checked Core identities, after source-module scope
         // elaboration. Source spelling alone is not a global identity.
-        let mut selected = cinch::lsp::parse_json(roots).unwrap();
-        let cinch::lsp::Json::Arr(ref mut rows) = selected else { panic!("roots array") };
+        let mut selected = cinch::json_util::parse_json(roots).unwrap();
+        let cinch::json_util::Json::Arr(ref mut rows) = selected else { panic!("roots array") };
         for row in rows {
-            let cinch::lsp::Json::Arr(fields) = row else { panic!("root row") };
-            let cinch::lsp::Json::Str(name) = &fields[0] else { panic!("root name") };
-            fields[0] = cinch::lsp::Json::Str(global(if index == 1 { "Other" } else { "Library" }, name));
+            let cinch::json_util::Json::Arr(fields) = row else { panic!("root row") };
+            let cinch::json_util::Json::Str(name) = &fields[0] else { panic!("root name") };
+            fields[0] = cinch::json_util::Json::Str(global(if index == 1 { "Other" } else { "Library" }, name));
         }
         std::fs::write(dir.join(format!("input-{index}.roots")), selected.to_text()).unwrap();
     }

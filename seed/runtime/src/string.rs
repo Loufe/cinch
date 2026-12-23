@@ -1,99 +1,5 @@
-//! UTF-8 primitives behind the language-level `String` type.
-//!
-//! These are the accelerated implementations of the pure Prelude
-//! reference semantics (`Prelude.cinch`'s `String` library): the fast
-//! paths must agree with the reference on every input, which the tests
-//! in `tests/string.rs` check directly against naive implementations.
-//!
-//! All entry points are `extern "C"` words over byte buffers (the
-//! `Bytes` blocks): pointer + length pairs supplied by generated code.
-//! Invalid input takes the defined fault path (exit 71) only for
-//! contract violations (bad pointer or lengths); malformed UTF-8 is a
-//! value-level answer (0 / -1 / `None` encoding), never a fault.
-
-use crate::error::{Error, Result};
-
-/// Validate a UTF-8 buffer: 1 = valid, 0 = malformed. Never faults on
-/// malformed content.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cinch_utf8_validate(ptr: *const u8, len: i64) -> i64 {
-    match unsafe { bytes_slice(ptr, len) } {
-        Ok(b) => i64::from(validate(b)),
-        Err(_) => 0,
-    }
-}
-
-/// Count Unicode scalar values in a valid UTF-8 buffer, or -1 when the
-/// buffer is malformed (the count is undefined then).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cinch_utf8_count_chars(ptr: *const u8, len: i64) -> i64 {
-    match unsafe { bytes_slice(ptr, len) } {
-        Ok(b) => match count_chars(b) {
-            Some(n) => n as i64,
-            None => -1,
-        },
-        Err(_) => -1,
-    }
-}
-
-/// Decode the scalar value at a byte index of a valid UTF-8 buffer.
-/// Returns `codepoint + width * 2^32` (width 1..=4), or -1 when the
-/// index is out of range or the encoding is malformed at that index.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cinch_utf8_decode_at(ptr: *const u8, len: i64, index: i64) -> i64 {
-    let Ok(b) = (unsafe { bytes_slice(ptr, len) }) else {
-        return -1;
-    };
-    if index < 0 {
-        return -1;
-    }
-    let idx = index as usize;
-    match decode_at(b, idx) {
-        Some((cp, width)) => cp as i64 + (width as i64) * (1i64 << 32),
-        None => -1,
-    }
-}
-
-/// Encode a Unicode scalar value into `out` (capacity `cap` bytes).
-/// Returns the number of bytes written (1..=4), or -1 when the value is
-/// not a scalar value (surrogates and above 0x10FFFF) or `cap` is too
-/// small.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cinch_utf8_encode(cp: i64, out: *mut u8, cap: i64) -> i64 {
-    if cp < 0 || cp > 0x10FFFF || (0xD800..=0xDFFF).contains(&cp) {
-        return -1;
-    }
-    if cap < 0 {
-        return -1;
-    }
-    let buf = if cap == 0 {
-        &mut [][..]
-    } else if out.is_null() {
-        let msg = b"compiler bug: cinch_utf8_encode: null output buffer";
-        unsafe { crate::abi::cinch_panic(msg.as_ptr(), msg.len()) }
-    } else {
-        unsafe { std::slice::from_raw_parts_mut(out, cap as usize) }
-    };
-    match encode(cp as u32, buf) {
-        Some(n) => n as i64,
-        None => -1,
-    }
-}
-
-/// Borrow a byte slice from a raw pointer and length (the `Bytes` FFI
-/// convention; zero length accepts a null pointer).
-unsafe fn bytes_slice<'a>(ptr: *const u8, len: i64) -> Result<&'a [u8]> {
-    if len < 0 {
-        return Err(Error::OutOfBounds);
-    }
-    if len == 0 {
-        return Ok(&[]);
-    }
-    if ptr.is_null() {
-        return Err(Error::CorruptValue);
-    }
-    Ok(unsafe { std::slice::from_raw_parts(ptr, len as usize) })
-}
+//! Host-side UTF-8 utilities. Cinch strings are implemented in `data/string` and
+//! do not call the Rust validator, counter or codecs.
 
 /// Validate a UTF-8 buffer using SIMD lookup tables (Keiser & Lemire,
 /// "Validating UTF-8 In Less Than One Instruction Per Byte", SPE 2021)
@@ -1139,26 +1045,6 @@ mod tests {
             let mut bad = buf.clone();
             bad[pos] = 0xFF;
             assert_all_paths_agree(&bad, &format!("20k invalid at {pos}"));
-        }
-    }
-
-    #[test]
-    fn ffi_entry_points_handle_valid_malformed_and_empty_inputs() {
-        unsafe {
-            assert_eq!(cinch_utf8_validate(std::ptr::null(), 0), 1);
-            assert_eq!(cinch_utf8_count_chars(std::ptr::null(), 0), 0);
-            assert_eq!(cinch_utf8_validate(std::ptr::null(), 4), 0);
-            assert_eq!(cinch_utf8_count_chars(std::ptr::null(), 4), -1);
-            assert_eq!(cinch_utf8_validate(b"abc".as_ptr(), -1), 0);
-            assert_eq!(cinch_utf8_count_chars(b"abc".as_ptr(), -1), -1);
-
-            let ok = "héllo 日本語 🚀".as_bytes();
-            assert_eq!(cinch_utf8_validate(ok.as_ptr(), ok.len() as i64), 1);
-            assert_eq!(cinch_utf8_count_chars(ok.as_ptr(), ok.len() as i64), 11);
-
-            let bad = b"hello\xED\xA0\x80world";
-            assert_eq!(cinch_utf8_validate(bad.as_ptr(), bad.len() as i64), 0);
-            assert_eq!(cinch_utf8_count_chars(bad.as_ptr(), bad.len() as i64), -1);
         }
     }
 

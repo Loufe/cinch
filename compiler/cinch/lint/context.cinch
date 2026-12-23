@@ -1,0 +1,543 @@
+-- | cinch/lint/context: shared package-wide AST & call-graph index for the
+-- self-hosted `cinch lint` and `cinch fix` passes (`design/lint-and-deslop.md`).
+
+import algebra/semigroup ((<>))
+import cinch/ast (
+  DClass, DData, DExport, DForeign, DFun, DGeneratedGroup, DImport, DInlineHint, DInstance, DMeta,
+  DModuleProfile, DOpenData, DRecord, DSig, DTestAttr, Decl, EAlt, EApp, EArg, EBin, EBind,
+  EBinding, ECase, ECon, EDo, EDoLet, EIf, ELam, ELet, ELetRec, ELetScope, EList, ELitFloat,
+  ELitInt, ELitStr, ELitSym, ELocalGroup, ELocalMemo, ELocalStrict, ENeg, EProject, ERecord,
+  ERecordField, ERecordInit, ERecordSpread, ETuple, ETypeApp, EUnit, EVar, ExportFull, ExportItem,
+  ExportModule, ExportName, Expr, Module, PAs, PCon, PCons, PList, PTuple, PVar, PWild, Pat, TApp,
+  TForall, TFun, TFunEff, TList, TName, TTuple, TUsageArrow, TUsing, TypeExpr, alts-of, decl-span,
+  decls-of, expr-span, exprs-of, module-decls, pats-of, type-args-of
+)
+import cinch/lint/types (LintConfig)
+import cinch/soa/index (u64-to-nat-clamped)
+import data/bool (not)
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
+import data/list (List, any, elem, filter, foldl, map, reverse)
+import data/list as list
+import data/nat (saturating-sub)
+import data/option (None, Option, Some)
+import data/result (Err, Ok)
+import text/lex (span-col, span-line)
+import text/lex/token (Span)
+import text/scan (
+  join, string-contains, string-drop, string-ends-with, string-lines, string-split-on,
+  string-starts-with, string-strip
+)
+
+export LintUnit (..), RecordInfo (..), SumAdtInfo (..), FnSummary (..), LintContext (..)
+export build-lint-context, collect-exported-names, collect-expr-calls, resolve-callees
+export is-builtin-io-hazard?, is-clock-or-sleep-call?, is-syntactically-pure?, render-atomic-expr
+export span-line-nat, span-col-nat, last-seg
+
+data LintUnit = {
+  lu-file: String,
+  lu-display-file: String,
+  lu-module: String,
+  lu-source: String,
+  lu-line-count: Nat,
+  lu-dir-path: String,
+  lu-dir-siblings: Nat,
+  lu-ast: Module,
+}
+
+data RecordInfo = {
+  ri-owner-mod: String,
+  ri-type-name: String,
+  ri-qual: String,
+  ri-fields: List String,
+  ri-is-dto: Bool,
+  ri-single-unannotated: Bool,
+  ri-span: Span,
+}
+
+data SumAdtInfo = {
+  sai-owner-mod: String,
+  sai-type-name: String,
+  sai-qual: String,
+  sai-ctors: List String,
+  sai-is-open: Bool,
+}
+
+data FnSummary = {
+  fs-module: String,
+  fs-name: String,
+  fs-qual: String,
+  fs-file: String,
+  fs-span: Span,
+  fs-exported: Bool,
+  fs-instance-method: Bool,
+  fs-passthrough: Option String,
+  fs-param-count: Nat,
+  fs-line-count: Nat,
+  fs-effects: List String,
+  fs-attrs: List String,
+  fs-direct-calls: List String,
+  fs-has-linear: Bool,
+  fs-has-float: Bool,
+  fs-bool-params: Nat,
+  fs-returns-string-err: Bool,
+}
+
+data LintContext = {
+  lctx-units: List LintUnit,
+  lctx-config: LintConfig,
+  lctx-pkg-modules: List String,
+  lctx-records: List RecordInfo,
+  lctx-field-owners: HashMap String (List String),
+  lctx-sum-adts: List SumAdtInfo,
+  lctx-ctor-to-adt: HashMap String SumAdtInfo,
+  lctx-functions: List FnSummary,
+  lctx-fn-map: HashMap String FnSummary,
+  lctx-fns-by-short: HashMap String (List String),
+  lctx-hazards: HashMap String (List (String, String)),
+}
+
+span-line-nat: Span -> Nat
+span-line-nat sp = u64-to-nat-clamped (span-line sp)
+
+span-col-nat: Span -> Nat
+span-col-nat sp = u64-to-nat-clamped (span-col sp)
+
+last-seg: String -> String
+last-seg s = last-seg-loop (string-split-on "/" s) s
+
+last-seg-loop: List String -> String -> String
+last-seg-loop xs fb = case xs of
+  [] -> fb
+  [x] -> x
+  _ : rest -> last-seg-loop rest fb
+
+add-uniq: String -> List String -> List String
+add-uniq x xs = if elem x xs then xs else x : xs
+
+build-lint-context: List LintUnit -> LintConfig -> LintContext
+build-lint-context units0 cfg =
+  let dir-counts = foldl (\acc u ->
+        let cur = case hash-map/lookup u.lu-dir-path acc of Some n -> n; None -> 0
+        in hash-map/insert u.lu-dir-path (cur + 1) acc) hash-map/empty units0
+      units = map (\u ->
+        let sibs = case hash-map/lookup u.lu-dir-path dir-counts of Some n -> n; None -> 1
+        in LintUnit u.lu-file u.lu-display-file u.lu-module u.lu-source u.lu-line-count u.lu-dir-path sibs u.lu-ast) units0
+      pkg-mods = map (\u -> u.lu-module) units
+      (recs, fowners, sums, cmap, fns, fmap, fshort) =
+        index-all-units units [] hash-map/empty [] hash-map/empty [] hash-map/empty hash-map/empty
+      hazards = compute-transitive-hazards 6 fns fmap fshort hash-map/empty
+  in LintContext units cfg pkg-mods (reverse recs) fowners (reverse sums) cmap (reverse fns) fmap fshort hazards
+
+index-all-units:
+  List LintUnit ->
+  List RecordInfo ->
+  HashMap String (List String) ->
+  List SumAdtInfo ->
+  HashMap String SumAdtInfo ->
+  List FnSummary ->
+  HashMap String FnSummary ->
+  HashMap String (List String) ->
+  (List RecordInfo, HashMap String (List String), List SumAdtInfo, HashMap String SumAdtInfo, List FnSummary, HashMap String FnSummary, HashMap String (List String))
+index-all-units units recs fowners sums cmap fns fmap fshort = case units of
+  [] -> (recs, fowners, sums, cmap, fns, fmap, fshort)
+  u : rest ->
+    let ds = module-decls u.lu-ast
+        exp-opt = collect-exported-names ds
+        sigs = collect-mod-sigs ds hash-map/empty
+        attrs-map = collect-mod-decl-attrs ds hash-map/empty
+        (recs1, fowners1, sums1, cmap1) =
+          collect-mod-types u.lu-module ds attrs-map recs fowners sums cmap
+        (fns1, fmap1, fshort1) =
+          collect-mod-fns u ds exp-opt sigs attrs-map False fns fmap fshort
+    in index-all-units rest recs1 fowners1 sums1 cmap1 fns1 fmap1 fshort1
+
+collect-exported-names: List Decl -> Option (List String)
+collect-exported-names ds = collect-exports-loop ds False []
+
+#[diverges]
+collect-exports-loop: List Decl -> Bool -> List String -> Option (List String)
+collect-exports-loop ds seen acc = case ds of
+  [] -> if seen then Some (reverse acc) else None
+  DExport _ _ items : rest ->
+    let more = foldl (\a it -> case it of
+          ExportName _ segs -> (case reverse segs of h : _ -> h : a; _ -> a)
+          ExportFull _ segs -> (case reverse segs of h : _ -> h : a; _ -> a)
+          ExportModule _ _ -> a) acc items
+    in collect-exports-loop rest True more
+  DGeneratedGroup _ _ _ inner : rest ->
+    collect-exports-loop (decls-of inner <> rest) seen acc
+  _ : rest -> collect-exports-loop rest seen acc
+
+#[diverges]
+collect-mod-sigs: List Decl -> HashMap String TypeExpr -> HashMap String TypeExpr
+collect-mod-sigs ds acc = case ds of
+  [] -> acc
+  DSig _ n ty : rest -> collect-mod-sigs rest (hash-map/insert n ty acc)
+  DGeneratedGroup _ _ _ inner : rest -> collect-mod-sigs (decls-of inner <> rest) acc
+  _ : rest -> collect-mod-sigs rest acc
+
+#[diverges]
+collect-mod-decl-attrs: List Decl -> HashMap String (List String) -> HashMap String (List String)
+collect-mod-decl-attrs ds acc = case ds of
+  [] -> acc
+  DTestAttr _ tgt _ : rest ->
+    let prev = case hash-map/lookup tgt acc of Some xs -> xs; None -> []
+    in collect-mod-decl-attrs rest (hash-map/insert tgt ("test" : prev) acc)
+  DInlineHint _ tgt hint-res : rest ->
+    let prev = case hash-map/lookup tgt acc of Some xs -> xs; None -> []
+        hint = case hint-res of Ok s -> s; Err e -> e
+    in collect-mod-decl-attrs rest (hash-map/insert tgt (hint : prev) acc)
+  DGeneratedGroup _ owner payload inner : rest ->
+    let acc1 =
+          if owner == "__cinch_attr__" then
+            case string-split-on ":" payload of
+              tgt : aname : _ ->
+                let prev = case hash-map/lookup tgt acc of Some xs -> xs; None -> []
+                in hash-map/insert tgt (aname : prev) acc
+              _ -> acc
+          else acc
+    in collect-mod-decl-attrs (decls-of inner <> rest) acc1
+  _ : rest -> collect-mod-decl-attrs rest acc
+
+#[diverges]
+collect-mod-types:
+  String ->
+  List Decl ->
+  HashMap String (List String) ->
+  List RecordInfo ->
+  HashMap String (List String) ->
+  List SumAdtInfo ->
+  HashMap String SumAdtInfo ->
+  (List RecordInfo, HashMap String (List String), List SumAdtInfo, HashMap String SumAdtInfo)
+collect-mod-types mname ds attrs-map recs fowners sums cmap = case ds of
+  [] -> (recs, fowners, sums, cmap)
+  DRecord sp tname _ fields : rest ->
+    let qual = mname <> "::" <> tname
+        tattrs = case hash-map/lookup tname attrs-map of Some xs -> xs; None -> []
+        is-dto = any (\a -> a == "dto" || a == "public-fields" || string-contains "Serialize" a || string-contains "ToJSON" a) tattrs
+        has-repr = any (\a -> a == "repr" || string-starts-with "repr" a || a == "newtype") tattrs
+        fnames = map (\(fn, _) -> fn) fields
+        single-unann = (case fnames of [_] -> not has-repr && not is-dto; _ -> False)
+        rec = RecordInfo mname tname qual fnames is-dto single-unann sp
+        fowners1 = foldl (\fo fn ->
+          let prev = case hash-map/lookup fn fo of Some xs -> xs; None -> []
+          in hash-map/insert fn (add-uniq qual prev) fo) fowners fnames
+    in collect-mod-types mname rest attrs-map (rec : recs) fowners1 sums cmap
+  DData sp tname _ ctors : rest ->
+    let qual = mname <> "::" <> tname
+        cnames = map (\(cn, _) -> cn) ctors
+    in case cnames of
+      [] -> collect-mod-types mname rest attrs-map recs fowners sums cmap
+      _ ->
+        let info = SumAdtInfo mname tname qual cnames False
+            cmap1 = foldl (\cm cn -> hash-map/insert cn info cm) cmap cnames
+        in collect-mod-types mname rest attrs-map recs fowners (info : sums) cmap1
+  DOpenData _ tname _ _ ctors : rest ->
+    let qual = mname <> "::" <> tname
+        cnames = map (\(cn, _) -> cn) ctors
+        info = SumAdtInfo mname tname qual cnames True
+    in collect-mod-types mname rest attrs-map recs fowners (info : sums) cmap
+  DGeneratedGroup _ owner _ inner : rest ->
+    if owner == "__cinch_derive_req__" then
+      collect-mod-types mname rest attrs-map recs fowners sums cmap
+    else
+      collect-mod-types mname (decls-of inner <> rest) attrs-map recs fowners sums cmap
+  _ : rest -> collect-mod-types mname rest attrs-map recs fowners sums cmap
+
+#[diverges]
+collect-mod-fns:
+  LintUnit ->
+  List Decl ->
+  Option (List String) ->
+  HashMap String TypeExpr ->
+  HashMap String (List String) ->
+  Bool ->
+  List FnSummary ->
+  HashMap String FnSummary ->
+  HashMap String (List String) ->
+  (List FnSummary, HashMap String FnSummary, HashMap String (List String))
+collect-mod-fns u ds exp-opt sigs attrs-map in-inst fns fmap fshort = case ds of
+  [] -> (fns, fmap, fshort)
+  DInstance _ _ _ _ _ body : rest ->
+    let (fns1, fmap1, fshort1) =
+          collect-mod-fns u (decls-of body) exp-opt sigs attrs-map True fns fmap fshort
+    in collect-mod-fns u rest exp-opt sigs attrs-map in-inst fns1 fmap1 fshort1
+  DGeneratedGroup _ owner _ inner : rest ->
+    if owner == "__cinch_derive_req__" then
+      collect-mod-fns u rest exp-opt sigs attrs-map in-inst fns fmap fshort
+    else
+      collect-mod-fns u (decls-of inner <> rest) exp-opt sigs attrs-map in-inst fns fmap fshort
+  DFun sp fname clauses : rest ->
+    let qual = u.lu-module <> "::" <> fname
+        (calls, max-ln) = foldl (\(cs, mx) (_, body) ->
+          collect-expr-calls body cs mx) ([], span-line-nat sp) clauses
+        ln-span = saturating-sub max-ln (span-line-nat sp) + 1
+        clause-arity = case clauses of (ps, _) : _ -> list/length-nat ps; _ -> 0
+        passthrough = case clauses of [(ps, body)] -> detect-passthrough ps body; _ -> None
+        fattrs = case hash-map/lookup fname attrs-map of Some xs -> xs; None -> []
+        (sig-arity, effs, has-lin, has-flt, bool-ps, str-err) =
+          case hash-map/lookup fname sigs of
+            Some ty -> inspect-type-sig ty 0 [] False False 0 False
+            None -> (0, [], False, False, 0, False)
+        pcount = if clause-arity > sig-arity then clause-arity else sig-arity
+        is-exp = not in-inst && (case exp-opt of None -> True; Some exps -> elem fname exps)
+        summary = FnSummary u.lu-module fname qual u.lu-display-file sp is-exp in-inst passthrough pcount ln-span effs fattrs calls has-lin has-flt bool-ps str-err
+        prev-short = case hash-map/lookup fname fshort of Some xs -> xs; None -> []
+    in collect-mod-fns u rest exp-opt sigs attrs-map in-inst (summary : fns) (hash-map/insert qual summary fmap) (hash-map/insert fname (add-uniq qual prev-short) fshort)
+  _ : rest -> collect-mod-fns u rest exp-opt sigs attrs-map in-inst fns fmap fshort
+
+detect-passthrough: List Pat -> Expr -> Option String
+detect-passthrough ps body =
+  if list/is-empty ps then None
+  else case all-var-pats ps [] of
+    None -> None
+    Some pnames ->
+      let (head-opt, args) = unwind-app body []
+      in case head-opt of
+        Some target | list/length-nat args == list/length-nat pnames && args-match-vars args pnames ->
+          Some target
+        _ -> None
+
+all-var-pats: List Pat -> List String -> Option (List String)
+all-var-pats ps acc = case ps of
+  [] -> Some (reverse acc)
+  PVar _ n : rest -> all-var-pats rest (n : acc)
+  _ -> None
+
+unwind-app: Expr -> List Expr -> (Option String, List Expr)
+unwind-app e acc = case e of
+  EApp _ f a -> unwind-app f (a : acc)
+  EVar _ n -> (Some n, acc)
+  _ -> (None, acc)
+
+args-match-vars: List Expr -> List String -> Bool
+args-match-vars args vars = case (args, vars) of
+  ([], []) -> True
+  (EVar _ a : ra, v : rv) -> a == v && args-match-vars ra rv
+  _ -> False
+
+#[diverges]
+inspect-type-sig: TypeExpr -> Nat -> List String -> Bool -> Bool -> Nat -> Bool -> (Nat, List String, Bool, Bool, Nat, Bool)
+inspect-type-sig ty arity effs lin flt bools str-err = case ty of
+  TForall _ _ inner -> inspect-type-sig inner arity effs lin flt bools str-err
+  TUsing _ _ inner -> inspect-type-sig inner arity effs lin flt bools str-err
+  TUsageArrow _ mult inner ->
+    let lin1 = lin || mult == "%1" || mult == "1" || mult == "%aff"
+    in inspect-type-sig inner arity effs lin1 flt bools str-err
+  TFun _ arg ret ->
+    let b1 = if type-is-named? arg "Bool" then bools + 1 else bools
+        f1 = flt || type-mentions-float? arg
+    in inspect-type-sig ret (arity + 1) effs lin f1 b1 str-err
+  TFunEff _ arg eff-ty ret ->
+    let b1 = if type-is-named? arg "Bool" then bools + 1 else bools
+        f1 = flt || type-mentions-float? arg
+        effs1 = extract-effect-names eff-ty effs
+    in inspect-type-sig ret (arity + 1) effs1 lin f1 b1 str-err
+  other ->
+    let f1 = flt || type-mentions-float? other
+        se1 = str-err || type-is-result-string? other
+    in (arity, reverse effs, lin, f1, bools, se1)
+
+type-is-named?: TypeExpr -> String -> Bool
+type-is-named? ty want = case ty of
+  TName _ n -> last-seg n == want
+  _ -> False
+
+#[diverges]
+type-mentions-float?: TypeExpr -> Bool
+type-mentions-float? ty = case ty of
+  TName _ n ->
+    let s = last-seg n
+    in s == "Float" || s == "Float32" || s == "Float64" || s == "F32" || s == "F64"
+  TApp _ h args -> type-mentions-float? h || any type-mentions-float? (type-args-of args)
+  TTuple _ args -> any type-mentions-float? (type-args-of args)
+  TList _ x -> type-mentions-float? x
+  _ -> False
+
+type-is-result-string?: TypeExpr -> Bool
+type-is-result-string? ty = case ty of
+  TApp _ (TName _ n) args | last-seg n == "Result" ->
+    (case type-args-of args of
+      err-ty : _ -> type-is-named? err-ty "String"
+      _ -> False)
+  _ -> False
+
+#[diverges]
+extract-effect-names: TypeExpr -> List String -> List String
+extract-effect-names ty acc = case ty of
+  TName _ n -> add-uniq (last-seg n) acc
+  TApp _ h args -> foldl (\a x -> extract-effect-names x a) (extract-effect-names h acc) (type-args-of args)
+  TTuple _ args -> foldl (\a x -> extract-effect-names x a) acc (type-args-of args)
+  TList _ x -> extract-effect-names x acc
+  _ -> acc
+
+#[diverges]
+collect-expr-calls: Expr -> List String -> Nat -> (List String, Nat)
+collect-expr-calls expr calls max-ln =
+  let ln = span-line-nat (expr-span expr)
+      mx0 = if ln > max-ln then ln else max-ln
+  in case expr of
+    EVar _ n -> (add-uniq n calls, mx0)
+    EApp _ f a ->
+      let (c1, m1) = collect-expr-calls f calls mx0
+      in collect-expr-calls a c1 m1
+    EBin _ op l r ->
+      let (c1, m1) = collect-expr-calls l (add-uniq op calls) mx0
+      in collect-expr-calls r c1 m1
+    ENeg _ x -> collect-expr-calls x calls mx0
+    EAnn _ x _ -> collect-expr-calls x calls mx0
+    ETypeApp _ x _ -> collect-expr-calls x calls mx0
+    EProject _ x _ -> collect-expr-calls x calls mx0
+    ELam _ _ b -> collect-expr-calls b calls mx0
+    ELet _ bs b ->
+      let (c1, m1) = collect-expr-calls bs calls mx0
+      in collect-expr-calls b c1 m1
+    ELetRec _ bs b ->
+      let (c1, m1) = collect-expr-calls bs calls mx0
+      in collect-expr-calls b c1 m1
+    ELetScope _ b -> collect-expr-calls b calls mx0
+    ELocalGroup _ bs b ->
+      let (c1, m1) = collect-expr-calls bs calls mx0
+      in collect-expr-calls b c1 m1
+    EBinding _ _ rhs rest ->
+      let (c1, m1) = collect-expr-calls rhs calls mx0
+      in collect-expr-calls rest c1 m1
+    ELocalStrict _ _ rhs rest ->
+      let (c1, m1) = collect-expr-calls rhs calls mx0
+      in collect-expr-calls rest c1 m1
+    ELocalMemo _ _ rhs rest ->
+      let (c1, m1) = collect-expr-calls rhs calls mx0
+      in collect-expr-calls rest c1 m1
+    EIf _ c t f ->
+      let (c1, m1) = collect-expr-calls c calls mx0
+          (c2, m2) = collect-expr-calls t c1 m1
+      in collect-expr-calls f c2 m2
+    ECase _ s alts ->
+      let (c1, m1) = collect-expr-calls s calls mx0
+      in collect-expr-calls alts c1 m1
+    EAlt _ _ body rest ->
+      let (c1, m1) = collect-expr-calls body calls mx0
+      in collect-expr-calls rest c1 m1
+    ETuple _ xs -> collect-expr-calls xs calls mx0
+    EList _ xs -> collect-expr-calls xs calls mx0
+    ECon _ _ xs -> collect-expr-calls xs calls mx0
+    ERecord _ _ fs -> collect-expr-calls fs calls mx0
+    ERecordField _ _ v rest ->
+      let (c1, m1) = collect-expr-calls v calls mx0
+      in collect-expr-calls rest c1 m1
+    ERecordInit _ _ vopt rest ->
+      let (c1, m1) = case vopt of Some v -> collect-expr-calls v calls mx0; None -> (calls, mx0)
+      in collect-expr-calls rest c1 m1
+    ERecordSpread _ sv rest ->
+      let (c1, m1) = collect-expr-calls sv calls mx0
+      in collect-expr-calls rest c1 m1
+    EDo _ stmts -> collect-expr-calls stmts calls mx0
+    EBind _ _ rhs -> collect-expr-calls rhs calls mx0
+    EDoLet _ _ grp -> collect-expr-calls grp calls mx0
+    EArg _ x rest ->
+      let (c1, m1) = collect-expr-calls x calls mx0
+      in collect-expr-calls rest c1 m1
+    _ -> (calls, mx0)
+
+resolve-callees: String -> String -> HashMap String FnSummary -> HashMap String (List String) -> List String
+resolve-callees caller-mod raw fmap fshort =
+  let same = caller-mod <> "::" <> raw
+  in case hash-map/lookup same fmap of
+    Some _ -> [same]
+    None ->
+      let s = last-seg raw
+      in case hash-map/lookup s fshort of
+        Some cands -> cands
+        None -> []
+
+is-builtin-io-hazard?: String -> Bool
+is-builtin-io-hazard? call =
+  let s = last-seg call
+      io-mod = string-starts-with "db/" call || string-starts-with "sql/" call || string-starts-with "postgres/" call || string-starts-with "http/" call || string-starts-with "rpc/" call || string-starts-with "fs/" call
+      io-fn = s == "query" || s == "query-one" || s == "execute" || s == "fetch" || s == "get" || s == "post" || s == "request" || s == "call" || s == "read" || s == "write" || s == "select"
+  in io-mod && io-fn
+
+is-clock-or-sleep-call?: String -> Bool
+is-clock-or-sleep-call? call =
+  let s = last-seg call
+  in call == "clock/now" || call == "clock/sleep" || call == "effect/clock/now" || call == "effect/clock/sleep"
+     || call == "concurrent/sleep" || call == "time/now" || call == "system-time"
+     || s == "thread-sleep" || s == "sleep-ms" || s == "wall-clock-now"
+
+#[diverges]
+compute-transitive-hazards:
+  Nat ->
+  List FnSummary ->
+  HashMap String FnSummary ->
+  HashMap String (List String) ->
+  HashMap String (List (String, String)) ->
+  HashMap String (List (String, String))
+compute-transitive-hazards fuel fns fmap fshort acc0 =
+  let seeded = foldl (\acc fn ->
+        let e-haz = foldl (\h e ->
+              if e == "Db" || e == "Http" || e == "Fs" || e == "Net" || e == "Clock"
+              then (e, fn.fs-name) : h else h) [] fn.fs-effects
+            a-haz = foldl (\h a ->
+              if a == "db-query" || a == "rpc" || a == "io-heavy"
+              then (a, fn.fs-name) : h else h) e-haz fn.fs-attrs
+            c-haz = foldl (\h c ->
+              let h1 = if is-builtin-io-hazard? c then ("io-call", c) : h else h
+              in if is-clock-or-sleep-call? c then ("clock-sleep", c) : h1 else h1) a-haz fn.fs-direct-calls
+        in case c-haz of [] -> acc; _ -> hash-map/insert fn.fs-qual c-haz acc) acc0 fns
+  in propagate-hazards fuel fns fmap fshort seeded
+
+#[diverges]
+propagate-hazards:
+  Nat ->
+  List FnSummary ->
+  HashMap String FnSummary ->
+  HashMap String (List String) ->
+  HashMap String (List (String, String)) ->
+  HashMap String (List (String, String))
+propagate-hazards fuel fns fmap fshort haz =
+  if fuel == 0 then haz
+  else
+    let next = foldl (\acc fn ->
+          let cur = case hash-map/lookup fn.fs-qual acc of Some hs -> hs; None -> []
+              merged = foldl (\hs raw ->
+                let tgts = resolve-callees fn.fs-module raw fmap fshort
+                in foldl (\hs2 tgt ->
+                     case hash-map/lookup tgt acc of
+                       None -> hs2
+                       Some chs -> foldl (\hs3 (k, leaf) ->
+                         if any (\(ek, _) -> ek == k) hs3 then hs3
+                         else (k, fn.fs-name <> " -> " <> leaf) : hs3) hs2 chs) hs tgts) cur fn.fs-direct-calls
+          in case merged of [] -> acc; _ -> hash-map/insert fn.fs-qual merged acc) haz fns
+    in propagate-hazards (saturating-sub fuel 1) fns fmap fshort next
+
+#[diverges]
+is-syntactically-pure?: Expr -> Bool
+is-syntactically-pure? expr = case expr of
+  EVar _ _ -> True
+  ECon _ _ args -> all-pure-spine? args
+  ELitInt _ _ -> True
+  ELitFloat _ _ -> True
+  ELitStr _ _ -> True
+  ELitSym _ _ -> True
+  EUnit _ -> True
+  ELam _ _ _ -> True
+  EProject _ x _ -> is-syntactically-pure? x
+  EAnn _ x _ -> is-syntactically-pure? x
+  ETuple _ args -> all-pure-spine? args
+  EList _ args -> all-pure-spine? args
+  _ -> False
+
+#[diverges]
+all-pure-spine?: Expr -> Bool
+all-pure-spine? sp = list/all is-syntactically-pure? (exprs-of sp)
+
+render-atomic-expr: Expr -> Option String
+render-atomic-expr expr = case expr of
+  EVar _ n -> Some n
+  ECon _ n args | list/is-empty (exprs-of args) -> Some n
+  ELitInt _ n -> Some n
+  ELitStr _ s | not (string-contains "\"" s) && not (string-contains "\n" s) -> Some ("\"" <> s <> "\"")
+  ELitSym _ s -> Some ("'" <> s)
+  EUnit _ -> Some "()"
+  _ -> None

@@ -5,7 +5,7 @@
 /// A bounded symbolic execution of an actual checked comparison. Parameters
 /// carry their exact scalar type; the only observations admitted below are
 /// fixed comparison primitives. A Bool constant is never a numeric equation.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 enum ComparisonReading {
     Argument(usize, Ty),
     Arithmetic(Ty, ITerm),
@@ -33,7 +33,7 @@ fn negate_comparison(cmp: IdxCmp) -> IdxCmp {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 struct ArithmeticCertificate {
     dictionary: GlobalId,
     slot: usize,
@@ -41,7 +41,7 @@ struct ArithmeticCertificate {
     operation: IdxOp,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 struct ComparisonCertificate {
     dictionary: GlobalId,
     slot: usize,
@@ -81,7 +81,7 @@ impl Checker {
             // Pending wants retain ordinary lexical selection without
             // committing speculative constraints or proof transfers.
             let (_, _guard) = self.uni.enter_snapshot();
-            let mut resolver = DictionaryResolver { checker: self, uni: ResolverUni::Shared(&self.uni), transfers: Vec::new() };
+            let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
             let Solved(DictExpr::Instance(id, dictionaries, types)) = resolver.solve(&wanted, &want.scope, 0, want.span).ok()? else { return None };
             if !dictionaries.is_empty() || !types.is_empty()
                 || resolver.transfers.iter().any(|transfer| !transfer.obligs.is_empty() || transfer.container.is_some() || !transfer.subdicts.is_empty()) { return None; }
@@ -92,7 +92,16 @@ impl Checker {
         // anticipated reading is a proof obligation, never a trusted axiom:
         // only cited facts are checked against actual bodies before finish.
         let comparison = if self.instance_defs.iter().any(|d| d.id == *id) {
-            self.read_selected_comparison(id, slot, ty)?
+            self.comparison_awaits_prim.set(false);
+            match self.read_selected_comparison(id, slot, ty) {
+                Some(comparison) => comparison,
+                // The selected body reaches a `prim` whose plan is validated
+                // only after every body (`check_prims`), so its fragment
+                // cannot be read yet. That is a forward body too: the same
+                // anticipated obligation, checked against the plan at finish.
+                None if self.comparison_awaits_prim.replace(false) => anticipated,
+                None => return None,
+            }
         } else { anticipated };
         Some(ComparisonCertificate { dictionary: id.clone(), slot, carrier: ty.clone(), comparison, arithmetic: Vec::new() })
     }
@@ -116,6 +125,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn required_term_index(&self, term: &ast::Term, env: &Env) -> Result<ITerm> {
         let (index, certificates) = self.with_runtime_arithmetic(|| self.idx_of_term(term, env))?;
         self.use_runtime_arithmetic(certificates, term.span());
@@ -130,6 +140,7 @@ impl Checker {
         matches!(actual, Some(ComparisonReading::Arithmetic(ref ty, ref expression)) if ty == carrier && expression.normalize() == expected)
     }
 
+    #[crate::grows_stack]
     fn runtime_arithmetic_index(&self, term: &ast::Term, arguments: &[ast::Term], env: &Env, operation: IdxOp, span: ast::Span) -> Result<(ITerm, Ty)> {
         let refusal = || Error::at(span, "runtime arithmetic needs an actual checked mathematical implementation before it can appear in a dependent type or refinement fact");
         let ast::Term::App(head, _, _) = term else { return Err(refusal()) };
@@ -164,7 +175,7 @@ impl Checker {
                             // Pending inspection borrows a snapshot on the
                             // unifier; already selected wants never resolve again.
                             let (_, _guard) = self.uni.enter_snapshot();
-                            let mut resolver = DictionaryResolver { checker: self, uni: ResolverUni::Shared(&self.uni), transfers: Vec::new() };
+                            let mut resolver = DictionaryResolver::new(self, ResolverUni::Shared(&self.uni));
                             let Solved(DictExpr::Instance(id, contexts, types)) = resolver.solve(&wanted, &want.scope, 0, want.span).ok()? else { return None };
                             if !contexts.is_empty() || !types.is_empty() { return None; }
                             resolved = id;
@@ -204,7 +215,7 @@ impl Checker {
     /// whose dictionary holes are already filled. Source syntax alone
     /// cannot certify an overloaded operation after its want scope ends.
     fn reduce_checked_numeric_helper(&self, id: &str, arguments: &[ITerm], fuel: u32) -> Option<ITerm> {
-        let id = GlobalId(id.into());
+        let id = GlobalId::from_interned(id.into());
         let (parameters, body) = self.erasure_bodies.get(&id)?;
         if parameters.len() != arguments.len() { return None; }
         let locals = parameters.iter().zip(arguments).map(|(parameter, argument)| {
@@ -244,7 +255,7 @@ impl Checker {
             if self.read_selected_comparison(&certificate.dictionary, certificate.slot, &certificate.carrier) != Some(certificate.comparison) {
                 return Err(Error::at(*span, crate::diagnostic!(
                     "a refinement obligation cites a comparison fact whose actual selected implementation {} at slot {} does not establish {} over {} (in {})",
-                    certificate.dictionary.0, certificate.slot, format!("{:?}", certificate.comparison), certificate.carrier, module)));
+                    certificate.dictionary.symbol(), certificate.slot, format!("{:?}", certificate.comparison), certificate.carrier, module)));
             }
         }
         for (certificate, span, module) in self.used_runtime_arithmetic.borrow().iter() {
@@ -255,7 +266,7 @@ impl Checker {
 
     fn check_arithmetic_certificate(&self, certificate: &ArithmeticCertificate, span: ast::Span, module: &str) -> Result<()> {
         if !self.read_selected_arithmetic(&certificate.dictionary, certificate.slot, &certificate.carrier, certificate.operation) {
-            return Err(Error::at(span, crate::diagnostic!("a dependent index or refinement obligation cites runtime arithmetic whose actual selected implementation {} at slot {} does not establish {} over {} (in {})", certificate.dictionary.0, certificate.slot, format!("{:?}", certificate.operation), certificate.carrier, module)));
+            return Err(Error::at(span, crate::diagnostic!("a dependent index or refinement obligation cites runtime arithmetic whose actual selected implementation {} at slot {} does not establish {} over {} (in {})", certificate.dictionary.symbol(), certificate.slot, format!("{:?}", certificate.operation), certificate.carrier, module)));
         }
         Ok(())
     }
@@ -266,6 +277,7 @@ impl Checker {
         instance.methods.get(slot)
     }
 
+    #[crate::grows_stack]
     fn read_comparison_call(&self, id: &GlobalId, args: Vec<ComparisonReading>, fuel: &mut usize, visiting: &mut Vec<GlobalId>) -> Option<ComparisonReading> {
         *fuel = fuel.checked_sub(1)?;
         if visiting.len() >= 64 || visiting.contains(id) { return None }
@@ -277,7 +289,7 @@ impl Checker {
             }
             if function.meta.prim_body {
                 if function.params.len() != args.len() { return None }
-                return self.read_comparison_prim_plan(&id.0, &args);
+                return self.read_comparison_prim_plan(&id.symbol(), &args);
             }
         }
         // A genuine checked primitive wrapper may have no ordinary FnDef.
@@ -310,7 +322,7 @@ impl Checker {
 
     fn registered_source_primitive(&self, id: &GlobalId) -> Option<&ValueInfo> {
         let mut declarations = self.qualified.values().filter(|value|
-            id.0.strip_prefix(value.module.as_str())
+            id.as_str().strip_prefix(value.module.as_str())
                 .and_then(|suffix| suffix.strip_prefix('.')) == Some(value.name.as_str()));
         let declaration = declarations.next()?;
         if declarations.next().is_some() ||
@@ -323,7 +335,10 @@ impl Checker {
     fn read_comparison_prim_plan(&self, unit: &str, args: &[ComparisonReading])
         -> Option<ComparisonReading> {
         let mut plans = self.prims.iter().filter(|plan| plan.unit == unit);
-        let plan = plans.next()?;
+        let Some(plan) = plans.next() else {
+            if self.is_prim_unit(unit) { self.comparison_awaits_prim.set(true); }
+            return None;
+        };
         if plans.next().is_some() || plan.args.len() != args.len() { return None }
         if let Some((ty, op)) = prim_plan_cmp_op(plan) {
             return comparison_primitive(PrimOp::Cmp { ty, op }, args);
@@ -334,6 +349,7 @@ impl Checker {
         None
     }
 
+    #[crate::grows_stack]
     fn read_comparison_core(&self, body: &ECore, locals: &HashMap<LocalId, ComparisonReading>, fuel: &mut usize, visiting: &mut Vec<GlobalId>) -> Option<ComparisonReading> {
         use ComparisonReading as R;
         *fuel = fuel.checked_sub(1)?;
@@ -422,7 +438,7 @@ fn ordering_constructor(term: &ECore, identity: &str) -> bool {
         ECore::App(constructor, arguments) if arguments.is_empty() => &**constructor,
         other => other,
     };
-    matches!(term, ECore::Ctor(id, actuals) if id.0 == identity && actuals.is_empty())
+    matches!(term, ECore::Ctor(id, actuals) if id.symbol() == identity && actuals.is_empty())
 }
 
 fn ordering_method(term: &ECore, dictionary: LocalId, key: LocalId, left: LocalId, right: LocalId) -> Option<usize> {
@@ -589,6 +605,7 @@ impl Checker {
         let (Scalar::I64, op) = prim_plan_cmp_op(plan)? else { return None };
         total_primitive(PrimOp::Cmp { ty: Scalar::I64, op })
     }
+    #[crate::grows_stack]
     fn total_sort(&self, ty: &Ty, seen: &mut Vec<Ty>) -> Option<crate::total::Sort> {
         use crate::total::Sort;
         Some(match ty {
@@ -605,33 +622,42 @@ impl Checker {
             _ => return None,
         })
     }
+    #[crate::grows_stack]
     fn remember_total_body(&mut self, id: &GlobalId, parameters: &[LocalId], result: crate::total::Sort, body: &ECore) {
         let parameters_sort = parameters.iter().map(|id| {
             let ty = self.uni.zonk(self.local_tys.get(id)?);
             self.total_sort(&ty, &mut Vec::new())
         }).collect::<Option<Vec<_>>>();
-        let Some(parameters_sort) = parameters_sort else { self.interface_guarded_bodies.remove(&id.0); return };
+        let Some(parameters_sort) = parameters_sort else { self.interface_guarded_bodies.remove(id.as_str()); return };
         // Rechecking an unsupported replacement must remove old authority.
-        self.interface_guarded_bodies.remove(&id.0);
+        self.interface_guarded_bodies.remove(id.as_str());
         if result == crate::total::Sort::Nat && parameters.iter().all(|id| self.local_tys.get(id).is_some_and(|ty| self.uni.zonk(ty) == Ty::Nat)) {
             let scope = parameters.iter().enumerate().map(|(slot, id)| (*id, slot)).collect::<Vec<_>>();
             if let Some(expression) = pending_guarded_nat(body, &scope) {
-                self.interface_guarded_bodies.insert(id.0.clone(), (parameters.len(), expression));
+                self.interface_guarded_bodies.insert(id.to_string(), (parameters.len(), expression));
             }
         }
         let Some(body) = pending_total_expr(body, parameters) else { return };
-        self.interface_total_bodies.insert(id.0.clone(), crate::total::PendingDefinition {
-            identity: id.0.clone(), parameters: parameters_sort, result, body,
+        self.interface_total_bodies.insert(id.to_string(), crate::total::PendingDefinition {
+            identity: id.to_string(), parameters: parameters_sort, result, body,
         });
     }
-    fn checked_total_bodies(&self) -> crate::total::CheckedGraph {
+    // A method identity contains both the instance and method after the
+    // module prefix. Modules themselves may be nested.
+    fn unit_owner<'a>(&self, identity: &'a str) -> Option<&'a str> {
+        identity.rmatch_indices('.').map(|(i, _)| &identity[..i])
+            .find(|prefix| self.module_names.contains(*prefix))
+    }
+
+    #[crate::grows_stack]
+    fn checked_total_bodies(&self, imported: &HashMap<String, crate::interface::Iface>) -> Result<crate::total::CheckedGraph> {
         let mut primitives: std::collections::BTreeMap<String, crate::total::Op> = self.fns.iter().filter_map(|function| {
             let operation = function
                 .prim
                 .and_then(total_primitive)
-                .or_else(|| function.meta.prim_body.then(|| self.prim_plan_total_op(&function.id.0)).flatten())?;
+                .or_else(|| function.meta.prim_body.then(|| self.prim_plan_total_op(&function.id.symbol())).flatten())?;
             if function.params.len() != operation.signature().0.len() { return None }
-            Some((function.id.0.clone(), operation))
+            Some((function.id.to_string(), operation))
         }).collect();
         let mut roots = self.interface_total_bodies.keys().cloned().collect::<Vec<_>>();
         // Primitive calls are inlined in checked Core. Their public defining
@@ -644,10 +670,10 @@ impl Checker {
                 _ => None,
             };
             let Some(operation) = operation else { continue };
-            let identity = fn_id(&value.module, &value.name).0;
+            let identity = fn_id(&value.module, &value.name).symbol();
             let parameters = operation.signature().0.to_vec();
             let definition = crate::total::Definition {
-                identity: identity.clone(), parameters: parameters.clone(), result: operation.signature().1,
+                identity: identity.to_string(), parameters: parameters.clone(), result: operation.signature().1,
                 body: crate::total::Expr::Primitive(operation, (0..parameters.len()).map(crate::total::Expr::Local).collect()),
             };
             // The full actual callable must match the plain graph tier.
@@ -655,16 +681,56 @@ impl Checker {
             // refined/partial signatures cannot disappear through the sort.
             if !value.scheme.evidence_params.is_empty()
                 || render_scheme(&value.scheme) != crate::interface::total_declaration(&definition) { continue }
-            primitives.insert(identity.clone(), operation);
-            roots.push(identity);
+            primitives.insert(identity.to_string(), operation);
+            roots.push(identity.to_string());
         }
         let mut producer = TotalProducer {
             pending: &self.interface_total_bodies, instances: &self.instance_defs,
             primitives, graph: crate::total::CheckedGraph::empty(),
             visiting: std::collections::BTreeSet::new(), refused: std::collections::BTreeSet::new(),
         };
+        // A consumer's own total graph may call an imported value or
+        // dictionary method. Its checked closure travels in the contract.
+        // A dependency cannot supply a replacement for another module:
+        // check each foreign member against the defining interface or
+        // against the body built here (for example a base arithmetic op).
+        if !imported.is_empty() {
+            let mut owners = HashMap::new();
+            for iface in imported.values() {
+                for graph in interface_total_graphs(iface) {
+                    for def in graph.definitions() {
+                        if self.unit_owner(&def.identity) == Some(iface.module.as_str()) {
+                            owners.insert(def.identity.as_str(), def);
+                        }
+                    }
+                }
+            }
+            let mut modules = imported.keys().collect::<Vec<_>>();
+            modules.sort_unstable();
+            for module in modules {
+                for graph in interface_total_graphs(&imported[module]) {
+                    for def in graph.definitions() {
+                        let actual = match owners.get(def.identity.as_str()) {
+                            Some(owned) => Some(*owned),
+                            None => {
+                                producer.definition(&def.identity);
+                                producer.graph.get(&def.identity)
+                            }
+                        };
+                        if actual != Some(def) {
+                            return Err(Error::plain(format!("{module}: total body for {} differs from its definition", def.identity)));
+                        }
+                    }
+                    producer.graph.merge(graph).map_err(|error| Error::plain(error.0))?;
+                }
+            }
+        }
+        // Roots come from hash maps; a recursive group admits whichever
+        // member is visited first, so the visit runs in identity order.
+        roots.sort_unstable();
+        roots.dedup();
         for identity in roots { producer.definition(&identity); }
-        producer.graph
+        Ok(producer.graph)
     }
 }
 
@@ -693,25 +759,30 @@ fn total_primitive(primitive: PrimOp) -> Option<crate::total::Op> {
     })
 }
 
+#[crate::grows_stack]
 fn pending_total_expr(body: &ECore, scope: &[LocalId]) -> Option<crate::total::PendingExpr> {
     pending_total_expr_inner(body, scope, &[])
 }
 fn total_dictionary(expression: &ECore, dictionaries: &[(LocalId, String)]) -> Option<String> {
     match expression {
-        ECore::InstDict(id, contexts, actuals, _) if contexts.is_empty() && actuals.is_empty() => Some(id.0.clone()),
+        ECore::InstDict(id, contexts, actuals, _) if contexts.is_empty() && actuals.is_empty() => Some(id.to_string()),
         ECore::Var(id) => dictionaries.iter().rev().find(|(local, _)| local == id).map(|(_, name)| name.clone()),
         _ => None,
     }
 }
+#[crate::grows_stack]
 fn pending_total_expr_inner(body: &ECore, scope: &[LocalId], dictionaries: &[(LocalId, String)]) -> Option<crate::total::PendingExpr> {
     use crate::total::{PendingExpr as P, Sort};
     let arguments = |args: &[ECore]| args.iter().map(|arg| pending_total_expr_inner(arg, scope, dictionaries)).collect::<Option<Vec<_>>>();
-    Some(match body {
+    // A proof consumer can cause the checker to name a result with
+    // `let r = e in r`. The producer's total graph must not depend on
+    // that consumer. Project e once; keep all non-identity bindings.
+    Some(match identity_let_value(body) {
         ECore::Var(id) => P::Local(scope.iter().rposition(|bound| bound == id)?),
         ECore::ConstBig { nat, digits } => P::Number(if *nat { Sort::Nat } else { Sort::Int }, digits.clone()),
         ECore::Int(value) => P::Number(Sort::I64, value.to_string()),
         ECore::Bool(value) => P::Bool(*value),
-        ECore::Global(id, actuals) if actuals.is_empty() => P::Call(id.0.clone(), Vec::new()),
+        ECore::Global(id, actuals) if actuals.is_empty() => P::Call(id.to_string(), Vec::new()),
         ECore::If(condition, yes, no) => P::If(Box::new(pending_total_expr_inner(condition, scope, dictionaries)?), Box::new(pending_total_expr_inner(&yes.body, scope, dictionaries)?), Box::new(pending_total_expr_inner(&no.body, scope, dictionaries)?)),
         ECore::Let(id, value, body) => {
             if let Some(dictionary) = total_dictionary(value, dictionaries) {
@@ -730,7 +801,7 @@ fn pending_total_expr_inner(body: &ECore, scope: &[LocalId], dictionaries: &[(Lo
             for group in groups.into_iter().rev() { args.extend(arguments(group)?); }
             match head {
                 ECore::Prim(operation) => P::Primitive(total_primitive(*operation)?, args),
-                ECore::Global(id, actuals) if actuals.is_empty() => P::Call(id.0.clone(), args),
+                ECore::Global(id, actuals) if actuals.is_empty() => P::Call(id.to_string(), args),
                 ECore::DictProj(dictionary, slot, _, _) => P::Selected { dictionary: total_dictionary(dictionary, dictionaries)?, slot: *slot, arguments: args },
                 _ => return None,
             }
@@ -750,6 +821,7 @@ struct TotalProducer<'a> {
     refused: std::collections::BTreeSet<String>,
 }
 impl TotalProducer<'_> {
+    #[crate::grows_stack]
     fn definition(&mut self, identity: &str) -> Option<()> {
         use crate::total::Expr;
         if self.graph.get(identity).is_some() { return Some(()) }
@@ -767,6 +839,7 @@ impl TotalProducer<'_> {
         }
         self.refused.insert(identity.to_string()); None
     }
+    #[crate::grows_stack]
     fn expression(&mut self, expression: &crate::total::PendingExpr) -> Option<crate::total::Expr> {
         use crate::total::{PendingExpr as P, Expr as E};
         Some(match expression {
@@ -784,16 +857,17 @@ impl TotalProducer<'_> {
                 E::Call { target: target.clone(), arguments: self.arguments(arguments)? }
             }
             P::Selected { dictionary, slot, arguments } => {
-                let instance = self.instances.iter().find(|instance| instance.id.0 == *dictionary)?;
+                let instance = self.instances.iter().find(|instance| instance.id.symbol() == *dictionary)?;
                 if instance.tparams != 0 || instance.subdict_count != 0 { return None }
-                let target = instance.methods.get(*slot)?.0.clone();
+                let target = instance.methods.get(*slot)?.symbol().clone();
                 self.definition(&target)?;
-                E::Call { target, arguments: self.arguments(arguments)? }
+                E::Call { target: target.to_string(), arguments: self.arguments(arguments)? }
             }
             P::Let(value, body) => E::Let { value: Box::new(self.expression(value)?), body: Box::new(self.expression(body)?) },
             P::If(condition, yes, no) => E::If { condition: Box::new(self.expression(condition)?), yes: Box::new(self.expression(yes)?), no: Box::new(self.expression(no)?) },
         })
     }
+    #[crate::grows_stack]
     fn arguments(&mut self, arguments: &[crate::total::PendingExpr]) -> Option<Vec<crate::total::Expr>> {
         arguments.iter().map(|argument| self.expression(argument)).collect()
     }
@@ -810,7 +884,7 @@ impl Checker {
                 || !scheme.prop_params.is_empty() || !scheme.evidence_params.is_empty() || !scheme.region_params.is_empty()
                 || !scheme.row_params.is_empty() || !scheme.ctx.is_empty() || !scheme.obligs.is_empty() { return None; }
             let graph = self.interface_checked_bodies.as_ref()?;
-            let actual = graph.get(&implementation.0)?;
+            let actual = graph.get(&implementation.symbol())?;
             let mut ty = &scheme.ty; let mut parameters = Vec::new();
             while let Ty::Fun(domain, _, row, result) = ty {
                 if !row.is_pure() { return None; }
@@ -820,9 +894,14 @@ impl Checker {
             let declaration = render_scheme(scheme);
             if declaration != crate::interface::total_declaration(actual) { return None; }
             Some(crate::interface::InstanceMethodBody {
-                slot: slot as u64, implementation: implementation.0.clone(),
-                resolved: crate::interface::ResolvedScheme { scheme: declaration, nominals: Vec::new(), measures: Vec::new() },
-                total_body: graph.closure([implementation.0.as_str()]).ok()?,
+                slot: slot as u64, implementation: implementation.to_string(),
+                resolved: crate::interface::ResolvedScheme {
+                    scheme: declaration,
+                    nominals: Vec::new(),
+                    measures: Vec::new(),
+                    quantifiers: Vec::new(),
+                },
+                total_body: graph.closure([implementation.as_str()]).ok()?,
             })
         }).collect()
     }
@@ -863,13 +942,14 @@ impl Checker {
         })
     }
 
+    #[crate::grows_stack]
     fn interface_value_body(&self, value: &ValueInfo) -> Option<crate::total::CheckedGraph> {
         let scheme = &value.scheme;
         if !scheme.params.is_empty() || !scheme.idx_params.is_empty() || !scheme.val_params.is_empty()
             || !scheme.prop_params.is_empty() || !scheme.region_params.is_empty() || !scheme.row_params.is_empty()
             || !scheme.ctx.is_empty() || !scheme.obligs.is_empty() { return None }
         self.resolved_interface_scheme(&value.module, &value.name)?;
-        let identity = fn_id(&value.module, &value.name).0;
+        let identity = fn_id(&value.module, &value.name).symbol();
         let graph = self.interface_checked_bodies.as_ref()?;
         let definition = graph.get(&identity)?;
         let mut ty = &scheme.ty;
@@ -904,6 +984,7 @@ fn plain_total_sort(ty: &Ty) -> Option<crate::total::Sort> {
     Some(match ty { Ty::Nat => Sort::Nat, Ty::Int => Sort::Int, Ty::Bool => Sort::Bool,
         Ty::Bytes => Sort::Bytes, Ty::Prim(Scalar::I64) => Sort::I64, _ => return None })
 }
+#[crate::grows_stack]
 fn literal_result_predicate(predicate: &PTerm, binder: &str) -> bool {
     fn atom(term: &ITerm, binder: &str) -> bool { matches!(term, ITerm::Num(_)) || matches!(term, ITerm::Var(name) if name == binder) }
     match predicate {
@@ -913,6 +994,7 @@ fn literal_result_predicate(predicate: &PTerm, binder: &str) -> bool {
         _ => false,
     }
 }
+#[crate::grows_stack]
 fn finite_total_result(graph: &crate::total::CheckedGraph, expression: &crate::total::Expr, scope: &[bool], fuel: &mut usize) -> bool {
     use crate::total::Expr;
     if *fuel == 0 { return false }
@@ -935,12 +1017,13 @@ fn finite_total_result(graph: &crate::total::CheckedGraph, expression: &crate::t
 }
 
 
-#[derive(Clone)]
+#[derive(crate::StackClone)]
 enum PendingGuardedNat {
     Argument(usize),
     Subtract(Box<PendingGuardedNat>, Box<PendingGuardedNat>),
     Call(String, Vec<PendingGuardedNat>),
 }
+#[crate::grows_stack]
 fn pending_guarded_nat(body: &ECore, scope: &[(LocalId, usize)]) -> Option<PendingGuardedNat> {
     use PendingGuardedNat as P;
     Some(match body {
@@ -964,7 +1047,7 @@ fn pending_guarded_nat(body: &ECore, scope: &[(LocalId, usize)]) -> Option<Pendi
                 ECore::Prim(PrimOp::Nat(NatOp::Sub)) if values.len() == 2 => {
                     let mut values = values.into_iter(); P::Subtract(Box::new(values.next()?), Box::new(values.next()?))
                 }
-                ECore::Global(identity, actuals) if actuals.is_empty() => P::Call(identity.0.clone(), values),
+                ECore::Global(identity, actuals) if actuals.is_empty() => P::Call(identity.to_string(), values),
                 _ => return None,
             }
         }
@@ -972,7 +1055,7 @@ fn pending_guarded_nat(body: &ECore, scope: &[(LocalId, usize)]) -> Option<Pendi
     })
 }
 impl Checker {
-    fn guarded_nat_body(&self, identity: &GlobalId, scheme: &Scheme) -> Option<crate::interface::GuardedNatBody> {
+    fn guarded_nat_arity(scheme: &Scheme) -> Option<usize> {
         let mut ty = &scheme.ty; let mut arity = 0usize;
         loop {
             match ty {
@@ -984,8 +1067,14 @@ impl Checker {
                 _ => return None,
             }
         }
-        let (count, pending) = self.interface_guarded_bodies.get(&identity.0)?;
+        Some(arity)
+    }
+
+    fn guarded_nat_body(&self, identity: &GlobalId, scheme: &Scheme) -> Option<crate::interface::GuardedNatBody> {
+        let arity = Self::guarded_nat_arity(scheme)?;
+        let (count, pending) = self.interface_guarded_bodies.get(identity.as_str())?;
         if *count != arity { return None }
+        #[crate::grows_stack]
         fn resolve(checker: &Checker, term: &PendingGuardedNat, depth: usize) -> Option<crate::interface::GuardedNatExpr> {
             if depth > 64 { return None }
             use crate::interface::GuardedNatExpr as E;
@@ -993,7 +1082,7 @@ impl Checker {
                 PendingGuardedNat::Argument(slot) => E::Argument(*slot as u64),
                 PendingGuardedNat::Subtract(a, b) => E::Subtract(Box::new(resolve(checker, a, depth + 1)?), Box::new(resolve(checker, b, depth + 1)?)),
                 PendingGuardedNat::Call(identity, args) => {
-                    let function = checker.fns.iter().find(|f| f.id.0 == *identity)?;
+                    let function = checker.fns.iter().find(|f| f.id.symbol() == *identity)?;
                     if function.prim != Some(PrimOp::Nat(NatOp::Sub)) || function.params.len() != 2 || args.len() != 2 { return None }
                     E::Subtract(Box::new(resolve(checker, &args[0], depth + 1)?), Box::new(resolve(checker, &args[1], depth + 1)?))
                 }
@@ -1018,6 +1107,7 @@ impl Checker {
         names.push((name.to_owned(), local));
         Some(Fact { prop: PTerm::Cmp(IdxCmp::Eq, Box::new(ITerm::Var(name.to_owned().into())), Box::new(value)), at: self.ev_writes.len(), names, comparisons: Vec::new() })
     }
+    #[crate::grows_stack]
     fn checked_nat_reading(&self, env: &Env, core: &ECore, depth: usize) -> Option<ITerm> {
         let core = identity_let_value(core);
         if depth > 64 { return None }
@@ -1094,6 +1184,7 @@ impl Checker {
                 };
                 let body = self.guarded_nat_body(implementation, scheme)?;
                 if body.parameters as usize != values.len() { return None }
+                #[crate::grows_stack]
                 fn instantiate(expression: &crate::interface::GuardedNatExpr, values: &[ITerm]) -> Option<ITerm> {
                     use crate::interface::GuardedNatExpr as E;
                     Some(match expression {
@@ -1111,6 +1202,7 @@ impl Checker {
         let operation = match operation { PrimOp::Nat(NatOp::Add) => IdxOp::Add, PrimOp::Nat(NatOp::Sub) => IdxOp::Sub, PrimOp::Nat(NatOp::Mul) => IdxOp::Mul, _ => return None };
         Some(ITerm::Bin(operation, Box::new(a.clone()), Box::new(b.clone())))
     }
+    #[crate::grows_stack]
     fn checked_nat_function_reading(&self, identity: &GlobalId, values: &[ITerm], depth: usize) -> Option<ITerm> {
         if depth > 64 { return None }
         if let Some(function) = self.fns.iter().find(|f| f.id == *identity) {
@@ -1119,7 +1211,7 @@ impl Checker {
                 return Self::checked_nat_primitive_reading(operation, values)
             }
         }
-        if let Some(definition) = self.interface_total_bodies.get(&identity.0) {
+        if let Some(definition) = self.interface_total_bodies.get(identity.as_str()) {
             if definition.result == crate::total::Sort::Nat && definition.parameters.len() == values.len() && definition.parameters.iter().all(|s| *s == crate::total::Sort::Nat) {
                 if let Some(reading) = self.checked_nat_pending_reading(&definition.body, values, depth + 1) { return Some(reading) }
             }
@@ -1129,7 +1221,7 @@ impl Checker {
         // arbitrary "pure" code. Retain the checked callee and arguments only
         // when its existing closed body has fixed functional semantics.
         self.checked_nat_functional_call(identity, values.len(), &mut Vec::new(), &mut Vec::new(), &mut 4096)
-            .then(|| ITerm::app_fn(identity.0.clone(), values.to_vec()))
+            .then(|| ITerm::app_fn(identity.symbol().clone(), values.to_vec()))
     }
     fn checked_nat_functional_primitive(operation: PrimOp) -> bool {
         matches!(operation,
@@ -1150,6 +1242,7 @@ impl Checker {
             && (prim_plan_cmp_op(plan).is_some() || prim_plan_is_value_preserving_cast(plan))
     }
 
+    #[crate::grows_stack]
     fn checked_nat_functional_call<'a>(
         &'a self, identity: &'a GlobalId, arity: usize,
         aliases: &mut Vec<(LocalId, &'a ECore)>, visiting: &mut Vec<&'a GlobalId>, fuel: &mut usize,
@@ -1169,7 +1262,7 @@ impl Checker {
         if function.params.len() != arity { return false }
         if let Some(operation) = function.prim { return Self::checked_nat_functional_primitive(operation) }
         if function.meta.prim_body {
-            return self.checked_nat_functional_plan(&identity.0, arity);
+            return self.checked_nat_functional_plan(&identity.symbol(), arity);
         }
         let Some((parameters, body)) = self.erasure_bodies.get(identity) else { return false };
         if parameters.len() != arity || self.erasure_type_params.get(identity).is_none_or(|types| !types.is_empty())
@@ -1189,6 +1282,7 @@ impl Checker {
         result
     }
 
+    #[crate::grows_stack]
     fn checked_nat_functional_expr<'a>(
         &'a self, expression: &'a ECore, aliases: &mut Vec<(LocalId, &'a ECore)>,
         visiting: &mut Vec<&'a GlobalId>, fuel: &mut usize,
@@ -1253,6 +1347,7 @@ impl Checker {
             _ => false,
         }
     }
+    #[crate::grows_stack]
     fn checked_nat_pending_reading(&self, body: &crate::total::PendingExpr, values: &[ITerm], depth: usize) -> Option<ITerm> {
         use crate::total::{PendingExpr as P, Op, Sort};
         if depth > 64 { return None }
@@ -1266,10 +1361,10 @@ impl Checker {
             }
             P::Call(identity, arguments) => {
                 let arguments = arguments.iter().map(|argument| self.checked_nat_pending_reading(argument, values, depth + 1)).collect::<Option<Vec<_>>>()?;
-                self.checked_nat_function_reading(&GlobalId(identity.clone()), &arguments, depth + 1)?
+                self.checked_nat_function_reading(&GlobalId::from_interned(identity.clone().into()), &arguments, depth + 1)?
             }
             P::Selected { dictionary, slot, arguments } => {
-                let definition = self.instance_defs.iter().find(|d| d.id.0 == *dictionary && d.tparams == 0 && d.subdict_count == 0)?;
+                let definition = self.instance_defs.iter().find(|d| d.id.symbol() == *dictionary && d.tparams == 0 && d.subdict_count == 0)?;
                 let implementation = definition.methods.get(*slot)?;
                 let arguments = arguments.iter().map(|argument| self.checked_nat_pending_reading(argument, values, depth + 1)).collect::<Option<Vec<_>>>()?;
                 self.checked_nat_function_reading(implementation, &arguments, depth + 1)?

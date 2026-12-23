@@ -7,17 +7,17 @@ use serde_json::Value;
 fn run(checks: Vec<String>) {
     let directory = tempfile::tempdir().unwrap();
     for (name, source) in [
-        ("Text.Fnv", include_str!("../prelude/Text/Fnv.cinch")),
-        ("Text.Hex", include_str!("../prelude/Text/Hex.cinch")),
+        ("Text.Fnv", include_str!("../../packages/stdlib/text/fnv.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), source).unwrap();
     }
-    let mut source = HELPERS.to_string();
-    source.push_str("\n  -- | Evaluate all runtime fixtures, returning the first failing position.\n  checks :: List Bool\n  checks = [\n");
+    let mut source = helpers_src().to_string();
+    source.push_str(common::cinch_corpus::source("lib_fnv128", "run"));
     source.push_str(
         &checks
             .iter()
@@ -25,7 +25,7 @@ fn run(checks: Vec<String>) {
             .collect::<Vec<_>>()
             .join(",\n"),
     );
-    source.push_str("\n    ]\n  -- | Exit successfully only when every independent check agrees.\n  main :: Int\n  main = inspect checks 0\n");
+    source.push_str(common::cinch_corpus::source("lib_fnv128", "run_2"));
     std::fs::write(directory.path().join("Main.cinch"), source).unwrap();
     let exe = directory.path().join("consumer");
     let profile = cinch::core::TargetProfile {
@@ -122,7 +122,7 @@ fn fnv128_large_buffers_keep_a_constant_stack() {
         expected = expected.wrapping_mul(0x1000000000000000000013b);
     }
     run(vec![format!(
-        "hash-is (fnv128a (bytes-new 1048576)) ({}, {})",
+        "hash-is (fnv128a (bytes/new 1048576)) ({}, {})",
         expected >> 64,
         expected as u64
     )]);
@@ -150,18 +150,12 @@ fn fnv128_kernels_compile_for_32_bit_arm_and_big_endian_targets() {
             profile.endian = endian.into();
             profile
         });
-        let source = format!("{}\n{}\nmodule Main where\n  import Text.Fnv\n  main :: Int\n  main = case fnv128a (bytes-new 17) of (high, low) -> if eq-u64 high low then 1 else 0\n", include_str!("../prelude/Data/Bytes/Word.cinch"), include_str!("../prelude/Text/Fnv.cinch"));
-        let (profile, program) = std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn(move || {
-                cinch::driver::check_sources_profile(&source, "fnv128-target.cinch", &profile)
-                    .map(|program| (profile, program))
-            })
-            .unwrap()
-            .join()
-            .unwrap()
-            .unwrap();
-        let ir = cinch::codegen::emit_for(&profile, &program).unwrap();
+        let modules = [
+            ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+            ("text/fnv.cinch", include_str!("../../packages/stdlib/text/fnv.cinch")),
+        ];
+        let main = common::cinch_corpus::source("lib_fnv128", "fnv128_kernels_compile_for_32_bit_arm_and_big_endian_targets");
+        let ir = common::project_ir("lib_fnv128", &modules, main, &profile).unwrap();
         assert!(ir.contains("mul i128"));
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("consumer.ll");
@@ -186,14 +180,14 @@ fn fnv128_kernels_compile_for_32_bit_arm_and_big_endian_targets() {
 /// Documentation uses the library's own vocabulary and the canonical comment form.
 #[test]
 fn fnv128_declarations_have_canonical_documentation() {
-    let source = include_str!("../prelude/Text/Fnv.cinch");
+    let source = include_str!("../../packages/stdlib/text/fnv.cinch");
     assert!(!source.to_lowercase().contains("golang"));
     let parsed =
-        cinch::cinchdoc::parse_source(source, Some("Text.Fnv"), "Text.Fnv", None, false).unwrap();
+        common::stage3_cli::doc_extract(source, Some("Text.Fnv"), "Text.Fnv").unwrap();
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc
@@ -206,38 +200,6 @@ fn fnv128_declarations_have_canonical_documentation() {
 }
 
 /// Runtime reads prevent reference-vector checks from becoming literal-only hashes.
-const HELPERS: &str = r#"module Main where
-  import Text.Fnv
-  import Text.Hex
-
-  -- | Decode independent fixture bytes at runtime.
-  input :: String -> Bytes
-  input text = case hex-decode text of Err error -> bytes-new 0; Ok bytes -> bytes
-
-  -- | Compare both numeric words of a full 128-bit digest, high word first.
-  hash-is :: (U64, U64) -> (U64, U64) -> Bool
-  hash-is actual expected = case actual of (ah, al) -> case expected of (eh, el) -> eq-u64 ah eh && eq-u64 al el
-
-  -- | Snapshot a checked byte range so chunk updates receive separate owned buffers.
-  part :: Bytes -> Nat -> Nat -> Bytes
-  part bytes start end = if start <= end && end <= bytes-len bytes then
-    let out = bytes-new (end - start) in
-    let copied = bytes-copy-range out bytes 0 start (end - start) in out
-    else bytes-new 0
-
-  -- | Verify every split, including empty prefix, empty suffix and the unsplit input.
-  chunks-is :: Bool -> Bytes -> (U64, U64) -> Nat -> Bool
-  chunks-is alternate bytes expected i =
-    if i <= bytes-len bytes then
-      let first = part bytes 0 i in
-      let second = part bytes i (bytes-len bytes) in
-      let actual = if alternate then fnv128a-update (fnv128a first) second else fnv128-update (fnv128 first) second in
-      hash-is actual expected && chunks-is alternate bytes expected (i + 1)
-    else True
-
-  -- | Return a stable nonzero position for the first failed consumer check.
-  inspect :: List Bool -> Int -> Int
-  inspect checks n = case checks of
-    Nil -> 0
-    Cons valid rest -> if valid then inspect rest (n + 1) else n + 1
-"#;
+fn helpers_src() -> &'static str {
+    common::cinch_corpus::source("lib_fnv128", "helpers")
+}

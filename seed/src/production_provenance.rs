@@ -92,6 +92,7 @@ impl ProductionSourceProjection {
     pub(crate) fn restore(&mut self, unit: &GlobalId, saved: Option<UnitProjection>) {
         match saved { Some(saved) => { self.units.insert(unit.clone(), saved); }, None => { self.units.remove(unit); } }
     }
+    #[crate::grows_stack]
     pub(crate) fn remove(&mut self, unit: &GlobalId) { self.units.remove(unit); }
 
     /// Called only at a real unchanged-parameter/body clone, never by name lookup.
@@ -165,6 +166,7 @@ impl ProductionSourceProjection {
 
     /// Remove obsolete body locals. New producer-created locals stay unavailable
     /// unless their creating decision supplied an explicit edge.
+    #[crate::grows_stack]
     pub(crate) fn retain(&mut self, f: &FnDef) {
         if let Some(unit) = self.units.get_mut(&f.id) {
             if unit.arity != f.params.len() {
@@ -223,7 +225,7 @@ mod tests {
         let second = projection.checkpoint(&original.id).unwrap();
         assert!(Rc::ptr_eq(&saved.locals, &second.locals));
         let mut copy = original.clone();
-        copy.id = GlobalId("actual-unchanged-copy".into());
+        copy.id = GlobalId::new("actual-unchanged-copy");
         projection.copy_unit(&original.id, &copy);
         assert!(Rc::ptr_eq(&saved.locals, &projection.units[&copy.id].locals));
         projection.retain(&copy);
@@ -240,14 +242,14 @@ mod tests {
 
     fn definition(id: &str, classes: &[Class], body: Core) -> FnDef {
         FnDef {
-            id: GlobalId(id.into()), params: classes.iter().map(|_| "input".into()).collect(),
+            id: GlobalId::from_interned(id.into()), params: classes.iter().map(|_| "input".into()).collect(),
             body, prim: None, ctor: None, hints: FnHints::default(), meta: FnMeta::default(),
             repr: UnitRepr { params: classes.to_vec(), ..Default::default() },
         }
     }
 
     fn call(id: &str, args: Vec<Core>) -> Core {
-        Core::App(Box::new(Core::Global(GlobalId(id.into()), Vec::new())), args)
+        Core::App(Box::new(Core::Global(GlobalId::from_interned(id.into()), Vec::new())), args)
     }
 
     fn static_closure_program(two_sites: bool) -> Program {
@@ -255,7 +257,7 @@ mod tests {
         let apply = definition("Input.apply", &[Class::Obj, Class::Raw],
             Core::App(Box::new(Core::Var(LocalId(0))), vec![Core::Var(LocalId(1))]));
         let caller = |id| definition(id, &[Class::Raw, Class::Raw], call("Input.apply", vec![
-            Core::Lam { fn_id: callback.id.clone(), env: vec![Core::Var(LocalId(0))], classes: Vec::new() },
+            Core::Lam { fn_id: callback.id.clone(), env: vec![Core::Var(LocalId(0))].into(), classes: Default::default() },
             Core::Var(LocalId(1)),
         ]));
         let mut fns = vec![apply, caller("Input.first")];
@@ -278,10 +280,10 @@ mod tests {
         crate::simplify::simplify_with_foreign_and_projection(&mut program, &[], &static_options(),
             &mut Default::default(), Some(&mut projection));
         let copy = program.fns.iter().find(|f| f.params.len() == 3).expect("actual closure specialization");
-        assert_eq!(projection.original_unit(&copy.id), Some(&GlobalId("Input.apply".into())));
+        assert_eq!(projection.original_unit(&copy.id), Some(&GlobalId::new("Input.apply")));
         assert!(projection.source_parameter(&copy.id, 0).is_err(), "dummy Unit cannot inherit function type");
-        assert_eq!(projection.source_parameter(&copy.id, 1).unwrap(), (&GlobalId("Input.apply".into()), LocalId(1)));
-        assert_eq!(projection.source_parameter(&copy.id, 2).unwrap(), (&GlobalId("Input.first".into()), LocalId(0)));
+        assert_eq!(projection.source_parameter(&copy.id, 1).unwrap(), (&GlobalId::new("Input.apply"), LocalId(1)));
+        assert_eq!(projection.source_parameter(&copy.id, 2).unwrap(), (&GlobalId::new("Input.first"), LocalId(0)));
         assert!(projection.source_parameter(&copy.id, 3).is_err());
     }
 
@@ -306,22 +308,22 @@ mod tests {
         let mut projection = ProductionSourceProjection::from_input(&program);
         crate::simplify::simplify_with_foreign_and_projection(&mut program, &[], &static_options(),
             &mut Default::default(), Some(&mut projection));
-        let copy = program.fns.iter().find(|f| f.id != GlobalId("Input.pick".into()) &&
-            projection.original_unit(&f.id) == Some(&GlobalId("Input.pick".into()))).expect("actual Bool specialization");
+        let copy = program.fns.iter().find(|f| f.id != GlobalId::new("Input.pick") &&
+            projection.original_unit(&f.id) == Some(&GlobalId::new("Input.pick"))).expect("actual Bool specialization");
         assert!(projection.source_parameter(&copy.id, 0).is_err());
         assert!(projection.is_dead_scalar_parameter(&copy.id, 0));
         assert!(!projection.is_dead_scalar_parameter(&copy.id, 1));
-        assert_eq!(projection.source_parameter(&copy.id, 1).unwrap(), (&GlobalId("Input.pick".into()), LocalId(1)));
+        assert_eq!(projection.source_parameter(&copy.id, 1).unwrap(), (&GlobalId::new("Input.pick"), LocalId(1)));
         let mut duplicate = copy.clone();
-        duplicate.id = GlobalId("actual-unchanged-scalar-copy".into());
+        duplicate.id = GlobalId::new("actual-unchanged-scalar-copy");
         projection.copy_unit(&copy.id, &duplicate);
         assert!(projection.is_dead_scalar_parameter(&duplicate.id, 0));
         projection.rename_unit(&duplicate.id, &HashMap::from([(LocalId(0), LocalId(1)), (LocalId(1), LocalId(0))]), 2);
         assert!(!projection.is_dead_scalar_parameter(&duplicate.id, 0));
         assert!(projection.is_dead_scalar_parameter(&duplicate.id, 1));
-        projection.project_unit(&duplicate.id, &GlobalId("projected-dead-slot".into()), 1,
+        projection.project_unit(&duplicate.id, &GlobalId::new("projected-dead-slot"), 1,
             &HashMap::from([(LocalId(1), LocalId(0))]));
-        assert!(projection.is_dead_scalar_parameter(&GlobalId("projected-dead-slot".into()), 0));
+        assert!(projection.is_dead_scalar_parameter(&GlobalId::new("projected-dead-slot"), 0));
         projection.unavailable(&duplicate);
         assert!(!projection.is_dead_scalar_parameter(&duplicate.id, 1));
         let invalid = definition("live-formal-is-not-a-placeholder", &[Class::Raw],
@@ -329,18 +331,18 @@ mod tests {
         let mut invalid_projection = ProductionSourceProjection::from_input(&Program::from_functions(vec![invalid.clone()]));
         invalid_projection.mark_dead_scalar_parameter(&invalid, 0, LocalId(9));
         assert!(!invalid_projection.is_dead_scalar_parameter(&invalid.id, 0));
-        assert!(!projection.is_dead_scalar_parameter(&GlobalId("unrelated-same-slot".into()), 0));
+        assert!(!projection.is_dead_scalar_parameter(&GlobalId::new("unrelated-same-slot"), 0));
     }
 
     #[test]
     fn actual_checked_bool_u8_entries_survive_core_and_collector() {
         let input = crate::driver::check_sources(
-            "module Main where\n  choose :: Bool -> U8 -> U8\n  choose flag byte = if flag then byte else byte\n", "projection.cinch").unwrap();
+            crate::cinch_corpus::source("src_production_provenance", "actual_checked_bool_u8_entries_survive_core_and_collector"), "projection.cinch").unwrap();
         let mut profile = TargetProfile::native();
         profile.fuel = 0;
         let options = crate::simplify::SimplifyOptions { max_iterations: 0, ..Default::default() };
         let (program, _, origins) = crate::specialize::optimize_with_foreign_and_origins(&input, &profile, &[], &options).unwrap();
-        let id = GlobalId("Main.choose".into());
+        let id = GlobalId::new("Main.choose");
         assert!(program.fns.iter().any(|f| f.id == id));
         assert_eq!(origins.projection().source_parameter(&id, 0).unwrap(), (&id, LocalId(0)));
         assert_eq!(origins.projection().source_parameter(&id, 1).unwrap(), (&id, LocalId(1)));
@@ -360,13 +362,13 @@ mod tests {
         let imported = std::collections::BTreeMap::new();
         let open = crate::rc::insert_open_with_projection(input.clone(), &profile,
             &crate::rc::Boundary { modules: &[], imported: &imported, closed: false }, &mut projection).unwrap();
-        let id = GlobalId("Input.read".into());
-        assert!(open.borrowed[&id.0][0]);
-        assert_eq!(open.lent_entries.get(&id.0), Some(&crate::core::LentEntry::Local));
+        let id = GlobalId::new("Input.read");
+        assert!(open.borrowed[id.as_str()][0]);
+        assert_eq!(open.lent_entries.get(id.as_str()), Some(&crate::core::LentEntry::Local));
         assert_eq!(projection.source_parameter(&id, 0).unwrap(), (&id, LocalId(0)));
         let mut projection = ProductionSourceProjection::from_input(&input);
         let closed = crate::rc::insert_closed_with_projection(input, &profile, &mut projection).unwrap();
-        assert!(closed.borrowed[&id.0][0]);
+        assert!(closed.borrowed[id.as_str()][0]);
         assert!(closed.lent_entries.is_empty());
         assert_eq!(projection.source_parameter(&id, 0).unwrap(), (&id, LocalId(0)));
     }
@@ -379,7 +381,7 @@ mod tests {
         let unpack = definition("Input.unpack", &[Class::Raw, Class::Obj, Class::Raw], Core::Case {
             scrut: Box::new(Core::Var(LocalId(1))),
             alts: vec![CAlt { weight: None,
-                pat: CPat::Con { tag: 0, fields: vec![LocalId(10), LocalId(11)], classes: vec![Class::Raw; 2] },
+                pat: CPat::Con { tag: 0, fields: vec![LocalId(10), LocalId(11)].into(), classes: vec![Class::Raw; 2].into() },
                 body: Box::new(Core::Let(LocalId(42), Class::Raw, Box::new(Core::Var(LocalId(10))), Box::new(Core::Var(LocalId(42))))),
             }],
         });
@@ -393,7 +395,7 @@ mod tests {
         let options = crate::simplify::SimplifyOptions { inline: true, specialise_arguments: false, max_iterations: 1, ..Default::default() };
         crate::simplify::simplify_with_foreign_and_projection(&mut program, &[], &options,
             &mut Default::default(), Some(&mut projection));
-        let original = GlobalId("Input.unpack".into());
+        let original = GlobalId::new("Input.unpack");
         let worker = program.fns.iter().find(|f| f.id != original && f.params.len() == 4 &&
             projection.original_unit(&f.id) == Some(&original)).expect("actual product worker");
         for (slot, input_local) in [0, 10, 11, 2].into_iter().enumerate() {
@@ -409,7 +411,7 @@ mod tests {
             Box::new(Core::Var(LocalId(0))), Box::new(Core::Var(LocalId(19)))));
         let mut projection = ProductionSourceProjection::from_input(&Program::from_functions(vec![f.clone()]));
         let mut malformed = f.clone();
-        malformed.id = GlobalId("unrelated-but-same-arity".into());
+        malformed.id = GlobalId::new("unrelated-but-same-arity");
         assert!(projection.original_unit(&malformed.id).is_none());
         assert!(projection.source_parameter(&malformed.id, 0).is_err());
         malformed.params.push("new".into());

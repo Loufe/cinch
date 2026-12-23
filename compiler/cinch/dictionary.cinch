@@ -1,0 +1,1421 @@
+-- Scope-checked lexical dictionary evidence. Instance selection is a
+-- separate step: a display instance target is never executable evidence.
+
+import algebra/semigroup
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/scheme (scheme-equivalent)
+import cinch/core/syntax (
+  CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CDecision, CDischarge, CEArgument,
+  CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel, CENeeded, CENonempty, CEProperty,
+  CEShare, CErasedApply, CError, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin,
+  CLambda, CLet, CMemoScope, CMethod, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim,
+  CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions,
+  CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CWith, CoreEvidence,
+  CoreGiven, CoreTerm, core-type, evidence-type, map-evidence, term-children
+)
+import cinch/dictionary/answers (unique-substitution)
+import cinch/document (JArr, JArrEnd, JNum, JObj, JObjEnd, JStr, Json, canonical-json)
+import cinch/export-type (diagnostic-member-name, export-global)
+import cinch/nominal (GlobalSymbol)
+import cinch/nominal (global-data-core-list, global-data-fromlist-fromlist, interface-global)
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
+import cinch/type (
+  Requirement, Scheme, boxed-marker-carrier, copy-marker-carrier, default-numbers-for,
+  finish-numbers, kernel-marker-carrier, map-kind-types, map-requirements, mono,
+  nonempty-marker-carrier, open-qualified, scheme-body, scheme-params, scheme-requirements,
+  share-marker-carrier, substitute-bound
+)
+import cinch/type (types-apart)
+import cinch/type/pretty (enter-level, restore-level, store-active-reprs)
+import cinch/type/subst (
+  free-metas, kind-equal, normalize, normalized-free-metas, same-shape, transform-type, type-kind,
+  unify, unify-kind, valid-app-arg-kind, valid-type
+)
+import cinch/type/syntax (
+  KEffect, KFun, KRegion, KRow, KType, Kind, Quant, ReplaceMeta, Store, UApp, UArg, UBound, UCon,
+  UEnd, UError, UFun, UFunEff, UMeta, UProofFun, URigid, URow, URowJoin, USigma, UTuple, UType,
+  add-error, carrier-tree, effect-head, kind-is-ground, store-error-count, type-text
+)
+import data/char (digit-value)
+import data/hash (hash)
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list (all, any, elem, filter, filter-map, foldl, map, reverse, zip-with)
+import data/list as list
+import data/nat (to-int)
+import data/string (concat, pack, unpack)
+import data/string as string
+import prim/machine (bit-and-u64, bit-xor-u64, eq-u64, wrapping-add-u64, wrapping-mul-u64)
+import text/lex (span-end, span-start)
+import text/lex/token (Span)
+import text/scan (join, string-drop, string-index-of, string-split-on, string-starts-with)
+
+export check-row-property-tree
+export resolve-dictionary-definition, resolve-dictionary-term
+export resolve-dictionary-definition-with, resolve-dictionary-term-with, resolve-ready-term,
+  check-instance-coherence
+export DictTable, module-dict-table, resolve-tabled-definition, defer-method-search
+export InstanceInventory, resolve-inventory-term, resolve-inventory-definition
+export inventory-candidates, inventory-capabilities, empty-inventory, add-factory, add-conditional,
+  add-capability
+export law-context-resolves
+export check-law-term-evidence
+
+find-kind: String -> list/List (String, Kind) -> Option Kind
+find-kind name classes = case classes of [] -> None; (id, kind) : rest -> if name == id then Some kind else find-kind name rest
+class-root: UType -> Option (String, Kind)
+class-root ty = case ty of UCon name kind -> Some (name, kind); UApp f x -> class-root f; other -> None
+applications-valid: UType -> Bool
+applications-valid ty = case ty of
+  UApp f x -> applications-valid f && applications-valid x && (case type-kind f of KFun domain result -> valid-app-arg-kind domain x; other -> False)
+  UFun a b -> applications-valid a && applications-valid b && kind-equal (type-kind a) KType && kind-equal (type-kind b) KType
+  UFunEff a row b -> valid-type ty
+  UProofFun predicate row result -> valid-type ty
+  UTuple xs -> valid-type ty
+  USigma id name domain body -> valid-type ty
+  UArg x rest -> applications-valid x && kind-equal (type-kind x) KType && applications-valid rest
+  UError -> False
+  other -> True
+valid-goal: list/List (String, Kind) -> UType -> Bool
+valid-goal classes ty = kind-equal (type-kind ty) KType && applications-valid ty && (case class-root ty of
+  Some (name, kind) -> (case find-kind name classes of Some expected -> kind-equal kind expected; None -> False)
+  None -> False)
+find-given: String -> list/List CoreGiven -> Option CoreGiven
+find-given name givens = case givens of [] -> None; given : rest -> if name == given.symbol then Some given else find-given name rest
+clean: Store -> Bool
+clean st = store-error-count st == 0
+fail-evidence: Span -> UType -> String -> Store -> (CoreEvidence, Store)
+fail-evidence sp ty message st = (CENeeded sp ty [], add-error sp message st)
+
+-- Conditional heads describe why a dictionary cannot escape. Only
+-- ordinary factories participate in evidence search or construction.
+data InstanceInventory = {
+  candidates: list/List (String, Scheme),
+  conditional: list/List (String, UType),
+  capabilities: list/List String,
+  by-class: Option (HashMap String (list/List (String, Scheme))),
+}
+
+-- Build the class buckets in lexical order alongside the scope. A head
+-- without a nominal root may match any class, so retain the ordered search
+-- for such scopes. Goals with no known owner also need the full inventory.
+empty-inventory: InstanceInventory
+empty-inventory = InstanceInventory [] [] [] (Some empty)
+
+inventory-candidates: InstanceInventory -> list/List (String, Scheme)
+inventory-candidates inventory = inventory.candidates
+
+inventory-capabilities: InstanceInventory -> list/List String
+inventory-capabilities inventory = inventory.capabilities
+
+add-factory: String -> Scheme -> InstanceInventory -> InstanceInventory
+add-factory name sc (InstanceInventory factories guarded caps index) =
+  let
+    factory = (name, sc)
+    next = case index of
+      None -> None
+      Some buckets -> case class-root (scheme-body sc) of
+        None -> None
+        Some (owner, _) ->
+          let prior = (case hash-map/lookup owner buckets of Some rows -> rows; None -> []) in
+          Some (hash-map/insert owner (factory : prior) buckets)
+  in InstanceInventory (factory : factories) guarded caps next
+
+add-conditional: String -> UType -> InstanceInventory -> InstanceInventory
+add-conditional dictionary head inventory =
+  InstanceInventory { ..inventory, conditional = (dictionary, head) : inventory.conditional }
+
+add-capability: String -> InstanceInventory -> InstanceInventory
+add-capability name inventory =
+  InstanceInventory { ..inventory, capabilities = name : inventory.capabilities }
+
+factory-inventory: list/List (String, Scheme) -> InstanceInventory
+factory-inventory factories = case factories of
+  [] -> empty-inventory
+  (name, sc) : rest -> add-factory name sc (factory-inventory rest)
+
+-- Tabled typeclass/dictionary resolution following Selsam, Ullrich, and de Moura,
+-- "Tabled Typeclass Resolution" (2020, arXiv:2001.04301):
+-- - `active` tracks alpha-canonicalized goals on the current DFS stack to catch
+--   cycles (`A -> B -> A`) immediately instead of burning 64-deep recursion.
+-- - `DictTable` memoizes solutions and ground failures keyed by scope and
+--   canonical goal so diamond hierarchies resolve in O(N) instead of O(2^N).
+data ActiveGoal = {
+  ag-key: U64,
+  ag-ty: UType,
+}
+data DictTable = {
+  dt-scope-key: U64,
+  dt-solved: HashMap Nat (UType, CoreEvidence),
+  dt-failed: HashMap Nat (UType, String),
+}
+data DictStep
+  | DictOk: CoreEvidence -> DictTable -> Store -> DictStep
+  | DictErr: CoreEvidence -> DictTable -> Store -> String -> Option U64 -> DictStep
+data Resolution = {
+  classes: list/List (String, Kind),
+  instances: InstanceInventory,
+  deferred: Bool,
+  fuel: Nat,
+  active: list/List ActiveGoal,
+}
+resolution-instances: Resolution -> list/List (String, Scheme)
+resolution-instances context = case context of Resolution kinds instances deferred fuel active -> instances.candidates
+descend-resolution: Resolution -> Resolution
+descend-resolution context = case context of Resolution kinds instances deferred fuel active -> Resolution kinds instances deferred (if fuel > 0 then fuel - 1 else 0) active
+push-active-goal: U64 -> UType -> Resolution -> Resolution
+push-active-goal key ty context = case context of
+  Resolution kinds instances deferred fuel active -> Resolution kinds instances deferred fuel ((ActiveGoal key ty) : active)
+
+hash-mix: U64 -> U64 -> U64
+hash-mix a b = wrapping-add-u64 (wrapping-mul-u64 (bit-xor-u64 a b) 1099511628211) 2654435761
+
+nat-to-u64-key: Nat -> U64
+nat-to-u64-key n = nat-to-u64-clamped n
+
+u64-to-nat-key: U64 -> Nat
+u64-to-nat-key h = u64-to-nat-clamped (bit-and-u64 h 4611686018427387903)
+
+hash-str-u64: String -> U64
+hash-str-u64 s = nat-to-u64-key (hash s)
+
+lookup-meta-slot: Int -> list/List (Int, Nat) -> Option Nat
+lookup-meta-slot id pairs = case pairs of
+  [] -> None
+  (k, slot) : rest -> if k == id then Some slot else lookup-meta-slot id rest
+
+intern-meta-slot: Int -> list/List (Int, Nat) -> (Nat, list/List (Int, Nat))
+intern-meta-slot id pairs = case lookup-meta-slot id pairs of
+  Some slot -> (slot, pairs)
+  None -> let slot = length-nat pairs in (slot, (id, slot) : pairs)
+
+#[diverges]
+alpha-canon-json: list/List (Int, Nat) -> Json -> (Json, list/List (Int, Nat))
+alpha-canon-json metas doc = case doc of
+  JArr (JStr "meta") (JArr (JNum id) JArrEnd) ->
+    let (slot, next) = intern-meta-slot id metas in
+    (JArr (JStr "meta") (JArr (JNum (to-int slot)) JArrEnd), next)
+  JArr (JStr "meta") (JArr (JNum id) (JArr kind JArrEnd)) ->
+    let (slot, m1) = intern-meta-slot id metas
+        (k1, m2) = alpha-canon-json m1 kind
+    in (JArr (JStr "meta") (JArr (JNum (to-int slot)) (JArr k1 JArrEnd)), m2)
+  JArr first rest ->
+    let (f1, m1) = alpha-canon-json metas first
+        (r1, m2) = alpha-canon-json m1 rest
+    in (JArr f1 r1, m2)
+  JObj key val rest ->
+    let (v1, m1) = alpha-canon-json metas val
+        (r1, m2) = alpha-canon-json m1 rest
+    in (JObj key v1 r1, m2)
+  other -> (doc, metas)
+
+-- Direct single-pass unboxed U64 structural FNV-1a hash of `UType` with alpha-normalized metas.
+-- Avoids `carrier-tree` + `canonical-json` string allocation and BigInt arithmetic on the common path.
+#[diverges]
+hash-utype: Store -> list/List (Int, Nat) -> U64 -> UType -> (U64, list/List (Int, Nat), Bool)
+hash-utype st metas acc ty = case ty of
+  UCon name _ -> (hash-mix (hash-mix acc 1) (hash-str-u64 name), metas, True)
+  UBound id name _ -> (hash-mix (hash-mix (hash-mix acc 2) (nat-to-u64-key id)) (hash-str-u64 name), metas, True)
+  URigid id name level _ -> (hash-mix (hash-mix (hash-mix (hash-mix acc 3) (nat-to-u64-key id)) (hash-str-u64 name)) (nat-to-u64-key level), metas, True)
+  UMeta id _ ->
+    let (slot, m1) = intern-meta-slot (to-int id) metas in
+    (hash-mix (hash-mix acc 4) (nat-to-u64-key slot), m1, False)
+  UApp f x ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix acc 5) f
+        (h2, m2, g2) = hash-utype st m1 h1 x
+    in (h2, m2, g1 && g2)
+  UFun a b ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix acc 6) a
+        (h2, m2, g2) = hash-utype st m1 h1 b
+    in (h2, m2, g1 && g2)
+  UFunEff a row b ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix acc 7) a
+        (h2, m2, g2) = hash-utype st m1 h1 row
+        (h3, m3, g3) = hash-utype st m2 h2 b
+    in (h3, m3, g1 && g2 && g3)
+  UProofFun p row r ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix acc 8) p
+        (h2, m2, g2) = hash-utype st m1 h1 row
+        (h3, m3, g3) = hash-utype st m2 h2 r
+    in (h3, m3, g1 && g2 && g3)
+  UTuple xs -> hash-utype st metas (hash-mix acc 9) xs
+  UArg x rest ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix acc 10) x
+        (h2, m2, g2) = hash-utype st m1 h1 rest
+    in (h2, m2, g1 && g2)
+  UEnd -> (hash-mix acc 11, metas, True)
+  URow labels -> hash-utype st metas (hash-mix acc 12) labels
+  URowJoin a b ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix acc 13) a
+        (h2, m2, g2) = hash-utype st m1 h1 b
+    in (h2, m2, g1 && g2)
+  USigma id name dom body ->
+    let (h1, m1, g1) = hash-utype st metas (hash-mix (hash-mix (hash-mix acc 14) (nat-to-u64-key id)) (hash-str-u64 name)) dom
+        (h2, m2, g2) = hash-utype st m1 h1 body
+    in (h2, m2, g1 && g2)
+  UError -> (hash-mix acc 15, metas, False)
+  other ->
+    let tree = carrier-tree other in
+    case free-metas st other of
+      [] -> (hash-mix (hash-mix acc 16) (hash-str-u64 (canonical-json tree)), metas, True)
+      _ : _ ->
+        let (norm, m1) = alpha-canon-json metas tree in
+        (hash-mix (hash-mix acc 16) (hash-str-u64 (canonical-json norm)), m1, False)
+
+canon-goal-key: Store -> UType -> (U64, Bool)
+canon-goal-key st ty =
+  let (h, _, is-ground) = hash-utype st [] 14695981039346656037 ty in
+  (h, is-ground)
+
+reprs-scope-hash: U64 -> list/List (String, String) -> U64
+reprs-scope-hash acc reprs = case reprs of
+  [] -> acc
+  (k, v) : rest -> reprs-scope-hash (hash-mix (hash-mix acc (hash-str-u64 k)) (hash-str-u64 v)) rest
+
+givens-scope-hash: Store -> U64 -> list/List CoreGiven -> U64
+givens-scope-hash st acc scope = case scope of
+  [] -> acc
+  g : rest ->
+    let (gk, _) = canon-goal-key st (normalize st (g.ty)) in
+    givens-scope-hash st (hash-mix (hash-mix acc (hash-str-u64 (g.symbol))) gk) rest
+
+compute-scope-key: Store -> list/List CoreGiven -> U64
+compute-scope-key st scope =
+  let h1 = givens-scope-hash st 0 scope in
+  reprs-scope-hash h1 (store-active-reprs st)
+
+empty-dict-table: Store -> list/List CoreGiven -> DictTable
+empty-dict-table st scope = DictTable (compute-scope-key st scope) empty empty
+
+dict-table-key: DictTable -> U64 -> Nat
+dict-table-key table goal-key =
+  let combined = if eq-u64 (table.dt-scope-key) 0 then goal-key else hash-mix (table.dt-scope-key) goal-key in
+  u64-to-nat-key combined
+
+join-cycle-names: list/List String -> String
+join-cycle-names names = case names of
+  [] -> ""
+  [x] -> x
+  x : rest -> concat-all [x, " -> ", join-cycle-names rest]
+
+collect-cycle-chain: U64 -> list/List ActiveGoal -> list/List String -> Option (list/List String)
+collect-cycle-chain target active acc = case active of
+  [] -> None
+  g : rest ->
+    let next = (diagnostic-dictionary (g.ag-ty)) : acc in
+    if eq-u64 (g.ag-key) target then Some next
+    else collect-cycle-chain target rest next
+
+find-active-cycle: U64 -> UType -> list/List ActiveGoal -> Option String
+find-active-cycle target ty active = case collect-cycle-chain target active [diagnostic-dictionary ty] of
+  None -> None
+  Some chain -> Some (join-cycle-names chain)
+
+fail-step: Span -> UType -> String -> DictTable -> Store -> DictStep
+fail-step sp ty message table st =
+  DictErr (CENeeded sp ty []) table (add-error sp message st) message None
+
+step-to-pair: DictStep -> (CoreEvidence, DictTable, Store)
+step-to-pair step = case step of
+  DictOk ev table st -> (ev, table, st)
+  DictErr ev table st _ _ -> (ev, table, st)
+
+resolve-dictionary-term: list/List (String, Kind) -> list/List CoreGiven -> CoreTerm -> Store -> (CoreTerm, Store)
+resolve-dictionary-term kinds scope term st = resolve-dictionary-term-in (Resolution kinds empty-inventory False 64 []) scope term st
+resolve-dictionary-term-with: list/List (String, Kind) -> list/List (String, Scheme) -> list/List CoreGiven -> CoreTerm -> Store -> (CoreTerm, Store)
+resolve-dictionary-term-with kinds instances scope term st = resolve-dictionary-term-in (Resolution kinds (factory-inventory instances) False 64 []) scope term st
+resolve-ready-term: list/List (String, Kind) -> list/List (String, Scheme) -> list/List CoreGiven -> CoreTerm -> Store -> (CoreTerm, Store)
+resolve-ready-term kinds instances scope term st = resolve-dictionary-term-in (Resolution kinds (factory-inventory instances) True 64 []) scope term st
+resolve-inventory-term: Bool -> list/List (String, Kind) -> InstanceInventory -> list/List CoreGiven -> CoreTerm -> Store -> (CoreTerm, Store)
+resolve-inventory-term deferred kinds inventory scope term st = resolve-dictionary-term-in (Resolution kinds inventory deferred 64 []) scope term st
+-- Generic laws may assume a dictionary determined by their binders.
+-- No evidence from this pass is used by the sampler or emitted as Core.
+check-law-term-evidence: list/List (String, Kind) -> list/List CoreGiven -> CoreTerm -> Store -> Store
+check-law-term-evidence kinds scope term st = case resolve-dictionary-term-in (Resolution kinds empty-inventory False 64 []) scope term st of
+  (checked, done) -> done
+resolve-dictionary-definition: list/List (String, Kind) -> CoreDefinition -> Store -> (CoreDefinition, Store)
+resolve-dictionary-definition kinds definition st = resolve-dictionary-definition-with kinds [] definition st
+resolve-dictionary-definition-with: list/List (String, Kind) -> list/List (String, Scheme) -> CoreDefinition -> Store -> (CoreDefinition, Store)
+resolve-dictionary-definition-with kinds instances definition st = resolve-inventory-definition kinds (factory-inventory instances) definition st
+resolve-inventory-definition: list/List (String, Kind) -> InstanceInventory -> CoreDefinition -> Store -> (CoreDefinition, Store)
+resolve-inventory-definition kinds inventory definition st =
+  case resolve-tabled-definition kinds inventory module-dict-table definition st of
+    (out, _, done) -> (out, done)
+
+-- A table belongs to a single immutable instance/type inventory. Definition
+-- stores number their metas independently. Never carry lexical evidence out
+-- of the scope which introduced it.
+module-dict-table: DictTable
+module-dict-table = DictTable 0 empty empty
+
+resolve-tabled-definition: list/List (String, Kind) -> InstanceInventory -> DictTable -> CoreDefinition -> Store -> (CoreDefinition, DictTable, Store)
+resolve-tabled-definition kinds inventory table definition st =
+  let context = Resolution kinds inventory False 64 []
+      shared = case (definition.givens, store-active-reprs st) of ([], []) -> True; other -> False
+      initial = if shared then table else empty-dict-table st (definition.givens)
+  in case resolve-dictionary-definition-in context initial definition (enter-level st) of
+    (out, next, done) -> (out, if shared then next else table, restore-level (st.level) (finish-numbers done))
+
+-- Open templates contain only ordinary type slots. Numeric defaults and
+-- lexical binders depend on the caller’s store.
+nominal-request: UType -> Bool
+nominal-request ty = case ty of
+  UCon name kind -> kind-is-ground kind
+  UMeta id KType -> True
+  UApp f x -> nominal-request f && nominal-request x
+  other -> False
+
+-- Ordinary applications do not need a concrete implementation to infer
+-- their result. Leave the request for the shared definition pass. A guarded
+-- implementation must still be selected here, before the arguments escape.
+defer-method-search: InstanceInventory -> list/List CoreGiven -> CoreTerm -> Store -> Bool
+defer-method-search inventory scope term st = case term of
+  CMethod _ _ _ owner _ _ [CENeeded _ wanted []] -> case (scope, store-active-reprs st) of
+    ([], []) ->
+      let goal = normalize st wanted in
+      not (st.law-scope) && nominal-request goal && length-nat (normalized-free-metas st goal) == 0 &&
+        not (capability-type (inventory.capabilities) goal) &&
+        not (conditional-owner owner (inventory.conditional))
+    other -> False
+  other -> False
+
+conditional-owner: String -> list/List (String, UType) -> Bool
+conditional-owner owner guarded = case guarded of
+  [] -> False
+  (_, head) : rest -> case class-root head of
+    Some (name, _) -> name == owner || conditional-owner owner rest
+    None -> True
+
+-- Pair unbound slots structurally, before consulting the new store. An old
+-- slot number can denote an unrelated solved variable in this definition.
+slot-pairs: list/List Nat -> list/List Nat -> list/List (Nat, UType)
+slot-pairs old fresh = case (old, fresh) of
+  (a : rest, b : more) -> (a, UMeta b KType) : slot-pairs rest more
+  other -> []
+
+-- Rebase evidence at the new use site. Cache the rebuilt subtrees within
+-- this replay so a diamond stays shared even when the caller span changes.
+#[diverges]
+rebase-evidence: Store -> Span -> CoreEvidence -> HashMap Nat CoreEvidence -> (CoreEvidence, HashMap Nat CoreEvidence)
+rebase-evidence st sp ev seen = case ev of
+  CEInstance old ty name actuals args ->
+    if eq-u64 (span-start old) (span-start sp) && eq-u64 (span-end old) (span-end sp) then (ev, seen) else
+    let (key, ground) = canon-goal-key st ty
+        index = u64-to-nat-key key
+    in case hash-map/lookup index seen of
+      Some cached | same-shape (evidence-type cached) ty -> (cached, seen)
+      other -> case rebase-evidence st sp args seen of
+        (rebuilt, next) ->
+          let value = CEInstance sp ty name actuals rebuilt in
+          (value, hash-map/insert index value next)
+  CEArgument old arg rest -> case rebase-evidence st sp arg seen of
+    (first, next) -> case rebase-evidence st sp rest next of
+      (more, final) -> (CEArgument sp first more, final)
+  CEArgumentsEnd old -> (CEArgumentsEnd sp, seen)
+  CEGiven old ty name -> (CEGiven sp ty name, seen)
+  CEProperty old ty -> (CEProperty sp ty, seen)
+  CECopy old ty -> (CECopy sp ty, seen)
+  CEKernel old ty -> (CEKernel sp ty, seen)
+  CEBoxed old ty -> (CEBoxed sp ty, seen)
+  CENonempty old ty -> (CENonempty sp ty, seen)
+  CEShare old ty -> (CEShare sp ty, seen)
+  CENeeded old ty scope -> (CENeeded sp ty scope, seen)
+
+replay-answer: Store -> Span -> Bool -> UType -> Option (UType, CoreEvidence) -> Option (CoreEvidence, Store)
+replay-answer st sp ground norm cached = case cached of
+  None -> None
+  Some (request, template) ->
+    let pairs = if ground then [] else slot-pairs (normalized-free-metas st request) (normalized-free-metas st norm)
+        rename = transform-type ReplaceMeta pairs
+    in if not (same-shape (rename request) norm) then None else
+       let answer = if ground then template else map-evidence rename template
+           trial = if ground then st else unify sp norm (evidence-type answer) st
+       in if not (clean trial) then None else case rebase-evidence trial sp answer empty of
+         (rebuilt, _) -> Some (rebuilt, trial)
+
+-- Candidate order is lexical, nearest first. A failed trial leaves the
+-- caller's substitution untouched. Only symbols present in the current
+-- definition's scope can be used, and their actual types come from that
+-- scope rather than from a copied annotation on a request.
+#[diverges]
+choose-given: Resolution -> list/List CoreGiven -> DictTable -> Span -> UType -> list/List CoreGiven -> Store -> DictStep
+choose-given context allowed table sp wanted candidates st = case candidates of
+  [] -> if st.law-scope then
+    (case free-metas st wanted of
+      [] -> DictOk (CENeeded sp (normalize st wanted) allowed) table st
+      other -> fail-step sp wanted "a law's dictionary arguments must be determined by its binders" table st)
+    else let norm = normalize st wanted in
+      if capability-type ((context.instances).capabilities) norm then
+        let hint = if is-io-capability norm then "supply one lexically with `with (io = ...) in` or `f @{io = ...}`, or take it in a `using` clause"
+                   else "supply one lexically with `with (cap = ...) in` or `f @{cap = ...}`, or take it in a `using` clause" in
+        fail-step sp wanted (concat-all ["no ", diagnostic-dictionary norm, " capability in scope; ", hint]) table st
+      else
+        let (goal-key, is-ground) = canon-goal-key st norm in
+        case find-active-cycle goal-key norm (context.active) of
+          Some chain ->
+            let msg = concat "recursive instance cycle in dictionary resolution: " chain in
+            DictErr (CENeeded sp norm allowed) table (add-error sp msg st) msg (Some goal-key)
+          None ->
+            let tkey = dict-table-key table goal-key
+                eligible = is-ground || (case (allowed, st.numbers) of
+                  ([], []) -> nominal-request norm
+                  other -> False)
+                cached = if eligible then hash-map/lookup tkey (table.dt-solved) else None
+            in case replay-answer st sp is-ground norm cached of
+              Some (answer, trial) -> DictOk answer table trial
+              None ->
+                let cached-err = if is-ground then hash-map/lookup tkey (table.dt-failed) else None in
+                case cached-err of
+                  Some (request, msg) | same-shape request norm -> DictErr (CENeeded sp norm allowed) table (add-error sp msg st) msg None
+                  other ->
+                    let next-ctx = push-active-goal goal-key norm context in
+                    case choose-given-uncached next-ctx allowed table sp norm st of
+                      DictOk ev next-table done ->
+                        let portable = is-ground || metas-in (free-metas done (evidence-type ev)) (normalized-free-metas st norm) in
+                        if eligible && portable && clean done then
+                          let template = if is-ground then ev else map-evidence (normalize done) ev
+                              solved = hash-map/insert tkey (norm, template) (next-table.dt-solved) in
+                          DictOk ev (DictTable { ..next-table, dt-solved = solved }) done
+                        else DictOk ev next-table done
+                      DictErr ev next-table done msg cycle-root ->
+                        let resolved-root = case cycle-root of
+                              Some r -> if eq-u64 r goal-key then None else Some r
+                              None -> None
+                            updated = case resolved-root of
+                              None | is-ground && msg /= "dictionary instance resolution cycle or search depth exceeded" ->
+                                DictTable { ..next-table, dt-failed = hash-map/insert tkey (norm, msg) (next-table.dt-failed) }
+                              other -> next-table
+                        in DictErr ev updated done msg resolved-root
+  candidate : rest -> case find-given (candidate.symbol) allowed of
+    None -> fail-step sp wanted "dictionary evidence refers to an out-of-scope binder" table st
+    Some given ->
+      if not (valid-goal (context.classes) (normalize st (given.ty))) then fail-step sp wanted "dictionary binder has no checked signature type" table st
+      else let trial = unify sp wanted (given.ty) st in
+        if clean trial then DictOk (CEGiven sp (normalize trial wanted) (given.symbol)) table trial
+        else choose-given context allowed table sp wanted rest st
+
+#[diverges]
+choose-given-uncached: Resolution -> list/List CoreGiven -> DictTable -> Span -> UType -> Store -> DictStep
+choose-given-uncached context allowed table sp norm st = case norm of
+  UApp (UCon name (KFun KType KType)) carrier | (name == "Copy") ->
+    (case carrier of
+      UMeta id KType -> let defaulted = default-numbers-for carrier st in
+        checked-copy-marker sp (normalize defaulted carrier) table defaulted
+      other -> checked-copy-marker sp carrier table st)
+  UApp (UCon name (KFun KType KType)) carrier | (name == "Kernel") ->
+    (case carrier of
+      UMeta id KType -> let defaulted = default-numbers-for carrier st in
+        checked-kernel-marker sp (normalize defaulted carrier) table defaulted
+      other -> checked-kernel-marker sp carrier table st)
+  UApp (UCon name (KFun KType KType)) carrier | (name == "Boxed") ->
+    (case carrier of
+      UMeta id KType -> let defaulted = default-numbers-for carrier st in
+        checked-boxed-marker sp (normalize defaulted carrier) table defaulted
+      other -> checked-boxed-marker sp carrier table st)
+  UApp (UCon name (KFun KType KType)) carrier | (name == "Nonempty") ->
+    (case carrier of
+      UMeta id KType -> let defaulted = default-numbers-for carrier st in
+        checked-nonempty-marker sp (normalize defaulted carrier) table defaulted
+      other -> checked-nonempty-marker sp carrier table st)
+  UApp (UCon name (KFun KType KType)) carrier | (name == "Share") ->
+    (case carrier of
+      UMeta id KType -> let defaulted = default-numbers-for carrier st in
+        checked-share-marker sp (normalize defaulted carrier) table defaulted
+      other -> checked-share-marker sp carrier table st)
+  UApp (UCon name (KFun KRow KType)) row | (name == "Direct" || name == "Concurrent" || name == "ParSafe") ->
+    case row of
+      UMeta id KRow ->
+        let defaulted = unify sp norm (UApp (UCon name (KFun KRow KType)) (URow UEnd)) st in
+        checked-row-property allowed sp name (URow UEnd) (normalize defaulted norm) table defaulted
+      other -> checked-row-property allowed sp name row norm table st
+  UApp (UCon "Runtime" (KFun KRegion KType)) reg ->
+    DictOk (CEProperty sp norm) table st
+  other -> choose-instance context allowed table sp norm st
+
+checked-copy-marker: Span -> UType -> DictTable -> Store -> DictStep
+checked-copy-marker sp carrier table st = if copy-marker-carrier carrier then DictOk (CECopy sp carrier) table st
+  else fail-step sp (UApp (UCon "Copy" (KFun KType KType)) carrier)
+    (concat "no Copy evidence for " (type-text carrier)) table st
+checked-kernel-marker: Span -> UType -> DictTable -> Store -> DictStep
+checked-kernel-marker sp carrier table st = if kernel-marker-carrier carrier then DictOk (CEKernel sp carrier) table st
+  else fail-step sp (UApp (UCon "Kernel" (KFun KType KType)) carrier)
+    (concat "no Kernel evidence for " (type-text carrier)) table st
+checked-boxed-marker: Span -> UType -> DictTable -> Store -> DictStep
+checked-boxed-marker sp carrier table st = if boxed-marker-carrier carrier then DictOk (CEBoxed sp carrier) table st
+  else fail-step sp (UApp (UCon "Boxed" (KFun KType KType)) carrier)
+    (concat-all ["no Boxed evidence for ", type-text carrier, " (wrap in Box)"]) table st
+checked-nonempty-marker: Span -> UType -> DictTable -> Store -> DictStep
+checked-nonempty-marker sp carrier table st = if nonempty-marker-carrier carrier then DictOk (CENonempty sp carrier) table st
+  else fail-step sp (UApp (UCon "Nonempty" (KFun KType KType)) carrier)
+    (concat "no Nonempty evidence for " (type-text carrier)) table st
+checked-share-marker: Span -> UType -> DictTable -> Store -> DictStep
+checked-share-marker sp carrier table st = if share-marker-carrier carrier then DictOk (CEShare sp carrier) table st
+  else fail-step sp (UApp (UCon "Share" (KFun KType KType)) carrier)
+    (concat "no Share evidence for " (type-text carrier)) table st
+
+row-class-implies: String -> String -> Bool
+row-class-implies have want =
+  if want == "Direct" then have == "Direct" || have == "Concurrent" || have == "ParSafe"
+  else if want == "Concurrent" then have == "Concurrent" || have == "ParSafe"
+  else have == "ParSafe"
+
+same-row-target: UType -> UType -> Bool
+same-row-target a b = case (a, b) of
+  (URigid id1 _ _ KRow, URigid id2 _ _ KRow) -> id1 == id2
+  (UBound id1 _ KRow, UBound id2 _ KRow) -> id1 == id2
+  (URow UEnd, URow UEnd) -> True
+  other -> False
+
+given-proves-row-property: list/List CoreGiven -> String -> UType -> Bool
+given-proves-row-property allowed want row = case allowed of
+  [] -> False
+  given : rest -> case given.ty of
+    UApp (UCon have (KFun KRow KType)) grow ->
+      if row-class-implies have want && same-row-target grow row then True
+      else given-proves-row-property rest want row
+    other -> given-proves-row-property rest want row
+
+last-dot-part: list/List Char -> list/List Char -> String
+last-dot-part cs acc = case cs of
+  [] -> pack (reverse-chars acc [])
+  c : rest -> if c == '.' then last-dot-part rest [] else last-dot-part rest (c : acc)
+
+reverse-chars: list/List Char -> list/List Char -> list/List Char
+reverse-chars cs acc = case cs of
+  [] -> acc
+  c : rest -> reverse-chars rest (c : acc)
+
+row-label-head-and-arg: UType -> (String, Option UType)
+row-label-head-and-arg label = case label of
+  UCon name _ -> (name, None)
+  UApp (UCon name _) arg -> (name, Some arg)
+  UApp f _ -> row-label-head-and-arg f
+  other -> ("", None)
+
+check-row-label: String -> UType -> Option String
+check-row-label cls label =
+  let (head, arg-opt) = row-label-head-and-arg label in
+  let short = last-dot-part (unpack (diagnostic-member-name head)) [] in
+  if cls == "ParSafe" then
+    let ok = elem short ["Ask", "Read", "Reader"] in
+    if not ok then Some (concat-all ["effect `", head, "` is not `ParSafe`: order-dependent effects are forbidden in pure parallel combinators"])
+    else case arg-opt of
+      Some arg -> if kind-equal (type-kind arg) KType && not (share-marker-carrier arg) then Some (concat-all ["effect `", head, "` carries non-`Share` payload and is not `ParSafe`"]) else None
+      None -> None
+  else if cls == "Concurrent" then
+    if elem short ["Throw", "Fail", "Abort", "Yield", "NonDet", "Choice"] then
+      Some (concat-all ["effect `", head, "` is not `Concurrent`: aborting or multishot effects cannot cross fiber boundaries"])
+    else if elem short ["Mut", "ThreadAffine", "Global", "Foreign", "Blocking", "State", "Writer"] || string-starts-with "State" short || string-starts-with "Mut" short then
+      Some (concat-all ["effect `", head, "` is not `Concurrent`: thread-affine, unsynchronized state, or raw blocking cannot cross concurrent fibers"])
+    else case arg-opt of
+      Some arg -> if kind-equal (type-kind arg) KType && not (share-marker-carrier arg) then Some (concat-all ["effect `", head, "` carries non-`Share` payload and is not `Concurrent`"]) else None
+      None -> None
+  else if elem short ["Throw", "Fail", "Abort", "Yield", "NonDet", "Choice"] then
+    Some (concat-all ["effect `", head, "` is not `Direct`: aborting or multishot effects cannot run directly"])
+  else None
+
+#[diverges]
+check-row-labels: String -> UType -> Option String
+check-row-labels cls labels = case labels of
+  UEnd -> None
+  UArg label rest -> case check-row-label cls label of
+    Some err -> Some err
+    None -> check-row-labels cls rest
+  other -> Some (concat-all ["malformed effect row for `", cls, "`"])
+
+#[diverges]
+check-row-property-tree: list/List CoreGiven -> String -> UType -> Option String
+check-row-property-tree allowed cls row =
+  if given-proves-row-property allowed cls row then None
+  else case row of
+    URow labels -> check-row-labels cls labels
+    URowJoin a b -> (case check-row-property-tree allowed cls a of
+      Some err -> Some err
+      None -> check-row-property-tree allowed cls b)
+    URigid id name level KRow -> Some (concat-all ["effect row `", name, "` is not known to be `", cls, "`; add a `", cls, " ", name, " =>` constraint"])
+    UBound id name KRow -> Some (concat-all ["effect row `", name, "` is not known to be `", cls, "`; add a `", cls, " ", name, " =>` constraint"])
+    UMeta id KRow -> Some (concat-all ["unresolved effect row for `", cls, "`"])
+    other -> Some (concat-all ["`", cls, "` requires an effect row, got `", type-text row, "`"])
+
+checked-row-property: list/List CoreGiven -> Span -> String -> UType -> UType -> DictTable -> Store -> DictStep
+checked-row-property allowed sp cls row wanted table st = case check-row-property-tree allowed cls row of
+  None -> DictOk (CEProperty sp wanted) table st
+  Some msg -> fail-step sp wanted msg table st
+#[diverges]
+resolve-evidence: Resolution -> list/List CoreGiven -> DictTable -> CoreEvidence -> Store -> DictStep
+resolve-evidence context allowed table evidence st = case evidence of
+  CENeeded sp ty candidates -> if valid-goal (context.classes) (normalize st ty) then
+    (if context.deferred && length-nat (free-metas st ty) > 0 then DictOk evidence table st
+     else choose-given context allowed table sp ty candidates st)
+    else fail-step sp ty "dictionary request has no checked signature type" table st
+  CEGiven sp ty name -> case find-given name allowed of
+    None -> fail-step sp ty "dictionary evidence refers to an out-of-scope binder" table st
+    Some given -> if valid-goal (context.classes) (normalize st ty) && valid-goal (context.classes) (normalize st (given.ty)) then
+      let trial = unify sp ty (given.ty) st in
+      if clean trial then DictOk (CEGiven sp (normalize trial ty) name) table trial
+      else fail-step sp ty "dictionary binder does not prove the requested constraint" table st
+      else fail-step sp ty "dictionary evidence has no checked signature type" table st
+  CECopy sp carrier -> checked-copy-marker sp (normalize st carrier) table st
+  CEKernel sp carrier -> checked-kernel-marker sp (normalize st carrier) table st
+  CEBoxed sp carrier -> checked-boxed-marker sp (normalize st carrier) table st
+  CENonempty sp carrier -> checked-nonempty-marker sp (normalize st carrier) table st
+  CEShare sp carrier -> checked-share-marker sp (normalize st carrier) table st
+  CEProperty sp ty -> DictOk (CEProperty sp (normalize st ty)) table st
+  CEInstance sp ty name actuals args -> check-instance context allowed table sp ty name actuals args st
+  other -> fail-step (Span 0 0 1 1) UError "dictionary argument spine is not an evidence value" table st
+resolve-evidences: Resolution -> list/List CoreGiven -> DictTable -> list/List CoreEvidence -> Store -> (list/List CoreEvidence, DictTable, Store)
+resolve-evidences context scope table evidence st = case evidence of
+  [] -> ([], table, st)
+  first : rest -> case step-to-pair (resolve-evidence context scope table first st) of
+    (resolved, t1, checked) -> case resolve-evidences context scope t1 rest checked of
+      (more, t2, done) -> (resolved : more, t2, done)
+
+-- Only collect requests which share this lexical environment. The
+-- ordinary traversal remains authoritative for evidence and diagnostics.
+open-requests: list/List CoreEvidence -> list/List UType -> list/List UType
+open-requests evs acc = case evs of
+  [] -> acc
+  CENeeded _ ty [] : rest -> open-requests rest (ty : acc)
+  _ : rest -> open-requests rest acc
+
+#[diverges]
+term-requests: list/List CoreTerm -> list/List UType -> list/List UType
+term-requests terms acc = case terms of
+  [] -> acc
+  t : rest -> case t of
+    CWith _ _ _ _ _ -> term-requests rest acc
+    CQualIntro _ _ _ _ -> term-requests rest acc
+    CQualifiedUse _ _ _ _ _ evs -> term-requests rest (open-requests evs acc)
+    CMethod _ _ _ _ _ _ evs -> term-requests rest (open-requests evs acc)
+    CQualElim _ _ body evs -> term-requests (body : rest) (open-requests evs acc)
+    other -> term-requests rest (term-requests (term-children t) acc)
+
+resolve-binding: Resolution -> list/List CoreGiven -> DictTable -> Span -> CoreTerm -> Store -> (CoreTerm, DictTable, Store)
+resolve-binding context scope table sp body st =
+  let normal = resolve-term context scope table body st in
+  case normal of
+    (_, _, checked) | clean checked -> normal
+    other -> case scope of
+      [] -> case term-requests [body] [] of
+        a : b : more -> case improve context sp st (a : b : more) of
+          Some trial -> resolve-term context scope table body trial
+          None -> normal
+        _ -> normal
+      _ -> normal
+
+resolve-dictionary-term-in: Resolution -> list/List CoreGiven -> CoreTerm -> Store -> (CoreTerm, Store)
+resolve-dictionary-term-in context scope term st =
+  if not (clean st) then (term, st)
+  else case resolve-binding context scope (empty-dict-table st scope) (Span 0 0 1 1) term st of
+    (out, _, done) -> (out, done)
+resolve-recursive-functions: Resolution -> list/List CoreGiven -> DictTable -> CoreTerm -> Store -> (CoreTerm, DictTable, Store)
+resolve-recursive-functions context scope table members st = case members of
+  CRecursiveBindingsEnd -> (CRecursiveBindingsEnd, table, st)
+  CRecursiveBinding id name value rest -> case resolve-term context scope table value st of
+    (checked, t1, ready) -> case resolve-recursive-functions context scope t1 rest ready of
+      (more, t2, done) -> (CRecursiveBinding id name checked more, t2, done)
+  other -> (members, table, st)
+resolve-term: Resolution -> list/List CoreGiven -> DictTable -> CoreTerm -> Store -> (CoreTerm, DictTable, Store)
+resolve-term context scope table term st = case term of
+  CHandler sp ty returned operations -> case resolve-term context scope table returned st of
+    (out, t1, next) -> case resolve-term context scope t1 operations next of (more, t2, done) -> (CHandler sp ty out more, t2, done)
+  CHandle sp ty label residual body handled-by -> case resolve-term context scope table body st of
+    (out, t1, next) -> case resolve-term context scope t1 handled-by next of (more, t2, done) -> (CHandle sp ty label residual out more, t2, done)
+  CHandlerOperation sp slot openings row closure rest -> case resolve-term context scope table closure st of
+    (out, t1, next) -> case resolve-term context scope t1 rest next of (more, t2, done) -> (CHandlerOperation sp slot openings row out more, t2, done)
+  CDecision sp ty predicate condition -> case resolve-term context scope table condition st of (out, t1, done) -> (CDecision sp ty predicate out, t1, done)
+  CErasedApply sp ty row fun witness -> case resolve-term context scope table fun st of (out, t1, done) -> (CErasedApply sp ty row out witness, t1, done)
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> case resolve-evidences context scope table evidence st of
+    (resolved, t1, checked) -> (CQualifiedUse sp ty (GlobalSymbol name) role actuals resolved, t1, checked)
+  CMethod sp ty name owner slot actuals evidence -> case evidence of
+    [] -> (CError sp, table, add-error sp "method projection has no class dictionary" st)
+    first : rest -> case class-root (normalize st (evidence-type first)) of
+      Some (class, kind) -> if class == owner then
+        (case resolve-evidences context scope table evidence st of
+          (resolved, t1, checked) -> (CMethod sp ty name owner slot actuals resolved, t1, checked))
+        else (CError sp, table, add-error sp "method dictionary belongs to a different signature" st)
+      None -> (CError sp, table, add-error sp "method dictionary has no signature identity" st)
+  CApply sp ty fun arg -> case resolve-term context scope table fun st of
+    (f, t1, sf) -> case resolve-term context scope t1 arg sf of (x, t2, sx) -> (CApply sp ty f x, t2, sx)
+  CApplyEff sp ty row fun arg -> case resolve-term context scope table fun st of
+    (f, t1, sf) -> case resolve-term context scope t1 arg sf of (x, t2, sx) -> (CApplyEff sp ty row f x, t2, sx)
+  CSpawn sp ty token body -> (case resolve-term context scope table token st of (found, t1, ready) -> case resolve-term context scope t1 body ready of (out, t2, done) -> (CSpawn sp ty found out, t2, done))
+  CJoin sp ty token handles -> (case resolve-term context scope table token st of (found, t1, ready) -> case resolve-term context scope t1 handles ready of (out, t2, done) -> (CJoin sp ty found out, t2, done))
+  CMemoScope sp ty region body -> (case resolve-term context scope table body st of
+    (checked, t1, done) -> (CMemoScope sp ty region checked, t1, done))
+  CScope sp ty region evidence callback -> (case evidence of
+    CEArgumentsEnd _ -> (case resolve-term context scope table callback st of
+      (body, t1, done) -> (CScope sp ty region evidence body, t1, done))
+    other -> (case step-to-pair (resolve-evidence context scope table evidence st) of
+      (supplied, t1, ready) -> case resolve-term context scope t1 callback ready of
+        (body, t2, done) -> (CScope sp ty region supplied body, t2, done)))
+  CWith sp ty given value body ->
+    if string/length (given.symbol) == 0 || (case find-given (given.symbol) scope of Some old -> True; None -> False) then
+      (CError sp, table, add-error sp "capability scope has an empty or duplicate binder symbol" st)
+    else if not (valid-goal (context.classes) (normalize st (given.ty))) then
+      (CError sp, table, add-error sp "dictionary scope needs a checked signature value" st)
+    else let supplied = unify sp (given.ty) (core-type value) st in
+      case resolve-term context scope table value supplied of
+        (out, t1, checked) -> if clean supplied && not (clean checked) && (case free-metas supplied (given.ty) of [] -> False; first : rest -> True) then
+          -- A polymorphic factory may need the carrier of a method used
+          -- inside the scope. Retry its prerequisites in the outer scope
+          -- after those method uses constrain the binder.
+          let inner-table = empty-dict-table supplied (given : scope) in
+          (case resolve-term context (given : scope) inner-table body supplied of
+            (result, t2, constrained) ->
+              let outer-table = empty-dict-table constrained scope in
+              case resolve-term context scope outer-table value constrained of
+                (factory, t3, done) -> (CWith sp ty given factory result, t3, unify sp ty (core-type result) done))
+          else
+            let inner-table = empty-dict-table checked (given : scope) in
+            (case resolve-term context (given : scope) inner-table body checked of
+              (result, t2, done) ->
+                let outer-table = t1 in
+                (CWith sp ty given out result, outer-table, unify sp ty (core-type result) done))
+  CLambda sp ty pattern body -> case resolve-term context scope table body st of (out, t1, checked) -> (CLambda sp ty pattern out, t1, checked)
+  CLet sp ty id name scheme rhs body -> case resolve-term context scope table rhs st of
+    (value, t1, sr) -> case resolve-term context scope t1 body sr of (out, t2, done) -> (CLet sp ty id name scheme value out, t2, done)
+  CRecursiveFunctions sp ty members body -> case resolve-recursive-functions context scope table members st of
+    (values, t1, checked) -> case resolve-term context scope t1 body checked of
+      (result, t2, done) -> (CRecursiveFunctions sp ty values result, t2, done)
+  CRecursiveValues sp ty region members body -> case resolve-recursive-functions context scope table members st of
+    (values, t1, checked) -> case resolve-term context scope t1 body checked of
+      (result, t2, done) -> (CRecursiveValues sp ty region values result, t2, done)
+  CIf sp ty condition yes no -> case resolve-term context scope table condition st of
+    (c, t1, sc) -> case resolve-term context scope t1 yes sc of
+      (a, t2, sa) -> case resolve-term context scope t2 no sa of (b, t3, sb) -> (CIf sp ty c a b, t3, sb)
+  CCase sp ty value alternatives -> case resolve-term context scope table value st of
+    (out, t1, checked) -> case resolve-term context scope t1 alternatives checked of (alts, t2, done) -> (CCase sp ty out alts, t2, done)
+  CTuple sp ty fields -> case resolve-term context scope table fields st of (out, t1, checked) -> (CTuple sp ty out, t1, checked)
+  CPolyIntro sp ty ids body -> case resolve-term context scope table body st of (out, t1, checked) -> (CPolyIntro sp ty ids out, t1, checked)
+  CPolyElim sp ty value args -> case resolve-term context scope table value st of (out, t1, checked) -> (CPolyElim sp ty out args, t1, checked)
+  CQualIntro sp ty givens body ->
+    let inner-table = empty-dict-table st (givens <> scope) in
+    case resolve-term context (givens <> scope) inner-table body st of
+      (out, t1, checked) -> (CQualIntro sp ty givens out, table, checked)
+  CQualElim sp ty value evidence -> case resolve-term context scope table value st of
+    (out, t1, checked) -> case resolve-evidences context scope t1 evidence checked of
+      (resolved, t2, done) -> (CQualElim sp ty out resolved, t2, done)
+  CPrimitive sp ty name args -> case resolve-term context scope table args st of (out, t1, checked) -> (CPrimitive sp ty name out, t1, checked)
+  CProved sp ty evidence body -> case resolve-term context scope table body st of (out, t1, checked) -> (CProved sp ty evidence out, t1, checked)
+  CRefine sp ty evidence body -> case resolve-term context scope table body st of (out, t1, checked) -> (CRefine sp ty evidence out, t1, checked)
+  CRefineProof sp ty witness body -> case resolve-term context scope table body st of (out, t1, checked) -> (CRefineProof sp ty witness out, t1, checked)
+  CForget sp ty body -> case resolve-term context scope table body st of (out, t1, checked) -> (CForget sp ty out, t1, checked)
+  CCast sp ty body -> case resolve-term context scope table body st of (out, t1, checked) -> (CCast sp ty out, t1, checked)
+  CRequire sp ty body -> case resolve-term context scope table body st of (out, t1, checked) -> (CRequire sp ty out, t1, checked)
+  CDischarge sp ty evidence dictionary-free body ->
+    if dictionary-free && context.deferred then (term, table, st)
+    else case resolve-term context scope table body st of (out, t1, checked) -> (CDischarge sp ty evidence False out, t1, checked)
+  CGuard sp ty guard rhs -> case resolve-term context scope table guard st of
+    (condition, t1, sg) -> case resolve-term context scope t1 rhs sg of (out, t2, sr) -> (CGuard sp ty condition out, t2, sr)
+  CArgument sp arg rest -> case resolve-term context scope table arg st of
+    (out, t1, checked) -> case resolve-term context scope t1 rest checked of (more, t2, done) -> (CArgument sp out more, t2, done)
+  CAlternative sp pattern rhs rest -> case resolve-term context scope table rhs st of
+    (out, t1, checked) -> case resolve-term context scope t1 rest checked of (more, t2, done) -> (CAlternative sp pattern out more, t2, done)
+  other -> (term, table, st)
+
+is-io-capability: UType -> Bool
+is-io-capability ty = case ty of UApp (UCon name kind) region -> name == "b.Io" && kind-equal (type-kind region) KRegion; other -> False
+capability-type: list/List String -> UType -> Bool
+capability-type caps ty = is-io-capability ty || (case class-root ty of Some (name, kind) -> elem name caps; None -> False)
+
+check-givens: Resolution -> list/List Requirement -> list/List CoreGiven -> list/List String -> Store -> Store
+check-givens context requirements givens seen st = case (requirements, givens) of
+  ([], []) -> st
+  (requirement : rest, (CoreGiven sp name ty) : more) ->
+    if string/length name == 0 || elem name seen then add-error sp "dictionary definition has duplicate binder symbols" st
+    else if not (valid-goal (context.classes) (normalize st ty)) || not (valid-goal (context.classes) (normalize st (requirement.ty))) then add-error sp "dictionary definition has an invalid signature constraint" st
+    else check-givens context rest more (name : seen) (unify sp ty (requirement.ty) st)
+  other -> add-error (Span 0 0 1 1) "dictionary definition does not bind its declared constraints" st
+resolve-clauses: Resolution -> list/List CoreGiven -> DictTable -> list/List CoreClause -> Store -> (list/List CoreClause, DictTable, Store)
+resolve-clauses context scope table clauses st = case clauses of
+  [] -> ([], table, st)
+  (CoreClause sp patterns body) : rest -> if not (clean st) then (clauses, table, st) else
+    case resolve-binding context scope table sp body st of
+      (out, next, checked) -> case resolve-clauses context scope next rest checked of
+        (more, final, done) -> ((CoreClause sp patterns out) : more, final, done)
+resolve-dictionary-definition-in: Resolution -> DictTable -> CoreDefinition -> Store -> (CoreDefinition, DictTable, Store)
+resolve-dictionary-definition-in context table definition st = case definition of
+  CoreDefinition sp name scheme openings givens private clauses ->
+    let requirements = map-requirements (substitute-bound openings) (scheme-requirements scheme)
+        checked = check-givens context requirements givens [] st
+    in case resolve-clauses context givens table clauses checked of
+      (out, next, done) -> (CoreDefinition sp name scheme openings givens private out, next, done)
+
+find-instance: String -> list/List (String, Scheme) -> Option Scheme
+find-instance name instances = case instances of [] -> None; (symbol, sc) : rest -> if name == symbol then Some sc else find-instance name rest
+instance-types: list/List (Nat, UType) -> Store -> list/List UType
+instance-types pairs st = map (\(id, ty) -> normalize st ty) pairs
+#[diverges]
+instance-arguments: Resolution -> list/List CoreGiven -> DictTable -> Span -> list/List Requirement -> Store -> DictStep
+instance-arguments context allowed table sp requirements st = case requirements of
+  [] -> DictOk (CEArgumentsEnd sp) table st
+  requirement : rest -> case resolve-evidence context allowed table (CENeeded sp (requirement.ty) allowed) st of
+    DictOk first t1 sf -> case instance-arguments context allowed t1 sp rest sf of
+      DictOk more t2 done -> DictOk (CEArgument sp first more) t2 done
+      DictErr _ t2 done msg root -> DictErr first t2 done msg root
+    DictErr first t1 sf msg root ->
+      let before = normalize st (requirement.ty)
+          failure = DictErr first t1 sf msg root in
+      case (rest, normalized-free-metas st before) of
+        (_ : _, _ : _) -> resume-premises context allowed sp table st rest [WaitingFor before failure] False
+        other -> failure
+
+-- A suspended consumer retains the source slot and the diagnostic from
+-- its own trial. Never commit a failed store or a partially solved spine.
+data Premise
+  | WaitingFor: UType -> DictStep -> Premise
+  | Supplied: CoreEvidence -> Premise
+
+#[diverges]
+resume-premises: Resolution -> list/List CoreGiven -> Span -> DictTable -> Store -> list/List Requirement -> list/List Premise -> Bool -> DictStep
+resume-premises context scope sp table st fresh backwards progress = case fresh of
+  req : rest ->
+    let goal = normalize st (req.ty) in
+    case resolve-evidence context scope table (CENeeded sp goal scope) st of
+      DictOk ev next done -> resume-premises context scope sp next done rest (Supplied ev : backwards) True
+      failed -> resume-premises context scope sp table st rest (WaitingFor goal failed : backwards) progress
+  [] -> if progress then wake-premises context scope sp table st (reverse backwards) [] False
+        else let slots = reverse backwards in
+          case scope of
+            [] -> case improve context sp st (waiting-types slots) of
+              Some trial -> wake-premises context scope sp table trial slots [] False
+              None -> finish-premises sp slots table st
+            _ -> finish-premises sp slots table st
+
+waiting-types: list/List Premise -> list/List UType
+waiting-types slots = case slots of
+  [] -> []
+  WaitingFor ty _ : rest -> ty : waiting-types rest
+  _ : rest -> waiting-types rest
+
+#[diverges]
+wake-premises: Resolution -> list/List CoreGiven -> Span -> DictTable -> Store -> list/List Premise -> list/List Premise -> Bool -> DictStep
+wake-premises context scope sp table st slots backwards progress = case slots of
+  [] -> resume-premises context scope sp table st [] backwards progress
+  (Supplied ev) : rest -> wake-premises context scope sp table st rest (Supplied ev : backwards) progress
+  (WaitingFor before failure) : rest ->
+    let goal = normalize st before in
+    if same-shape goal before then wake-premises context scope sp table st rest (WaitingFor before failure : backwards) progress
+    else case resolve-evidence context scope table (CENeeded sp goal scope) st of
+      DictOk ev next done -> wake-premises context scope sp next done rest (Supplied ev : backwards) True
+      failed -> wake-premises context scope sp table st rest (WaitingFor goal failed : backwards) progress
+
+finish-premises: Span -> list/List Premise -> DictTable -> Store -> DictStep
+finish-premises sp slots table st = case slots of
+  [] -> DictOk (CEArgumentsEnd sp) table st
+  (WaitingFor _ failure) : rest -> failure
+  (Supplied ev) : rest -> case finish-premises sp rest table st of
+    DictOk args next done -> DictOk (CEArgument sp ev args) next done
+    failed -> failed
+
+law-context-resolves: list/List (String, Kind) -> list/List (String, Scheme) -> Span -> list/List Requirement -> Store -> Bool
+law-context-resolves kinds instances sp requirements st =
+  case instance-arguments (Resolution kinds (factory-inventory instances) False 64 []) [] (empty-dict-table st []) sp requirements st of
+    DictOk _ _ checked -> clean checked
+    DictErr _ _ _ _ _ -> False
+-- A factory may retain a type variable already present in the wanted
+-- head. It cannot introduce an unaccounted existential type argument.
+metas-in: list/List Nat -> list/List Nat -> Bool
+metas-in first second = all (\id -> elem id second) first
+instance-parameters-scoped: list/List UType -> UType -> Store -> Bool
+instance-parameters-scoped parameters wanted st = case parameters of
+  [] -> True
+  ty : rest -> valid-type (normalize st ty) && metas-in (free-metas st ty) (free-metas st wanted) && instance-parameters-scoped rest wanted st
+-- A winning factory can leave one of its own type parameters at an
+-- undetermined literal. Default that parameter before solving its context.
+-- A literal passed only to an unconstrained function still needs a type.
+default-instance-literals: list/List UType -> Store -> Store
+default-instance-literals parameters st = case parameters of
+  [] -> st
+  ty : rest -> (case normalize st ty of
+    UMeta id KType -> default-instance-literals rest (default-numbers-for ty st)
+    other -> default-instance-literals rest st)
+-- Every candidate is tried from the same immutable caller store. Only
+-- one successful factory can commit its substitution; unresolved factory
+-- parameters must already occur in the wanted head.
+#[diverges]
+instance-matches: Resolution -> list/List CoreGiven -> Span -> UType -> list/List (String, Scheme) -> Store -> list/List (CoreEvidence, Store)
+instance-matches context allowed sp wanted instances st = case instances of
+  [] -> []
+  (name, sc) : rest ->
+    let more = instance-matches context allowed sp wanted rest st in
+    case open-qualified False sc st of
+      (head, requirements, pairs, opened) -> let trial = unify sp wanted head opened in
+        if not (clean trial && valid-goal (context.classes) (normalize trial head) && instance-parameters-scoped (instance-types pairs trial) wanted trial) then more
+        else let resolved = default-instance-literals (instance-types pairs trial) trial in
+          case instance-arguments (descend-resolution context) allowed (empty-dict-table resolved allowed) sp (map-requirements (normalize resolved) requirements) resolved of
+            DictOk args _ done -> if clean done then (CEInstance sp (normalize done wanted) name (instance-types pairs done) args, done) : more else more
+            DictErr _ _ _ _ _ -> more
+resolve-name-p: String -> Bool
+resolve-name-p name = case string-index-of "__resolve_" name of
+  Some _ -> True
+  None -> False
+
+resolve-rank-of-name: String -> Nat
+resolve-rank-of-name name = case string-split-on "__resolve_" name of
+  _ : suffix : _ -> resolve-rank-digits (unpack suffix) 0
+  _ -> 0
+
+resolve-rank-digits: list/List Char -> Nat -> Nat
+resolve-rank-digits chars rank = case chars of
+  [] -> rank
+  c : rest -> case digit-value c of
+    Some digit -> resolve-rank-digits rest (rank * 10 + digit)
+    None -> rank
+
+selected-ladder: String -> Bool
+selected-ladder name = case string-index-of "__selected__resolve_" name of Some _ -> True; None -> False
+
+ladder-enabled: list/List CoreGiven -> Span -> Store -> String -> Scheme -> Bool
+ladder-enabled allowed sp st name sc =
+  if not (selected-ladder name) then True
+  else case scheme-requirements sc of
+    marker : _ -> any (\given -> clean (unify sp marker.ty (given: CoreGiven).ty st)) allowed
+    [] -> False
+
+earlier-clause: String -> String -> Bool
+earlier-clause name current =
+  if selected-ladder name == selected-ladder current then resolve-rank-of-name name < resolve-rank-of-name current
+  else selected-ladder name
+
+first-resolve-head: list/List (String, Scheme) -> list/List (String, Scheme)
+first-resolve-head heads = case heads of
+  [] -> []
+  (name, sc) : rest ->
+    [foldl (\best entry -> case (best, entry) of
+      ((current, _), (other, _)) -> if earlier-clause other current then entry else best) (name, sc) rest]
+
+resolve-split-heads: list/List (String, Scheme) -> (list/List (String, Scheme), list/List (String, Scheme))
+resolve-split-heads heads =
+  (filter (\(name, sc) -> not (resolve-name-p name)) heads,
+   filter (\(name, sc) -> resolve-name-p name) heads)
+
+resolve-type-ground: UType -> Bool
+resolve-type-ground ty = case ty of
+  UCon _ _ -> True
+  UApp f a -> resolve-type-ground f && resolve-type-ground a
+  UMeta _ _ -> False
+  UBound _ _ _ -> False
+  URigid _ _ _ _ -> False
+  other -> False
+
+#[diverges]
+resolve-requirements-ok: Resolution -> list/List CoreGiven -> Span -> list/List Requirement -> Store -> Bool
+resolve-requirements-ok context allowed sp requirements st =
+  context.fuel > 0 && all (\req -> resolve-requirement-ok context allowed sp req st) requirements
+
+head-possible: UType -> Store -> Scheme -> Bool
+head-possible wanted st sc = case open-qualified False sc st of
+  (head, _, _, opened) -> not (types-apart opened.type-families head wanted)
+
+#[diverges]
+resolve-requirement-ok: Resolution -> list/List CoreGiven -> Span -> Requirement -> Store -> Bool
+resolve-requirement-ok context allowed sp req st =
+  let ty = normalize st req.ty in
+  case class-root ty of
+    Some (owner, _) ->
+      if any (\given -> clean (unify sp ty (given: CoreGiven).ty st)) allowed then True
+      else let candidates = class-candidates owner (context.instances) in
+        if not (resolve-type-ground ty) then any (\(_, sc) -> head-possible ty st sc) candidates
+        else case matching-heads (descend-resolution context) allowed sp ty candidates st of [] -> False; _ -> True
+    None -> True
+
+-- Only factories for the requested nominal signature can unify with it.
+-- Keep non-constructor heads for the full checker to resolve.
+class-candidates: String -> InstanceInventory -> list/List (String, Scheme)
+class-candidates owner inventory = case inventory.by-class of
+  Some buckets -> case hash-map/lookup owner buckets of
+    Some rows -> rows
+    None -> []
+  None -> filter-candidates owner (inventory.candidates)
+
+filter-candidates: String -> list/List (String, Scheme) -> list/List (String, Scheme)
+filter-candidates owner instances = case instances of
+  [] -> []
+  (symbol, sc) : rest -> let more = filter-candidates owner rest in
+    case class-root (scheme-body sc) of
+      Some (name, kind) | name /= owner -> more
+      other -> (symbol, sc) : more
+#[diverges]
+matching-heads: Resolution -> list/List CoreGiven -> Span -> UType -> list/List (String, Scheme) -> Store -> list/List (String, Scheme)
+matching-heads context allowed sp wanted instances st = case instances of
+  [] -> []
+  (name, sc) : rest -> let more = matching-heads context allowed sp wanted rest st in
+    case open-qualified False sc st of
+      (head, requirements, pairs, opened) -> let trial = unify sp wanted head opened in
+        if clean trial && valid-goal (context.classes) (normalize trial head)
+          && instance-parameters-scoped (instance-types pairs trial) wanted trial
+          && (if resolve-name-p name then ladder-enabled allowed sp trial name sc && resolve-requirements-ok context allowed sp requirements trial else valid-instance-context (context.classes) requirements trial)
+        then (name, sc) : more else more
+valid-instance-context: list/List (String, Kind) -> list/List Requirement -> Store -> Bool
+valid-instance-context classes requirements st = case requirements of
+  [] -> True
+  first : rest -> valid-goal classes (normalize st (first.ty)) && valid-instance-context classes rest st
+global-data-frommap-frommap: String
+global-data-frommap-frommap = interface-global "data/from-map.FromMap"
+global-data-map-type: UType
+global-data-map-type = UCon (interface-global "data/map.Map") (KFun KType (KFun KType KType))
+-- `settled` is false while a caller may still fix the container.
+collection-default: Bool -> UType -> Store -> Store
+collection-default settled wanted st = case normalize st wanted of
+  UApp (UApp (UApp (UCon name kind) container) key) value | (name == global-data-frommap-frommap) -> (case container of
+    UMeta id KType -> unify (Span 0 0 1 1) container (UApp (UApp global-data-map-type key) value) st
+    other -> st)
+  UApp (UApp (UCon name kind) container) element -> if name == global-data-fromlist-fromlist then (case container of
+    UMeta id KType -> unify (Span 0 0 1 1) container (UApp (UCon (global-data-core-list) (KFun KType KType)) element) st
+    UApp (UMeta id kind) argument | settled -> unify (Span 0 0 1 1) container (UApp (UCon (global-data-core-list) (KFun KType KType)) element) st
+    other -> st) else st
+  other -> st
+diagnostic-dictionary: UType -> String
+diagnostic-dictionary ty = case ty of
+  UApp head argument -> concat-all [diagnostic-dictionary head, " ", diagnostic-dictionary-argument argument]
+  UCon name kind -> diagnostic-member-name name
+  other -> type-text ty
+diagnostic-dictionary-argument: UType -> String
+diagnostic-dictionary-argument ty = case ty of
+  UApp head argument -> concat-all ["(", diagnostic-dictionary ty, ")"]
+  other -> diagnostic-dictionary ty
+missing-dictionary: UType -> list/List UType -> UType -> String
+missing-dictionary ty args original = case ty of
+  UApp h a -> missing-dictionary h (a : args) original
+  UCon name _ | string-starts-with "View$" (diagnostic-member-name name) -> case args of
+    record : types ->
+      let labels = string-split-on "$" (string-drop 5 (diagnostic-member-name name))
+          fields = zip-with (\label field -> label <> ": " <> diagnostic-dictionary field) labels types
+      in "shape mismatch: " <> diagnostic-dictionary record <> " must expose { " <> join ", " fields <> " }"
+    [] -> "shape mismatch: missing record type"
+  _ -> concat "dictionary instance resolution failed: no instance for " (diagnostic-dictionary original)
+
+missing-instance: UType -> list/List (String, UType) -> String
+missing-instance wanted heads = case heads of
+  [] -> missing-dictionary wanted [] wanted
+  (name, head) : rest -> if scheme-equivalent (mono wanted) (mono head) then
+    concat-all ["instance `", diagnostic-member-name name, "` serves ", diagnostic-dictionary wanted,
+      " only when its method is applied directly to arguments that establish its obligations"]
+    else missing-instance wanted rest
+-- Bound growing answers before building canonical trees. The work queue
+-- alone cannot bound the size of a duplicated type argument.
+answer-budget: Nat -> UType -> Nat
+answer-budget left ty = if left == 0 then 0 else case ty of
+  UApp f x -> answer-budget (answer-budget (left - 1) f) x
+  UFun a b -> answer-budget (answer-budget (left - 1) a) b
+  UTuple fields -> answer-budget (left - 1) fields
+  UArg x xs -> answer-budget (answer-budget (left - 1) x) xs
+  UEnd -> left - 1
+  UCon _ kind -> if kind-is-ground kind then left - 1 else 0
+  UMeta _ KType -> left - 1
+  other -> 0
+
+-- Generate substitutions under immutable stores. Conditional heads,
+-- capabilities, lexical binders and defaults never become alternatives.
+answer-identity: Resolution -> Store -> UType -> Option String
+answer-identity context st goal = case class-root goal of
+  Some (owner, _) ->
+    if answer-budget 513 goal == 0 || capability-type (context.instances.capabilities) goal ||
+       conditional-owner owner (context.instances.conditional) ||
+       elem owner ["Copy", "Kernel", "Boxed", "Nonempty", "Share", "Direct", "Concurrent", "ParSafe", "Runtime",
+                   "HasField", "Is", "Compose", global-data-fromlist-fromlist, global-data-frommap-frommap] then None
+    else case alpha-canon-json [] (carrier-tree goal) of
+      (tree, _) -> Some (canonical-json tree)
+  None -> None
+
+answer-trials: Resolution -> Span -> Store -> UType -> list/List (String, Scheme) -> list/List (list/List UType, Store)
+answer-trials context sp st goal heads = case heads of
+  [] -> []
+  (_, sc) : rest -> case open-qualified False sc st of
+    (head, reqs, pairs, opened) ->
+      let trial = unify sp goal head opened
+          more = answer-trials context sp st goal rest in
+      if clean trial && valid-goal (context.classes) (normalize trial head)
+        && valid-instance-context (context.classes) reqs trial
+      then (map (\req -> req.ty) reqs, trial) : more else more
+
+expand-answers: Resolution -> Span -> Store -> UType -> Option (list/List (list/List UType, Store))
+expand-answers context sp st goal = case class-root goal of
+  None -> None
+  Some (owner, _) ->
+    let candidates = class-candidates owner (context.instances) in
+    Some (answer-trials context sp st goal candidates)
+
+improve: Resolution -> Span -> Store -> list/List UType -> Option Store
+improve context sp st goals = case (goals, st.numbers, store-active-reprs st) of
+  (_ : _, [], []) ->
+    if context.deferred || st.law-scope || not (clean st) || not (any (\ty -> length-nat (free-metas st ty) > 0) goals) then None
+    else unique-substitution sp (answer-identity context) (expand-answers context sp) st goals
+  other -> None
+
+#[diverges]
+select-instance-head: Resolution -> list/List CoreGiven -> DictTable -> Span -> UType -> list/List (String, Scheme) -> Store -> DictStep
+select-instance-head context allowed table sp wanted heads st = case heads of
+  [(name, sc)] -> case open-qualified False sc st of
+    (head, requirements, pairs, opened) ->
+      let trial = unify sp wanted head opened in
+      if clean trial && valid-goal (context.classes) (normalize trial head) && instance-parameters-scoped (instance-types pairs trial) wanted trial then
+        let resolved = default-instance-literals (instance-types pairs trial) trial in
+        case instance-arguments (descend-resolution context) allowed table sp (map-requirements (normalize resolved) requirements) resolved of
+          DictOk args next-table done ->
+            if clean done then DictOk (CEInstance sp (normalize done wanted) name (instance-types pairs done) args) next-table done
+            else DictErr (CENeeded sp (normalize done wanted) allowed) next-table done "dictionary instance resolution failed" None
+          DictErr _ next-table done msg root ->
+            DictErr (CENeeded sp (normalize done wanted) allowed) next-table done msg root
+      else fail-step sp wanted (concat "dictionary instance resolution failed: no applicable instance for " (diagnostic-dictionary (normalize st wanted))) table st
+  [] -> (case context of Resolution kinds (InstanceInventory factories guarded caps _) deferred fuel active -> fail-step sp wanted (missing-instance (normalize st wanted) guarded) table st)
+  other ->
+    let ambiguous = fail-step sp wanted "ambiguous implicit dictionary instances" table st in
+    case allowed of
+      [] -> case improve context sp st [wanted] of
+        Some trial -> select-instance-head context allowed table sp wanted (matching-heads context allowed sp wanted heads trial) trial
+        None -> ambiguous
+      _ -> ambiguous
+-- A failed unification with a rigid parameter is not proof of disjointness.
+-- Test the prefix before committing to a fallback, including direct overrides.
+blocks-fallback: list/List CoreGiven -> String -> Span -> UType -> Store -> (String, Scheme) -> Bool
+blocks-fallback allowed winner sp wanted st (name, sc) =
+  if resolve-name-p name && (not (ladder-enabled allowed sp st name sc)
+    || not (earlier-clause name winner)) then False
+  else case open-qualified False sc st of
+    (head, _, _, opened) -> not (clean (unify sp wanted head opened))
+      && not (types-apart opened.type-families head wanted)
+
+#[diverges]
+choose-instance: Resolution -> list/List CoreGiven -> DictTable -> Span -> UType -> Store -> DictStep
+choose-instance context allowed table sp wanted st =
+  -- Once the shallow fast path runs out, ordinary bounded terms can
+  -- continue. The active stack rejects repeated variants. Keep the
+  -- conservative fallback for growing terms and other evidence kinds.
+  if context.fuel == 0 && answer-budget 513 (normalize st wanted) == 0 then fail-step sp wanted "dictionary instance resolution cycle or search depth exceeded" table st
+  else let defaulted = collection-default (not context.deferred) wanted st in
+    let candidates = case class-root (normalize defaulted wanted) of
+          Some (owner, kind) -> class-candidates owner (context.instances)
+          None -> resolution-instances context in
+    let heads = matching-heads context allowed sp wanted candidates defaulted in
+    let (regular, resolved) = resolve-split-heads heads in
+    case regular of
+      first : second : rest -> let numeric = default-numbers-for wanted defaulted in
+        select-instance-head context allowed table sp wanted (matching-heads context allowed sp wanted candidates numeric) numeric
+      [] -> let winner = first-resolve-head resolved
+                goal = normalize defaulted wanted
+            in case winner of
+              [(name, _)] | not (resolve-type-ground goal) && any (blocks-fallback allowed name sp goal defaulted) candidates ->
+                fail-step sp wanted ("resolve instance prefix is not apart for " <> diagnostic-dictionary goal <> "; require the dictionary as a constraint") table defaulted
+              _ -> select-instance-head context allowed table sp wanted winner defaulted
+      only : _ -> select-instance-head context allowed table sp wanted [only] defaulted
+instance-actuals: Span -> list/List Quant -> list/List UType -> list/List (Nat, UType) -> Store -> (list/List (Nat, UType), Store)
+instance-actuals sp parameters actuals earlier st = case (parameters, actuals) of
+  ([], []) -> (earlier, st)
+  (q : rest, actual : more) -> if valid-type actual then
+    (let expected = map-kind-types (substitute-bound earlier) (q.kind) in
+     instance-actuals sp rest more ((q.id, actual) : earlier) (unify-kind sp expected (type-kind actual) st))
+    else (earlier, add-error sp "invalid instance type argument" st)
+  other -> (earlier, add-error sp "instance type argument arity mismatch" st)
+#[diverges]
+check-instance-arguments: Resolution -> list/List CoreGiven -> DictTable -> Span -> list/List Requirement -> CoreEvidence -> Store -> DictStep
+check-instance-arguments context allowed table sp requirements arguments st = case (requirements, arguments) of
+  ([], CEArgumentsEnd end) -> DictOk arguments table st
+  (requirement : rest, CEArgument at first more) -> let sorted = unify at (requirement.ty) (evidence-type first) st in
+    case resolve-evidence context allowed table first sorted of
+      DictOk checked t1 sf -> case check-instance-arguments context allowed t1 sp rest more sf of
+        DictOk others t2 done -> DictOk (CEArgument at checked others) t2 done
+        DictErr _ t2 done msg root -> DictErr arguments t2 done msg root
+      DictErr _ t1 sf msg root -> DictErr arguments t1 sf msg root
+  other -> fail-step sp UError "instance dictionary argument arity mismatch" table st
+#[diverges]
+check-instance: Resolution -> list/List CoreGiven -> DictTable -> Span -> UType -> String -> list/List UType -> CoreEvidence -> Store -> DictStep
+check-instance context allowed table sp wanted name actuals args st = case find-instance name (resolution-instances context) of
+  None -> fail-step sp wanted "instance evidence requires a checked instance environment" table st
+  Some sc -> case instance-actuals sp (scheme-params sc) actuals [] st of
+    (pairs, opened) ->
+      let head = substitute-bound pairs (scheme-body sc)
+          requirements = map-requirements (substitute-bound pairs) (scheme-requirements sc)
+          sorted = unify sp wanted head opened
+      in if not (valid-goal (context.classes) (normalize sorted wanted)) then fail-step sp wanted "instance head has no checked signature type" table sorted
+      else case check-instance-arguments (descend-resolution context) allowed table sp requirements args sorted of
+        DictOk checked t1 done -> DictOk (CEInstance sp (normalize done wanted) name actuals checked) t1 done
+        DictErr _ t1 done msg root -> DictErr (CENeeded sp (normalize done wanted) allowed) t1 done msg root
+
+same-head-class: Scheme -> Scheme -> Bool
+same-head-class left right = case (class-root (scheme-body left), class-root (scheme-body right)) of
+  (Some (a, ka), Some (b, kb)) -> a == b && kind-equal ka kb
+  other -> False
+overlapping-heads: Scheme -> Scheme -> Store -> Bool
+overlapping-heads left right st = if not (same-head-class left right) then False else case open-qualified False left st of
+  (a, ca, pa, sa) -> case open-qualified False right sa of
+    (b, cb, pb, sb) -> clean (unify (Span 0 0 1 1) a b sb)
+instance-display: String -> String
+instance-display symbol = case export-global symbol of
+  Ok name -> name
+  Err error -> symbol
+data CoherenceCandidate = {
+  position: Nat,
+  name: String,
+  scheme: Scheme,
+}
+data CoherenceRow = {
+  field0: String,
+  field1: Scheme,
+  field2: list/List CoherenceCandidate,
+  field3: list/List CoherenceCandidate,
+  field4: list/List CoherenceCandidate,
+}
+data CoherenceClass
+  | SingleClassInstance: CoherenceCandidate -> CoherenceClass
+  | CoherenceClass: list/List CoherenceCandidate -> list/List CoherenceCandidate -> HashMap String (list/List CoherenceCandidate) -> CoherenceClass
+
+coherence-bucket: String -> HashMap String (list/List CoherenceCandidate) -> list/List CoherenceCandidate
+coherence-bucket key indexed = case hash-map/lookup key indexed of
+  Some entries -> entries
+  None -> []
+
+-- Saturated nominal applications keep their constructor through
+-- substitution and normalization. The arrow constructor normalizes to
+-- a function type, and non-type kind parameters can normalize to indices.
+coherence-carrier: Scheme -> Option String
+coherence-carrier sc = case scheme-body sc of
+  UApp (UCon owner (KFun KType KType)) carrier -> nominal-carrier carrier 0
+  other -> None
+
+nominal-carrier: UType -> Nat -> Option String
+nominal-carrier ty arity = case ty of
+  UApp head argument -> nominal-carrier head (arity + 1)
+  UCon name kind | nominal-carrier-kind kind arity && not (name == "(->)") -> Some name
+  other -> None
+
+nominal-carrier-kind: Kind -> Nat -> Bool
+nominal-carrier-kind kind arity = case kind of
+  KType -> arity == 0
+  KFun KType result -> if arity == 0 then False else nominal-carrier-kind result (arity - 1)
+  other -> False
+
+-- Both buckets have the original diagnostic order and disjoint members.
+merge-coherence-candidates: list/List CoherenceCandidate -> list/List CoherenceCandidate -> list/List CoherenceCandidate
+merge-coherence-candidates definite flexible = case (definite, flexible) of
+  ([], other) -> other
+  (other, []) -> other
+  (first : rest, second : more) ->
+    if first.position > second.position then first : (merge-coherence-candidates rest flexible)
+    else second : (merge-coherence-candidates definite more)
+
+#[diverges]
+index-coherence-class: CoherenceCandidate -> Scheme -> CoherenceClass -> (list/List CoherenceCandidate, list/List CoherenceCandidate, CoherenceClass)
+index-coherence-class entry sc group = case group of
+  SingleClassInstance prior -> case prior of
+    CoherenceCandidate position name first ->
+      let all = [prior] in
+      let buckets = (case coherence-carrier first of
+        None -> CoherenceClass all all empty
+        Some carrier -> CoherenceClass all [] (hash-map/insert carrier all empty)) in
+      index-coherence-class entry sc buckets
+  CoherenceClass all flexible carriers -> case coherence-carrier sc of
+    None -> (all, [], CoherenceClass (entry : all) (entry : flexible) carriers)
+    Some carrier -> let matches = coherence-bucket carrier carriers in
+      (matches, flexible, CoherenceClass (entry : all) flexible
+        (hash-map/insert carrier (entry : matches) carriers))
+
+-- Walk backwards so a bucket contains only later rows. A duplicate
+-- symbol remains a candidate even across different carrier buckets.
+index-coherence-rows: list/List (String, Scheme) -> Nat -> HashMap String CoherenceClass -> HashMap String (list/List CoherenceCandidate) -> list/List CoherenceRow -> list/List CoherenceRow
+index-coherence-rows reversed position classes symbols indexed = case reversed of
+  [] -> indexed
+  (name, sc) : rest ->
+    let entry = CoherenceCandidate position name sc
+        duplicates = coherence-bucket name symbols
+        next-symbols = hash-map/insert name (entry : duplicates) symbols
+    in case class-root (scheme-body sc) of
+      None -> index-coherence-rows rest (position + 1) classes next-symbols ((CoherenceRow name sc [] [] duplicates) : indexed)
+      Some (owner, kind) -> case hash-map/lookup owner classes of
+        None -> index-coherence-rows rest (position + 1) (hash-map/insert owner (SingleClassInstance entry) classes)
+          next-symbols ((CoherenceRow name sc [] [] duplicates) : indexed)
+        Some prior -> case index-coherence-class entry sc prior of
+          (members, flexible, next) -> index-coherence-rows rest (position + 1) (hash-map/insert owner next classes)
+            next-symbols ((CoherenceRow name sc members flexible duplicates) : indexed)
+
+report-instance-overlap: String -> String -> Store -> Store
+report-instance-overlap name other st =
+  add-error (Span 0 0 1 1) (concat-all ["ambiguous instance: ", diagnostic-member-name name, " and ",
+    diagnostic-member-name other, " have unifiable targets (", instance-display name, " and ", instance-display other, ")"]) st
+
+check-instance-pair: String -> Scheme -> CoherenceCandidate -> Store -> Store
+check-instance-pair name sc (CoherenceCandidate position other candidate) st =
+  if name == other || overlapping-heads sc candidate st then report-instance-overlap name other st else st
+
+-- Preserve list order for diagnostics, including when a duplicate
+-- symbol is also in the class bucket.
+#[diverges]
+check-instance-pairs: String -> Scheme -> list/List CoherenceCandidate -> list/List CoherenceCandidate -> Store -> Store
+-- Once the store has an error, unification cannot yield a clean store.
+-- Duplicated symbols still report independently of unification.
+check-instance-pairs name sc classes symbols st =
+  if not (clean st) then check-duplicate-symbols name symbols st else case (classes, symbols) of
+  ([], []) -> st
+  (first : rest, []) -> check-instance-pairs name sc rest [] (check-instance-pair name sc first st)
+  ([], second : rest) -> check-instance-pairs name sc [] rest (check-instance-pair name sc second st)
+  (first : more, second : rest) ->
+    let a = first.position
+        b = second.position
+    in if a > b then check-instance-pairs name sc more symbols (check-instance-pair name sc first st)
+    else if a < b then check-instance-pairs name sc classes rest (check-instance-pair name sc second st)
+    else check-instance-pairs name sc more rest (check-instance-pair name sc first st)
+
+check-duplicate-symbols: String -> list/List CoherenceCandidate -> Store -> Store
+check-duplicate-symbols name symbols st = case symbols of
+  [] -> st
+  (CoherenceCandidate position other scheme) : rest ->
+    check-duplicate-symbols name rest (report-instance-overlap name other st)
+
+check-coherence-rows: list/List CoherenceRow -> Store -> Store
+check-coherence-rows rows st = case rows of
+  [] -> st
+  (CoherenceRow name sc matches flexible symbols) : rest ->
+    let checked = (if clean st then check-instance-pairs name sc (merge-coherence-candidates matches flexible) symbols st
+      else check-duplicate-symbols name symbols st) in
+    check-coherence-rows rest checked
+
+-- An earlier guard is a negative edge for its fallback. An ordinary
+-- requirement can close the cycle, but positive cycles alone are legal.
+has-fallback: String -> Bool
+has-fallback name = case string-index-of "__fallback__" name of Some _ -> True; None -> False
+
+requirement-owner: Requirement -> Option String
+requirement-owner r = case class-root (r.ty) of
+  Some (owner, _) -> Some owner
+  None -> None
+
+dependencies: Scheme -> list/List String
+dependencies sc = filter-map requirement-owner (scheme-requirements sc)
+
+outgoing: HashMap String (list/List String) -> String -> list/List String
+outgoing graph owner = case hash-map/lookup owner graph of Some names -> names; None -> []
+
+add-dependencies: HashMap String (list/List String) -> (String, Scheme) -> HashMap String (list/List String)
+add-dependencies graph (_, sc) = case (class-root (scheme-body sc), dependencies sc) of
+  (Some (owner, _), first : rest) -> hash-map/insert owner (first : (rest <> outgoing graph owner)) graph
+  _ -> graph
+
+-- Each node contributes its outgoing edges to the worklist at most once.
+#[diverges]
+reaches-class: HashMap String (list/List String) -> String -> list/List String -> list/List String -> Bool
+reaches-class graph target seen pending = case pending of
+  [] -> False
+  name : rest -> if name == target then True
+    else if elem name seen then reaches-class graph target seen rest
+    else reaches-class graph target (name : seen) (outgoing graph name <> rest)
+
+check-strata: list/List (String, Scheme) -> list/List (String, Scheme) -> Store -> Store
+check-strata instances negative st = case negative of
+  [] -> st
+  _ ->
+    let graph = foldl add-dependencies empty instances
+    in foldl (\checked (_, sc) -> case class-root (scheme-body sc) of
+      Some (owner, _) -> if reaches-class graph owner [] (dependencies sc) then
+        add-error (Span 0 0 1 1) ("unstratified resolve instance: fallback cycle through " <> owner) checked
+        else checked
+      None -> checked) st negative
+
+check-instance-coherence: list/List (String, Scheme) -> Store -> Store
+-- Registration prepends bindings. The index consumes newest first.
+check-instance-coherence instances st =
+  let regular = filter (\(name, sc) -> not (resolve-name-p name)) instances
+      negative = filter (\(name, sc) -> has-fallback name) instances
+      checked = check-coherence-rows (index-coherence-rows regular 0 empty empty []) st
+  in check-strata instances negative checked

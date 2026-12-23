@@ -11,11 +11,12 @@
 //! build/<entry>.cpk        checked contracts and optional unfoldings
 //! ```
 //!
-//! The optimisation artifact is keyed by the interface identity it was
-//! produced against (`iface_hash`), so a consumer refuses an artifact whose
-//! contract has moved rather than inlining against a stale body. Its own
-//! bytes have a content hash, which the package execution interface records,
-//! so a dependency's unfoldings are as pinned as its object.
+//! The optimisation artifact is keyed by the implementation it was
+//! produced against (its interface's contract hash and body hash), so a
+//! consumer refuses an artifact whose module has moved rather than inlining
+//! a stale body. Its own bytes have a content hash, which the package
+//! execution interface records, so a dependency's unfoldings are as pinned
+//! as its object.
 //!
 //! Only the *unfoldable* class is carried: the bodies the policy copies at a
 //! call site without a size test (a primop wrapper, a field projection, a
@@ -29,7 +30,8 @@
 //! guesses at a body.
 //!
 //! The artifact is not part of any interface identity. A library whose
-//! body changes that preserve the checked contract leave its `iface_hash` stable.
+//! body changes that preserve the checked contract leave its `iface_hash`
+//! stable; its body hash, and so the artifact's pin, moves.
 
 use crate::core::{
     CAlt, CBranch, CPat, Core, FieldAccess, FieldShape, FnDef, GlobalId, LocalId, PrimOp,
@@ -55,6 +57,7 @@ pub struct BodyExport {
     pub arity: usize,
     pub params: Vec<Class>,
     pub body: Core,
+    pub inline: Option<crate::core::InlineHint>,
 }
 
 /// One polymorphic template in the artifact: a generic function (`tparams > 0`)
@@ -66,6 +69,8 @@ pub struct BodyExport {
 pub struct TemplateExport {
     pub unit: String,
     pub tparams: usize,
+    /// Strict fields captured before the method's ordinary arguments.
+    pub dictionary_values: Vec<usize>,
     pub arity: usize,
     pub params: Vec<Class>,
     pub result: Option<Class>,
@@ -88,9 +93,14 @@ pub struct Optimisation {
     pub bodies: Vec<BodyExport>,
     /// Polymorphic Core templates for cross-module `Class::Val` specialization.
     pub templates: Vec<TemplateExport>,
+    /// Target-IR `prim` plans exported so saturated direct calls across
+    /// `.cpk` / `.o` package boundaries can emit local `alwaysinline` workers
+    /// instead of out-of-line external calls.
+    pub prims: Vec<crate::core::PrimPlan>,
 }
 
 impl Optimisation {
+    #[crate::grows_stack]
     pub fn new(module: impl Into<String>, iface_hash: impl Into<String>) -> Optimisation {
         Optimisation {
             schema: SCHEMA,
@@ -101,6 +111,7 @@ impl Optimisation {
             iface_hash: iface_hash.into(),
             bodies: Vec::new(),
             templates: Vec::new(),
+            prims: Vec::new(),
         }
     }
 
@@ -118,12 +129,21 @@ impl Optimisation {
             .iter()
             .filter_map(|body| {
                 let encoded = encode_core(&body.body)?;
-                Some(JsonValue::obj([
-                    ("unit", body.unit.as_str().into()),
-                    ("arity", (body.arity as u64).into()),
-                    ("params", letters(&body.params).into()),
-                    ("body", encoded),
-                ]))
+                let mut fields: BTreeMap<String, JsonValue> = BTreeMap::new();
+                fields.insert("unit".into(), body.unit.as_str().into());
+                fields.insert("arity".into(), (body.arity as u64).into());
+                fields.insert("params".into(), letters(&body.params).into());
+                fields.insert("body".into(), encoded);
+                match body.inline {
+                    Some(crate::core::InlineHint::Always) => {
+                        fields.insert("inline".into(), "always".into());
+                    }
+                    Some(crate::core::InlineHint::Inline) => {
+                        fields.insert("inline".into(), "inline".into());
+                    }
+                    _ => {}
+                }
+                Some(JsonValue::Obj(fields))
             })
             .collect::<Vec<_>>();
         let mut tpls: Vec<_> = self.templates.iter().collect();
@@ -142,6 +162,10 @@ impl Optimisation {
                 fields.insert("arity".into(), (tpl.arity as u64).into());
                 fields.insert("params".into(), letters(&tpl.params).into());
                 fields.insert("body".into(), encoded);
+                if !tpl.dictionary_values.is_empty() {
+                    fields.insert("dictionary_values".into(), JsonValue::Arr(
+                        tpl.dictionary_values.iter().map(|&i| (i as u64).into()).collect()));
+                }
                 if let Some(res) = tpl.result {
                     fields.insert("result".into(), class_str(res).into());
                 }
@@ -166,11 +190,18 @@ impl Optimisation {
         if !template_rows.is_empty() {
             top.insert("templates".into(), JsonValue::Arr(template_rows));
         }
+        let mut prim_plans: Vec<_> = self.prims.iter().collect();
+        prim_plans.sort_by(|a, b| a.unit.cmp(&b.unit));
+        let prim_rows: Vec<JsonValue> = prim_plans.into_iter().filter_map(encode_prim_plan).collect();
+        if !prim_rows.is_empty() {
+            top.insert("prims".into(), JsonValue::Arr(prim_rows));
+        }
         JsonValue::Obj(top)
     }
 
     /// The artifact's own identity: the content hash of its canonical bytes.
     /// The package execution interface records it beside the interface hash.
+    #[crate::grows_stack]
     pub fn content_hash(&self) -> String {
         content_hash(&self.to_json())
     }
@@ -189,10 +220,12 @@ impl Optimisation {
         Self::parse(text, true)
     }
 
+    #[crate::grows_stack]
     fn parse(text: &str, skip_undecodable: bool) -> Result<Optimisation, ParseError> {
         Self::from_document(&parse_json(text)?, skip_undecodable)
     }
 
+    #[crate::grows_stack]
     fn from_document(doc: &JsonValue, skip_undecodable: bool) -> Result<Optimisation, ParseError> {
         let o = doc.as_object()?;
         let schema = field_num(o, "schema")?;
@@ -238,7 +271,24 @@ impl Optimisation {
                     "optimisation body {unit} reads a local outside its parameters"
                 )));
             }
-            bodies.push(BodyExport { unit, arity, params, body });
+            let inline = match r.get("inline") {
+                Some(v) if !matches!(v, JsonValue::Null) => match v.as_str()? {
+                    "always" => Some(crate::core::InlineHint::Always),
+                    "inline" => Some(crate::core::InlineHint::Inline),
+                    "never" => Some(crate::core::InlineHint::Never),
+                    other => {
+                        if skip_undecodable {
+                            None
+                        } else {
+                            return Err(ParseError::from(format!(
+                                "unknown inline hint {other:?} on optimisation body {unit}"
+                            )));
+                        }
+                    }
+                },
+                _ => None,
+            };
+            bodies.push(BodyExport { unit, arity, params, body, inline });
         }
         let mut templates = Vec::new();
         if let Some(tpl_val) = o.get("templates") {
@@ -298,7 +348,20 @@ impl Optimisation {
                         "optimisation template {unit} reads a local outside its parameters"
                     )));
                 }
+                let mut dictionary_values = Vec::new();
+                if let Some(values) = r.get("dictionary_values") {
+                    for index in values.as_array()? {
+                        let slot = usize::try_from(index.as_num()?).map_err(|_| ParseError::from(
+                            format!("dictionary slot overflow in {unit}")))?;
+                        if ctor.is_some() || dictionary_values.len() >= arity
+                            || dictionary_values.last().is_some_and(|&prev| prev >= slot) {
+                            return Err(ParseError::from(format!("invalid dictionary captures in {unit}")));
+                        }
+                        dictionary_values.push(slot);
+                    }
+                }
                 templates.push(TemplateExport {
+                    dictionary_values,
                     unit,
                     tparams,
                     arity,
@@ -311,6 +374,26 @@ impl Optimisation {
                 });
             }
         }
+        let mut prims = Vec::new();
+        if let Some(prim_val) = o.get("prims") {
+            let prim_rows = prim_val.as_array()?;
+            let mut seen_prim = BTreeSet::new();
+            for row in prim_rows {
+                match decode_prim_plan(row) {
+                    Ok(plan) => {
+                        if !seen_prim.insert(plan.unit.clone()) {
+                            return Err(ParseError::from(format!(
+                                "duplicate optimisation prim for {}",
+                                plan.unit
+                            )));
+                        }
+                        prims.push(plan);
+                    }
+                    Err(_) if skip_undecodable => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         Ok(Optimisation {
             schema: SCHEMA,
             language: field_str(o, "language")?,
@@ -320,6 +403,7 @@ impl Optimisation {
             iface_hash: field_str(o, "iface_hash")?,
             bodies,
             templates,
+            prims,
         })
     }
 }
@@ -344,15 +428,27 @@ pub fn for_module_in(
     program: &crate::core::Program,
     class: &BTreeSet<String>,
 ) -> Optimisation {
-    let mut out = Optimisation::new(iface.module.clone(), iface.iface_hash());
+    let mut out = Optimisation::new(iface.module.clone(), iface.dependency_key(crate::interface::LoweringScope::Whole));
     let prefix = format!("{}.", iface.module);
-    let defined: HashSet<&str> = program.fns.iter().map(|f| f.id.0.as_str()).collect();
+    let mut defined: HashSet<&str> = program.fns.iter().map(|f| f.id.as_str()).collect();
+    defined.extend(program.prims.iter().map(|p| p.unit.as_str()));
+    defined.extend(program.imported_units.keys().map(String::as_str));
     for f in &program.fns {
-        if !f.id.0.starts_with(&prefix) || !class.contains(&f.id.0) {
+        let explicit_inline = matches!(
+            f.hints.inline,
+            Some(crate::core::InlineHint::Always | crate::core::InlineHint::Inline)
+        ) && !f.hints.cold
+            && crate::core::size_of(&f.body) <= 256;
+        if !f.id.as_str().starts_with(&prefix) || (!class.contains(f.id.as_str()) && !explicit_inline) {
             continue;
         }
         if let Some(body) = exportable(f, &defined) {
             out.bodies.push(body);
+        }
+    }
+    for plan in &program.prims {
+        if plan.unit.starts_with(&prefix) && plan.required_isa == 0 {
+            out.prims.push(plan.clone());
         }
     }
     out
@@ -364,24 +460,36 @@ pub struct ModuleBodyIndex<'a> {
     candidates: HashMap<&'a str, Vec<&'a FnDef>>,
     templates: HashMap<&'a str, Vec<&'a FnDef>>,
     template_defined: HashSet<&'a str>,
+    prims: HashMap<&'a str, Vec<&'a crate::core::PrimPlan>>,
 }
 
 impl<'a> ModuleBodyIndex<'a> {
+    #[crate::grows_stack]
     pub fn new(program: &'a crate::core::Program, class: &BTreeSet<String>) -> Self {
         Self::new_with_templates(None, program, class)
     }
 
+    #[crate::grows_stack]
     pub fn new_with_templates(
         checked: Option<&'a crate::core::Program>,
         program: &'a crate::core::Program,
         class: &BTreeSet<String>,
     ) -> Self {
-        let mut defined = HashSet::with_capacity(program.fns.len());
+        let mut defined = HashSet::with_capacity(
+            program.fns.len() + program.prims.len() + program.imported_units.len(),
+        );
+        defined.extend(program.prims.iter().map(|p| p.unit.as_str()));
+        defined.extend(program.imported_units.keys().map(String::as_str));
         let mut candidates = HashMap::<&str, Vec<&FnDef>>::new();
         for function in &program.fns {
-            let name = function.id.0.as_str();
+            let name = function.id.as_str();
             defined.insert(name);
-            if class.contains(name) {
+            let explicit_inline = matches!(
+                function.hints.inline,
+                Some(crate::core::InlineHint::Always | crate::core::InlineHint::Inline)
+            ) && !function.hints.cold
+                && crate::core::size_of(&function.body) <= 256;
+            if class.contains(name) || explicit_inline {
                 // A parent module's prefix also matches its nested modules.
                 // Preserve program order within every matching artifact.
                 for (dot, _) in name.match_indices('.') {
@@ -393,7 +501,7 @@ impl<'a> ModuleBodyIndex<'a> {
         let mut templates = HashMap::<&str, Vec<&FnDef>>::new();
         if let Some(checked) = checked {
             for function in &checked.fns {
-                let name = function.id.0.as_str();
+                let name = function.id.as_str();
                 template_defined.insert(name);
                 let is_poly_fn = function.repr.tparams > 0
                     && function.prim.is_none()
@@ -409,11 +517,20 @@ impl<'a> ModuleBodyIndex<'a> {
                 }
             }
         }
-        Self { defined, candidates, templates, template_defined }
+        let mut prims = HashMap::<&str, Vec<&crate::core::PrimPlan>>::new();
+        for plan in &program.prims {
+            if plan.required_isa == 0 {
+                let name = plan.unit.as_str();
+                for (dot, _) in name.match_indices('.') {
+                    prims.entry(&name[..dot]).or_default().push(plan);
+                }
+            }
+        }
+        Self { defined, candidates, templates, template_defined, prims }
     }
 
     pub fn for_module(&self, iface: &Iface) -> Optimisation {
-        self.for_contract(&iface.module, iface.iface_hash())
+        self.for_contract(&iface.module, iface.dependency_key(crate::interface::LoweringScope::Whole))
     }
 
     pub(crate) fn for_contract(&self, module: &str, contract_hash: String) -> Optimisation {
@@ -428,21 +545,44 @@ impl<'a> ModuleBodyIndex<'a> {
                 tpls.iter().filter_map(|function| exportable_template(function, &self.template_defined)),
             );
         }
+        if let Some(plans) = self.prims.get(module) {
+            artifact.prims.extend(plans.iter().map(|p| (*p).clone()));
+        }
         artifact
+    }
+
+    /// The polymorphic units of `module` whose bodies cannot travel as
+    /// templates, each with the reason. A package object defines its
+    /// polymorphic units only at the classes its own code uses, so a
+    /// consumer instantiates every other copy from the template: a unit
+    /// without one could not be used at a new class vector at all.
+    pub fn template_refusals(&self, module: &str) -> Vec<(String, String)> {
+        let Some(tpls) = self.templates.get(module) else { return Vec::new() };
+        tpls.iter()
+            .filter_map(|f| template_export(f, &self.template_defined).err().map(|reason| (f.id.to_string(), reason)))
+            .collect()
     }
 }
 
 fn exportable_template(f: &FnDef, defined: &HashSet<&str>) -> Option<TemplateExport> {
+    template_export(f, defined).ok().flatten()
+}
+
+/// The template a polymorphic unit ships, `Ok(None)` for a unit that has
+/// none to ship (monomorphic, a `prim`, a constructor with no parameter
+/// field), or why its body cannot travel as one.
+fn template_export(f: &FnDef, defined: &HashSet<&str>) -> Result<Option<TemplateExport>, String> {
     if f.repr.tparams == 0 || f.prim.is_some() || f.meta.prim_body {
-        return None;
+        return Ok(None);
     }
     if let Some((tag, arity)) = f.ctor {
         if !f.repr.fields.iter().any(|c| c.is_param()) {
-            return None;
+            return Ok(None);
         }
-        return Some(TemplateExport {
-            unit: f.id.0.clone(),
+        return Ok(Some(TemplateExport {
+            unit: f.id.to_string(),
             tparams: f.repr.tparams,
+            dictionary_values: Vec::new(),
             arity: f.params.len(),
             params: f.repr.params.clone(),
             result: f.repr.result,
@@ -450,10 +590,10 @@ fn exportable_template(f: &FnDef, defined: &HashSet<&str>) -> Option<TemplateExp
             fields: f.repr.fields.clone(),
             data: f.repr.data.clone(),
             body: Core::Unit,
-        });
+        }));
     }
-    if free_locals(&f.body).iter().any(|l| l.0 >= f.params.len()) {
-        return None;
+    if let Some(local) = free_locals(&f.body).iter().find(|l| l.0 >= f.params.len()) {
+        return Err(format!("its body reads local {} that its parameters do not bind", local.0));
     }
     let mut names: Vec<&str> = Vec::new();
     global_refs(&f.body, &mut names);
@@ -465,12 +605,19 @@ fn exportable_template(f: &FnDef, defined: &HashSet<&str>) -> Option<TemplateExp
         {
             continue;
         }
-        return None;
+        return Err(format!("its body names `{name}`, which its program does not define"));
     }
-    encode_core_with(&f.body, true)?;
-    Some(TemplateExport {
-        unit: f.id.0.clone(),
+    let Some(encoded) = encode_core_with(&f.body, true) else {
+        let node = unencodable_node(&f.body).unwrap_or_else(|| "node".to_string());
+        return Err(format!("its body holds a `{node}` node the template codec does not carry"));
+    };
+    if let Err(reason) = decode_core_with(&encoded, true) {
+        return Err(format!("its body does not roundtrip through the template codec ({reason})"));
+    }
+    Ok(Some(TemplateExport {
+        unit: f.id.to_string(),
         tparams: f.repr.tparams,
+        dictionary_values: f.repr.dictionary_values.clone(),
         arity: f.params.len(),
         params: f.repr.params.clone(),
         result: f.repr.result,
@@ -478,14 +625,39 @@ fn exportable_template(f: &FnDef, defined: &HashSet<&str>) -> Option<TemplateExp
         fields: Vec::new(),
         data: None,
         body: f.body.clone(),
-    })
+    }))
+}
+
+/// The variant of the first node, in visiting order, that the template
+/// codec refuses on its own (its children aside).
+#[crate::grows_stack]
+fn unencodable_node(e: &Core) -> Option<String> {
+    let head = match e {
+        Core::App(head, _) => Some(&**head),
+        _ => None,
+    };
+    for child in head.into_iter().chain(crate::core::child_slots_imm(e)) {
+        if let Some(found) = unencodable_node(child) {
+            return Some(found);
+        }
+    }
+    if encode_core_with(e, true).is_some() {
+        return None;
+    }
+    let debug = format!("{e:?}");
+    Some(debug.split(|c: char| !c.is_alphanumeric()).next().unwrap_or_default().to_string())
 }
 
 fn exportable(f: &FnDef, defined: &HashSet<&str>) -> Option<BodyExport> {
     // A `prim` unit's body is inline target IR, not Core, and a constructor
     // unit's body is generated as a block allocation; neither is a Core body
     // a consumer can copy.
-    if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
+    if f.prim.is_some()
+        || f.ctor.is_some()
+        || f.meta.prim_body
+        || f.hints.inline == Some(crate::core::InlineHint::Never)
+        || f.hints.cold
+    {
         return None;
     }
     if f.repr.params.iter().any(|c| c.is_param()) {
@@ -510,10 +682,11 @@ fn exportable(f: &FnDef, defined: &HashSet<&str>) -> Option<BodyExport> {
     }
     encode_core(&f.body)?;
     Some(BodyExport {
-        unit: f.id.0.clone(),
+        unit: f.id.to_string(),
         arity: f.params.len(),
         params: f.repr.params.clone(),
         body: f.body.clone(),
+        inline: f.hints.inline,
     })
 }
 
@@ -533,6 +706,7 @@ fn num(value: &JsonValue) -> Result<usize, ParseError> {
     Ok(value.as_num()? as usize)
 }
 
+#[crate::grows_stack]
 fn signed(value: &JsonValue) -> Result<i64, ParseError> {
     let text = value.as_str()?;
     text.parse::<i64>().map_err(|_| ParseError::from(format!("invalid integer {text}")))
@@ -552,6 +726,7 @@ pub fn free_locals(e: &Core) -> Vec<LocalId> {
     free
 }
 
+#[crate::grows_stack]
 fn free_walk(e: &Core, bound: &BTreeSet<usize>, visit: &mut impl FnMut(LocalId)) {
     match e {
         Core::Var(l) => {
@@ -599,9 +774,10 @@ fn free_walk(e: &Core, bound: &BTreeSet<usize>, visit: &mut impl FnMut(LocalId))
     }
 }
 
+#[crate::grows_stack]
 fn global_refs<'a>(e: &'a Core, out: &mut Vec<&'a str>) {
     match e {
-        Core::Global(g, _) | Core::Ctor(g, _) => out.push(&g.0),
+        Core::Global(g, _) | Core::Ctor(g, _) => out.push(g.as_str()),
         _ => {}
     }
     for child in crate::core::child_slots_imm(e) {
@@ -634,11 +810,12 @@ fn class_str_all(classes: &[Class]) -> String {
 // class the inliner copies without a size test; a decoder that meets an
 // unknown tag fails rather than inventing a node.
 
-pub fn encode_core(e: &Core) -> Option<JsonValue> {
+pub(crate) fn encode_core(e: &Core) -> Option<JsonValue> {
     encode_core_with(e, false)
 }
 
-pub fn encode_core_with(e: &Core, allow_template_nodes: bool) -> Option<JsonValue> {
+#[crate::grows_stack]
+pub(crate) fn encode_core_with(e: &Core, allow_template_nodes: bool) -> Option<JsonValue> {
     let rec = |sub: &Core| encode_core_with(sub, allow_template_nodes);
     Some(match e {
         Core::Int(n) => JsonValue::Arr(vec!["int".into(), n.to_string().into()]),
@@ -653,7 +830,7 @@ pub fn encode_core_with(e: &Core, allow_template_nodes: bool) -> Option<JsonValu
         }
         Core::ConstString { ctor, bytes } => JsonValue::Arr(vec![
             "string".into(),
-            ctor.0.as_str().into(),
+            ctor.as_str().into(),
             JsonValue::Arr(byte_rows(bytes)),
         ]),
         Core::ConstSym(name) => JsonValue::Arr(vec!["sym".into(), name.as_str().into()]),
@@ -661,12 +838,12 @@ pub fn encode_core_with(e: &Core, allow_template_nodes: bool) -> Option<JsonValu
         Core::Var(l) => JsonValue::Arr(vec!["var".into(), (l.0 as u64).into()]),
         Core::Global(g, classes) => JsonValue::Arr(vec![
             "global".into(),
-            g.0.as_str().into(),
+            g.as_str().into(),
             letters(classes).into(),
         ]),
         Core::Ctor(g, classes) => JsonValue::Arr(vec![
             "ctor".into(),
-            g.0.as_str().into(),
+            g.as_str().into(),
             letters(classes).into(),
         ]),
         Core::Prim(op) => JsonValue::Arr(vec!["prim".into(), op.symbol().into()]),
@@ -676,33 +853,53 @@ pub fn encode_core_with(e: &Core, allow_template_nodes: bool) -> Option<JsonValu
             rec(inner)?,
             (field.slot as u64).into(),
             class_str(field.class).into(),
-            encode_access(field.access.as_ref()),
+            encode_access(field.access.as_deref()),
             field.mutable.into(),
             class_str_all(&field.before).into(),
         ]),
         Core::DictProj(inner, index, site, class) => {
-            if site.is_some() {
-                return None;
-            }
-            JsonValue::Arr(vec![
+            let mut arr = vec![
                 "dictproj".into(),
                 rec(inner)?,
                 (*index as u64).into(),
                 class_str(*class).into(),
-            ])
+            ];
+            // A method call's site (its signature and the classes of the
+            // method's own type parameters) is instantiated with the copy,
+            // so only a template carries one.
+            if let Some(site) = site {
+                if !allow_template_nodes {
+                    return None;
+                }
+                arr.push(site.class.as_str().into());
+                arr.push(letters(&site.own).into());
+            }
+            JsonValue::Arr(arr)
         }
-        Core::ClosureIs { closure, fn_id, env_len } => JsonValue::Arr(vec![
-            "closure-is".into(),
-            rec(closure)?,
-            fn_id.0.clone().into(),
-            (*env_len as u64).into(),
-        ]),
-        Core::ClosureEnv { closure, index, class } => JsonValue::Arr(vec![
-            "closure-env".into(),
-            rec(closure)?,
-            (*index as u64).into(),
-            class_str(*class).into(),
-        ]),
+        Core::ClosureIs { closure, fn_id, env_len, check_env_len } => {
+            let mut arr = vec![
+                "closure-is".into(),
+                rec(closure)?,
+                fn_id.symbol().clone().into(),
+                (*env_len as u64).into(),
+            ];
+            if !*check_env_len {
+                arr.push(false.into());
+            }
+            JsonValue::Arr(arr)
+        }
+        Core::ClosureEnv { closure, index, class, borrowed } => {
+            let mut arr = vec![
+                "closure-env".into(),
+                rec(closure)?,
+                (*index as u64).into(),
+                class_str(*class).into(),
+            ];
+            if *borrowed {
+                arr.push(true.into());
+            }
+            JsonValue::Arr(arr)
+        }
         Core::App(head, args) => JsonValue::Arr(vec![
             "app".into(),
             rec(head)?,
@@ -746,15 +943,35 @@ pub fn encode_core_with(e: &Core, allow_template_nodes: bool) -> Option<JsonValu
         ]),
         Core::Lam { fn_id, env, classes } if allow_template_nodes => JsonValue::Arr(vec![
             "lam".into(),
-            fn_id.0.as_str().into(),
+            fn_id.as_str().into(),
             encode_all(env, rec)?,
             letters(classes).into(),
         ]),
         Core::InstDict(id, subs, classes) if allow_template_nodes => JsonValue::Arr(vec![
             "instdict".into(),
-            id.0.as_str().into(),
+            id.as_str().into(),
             encode_all(subs, rec)?,
             letters(classes).into(),
+        ]),
+        Core::Bubble if allow_template_nodes => JsonValue::Arr(vec!["bubble".into()]),
+        Core::EvAllocEntry if allow_template_nodes => {
+            JsonValue::Arr(vec!["evalloc".into()])
+        }
+        Core::Fault if allow_template_nodes => JsonValue::Arr(vec!["fault".into()]),
+        Core::Zero(class) if allow_template_nodes => {
+            JsonValue::Arr(vec!["zero".into(), class_str(*class).into()])
+        }
+        Core::Join { id, params, body, rest } if allow_template_nodes => JsonValue::Arr(vec![
+            "join".into(),
+            (id.0 as u64).into(),
+            JsonValue::Arr(params.iter().map(|(l, c)| JsonValue::Arr(vec![(l.0 as u64).into(), class_str(*c).into()])).collect()),
+            rec(body)?,
+            rec(rest)?,
+        ]),
+        Core::Jump { id, args } if allow_template_nodes => JsonValue::Arr(vec![
+            "jump".into(),
+            (id.0 as u64).into(),
+            encode_all(args, rec)?,
         ]),
         _ => return None,
     })
@@ -772,6 +989,7 @@ fn byte_rows(bytes: &[u8]) -> Vec<JsonValue> {
     bytes.iter().map(|b| (*b as u64).into()).collect()
 }
 
+#[crate::grows_stack]
 fn encode_branch_with(branch: &CBranch<Core>, allow_template_nodes: bool) -> Option<JsonValue> {
     Some(JsonValue::Arr(vec![
         branch.weight.map_or(JsonValue::Null, |w| (w as u64).into()),
@@ -811,6 +1029,7 @@ fn encode_access(access: Option<&FieldAccess>) -> JsonValue {
     }
 }
 
+#[crate::grows_stack]
 fn encode_shape(shape: &FieldShape) -> JsonValue {
     match shape {
         FieldShape::Scalar { size, signed } => {
@@ -836,10 +1055,12 @@ fn encode_shape(shape: &FieldShape) -> JsonValue {
     }
 }
 
+#[crate::grows_stack]
 pub fn decode_core(value: &JsonValue) -> Result<Core, ParseError> {
     decode_core_with(value, false)
 }
 
+#[crate::grows_stack]
 pub fn decode_core_with(value: &JsonValue, allow_param: bool) -> Result<Core, ParseError> {
     let parts = value.as_array()?;
     let tag = parts
@@ -863,25 +1084,25 @@ pub fn decode_core_with(value: &JsonValue, allow_param: bool) -> Result<Core, Pa
         "int" => Core::Int(signed(arg(1)?)?),
         "wide" => {
             let text = arg(1)?.as_str()?;
-            Core::Wide(text.parse::<u128>().map_err(|_| ParseError::from(format!("invalid wide constant {text}")))?)
+            Core::Wide(Box::new(text.parse::<u128>().map_err(|_| ParseError::from(format!("invalid wide constant {text}")))?))
         }
         "bool" => Core::Bool(arg(1)?.as_bool()?),
         "unit" => Core::Unit,
         "big" => Core::ConstBig { nat: arg(1)?.as_bool()?, digits: arg(2)?.as_str()?.to_string() },
         "bytes" => Core::ConstBytes(bytes(arg(1)?)?),
         "string" => Core::ConstString {
-            ctor: GlobalId(arg(1)?.as_str()?.to_string()),
+            ctor: GlobalId::from_interned(arg(1)?.as_str()?.to_string().into()),
             bytes: bytes(arg(2)?)?,
         },
         "sym" => Core::ConstSym(arg(1)?.as_str()?.to_string()),
         "lit" => Core::StrLit(arg(1)?.as_str()?.to_string()),
         "var" => Core::Var(local(1)?),
         "global" => Core::Global(
-            GlobalId(arg(1)?.as_str()?.to_string()),
+            GlobalId::from_interned(arg(1)?.as_str()?.to_string().into()),
             decode_classes_with(arg(2)?.as_str()?, allow_param)?,
         ),
         "ctor" => Core::Ctor(
-            GlobalId(arg(1)?.as_str()?.to_string()),
+            GlobalId::from_interned(arg(1)?.as_str()?.to_string().into()),
             decode_classes_with(arg(2)?.as_str()?, allow_param)?,
         ),
         "prim" => {
@@ -897,29 +1118,39 @@ pub fn decode_core_with(value: &JsonValue, allow_param: bool) -> Result<Core, Pa
             // The encoder's order: slot, class, access, mutable, and the
             // earlier fields' classes (absent in an interface written
             // before wide fields, where every earlier field is a word).
-            ProjField {
+            Box::new(ProjField {
                 slot: num(arg(2)?)?,
                 class: one_class(3)?,
-                access: decode_access(arg(4)?)?,
+                access: decode_access(arg(4)?)?.map(Box::new),
                 mutable: arg(5)?.as_bool()?,
                 before: match parts.get(6) {
-                    Some(v) => decode_classes_with(v.as_str()?, allow_param)?,
-                    None => Vec::new(),
+                    Some(v) => decode_classes_with(v.as_str()?, allow_param)?.into(),
+                    None => crate::core::CompactVec::new(),
                 },
-            },
+            }),
         ),
         "dictproj" => {
-            Core::DictProj(Box::new(decode_core_with(arg(1)?, allow_param)?), num(arg(2)?)?, None, one_class(3)?)
+            let site = match (parts.get(4), parts.get(5)) {
+                (Some(class), Some(own)) if allow_param => Some(Box::new(crate::core::MethodSite {
+                    class: class.as_str()?.to_string(),
+                    own: decode_classes_with(own.as_str()?, allow_param)?,
+                })),
+                (None, None) => None,
+                _ => return Err(ParseError::from("optimisation node dictproj has a partial method site".to_string())),
+            };
+            Core::DictProj(Box::new(decode_core_with(arg(1)?, allow_param)?), num(arg(2)?)?, site, one_class(3)?)
         }
         "closure-is" => Core::ClosureIs {
             closure: Box::new(decode_core_with(arg(1)?, allow_param)?),
-            fn_id: GlobalId(arg(2)?.as_str()?.to_string()),
+            fn_id: GlobalId::from_interned(arg(2)?.as_str()?.to_string().into()),
             env_len: num(arg(3)?)?,
+            check_env_len: parts.get(4).and_then(|v| v.as_bool().ok()).unwrap_or(true),
         },
         "closure-env" => Core::ClosureEnv {
             closure: Box::new(decode_core_with(arg(1)?, allow_param)?),
             index: num(arg(2)?)?,
             class: one_class(3)?,
+            borrowed: parts.get(4).and_then(|v| v.as_bool().ok()).unwrap_or(false),
         },
         "app" => {
             let head = Box::new(decode_core_with(arg(1)?, allow_param)?);
@@ -962,33 +1193,65 @@ pub fn decode_core_with(value: &JsonValue, allow_param: bool) -> Result<Core, Pa
         "dup" => Core::Dup(local(1)?, one_class(2)?, Box::new(decode_core_with(arg(3)?, allow_param)?)),
         "drop" => Core::Drop(local(1)?, one_class(2)?, Box::new(decode_core_with(arg(3)?, allow_param)?)),
         "lam" if allow_param => {
-            let fn_id = GlobalId(arg(1)?.as_str()?.to_string());
+            let fn_id = GlobalId::from_interned(arg(1)?.as_str()?.to_string().into());
             let mut env = Vec::new();
             for e in arg(2)?.as_array()? {
                 env.push(decode_core_with(e, allow_param)?);
             }
             let classes = decode_classes_with(arg(3)?.as_str()?, allow_param)?;
-            Core::Lam { fn_id, env, classes }
+            Core::Lam { fn_id, env: env.into(), classes: classes.into() }
         }
         "instdict" if allow_param => {
-            let id = GlobalId(arg(1)?.as_str()?.to_string());
+            let id = GlobalId::from_interned(arg(1)?.as_str()?.to_string().into());
             let mut subs = Vec::new();
             for s in arg(2)?.as_array()? {
                 subs.push(decode_core_with(s, allow_param)?);
             }
             let classes = decode_classes_with(arg(3)?.as_str()?, allow_param)?;
-            Core::InstDict(id, subs, classes)
+            Core::InstDict(id, subs.into(), classes.into())
+        }
+        "bubble" if allow_param => Core::Bubble,
+        "evalloc" if allow_param => Core::EvAllocEntry,
+        "fault" if allow_param => Core::Fault,
+        "zero" if allow_param => Core::Zero(one_class(1)?),
+        "join" if allow_param => {
+            let mut params = Vec::new();
+            for p in arg(2)?.as_array()? {
+                let row = p.as_array()?;
+                let (Some(l), Some(c)) = (row.first(), row.get(1)) else {
+                    return Err(ParseError::from("optimisation join parameter needs two fields".to_string()));
+                };
+                let mut classes = decode_classes_with(c.as_str()?, allow_param)?;
+                if classes.len() != 1 {
+                    return Err(ParseError::from("optimisation join parameter needs one class".to_string()));
+                }
+                params.push((LocalId(num(l)?), classes.remove(0)));
+            }
+            Core::Join {
+                id: crate::core::JoinId(num(arg(1)?)?),
+                params: params.into(),
+                body: Box::new(decode_core_with(arg(3)?, allow_param)?),
+                rest: Box::new(decode_core_with(arg(4)?, allow_param)?),
+            }
+        }
+        "jump" if allow_param => {
+            let mut args = Vec::new();
+            for a in arg(2)?.as_array()? {
+                args.push(decode_core_with(a, allow_param)?);
+            }
+            Core::Jump { id: crate::core::JoinId(num(arg(1)?)?), args }
         }
         other => return Err(ParseError::from(format!("unknown optimisation node {other}"))),
     })
 }
 
+#[crate::grows_stack]
 fn decode_branch_with(value: &JsonValue, allow_param: bool) -> Result<CBranch<Core>, ParseError> {
     let parts = value.as_array()?;
     if parts.len() != 2 {
         return Err(ParseError::from("optimisation branch needs two fields".to_string()));
     }
-    Ok(CBranch { weight: weight(&parts[0])?, body: Box::new(decode_core_with(&parts[1], allow_param)?) })
+    Ok(CBranch(Box::new(crate::core::CBranchInner { weight: weight(&parts[0])?, body: Box::new(decode_core_with(&parts[1], allow_param)?) })))
 }
 
 fn weight(value: &JsonValue) -> Result<Option<u32>, ParseError> {
@@ -1038,7 +1301,7 @@ fn decode_pat_with(value: &JsonValue, allow_param: bool) -> Result<CPat, ParseEr
                         .to_string(),
                 ));
             }
-            CPat::Con { tag: num(parts.get(1).ok_or_else(|| ParseError::from("pattern needs a tag".to_string()))?)?, fields, classes }
+            CPat::Con { tag: num(parts.get(1).ok_or_else(|| ParseError::from("pattern needs a tag".to_string()))?)?, fields: fields.into(), classes: classes.into() }
         }
         other => return Err(ParseError::from(format!("unknown optimisation pattern {other}"))),
     })
@@ -1056,6 +1319,7 @@ fn bytes(value: &JsonValue) -> Result<Vec<u8>, ParseError> {
     Ok(out)
 }
 
+#[crate::grows_stack]
 fn decode_access(value: &JsonValue) -> Result<Option<FieldAccess>, ParseError> {
     match value {
         JsonValue::Null => Ok(None),
@@ -1093,6 +1357,7 @@ fn decode_access(value: &JsonValue) -> Result<Option<FieldAccess>, ParseError> {
     }
 }
 
+#[crate::grows_stack]
 fn decode_shape(value: &JsonValue) -> Result<FieldShape, ParseError> {
     let parts = value.as_array()?;
     let tag = parts
@@ -1149,6 +1414,7 @@ fn decode_shape(value: &JsonValue) -> Result<FieldShape, ParseError> {
 pub struct ForeignTable {
     pub bodies: Vec<FnDef>,
     pub templates: Vec<FnDef>,
+    pub prims: Vec<crate::core::PrimPlan>,
     pub modules: BTreeSet<String>,
 }
 
@@ -1156,7 +1422,17 @@ pub struct ForeignTable {
 /// contracts before exposing bodies to the inliner.
 pub fn load_package(path: &std::path::Path) -> crate::Result<ForeignTable> {
     let (interfaces, metadata) = crate::package_interfaces::read_interfaces_with_abi(path)?;
-    let mut table = ForeignTable { bodies: Vec::new(), templates: Vec::new(), modules: BTreeSet::new() };
+    from_verified_package(path, &interfaces, metadata.as_ref())
+}
+
+/// Reuse the contracts validated for header admission rather than
+/// decoding the same package again for its templates.
+pub(crate) fn from_verified_package(
+    path: &std::path::Path,
+    interfaces: &[(Iface, String)],
+    metadata: Option<&JsonValue>,
+) -> crate::Result<ForeignTable> {
+    let mut table = ForeignTable { bodies: Vec::new(), templates: Vec::new(), prims: Vec::new(), modules: BTreeSet::new() };
     let Some(JsonValue::Obj(metadata)) = metadata else {
         return Ok(table);
     };
@@ -1164,7 +1440,12 @@ pub fn load_package(path: &std::path::Path) -> crate::Result<ForeignTable> {
         return Ok(table);
     };
     let error = |message: String| crate::Error::plain(format!("{}: {message}", path.display()));
-    let mut contracts: BTreeMap<_, _> = interfaces.into_iter().map(|(iface, hash)| (iface.module, hash)).collect();
+    // Unfoldings are bodies, so each artifact is pinned to its module's
+    // implementation key (contract and body hash), not the contract alone.
+    let mut contracts: BTreeMap<_, _> = interfaces
+        .iter()
+        .map(|(iface, hash)| (iface.module.clone(), iface.implementation_key(hash)))
+        .collect();
     // A private compiler-owned module can supply implementation evidence
     // to its object consumer without entering the public module directory.
     if let Some(JsonValue::Arr(rows)) = metadata.get("private_interfaces") {
@@ -1175,7 +1456,7 @@ pub fn load_package(path: &std::path::Path) -> crate::Result<ForeignTable> {
             let document = field(fields, "interface").map_err(|e| error(e.to_string()))?;
             let iface = Iface::from_document(document).map_err(|e| error(e.to_string()))?;
             if iface.module != name || iface.iface_hash() != declared
-                || contracts.insert(name.clone(), declared).is_some()
+                || contracts.insert(name.clone(), iface.implementation_key(&declared)).is_some()
             {
                 return Err(error(format!("invalid private interface for {name}")));
             }
@@ -1194,8 +1475,170 @@ pub fn load_package(path: &std::path::Path) -> crate::Result<ForeignTable> {
         table.modules.insert(module.clone());
         table.bodies.extend(foreign_defs(&artifact));
         table.templates.extend(template_defs(&artifact));
+        table.prims.extend(artifact.prims);
     }
     Ok(table)
+}
+
+fn encode_prim_abi_ty(ty: &crate::core::PrimAbiTy) -> JsonValue {
+    match ty {
+        crate::core::PrimAbiTy::Int { bits, signed } => JsonValue::obj([
+            ("kind", "int".into()),
+            ("bits", (*bits as u64).into()),
+            ("signed", (*signed).into()),
+        ]),
+        crate::core::PrimAbiTy::F32 => "f32".into(),
+        crate::core::PrimAbiTy::F64 => "f64".into(),
+        crate::core::PrimAbiTy::Ptr => "ptr".into(),
+        crate::core::PrimAbiTy::Unit => "unit".into(),
+    }
+}
+
+fn decode_prim_abi_ty(v: &JsonValue) -> Result<crate::core::PrimAbiTy, ParseError> {
+    if let Ok(s) = v.as_str() {
+        return match s {
+            "f32" => Ok(crate::core::PrimAbiTy::F32),
+            "f64" => Ok(crate::core::PrimAbiTy::F64),
+            "ptr" => Ok(crate::core::PrimAbiTy::Ptr),
+            "unit" => Ok(crate::core::PrimAbiTy::Unit),
+            other => Err(ParseError::from(format!("unknown prim ABI scalar {other}"))),
+        };
+    }
+    let o = v.as_object()?;
+    if field_str(o, "kind")? != "int" {
+        return Err(ParseError::from("unknown prim ABI object kind".to_string()));
+    }
+    let bits = field_num(o, "bits")? as u32;
+    let signed = field(o, "signed")?.as_bool()?;
+    Ok(crate::core::PrimAbiTy::Int { bits, signed })
+}
+
+/// A prim that dispatches on the processor at run time stays a call: its
+/// selected body alone is the fallback, which may be a stub that no guarded
+/// caller ever reaches (`prim/wide.aes-enc-round`).
+fn encode_prim_plan(plan: &crate::core::PrimPlan) -> Option<JsonValue> {
+    if plan.required_isa != 0 || !plan.runtime_variants.is_empty() {
+        return None;
+    }
+    let sel = plan.bodies.get(plan.selected)?;
+    if sel.family != "llvm" && sel.family != "asm" {
+        return None;
+    }
+    let args: Vec<JsonValue> = plan.args.iter().map(encode_prim_abi_ty).collect();
+    let uses: Vec<JsonValue> = sel
+        .uses
+        .iter()
+        .map(|u| {
+            let u_args: Vec<JsonValue> = u.args.iter().map(encode_prim_abi_ty).collect();
+            let u_res = match &u.result {
+                Some(r) => encode_prim_abi_ty(r),
+                None => JsonValue::Null,
+            };
+            JsonValue::obj([
+                ("symbol", u.symbol.as_str().into()),
+                ("ty", u.ty.as_str().into()),
+                ("args", JsonValue::Arr(u_args)),
+                ("result", u_res),
+            ])
+        })
+        .collect();
+    let immarg: Vec<JsonValue> = sel.immarg.iter().map(|&i| i.into()).collect();
+    Some(JsonValue::obj([
+        ("unit", plan.unit.as_str().into()),
+        ("module", plan.module.as_str().into()),
+        ("name", plan.name.as_str().into()),
+        ("arity", (plan.arity as u64).into()),
+        ("args", JsonValue::Arr(args)),
+        ("res", encode_prim_abi_ty(&plan.res)),
+        ("res_bool", plan.res_bool.into()),
+        ("pure", plan.pure.into()),
+        ("family", sel.family.as_str().into()),
+        ("fragment", sel.fragment.as_str().into()),
+        ("immarg", JsonValue::Arr(immarg)),
+        ("uses", JsonValue::Arr(uses)),
+    ]))
+}
+
+fn decode_prim_plan(v: &JsonValue) -> Result<crate::core::PrimPlan, ParseError> {
+    let o = v.as_object()?;
+    let unit = field_str(o, "unit")?;
+    let module = field_str(o, "module")?;
+    let name = field_str(o, "name")?;
+    let arity = field_num(o, "arity")? as usize;
+    let args = field(o, "args")?
+        .as_array()?
+        .iter()
+        .map(decode_prim_abi_ty)
+        .collect::<Result<Vec<_>, _>>()?;
+    if args.len() != arity {
+        return Err(ParseError::from(format!("prim {unit} arity mismatch")));
+    }
+    let res = decode_prim_abi_ty(field(o, "res")?)?;
+    let res_bool = field(o, "res_bool")?.as_bool()?;
+    let pure = field(o, "pure")?.as_bool()?;
+    let family = field_str(o, "family")?;
+    let fragment = field_str(o, "fragment")?;
+    let immarg = field(o, "immarg")?
+        .as_array()?
+        .iter()
+        .map(JsonValue::as_num)
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut uses = Vec::new();
+    for urow in field(o, "uses")?.as_array()? {
+        let uo = urow.as_object()?;
+        let symbol = field_str(uo, "symbol")?;
+        let ty = field_str(uo, "ty")?;
+        let u_args = field(uo, "args")?
+            .as_array()?
+            .iter()
+            .map(decode_prim_abi_ty)
+            .collect::<Result<Vec<_>, _>>()?;
+        let result = match field(uo, "result")? {
+            JsonValue::Null => None,
+            other => Some(decode_prim_abi_ty(other)?),
+        };
+        uses.push(crate::core::PrimUseContract {
+            symbol,
+            ty,
+            args: u_args,
+            result,
+        });
+    }
+    let body = crate::core::PrimBodyPlan {
+        family: family.clone(),
+        fragment,
+        when: None,
+        immarg,
+        uses,
+        assumptions: Vec::new(),
+        trusted: false,
+        trust_id: String::new(),
+        validation: String::new(),
+        guard_memory_free: false,
+        receipts: Vec::new(),
+    };
+    Ok(crate::core::PrimPlan {
+        unit: unit.clone(),
+        module,
+        name,
+        ty: String::new(),
+        arity,
+        args,
+        res,
+        res_bool,
+        pure,
+        tier: crate::core::PrimTier::Justified,
+        laws: Vec::new(),
+        proof: None,
+        spec: None,
+        selected: 0,
+        selected_why: "imported".to_string(),
+        family_units: vec![(family, 0)],
+        bodies: vec![body],
+        identity: unit,
+        runtime_variants: Vec::new(),
+        required_isa: 0,
+    })
 }
 
 /// The [`FnDef`]s a consumer's inliner consults for one artifact's bodies.
@@ -1212,7 +1655,7 @@ pub fn template_defs(artifact: &Optimisation) -> Vec<FnDef> {
 fn template_def(tpl: TemplateExport) -> FnDef {
     let params = (0..tpl.arity).map(|i| format!("a{i}")).collect();
     FnDef {
-        id: GlobalId(tpl.unit),
+        id: GlobalId::from_interned(tpl.unit.into()),
         params,
         body: tpl.body,
         prim: None,
@@ -1222,7 +1665,7 @@ fn template_def(tpl: TemplateExport) -> FnDef {
         repr: crate::core::UnitRepr {
             tparams: tpl.tparams,
             result: tpl.result,
-            dictionary_values: Vec::new(),
+            dictionary_values: tpl.dictionary_values,
             params: tpl.params,
             fields: tpl.fields,
             data: tpl.data,
@@ -1238,12 +1681,15 @@ fn template_def(tpl: TemplateExport) -> FnDef {
 fn body_def(body: BodyExport) -> FnDef {
     let params = (0..body.arity).map(|i| format!("a{i}")).collect();
     FnDef {
-        id: GlobalId(body.unit),
+        id: GlobalId::from_interned(body.unit.into()),
         params,
         body: body.body,
         prim: None,
         ctor: None,
-        hints: crate::core::FnHints::default(),
+        hints: crate::core::FnHints {
+            inline: body.inline,
+            ..Default::default()
+        },
         meta: crate::core::FnMeta::default(),
         repr: crate::core::UnitRepr {
             tparams: 0,

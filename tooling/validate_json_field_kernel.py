@@ -42,7 +42,7 @@ def main() -> None:
     compiler = args.compiler.resolve()
     directory = args.artifacts.resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    production = ROOT / "seed/prelude/Text/Json/Codec.cinch"
+    production = ROOT / "packages/stdlib/text/json/codec.cinch"
     source = production.read_text()
     start = source.index("  prim folded-ascii16 ::")
     end = source.index("\n  -- |", start)
@@ -54,10 +54,10 @@ def main() -> None:
     consumer = "-- | Compile complete-interval JSON name loads for foreign targets.\nmodule Main where\n  import Data.Machine\n  -- | Exact production classifier; both callers retain complete sixteen-byte owners.\n" + primitive + '''
   -- | Keep a byte owner live through its strict primitive argument.
   keep :: Bytes -> U8 -> U8
-  keep bytes result = case bytes-len bytes of _ -> result
+  keep bytes result = case bytes/len bytes of _ -> result
   -- | Retain both policy branches without claiming execution on a foreign target.
   main :: Int
-  main = let bytes = bytes-new 16 in let a = keep bytes (folded-ascii16 (bytes-data bytes) (bytes-data bytes) 0) in let b = keep bytes (folded-ascii16 (bytes-data bytes) (bytes-data bytes) 1) in let ascii = keep bytes (key-ascii16 (bytes-data bytes)) in let fringe = keep bytes (key-ascii-byte (bytes-data bytes)) in if eq-u8 a 2 && eq-u8 b 2 && eq-u8 ascii 1 && eq-u8 fringe 1 then 0 else 1
+  main = let bytes = bytes/new 16 in let a = keep bytes (folded-ascii16 (bytes-data bytes) (bytes-data bytes) 0) in let b = keep bytes (folded-ascii16 (bytes-data bytes) (bytes-data bytes) 1) in let ascii = keep bytes (key-ascii16 (bytes-data bytes)) in let fringe = keep bytes (key-ascii-byte (bytes-data bytes)) in if eq-u8 a 2 && eq-u8 b 2 && eq-u8 ascii 1 && eq-u8 fringe 1 then 0 else 1
 '''
     entry = directory / "Main.cinch"
     entry.write_text(consumer)

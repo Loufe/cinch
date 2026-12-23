@@ -1,0 +1,112 @@
+
+import data/nat as nat
+import data/bool
+import data/bytes
+import data/int hiding (rem)
+import data/machine
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import engine/types
+import net/http/static
+import prim/atomic
+
+foreign import ccall "open" c-open: I64 -> I32 -> [IO] I32
+foreign import ccall "read" c-read: I32 -> I64 -> U64 -> [IO] I64
+foreign import ccall "close" c-close: I32 -> [IO] I32
+
+read-u32-le: I64 -> U32 -> [MVar] U32
+read-u32-le base off = raw-load-u32 (wrapping-add-i64 base (u32-to-i64 off))
+
+copy-path-dma: Bytes -> I64 -> Nat -> Nat -> [MVar] Unit
+copy-path-dma src dst i n =
+  if i >= n then ()
+  else if i < len src then do
+    _ <- raw-store-u8 (wrapping-add-i64 dst (nat/to-i64 i)) (get-u8 src i)
+    copy-path-dma src dst (i + 1) n
+  else ()
+
+read-all: I32 -> I64 -> I64 -> U64 -> [IO] I64
+read-all fd dst pos cap =
+  if ge-u64 (wrapping-i64-to-u64 pos) cap then pos
+  else do
+    let rem = wrapping-sub-u64 cap (wrapping-i64-to-u64 pos)
+    n <- c-read fd (wrapping-add-i64 dst pos) rem
+    if le-i64 n 0 then pos
+      else read-all fd dst (wrapping-add-i64 pos n) cap
+
+load-blob: String -> I64 -> U64 -> [IO, MVar] I64
+load-blob path dst cap = do
+  let pb = to-bytes path
+  let n = len pb
+  _c <- copy-path-dma pb dst 0 n
+  _z <- raw-store-u8 (wrapping-add-i64 dst (nat/to-i64 n)) 0
+  fd <- c-open dst 0
+  if lt-i32 fd 0 then -1
+    else do
+      got <- read-all fd dst 0 cap
+      _cl <- c-close fd
+      got
+
+mem-eq: I64 -> I64 -> U32 -> [MVar] Bool
+mem-eq a b rem =
+  if eq-u32 rem 0 then True
+  else if ne-u8 (raw-load-u8 a) (raw-load-u8 b) then False
+  else mem-eq (wrapping-add-i64 a 1) (wrapping-add-i64 b 1) (wrapping-sub-u32 rem 1)
+
+run-vecs: I64 -> U32 -> U32 -> U32 -> I64 -> I64 -> I64 -> U32 -> [MVar] Int
+run-vecs blob pos idx total out-rel out-full root-addr root-len =
+  if ge-u32 idx total then 0
+  else do
+    exp-ok-u <- read-u32-le blob pos
+    let exp-ok = ne-u32 exp-ok-u 0
+    plen <- read-u32-le blob (wrapping-add-u32 pos 4)
+    let paddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 pos 8))
+    let p2 = wrapping-add-u32 (wrapping-add-u32 pos 8) plen
+    elen <- read-u32-le blob p2
+    let eaddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 p2 4))
+    let next-pos = wrapping-add-u32 (wrapping-add-u32 p2 4) elen
+    r1 <- resolve-path-dma paddr plen 0 0 out-rel 2048
+    r2 <- resolve-full-path-dma root-addr root-len paddr plen 0 0 out-full 2048
+    if exp-ok then
+      if ne-u8 r1.sp-status path-ok || ne-u8 r2.sp-status path-ok then
+        from-i64 (u32-to-i64 (wrapping-add-u32 idx 201))
+        else if ne-u32 r1.sp-len elen || not (mem-eq out-rel eaddr elen) then
+          from-i64 (u32-to-i64 (wrapping-add-u32 idx 401))
+        else if not (mem-eq out-full root-addr root-len) || ne-u8 (raw-load-u8 (wrapping-add-i64 out-full (u32-to-i64 root-len))) 47 then
+          from-i64 (u32-to-i64 (wrapping-add-u32 idx 601))
+        else
+          run-vecs blob next-pos (wrapping-add-u32 idx 1) total out-rel out-full root-addr root-len
+      else
+        if eq-u8 r1.sp-status path-ok || eq-u8 r2.sp-status path-ok then
+          from-i64 (u32-to-i64 (wrapping-add-u32 idx 1))
+          else
+            run-vecs blob next-pos (wrapping-add-u32 idx 1) total out-rel out-full root-addr root-len
+
+main: [IO, MVar] Int
+main = do
+  dma <- engine-dma-alloc 65536 4096
+  if eq-u64 dma 0 then 999
+    else do
+      let blob = wrapping-u64-to-i64 dma
+      let out-rel = wrapping-add-i64 blob 49152
+      let out-full = wrapping-add-i64 out-rel 4096
+      let root-addr = wrapping-add-i64 out-full 4096
+      -- "/srv/www" (8 bytes)
+      _0 <- raw-store-u8 root-addr 47
+      _1 <- raw-store-u8 (wrapping-add-i64 root-addr 1) 115
+      _2 <- raw-store-u8 (wrapping-add-i64 root-addr 2) 114
+      _3 <- raw-store-u8 (wrapping-add-i64 root-addr 3) 118
+      _4 <- raw-store-u8 (wrapping-add-i64 root-addr 4) 47
+      _5 <- raw-store-u8 (wrapping-add-i64 root-addr 5) 119
+      _6 <- raw-store-u8 (wrapping-add-i64 root-addr 6) 119
+      _7 <- raw-store-u8 (wrapping-add-i64 root-addr 7) 119
+      got <- load-blob "__CORPUS_PATH__" blob 49152
+      case le-i64 got 4 of
+        True -> do
+          _ <- engine-dma-free dma 65536
+          998
+        False -> do
+          total <- read-u32-le blob 0
+          rc <- run-vecs blob 4 0 total out-rel out-full root-addr 8
+          _ <- engine-dma-free dma 65536
+          rc

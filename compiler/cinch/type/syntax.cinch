@@ -1,0 +1,1447 @@
+import algebra/semigroup
+import category/foldable (Foldable)
+import cinch/ast (Expr)
+import cinch/document
+import cinch/index
+import cinch/nominal (decode-identity, global-data-core-list, global-data-string-length)
+import cinch/promote
+import cinch/proof-goals (ProofGoalSnapshot)
+import cinch/report (Diagnostic)
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
+import cinch/soa/table (SlotIndex, slot-index-empty, slot-index-insert, slot-index-lookup)
+import cinch/structural
+import cinch/structural-document
+import cinch/total (TotalFunction, total-function-document, total-identity)
+import data/array-list (
+  ArrayList, arraylist-empty, arraylist-foldl, arraylist-get, arraylist-length, arraylist-push,
+  arraylist-set
+)
+import data/bool as bool
+import data/char (is-ascii-alpha, is-ascii-digit)
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/int (div, rem)
+import data/list (
+  all, any, elem, filter, filter-map, find-index, foldl, foldr, lookup, map, zip, zip-with
+)
+import data/list as list
+import data/machine (bit-and-u64, bit-or-u64, gt-u64, lt-u64, wrapping-shl-u64, wrapping-u64-to-u32)
+import data/nat (from-int, to-int)
+import data/option as option
+import data/string (byte-length, compare, slice)
+import data/string as string
+import prim/machine (ge-i64, lt-i64)
+import relation/eq (Eq)
+import text/lex/token (Span)
+import text/show (Show, int-to-string, show)
+
+export FamilyIndex, empty-family-index, index-families, lookup-family, lookup-nullary-family
+export ArrowUsage, BufferLength, Cell (..), CellStore (..), Eq_ArrowUsage, Eq_IndexMeasure,
+  ErrorLog (..), IndexMeasure, IntrinsicOrigin (..), KEffect, KFun, KProp, KRegion, KRow, KType,
+  KValue, Kind, MismatchError, PendingComparison, PendingFloat, PendingNumber (..), PlainError,
+  QCons, QEnd, Quant (..), Quants, ReplaceBound, ReplaceMeta, ReplaceRigid, Show_ArrowUsage,
+  Show_IndexMeasure, Store (..), StoreError, TypeFamilyRule (..), TypeFamilyRuleSet (..),
+  TypeSubstitution, UApp, UArg, UBound, UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff,
+  UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget,
+  UIndexList, UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural,
+  UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite,
+  UPropForall, UPropIff, UPropImplies, UPropLit, UPropNonNegative, UPropNonZero,
+  UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive,
+  UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire, URigid, URow, URowJoin, USigma,
+  UTuple, UType, UUsageArrow, UVia, UsageAffine, UsageMany, UsageOne, UsageZero, WordToNat,
+  add-error, append-effects, arrow-usage-text, borrow-constructor-kind, both-index-terms,
+  carrier-tree, cell, cells-max-level, comparison-literals-at, computational-arrow, contains-id,
+  core-list-type, diagnostic-type-application, distinct-former-ids, effect-head, empty-cells,
+  escapes, extract-promoted-list, find-cell, find-cell-solution, float-literal-bits,
+  float-literal-format, former-kind, former-scope, former-spine, former-substitution,
+  former-witnesses, has-forall, has-refine-former-head, index-measure-name, index-of-type,
+  index-promotable-carrier, index-result-carrier, integer-bounds, integer-carrier, nonzero-decimal,
+  integer-literal-valid, integer-decimal-valid, number-decimal-valid, is-promoted-fn-head,
+  is-promoted-value-type, joined-row-tails, kind-escapes, kind-free-bound, kind-is-ground,
+  kind-tree, largest-id, later-kind, lower-cell-level, map-uquals, mapped, math-index,
+  math-operation, mathematical-carrier, max-cell-level, merge-ids, natural-carrier,
+  natural-subtraction-defined, normalize-index, normalize-promoted-index, number-literal-valid,
+  pair-all-ids, pair-free-bound, parse-arrow-usage, prepend-error, promotable-carrier,
+  promote-nat-comparison-term, promoted-cons-name, promoted-ctor-name, promoted-nil-name,
+  promoted-str-name, push-cell, put-cell, quant-id-list, quant-names-text, quants-length,
+  quants-list, quants-of, read-former-ids, readable-identities, refinement-pi, remove-id,
+  remove-ids, rename-quants, same-arrow-usage, same-compare-rel, same-index-measure, same-tag,
+  sigma-pi, store-error-count, strip-ctor-prefix, structural-alpha-slot,
+  structural-arithmetic-valid, structural-pairs, tree, tree-natural, type-all-ids, type-application,
+  type-free-bound, type-text, uquals-length, value-carrier, value-index-pairs, value-kind,
+  wide-carrier, without-quant-ids, without-type-pair
+
+data IndexMeasure
+  | WordToNat: IndexMeasure
+  | BufferLength: IndexMeasure
+
+index-measure-name: IndexMeasure -> String
+index-measure-name measure = case measure of WordToNat -> "toNat"; BufferLength -> "length"
+same-index-measure: IndexMeasure -> IndexMeasure -> Bool
+same-index-measure a b = case a of
+  WordToNat -> case b of WordToNat -> True; other -> False
+  BufferLength -> case b of BufferLength -> True; other -> False
+
+instance Eq_IndexMeasure: Eq IndexMeasure
+  (==) a b = same-index-measure a b
+  (/=) a b = bool/not (same-index-measure a b)
+
+instance Show_IndexMeasure: Show IndexMeasure
+  show m = index-measure-name m
+
+instance Eq_ArrowUsage: Eq ArrowUsage
+  (==) a b = same-arrow-usage a b
+  (/=) a b = bool/not (same-arrow-usage a b)
+
+instance Show_ArrowUsage: Show ArrowUsage
+  show u = arrow-usage-text u
+
+data Kind
+  | KType: Kind
+  | KProp: Kind
+  | KRegion: Kind
+  | KEffect: Kind
+  | KRow: Kind
+  | KFun: Kind -> Kind -> Kind
+  -- The type a value inhabits, held directly. `Kind`, `Quants`, `Quant`
+  -- and `UType` are one mutually recursive group and every occurrence is
+  -- a direct constructor field, so the group is strictly positive
+  -- (design/mutual-data-groups.md section 2).
+  | KValue: UType -> Kind
+
+data ArrowUsage
+  | UsageZero: ArrowUsage
+  | UsageOne: ArrowUsage
+  | UsageAffine: ArrowUsage
+  | UsageMany: ArrowUsage
+
+-- A polytype's binders, as a spine. `UForall` cannot hold `List Quant`:
+-- `Quant` names `Kind`, which names `UType`, so those declarations form
+-- one recursive group, and clause 4 of the positivity rule admits a group
+-- member only as a direct occurrence, never nested inside another type
+-- constructor such as `List`. The spine keeps every occurrence direct,
+-- the same encoding `cinch/ast` uses for statement lists.
+data Quants
+  | QEnd: Quants
+  | QCons: Quant -> Quants -> Quants
+
+data UQuals
+  | UQEnd: UQuals
+  | UQCons: String -> UType -> UQuals -> UQuals
+
+data Quant = {
+  id: Nat,
+  name: String,
+  kind: Kind,
+  only: Bool,
+}
+data UType
+  | UPropLit: Bool -> UType
+  | UCompare: String -> UType -> UType -> UType
+  | UPropAnd: UType -> UType -> UType
+  | UPropOr: UType -> UType -> UType
+  | UPropNot: UType -> UType
+  | UPropImplies: UType -> UType -> UType
+  | UPropIff: UType -> UType -> UType
+  | UPropForall: String -> UType -> UType -> UType
+  | UPropExists: String -> UType -> UType -> UType
+  | UPropApp: String -> UType -> UType
+  -- Structural predicate identity is retained. Logical discharge may
+  -- read it as inequality to zero; type conversion must not erase it.
+  | UPropNonZero: UType -> UType
+  | UPropNonZeroPending: UType -> UType
+  | UPropNotNull: UType -> UType
+  -- The two container predicates of the closed decidable vocabulary
+  -- that decide over a shape rather than a numeral: every byte of a text
+  -- value below 128 (`Ascii`), every adjacent pair non-decreasing
+  -- (`Ordered`). Both are structural: the checker decides them over
+  -- constructor forms, the runtime decides them under `decide`.
+  | UPropAscii: UType -> UType
+  | UPropOrdered: UType -> UType
+  | UPropNotNaN: UType -> UType
+  | UPropFinite: UType -> UType
+  | UPropPositive: UType -> UType
+  | UPropNonNegative: UType -> UType
+  -- Required propositions are part of the type, never a cast to its body.
+  | URequire: UType -> UType -> UType
+  -- The value binder scopes its predicate only; the runtime carrier is
+  -- retained explicitly. No unification rule forgets this predicate.
+  | URefine: Nat -> String -> UType -> UType -> UType
+  -- A closed checked refinement abstracted over proper type parameters.
+  -- Its applications keep their spine for higher-kinded inference.
+  | URefineFormer: String -> list/List Nat -> UType -> UType
+  | UCon: String -> Kind -> UType
+  | UBound: Nat -> String -> Kind -> UType
+  | URigid: Nat -> String -> Nat -> Kind -> UType
+  | UMeta: Nat -> Kind -> UType
+  | UIndex: UType -> IndexTerm -> UType
+  -- Typed value-index nodes preserve the input carrier through formal
+  -- substitution. Projection is not permission to weaken a binder sort.
+  | UIndexForget: UType -> UType
+  | UIndexByteLength: UType -> UType
+  | UIndexMeasure: IndexMeasure -> UType -> UType
+  | UIndexStringLength: UType -> UType
+  | UIndexBorrowRead: UType -> UType
+  -- A checked executable body and typed argument spine retain the evidence
+  -- lost by a bare IApply/IGlobal. This node does not license a source call
+  -- until Core also matches its actual defining function and arguments.
+  -- The defining constructor scheme is either a unary arrow with its
+  -- typed operand or a nominal result with UEnd for a nullary constructor.
+  | UIndexConstructor: String -> UType -> UType -> UType
+  -- Nil has an empty spine. Cons records the typed head and tail.
+  | UIndexList: UType -> UType -> UType
+  -- A tuple value retains its complete carrier and exact field spine.
+  | UIndexTuple: UType -> UType -> UType
+  | UIndexCall: TotalFunction -> UType -> UType
+  -- Carrier templates are canonical trees, not names. Keeping their
+  -- checked graph independent of UType preserves strict positivity.
+  | UIndexStructural: StructuralFunction Json -> UType -> UType -> UType
+  | UIndexPromote: UType -> UType
+  | UIndexMath: String -> UType -> UType -> UType
+  | UPi: Nat -> String -> UType -> UType -> UType -> UType
+  | UApp: UType -> UType -> UType
+  | UFun: UType -> UType -> UType
+  | UFunEff: UType -> UType -> UType -> UType
+  -- Usage annotates a single computational arrow, preserving its row and
+  -- any dependent binder. The enclosed arrow must be unannotated.
+  | UUsageArrow: ArrowUsage -> UType -> UType
+  -- The domain is a proposition, not a runtime carrier. Applying an
+  -- erased argument still performs the call and its latent effects.
+  | UProofFun: UType -> UType -> UType -> UType
+  | URow: UType -> UType
+  | URowJoin: UType -> UType -> UType
+  | UTuple: UType -> UType
+  | USigma: Nat -> String -> UType -> UType -> UType
+  -- A nested polymorphic type (design/rank-n-polymorphism.md): its
+  -- binders are `UBound` ids unique in the store, exactly as a scheme's,
+  -- so substitution never captures one. No metavariable is ever bound
+  -- to a type containing it (predicativity, `bind-other`).
+  | UForall: Quants -> UType -> UType
+  -- A first-class `using (...) => body` qualified type (higher-rank
+  -- capability/dictionary abstraction). Predicative like `UForall`.
+  | UQual: UQuals -> UType -> UType
+  | UVia: UType -> String -> UType
+  | UArg: UType -> UType -> UType
+  | UEnd: UType
+  | UError: UType
+
+parse-arrow-usage: String -> Option ArrowUsage
+parse-arrow-usage text = case text of
+  "%0" -> Some UsageZero
+  "%1" -> Some UsageOne
+  "%aff" -> Some UsageAffine
+  "%many" -> Some UsageMany
+  _ -> None
+
+arrow-usage-text: ArrowUsage -> String
+arrow-usage-text usage = case usage of
+  UsageZero -> "%0"
+  UsageOne -> "%1"
+  UsageAffine -> "%aff"
+  UsageMany -> "%many"
+
+-- Two independent single-constructor tests, not a pair: `case (x, y)`
+-- would allocate the pair block on every call.
+same-arrow-usage: ArrowUsage -> ArrowUsage -> Bool
+same-arrow-usage first second = case first of
+  UsageZero -> case second of UsageZero -> True; other -> False
+  UsageOne -> case second of UsageOne -> True; other -> False
+  UsageAffine -> case second of UsageAffine -> True; other -> False
+  UsageMany -> case second of UsageMany -> True; other -> False
+
+-- Inspect one arrow's shape while retaining its usage in the owning type.
+computational-arrow: UType -> Bool
+computational-arrow ty = case ty of
+  UFun a b -> True
+  UFunEff a row b -> True
+  UPi id name domain row result -> True
+  other -> False
+
+later-kind: Kind
+later-kind = KFun KType KType
+value-kind: UType -> Kind
+value-kind carrier = KValue carrier
+value-carrier: Kind -> Option UType
+value-carrier kind = case kind of KValue carrier -> Some carrier; other -> None
+tree: String -> list/List Json -> Json
+tree tag fields = JArr (JStr tag) (tree-fields fields)
+tree-fields: list/List Json -> Json
+tree-fields fields = foldr JArr JArrEnd fields
+kind-tree: Kind -> Json
+kind-tree kind = case kind of
+  KType -> JStr "Type"
+  KProp -> JStr "Prop"
+  KRegion -> JStr "Region"
+  KEffect -> JStr "Effect"
+  KRow -> JStr "Row"
+  KFun a b -> tree "kind-fun" [kind-tree a, kind-tree b]
+  KValue carrier -> tree "value" [carrier-tree carrier]
+carrier-tree: UType -> Json
+carrier-tree ty = case ty of
+  UPropLit value -> tree "prop-literal" [JBool value]
+  UCompare relation left right -> tree "prop-compare" [JStr relation, carrier-tree left, carrier-tree right]
+  UPropAnd left right -> tree "prop-and" [carrier-tree left, carrier-tree right]
+  UPropImplies left right -> tree "prop-implies" [carrier-tree left, carrier-tree right]
+  UPropIff left right -> tree "prop-iff" [carrier-tree left, carrier-tree right]
+  UPropForall name dom body -> tree "prop-forall" [JStr name, carrier-tree dom, carrier-tree body]
+  UPropExists name dom body -> tree "prop-exists" [JStr name, carrier-tree dom, carrier-tree body]
+  UPropApp name args -> tree "prop-app" [JStr name, carrier-tree args]
+  UPropOr left right -> tree "prop-or" [carrier-tree left, carrier-tree right]
+  UPropNot body -> tree "prop-not" [carrier-tree body]
+  UPropNonZero body -> tree "prop-nonzero" [carrier-tree body]
+  UPropNonZeroPending body -> tree "prop-nonzero-pending" [carrier-tree body]
+  UPropNotNull body -> tree "prop-not-null" [carrier-tree body]
+  UPropAscii body -> tree "prop-ascii" [carrier-tree body]
+  UPropOrdered body -> tree "prop-ordered" [carrier-tree body]
+  UPropNotNaN body -> tree "prop-not-nan" [carrier-tree body]
+  UPropFinite body -> tree "prop-finite" [carrier-tree body]
+  UPropPositive body -> tree "prop-positive" [carrier-tree body]
+  UPropNonNegative body -> tree "prop-non-negative" [carrier-tree body]
+  URequire predicates body -> tree "required" [carrier-tree predicates, carrier-tree body]
+  URefine id name carrier predicate -> tree "refined" [JNum (to-int id), JStr name, carrier-tree carrier, carrier-tree predicate]
+  URefineFormer name ids body -> tree "refinement-former" [JStr name, former-id-tree ids, carrier-tree body]
+  UCon name kind -> tree "con" [JStr name, kind-tree kind]
+  UBound id name kind -> tree "bound" [JNum (to-int id), JStr name, kind-tree kind]
+  URigid id name level kind -> tree "rigid" [JNum (to-int id), JStr name, JNum (to-int level), kind-tree kind]
+  UMeta id kind -> tree "meta" [JNum (to-int id), kind-tree kind]
+  UIndex carrier value -> tree "index" [carrier-tree carrier, index-tree value]
+  UIndexForget value -> tree "index-forget" [carrier-tree value]
+  UIndexByteLength value -> tree "index-byte-length" [carrier-tree value]
+  UIndexMeasure measure value -> tree (case measure of WordToNat -> "index-to-nat"; BufferLength -> "index-buffer-length") [carrier-tree value]
+  UIndexStringLength value -> tree "index-string-length" [carrier-tree value]
+  UIndexBorrowRead value -> tree "index-borrow-read" [carrier-tree value]
+  UIndexConstructor name arrow input -> tree "index-constructor" [JStr name, carrier-tree arrow, carrier-tree input]
+  UIndexList element fields -> tree "index-list" [carrier-tree element, carrier-tree fields]
+  UIndexTuple element fields -> tree "index-tuple" [carrier-tree element, carrier-tree fields]
+  UIndexCall function args -> tree "index-total-call" [total-function-document function, JStr (total-identity function), carrier-tree args]
+  UIndexStructural function actuals args -> tree "index-structural-call" [structural-document (\value -> value) function, carrier-tree actuals, carrier-tree args]
+  UIndexPromote value -> tree "index-promote" [carrier-tree value]
+  UIndexMath op left right -> tree "index-math" [JStr op, carrier-tree left, carrier-tree right]
+  UPi id name domain row result -> tree "pi" [JNum (to-int id), JStr name, carrier-tree domain, carrier-tree row, carrier-tree result]
+  UApp f x -> tree "app" [carrier-tree f, carrier-tree x]
+  UFun a b -> tree "fun" [carrier-tree a, carrier-tree b]
+  UFunEff a row b -> tree "effect-fun" [carrier-tree a, carrier-tree row, carrier-tree b]
+  UUsageArrow usage arrow -> tree "usage-fun" [JStr (arrow-usage-text usage), carrier-tree arrow]
+  UProofFun a row b -> tree "proof-fun" [carrier-tree a, carrier-tree row, carrier-tree b]
+  URow labels -> tree "row" [carrier-tree labels]
+  URowJoin a b -> tree "row-join" [carrier-tree a, carrier-tree b]
+  UTuple fields -> tree "tuple" [carrier-tree fields]
+  USigma id name domain body -> tree "sigma" [JNum (to-int id), JStr name, carrier-tree domain, carrier-tree body]
+  UForall qs body -> tree "forall" [quants-trees qs, carrier-tree body]
+  UQual qs body -> tree "qual" [uqual-trees qs, carrier-tree body]
+  UVia inner inst -> tree "via" [carrier-tree inner, JStr inst]
+  UArg a rest -> tree "arg" [carrier-tree a, carrier-tree rest]
+  UEnd -> JStr "end"
+  UError -> JStr "error"
+uqual-trees: UQuals -> Json
+uqual-trees qs = case qs of
+  UQEnd -> JArrEnd
+  UQCons name ty rest -> JArr (tree "qual-item" [JStr name, carrier-tree ty]) (uqual-trees rest)
+quants-trees: Quants -> Json
+quants-trees qs = case qs of
+  QEnd -> JArrEnd
+  QCons (Quant id name kind only) rest -> JArr (tree "quant" [JNum (to-int id), JStr name, kind-tree kind, JBool only]) (quants-trees rest)
+quant-trees: list/List Quant -> Json
+quant-trees qs = case qs of
+  [] -> JArrEnd
+  (Quant id name kind only) : rest -> JArr (tree "quant" [JNum (to-int id), JStr name, kind-tree kind, JBool only]) (quant-trees rest)
+same-tag: String -> String -> Bool
+same-tag a b = a == b
+tree-natural: Json -> Option Nat
+tree-natural value = case value of JNum n -> if n < 0 then None else Some (from-int n); other -> None
+former-id-tree: list/List Nat -> Json
+former-id-tree ids = foldr (\id rest -> JArr (JNum (to-int id)) rest) JArrEnd ids
+read-former-ids: Json -> Option (list/List Nat)
+read-former-ids doc = case doc of
+  JArrEnd -> Some []
+  JArr first rest -> case tree-natural first of
+    Some id -> case read-former-ids rest of
+      Some ids -> Some (id : ids)
+      None -> None
+    None -> None
+  other -> None
+kind-is-ground: Kind -> Bool
+kind-is-ground kind = case kind of
+  KValue _ -> False
+  KFun a b -> kind-is-ground a && kind-is-ground b
+  other -> True
+quants-of: list/List Quant -> Quants
+quants-of = foldr QCons QEnd
+
+quants-list: Quants -> list/List Quant
+quants-list qs = case qs of QEnd -> []; QCons q rest -> q : (quants-list rest)
+quants-length: Quants -> Nat
+quants-length qs = case qs of QEnd -> 0; QCons q rest -> 1 + quants-length rest
+
+uquals-length: UQuals -> Nat
+uquals-length qs = case qs of UQEnd -> 0; UQCons name ty rest -> 1 + uquals-length rest
+map-uquals: (UType -> UType) -> UQuals -> UQuals
+map-uquals f qs = case qs of UQEnd -> UQEnd; UQCons name ty rest -> UQCons name (f ty) (map-uquals f rest)
+
+data Cell = {
+  id: Nat,
+  level: Nat,
+  kind: Kind,
+  solution: Option UType,
+}
+
+-- Structure-of-Arrays unification cell arena (Zig-style parallel columns).
+--   * `levels`: unboxed `ArrayList U64` (8 levels per 64-byte cache line)
+--   * `kinds`: contiguous `ArrayList Kind`
+--   * `solutions`: contiguous `ArrayList (Option UType)`
+--   * `slots`: O(1) dense `SlotIndex` (`Nat -> U64`) with sparse spillover
+--   * `max-level`: cached upper bound over `levels` (`levels-dirty` tracks lowering)
+-- Copy-on-write `ArrayList` updates mutate in place with zero allocations
+-- when uniquely owned while preserving persistent snapshots during trial
+-- unification.
+data CellStore = {
+  levels: ArrayList U64,
+  kinds: ArrayList Kind,
+  solutions: ArrayList (Option UType),
+  slots: SlotIndex,
+  max-level: U64,
+  levels-dirty: Bool,
+}
+
+empty-cells: CellStore
+empty-cells = CellStore {
+  levels = arraylist-empty,
+  kinds = arraylist-empty,
+  solutions = arraylist-empty,
+  slots = slot-index-empty,
+  max-level = 0,
+  levels-dirty = False,
+}
+data PendingNumber
+  | PendingNumber: Span -> UType -> Int -> String -> PendingNumber
+  | PendingFloat: Span -> UType -> String -> PendingNumber
+  | PendingComparison: Span -> UType -> list/List String -> PendingNumber
+  -- A list literal: its container, then its element.
+  | PendingContainer: Span -> UType -> UType -> PendingNumber
+-- Trial unification compares the sizes of immutable diagnostic snapshots.
+-- Retain the count with the reversed list so trial checks need no traversal.
+-- Mismatch diagnostics stay unrendered as pure algebraic data until
+-- `store-errors` is read, keeping rolled-back trials cheap while making
+-- `Store` structurally `Share`.
+data StoreError
+  | PlainError: Diagnostic -> StoreError
+  | MismatchError: String -> Span -> UType -> UType -> StoreError
+data TypeFamilyRule = {
+  vars: list/List Nat,
+  lhs: UType,
+  rhs: UType,
+}
+data TypeFamilyRuleSet = {
+  identity: String,
+  arity: Nat,
+  closed: Bool,
+  returns-idx: Bool,
+  rules: list/List TypeFamilyRule,
+}
+-- Most constructor heads are ordinary data. Reject impossible byte lengths
+-- before hashing a qualified name. Collisions still use the full identity.
+data FamilyIndex = {
+  families: HashMap String TypeFamilyRuleSet,
+  lengths: U64,
+  nullary-lengths: U64,
+}
+empty-family-index: FamilyIndex
+empty-family-index = FamilyIndex empty 0 0
+family-length-bit: String -> U64
+family-length-bit name = wrapping-shl-u64 1 (wrapping-u64-to-u32 (nat-to-u64-clamped (byte-length name)))
+index-families: list/List TypeFamilyRuleSet -> FamilyIndex
+index-families fams = case fams of
+  [] -> empty-family-index
+  first : rest -> case index-families rest of
+    FamilyIndex entries lengths nullary ->
+      let bit = family-length-bit first.identity in
+      FamilyIndex (hash-map/insert first.identity first entries) (bit-or-u64 lengths bit)
+        (if first.arity == 0 then bit-or-u64 nullary bit else nullary)
+lookup-family: String -> FamilyIndex -> Option TypeFamilyRuleSet
+lookup-family name index =
+  if bit-and-u64 index.lengths (family-length-bit name) == 0 then None
+  else hash-map/lookup name index.families
+lookup-nullary-family: String -> FamilyIndex -> Option TypeFamilyRuleSet
+lookup-nullary-family name index =
+  if index.nullary-lengths == 0 || bit-and-u64 index.nullary-lengths (family-length-bit name) == 0 then None
+  else hash-map/lookup name index.families
+
+promoted-nil-name: String
+promoted-nil-name = "ctor:data/core.Nil"
+promoted-cons-name: String
+promoted-cons-name = "ctor:data/core.Cons"
+promoted-ctor-name: String -> Bool
+promoted-ctor-name name = ge-i64 (compare name "ctor:") 0 && lt-i64 (compare name "ctor;") 0
+strip-ctor-prefix: String -> String
+strip-ctor-prefix name = if promoted-ctor-name name then slice name 5 (byte-length name) else name
+promoted-str-name: String -> Bool
+promoted-str-name name = lt-i64 (compare name "#") 0 && ge-i64 (compare name "\"") 0
+extract-promoted-list: UType -> Option (list/List UType)
+extract-promoted-list ty = case ty of
+  UCon name k | same-tag name promoted-nil-name -> Some []
+  UApp (UApp (UCon name k) h) t | same-tag name promoted-cons-name ->
+    (case extract-promoted-list t of Some rest -> Some (h : rest); None -> None)
+  other -> None
+
+data ErrorLog = {
+  count: Nat,
+  errors: list/List StoreError,
+  collect-goals: Bool,
+  current-decl: String,
+  goals: list/List ProofGoalSnapshot,
+  active-reprs: list/List (String, String),
+  pattern-warnings: list/List (String, Span, String),
+}
+data Store = {
+  label: String,
+  next: Nat,
+  level: Nat,
+  cells: CellStore,
+  errors: ErrorLog,
+  numbers: list/List PendingNumber,
+  law-scope: Bool,
+  let-depth: Nat,
+  type-families: list/List TypeFamilyRuleSet,
+  promoted: list/List PromotedFn,
+  solve-epoch: Nat,
+  intrinsic-origins: list/List IntrinsicOrigin,
+  type-family-map: FamilyIndex,
+}
+data IntrinsicOrigin = {
+  owner: String,
+  s: Span,
+  runtime-symbol: String,
+  defining-symbol: String,
+  ty: UType,
+  quoted-source: Option Expr,
+}
+store-error-count: Store -> Nat
+store-error-count st = st.errors.count
+
+prepend-error: StoreError -> ErrorLog -> ErrorLog
+prepend-error diagnostic log = ErrorLog { ..log, count = log.count + 1, errors = diagnostic : log.errors }
+
+add-error: Span -> String -> Store -> Store
+add-error sp message st =
+  Store { ..st, errors = prepend-error (PlainError (Diagnostic st.label sp message)) st.errors }
+
+max-cell-level: Nat -> Nat -> Nat
+max-cell-level a b = if a > b then a else b
+
+set-col: forall a. ArrayList a -> U64 -> a -> ArrayList a
+set-col col idx val = case arraylist-set col idx val of
+  Some updated -> updated
+  None -> col
+
+-- | O(1) amortized push across the 3 parallel SoA columns.
+push-cell: Cell -> CellStore -> CellStore
+push-cell current cs =
+  let
+    slot = arraylist-length cs.levels
+    lev-u64 = nat-to-u64-clamped current.level
+    next-max = if gt-u64 lev-u64 cs.max-level then lev-u64 else cs.max-level
+  in CellStore {
+    levels = arraylist-push cs.levels lev-u64,
+    kinds = arraylist-push cs.kinds current.kind,
+    solutions = arraylist-push cs.solutions current.solution,
+    slots = slot-index-insert current.id slot cs.slots,
+    max-level = next-max,
+    levels-dirty = cs.levels-dirty,
+  }
+
+-- | O(1) lookup reconstructing a `Cell` from the 3 parallel columns.
+cell: Nat -> CellStore -> Option Cell
+cell id cs = case slot-index-lookup id cs.slots of
+  None -> None
+  Some slot ->
+    case arraylist-get cs.levels slot of
+      None -> None
+      Some lev -> case arraylist-get cs.kinds slot of
+        None -> None
+        Some kind -> case arraylist-get cs.solutions slot of
+          None -> None
+          Some sol -> Some (Cell id (u64-to-nat-clamped lev) kind sol)
+
+find-cell: Nat -> Store -> Option Cell
+find-cell id st = cell id st.cells
+
+-- | Hot-path column-only read of a cell's solution without touching `levels`
+-- or `kinds` or allocating a `Cell` record.
+find-cell-solution: Nat -> Store -> Option (Option UType)
+find-cell-solution id st = case slot-index-lookup id st.cells.slots of
+  None -> None
+  Some slot -> arraylist-get st.cells.solutions slot
+
+-- | O(1) column-only level lowering: touches ONLY the unboxed `levels` column,
+-- leaving `kinds` and `solutions` untouched in cache.
+lower-cell-level: Nat -> Nat -> Store -> Store
+lower-cell-level id limit st =
+  let cs = st.cells
+  in case slot-index-lookup id cs.slots of
+    None -> st
+    Some slot -> case arraylist-get cs.levels slot of
+      None -> st
+      Some old-lev ->
+        let lim-u64 = nat-to-u64-clamped limit
+        in if gt-u64 old-lev lim-u64 then
+          let
+            dirty = cs.levels-dirty || (bool/not (lt-u64 old-lev cs.max-level))
+            next-cs = CellStore { ..cs, levels = set-col cs.levels slot lim-u64, levels-dirty = dirty }
+          in Store { ..st, cells = next-cs }
+        else st
+
+-- | Maximum active level across all cells. O(1) when clean; otherwise a tight
+-- linear scan over the unboxed `levels: ArrayList U64` column only.
+cells-max-level: CellStore -> Nat
+cells-max-level cs =
+  if bool/not cs.levels-dirty then u64-to-nat-clamped cs.max-level
+  else u64-to-nat-clamped (arraylist-foldl (\acc lev -> if gt-u64 lev acc then lev else acc) 0 cs.levels)
+
+-- | O(1) COW in-place update of an existing cell across parallel columns.
+replace-cell: Nat -> Cell -> CellStore -> CellStore
+replace-cell id replacement cs = case slot-index-lookup id cs.slots of
+  None -> cs
+  Some slot ->
+    let
+      lev-u64 = nat-to-u64-clamped replacement.level
+      old-lev = case arraylist-get cs.levels slot of Some l -> l; None -> 0
+      next-max = if gt-u64 lev-u64 cs.max-level then lev-u64 else cs.max-level
+      dirty = cs.levels-dirty || (lt-u64 lev-u64 old-lev && bool/not (lt-u64 old-lev cs.max-level))
+    in CellStore {
+      levels = set-col cs.levels slot lev-u64,
+      kinds = set-col cs.kinds slot replacement.kind,
+      solutions = set-col cs.solutions slot replacement.solution,
+      slots = cs.slots,
+      max-level = next-max,
+      levels-dirty = dirty,
+    }
+
+-- Both callers found this ID in the same store before lowering or solving
+-- it. Only fresh-meta inserts, and its new ID exceeds all existing IDs.
+put-cell: Cell -> Store -> Store
+put-cell c st =
+  let next-epoch = case c.solution of Some _ -> st.solve-epoch + 1; None -> st.solve-epoch
+  in Store { ..st, cells = replace-cell c.id c st.cells, solve-epoch = next-epoch }
+
+type-application: UType -> UType -> UType
+type-application head argument = case head of
+  UApp (UCon name (KFun KType (KFun KType KType))) domain ->
+    if same-tag name "(->)" then UFun domain argument else UApp head argument
+  other -> UApp head argument
+former-kind: list/List Nat -> Kind
+former-kind = foldr (\_ acc -> KFun KType acc) KType
+
+former-spine: UType -> list/List UType -> (UType, list/List UType)
+former-spine ty args = case ty of UApp head value -> former-spine head (value : args); other -> (ty, args)
+
+former-substitution: list/List Nat -> list/List UType -> list/List (Nat, UType)
+former-substitution = zip-with (\id actual -> (id, actual))
+-- Opening the structural view is explicit. Inference and export keep the
+-- original application so that matching a higher-kinded parameter can
+-- recover the checked former and its actual arguments.
+former-witnesses: list/List Nat -> Nat -> list/List UType
+former-witnesses ids next = case ids of
+  [] -> []
+  id : rest -> (UBound next "#refinement-parameter" KType) : (former-witnesses rest (next + 1))
+has-refine-former-head: UType -> Bool
+has-refine-former-head ty = case ty of
+  URefineFormer _ _ _ -> True
+  UApp head _ -> has-refine-former-head head
+  other -> False
+index-of-type: UType -> Option IndexTerm
+index-of-type ty = case ty of
+  UIndexCall function args -> None
+  UIndexStructural function actuals args -> None
+  UIndexByteLength value -> case index-of-type value of Some input -> Some (IApply (IGlobal "<intrinsic>.bytes-length") input); None -> None
+  UIndexMeasure measure value -> case index-of-type value of Some input -> Some (IApply (IGlobal (string/concat "<builtin>." (index-measure-name measure))) input); None -> None
+  UIndexStringLength value -> case index-of-type value of Some input -> Some (IApply (IGlobal global-data-string-length) input); None -> None
+  UIndex carrier value -> Some value
+  UMeta id k -> case value-carrier k of Some carrier -> Some (IMeta id); None -> None
+  UBound id name k -> case value-carrier k of Some carrier -> Some (IBound id name); None -> None
+  URigid id name level k -> case value-carrier k of Some carrier -> Some (IRigid id name level); None -> None
+  UCon name k -> case value-carrier k of Some carrier -> Some (IGlobal name); None -> None
+  other -> None
+core-list-type: UType -> UType
+core-list-type element = UApp (UCon (global-data-core-list) (KFun KType KType)) element
+is-promoted-fn-head: UType -> Bool
+is-promoted-fn-head ty = case ty of
+  UCon name _ -> is-promoted-fn-name name
+  UApp f _ -> is-promoted-fn-head f
+  other -> False
+
+is-promoted-value-type: UType -> Bool
+is-promoted-value-type ty = case ty of
+  UCon name _ -> promoted-ctor-name name || promoted-str-name name || is-promoted-fn-name name
+  UApp f _ -> is-promoted-value-type f
+  other -> False
+
+-- The same check as valid-type's UApp arm, allowing promoted functions and promoted values.
+ctor-args-text: UType -> String
+ctor-args-text args = case args of
+  UEnd -> ""
+  UArg x UEnd -> type-text x
+  UArg x rest -> concat-all [type-text x, " ", ctor-args-text rest]
+  other -> type-text args
+
+distinct-former-ids: list/List Nat -> Bool
+distinct-former-ids ids = case ids of [] -> True; id : rest -> bool/not (contains-id id rest) && distinct-former-ids rest
+former-scope: list/List Nat -> list/List Nat -> Bool
+former-scope free bound = all (\id -> contains-id id bound) free
+type-text: UType -> String
+type-text ty = case ty of
+  UPropLit value -> if value then "True#Prop" else "False#Prop"
+  UCompare relation left right -> if same-tag relation "Eq" || same-tag relation "Bisim" then
+    concat-all ["(", relation, " ", type-text left, " ", type-text right, ")"]
+    else concat-all ["(", type-text left, " ", relation, " ", type-text right, ")"]
+  UPropAnd left right -> concat-all ["(", type-text left, " && ", type-text right, ")"]
+  UPropImplies left right -> concat-all ["(", type-text left, " ==> ", type-text right, ")"]
+  UPropIff left right -> concat-all ["(", type-text left, " <-> ", type-text right, ")"]
+  UPropForall name dom body -> concat-all ["(forall (", name, " :: ", type-text dom, "). ", type-text body, ")"]
+  UPropExists name dom body -> concat-all ["(exists (", name, " :: ", type-text dom, "). ", type-text body, ")"]
+  UPropApp name args -> case args of
+    UEnd -> name
+    other -> concat-all ["(", name, " ", type-text args, ")"]
+  UPropOr left right -> concat-all ["(", type-text left, " || ", type-text right, ")"]
+  UPropNot body -> string/concat "not " (type-text body)
+  UPropNonZero body -> string/concat "NonZero " (type-text body)
+  UPropNotNull body -> string/concat "NotNull " (type-text body)
+  UPropAscii body -> string/concat "Ascii " (type-text body)
+  UPropOrdered body -> string/concat "Ordered " (type-text body)
+  UPropNotNaN body -> string/concat "NotNaN " (type-text body)
+  UPropFinite body -> string/concat "Finite " (type-text body)
+  UPropPositive body -> string/concat "Positive " (type-text body)
+  UPropNonNegative body -> string/concat "NonNegative " (type-text body)
+  UPropNonZeroPending body -> string/concat "NonZero " (type-text body)
+  URequire predicates body -> concat-all ["required ", type-text predicates, " => ", type-text body]
+  URefine id name carrier predicate -> concat-all ["refine (", name, " :: ", type-text carrier, ") with ", type-text predicate]
+  URefineFormer name ids body -> name
+  UCon name k -> if same-tag name promoted-nil-name then "[]" else strip-ctor-prefix name
+  UBound id name k -> name
+  URigid id name lev k -> name
+  UMeta id k -> string/concat "?" (nat-to-string id)
+  UIndex carrier value -> index-display value
+  UIndexForget value -> string/concat "forget-index " (type-text value)
+  UIndexByteLength value -> string/concat "bytes-length-index " (type-text value)
+  UIndexMeasure measure value -> concat-all [index-measure-name measure, "-index ", type-text value]
+  UIndexStringLength value -> string/concat "string-length-index " (type-text value)
+  UIndexBorrowRead value -> string/concat "copyOut " (type-text value)
+  UIndexConstructor name arrow input -> (case input of
+    UEnd -> name
+    UArg _ _ -> concat-all ["(", name, " ", ctor-args-text input, ")"]
+    other -> concat-all ["(", name, " ", type-text input, ")"])
+  UIndexList element fields -> case fields of
+    UEnd -> "Nil"
+    UArg first rest -> concat-all ["(Cons ", type-text first, " ", type-text rest, ")"]
+    other -> "<invalid list index>"
+  UIndexTuple carrier fields -> concat-all ["tuple-index ", type-text carrier, " ", type-text fields]
+  UIndexCall function args -> concat-all ["checked-call ", total-identity function, " ", type-text args]
+  UIndexStructural function actuals args -> concat-all ["checked-structural-call ", structural-identity function, " ", type-text actuals, " ", type-text args]
+  UIndexPromote value -> string/concat "integer-index " (type-text value)
+  UIndexMath op left right -> concat-all ["(", type-text left, " ", op, " ", type-text right, ")"]
+  UPi id name domain row result -> concat-all ["((", name, " :: ", type-text domain, ") ->", type-text row, " ", type-text result, ")"]
+  UApp f x -> case f of
+    UApp (UCon name k) h | same-tag name promoted-cons-name -> (case promoted-list-tail-text x of
+      Some "" -> concat-all ["[", type-text h, "]"]
+      Some tail -> concat-all ["[", type-text h, ", ", tail, "]"]
+      None -> concat-all ["(", type-text f, " ", type-text x, ")"])
+    other -> concat-all ["(", type-text f, " ", type-text x, ")"]
+  UFun a b -> concat-all ["(", type-text a, " -> ", type-text b, ")"]
+  UFunEff a row b -> concat-all ["(", type-text a, " ->", type-text row, " ", type-text b, ")"]
+  UUsageArrow usage arrow -> let marker = arrow-usage-text usage in case arrow of
+    UFun a b -> concat-all ["(", type-text a, " ", marker, " -> ", type-text b, ")"]
+    UFunEff a row b -> concat-all ["(", type-text a, " ", marker, " ->", type-text row, " ", type-text b, ")"]
+    UPi id name domain row result -> concat-all ["((", name, " :: ", type-text domain, ") ", marker, " ->", type-text row, " ", type-text result, ")"]
+    other -> "<invalid usage-annotated arrow>"
+  UProofFun predicate row result -> concat-all ["(erased ", type-text predicate, " ->", type-text row, " ", type-text result, ")"]
+  URow labels -> concat-all ["{", type-text labels, "}"]
+  URowJoin a b -> concat-all ["(", type-text a, " union ", type-text b, ")"]
+  UTuple xs -> concat-all ["(", type-text xs, ")"]
+  USigma id name domain body -> concat-all ["(Sigma (", name, " :: ", type-text domain, "). ", type-text body, ")"]
+  UForall qs body -> concat-all ["(forall", quant-names-text (quants-list qs), ". ", type-text body, ")"]
+  UQual qs body -> concat-all ["(using (", uquals-text qs, ") => ", type-text body, ")"]
+  UVia inner inst -> concat-all ["(", type-text inner, " via ", inst, ")"]
+  UArg x UEnd -> type-text x
+  UArg x rest -> concat-all [type-text x, ", ", type-text rest]
+  UEnd -> ""
+  UError -> "_"
+uquals-text: UQuals -> String
+uquals-text qs = case qs of
+  UQEnd -> ""
+  UQCons name ty UQEnd -> concat-all [name, " :: ", type-text ty]
+  UQCons name ty rest -> concat-all [name, " :: ", type-text ty, ", ", uquals-text rest]
+uquals-escapes: Nat -> UQuals -> Bool
+uquals-escapes level qs = case qs of
+  UQEnd -> False
+  UQCons name ty rest -> escapes level ty || uquals-escapes level rest
+promoted-list-tail-text: UType -> Option String
+promoted-list-tail-text ty = case ty of
+  UCon name k | same-tag name promoted-nil-name -> Some ""
+  UApp (UApp (UCon name k) h) t | same-tag name promoted-cons-name -> (case promoted-list-tail-text t of
+    None -> None
+    Some "" -> Some (type-text h)
+    Some rest -> Some (concat-all [type-text h, ", ", rest]))
+  other -> None
+
+promoted-list-text: list/List UType -> String
+promoted-list-text elems = case elems of
+  [] -> ""
+  [x] -> type-text x
+  x : rest -> concat-all [type-text x, ", ", promoted-list-text rest]
+
+contains-id: Nat -> list/List Nat -> Bool
+contains-id id ids = elem id ids
+merge-ids: list/List Nat -> list/List Nat -> list/List Nat
+merge-ids xs ys = case xs of [] -> ys; n : rest -> merge-ids rest (if contains-id n ys then ys else n : ys)
+has-forall: UType -> Bool
+has-forall ty = case ty of
+  UForall qs body -> True
+  UQual qs body -> True
+  UVia inner inst -> has-forall inner
+  UApp f x -> has-forall f || has-forall x
+  UFun a b -> has-forall a || has-forall b
+  UFunEff a row b -> has-forall a || has-forall b
+  UProofFun a row b -> has-forall a || has-forall b
+  UUsageArrow usage arrow -> has-forall arrow
+  UPi id name domain row result -> has-forall domain || has-forall result
+  UTuple xs -> has-forall xs
+  USigma id name domain body -> has-forall domain || has-forall body
+  UArg x rest -> has-forall x || has-forall rest
+  URequire predicates body -> has-forall body
+  URefine id name carrier predicate -> has-forall carrier
+  other -> False
+-- Lower younger metavariables when they become part of an older one.
+-- A rigid variable from a deeper scope must never escape into it.
+escapes: Nat -> UType -> Bool
+escapes level ty = case ty of
+  UPropLit value -> False
+  UCompare relation left right -> escapes level left || escapes level right
+  UPropAnd left right -> escapes level left || escapes level right
+  UPropImplies left right -> escapes level left || escapes level right
+  UPropIff left right -> escapes level left || escapes level right
+  UPropForall name dom body -> escapes level dom || escapes level body
+  UPropExists name dom body -> escapes level dom || escapes level body
+  UPropApp name args -> escapes level args
+  UPropOr left right -> escapes level left || escapes level right
+  UPropNot body -> escapes level body
+  UPropNonZero body -> escapes level body
+  UPropNotNull body -> escapes level body
+  UPropAscii body -> escapes level body
+  UPropOrdered body -> escapes level body
+  UPropNotNaN body -> escapes level body
+  UPropFinite body -> escapes level body
+  UPropPositive body -> escapes level body
+  UPropNonNegative body -> escapes level body
+  UPropNonZeroPending body -> escapes level body
+  URequire predicates body -> escapes level predicates || escapes level body
+  URefine id name carrier predicate -> escapes level carrier || escapes level predicate
+  URefineFormer name ids body -> escapes level body
+  URigid id name lev k -> lev > level || kind-escapes level k
+  UCon name k -> kind-escapes level k
+  UBound id name k -> kind-escapes level k
+  UMeta id k -> kind-escapes level k
+  UIndexForget value -> escapes level value
+  UIndexByteLength value -> escapes level value
+  UIndexMeasure measure value -> escapes level value
+  UIndexStringLength value -> escapes level value
+  UIndexBorrowRead value -> escapes level value
+  UIndexConstructor name arrow input -> escapes level arrow || escapes level input
+  UIndexList element fields -> escapes level element || escapes level fields
+  UIndexTuple element fields -> escapes level element || escapes level fields
+  UIndexCall function args -> escapes level args
+  UIndexStructural function actuals args -> escapes level actuals || escapes level args
+  UIndexPromote value -> escapes level value
+  UIndexMath op left right -> escapes level left || escapes level right
+  UIndex carrier value -> escapes level carrier || index-escapes level value
+  UPi id name domain row result -> escapes level domain || escapes level row || escapes level result
+  UApp f x -> escapes level f || escapes level x
+  UFun a b -> escapes level a || escapes level b
+  UFunEff a row b -> escapes level a || escapes level row || escapes level b
+  UUsageArrow usage arrow -> escapes level arrow
+  UProofFun a row b -> escapes level a || escapes level row || escapes level b
+  URow labels -> escapes level labels
+  URowJoin a b -> escapes level a || escapes level b
+  UTuple xs -> escapes level xs
+  USigma id name domain body -> escapes level domain || escapes level body
+  UForall qs body -> escapes level body
+  UQual qs body -> uquals-escapes level qs || escapes level body
+  UVia inner inst -> escapes level inner
+  UArg x rest -> escapes level x || escapes level rest
+  other -> False
+kind-escapes: Nat -> Kind -> Bool
+kind-escapes level kind = case kind of
+  KValue carrier -> escapes level carrier
+  KFun a b -> kind-escapes level a || kind-escapes level b
+  other -> False
+diagnostic-type-application: UType -> String
+diagnostic-type-application ty = case ty of
+  UApp head arg -> concat-all [diagnostic-type-application head, " ", type-text arg]
+  other -> type-text ty
+diagnostic-identity: list/List Char -> Option (String, list/List Char)
+diagnostic-identity chars = case chars of
+  prefix : dot : rest | code dot == 46 -> if code prefix == 105 then decode-identity rest
+    else if code prefix == 109 then (case decode-identity rest of
+      Some (owner, separator : member) | code separator == 46 -> (case decode-identity member of
+        Some (name, after) -> Some (concat-all [owner, ".", name], after)
+        None -> None)
+      other -> None)
+    else None
+  other -> None
+list-nat-len: forall a. list/List a -> Nat
+list-nat-len items = case items of
+  [] -> 0
+  x : rest -> 1 + list-nat-len rest
+
+#[decreases(fuel)]
+diagnostic-names-b: Nat -> Bool -> list/List Char -> list/List (String, String)
+diagnostic-names-b fuel boundary chars = if fuel == 0 then [] else case chars of
+  [] -> []
+  c : rest -> case (if boundary then diagnostic-identity chars else None) of
+    Some (name, after) -> (pack (unqualified (unpack name) []), name) : (diagnostic-names-b (fuel - 1) False after)
+    None -> diagnostic-names-b (fuel - 1) (bool/not (identifier-char c)) rest
+
+diagnostic-names: Bool -> list/List Char -> list/List (String, String)
+diagnostic-names boundary chars = diagnostic-names-b (list-nat-len chars) boundary chars
+diagnostic-ambiguous: String -> String -> list/List (String, String) -> Bool
+diagnostic-ambiguous label owner names = any (\(short, full) -> same-tag label short && bool/not (same-tag owner full)) names
+readable-identities: String -> String
+readable-identities text = let chars = unpack text in case diagnostic-names True chars of
+  [] -> text
+  names -> pack (readable-chars names True chars)
+#[decreases(fuel)]
+readable-chars-b: Nat -> list/List (String, String) -> Bool -> list/List Char -> list/List Char
+readable-chars-b fuel names boundary chars = if fuel == 0 then [] else case chars of
+  [] -> []
+  c : rest -> case (if boundary then diagnostic-identity chars else None) of
+    Some (full, after) -> let bare = unqualified (unpack full) [] in
+      (if diagnostic-ambiguous (pack bare) full names then unpack full else bare) <> readable-chars-b (fuel - 1) names False after
+    None -> c : (readable-chars-b (fuel - 1) names (bool/not (identifier-char c)) rest)
+
+readable-chars: list/List (String, String) -> Bool -> list/List Char -> list/List Char
+readable-chars names boundary chars = readable-chars-b (list-nat-len chars) names boundary chars
+identifier-char: Char -> Bool
+identifier-char c = is-ascii-digit c || is-ascii-alpha c || c == '-' || c == '_' || c == '.'
+-- The last dotted segment, so `Data.String.String` reads `String`.
+unqualified: list/List Char -> list/List Char -> list/List Char
+unqualified chars segment = case chars of
+  [] -> reverse segment
+  c : rest -> case (rest, segment) of
+    (next : tail, prior : before) | code c == 46 -> unqualified rest []
+    other -> unqualified rest (c : segment)
+-- The partial (->) constructor can represent an ordinary arrow only.
+-- An inferred row may be solved to empty before matching its application.
+comparison-literals-at: UType -> UType -> UType -> Option (UType, UType)
+comparison-literals-at carrier left right = case left of
+  UIndex ty (IInteger a) -> (case right of
+    UIndex other (IInteger b) | integer-literal-valid carrier a && integer-literal-valid carrier b ->
+      Some (UIndex carrier (IInteger a), UIndex carrier (IInteger b))
+    any -> None)
+  any -> None
+promote-nat-comparison-term: UType -> UType
+promote-nat-comparison-term term = case term of
+  UIndex ty (IInteger n) | natural-carrier ty -> UIndex (UCon "Int" KType) (IInteger n)
+  UIndexMath op l r | same-tag op "+" || same-tag op "*" ->
+    UIndexMath op (promote-nat-comparison-term l) (promote-nat-comparison-term r)
+  other -> UIndexPromote other
+same-compare-rel: String -> String -> Bool
+same-compare-rel a b =
+  same-tag a b || (same-tag a "Eq" && same-tag b "==") || (same-tag a "==" && same-tag b "Eq")
+
+effect-head: UType -> Bool
+effect-head ty = case ty of UCon name kind -> True; UApp f x -> effect-head f; other -> False
+append-effects: UType -> UType -> UType
+append-effects first second = case first of UEnd -> second; UArg label rest -> UArg label (append-effects rest second); other -> UError
+-- Keep every known label together, independently of join association.
+-- Abstract tails retain their identities; no label is assumed to be in one.
+joined-row-tails: list/List UType -> UType
+joined-row-tails tails = case tails of [] -> URow UEnd; [first] -> first; first : rest -> URowJoin first (joined-row-tails rest)
+mapped: Nat -> list/List (Nat, UType) -> Option UType
+mapped = lookup
+data TypeSubstitution
+  | ReplaceBound: TypeSubstitution
+  | ReplaceMeta: TypeSubstitution
+  | ReplaceRigid: TypeSubstitution
+
+without-quant-ids: Quants -> list/List (Nat, UType) -> list/List (Nat, UType)
+without-quant-ids qs pairs = case qs of
+  QEnd -> pairs
+  QCons q rest -> without-quant-ids rest (without-type-pair (q.id) pairs)
+-- `transform-type` over a kind: the kind arms of the map, direct rather
+-- than through `map-kind-types (transform-type mode pairs)`, which built a
+-- closure at every `UCon`/`UBound`/`URigid`/`UMeta` node.
+quant-id-list: list/List Quant -> list/List Nat
+quant-id-list = map (\(Quant id _ _ _) -> id)
+
+quant-names-text: list/List Quant -> String
+quant-names-text = foldr (\(Quant _ name _ _) acc -> concat-all [" ", name, acc]) ""
+
+remove-ids: list/List Nat -> list/List Nat -> list/List Nat
+remove-ids gone ids = foldl (\acc id -> remove-id id acc) ids gone
+
+rename-quants: list/List Quant -> list/List Quant -> list/List (Nat, UType)
+rename-quants = zip-with (\(Quant fid _ _ _) (Quant id name kind _) -> (fid, UBound id name kind))
+
+remove-id: Nat -> list/List Nat -> list/List Nat
+remove-id id = foldr (\first acc -> if id == first then acc else first : acc) []
+index-display: IndexTerm -> String
+index-display value = case value of
+  ICharacter c -> concat-all ["char(", nat-to-string (code c), ")"]
+  IInteger n -> int-to-string n
+  IBound id name -> name
+  IRigid id name level -> name
+  IMeta id -> string/concat "?index" (nat-to-string id)
+  IGlobal name -> name
+  IApply f x -> concat-all ["(", index-display f, " ", index-display x, ")"]
+  ILambda id name body -> concat-all ["(lambda ", name, ". ", index-display body, ")"]
+  IAdd a b -> concat-all ["(", index-display a, " + ", index-display b, ")"]
+  ISubtract a b -> concat-all ["(", index-display a, " - ", index-display b, ")"]
+  IMultiply a b -> concat-all ["(", index-display a, " * ", index-display b, ")"]
+  IProj base field -> concat-all [index-display base, ".", field]
+  IForce inner -> concat-all ["(force ", index-display inner, ")"]
+  IDelay inner -> concat-all ["(delay ", index-display inner, ")"]
+  ICodata name fields -> name
+  ICodataField field val rest -> field
+  ICodataEnd -> ""
+mathematical-carrier: UType -> Bool
+mathematical-carrier carrier = case carrier of UCon name KType -> same-tag name "Nat" || same-tag name "Int"; other -> False
+natural-carrier: UType -> Bool
+natural-carrier carrier = case carrier of UCon name KType -> same-tag name "Nat"; other -> False
+-- Ground scalar and tuple Copy dictionaries have no runtime payload.
+-- A type variable obtains its evidence through the lexical dictionary.
+integer-carrier: UType -> Bool
+integer-carrier carrier = case integer-domain carrier of NonInteger -> False; other -> True
+-- Classify the carrier once. A literal check needs the domain but need
+-- not allocate a pair of mathematical endpoints as proof queries do.
+data IntegerDomain
+  | DomainInt: IntegerDomain
+  | DomainNat: IntegerDomain
+  | DomainI8: IntegerDomain
+  | DomainI16: IntegerDomain
+  | DomainI32: IntegerDomain
+  | DomainI64: IntegerDomain
+  | DomainI128: IntegerDomain
+  | DomainU8: IntegerDomain
+  | DomainU16: IntegerDomain
+  | DomainU32: IntegerDomain
+  | DomainU64: IntegerDomain
+  | DomainU128: IntegerDomain
+  | NonInteger: IntegerDomain
+
+-- The supported bootstrap target uses 64-bit machine words.
+integer-domain: UType -> IntegerDomain
+integer-domain carrier = case carrier of
+  UCon name KType -> case name of
+    "Int" -> DomainInt
+    "Nat" -> DomainNat
+    "I8" -> DomainI8
+    "I16" -> DomainI16
+    "I32" -> DomainI32
+    "I64" -> DomainI64
+    "Isize" -> DomainI64
+    "I128" -> DomainI128
+    "U8" -> DomainU8
+    "U16" -> DomainU16
+    "U32" -> DomainU32
+    "U64" -> DomainU64
+    "Usize" -> DomainU64
+    "U128" -> DomainU128
+    other -> NonInteger
+  other -> NonInteger
+
+integer-bounds: UType -> Option (Int, Int)
+integer-bounds carrier = case integer-domain carrier of
+  DomainI8 -> Some (-128, 127)
+  DomainI16 -> Some (-32768, 32767)
+  DomainI32 -> Some (-2147483648, 2147483647)
+  DomainI64 -> Some (-9223372036854775808, 9223372036854775807)
+  DomainI128 -> Some (-170141183460469231731687303715884105728, 170141183460469231731687303715884105727)
+  DomainU8 -> Some (0, 255)
+  DomainU16 -> Some (0, 65535)
+  DomainU32 -> Some (0, 4294967295)
+  DomainU64 -> Some (0, 18446744073709551615)
+  DomainU128 -> Some (0, 340282366920938463463374607431768211455)
+  other -> None
+
+-- Compare the high limbs instead of materialising a bound wider than
+-- a signed word. For signed values -1 - n maps the negative half onto
+-- the positive half without negating the most negative integer.
+high-word: Int -> Int
+high-word n = div (div n 4294967296) 4294967296
+
+integer-literal-valid: UType -> Int -> Bool
+integer-literal-valid carrier value = case integer-domain carrier of
+  DomainInt -> True
+  DomainNat -> value >= 0
+  DomainI8 -> -128 <= value && value <= 127
+  DomainI16 -> -32768 <= value && value <= 32767
+  DomainI32 -> -2147483648 <= value && value <= 2147483647
+  DomainI64 -> -9223372036854775808 <= value && value <= 9223372036854775807
+  DomainI128 -> high-word (if value < 0 then -1 - value else value) <= 9223372036854775807
+  DomainU8 -> value >= 0 && value <= 255
+  DomainU16 -> value >= 0 && value <= 65535
+  DomainU32 -> value >= 0 && value <= 4294967295
+  DomainU64 -> value >= 0 && div value 4294967296 < 4294967296
+  DomainU128 -> value >= 0 && div (high-word value) 4294967296 < 4294967296
+  NonInteger -> False
+
+-- Core stores validated decimal syntax. Compare long magnitudes before
+-- trusting the host Int, which can be narrower than the target carrier.
+decimal-at-most: String -> String -> Bool
+decimal-at-most digits limit =
+  let n = byte-length digits
+      m = byte-length limit
+  in n < m || (n == m && bool/not (lt-i64 (compare limit digits) 0))
+
+#[diverges]
+significant-digits: String -> Nat -> Nat -> String
+significant-digits text start end =
+  if start + 1 < end && slice text start (start + 1) == "0" then significant-digits text (start + 1) end
+  else if start == 0 then text else slice text start end
+
+-- For decimal syntax that has already passed carrier validation.
+nonzero-decimal: String -> Bool
+nonzero-decimal text =
+  let start = if slice text 0 1 == "-" then 1 else 0 in
+  significant-digits text start (byte-length text) /= "0"
+
+integer-decimal-valid: UType -> Int -> String -> Bool
+integer-decimal-valid carrier value text =
+  let n = byte-length text in
+  if n < 19 then integer-literal-valid carrier value else
+    let negative = slice text 0 1 == "-"
+        digits = significant-digits text (if negative then 1 else 0) n
+    in if byte-length digits < 19 then integer-literal-valid carrier value else
+      case integer-domain carrier of
+        DomainInt -> True
+        DomainNat -> bool/not negative
+        DomainI64 -> decimal-at-most digits (if negative then "9223372036854775808" else "9223372036854775807")
+        DomainI128 -> decimal-at-most digits (if negative then "170141183460469231731687303715884105728" else "170141183460469231731687303715884105727")
+        DomainU64 -> bool/not negative && decimal-at-most digits "18446744073709551615"
+        DomainU128 -> bool/not negative && decimal-at-most digits "340282366920938463463374607431768211455"
+        other -> False
+
+number-decimal-valid: UType -> Int -> String -> Bool
+number-decimal-valid carrier value text = integer-decimal-valid carrier value text
+  || (case float-literal-bits carrier value False of Some word -> True; None -> False)
+
+-- | Read a character's scalar bounds in proofs without admitting numeric character literals or runtime arithmetic.
+float-literal-format: UType -> Option (Int, Int, Int)
+float-literal-format carrier = case carrier of
+  UCon name KType -> if same-tag name "F32" then Some (24, 127, 2147483648)
+    else if same-tag name "F64" then Some (53, 1023, 9223372036854775808)
+    else None
+  other -> None
+wide-carrier: UType -> Bool
+wide-carrier carrier = case carrier of UCon name KType -> same-tag name "I128" || same-tag name "U128"; other -> False
+number-literal-valid: UType -> Int -> Bool
+number-literal-valid carrier value = integer-literal-valid carrier value
+  || (case float-literal-bits carrier value False of Some word -> True; None -> False)
+#[decreases(fuel)]
+float-odd-part-b: Nat -> Int -> Int -> Int -> Option (Int, Int)
+float-odd-part-b fuel magnitude shift limit = if fuel == 0 || shift > limit then None
+  else if rem magnitude 2 == 0 then float-odd-part-b (fuel - 1) (div magnitude 2) (shift + 1) limit
+  else Some (magnitude, shift)
+
+float-odd-part: Int -> Int -> Int -> Option (Int, Int)
+float-odd-part magnitude shift limit = float-odd-part-b 4096 magnitude shift limit
+
+#[decreases(fuel)]
+float-bit-width-b: Nat -> Int -> Int -> Option Int
+float-bit-width-b fuel magnitude available = if magnitude == 0 then Some 0
+  else if fuel == 0 || available <= 0 then None
+  else case float-bit-width-b (fuel - 1) (div magnitude 2) (available - 1) of
+    Some width -> Some (width + 1)
+    None -> None
+
+float-bit-width: Int -> Int -> Option Int
+float-bit-width magnitude available = float-bit-width-b 4096 magnitude available
+
+#[decreases(fuel)]
+float-power-of-two-b: Nat -> Int -> Int
+float-power-of-two-b fuel exponent = if fuel == 0 || exponent <= 0 then 1 else 2 * float-power-of-two-b (fuel - 1) (exponent - 1)
+
+float-power-of-two: Int -> Int
+float-power-of-two exponent = float-power-of-two-b 4096 exponent
+-- The odd part must fit the significand exactly. Compute the IEEE word
+-- in mathematical integers so code generation needs no host conversion.
+float-literal-bits: UType -> Int -> Bool -> Option Int
+float-literal-bits carrier value negative-zero = case float-literal-format carrier of
+  None -> None
+  Some (precision, bias, sign) ->
+    if value == 0 then Some (if negative-zero then sign else 0)
+    else (case float-odd-part (if value < 0 then 0 - value else value) 0 bias of
+      None -> None
+      Some (odd, shift) -> case float-bit-width odd precision of
+        None -> None
+        Some width -> let exponent = shift + width - 1 in
+          if exponent > bias then None else
+            let mantissa = (odd - float-power-of-two (width - 1)) * float-power-of-two (precision - width)
+                word = (bias + exponent) * float-power-of-two (precision - 1) + mantissa
+            in Some (if value < 0 then word + sign else word))
+-- Exact IEEE-754 round-to-nearest-even conversion of decimal/scientific
+-- float literals using arbitrary-precision Int arithmetic.
+lookup-codata-index-field: String -> IndexTerm -> Option IndexTerm
+lookup-codata-index-field wanted fields = case fields of
+  ICodataField name value rest -> if name == wanted then Some value else lookup-codata-index-field wanted rest
+  other -> None
+#[decreases(fuel)]
+normalize-index-b: Nat -> UType -> IndexTerm -> IndexTerm
+normalize-index-b fuel carrier value = if fuel == 0 then value else case value of
+  IAdd a b ->
+    let na = normalize-index-b (fuel - 1) carrier a
+        nb = normalize-index-b (fuel - 1) carrier b
+    in if mathematical-carrier carrier then fold-index carrier "add" na nb else IAdd na nb
+  ISubtract a b ->
+    let na = normalize-index-b (fuel - 1) carrier a
+        nb = normalize-index-b (fuel - 1) carrier b
+    in if mathematical-carrier carrier then fold-index carrier "sub" na nb else ISubtract na nb
+  IMultiply a b ->
+    let na = normalize-index-b (fuel - 1) carrier a
+        nb = normalize-index-b (fuel - 1) carrier b
+    in if mathematical-carrier carrier then fold-index carrier "mul" na nb else IMultiply na nb
+  IProj base field -> case normalize-index-b (fuel - 1) carrier base of
+    ICodata name fields -> (case lookup-codata-index-field field fields of
+      Some val -> normalize-index-b (fuel - 1) carrier val
+      None -> IProj (ICodata name fields) field)
+    norm -> IProj norm field
+  IForce inner -> case normalize-index-b (fuel - 1) carrier inner of
+    IDelay body -> normalize-index-b (fuel - 1) carrier body
+    norm -> IForce norm
+  IApply f x ->
+    let nf = normalize-index-b (fuel - 1) carrier f
+        nx = normalize-index-b (fuel - 1) carrier x
+    in case nf of
+      ILambda id name body -> normalize-index-b (fuel - 1) carrier (substitute-index [(id, nx)] body)
+      other -> IApply nf nx
+  other -> value
+
+normalize-index: UType -> IndexTerm -> IndexTerm
+normalize-index carrier value = normalize-index-b 4096 carrier value
+fold-index: UType -> String -> IndexTerm -> IndexTerm -> IndexTerm
+fold-index carrier op a b = case a of
+  IInteger x -> case b of
+    IInteger y -> if same-tag op "add" then IInteger (x + y)
+      else if same-tag op "mul" then IInteger (x * y)
+      else if natural-carrier carrier && x < y then ISubtract a b else IInteger (x - y)
+    other -> if same-tag op "add" then IAdd a b else if same-tag op "mul" then IMultiply a b else ISubtract a b
+  -- Conversion is iota on numerals only (D28). Symbolic identities,
+  -- including n + 0, 0 * n and n - n, need propositional evidence.
+  other -> if same-tag op "add" then IAdd a b else if same-tag op "mul" then IMultiply a b else ISubtract a b
+-- This is the arithmetic part of runtime admissibility. References
+-- additionally require the actual typed scope; globals/applications and
+-- lambdas require a separately checked total/pure reifier.
+natural-subtraction-defined: UType -> IndexTerm -> IndexTerm -> Bool
+natural-subtraction-defined carrier a b = index-equal a b ||
+  (case normalize-index carrier a of
+    IInteger x -> case normalize-index carrier b of IInteger y -> x >= y; other -> False
+    other -> False)
+
+-- The carrier `type-kind` would wrap in `KValue`, without the document
+-- round trip. The definition it must agree with is
+-- `value-carrier (type-kind value)`, and the arms below are exactly the
+-- ones `type-kind` answers with `value-kind carrier`: each returns that
+-- carrier directly instead of encoding it to a tree and decoding it
+-- back. The four kind-carrying arms and the `UApp` arm have no carrier
+-- in hand (their kind is a `Kind`, possibly already a `KValue`), so they
+-- take the same `value-carrier` step the old definition did.
+borrow-constructor-kind: Kind
+borrow-constructor-kind = KFun KRegion (KFun KType KType)
+promotable-carrier: UType -> Bool
+promotable-carrier carrier = case integer-domain carrier of
+  DomainInt -> False
+  NonInteger -> False
+  other -> True
+
+-- | Promote checked character values only at the proof boundary; runtime integer admission remains separate.
+index-promotable-carrier: UType -> Bool
+index-promotable-carrier carrier = promotable-carrier carrier || (case carrier of UCon name KType -> same-tag name "Char" || same-tag name "F32" || same-tag name "F64"; other -> False)
+math-operation: String -> Bool
+math-operation op = same-tag op "+" || same-tag op "-" || same-tag op "*"
+math-index: String -> IndexTerm -> IndexTerm -> IndexTerm
+math-index op left right = if same-tag op "+" then IAdd left right else if same-tag op "*" then IMultiply left right else ISubtract left right
+-- Both operands' index terms, when both have one: the subtraction check
+-- below needs the pair, and a `case (x, y)` scrutinee would allocate it.
+both-index-terms: UType -> UType -> Option (IndexTerm, IndexTerm)
+both-index-terms left right = case index-of-type left of
+  Some x -> case index-of-type right of
+    Some y -> Some (x, y)
+    other -> None
+  other -> None
+structural-arithmetic-valid: String -> UType -> Bool
+structural-arithmetic-valid operation carrier = mathematical-carrier carrier && math-operation operation && bool/not (same-tag operation "-" && natural-carrier carrier)
+normalize-promoted-index: UType -> UType
+normalize-promoted-index value = case value of
+  UIndex carrier (IInteger n) -> if promotable-carrier carrier && integer-literal-valid carrier n then UIndex (UCon "Int" KType) (IInteger n) else UIndexPromote value
+  other -> UIndexPromote value
+index-result-carrier: Option UType -> Option UType
+index-result-carrier expected = case expected of
+  Some (UFun domain result) -> Some result
+  Some (UFunEff domain row result) -> Some result
+  other -> None
+
+value-index-pairs: list/List (Nat, UType) -> list/List (Nat, IndexTerm)
+value-index-pairs pairs = filter-map (\(id, ty) -> option/map (\value -> (id, value)) (index-of-type ty)) pairs
+without-type-pair: Nat -> list/List (Nat, UType) -> list/List (Nat, UType)
+without-type-pair id pairs = filter (\(key, ty) -> id /= key) pairs
+index-all-ids: IndexTerm -> list/List Nat
+index-all-ids term = case term of
+  IBound id name -> [id]
+  IRigid id name level -> [id]
+  IMeta id -> [id]
+  ILambda id name body -> merge-ids [id] (index-all-ids body)
+  IApply f x -> merge-ids (index-all-ids f) (index-all-ids x)
+  IAdd a b -> merge-ids (index-all-ids a) (index-all-ids b)
+  ISubtract a b -> merge-ids (index-all-ids a) (index-all-ids b)
+  IMultiply a b -> merge-ids (index-all-ids a) (index-all-ids b)
+  IProj base field -> index-all-ids base
+  IForce inner -> index-all-ids inner
+  IDelay inner -> index-all-ids inner
+  ICodata name fields -> index-all-ids fields
+  ICodataField field value rest -> merge-ids (index-all-ids value) (index-all-ids rest)
+  other -> []
+kind-all-ids: Kind -> list/List Nat
+kind-all-ids kind = case kind of
+  KValue carrier -> type-all-ids carrier
+  KFun a b -> merge-ids (kind-all-ids a) (kind-all-ids b)
+  other -> []
+type-all-ids: UType -> list/List Nat
+type-all-ids ty = case ty of
+  UPropLit value -> []
+  UCompare relation left right -> merge-ids (type-all-ids left) (type-all-ids right)
+  UPropAnd left right -> merge-ids (type-all-ids left) (type-all-ids right)
+  UPropImplies left right -> merge-ids (type-all-ids left) (type-all-ids right)
+  UPropIff left right -> merge-ids (type-all-ids left) (type-all-ids right)
+  UPropForall name dom body -> merge-ids (type-all-ids dom) (type-all-ids body)
+  UPropExists name dom body -> merge-ids (type-all-ids dom) (type-all-ids body)
+  UPropApp name args -> type-all-ids args
+  UPropOr left right -> merge-ids (type-all-ids left) (type-all-ids right)
+  UPropNot body -> type-all-ids body
+  UPropNonZero body -> type-all-ids body
+  UPropNotNull body -> type-all-ids body
+  UPropAscii body -> type-all-ids body
+  UPropOrdered body -> type-all-ids body
+  UPropNotNaN body -> type-all-ids body
+  UPropFinite body -> type-all-ids body
+  UPropPositive body -> type-all-ids body
+  UPropNonNegative body -> type-all-ids body
+  UPropNonZeroPending body -> type-all-ids body
+  URequire predicates body -> merge-ids (type-all-ids predicates) (type-all-ids body)
+  URefine id name carrier predicate -> merge-ids [id] (merge-ids (type-all-ids carrier) (type-all-ids predicate))
+  URefineFormer name ids body -> merge-ids ids (type-all-ids body)
+  UCon name k -> kind-all-ids k
+  UBound id name k -> merge-ids [id] (kind-all-ids k)
+  URigid id name level k -> merge-ids [id] (kind-all-ids k)
+  UMeta id k -> merge-ids [id] (kind-all-ids k)
+  UIndexForget value -> type-all-ids value
+  UIndexByteLength value -> type-all-ids value
+  UIndexMeasure measure value -> type-all-ids value
+  UIndexStringLength value -> type-all-ids value
+  UIndexBorrowRead value -> type-all-ids value
+  UIndexConstructor name arrow input -> merge-ids (type-all-ids arrow) (type-all-ids input)
+  UIndexList element fields -> merge-ids (type-all-ids element) (type-all-ids fields)
+  UIndexTuple element fields -> merge-ids (type-all-ids element) (type-all-ids fields)
+  UIndexCall function args -> type-all-ids args
+  UIndexStructural function actuals args -> type-all-ids actuals <> type-all-ids args
+  UIndexPromote value -> type-all-ids value
+  UIndexMath op left right -> merge-ids (type-all-ids left) (type-all-ids right)
+  UIndex carrier value -> merge-ids (type-all-ids carrier) (index-all-ids value)
+  UPi id name domain row result -> merge-ids [id] (merge-ids (type-all-ids domain) (merge-ids (type-all-ids row) (type-all-ids result)))
+  UApp a b -> merge-ids (type-all-ids a) (type-all-ids b)
+  UFun a b -> merge-ids (type-all-ids a) (type-all-ids b)
+  UFunEff a row b -> merge-ids (type-all-ids a) (merge-ids (type-all-ids row) (type-all-ids b))
+  UUsageArrow usage arrow -> type-all-ids arrow
+  UProofFun a row b -> merge-ids (type-all-ids a) (merge-ids (type-all-ids row) (type-all-ids b))
+  URow labels -> type-all-ids labels
+  URowJoin a b -> merge-ids (type-all-ids a) (type-all-ids b)
+  UTuple fields -> type-all-ids fields
+  USigma id name domain body -> merge-ids [id] (merge-ids (type-all-ids domain) (type-all-ids body))
+  UForall qs body -> merge-ids (quant-id-list (quants-list qs)) (type-all-ids body)
+  UQual qs body -> merge-ids (uquals-all-ids qs) (type-all-ids body)
+  UVia inner inst -> type-all-ids inner
+  UArg a rest -> merge-ids (type-all-ids a) (type-all-ids rest)
+  other -> []
+uquals-all-ids: UQuals -> list/List Nat
+uquals-all-ids qs = case qs of
+  UQEnd -> []
+  UQCons name ty rest -> merge-ids (type-all-ids ty) (uquals-all-ids rest)
+uquals-free-bound: UQuals -> list/List Nat
+uquals-free-bound qs = case qs of
+  UQEnd -> []
+  UQCons name ty rest -> merge-ids (type-free-bound ty) (uquals-free-bound rest)
+largest-id: list/List Nat -> Nat
+largest-id = foldl (\acc id -> if id > acc then id else acc) 0
+kind-free-bound: Kind -> list/List Nat
+kind-free-bound kind = case kind of
+  KValue carrier -> type-free-bound carrier
+  KFun a b -> merge-ids (kind-free-bound a) (kind-free-bound b)
+  other -> []
+type-free-bound: UType -> list/List Nat
+type-free-bound ty = case ty of
+  UPropLit value -> []
+  UCompare relation left right -> merge-ids (type-free-bound left) (type-free-bound right)
+  UPropAnd left right -> merge-ids (type-free-bound left) (type-free-bound right)
+  UPropImplies left right -> merge-ids (type-free-bound left) (type-free-bound right)
+  UPropIff left right -> merge-ids (type-free-bound left) (type-free-bound right)
+  UPropForall name dom body -> merge-ids (type-free-bound dom) (type-free-bound body)
+  UPropExists name dom body -> merge-ids (type-free-bound dom) (type-free-bound body)
+  UPropApp name args -> type-free-bound args
+  UPropOr left right -> merge-ids (type-free-bound left) (type-free-bound right)
+  UPropNot body -> type-free-bound body
+  UPropNonZero body -> type-free-bound body
+  UPropNotNull body -> type-free-bound body
+  UPropAscii body -> type-free-bound body
+  UPropOrdered body -> type-free-bound body
+  UPropNotNaN body -> type-free-bound body
+  UPropFinite body -> type-free-bound body
+  UPropPositive body -> type-free-bound body
+  UPropNonNegative body -> type-free-bound body
+  UPropNonZeroPending body -> type-free-bound body
+  URequire predicates body -> merge-ids (type-free-bound predicates) (type-free-bound body)
+  URefine id name carrier predicate -> merge-ids (type-free-bound carrier) (remove-id id (type-free-bound predicate))
+  URefineFormer name ids body -> []
+  UBound id name k -> merge-ids [id] (kind-free-bound k)
+  UCon name k -> kind-free-bound k
+  URigid id name level k -> kind-free-bound k
+  UMeta id k -> kind-free-bound k
+  UIndexForget value -> type-free-bound value
+  UIndexByteLength value -> type-free-bound value
+  UIndexMeasure measure value -> type-free-bound value
+  UIndexStringLength value -> type-free-bound value
+  UIndexBorrowRead value -> type-free-bound value
+  UIndexConstructor name arrow input -> merge-ids (type-free-bound arrow) (type-free-bound input)
+  UIndexList element fields -> merge-ids (type-free-bound element) (type-free-bound fields)
+  UIndexTuple element fields -> merge-ids (type-free-bound element) (type-free-bound fields)
+  UIndexCall function args -> type-free-bound args
+  UIndexStructural function actuals args -> type-free-bound actuals <> type-free-bound args
+  UIndexPromote value -> type-free-bound value
+  UIndexMath op left right -> merge-ids (type-free-bound left) (type-free-bound right)
+  UIndex carrier value -> merge-ids (type-free-bound carrier) (index-free-bound value)
+  UPi id name domain row result -> merge-ids (type-free-bound domain) (remove-id id (merge-ids (type-free-bound row) (type-free-bound result)))
+  UApp a b -> merge-ids (type-free-bound a) (type-free-bound b)
+  UFun a b -> merge-ids (type-free-bound a) (type-free-bound b)
+  UFunEff a row b -> merge-ids (type-free-bound a) (merge-ids (type-free-bound row) (type-free-bound b))
+  UUsageArrow usage arrow -> type-free-bound arrow
+  UProofFun a row b -> merge-ids (type-free-bound a) (merge-ids (type-free-bound row) (type-free-bound b))
+  URow labels -> type-free-bound labels
+  URowJoin a b -> merge-ids (type-free-bound a) (type-free-bound b)
+  UTuple fields -> type-free-bound fields
+  USigma id name domain body -> merge-ids (type-free-bound domain) (remove-id id (type-free-bound body))
+  UForall qs body -> remove-ids (quant-id-list (quants-list qs)) (type-free-bound body)
+  UQual qs body -> merge-ids (uquals-free-bound qs) (type-free-bound body)
+  UVia inner inst -> type-free-bound inner
+  UArg a rest -> merge-ids (type-free-bound a) (type-free-bound rest)
+  other -> []
+pair-all-ids: list/List (Nat, UType) -> list/List Nat
+pair-all-ids pairs = foldr (\(id, ty) acc -> merge-ids [id] (merge-ids (type-all-ids ty) acc)) [] pairs
+pair-free-bound: list/List (Nat, UType) -> list/List Nat
+pair-free-bound pairs = foldr (\(id, ty) acc -> merge-ids (type-free-bound ty) acc) [] pairs
+sigma-pi: Nat -> String -> UType -> UType -> UType
+sigma-pi id name domain body = UPi id name domain (URow UEnd) body
+refinement-pi: Nat -> String -> UType -> UType -> UType
+refinement-pi id name carrier predicate = UPi id name carrier (URow UEnd) (URequire (UArg predicate UEnd) carrier)
+structural-pairs: list/List Nat -> list/List Json -> Option (list/List (Nat, Json))
+structural-pairs ids actuals = case (ids, actuals) of
+  ([], []) -> Some []
+  (id : rest, value : more) -> case structural-pairs rest more of Some tail -> Some ((id, value) : tail); None -> None
+  other -> None
+structural-alpha-slot: Nat -> list/List Nat -> Option Nat
+structural-alpha-slot wanted ids = find-index (\x -> x == wanted) ids

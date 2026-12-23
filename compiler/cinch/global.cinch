@@ -1,0 +1,691 @@
+import algebra/semigroup
+import cinch/body-contract
+import cinch/core (structural-core-definitions-authorized, total-core-sources-with-declarations)
+import cinch/core/bytes (
+  core-definition-result-types-with-sources, core-total-function-names, decision-constructor-scheme,
+  indexed-source-function, replace-source-definition, structural-core-context-valid,
+  structural-core-registry
+)
+import cinch/core/grind/simplex (
+  core-definition-identical, indexed-source-definition, structural-core-definition-authorized,
+  with-guarded-bindings, with-proof-core-sources
+)
+import cinch/core/obligations (make-proof-scope, with-checked-body-bindings)
+import cinch/core/ops (
+  CoreClause, CoreDefinition, TotalCoreSources, core-definition-has-proof-todo, opening-value-types,
+  scheme-concludes-prop, unique
+)
+import cinch/core/reduce (core-proof-definitions-total, core-proof-first-non-total)
+import cinch/core/scheme (contract-scheme-closed, contract-scheme-refusal, scheme-equivalent)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar,
+  CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel,
+  CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle, CHandler,
+  CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope, CMethod,
+  CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString, CPSymbol,
+  CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl,
+  CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding,
+  CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine, CRefineProof, CRequire,
+  CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreData, CoreEvidence, CoreGiven,
+  CorePattern, CoreTerm, core-type, evidence-type, scheme-closed
+)
+import cinch/export-type (export-global)
+import cinch/guarded
+import cinch/index
+import cinch/nominal (GlobalSymbol)
+import cinch/promote (PromotedFn)
+import cinch/target (TargetProfile)
+import cinch/total (total-function-equal)
+import cinch/type (
+  Requirement, Scheme, boxed-marker-carrier, copy-marker-carrier, kernel-marker-carrier,
+  map-kind-types, map-requirements, mono, nonempty-marker-carrier, reduce-types, scheme-body,
+  scheme-params, scheme-requirements, share-marker-carrier, substitute-bound,
+  unify-without-index-levels-in
+)
+import cinch/type/subst (kind-equal, refinement-view, type-kind, valid-app-arg-kind, valid-type)
+import cinch/type/syntax (
+  KProp, KType, Quant, TypeFamilyRuleSet, UApp, UArg, UBound, UCon, UEnd, UError, UFun, UFunEff,
+  UIndex, UPi, UProofFun, URefine, URequire, URigid, URow, UTuple, UType
+)
+import data/bool as bool
+import data/hash-map (HashMap, empty)
+-- Independent reference checking over retained global contracts. The context
+-- comes from checked declarations/interfaces, never from a term's annotations.
+-- Full term typing, totality and semantic proof authority are separate checks.
+import data/hash-map as hash-map
+import data/list (all, concat-map, elem, filter-map, find, lookup, map)
+import data/list as list
+import data/string as string
+import text/lex/token (Span)
+import text/scan (string-starts-with)
+
+export CoreGlobal, GlobalValue, GlobalPrimitive, GlobalPrimitiveViews, GlobalMethod, GlobalBody,
+  GlobalIntrinsicViews, global-name, global-scheme, global-schemes
+export globals-bodies, GlobalGuardedBody
+export GlobalDeclarations (..), empty-global-declarations, insert-global-declaration,
+  indexed-global-declaration
+export CoreGlobals (..), add-global, globals-closed, close-globals, global-definition-closed,
+  global-definition-closed-with, global-definition-closed-in
+export global-definition-typed-contracts-referenced-in
+export close-globals-with-definitions, close-globals-with-source-data, close-indexed-globals,
+  global-bodies-refusal
+export globals-refusal
+export constructor-pattern-supported
+
+data CoreGlobal
+  | GlobalValue: String -> String -> Scheme -> CoreGlobal
+  | GlobalPrimitive: String -> String -> Scheme -> PrimitiveImplementation -> CoreGlobal
+  | GlobalPrimitiveViews: String -> list/List Scheme -> PrimitiveImplementation -> CoreGlobal
+  | GlobalIntrinsicViews: String -> list/List Scheme -> CoreGlobal
+  | GlobalMethod: String -> String -> Nat -> Scheme -> CoreGlobal
+  | GlobalBody: CoreGlobal -> BodyBinding -> CoreGlobal
+  | GlobalGuardedBody: CoreGlobal -> GuardedBinding -> CoreGlobal
+data CoreGlobals = {
+  declarations: list/List CoreGlobal,
+  index: HashMap String CoreGlobal,
+  definitions: Option TotalCoreSources,
+  datas: list/List CoreData,
+  body-context: BodyBindings,
+  guarded-bodies: list/List GuardedBinding,
+  dependents: HashMap String (list/List BodyBinding),
+}
+global-name: CoreGlobal -> String
+global-name declaration = case declaration of GlobalPrimitive name role sc implementation -> name; GlobalPrimitiveViews name views implementation -> name; GlobalValue name role sc -> name; GlobalIntrinsicViews name views -> name; GlobalMethod name owner slot sc -> name; GlobalBody declaration binding -> global-name declaration; GlobalGuardedBody declaration binding -> global-name declaration
+global-scheme: CoreGlobal -> Scheme
+global-scheme declaration = case declaration of GlobalPrimitive name role sc implementation -> sc; GlobalPrimitiveViews name views implementation -> (case views of sc : rest -> sc; [] -> mono UError); GlobalValue name role sc -> sc; GlobalIntrinsicViews name views -> (case views of sc : rest -> sc; [] -> mono UError); GlobalMethod name owner slot sc -> sc; GlobalBody declaration binding -> global-scheme declaration; GlobalGuardedBody declaration binding -> global-scheme declaration
+global-schemes: CoreGlobal -> list/List Scheme
+global-schemes declaration = case declaration of
+  GlobalPrimitiveViews name views implementation -> views
+  GlobalIntrinsicViews name views -> views
+  other -> [global-scheme declaration]
+-- Several checked source declarations may expose different refinements of
+-- one runtime intrinsic. Keep every exact checked view under one identity;
+-- a reference must still match one of those declarations, never a guessed
+-- compatible annotation. Ordinary duplicate definitions remain conflicts.
+intrinsic-views: CoreGlobal -> Option (list/List Scheme)
+intrinsic-views declaration = case base-global declaration of
+  GlobalValue name role sc -> if role == "intrinsic" then Some [sc] else None
+  GlobalIntrinsicViews name views -> Some views
+  other -> None
+append-view: Scheme -> list/List Scheme -> list/List Scheme
+append-view sc views = case views of
+  [] -> [sc]
+  prior : rest -> if scheme-equivalent sc prior then views else prior : (append-view sc rest)
+merge-views: list/List Scheme -> list/List Scheme -> list/List Scheme
+merge-views incoming views = case incoming of [] -> views; sc : rest -> merge-views rest (append-view sc views)
+replace-intrinsic: String -> CoreGlobal -> list/List CoreGlobal -> list/List CoreGlobal
+replace-intrinsic name declaration declarations = case declarations of
+  [] -> [declaration]
+  prior : rest -> if name == global-name prior then declaration : rest else prior : (replace-intrinsic name declaration rest)
+#[diverges]
+intrinsic-carrier: UType -> UType
+intrinsic-carrier ty = case refinement-view ty of
+  URefine id name carrier predicate -> intrinsic-carrier carrier
+  UFun domain result -> UFun (intrinsic-carrier domain) (intrinsic-carrier result)
+  UFunEff domain row result -> UFunEff (intrinsic-carrier domain) row (intrinsic-carrier result)
+  UPi id name domain row result -> if equal-type row (URow UEnd) then UFun (intrinsic-carrier domain) (intrinsic-carrier result) else UFunEff (intrinsic-carrier domain) row (intrinsic-carrier result)
+  other -> ty
+intrinsic-monomorphic: Scheme -> Bool
+intrinsic-monomorphic sc = case (scheme-params sc, scheme-requirements sc) of ([], []) -> True; other -> False
+compatible-intrinsic-views: UType -> list/List Scheme -> Bool
+compatible-intrinsic-views carrier views = case views of
+  [] -> True
+  sc : rest -> intrinsic-monomorphic sc && equal-type carrier (intrinsic-carrier (scheme-body sc)) && compatible-intrinsic-views carrier rest
+intrinsic-views-valid: list/List Scheme -> Bool
+intrinsic-views-valid views = case views of
+  [] -> False
+  sc : rest -> intrinsic-monomorphic sc && compatible-intrinsic-views (intrinsic-carrier (scheme-body sc)) rest
+base-global: CoreGlobal -> CoreGlobal
+base-global declaration = case declaration of GlobalPrimitive name role sc implementation -> GlobalValue name role sc; GlobalPrimitiveViews name views implementation -> GlobalIntrinsicViews name views; GlobalBody base binding -> base-global base; GlobalGuardedBody base binding -> base-global base; other -> declaration
+declaration-bodies: list/List CoreGlobal -> list/List BodyBinding
+declaration-bodies declarations = filter-map (\declaration -> case declaration of GlobalBody base binding -> Some binding; other -> None) declarations
+globals-bodies: CoreGlobals -> list/List BodyBinding
+globals-bodies globals = globals.body-context.bindings-members
+body-declaration-valid: CoreGlobal -> Bool
+body-declaration-valid declaration = case declaration of
+  GlobalBody (GlobalValue name role sc) binding -> binding-matches name role sc binding
+  GlobalBody other binding -> False
+  GlobalGuardedBody (GlobalValue name role sc) binding -> guarded-matches name role sc binding
+  GlobalGuardedBody other binding -> False
+  other -> True
+same-body: CoreGlobal -> CoreGlobal -> Bool
+same-body first second = case (first, second) of
+  (GlobalGuardedBody a binding, GlobalGuardedBody b other) -> guarded-equal binding other
+  (GlobalGuardedBody a binding, other) -> False
+  (other, GlobalGuardedBody b binding) -> False
+  (GlobalBody a binding, GlobalBody b other) -> binding-equal binding other
+  (GlobalBody a binding, other) -> False
+  (other, GlobalBody b binding) -> False
+  other -> True
+equal-type: UType -> UType -> Bool
+equal-type a b = equal-type-in [] [] a b
+equal-type-in: list/List TypeFamilyRuleSet -> list/List PromotedFn -> UType -> UType -> Bool
+equal-type-in fams proms a b = valid-type a && valid-type b && unify-without-index-levels-in fams proms a b
+lookup-global: String -> list/List CoreGlobal -> Option CoreGlobal
+lookup-global name declarations = find (\declaration -> name == global-name declaration) declarations
+lookup-base-global: String -> HashMap String CoreGlobal -> Option CoreGlobal
+lookup-base-global name declarations = case hash-map/lookup name declarations of Some declaration -> Some (base-global declaration); None -> None
+same-global: CoreGlobal -> CoreGlobal -> Bool
+same-global first second = global-primitive-equal first second && global-name first == global-name second && scheme-equivalent (global-scheme first) (global-scheme second) && same-body first second && (case (base-global first, base-global second) of
+  (GlobalValue a role sc, GlobalValue b other ty) -> role == other
+  (GlobalMethod a owner slot sc, GlobalMethod b other number ty) -> owner == other && slot == number
+  other -> False)
+data GlobalInsertion
+  | KeepGlobals: GlobalInsertion
+  | PrependGlobal: GlobalInsertion
+  | MergeIntrinsic: CoreGlobal -> GlobalInsertion
+-- Keep conflicting declarations in their original order so closure
+-- validation can report which declaration failed first.
+global-insertion: CoreGlobal -> Option CoreGlobal -> GlobalInsertion
+global-insertion declaration previous = case previous of
+  Some prior -> if same-global declaration prior then KeepGlobals else
+    case (intrinsic-views declaration, intrinsic-views prior) of
+      (Some incoming, Some views) -> (case merge-primitive-views declaration prior (merge-views incoming views) of Some merged -> MergeIntrinsic merged; None -> PrependGlobal)
+      other -> PrependGlobal
+  None -> PrependGlobal
+add-global: CoreGlobal -> list/List CoreGlobal -> list/List CoreGlobal
+add-global declaration declarations = let name = global-name declaration in
+  case global-insertion declaration (lookup-global name declarations) of
+    KeepGlobals -> declarations
+    PrependGlobal -> declaration : declarations
+    MergeIntrinsic merged -> replace-intrinsic name merged declarations
+
+data GlobalDeclarations = {
+  global-declarations: list/List CoreGlobal,
+  index: HashMap String CoreGlobal,
+  unique: Bool,
+}
+empty-global-declarations: GlobalDeclarations
+empty-global-declarations = GlobalDeclarations [] empty True
+indexed-global-declaration: String -> GlobalDeclarations -> Option CoreGlobal
+indexed-global-declaration name (GlobalDeclarations declarations index unique) = hash-map/lookup name index
+-- Index the first declaration with each name. The ordered list is still
+-- needed for deterministic validation, including rejected duplicates.
+insert-global-declaration: CoreGlobal -> GlobalDeclarations -> GlobalDeclarations
+insert-global-declaration declaration globals = case globals of
+  GlobalDeclarations declarations index unique -> let name = global-name declaration in
+    let previous = hash-map/lookup name index in
+    (case global-insertion declaration previous of
+      KeepGlobals -> globals
+      PrependGlobal -> GlobalDeclarations (declaration : declarations) (hash-map/insert name declaration index)
+        (unique && (case previous of None -> True; Some prior -> False))
+      MergeIntrinsic merged -> GlobalDeclarations (replace-intrinsic name merged declarations) (hash-map/insert name merged index) unique)
+role-valid: String -> Bool
+role-valid role = elem role ["value", "external", "foreign", "constructor", "builtin", "intrinsic", "instance", "implicit-instance", "instance-method", "operation", "compiler-core-value"]
+root-name: UType -> Option String
+root-name ty = case ty of UCon name kind -> Some name; UApp f x -> root-name f; other -> None
+method-self: String -> Scheme -> Bool
+method-self owner sc = case scheme-requirements sc of r : rest -> (case root-name (r.ty) of Some name -> owner == name; None -> False); [] -> False
+decision-global: CoreGlobal -> Bool
+decision-global declaration = case decision-constructor-scheme (global-name declaration) of
+  Some expected -> (case base-global declaration of GlobalValue name role sc -> role == "constructor" && scheme-equivalent sc expected; other -> False)
+  None -> True
+-- Retain the same declaration table that detected duplicate names. A
+-- Core reference still checks its actuals, role and evidence against
+-- the defining declaration at every occurrence.
+checked-global-index: list/List CoreGlobal -> HashMap String CoreGlobal -> Option (HashMap String CoreGlobal)
+checked-global-index declarations table = case declarations of
+  [] -> Some table
+  declaration : rest -> let name = global-name declaration in
+    (case hash-map/lookup name table of
+      Some prior -> None
+      None -> if global-header-closed declaration then
+        checked-global-index rest (hash-map/insert name declaration table)
+        else None)
+global-header-closed: CoreGlobal -> Bool
+global-header-closed declaration = global-primitive-valid declaration && string/length (global-name declaration) > 0 && all contract-scheme-closed (global-schemes declaration)
+  && decision-global declaration && body-declaration-valid declaration && global-role-valid declaration
+globals-closed: list/List CoreGlobal -> Bool
+globals-closed declarations = case checked-global-index declarations empty of
+  None -> False
+  Some table -> let bindings = declaration-bodies declarations in
+    guarded-bindings-closed (declaration-guarded-bodies declarations) &&
+      (case check-body-bindings bindings of Some checked -> declarations-body-authorized checked declarations; None -> False)
+
+-- `globals-closed` folds four unrelated tests into one `Bool`, so a refusal
+-- names nothing. These two report the FIRST declaration that fails, in the
+-- order the folds apply, because the failing name is the whole diagnosis: a
+-- proposition-valued scheme and an impure constructor are the same `False`
+-- and need different fixes.
+globals-refusal: list/List CoreGlobal -> Option String
+globals-refusal declarations = case first-unclosed-global declarations empty of
+  Some reason -> Some reason
+  None -> if bool/not (guarded-bindings-closed (declaration-guarded-bodies declarations)) then Some "a guarded body is not closed"
+    else case check-body-bindings (declaration-bodies declarations) of
+      None -> Some "a body binding is not closed"
+      Some checked -> if declarations-body-authorized checked declarations then None else Some "a scheme names a body it is not authorized to"
+first-unclosed-global: list/List CoreGlobal -> HashMap String () -> Option String
+first-unclosed-global declarations names = case declarations of
+  [] -> None
+  declaration : rest -> let name = global-name declaration in
+    if string/length name == 0 then Some "a declaration has an empty name"
+    else if (case hash-map/lookup name names of Some present -> True; None -> False) then Some (string/concat name " is declared twice")
+    else if bool/not (all contract-scheme-closed (global-schemes declaration)) then Some (string/concat name (string/concat " (scheme is not a closed contract: " (string/concat (scheme-refusal-of (global-schemes declaration)) ")")))
+    else if bool/not (decision-global declaration) then Some (string/concat name " (decision constructor disagrees with its scheme)")
+    else if bool/not (body-declaration-valid declaration) then Some (string/concat name " (body declaration is invalid)")
+    else if bool/not (global-role-valid declaration) then Some (string/concat name " (role or method owner is invalid)")
+    else first-unclosed-global rest (hash-map/insert name () names)
+-- The first scheme of a declaration that is not a closed contract, with the
+-- clause that refused it.
+scheme-refusal-of: list/List Scheme -> String
+scheme-refusal-of schemes = case schemes of
+  [] -> "no scheme refused"
+  sc : rest -> case contract-scheme-refusal sc of
+    Some reason -> reason
+    None -> scheme-refusal-of rest
+-- The role half of the `globals-seen` fold, kept in one place so the fold
+-- and its reporting form cannot drift apart.
+global-role-valid: CoreGlobal -> Bool
+global-role-valid declaration = case base-global declaration of
+  GlobalValue symbol role sc -> role-valid role
+  GlobalMethod symbol owner slot sc -> string/length owner > 0 && method-self owner sc
+  GlobalIntrinsicViews symbol views -> intrinsic-views-valid views
+  other -> False
+declarations-body-authorized: BodyBindings -> list/List CoreGlobal -> Bool
+declarations-body-authorized bindings declarations = all (\declaration -> all (body-scheme-authorized bindings) (global-schemes declaration)) declarations
+close-globals: list/List CoreGlobal -> Option CoreGlobals
+close-globals declarations = close-globals-with-definitions declarations []
+close-globals-with-definitions: list/List CoreGlobal -> list/List CoreDefinition -> Option CoreGlobals
+close-globals-with-definitions declarations definitions = close-globals-with-source-data None declarations definitions []
+close-globals-with-source-data: Option TargetProfile -> list/List CoreGlobal -> list/List CoreDefinition -> list/List CoreData -> Option CoreGlobals
+close-globals-with-source-data profile declarations definitions datas = case checked-global-index declarations empty of
+  None -> None
+  Some index -> close-global-bodies profile declarations index definitions datas
+-- The builder retains every conflicting name in the ordered list. Its
+-- index can become authoritative once uniqueness and every independent
+-- Core check have passed.
+close-indexed-globals: Option TargetProfile -> GlobalDeclarations -> list/List CoreDefinition -> list/List CoreData -> Option CoreGlobals
+close-indexed-globals profile globals definitions datas = case globals of
+  GlobalDeclarations declarations index unique ->
+    if unique && all global-header-closed declarations then close-global-bodies profile declarations index definitions datas else None
+close-global-bodies: Option TargetProfile -> list/List CoreGlobal -> HashMap String CoreGlobal -> list/List CoreDefinition -> list/List CoreData -> Option CoreGlobals
+close-global-bodies profile declarations index definitions datas =
+  let bindings = declaration-bodies declarations
+      guarded = declaration-guarded-bodies declarations
+      sources = total-core-sources-with-declarations profile definitions datas (declaration-primitives declarations)
+  in if bool/not (guarded-bindings-closed guarded && proof-declarations-backed sources declarations) then None else
+    case check-body-bindings bindings of
+      None -> None
+      Some base -> let bodies = structural-core-registry definitions base in
+        if bool/not (structural-core-context-valid definitions bodies && structural-core-definitions-authorized bodies definitions && checked-declarations-authorized bodies declarations && bodies-match bindings bindings sources datas) then None else
+          let scope = with-proof-core-sources sources (with-guarded-bindings guarded (with-checked-body-bindings bodies (make-proof-scope [] []))) in
+          if core-proof-definitions-total scope definitions then
+            Some (CoreGlobals declarations index (Some sources) datas bodies guarded (body-dependents bindings empty)) else None
+
+body-dependents: list/List BodyBinding -> HashMap String (list/List BodyBinding) -> HashMap String (list/List BodyBinding)
+body-dependents bindings table = case bindings of
+  [] -> table
+  binding : rest -> body-dependents rest (if binding-role binding == "value" then
+    add-body-dependencies binding (core-total-function-names (binding-function binding)) table else table)
+add-body-dependencies: BodyBinding -> list/List String -> HashMap String (list/List BodyBinding) -> HashMap String (list/List BodyBinding)
+add-body-dependencies binding names table = case names of
+  [] -> table
+  name : rest -> let prior = case hash-map/lookup name table of Some members -> members; None -> [] in
+    add-body-dependencies binding rest (hash-map/insert name (binding : prior) table)
+first-unmatched-body: list/List BodyBinding -> list/List BodyBinding -> TotalCoreSources -> list/List CoreData -> Option String
+first-unmatched-body all bindings sources datas = case bindings of
+  [] -> None
+  binding : rest -> if binding-role binding /= "value" then
+    first-unmatched-body all rest sources datas
+    else case indexed-source-definition sources (binding-name binding) of
+      None -> Some ("missing source definition for " <> binding-name binding)
+      Some definition ->
+        if bool/not (scheme-equivalent (binding-scheme binding) (definition.scheme)) then
+          Some ("scheme mismatch for " <> binding-name binding)
+        else case indexed-source-function all sources datas (binding-native binding) of
+          None -> Some ("missing indexed source function for " <> binding-name binding)
+          Some actual ->
+            if bool/not (total-function-equal actual (binding-function binding)) then
+              Some ("total function mismatch for " <> binding-name binding)
+            else first-unmatched-body all rest sources datas
+
+global-bodies-refusal: Option TargetProfile -> list/List CoreGlobal -> list/List CoreDefinition -> list/List CoreData -> String
+global-bodies-refusal profile declarations definitions datas =
+  let bindings = declaration-bodies declarations
+      guarded = declaration-guarded-bodies declarations
+      sources = total-core-sources-with-declarations profile definitions datas (declaration-primitives declarations)
+  in if bool/not (guarded-bindings-closed guarded) then "the source body closure refused: guarded bindings are not closed"
+  else if bool/not (proof-declarations-backed sources declarations) then "the source body closure refused: proof declarations are not backed"
+  else case check-body-bindings bindings of
+    None -> "the source body closure refused: duplicate or ill-formed body bindings"
+    Some base -> let bodies = structural-core-registry definitions base in
+      if bool/not (structural-core-context-valid definitions bodies) then "the source body closure refused: structural core context invalid"
+      else if bool/not (structural-core-definitions-authorized bodies definitions) then "the source body closure refused: structural core definitions not authorized"
+      else if bool/not (checked-declarations-authorized bodies declarations) then "the source body closure refused: checked declarations not authorized"
+      else case first-unmatched-body bindings bindings sources datas of
+        Some reason -> "the source body closure refused: " <> reason
+        None ->
+          let scope = with-proof-core-sources sources (with-guarded-bindings guarded (with-checked-body-bindings bodies (make-proof-scope [] []))) in
+          if bool/not (core-proof-definitions-total scope definitions) then
+            (case core-proof-first-non-total scope definitions of
+              Some who -> "the source body closure refused: core proof definitions not total (" <> who <> ")"
+              None -> "the source body closure refused: core proof definitions not total")
+          else "the source body closure refused: unknown closure check"
+
+bodies-match: list/List BodyBinding -> list/List BodyBinding -> TotalCoreSources -> list/List CoreData -> Bool
+bodies-match all bindings sources datas = case bindings of
+  [] -> True
+  binding : rest -> if binding-role binding /= "value" then
+    bodies-match all rest sources datas
+    else case indexed-source-definition sources (binding-name binding) of
+      Some definition -> scheme-equivalent (binding-scheme binding) (definition.scheme)
+        && (case indexed-source-function all sources datas (binding-native binding) of
+          Some actual -> total-function-equal actual (binding-function binding) && bodies-match all rest sources datas
+          None -> False)
+      None -> False
+changed-bodies-match: HashMap String (list/List BodyBinding) -> list/List BodyBinding -> CoreDefinition -> Option TotalCoreSources -> list/List CoreData -> Bool
+changed-bodies-match dependents bindings definition sources datas = case sources of
+  None -> True
+  Some indexed -> case export-global (definition.name) of
+    Ok native -> (case hash-map/lookup native dependents of
+      Some uses -> bodies-match bindings uses (replace-source-definition indexed definition native) datas
+      None -> True)
+    Err error -> True
+
+-- Substitution checks kinds in declaration order, including a value
+-- parameter whose carrier mentions an earlier type parameter.
+actuals-pairs: list/List Quant -> list/List UType -> list/List (Nat, UType) -> Option (list/List (Nat, UType))
+actuals-pairs params actuals pairs = case (params, actuals) of
+  ([], []) -> Some pairs
+  (q : rest, actual : more) -> if valid-type actual && valid-app-arg-kind (map-kind-types (substitute-bound pairs) (q.kind)) actual then
+    actuals-pairs rest more ((q.id, actual) : pairs) else None
+  other -> None
+instantiate-contract: Scheme -> list/List UType -> Option (UType, list/List Requirement)
+instantiate-contract sc actuals = case actuals-pairs (scheme-params sc) actuals [] of
+  Some pairs -> Some (substitute-bound pairs (scheme-body sc), map-requirements (substitute-bound pairs) (scheme-requirements sc))
+  None -> None
+lookup-given: String -> list/List CoreGiven -> Option UType
+lookup-given name givens = case givens of [] -> None; given : rest -> if name == given.symbol then Some (given.ty) else lookup-given name rest
+instance-role: String -> Bool
+instance-role role = role == "instance" || role == "implicit-instance"
+evidence-valid: list/List TypeFamilyRuleSet -> list/List PromotedFn -> HashMap String CoreGlobal -> list/List CoreGiven -> CoreEvidence -> Bool
+evidence-valid fams proms globals givens evidence = case evidence of
+  CECopy sp carrier -> copy-marker-carrier carrier
+  CEKernel sp carrier -> kernel-marker-carrier carrier
+  CEBoxed sp carrier -> boxed-marker-carrier carrier
+  CENonempty sp carrier -> nonempty-marker-carrier carrier
+  CEShare sp carrier -> share-marker-carrier carrier
+  CEProperty sp ty -> (case ty of UApp (UCon name _) _ -> name == "Direct" || name == "Concurrent" || name == "ParSafe" || name == "Runtime"; other -> False)
+  CEGiven sp ty name -> case lookup-given name givens of Some expected -> equal-type-in fams proms ty expected; None -> False
+  CEInstance sp ty name actuals arguments -> case lookup-base-global name globals of
+    Some (GlobalValue symbol role sc) -> instance-role role && (case instantiate-contract sc actuals of
+      Some (expected, requirements) -> equal-type-in fams proms ty expected && evidence-arguments fams proms globals givens requirements arguments
+      None -> False)
+    other -> False
+  other -> False
+evidence-arguments: list/List TypeFamilyRuleSet -> list/List PromotedFn -> HashMap String CoreGlobal -> list/List CoreGiven -> list/List Requirement -> CoreEvidence -> Bool
+evidence-arguments fams proms globals givens requirements arguments = case (requirements, arguments) of
+  ([], CEArgumentsEnd sp) -> True
+  (r : rest, CEArgument sp first more) -> equal-type-in fams proms (r.ty) (evidence-type first)
+    && evidence-valid fams proms globals givens first && evidence-arguments fams proms globals givens rest more
+  other -> False
+evidence-list: list/List TypeFamilyRuleSet -> list/List PromotedFn -> HashMap String CoreGlobal -> list/List CoreGiven -> list/List Requirement -> list/List CoreEvidence -> Bool
+evidence-list fams proms globals givens requirements evidence = case (requirements, evidence) of
+  ([], []) -> True
+  (r : rest, first : more) -> equal-type-in fams proms (r.ty) (evidence-type first)
+    && evidence-valid fams proms globals givens first && evidence-list fams proms globals givens rest more
+  other -> False
+value-reference: list/List TypeFamilyRuleSet -> list/List PromotedFn -> HashMap String CoreGlobal -> list/List CoreGiven -> UType -> String -> String -> list/List UType -> list/List CoreEvidence -> Bool
+value-reference fams proms globals givens ty name role actuals evidence =
+  if role == "dictionary" then (case (actuals, evidence, lookup-given name givens) of ([], [], Some expected) -> body-types-equal (reduce-types fams [] ty) (reduce-types fams [] expected); other -> False)
+  else case lookup-base-global name globals of
+    Some (GlobalValue symbol declared sc) -> (role == declared || (role == "external" && (declared == "value" || declared == "foreign") && string-starts-with "i." name)) && (case instantiate-contract sc actuals of
+      Some (expected, requirements) -> body-types-equal (reduce-types fams [] ty) (reduce-types fams [] expected) && evidence-list fams proms globals givens requirements evidence
+      None -> False)
+    Some (GlobalIntrinsicViews symbol views) -> role == "intrinsic" && intrinsic-view-reference fams proms globals givens ty actuals evidence views
+    other -> False
+intrinsic-view-reference: list/List TypeFamilyRuleSet -> list/List PromotedFn -> HashMap String CoreGlobal -> list/List CoreGiven -> UType -> list/List UType -> list/List CoreEvidence -> list/List Scheme -> Bool
+intrinsic-view-reference fams proms globals givens ty actuals evidence views = case views of
+  [] -> False
+  sc : rest -> (case instantiate-contract sc actuals of
+    Some (expected, requirements) -> body-types-equal (reduce-types fams [] ty) (reduce-types fams [] expected) && evidence-list fams proms globals givens requirements evidence
+    None -> False) || intrinsic-view-reference fams proms globals givens ty actuals evidence rest
+method-reference: list/List TypeFamilyRuleSet -> list/List PromotedFn -> HashMap String CoreGlobal -> list/List CoreGiven -> UType -> String -> String -> Nat -> list/List UType -> list/List CoreEvidence -> Bool
+method-reference fams proms globals givens ty name owner slot actuals evidence = case lookup-base-global name globals of
+  Some (GlobalMethod symbol declared number sc) -> owner == declared && slot == number && (case instantiate-contract sc actuals of
+    Some (expected, requirements) -> equal-type-in fams proms ty expected && evidence-list fams proms globals givens requirements evidence
+    None -> False)
+  other -> False
+local-reference: list/List TypeFamilyRuleSet -> list/List PromotedFn -> list/List (Nat, Scheme) -> UType -> Nat -> list/List UType -> Bool
+local-reference fams proms locals ty id actuals = case lookup id locals of
+  Some sc -> (case instantiate-contract sc actuals of Some (expected, []) -> body-types-equal (reduce-types fams [] ty) (reduce-types fams [] expected); other -> False)
+  None -> False
+bind-local: Nat -> Scheme -> list/List (Nat, Scheme) -> Option (list/List (Nat, Scheme))
+bind-local id sc locals = case lookup id locals of Some prior -> None; None -> Some ((id, sc) : locals)
+-- A pattern cannot instantiate a hidden constructor parameter as a
+-- convenient concrete type. Ordinary family parameters are determined by
+-- direct result slots, nested promoted/data-family indices, or injective
+-- natural offsets. Other hidden parameters require a scoped opening before
+-- their fields can be eliminated.
+constructor-result: UType -> UType
+constructor-result ty = case ty of
+  UFun argument result -> constructor-result result
+  UFunEff argument effects result -> constructor-result result
+  UProofFun predicate effects result -> constructor-result result
+  UPi id name argument effects result -> constructor-result result
+  URequire predicates body -> constructor-result body
+  other -> ty
+constructor-result-parameters: UType -> list/List Nat
+constructor-result-parameters ty = case ty of
+  UApp head actual -> constructor-result-parameters head <> constructor-index-parameters actual
+  UTuple fields -> constructor-index-parameters fields
+  UArg first rest -> constructor-index-parameters first <> constructor-index-parameters rest
+  other -> []
+constructor-index-parameters: UType -> list/List Nat
+constructor-index-parameters actual = case actual of
+  UBound id name kind -> [id]
+  UIndex carrier (IBound id name) -> [id]
+  UIndex (UCon spelling KType) term | (spelling == "Nat") -> natural-offset-parameter term
+  UApp head arg -> constructor-index-parameters head <> constructor-index-parameters arg
+  UTuple fields -> constructor-index-parameters fields
+  UArg first rest -> constructor-index-parameters first <> constructor-index-parameters rest
+  other -> []
+natural-offset-parameter: IndexTerm -> list/List Nat
+natural-offset-parameter term = case term of
+  IAdd (IBound id name) (IInteger n) | n >= 0 -> [id]
+  IAdd (IInteger n) (IBound id name) | n >= 0 -> [id]
+  other -> []
+constructor-visible-parameters: list/List Quant -> list/List Nat -> Bool
+constructor-visible-parameters parameters visible = all (\parameter -> elem (parameter.id) visible) parameters
+constructor-pattern-supported: Scheme -> Bool
+constructor-pattern-supported sc = scheme-closed sc
+  && constructor-visible-parameters (scheme-params sc) (constructor-result-parameters (constructor-result (scheme-body sc)))
+
+constructor-reference: list/List TypeFamilyRuleSet -> list/List PromotedFn -> HashMap String CoreGlobal -> String -> list/List UType -> UType -> Bool
+constructor-reference fams proms globals name actuals ty = case lookup-base-global name globals of
+  Some (GlobalValue symbol role sc) -> role == "constructor" && constructor-pattern-supported sc && (case instantiate-contract sc actuals of Some (expected, []) -> equal-type-in fams proms ty expected; other -> False)
+  other -> False
+pattern-locals: list/List TypeFamilyRuleSet -> list/List PromotedFn -> HashMap String CoreGlobal -> list/List (Nat, Scheme) -> CorePattern -> Option (list/List (Nat, Scheme))
+pattern-locals fams proms globals locals pattern = case pattern of
+  CPVar sp ty id name -> bind-local id (mono ty) locals
+  CPProof sp ty id name -> bind-local id (mono ty) locals
+  CPErasedValue sp ty id name -> bind-local id (mono ty) locals
+  CPAs sp ty id name inner -> case bind-local id (mono ty) locals of Some bound -> pattern-locals fams proms globals bound inner; None -> None
+  CPConstructor sp ty name actuals constructor fields -> if constructor-reference fams proms globals name actuals constructor then pattern-locals fams proms globals locals fields else None
+  CPTuple sp ty fields -> pattern-locals fams proms globals locals fields
+  CPField sp first rest -> case pattern-locals fams proms globals locals first of Some bound -> pattern-locals fams proms globals bound rest; None -> None
+  CPWild sp ty -> Some locals
+  CPInt sp ty text -> Some locals
+  CPString sp ty text -> Some locals
+  CPChar sp ty text -> Some locals
+  CPSymbol sp ty text -> Some locals
+  CPDone sp -> Some locals
+patterns-locals: list/List TypeFamilyRuleSet -> list/List PromotedFn -> HashMap String CoreGlobal -> list/List (Nat, Scheme) -> list/List CorePattern -> Option (list/List (Nat, Scheme))
+patterns-locals fams proms globals locals patterns = case patterns of [] -> Some locals; first : rest -> case pattern-locals fams proms globals locals first of Some bound -> patterns-locals fams proms globals bound rest; None -> None
+term-references: list/List TypeFamilyRuleSet -> list/List PromotedFn -> HashMap String CoreGlobal -> list/List (Nat, Scheme) -> list/List CoreGiven -> CoreTerm -> Bool
+term-references fams proms globals locals givens term = case term of
+  CUse sp ty (GlobalSymbol name) role actuals -> value-reference fams proms globals givens ty name role actuals []
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals evidence -> value-reference fams proms globals givens ty name role actuals evidence
+  CMethod sp ty name owner slot actuals evidence -> method-reference fams proms globals givens ty name owner slot actuals evidence
+  CLocal sp ty id name actuals -> local-reference fams proms locals ty id actuals
+  CProofRef sp predicate id name -> kind-equal (type-kind predicate) KProp && local-reference fams proms locals predicate id []
+  CProofRefl sp predicate -> valid-type predicate && kind-equal (type-kind predicate) KProp
+  CProofSearch sp predicate assumption evidence -> valid-type predicate && kind-equal (type-kind predicate) KProp
+  CProofComb sp predicate rule args -> valid-type predicate && kind-equal (type-kind predicate) KProp && (if rule == "with" then (case args of
+    CArgument a (CProofRef b premise id name) (CArgument c evidence (CArgument d closing (CArgumentsEnd end))) ->
+      term-references fams proms globals locals givens evidence && (case bind-local id (mono premise) locals of Some bound -> term-references fams proms globals bound givens closing; None -> False)
+    other -> False) else term-references fams proms globals locals givens args)
+  CProofTodo sp predicate reason -> valid-type predicate && kind-equal (type-kind predicate) KProp
+  CDecision sp ty predicate condition -> term-references fams proms globals locals givens condition
+  CApply sp ty f x -> term-references fams proms globals locals givens f && term-references fams proms globals locals givens x
+  CApplyEff sp ty row f x -> term-references fams proms globals locals givens f && term-references fams proms globals locals givens x
+  CHandler sp ty returned operations -> term-references fams proms globals locals givens returned && term-references fams proms globals locals givens operations
+  CHandle sp ty label residual body handled-by -> term-references fams proms globals locals givens body && term-references fams proms globals locals givens handled-by
+  CHandlerOperation sp slot openings row closure rest -> term-references fams proms globals locals givens closure && term-references fams proms globals locals givens rest
+  CHandlerEnd sp -> True
+  CErasedApply sp ty row f witness -> term-references fams proms globals locals givens f && term-references fams proms globals locals givens witness
+  CScope sp ty region evidence callback -> (case evidence of CEArgumentsEnd _ -> True; other -> evidence-valid fams proms globals givens evidence) && term-references fams proms globals locals givens callback
+  CMemoScope sp ty region body -> term-references fams proms globals locals givens body
+  CSpawn sp ty token body -> term-references fams proms globals locals givens token && term-references fams proms globals locals givens body
+  CJoin sp ty token handles -> term-references fams proms globals locals givens token && term-references fams proms globals locals givens handles
+  CWith sp ty given value body -> (case lookup-given (given.symbol) givens of Some prior -> False; None -> True)
+    && equal-type-in fams proms (given.ty) (core-type value) && term-references fams proms globals locals givens value
+    && term-references fams proms globals locals (given : givens) body
+  CLambda sp ty pattern body -> case pattern-locals fams proms globals locals pattern of Some bound -> term-references fams proms globals bound givens body; None -> False
+  CLet sp ty id name sc rhs body -> term-references fams proms globals locals givens rhs && (case bind-local id sc locals of Some bound -> term-references fams proms globals bound givens body; None -> False)
+  CRecursiveFunctions sp ty members body -> (case bind-recursive-references members locals of
+    Some bound -> recursive-references fams proms globals bound givens members && term-references fams proms globals bound givens body
+    None -> False)
+  CRecursiveValues sp ty region members body -> (case bind-recursive-references members locals of
+    Some bound -> recursive-references fams proms globals bound givens members && term-references fams proms globals bound givens body
+    None -> False)
+  CRecursiveBinding id name value rest -> False
+  CRecursiveBindingsEnd -> False
+  CIf sp ty condition yes no -> term-references fams proms globals locals givens condition && term-references fams proms globals locals givens yes && term-references fams proms globals locals givens no
+  CCase sp ty value alternatives -> term-references fams proms globals locals givens value && term-references fams proms globals locals givens alternatives
+  CTuple sp ty fields -> term-references fams proms globals locals givens fields
+  CPolyIntro sp ty poly-ids fields -> term-references fams proms globals locals givens fields
+  CPolyElim sp ty fields poly-args -> term-references fams proms globals locals givens fields
+  CQualIntro sp ty gs body -> term-references fams proms globals locals (gs <> givens) body
+  CQualElim sp ty val evs -> term-references fams proms globals locals givens val && all (evidence-valid fams proms globals givens) evs
+  CPrimitive sp ty name args -> term-references fams proms globals locals givens args
+  CProved sp ty certificate body -> term-references fams proms globals locals givens body
+  CRefine sp ty certificate body -> term-references fams proms globals locals givens body
+  CRefineProof sp ty witness body -> term-references fams proms globals locals givens witness && term-references fams proms globals locals givens body
+  CForget sp ty body -> term-references fams proms globals locals givens body
+  CCast sp ty body -> term-references fams proms globals locals givens body
+  CRequire sp ty body -> term-references fams proms globals locals givens body
+  CDischarge sp ty proofs _ body -> term-references fams proms globals locals givens body
+  CGuard sp ty condition body -> term-references fams proms globals locals givens condition && term-references fams proms globals locals givens body
+  CArgument sp first rest -> term-references fams proms globals locals givens first && term-references fams proms globals locals givens rest
+  CAlternative sp pattern body rest -> (case pattern-locals fams proms globals locals pattern of Some bound -> term-references fams proms globals bound givens body; None -> False) && term-references fams proms globals locals givens rest
+  CInt sp ty value -> True
+  CString sp ty value -> True
+  CChar sp ty value -> True
+  CSymbol sp ty value -> True
+  CUnit sp ty -> True
+  CArgumentsEnd sp -> True
+  CAlternativesEnd sp -> True
+  CError sp -> False
+bind-recursive-references: CoreTerm -> list/List (Nat, Scheme) -> Option (list/List (Nat, Scheme))
+bind-recursive-references members locals = case members of
+  CRecursiveBindingsEnd -> Some locals
+  CRecursiveBinding id name value rest -> case bind-local id (mono (core-type value)) locals of
+    Some bound -> bind-recursive-references rest bound
+    None -> None
+  other -> None
+recursive-references: list/List TypeFamilyRuleSet -> list/List PromotedFn -> HashMap String CoreGlobal -> list/List (Nat, Scheme) -> list/List CoreGiven -> CoreTerm -> Bool
+recursive-references fams proms globals locals givens members = case members of
+  CRecursiveBindingsEnd -> True
+  CRecursiveBinding id name value rest ->
+    term-references fams proms globals locals givens value && recursive-references fams proms globals locals givens rest
+  other -> False
+clause-references: list/List TypeFamilyRuleSet -> list/List PromotedFn -> HashMap String CoreGlobal -> list/List CoreGiven -> list/List CoreClause -> Bool
+clause-references fams proms globals givens clauses = clause-references-with fams proms globals [] givens clauses
+value-local-scheme: (Nat, UType) -> (Nat, Scheme)
+value-local-scheme pair = case pair of (id, carrier) -> (id, mono carrier)
+clause-references-with: list/List TypeFamilyRuleSet -> list/List PromotedFn -> HashMap String CoreGlobal -> list/List (Nat, Scheme) -> list/List CoreGiven -> list/List CoreClause -> Bool
+clause-references-with fams proms globals prefix givens clauses = case clauses of
+  [] -> True
+  (CoreClause sp patterns body) : rest -> (case patterns-locals fams proms globals prefix patterns of
+    Some locals -> term-references fams proms globals locals givens body
+    None -> False) && clause-references-with fams proms globals prefix givens rest
+definition-openings: list/List Quant -> list/List (Nat, UType) -> list/List (Nat, UType) -> list/List Nat -> Bool
+definition-openings params openings earlier seen = case (params, openings) of
+  ([], []) -> True
+  (q : rest, (id, actual) : more) -> id == q.id && valid-type actual
+    && kind-equal (map-kind-types (substitute-bound earlier) (q.kind)) (type-kind actual)
+    && (case actual of
+      URigid fresh name level kind -> bool/not (elem fresh seen) && definition-openings rest more ((id, actual) : earlier) (fresh : seen)
+      UIndex carrier (IRigid fresh name level) -> bool/not (elem fresh seen) && definition-openings rest more ((id, actual) : earlier) (fresh : seen)
+      other -> False)
+  other -> False
+declared-givens: list/List TypeFamilyRuleSet -> list/List PromotedFn -> list/List Requirement -> list/List CoreGiven -> list/List String -> Bool
+declared-givens fams proms requirements givens names = case (requirements, givens) of
+  ([], []) -> True
+  (r : rest, given : more) -> let name = given.symbol in
+    string/length name > 0 && bool/not (elem name names)
+    && equal-type-in fams proms (r.ty) (given.ty)
+    && declared-givens fams proms rest more (name : names)
+  other -> False
+global-definition-closed: CoreGlobals -> CoreDefinition -> Bool
+global-definition-closed context definition = global-definition-closed-in [] [] context definition
+global-definition-closed-with: list/List TypeFamilyRuleSet -> CoreGlobals -> CoreDefinition -> Bool
+global-definition-closed-with fams context definition = global-definition-closed-in fams [] context definition
+global-definition-closed-in: list/List TypeFamilyRuleSet -> list/List PromotedFn -> CoreGlobals -> CoreDefinition -> Bool
+global-definition-closed-in fams proms context definition =
+  bool/not (core-definition-has-proof-todo definition) && global-definition-typed-contracts-referenced-in fams proms context definition
+-- Reference closure is not theorem discharge. The retaining typechecker
+-- independently checks each assumed predicate against its actual scope.
+global-definition-typed-contracts-referenced-in: list/List TypeFamilyRuleSet -> list/List PromotedFn -> CoreGlobals -> CoreDefinition -> Bool
+global-definition-typed-contracts-referenced-in fams proms context definition = case context of CoreGlobals declarations globals sources datas bodies guarded dependents -> (case lookup-base-global (definition.name) globals of
+  Some (GlobalValue name role sc) -> (role == "value" || role == "instance-method") && body-schemes-equal sc (definition.scheme)
+    && definition-openings (scheme-params (definition.scheme)) (definition.openings) [] []
+    && declared-givens fams proms (map-requirements (substitute-bound (definition.openings)) (scheme-requirements (definition.scheme))) (definition.givens) []
+    && structural-core-definition-authorized bodies definition
+    && actual-definition-compatible bodies sources definition
+    && (case sources of Some actual -> core-definition-result-types-with-sources fams bodies guarded actual definition; None -> False)
+    && changed-bodies-match dependents (bodies.bindings-members) definition sources datas
+    && clause-references-with fams proms globals (map value-local-scheme (opening-value-types (definition.openings))) (definition.givens) (definition.clauses)
+  other -> False)
+declaration-guarded-bodies: list/List CoreGlobal -> list/List GuardedBinding
+declaration-guarded-bodies declarations = filter-map (\declaration -> case declaration of GlobalGuardedBody base binding -> Some binding; other -> None) declarations
+
+global-primitive-implementation: CoreGlobal -> Option PrimitiveImplementation
+global-primitive-implementation declaration = case declaration of
+  GlobalPrimitive name role sc implementation -> Some implementation
+  GlobalPrimitiveViews name views implementation -> Some implementation
+  GlobalBody base body -> global-primitive-implementation base
+  GlobalGuardedBody base body -> global-primitive-implementation base
+  other -> None
+global-primitive-equal: CoreGlobal -> CoreGlobal -> Bool
+global-primitive-equal first second = case (global-primitive-implementation first, global-primitive-implementation second) of
+  (None, None) -> True
+  (Some implementation, Some other) -> primitive-implementation-equal implementation other
+  other -> False
+global-primitive-valid: CoreGlobal -> Bool
+global-primitive-valid declaration = case declaration of
+  GlobalPrimitive name role sc implementation -> case implementation of
+    RuntimePrimitive payload -> role == "intrinsic" && payload == ("runtime:" <> name)
+    ForeignPrimitiveBody boundary -> role == "foreign" && string/length (boundary.symbol) > 0 && body-schemes-equal sc (boundary.scheme)
+    InlinePrimitiveBody body -> role == "foreign" && (case (body.chosen, body.llvm, body.assembly) of ("llvm", Some fragment, other) -> string/length (fragment.text) > 0; ("asm", other, Some fragment) -> string/length (fragment.text) > 0; other -> False)
+  GlobalPrimitiveViews name views implementation -> primitive-implementation-equal implementation (RuntimePrimitive ("runtime:" <> name)) && intrinsic-views-valid views
+  GlobalBody base body -> global-primitive-valid base
+  GlobalGuardedBody base body -> global-primitive-valid base
+  other -> True
+merge-primitive-views: CoreGlobal -> CoreGlobal -> list/List Scheme -> Option CoreGlobal
+merge-primitive-views first second views = let name = global-name first in
+  case (global-primitive-implementation first, global-primitive-implementation second) of
+    (None, None) -> Some (GlobalIntrinsicViews name views)
+    (Some implementation, None) -> if primitive-implementation-equal implementation (RuntimePrimitive ("runtime:" <> name)) then Some (GlobalPrimitiveViews name views implementation) else None
+    (None, Some implementation) -> if primitive-implementation-equal implementation (RuntimePrimitive ("runtime:" <> name)) then Some (GlobalPrimitiveViews name views implementation) else None
+    (Some implementation, Some other) -> if primitive-implementation-equal implementation other && primitive-implementation-equal implementation (RuntimePrimitive ("runtime:" <> name)) then Some (GlobalPrimitiveViews name views implementation) else None
+declaration-primitives: list/List CoreGlobal -> list/List (String, Scheme, PrimitiveImplementation)
+declaration-primitives declarations = concat-map (\first -> case global-primitive-implementation first of
+  Some implementation -> primitive-view-tuples (global-name first) implementation (global-schemes first)
+  None -> []) declarations
+primitive-view-tuples: String -> PrimitiveImplementation -> list/List Scheme -> list/List (String, Scheme, PrimitiveImplementation)
+primitive-view-tuples name implementation schemes = map (\scheme -> (name, scheme, implementation)) schemes
+checked-declarations-authorized: BodyBindings -> list/List CoreGlobal -> Bool
+checked-declarations-authorized context declarations = all (\first -> all (checked-body-scheme-authorized context) (global-schemes first)) declarations
+proof-declarations-backed: TotalCoreSources -> list/List CoreGlobal -> Bool
+proof-declarations-backed sources declarations = all (\declaration -> case base-global declaration of
+  GlobalValue name role scheme -> if (role == "value" || role == "external") && scheme-concludes-prop scheme then
+    (case indexed-source-definition sources name of Some definition -> body-schemes-equal scheme (definition.scheme); None -> True) else True
+  other -> True) declarations
+actual-definition-compatible: BodyBindings -> Option TotalCoreSources -> CoreDefinition -> Bool
+actual-definition-compatible bodies sources definition = case sources of
+  None -> False
+  Some indexed -> case indexed-source-definition indexed (definition.name) of
+    Some actual -> core-definition-identical actual definition
+    None -> bool/not (scheme-concludes-prop (definition.scheme)) && (case structural-binding (definition.name) bodies of None -> True; other -> False)

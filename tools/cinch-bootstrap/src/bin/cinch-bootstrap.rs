@@ -265,15 +265,18 @@ fn run_stdlib_closure(args: &[String]) -> ExitCode {
                 files.insert(name, fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?);
             }
         }
-        for m in ["Lex", "Scan", "Parse", "Json", "Builder", "StringBuilder", "Fnv"] {
-            let p = root.join(format!("seed/prelude/Text/{m}.cinch"));
-            files.insert(
-                format!("Text.{m}.cinch"),
-                fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?,
-            );
-        }
-        for m in ["Data.Array", "Data.Bytes.Word"] {
-            let p = root.join(format!("seed/prelude/{}.cinch", m.replace('.', "/")));
+        for m in [
+            "text/lex",
+            "text/scan",
+            "text/parse",
+            "text/json",
+            "text/builder",
+            "text/string-builder",
+            "text/fnv",
+            "data/array",
+            "data/bytes/word",
+        ] {
+            let p = root.join(format!("packages/stdlib/{m}.cinch"));
             files.insert(
                 format!("{m}.cinch"),
                 fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?,
@@ -283,6 +286,10 @@ fn run_stdlib_closure(args: &[String]) -> ExitCode {
         for (name, data) in resolved {
             let out = dest.join(&name);
             if !out.exists() {
+                if let Some(parent) = out.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("create {}: {e}", parent.display()))?;
+                }
                 fs::write(&out, data).map_err(|e| format!("write {}: {e}", out.display()))?;
             }
         }
@@ -299,11 +306,38 @@ fn run_stdlib_closure(args: &[String]) -> ExitCode {
 
 fn run_collect_sources(args: &[String]) -> ExitCode {
     let mut ctx = BootstrapContext::from_env();
-    if let Some(root_arg) = args.first() {
-        ctx.root = PathBuf::from(root_arg);
-    }
+    let dest = match args {
+        [] => None,
+        [root] => {
+            ctx.root = PathBuf::from(root);
+            None
+        }
+        [flag, dir] if flag == "--output-dir" => Some(PathBuf::from(dir)),
+        _ => {
+            eprintln!("usage: cinch-bootstrap collect-sources [root | --output-dir NEW_DIR]");
+            return ExitCode::from(2);
+        }
+    };
     match ctx.collect_compiler_sources(None) {
         Ok(sources) => {
+            // The ladder needs exactly the same generated modules as bootstrap.
+            // Start in a new directory so stale programs cannot join the project.
+            if let Some(dir) = dest {
+                let write = || -> std::io::Result<()> {
+                    fs::create_dir(&dir)?;
+                    for (name, data) in &sources {
+                        let path = dir.join(name);
+                        fs::create_dir_all(path.parent().unwrap())?;
+                        fs::write(path, data)?;
+                    }
+                    Ok(())
+                };
+                if let Err(e) = write() {
+                    eprintln!("bootstrap collect-sources: {}: {e}", dir.display());
+                    return ExitCode::from(1);
+                }
+                return ExitCode::SUCCESS;
+            }
             let mut map = BTreeMap::new();
             for (name, data) in sources {
                 let text = match String::from_utf8(data) {
@@ -353,13 +387,7 @@ fn run_inspect_package(args: &[String]) -> ExitCode {
                 let contracts = Path::new(arg.ok_or("inspect-package editable requires contracts dir")?);
                 fs::create_dir_all(contracts)
                     .map_err(|e| format!("create {}: {e}", contracts.display()))?;
-                for (name, _, doc) in pkg.documents()? {
-                    fs::write(
-                        contracts.join(format!("{name}.cinchif")),
-                        pack_interfaces::canonical(&doc),
-                    )
-                    .map_err(|e| format!("write {name}.cinchif: {e}"))?;
-                }
+                pkg.write_documents(contracts)?;
                 pkg.full_metadata().unwrap_or_else(|_| Json::Object(BTreeMap::new()))
             } else {
                 pkg.full_metadata()?
@@ -460,6 +488,7 @@ fn print_help() {
          options:\n  \
            --from DIR               hydrate: prebuilt bootstrap tree\n  \
            --stage {{0,1,2,3}}        stage to build or smoke (default: 1)\n  \
+           --stage0 PATH            override Stage 0 seed binary (or CINCH_STAGE0_BIN)\n  \
            --seed-stage3 PATH|auto  bootstrap from an existing Stage 3 binary (skips stages 0/1)\n  \
            -j, --jobs N             parallel clang shard jobs\n  \
            --dev                    development build (no PGO, stable {DEV_SHARDS} shards, object cache)\n  \
@@ -487,6 +516,7 @@ fn run_main(args: &[String]) -> Result<(), String> {
     let mut pgo_seed_flag = false;
     let mut no_shared_cache = false;
     let mut seed_stage3_spec: Option<String> = None;
+    let mut stage0_bin: Option<PathBuf> = None;
     let mut library_artifact: Option<PathBuf> = None;
     let mut clean_all = false;
 
@@ -513,6 +543,12 @@ fn run_main(args: &[String]) -> Result<(), String> {
                     return Err("--stage must be 0, 1, 2, or 3".into());
                 }
                 stage = v;
+            }
+            "--stage0" => {
+                i += 1;
+                stage0_bin = Some(PathBuf::from(
+                    args.get(i).ok_or("--stage0 requires a path")?,
+                ));
             }
             "--seed-stage3" => {
                 i += 1;
@@ -565,6 +601,9 @@ fn run_main(args: &[String]) -> Result<(), String> {
                 }
                 stage = v;
             }
+            s if s.starts_with("--stage0=") => {
+                stage0_bin = Some(PathBuf::from(&s["--stage0=".len()..]));
+            }
             s if s.starts_with("--seed-stage3=") => {
                 seed_stage3_spec = Some(s["--seed-stage3=".len()..].to_string());
             }
@@ -611,6 +650,14 @@ fn run_main(args: &[String]) -> Result<(), String> {
     }
 
     let mut ctx = BootstrapContext::from_env();
+    let resolved_stage0 = stage0_bin.or_else(|| {
+        env::var("CINCH_STAGE0_BIN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+    });
+    ctx.override_build_seed = resolved_stage0.as_deref().map(sys::resolve_path);
     ctx.library_artifact = library_artifact.as_deref().map(sys::resolve_path);
     ctx.shared_cache = if no_shared_cache {
         None

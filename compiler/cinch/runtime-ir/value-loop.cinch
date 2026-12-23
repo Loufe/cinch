@@ -1,0 +1,82 @@
+import algebra/semigroup
+import cinch/core/ops (CoreDefinition)
+import cinch/runtime-ir/alloc (request-demand)
+import cinch/runtime-ir/array (
+  allocate-typed-loop-args, definition-result-llvm, definition-sret-result, llvm-hint,
+  load-typed-loop-args, value-param-llvms, value-sret-info
+)
+import cinch/runtime-ir/cache (Local, MemcpyDemand, TailContext, ValueTail)
+import cinch/runtime-ir/ownership (drop-locals, typed-arguments, typed-values)
+import cinch/runtime-ir/plan (
+  Writer, cat, insn-parts, insn3, insn4, join, line, symbol, value-llvm, value-parameters,
+  worker-linkage, worker-open
+)
+import cinch/type/syntax (UType)
+import data/list (map)
+-- Value workers retain their ordinary typed ABI. Only the back edge is
+-- private: scalars and register pairs have typed slots; an indirect record
+-- has local storage, never a writable alias of the caller's argument.
+import data/list as list
+import text/show (nat-to-string)
+
+export start-value-loop, advance-value-loop, return-indirect
+
+copy-record: Writer -> Nat -> Nat -> String -> String -> Writer
+copy-record w sz al dst src =
+  let align = nat-to-string al in
+  insn-parts (request-demand MemcpyDemand w) ["  call void @llvm.memcpy.p0.p0.i64(ptr align ", align, " ", dst, ", ptr align ", align, " ", src, ", i64 ", nat-to-string sz, ", i1 false)"]
+
+return-indirect: Writer -> Nat -> Nat -> String -> Writer
+return-indirect w sz al value = line (copy-record w sz al "%sret" value) "  ret void"
+
+start-value-loop: CoreDefinition -> String -> list/List Nat -> list/List UType -> Writer -> (Writer, TailContext)
+start-value-loop d name classes types w =
+  let
+    args = value-parameters (length-nat types) 0
+    initial = map (\arg -> arg <> ".initial") args
+    params = typed-arguments (typed-values (value-param-llvms (w.context) types) initial)
+    sret = definition-sret-result (w.context) d
+    full = case sret of Some (attr, _, _) -> (attr <> " %sret") : params; None -> params
+    result = case sret of Some _ -> "void"; None -> definition-result-llvm (w.context) d
+    header = cat ["define ", worker-linkage w name, result, " ", symbol name, "(", join full, ")", llvm-hint w (d.name), worker-open w]
+    (allocated, direct) = allocate-params types args (line (line w header) "entry:")
+    loop = line (line allocated "  br label %value.loop") "value.loop:"
+  in (load-typed-loop-args direct loop, ValueTail (d.name) classes types result sret)
+
+allocate-params: list/List UType -> list/List String -> Writer -> (Writer, list/List (String, String))
+allocate-params types args w = case (types, args) of
+  (ty : rest, arg : more) -> case value-sret-info (w.context) ty of
+    Some (_, sz, al) ->
+      let
+        layout = cat [" = alloca [", nat-to-string sz, " x i8], align ", nat-to-string al]
+        slot = insn3 w "  " arg layout
+        next = insn4 slot "  " arg ".next" layout
+      in allocate-params rest more (copy-record next sz al arg (arg <> ".initial"))
+    None ->
+      let param = (value-llvm (w.context) ty, arg) in
+      case allocate-params rest more (allocate-typed-loop-args [param] w) of
+        (done, direct) -> (done, param : direct)
+  _ -> (w, [])
+
+-- Values are evaluated before this point. Only the indirect ones may still
+-- refer to the current parameters. Snapshot those on the way down and
+-- commit on the way back so even a permutation reads the old contents.
+advance-value-loop: list/List UType -> list/List String -> list/List Local -> Writer -> Writer
+advance-value-loop types values remaining w =
+  line (replace-params types values 0 remaining w) "  br label %value.loop"
+
+replace-params: list/List UType -> list/List String -> Nat -> list/List Local -> Writer -> Writer
+replace-params types values index remaining w = case (types, values) of
+  (ty : rest, value : more) ->
+    let arg = "%arg" <> nat-to-string index in
+    case value-sret-info (w.context) ty of
+      Some (_, sz, al) ->
+        let
+          next = arg <> ".next"
+          saved = copy-record w sz al next value
+          ready = replace-params rest more (index + 1) remaining saved
+        in copy-record ready sz al arg next
+      None ->
+        let ready = replace-params rest more (index + 1) remaining w in
+        insn-parts ready ["  store ", value-llvm (w.context) ty, " ", value, ", ptr ", arg, ".slot"]
+  _ -> drop-locals remaining w

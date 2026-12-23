@@ -50,6 +50,12 @@ decision record in `compiler/CONFORMANCE.md` where applicable.
   `R { x = p }` bind fields by name; fields may be listed in any order.
   `codata` shares the record syntax but is reserved for the codata chapter.
   `erased` fields are parsed and rejected until the erasure slice lands.
+- Field names are overloaded across records: `e.x` reads the field of
+  the record `e`'s type names, never a record chosen by the field name.
+  When that type is not yet known, the access is a compiler-solved
+  `HasField "x" r a` obligation, solved once the definition fixes `r`
+  (surface syntax v2 proposal, native optics, states when it is solved
+  and what an unresolved one reports).
 
 # 4 Reserved words and punctuation
 
@@ -178,15 +184,17 @@ decision record in `compiler/CONFORMANCE.md` where applicable.
 
 - `[a, b, c]` desugars to `from-list` at the expected type's `FromList
   c e` instance (elements typed by the literal); unconstrained, it
-  defaults to the prelude `List`.
-- `{k => v, k2 => v2}` desugars to `from-map` over a `List (k, v)` of
+  defaults to the prelude `List`. A literal known only as `t a`, for
+  some container `t` that class constraints alone mention, is also a
+  `List`. An ambiguous container that no literal produced is refused.
+- `{k => v, k2 => v2}` desugars to `from-map/map` over a `List (k, v)` of
   pairs at the expected type's `FromMap m k v` instance.
 - Instances opt in per container; the slice also introduces the
   prelude `Map k v` (ordered map over `Ord k`).
 - The desugar is a compile-time macro expansion: when the elements are
   compile-time known (stage constants), the construction is evaluated
   at compile time and the result is emitted as a constant value (no
-  runtime `from-list`/`from-map` call); otherwise the expansion is the
+  runtime `from-list`/`from-map/map` call); otherwise the expansion is the
   ordinary runtime class call. The fold boundary (which literals folded
   and which stayed runtime) is a compiler report item.
 
@@ -225,7 +233,7 @@ The tick lexeme `'` has Template Haskell's correspondence (a name
 quote) and Lisp's (a quoted symbol); it is one spelling in three
 contexts, decided 2026-10-26 at the user's direction.
 
-- **`'foo` in expression or pattern position** is a `Sym` literal
+- **`'foo` in expression or pattern position** is a `Symbol` literal
   (primitive-types specification section 9): interned at compile time,
   identity-tested in patterns. Dash names work (`'int-digits-into`).
 - **`'foo` in a staging or macro name position** is a value `Name` (the
@@ -238,7 +246,7 @@ contexts, decided 2026-10-26 at the user's direction.
   tick, one character, tick means `Char`.
 - One lexeme, no dual spelling: there is no `:name` keyword form.
 
-The runtime value form of a name is the interned `Sym`; the staging
+The runtime value form of a name is the interned `Symbol`; the staging
 form is a `Name`. A macro that reifies a `Name` into a symbol literal
 gets the interned constant for the same spelling.
 
@@ -283,7 +291,7 @@ they amend its normative EBNF.
   splices in `quoteDecls` name positions (the chosen name binds at the
   insertion site as written while template binders rename apart) and
   `name-to-sym`/`sym-to-name` reification (tick quotes and bare names
-  in `Name` arguments; holes accept `Name`, `Sym`, and single-name
+  in `Name` arguments; holes accept `Name`, `Symbol`, and single-name
   `Syntax`). This completes section 12's staging half.
 - **Nested `let` depth limit (D268), 2026-10-28.** Nested `let`/
   `letrec` elaboration carries a named depth limit of 128; the
@@ -376,7 +384,7 @@ source order.
 - **A guarded alternative covers nothing.** Coverage is checked over the
   unguarded alternatives alone: a match is accepted only when they cover
   every constructor and value of the scrutinee (an integer, `Nat` or
-  `Sym` column needs a catch-all, since its literals never exhaust the
+  `Symbol` column needs a catch-all, since its literals never exhaust the
   type). The checker does not reason about guard expressions, so
   `x | x < n` followed by `x | x >= n` is rejected; the last case is
   written unguarded. Function equations follow the same rule, so a

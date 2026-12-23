@@ -78,7 +78,7 @@ fn uuid_data_source(directory: &QualificationDirectory) -> String {
         "selected_path": selected_path, "actual_source_sha256": sha256,
         "silent_fallback": false,
     });
-    std::fs::write(directory.path().join("Data.Uuid.cinch"), source.as_bytes()).unwrap();
+    std::fs::write(directory.path().join("data/uuid.cinch"), source.as_bytes()).unwrap();
     std::fs::write(
         directory.path().join("uuid-source-selection.json"),
         serde_json::to_vec_pretty(&selection).unwrap(),
@@ -97,14 +97,14 @@ fn run(source: &str) {
             "Effect.Uuid",
             include_str!("../../experiments/uuid-candidate-v1/sources/Effect.Uuid.cinch"),
         ),
-        ("Text.Hex", include_str!("../prelude/Text/Hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
         (
             "Effect.Random",
-            include_str!("../prelude/Effect/Random.cinch"),
+            include_str!("../../packages/stdlib/effect/random.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{module}.cinch")), source).unwrap();
@@ -299,10 +299,10 @@ fn uuid_declarations_have_canonical_documentation() {
         ),
     ] {
         let parsed =
-            cinch::cinchdoc::parse_source(source, Some(module), module, None, false).unwrap();
+            common::stage3_cli::doc_extract(source, Some(module), module).unwrap();
         assert!(parsed.doc.is_some() && parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
         let mut declarations = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
         for declaration in declarations {
             let doc = declaration
                 .doc
@@ -327,10 +327,10 @@ fn uuid_full_adapters_compile_for_portable_targets() {
         let data_source = uuid_data_source(&directory);
         for (module, source) in [
             ("Data.Uuid", data_source.as_str()),
-            ("Text.Hex", include_str!("../prelude/Text/Hex.cinch")),
+            ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
             (
                 "Data.Bytes.Word",
-                include_str!("../prelude/Data/Bytes/Word.cinch"),
+                include_str!("../../packages/stdlib/data/bytes/word.cinch"),
             ),
         ] {
             std::fs::write(directory.path().join(format!("{module}.cinch")), source).unwrap();

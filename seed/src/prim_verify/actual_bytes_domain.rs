@@ -123,12 +123,12 @@ fn register_actual_byte_input(g: &mut SemGraph, dma: &mut DmaMem, uf: &mut UfReg
             && producer.length == object.length && Some(producer.generation) == object.allocation_serial
             && producer.metadata_epoch == dma.raw_epoch && producer.journal_end <= dma.writes.len()));
     let (Some(object), Some(producer)) = (object, producer) else {
-        return Err(format!("open Source Bytes producer domain for `{}` parameter {slot}: no reached producer in the same memory journal; typed Bytes/readable runtime kind is not Owned, writable, or live-allocation evidence", root.id.0));
+        return Err(format!("open Source Bytes producer domain for `{}` parameter {slot}: no reached producer in the same memory journal; typed Bytes/readable runtime kind is not Owned, writable, or live-allocation evidence", root.id.symbol()));
     };
     let abi = pod_runtime_abi(pod)?;
     let frame = actual_byte_frame_domain(g, &abi, object);
     let descriptor = abi.bytes_producer(producer.producer).map_err(|error|
-        format!("Bytes producer `{}` at actual site {}: {error}", producer.source_unit.0, producer.source_site))?;
+        format!("Bytes producer `{}` at actual site {}: {error}", producer.source_unit.symbol(), producer.source_site))?;
     let producer_reach = producer.reach;
     if uf.runtime_abi_hash.is_none() { uf.runtime_abi_hash = Some(*abi.implementation_hash()); }
     let kind = g.bv_const(64, descriptor.result_kind as u128);

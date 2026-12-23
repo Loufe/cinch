@@ -16,7 +16,7 @@ containment. It does not overwrite the current Resolve, Typing, Core or
 ExportType changes. No raw serialized LLVM is executable authority.
 
 The actual root request includes four previously observed representations:
-HashMap's `hash-map-to-list@OO`, Producer's `prod-fold@OOO` and `prod-fold@OOR`,
+HashMap's `hash-map/to-list@OO`, Producer's `prod-fold@OOO` and `prod-fold@OOR`,
 and `prod-take@OO`. Current base inventory has 226 unit requests; the curated
 request has 230, plus the unchanged 51 dictionaries and 34 methods. These are
 requests, not fabricated emitted variants: the new producer must type-check

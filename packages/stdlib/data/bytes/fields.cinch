@@ -1,0 +1,241 @@
+import data/bool
+import data/bytes
+import data/bytes/utf8 as Utf8
+import data/bytes/view (View, ascii-space-run-end, view)
+-- | Retained raw-byte fields with Unicode whitespace and effect-preserving scalar predicates.
+-- Fields are nonempty fixed views into the original owner. Malformed UTF8 bytes
+-- each present U+FFFD to a predicate and remain unchanged in returned aliases.
+-- Predicate callbacks run once per decoded scalar from left to right. Sequence
+-- factories do no scanning at construction and start afresh on every invocation.
+import data/bytes/view as view
+import data/char
+import data/list
+import data/machine
+import data/nat
+import data/option hiding (from-list, map)
+import data/producer
+import data/unicode/kernel (is-space)
+
+export ByteFieldsState, view-fields-start, fields-start, fields-next, fields-next-with
+export view-fields, fields, view-fields-func, fields-func
+export view-fields-producer, fields-producer, view-fields-func-producer, fields-func-producer
+export view-fields-each, fields-each, view-fields-func-each, fields-func-each
+export view-fields-sequence, fields-sequence, view-fields-func-sequence, fields-func-sequence
+
+-- | Immutable explicit progress retaining a complete fixed input owner.
+-- Reusing a state replays its scan against current aliases; it does not share a hidden mutable cursor.
+data ByteFieldsState
+  -- | Store a sealed input view, the next byte position and whether the final field was returned.
+  | FieldsState: View -> U64 -> Bool -> ByteFieldsState
+
+-- | Start independent explicit progress without reading input contents or invoking callbacks.
+view-fields-start: View -> ByteFieldsState
+view-fields-start input = FieldsState input 0 False
+
+-- | Retain a whole fixed buffer in fresh explicit progress without copying it.
+fields-start: Bytes -> ByteFieldsState
+fields-start input = view-fields-start (view input)
+
+-- | Observe the bounded scalar step width as an unsigned machine word.
+utf8-width-u64: Utf8/Step -> U64
+utf8-width-u64 step = let w = Utf8/step-width step in
+  if w <= 4 then wrapping-i64-to-u64 (to-i64 w) else 0
+
+-- | Retain the exact nonempty range found by an internal bounded scan.
+field-span: View -> U64 -> U64 -> View
+field-span input begin end =
+  if lt-u64 begin end then view/take (wrapping-sub-u64 end begin) (view/drop begin input)
+  else view/take 0 input
+
+-- | Finish one active field at the logical end, or finish an all-delimiter suffix.
+finish-field: View -> U64 -> Option U64 -> Step ByteFieldsState View
+finish-field input end start = case start of
+  None -> Done
+  Some begin -> if lt-u64 begin end then let part = field-span input begin end in Yield part (FieldsState input end True) else Done
+
+-- | Scan only after the previous predicate returned; never cache future decoded bytes across callbacks.
+-- The current scalar and width are observed before invoking the predicate, so its byte mutations do not change that increment.
+#[diverges]
+scan-with: forall (e: Row). (Char -> [..e] Bool) -> View -> U64 -> Option U64 -> [..e] Step ByteFieldsState View
+scan-with predicate input position start =
+  let end = view/byte-length input in
+  if ge-u64 position end then finish-field input end start
+  else do
+    let
+      decoded = view/utf8-at input position
+      value = Utf8/step-char decoded
+      width = utf8-width-u64 decoded
+      next = wrapping-add-u64 position width
+    separator <- predicate value
+    case separator of
+      True -> case start of
+        None -> scan-with predicate input next None
+        Some begin ->
+          if lt-u64 begin position then
+            let part = field-span input begin position in
+            Yield part (FieldsState input next False)
+          else scan-with predicate input next None
+      False -> case start of
+        None -> scan-with predicate input next (Some position)
+        Some begin -> scan-with predicate input next (Some begin)
+
+-- | Advance one field using a genuinely effectful scalar predicate and return explicit next progress.
+-- Current input mutations remain observable. Each malformed byte is one replacement-scalar predicate call.
+fields-next-with: forall (e: Row). (Char -> [..e] Bool) -> ByteFieldsState -> [..e] Step ByteFieldsState View
+fields-next-with predicate state = case state of
+  FieldsState input position finished -> if finished then Done else scan-with predicate input position None
+
+-- | End one current ASCII class run through the sealed SIMD observation.
+ascii-run-end: View -> U64 -> Bool -> U64
+ascii-run-end input position spaces = case ascii-space-run-end input position spaces of
+  None -> position
+  Some end -> end
+
+-- | Two-branch internal step avoiding an unreachable skip branch in recursive traversals.
+data NextSpace
+  -- | No further whitespace-delimited field remains.
+  | NoField: NextSpace
+  -- | Yield one retained nonempty field view and the subsequent immutable state.
+  | OneField: View -> ByteFieldsState -> NextSpace
+
+-- | Advance one default field in a two-branch step without inlining the scanner frame.
+#[noinline]
+next-space: ByteFieldsState -> NextSpace
+next-space state = case state of
+  FieldsState input position finished -> if finished then NoField else scan-space input position None
+
+-- | Scan default Unicode whitespace with full ASCII blocks and exact scalar fallback.
+-- No block result survives a yielded field, so future input mutations are observed on the next advance.
+#[diverges]
+scan-space: View -> U64 -> Option U64 -> NextSpace
+scan-space input position start = let end = view/byte-length input in
+  if ge-u64 position end then case start of
+    None -> NoField
+    Some begin -> if lt-u64 begin end then OneField (field-span input begin end) (FieldsState input end True) else NoField
+  else case start of
+    None -> let at = ascii-run-end input position True in
+      if ge-u64 at end then NoField else
+        let decoded = view/utf8-at input at in let value = Utf8/step-char decoded in
+        let width = utf8-width-u64 decoded in let next = wrapping-add-u64 at width in
+        if is-space value then scan-space input next None else scan-space input next (Some at)
+    Some begin -> let at = ascii-run-end input position False in
+      if ge-u64 at end then
+        if lt-u64 begin end then OneField (field-span input begin end) (FieldsState input end True) else NoField
+      else
+        let decoded = view/utf8-at input at in let value = Utf8/step-char decoded in
+        let width = utf8-width-u64 decoded in let next = wrapping-add-u64 at width in
+        if is-space value then
+          if lt-u64 begin at then OneField (field-span input begin at) (FieldsState input next False)
+          else scan-space input next None
+        else scan-space input next (Some begin)
+
+-- | Advance one default Unicode-whitespace field without copying its bytes.
+fields-next: ByteFieldsState -> Step ByteFieldsState View
+fields-next state = case next-space state of
+  NoField -> Done
+  OneField part next -> Yield part next
+
+-- | Materialize default fields with an accumulator and bounded tail recursion.
+#[diverges]
+collect-space: ByteFieldsState -> List View -> List View
+collect-space state reversed = case next-space state of
+  NoField -> reverse reversed
+  OneField part next -> let values = Cons part reversed in collect-space next values
+
+-- | Materialize predicate fields while preserving every callback effect in scan order.
+#[diverges]
+collect-with: forall (e: Row). (Char -> [..e] Bool) -> ByteFieldsState -> List View -> [..e] List View
+collect-with predicate state reversed = case fields-next-with predicate state of
+  Done -> reverse reversed
+  Skip next -> collect-with predicate next reversed
+  Yield part next -> let values = Cons part reversed in collect-with predicate next values
+
+-- | Split a sealed range around Unicode whitespace; discard empty leading, trailing and intermediate runs.
+view-fields: View -> List View
+view-fields input = collect-space (view-fields-start input) Nil
+
+-- | Split complete raw bytes around Unicode whitespace into retained mutable aliases.
+fields: Bytes -> List View
+fields input = view-fields (view input)
+
+-- | Eagerly collect fields using once-per-scalar left-to-right predicate calls, including all trailing delimiters.
+view-fields-func: forall (e: Row). (Char -> [..e] Bool) -> View -> [..e] List View
+view-fields-func predicate input = collect-with predicate (view-fields-start input) Nil
+
+-- | Eagerly collect complete-buffer aliases while preserving the predicate's effects.
+fields-func: forall (e: Row). (Char -> [..e] Bool) -> Bytes -> [..e] List View
+fields-func predicate input = view-fields-func predicate (view input)
+
+-- | Build a persistent default producer; fresh folds observe current input from the beginning.
+view-fields-producer: View -> Producer ByteFieldsState View
+view-fields-producer input = Producer fields-next (view-fields-start input)
+
+-- | Build a persistent default producer over a complete buffer without copying it.
+fields-producer: Bytes -> Producer ByteFieldsState View
+fields-producer input = view-fields-producer (view input)
+
+-- | Adapt a pure-row predicate to the existing pure Producer abstraction.
+-- Effectful predicates use the next-with or callback sequence operations instead.
+view-fields-func-producer: (Char -> Bool) -> View -> Producer ByteFieldsState View
+view-fields-func-producer predicate input = Producer (fields-next-with predicate) (view-fields-start input)
+
+-- | Build the pure-row predicate Producer convenience adapter over complete raw bytes.
+fields-func-producer: (Char -> Bool) -> Bytes -> Producer ByteFieldsState View
+fields-func-producer predicate input = view-fields-func-producer predicate (view input)
+
+-- | Visit default fields in order, stopping immediately when the yield callback returns False.
+#[diverges]
+visit-space: forall (e: Row). (View -> [..e] Bool) -> ByteFieldsState -> [..e] Unit
+visit-space output state = case next-space state of
+  NoField -> ()
+  OneField part next -> do
+    more <- output part
+    if more then visit-space output next else ()
+
+-- | Interleave predicate and yield effects without reading beyond a yielded boundary.
+-- The next state already consumes the decoded terminator width before the callback can mutate those bytes.
+#[diverges]
+visit-with: forall (e: Row). (Char -> [..e] Bool) -> (View -> [..e] Bool) -> ByteFieldsState -> [..e] Unit
+visit-with predicate output state = do
+  step <- fields-next-with predicate state
+  case step of
+    Done -> ()
+    Skip next -> visit-with predicate output next
+    Yield part next -> do
+      more <- output part
+      if more then visit-with predicate output next else ()
+
+-- | Traverse default fields with an effectful yield callback and no materialized outer list.
+view-fields-each: forall (e: Row). View -> (View -> [..e] Bool) -> [..e] Unit
+view-fields-each input output = visit-space output (view-fields-start input)
+
+-- | Traverse complete-buffer default fields while preserving yield effects and early stop.
+fields-each: forall (e: Row). Bytes -> (View -> [..e] Bool) -> [..e] Unit
+fields-each input output = view-fields-each (view input) output
+
+-- | Traverse predicate fields with a shared effect row containing every predicate and yield capability.
+-- Use explicit effect weakening wrappers when distinct callback rows need a combined row.
+view-fields-func-each: forall (e: Row). (Char -> [..e] Bool) -> View -> (View -> [..e] Bool) -> [..e] Unit
+view-fields-func-each predicate input output = visit-with predicate output (view-fields-start input)
+
+-- | Traverse complete-buffer predicate fields without restricting either callback to a pure or IO-only row.
+fields-func-each: forall (e: Row). (Char -> [..e] Bool) -> Bytes -> (View -> [..e] Bool) -> [..e] Unit
+fields-func-each predicate input output = view-fields-func-each predicate (view input) output
+
+-- | Construct a reusable default sequence without scanning; each invocation starts at the beginning.
+view-fields-sequence: forall (e: Row). View -> ((View -> [..e] Bool) -> [..e] Unit)
+view-fields-sequence input = \output -> view-fields-each input output
+
+-- | Retain complete raw bytes in a reusable effectful-yield sequence factory.
+fields-sequence: forall (e: Row). Bytes -> ((View -> [..e] Bool) -> [..e] Unit)
+fields-sequence input = view-fields-sequence (view input)
+
+-- | Capture an effectful predicate and fixed input range without invoking any callback.
+-- Every traversal is fresh; callback state and mutable input aliases remain shared and observable.
+-- Its row includes the intended yield capabilities too; apply explicit effect weakening before construction when needed.
+view-fields-func-sequence: forall (e: Row). (Char -> [..e] Bool) -> View -> ((View -> [..e] Bool) -> [..e] Unit)
+view-fields-func-sequence predicate input = \output -> view-fields-func-each predicate input output
+
+-- | Construct a reusable predicate/yield sequence over a retained complete byte buffer.
+fields-func-sequence: forall (e: Row). (Char -> [..e] Bool) -> Bytes -> ((View -> [..e] Bool) -> [..e] Unit)
+fields-func-sequence predicate input = view-fields-func-sequence predicate (view input)

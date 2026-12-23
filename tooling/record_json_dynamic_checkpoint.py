@@ -35,7 +35,7 @@ def main() -> None:
         assert receipt["opt_level"] == 2 and receipt["compiler_host_stack_kib"] == 65536
         assert receipt["consumer_stack_limit"] == "8M"
         for module, identity in receipt["sources"].items():
-            assert digest(ROOT / "seed/prelude" / (module.replace(".", "/") + ".cinch")) == identity, (name, module)
+            assert digest(ROOT / "packages/stdlib" / (module.replace(".", "/") + ".cinch")) == identity, (name, module)
         if frontend == "native-raw":
             assert receipt["interfaces_sha256"] == "1d22f22c4e4e0831e1176b70b4dd77cfa13c5d6db83869a596f64b34cd252256"
             assert receipt["objects_manifest_sha256"] == "22ab850df180636adac27eafb7a789dfd89009000c572b194c05d0a192bc5624"
@@ -47,7 +47,7 @@ def main() -> None:
                 for module in ["Data.Json", "Text.Codec", "Data.Machine"]:
                     assert digest(Path(embedded[module]["interface_path"])) == embedded[module]["interface_sha256"]
                 for module in ["Data.Json", "Text.Codec"]:
-                    assert digest(ROOT / "seed/prelude" / (module.replace(".", "/") + ".cinch")) == embedded[module]["unchanged_source_sha256"]
+                    assert digest(ROOT / "packages/stdlib" / (module.replace(".", "/") + ".cinch")) == embedded[module]["unchanged_source_sha256"]
         for suite in receipt["suites"]:
             label = suite["suite"]
             assert (frontend, label) not in covered
@@ -71,7 +71,7 @@ def main() -> None:
     for module in ["Binary32", "Value", "Codec", "Dynamic", "Legacy"]:
         path = ROOT / f"build/json-dynamic-docs/{module}.json"
         parsed = json.loads(path.read_text())
-        assert parsed["sourceSha256"] == digest(ROOT / f"seed/prelude/Text/Json/{module}.cinch")
+        assert parsed["sourceSha256"] == digest(ROOT / f"packages/stdlib/Text/Json/{module}.cinch")
         assert not parsed["diagnostics"] and not parsed["orphans"]
         pending, count = list(parsed["declarations"]), 0
         while pending:
@@ -91,8 +91,8 @@ def main() -> None:
     assert plan["reference_declarations"] == len(plan["declarations"]) == 92
     report = {
         "status": "Dynamic values, explicit established-codec bridges and owned semantic context increment; full92 remains partial",
-        "sources": {name: digest(ROOT / f"seed/prelude/Text/Json/{name}.cinch") for name in docs},
-        "utf8_dependency": {"source_sha256": digest(ROOT / "seed/prelude/Data/Bytes/Utf8.cinch"), "published_parent": "7e8575", "implementation_unchanged": True},
+        "sources": {name: digest(ROOT / f"packages/stdlib/Text/Json/{name}.cinch") for name in docs},
+        "utf8_dependency": {"source_sha256": digest(ROOT / "packages/stdlib/data/bytes/utf8.cinch"), "published_parent": "7e8575", "implementation_unchanged": True},
         "compiler_epochs": COMPILERS, "runtime_epochs": RUNTIMES,
         "rust_embedded_sources": {"Data.String": "e5b79f9ddb1266a75a198096921b62e4fd6db172fc9111496f37bf7fa9cd04d6", "Data.Bytes": "1e1eba93c135f07ba6eb9245a75faf3d22312110677cf1b180e795a33c88a146"},
         "documentation": docs, "matrices": matrices, "same_selected_source_memory_processes": len(matrices) * 2,
@@ -105,7 +105,7 @@ def main() -> None:
         "typed_payload_review": "Explicit JsonType capabilities retain their application value/descriptor, preserve child error identity, forward options and follow the supplied application's alias contract. Opaque payloads have no fabricated decoded shape; legacy projection invokes their complete encoder once then exact-decodes.",
         "error_review": "Default numeric overflow installs floating zero and continues; first error retains source end and pointer-escaped dotted path. Disabled continuation stops with exact constructed prefix and owned semantic start offset/token/pointer/type/cause. Syntax partial mutation and other full reporting-policy behaviors remain open.",
         "legacy_review": "Explicit iterative Data.Json conversions preserve integer precision and direct floating payloads. Fraction/exponent exact numbers project to finite F64, typed null collections project to JNull, malformed strings/keys/numbers/spines refuse. Existing Text.Codec capabilities adapt explicitly with preserved mismatch/range causes and prior application values; legacy APIs are unchanged.",
-        "historical_attempts": "Initial fixture layout/helper/reserved-name diagnostics and class-constraint grammar probe precede selected controls. Pre-path-fix edge found pointer escaping in default dotted paths; corrected before selected gates. Original Native ten-control redundantly shadowed unchanged embedded Data.Json/Text.Codec homes; exact object mode lost imported total-body authority and refused existing Word proof. Selected harness consumes the strict embedded class/constructor/instance contracts, with unchanged-source guards and recorded CIF identities; no Word/library/checker/runtime weakening. Original failure remains deterministically preserved under compiler/repros/json-dynamic-native-word-proof. Earlier source/closure receipts are not blended.",
+        "historical_attempts": "Initial fixture layout/helper/reserved-name diagnostics and class-constraint grammar probe precede selected controls. Pre-path-fix edge found pointer escaping in default dotted paths; corrected before selected gates. Original Native ten-control redundantly shadowed unchanged embedded Data.Json/Text.Codec homes; exact object mode lost imported total-body authority and refused existing Word proof. Selected harness consumes the strict embedded class/constructor/instance contracts, with unchanged-source guards and recorded CIF identities; no Word/library/checker/runtime weakening. Original failure remains deterministically preserved under 3a498ab51:compiler/repros/json-dynamic-native-word-proof. Earlier source/closure receipts are not blended.",
         "portable_scope": "No new production LLVM primitive or runtime intrinsic; UTF8 and frozen binary32/numeric kernels are unchanged. Parent owns whole integration/portable target gates; no new foreign execution claimed.",
         "parent_owned_checks_pending": ["Expanded lib_json_codec and lib_json_value targets", "Module import/documentation inventory", "Integration/provider/full-suite gates"],
         "performance_status": "No speed claim; paired public pipelines/lowering remain mandatory.",

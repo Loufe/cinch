@@ -41,7 +41,7 @@ def main() -> None:
             assert receipt["provider_object_sha256"] == "46a7e57f467dd36135238903910feee82998526cbb3edaa94580a2a40ba47e64"
             assert "-O2" in receipt["raw_link_command"]
         for module, identity in receipt["sources"].items():
-            source = ROOT / "seed/prelude" / (module.replace(".", "/") + ".cinch")
+            source = ROOT / "packages/stdlib" / (module.replace(".", "/") + ".cinch")
             assert digest(source) == identity, (name, module)
         for suite in receipt["suites"]:
             label = suite["suite"]
@@ -71,7 +71,7 @@ def main() -> None:
     for module in ["Binary32", "Value", "Codec"]:
         path = ROOT / f"build/json-raw-number-docs/{module}.json"
         parsed = json.loads(path.read_text())
-        assert parsed["sourceSha256"] == digest(ROOT / f"seed/prelude/Text/Json/{module}.cinch")
+        assert parsed["sourceSha256"] == digest(ROOT / f"packages/stdlib/Text/Json/{module}.cinch")
         assert not parsed["diagnostics"] and not parsed["orphans"]
         declarations, count = list(parsed["declarations"]), 0
         while declarations:
@@ -85,7 +85,7 @@ def main() -> None:
     assert sum(row["canonical_declarations"] for row in documentation.values()) == 652
     foreign_path = ROOT / "compiler/evidence/stdlib/stdlib-json-raw-number-foreign-results.json"
     foreign = json.loads(foreign_path.read_text())
-    assert foreign["production_source_sha256"] == digest(ROOT / "seed/prelude/Text/Json/Value.cinch")
+    assert foreign["production_source_sha256"] == digest(ROOT / "packages/stdlib/text/json/value.cinch")
     assert foreign["compiler_sha256"] == COMPILERS["rust"]
     assert not foreign["foreign_execution_claimed"]
     assert {row["triple"] for row in foreign["targets"]} == {"wasm32-unknown-unknown", "aarch64-unknown-linux-gnu"}
@@ -97,7 +97,7 @@ def main() -> None:
     assert plan["reference_declarations"] == len(plan["declarations"]) == 92
     report = {
         "status": "Raw numeric string casts/outcomes increment; full 92-record JSON package remains partial",
-        "sources": {name: digest(ROOT / f"seed/prelude/Text/Json/{name}.cinch") for name in documentation},
+        "sources": {name: digest(ROOT / f"packages/stdlib/Text/Json/{name}.cinch") for name in documentation},
         "documentation": documentation, "same_selected_source_memory_processes": len(matrix) * 2, "matrices": matrix,
         "independent_observations_per_frontend": {"raw_number": 285, "quoted_number_updates": 13, "long_significand_cancellation": 6, "production_rounding_integer_models": 794},
         "owner_api_control_groups_per_frontend": 6, "retained_midpoint_pipelines_per_owner_run": 512,

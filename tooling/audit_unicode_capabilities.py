@@ -13,35 +13,35 @@ def unicode_capability(declaration: str, aliases: dict) -> list[str]:
     """Preserve every current returned table capability while identifying historical version records."""
     name=declaration.split()[1]
     if declaration.startswith('const '):
-        names={'LowerCase':'UnicodeLower','UpperCase':'UnicodeUpper','TitleCase':'UnicodeTitle','MaxCase':'unicode-case-count','MaxASCII':'unicode-max-ascii','MaxLatin1':'unicode-max-latin1','MaxRune':'unicode-max-codepoint / unicode-max-rune','ReplacementChar':'unicode-replacement','UpperLower':'unicode-upper-lower','Version':'unicode-version (17.0.0 current edition only)'}
+        names={'LowerCase':'Lower','UpperCase':'Upper','TitleCase':'Title','MaxCase':'case-count','MaxASCII':'max-ascii','MaxLatin1':'max-latin1','MaxRune':'unicode-max-codepoint / unicode-max-rune','ReplacementChar':'replacement','UpperLower':'upper-lower','Version':'unicode/version (17.0.0 current edition only)'}
         return [names[name]]
     if declaration.startswith('func '):
         name=name.split('(')[0]
-        specials={'In':'unicode-in-code','Is':'unicode-range-contains-code','IsOneOf':'unicode-is-one-of-code','SimpleFold':'unicode-simple-fold-code','To':'unicode-to-code','ToLower':'unicode-to-lower-code','ToUpper':'unicode-to-upper-code','ToTitle':'unicode-to-title-code'}
+        specials={'In':'in-code','Is':'range-contains-code','IsOneOf':'is-one-of-code','SimpleFold':'simple-fold-code','To':'to-code','ToLower':'to-lower-code','ToUpper':'to-upper-code','ToTitle':'to-title-code'}
         return [specials[name] if name in specials else 'unicode-is-'+name[2:].lower()+'-code']
     if declaration.startswith('method '):
         name=declaration.split()[2].split('(')[0]
         return ['unicode-special-to-'+name[2:].lower()+'-code']
     if declaration.startswith('var '):
-        if name in aliases:return [f'unicode-table "{name}"','unicode-table-count/name/names','unicode-range16/32-count/at/ranges','unicode-latin-offset','unicode-range-contains-code']
-        names={'Categories':'unicode-category','Scripts':'unicode-script','Properties':'unicode-property','FoldCategory':'unicode-fold-category','FoldScript':'unicode-fold-script','CategoryAliases':'unicode-category-canonical / unicode-category-alias-at / unicode-category-aliases','CaseRanges':'unicode-case-range-at / unicode-case-ranges','TurkishCase':'unicode-turkish-case','AzeriCase':'unicode-azeri-case','GraphicRanges':'unicode-graphic-ranges','PrintRanges':'unicode-print-ranges'}
+        if name in aliases:return [f'unicode-table "{name}"','names/table-count/name/names','unicode-range16/32-count/at/ranges','latin-offset','range-contains-code']
+        names={'Categories':'category','Scripts':'script','Properties':'property','FoldCategory':'fold-category','FoldScript':'fold-script','CategoryAliases':'unicode-category-canonical / unicode-category-alias-at / unicode-category-aliases','CaseRanges':'unicode-case-range-at / unicode-case-ranges','TurkishCase':'turkish-case','AzeriCase':'azeri-case','GraphicRanges':'graphic-ranges','PrintRanges':'print-ranges'}
         return [names[name]]
-    if declaration.startswith('type CaseRange'):return ['UnicodeCaseRange / MkUnicodeCaseRange','unicode-case-range-low/high/upper/lower/title','unicode-special-case checked construction']
-    if declaration.startswith('type Range16'):return ['UnicodeRange16 / MkUnicodeRange16','unicode-range16-low/high/stride']
-    if declaration.startswith('type Range32'):return ['UnicodeRange32 / MkUnicodeRange32','unicode-range32-low/high/stride']
-    if declaration.startswith('type RangeTable'):return ['UnicodeRangeTable','unicode-range-table / unicode-range-table-with-offset','unicode-range16/32-ranges / count / at','unicode-latin-offset']
-    if declaration.startswith('type SpecialCase'):return ['UnicodeSpecialCase','unicode-special-case / unicode-special-case-count / unicode-special-case-range-at','unicode-special-to-upper/lower/title-code']
+    if declaration.startswith('type CaseRange'):return ['UnicodeCaseRange / MkUnicodeCaseRange','kernel/case-range-low/high/upper/lower/title','unicode-special-case checked construction']
+    if declaration.startswith('type Range16'):return ['UnicodeRange16 / MkUnicodeRange16','range/range16-low/high/stride']
+    if declaration.startswith('type Range32'):return ['UnicodeRange32 / MkUnicodeRange32','range/range32-low/high/stride']
+    if declaration.startswith('type RangeTable'):return ['Table','unicode-range-table / unicode-range-table-with-offset','unicode-range16/32-ranges / count / at','latin-offset']
+    if declaration.startswith('type SpecialCase'):return ['SpecialCase','unicode-special-case / unicode-special-case-count / unicode-special-case-range-at','kernel/special-to-upper/lower/title-code']
     raise ValueError('unmapped Unicode declaration: '+declaration)
 
 
 def utf8_capability(declaration: str) -> tuple[list[str],str]:
     """Map every raw numeric/byte and sealed-valid text capability with explicit encoding refusal policy."""
     name=declaration.split()[1].split('(')[0]
-    constants={'MaxRune':'utf8-max-rune','RuneError':'utf8-rune-error','RuneSelf':'utf8-rune-self','UTFMax':'utf8-max-width'}
+    constants={'MaxRune':'max-rune','RuneError':'rune-error','RuneSelf':'rune-self','UTFMax':'max-width'}
     if declaration.startswith('const '):return [constants[name]],'implemented'
-    methods={'AppendRune':'Text.Utf8.utf8-append-rune (fresh Bytes; I32 numeric input; invalid values encode U+FFFD)','DecodeLastRune':'utf8-last','DecodeRune':'utf8-first / utf8-decode-at','EncodeRune':'Text.Utf8.utf8-encode-into / Text.Utf8.utf8-encode-rune (I32 numeric input; invalid values encode U+FFFD; capacity refusal is atomic None)','FullRune':'utf8-full-rune','RuneCount':'utf8-count','RuneLen':'utf8-rune-length','RuneStart':'utf8-rune-start','Valid':'utf8-valid','ValidRune':'utf8-valid-rune'}
+    methods={'AppendRune':'Text.Utf8.utf8-append-rune (fresh Bytes; I32 numeric input; invalid values encode U+FFFD)','DecodeLastRune':'utf8-last','DecodeRune':'utf8-first / utf8-decode-at','EncodeRune':'Text.Utf8.utf8-encode-into / Text.Utf8.utf8-encode-rune (I32 numeric input; invalid values encode U+FFFD; capacity refusal is atomic None)','FullRune':'full-rune','RuneCount':'count','RuneLen':'rune-length','RuneStart':'rune-start','Valid':'valid','ValidRune':'valid-rune'}
     if name in methods:return [methods[name]],'implemented'
-    strings={'DecodeLastRuneInString':'Text.Utf8.utf8-last-text / Data.String.string-utf8-last','DecodeRuneInString':'Text.Utf8.utf8-first-text / Data.String.string-utf8-first','FullRuneInString':'Text.Utf8.utf8-full-rune-text (valid immutable String nonempty test)','RuneCountInString':'Text.Utf8.utf8-count-text / Data.String.string-length','ValidString':'Text.Utf8.utf8-valid-text (String valid-UTF8 invariant); arbitrary byte validation remains utf8-valid'}
+    strings={'DecodeLastRuneInString':'Text.Utf8.utf8-last-text / Data.String.string-utf8-last','DecodeRuneInString':'Text.Utf8.utf8-first-text / Data.String.string-utf8-first','FullRuneInString':'Text.Utf8.utf8-full-rune-text (valid immutable String nonempty test)','RuneCountInString':'Text.Utf8.utf8-count-text / Data.String.string-length','ValidString':'Text.Utf8.utf8-valid-text (String valid-UTF8 invariant); arbitrary byte validation remains utf8/valid'}
     return [strings[name]],'implemented'
 
 

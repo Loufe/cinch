@@ -419,23 +419,17 @@ fn key_with_source_hashes<'a>(
     line(&mut text, "compiler_build", env!("CINCH_BUILD_ID"));
     line(&mut text, "profile", &profile_identity(profile));
     line(&mut text, "adapters", &format!("{adapters:?}"));
-    let entries: BTreeMap<_, _> = pkg.modules.iter().rev().map(|m| (m.name.as_str(), m)).collect();
-    for name in &pkg.order {
-        match entries.get(name.as_str()) {
-            Some(m) => line(
-                &mut text,
-                "module",
-                &format!(
-                    "{}\t{}\t{}",
-                    m.name,
-                    m.path,
-                    if m.facade { "facade" } else { "module" }
-                ),
+    for m in &pkg.modules {
+        line(
+            &mut text,
+            "module",
+            &format!(
+                "{}\t{}\t{}",
+                m.name,
+                m.path,
+                if m.facade { "facade" } else { "module" }
             ),
-            // An `order` entry with no module is a broken manifest; the
-            // key records the name alone so two such manifests differ.
-            None => line(&mut text, "module", name),
-        }
+        );
     }
     for (path, src) in sources {
         line(&mut text, "source", &format!("{path}\t{}", src.as_ref()));
@@ -520,6 +514,7 @@ impl Store {
     /// calls with the interfaces it just produced. The write never fails
     /// over the entry's contents (see the module docs): an entry that is
     /// not this compile's set is rewritten.
+    #[crate::grows_stack]
     pub fn write(
         &self,
         pkg: &Package,
@@ -540,6 +535,7 @@ impl Store {
     ///
     /// `rebuild` forces the rewrite: without it an entry that is intact
     /// and exactly this compile's artifact set is left alone.
+    #[crate::grows_stack]
     pub fn write_with_bodies(
         &self,
         pkg: &Package,
@@ -552,6 +548,7 @@ impl Store {
         self.write_with_hashes(pkg, profile, adapters, ifaces, bodies, rebuild, &BTreeMap::new())
     }
 
+    #[crate::grows_stack]
     pub(crate) fn write_with_hashes(
         &self,
         pkg: &Package,
@@ -576,15 +573,18 @@ impl Store {
         // interfaces are not the package's and the entry would not be a
         // function of the key; nothing is written.
         let by_module: BTreeMap<_, _> = ifaces.iter().rev().map(|iface| (iface.module.as_str(), iface)).collect();
-        let mut selected = Vec::with_capacity(pkg.order.len());
-        for (name, (_path, source_hash)) in pkg.order.iter().zip(&source_hashes) {
-            let Some(&iface) = by_module.get(name.as_str()) else {
+        let mut selected = Vec::with_capacity(pkg.modules.len());
+        for (m, (_path, source_hash)) in pkg.modules.iter().zip(&source_hashes) {
+            let Some(&iface) = by_module.get(m.name.as_str()) else {
                 return Ok(Outcome::Skipped(key));
             };
             if &iface.source_hash != source_hash {
                 return Ok(Outcome::Skipped(key));
             }
-            let hash = contract_hashes.get(name.as_str()).cloned().unwrap_or_else(|| iface.iface_hash());
+            let hash = contract_hashes
+                .get(m.name.as_str())
+                .cloned()
+                .unwrap_or_else(|| iface.iface_hash());
             selected.push((iface, hash));
         }
         let expected = expected_records(&selected, bodies)?;
@@ -1180,7 +1180,15 @@ fn next_sequence() -> u64 {
 /// Write one file of a staged entry. The staged directory belongs to this
 /// writer alone and is swapped into place by the caller, so the swap is
 /// what makes the entry appear and no per-file dance is needed.
+#[crate::grows_stack]
 fn write_file(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| StoreError::Io {
+            path: parent.to_path_buf(),
+            op: "create_dir_all",
+            detail: e.to_string(),
+        })?;
+    }
     std::fs::write(path, bytes).map_err(|e| StoreError::Io {
         path: path.to_path_buf(),
         op: "write",

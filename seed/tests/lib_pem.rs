@@ -6,31 +6,31 @@ use cinch::driver::Mode;
 fn run(source: &str, groups: &[Vec<String>]) {
     let directory = tempfile::tempdir().unwrap();
     for (name, source) in [
-        ("Text.Pem", include_str!("../prelude/Text/Pem.cinch")),
-        ("Effect.Pem", include_str!("../prelude/Effect/Pem.cinch")),
+        ("Text.Pem", include_str!("../../packages/stdlib/text/pem.cinch")),
+        ("Effect.Pem", include_str!("../../packages/stdlib/effect/pem.cinch")),
         (
             "Effect.Stream",
-            include_str!("../prelude/Effect/Stream.cinch"),
+            include_str!("../../packages/stdlib/effect/stream.cinch"),
         ),
         (
             "Text.Base64.Encoding",
-            include_str!("../prelude/Text/Base64/Encoding.cinch"),
+            include_str!("../../packages/stdlib/text/base64/encoding.cinch"),
         ),
         (
             "Data.Bytes.Utf8",
-            include_str!("../prelude/Data/Bytes/Utf8.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
         (
             "Data.Unicode.Kernel",
-            include_str!("../prelude/Data/Unicode/Kernel.cinch"),
+            include_str!("../../packages/stdlib/data/unicode/kernel.cinch"),
         ),
         (
             "Data.Unicode.Tables",
-            include_str!("../prelude/Data/Unicode/Tables.cinch"),
+            include_str!("../../packages/stdlib/data/unicode/tables.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), source).unwrap();
@@ -108,15 +108,15 @@ fn pem_actual_readonly_kernels_match_exhaustive_lane_mutations() {
 #[test]
 fn pem_declarations_have_canonical_documentation() {
     for (name, source) in [
-        ("Text.Pem", include_str!("../prelude/Text/Pem.cinch")),
-        ("Effect.Pem", include_str!("../prelude/Effect/Pem.cinch")),
+        ("Text.Pem", include_str!("../../packages/stdlib/text/pem.cinch")),
+        ("Effect.Pem", include_str!("../../packages/stdlib/effect/pem.cinch")),
     ] {
-        let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+        let parsed = common::stage3_cli::doc_extract(source, Some(name), name).unwrap();
         assert!(parsed.doc.is_some());
         assert!(parsed.diagnostics.is_empty());
         assert!(parsed.orphans.is_empty());
         let mut declarations = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
         for declaration in declarations {
             let doc = declaration
                 .doc

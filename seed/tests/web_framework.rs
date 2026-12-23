@@ -1,75 +1,67 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use cinch::check::StageMode;
 use cinch::core::TargetProfile;
-use cinch::driver::{Mode, StageMode};
+use cinch::driver::Mode;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const HTML_SYNTAX_JSON: &str = include_str!("../../packages/web/syntax/html.syntax.json");
-const LIVE_SYNTAX_JSON: &str = include_str!("../../packages/web/syntax/live.syntax.json");
-
-const WEB_TYPES_SRC: &str = include_str!("../../packages/web/src/Web/Types.cinch");
-const WEB_CODEC_SRC: &str = include_str!("../../packages/web/src/Web/Codec.cinch");
-const WEB_HTML_SRC: &str = include_str!("../../packages/web/src/Web/Html.cinch");
-const WEB_LIVE_TEMPLATE_SRC: &str =
-    include_str!("../../packages/web/src/Web/Live/Template.cinch");
-const WEB_DIRECTIVE_SRC: &str = include_str!("../../packages/web/src/Web/Directive.cinch");
-const WEB_API_SRC: &str = include_str!("../../packages/web/src/Web/Api.cinch");
+const WEB_TYPES_SRC: &str = include_str!("../../packages/web/src/web/types.cinch");
+const WEB_CODEC_SRC: &str = include_str!("../../packages/web/src/web/codec.cinch");
+const WEB_HTML_SRC: &str = include_str!("../../packages/web/src/web/html.cinch");
+const WEB_LIVE_TEMPLATE_SRC: &str = include_str!("../../packages/web/src/web/live/template.cinch");
+const WEB_DIRECTIVE_SRC: &str = include_str!("../../packages/web/src/web/directive.cinch");
+const WEB_API_SRC: &str = include_str!("../../packages/web/src/web/api.cinch");
 const WEB_RESOURCE_KERNEL_SRC: &str =
-    include_str!("../../packages/web/src/Web/Resource/Kernel.cinch");
+    include_str!("../../packages/web/src/web/resource/kernel.cinch");
 const WEB_RESOURCE_MACHINE_SRC: &str =
-    include_str!("../../packages/web/src/Web/Resource/Machine.cinch");
+    include_str!("../../packages/web/src/web/resource/machine.cinch");
 const WEB_CHANNEL_KERNEL_SRC: &str =
-    include_str!("../../packages/web/src/Web/Channel/Kernel.cinch");
+    include_str!("../../packages/web/src/web/channel/kernel.cinch");
 const WEB_CHANNEL_PUBSUB_SRC: &str =
-    include_str!("../../packages/web/src/Web/Channel/PubSub.cinch");
+    include_str!("../../packages/web/src/web/channel/pub-sub.cinch");
 const WEB_CHANNEL_PRESENCE_SRC: &str =
-    include_str!("../../packages/web/src/Web/Channel/Presence.cinch");
+    include_str!("../../packages/web/src/web/channel/presence.cinch");
 const WEB_CHANNEL_RUNTIME_SRC: &str =
-    include_str!("../../packages/web/src/Web/Channel/Runtime.cinch");
-const WEB_LIVE_VIEW_SRC: &str = include_str!("../../packages/web/src/Web/Live/View.cinch");
-const WEB_SERVER_SRC: &str = include_str!("../../packages/web/src/Web/Server.cinch");
-const WEB_SCALE_SRC: &str = include_str!("../../packages/web/src/Web/Scale.cinch");
-const WEB_SIM_SRC: &str = include_str!("../../packages/web/src/Web/Sim.cinch");
-const WEB_FACADE_SRC: &str = include_str!("../../packages/web/src/Web.cinch");
+    include_str!("../../packages/web/src/web/channel/runtime.cinch");
+const WEB_LIVE_VIEW_SRC: &str = include_str!("../../packages/web/src/web/live/view.cinch");
+const WEB_SERVER_SRC: &str = include_str!("../../packages/web/src/web/server.cinch");
+const WEB_SCALE_SRC: &str = include_str!("../../packages/web/src/web/scale.cinch");
+const WEB_SIM_SRC: &str = include_str!("../../packages/web/src/web/sim.cinch");
+const WEB_FACADE_SRC: &str = include_str!("../../packages/web/src/web.cinch");
 
-const TEST_WEB_SRC: &str = include_str!("../../packages/web/tests/TestWeb.cinch");
-const TODO_LIVE_SRC: &str = include_str!("../../packages/web/examples/TodoLive.cinch");
-const SCALE_2M_SRC: &str = include_str!("../../packages/web/examples/Scale2M.cinch");
+const TEST_WEB_SRC: &str = include_str!("../../packages/web/tests/test-web.cinch");
+const TODO_LIVE_SRC: &str = include_str!("../../packages/web/examples/todo-live.cinch");
+const SCALE_2M_SRC: &str = include_str!("../../packages/web/examples/scale2-m.cinch");
 
 static NEXT_DIR_ID: AtomicU64 = AtomicU64::new(0);
 
 fn fresh_web_project(prefix: &str, main_src: &str) -> (PathBuf, PathBuf) {
     let seq = NEXT_DIR_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "cinch_web_{prefix}_{}_{}",
-        std::process::id(),
-        seq
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("cinch_web_{prefix}_{}_{}", std::process::id(), seq));
     let _ = std::fs::remove_dir_all(&dir);
 
     let files: &[(&str, &str)] = &[
-        ("syntax/html.syntax.json", HTML_SYNTAX_JSON),
-        ("syntax/live.syntax.json", LIVE_SYNTAX_JSON),
-        ("app/Web.Types.cinch", WEB_TYPES_SRC),
-        ("app/Web.Codec.cinch", WEB_CODEC_SRC),
-        ("app/Web.Html.cinch", WEB_HTML_SRC),
-        ("app/Web.Live.Template.cinch", WEB_LIVE_TEMPLATE_SRC),
-        ("app/Web.Directive.cinch", WEB_DIRECTIVE_SRC),
-        ("app/Web.Api.cinch", WEB_API_SRC),
-        ("app/Web.Resource.Kernel.cinch", WEB_RESOURCE_KERNEL_SRC),
-        ("app/Web.Resource.Machine.cinch", WEB_RESOURCE_MACHINE_SRC),
-        ("app/Web.Channel.Kernel.cinch", WEB_CHANNEL_KERNEL_SRC),
-        ("app/Web.Channel.PubSub.cinch", WEB_CHANNEL_PUBSUB_SRC),
-        ("app/Web.Channel.Presence.cinch", WEB_CHANNEL_PRESENCE_SRC),
-        ("app/Web.Channel.Runtime.cinch", WEB_CHANNEL_RUNTIME_SRC),
-        ("app/Web.Live.View.cinch", WEB_LIVE_VIEW_SRC),
-        ("app/Web.Server.cinch", WEB_SERVER_SRC),
-        ("app/Web.Scale.cinch", WEB_SCALE_SRC),
-        ("app/Web.Sim.cinch", WEB_SIM_SRC),
-        ("app/Web.cinch", WEB_FACADE_SRC),
+        ("app/web/types.cinch", WEB_TYPES_SRC),
+        ("app/web/codec.cinch", WEB_CODEC_SRC),
+        ("app/web/html.cinch", WEB_HTML_SRC),
+        ("app/web/live/template.cinch", WEB_LIVE_TEMPLATE_SRC),
+        ("app/web/directive.cinch", WEB_DIRECTIVE_SRC),
+        ("app/web/api.cinch", WEB_API_SRC),
+        ("app/web/resource/kernel.cinch", WEB_RESOURCE_KERNEL_SRC),
+        ("app/web/resource/machine.cinch", WEB_RESOURCE_MACHINE_SRC),
+        ("app/web/channel/kernel.cinch", WEB_CHANNEL_KERNEL_SRC),
+        ("app/web/channel/pub-sub.cinch", WEB_CHANNEL_PUBSUB_SRC),
+        ("app/web/channel/presence.cinch", WEB_CHANNEL_PRESENCE_SRC),
+        ("app/web/channel/runtime.cinch", WEB_CHANNEL_RUNTIME_SRC),
+        ("app/web/live/view.cinch", WEB_LIVE_VIEW_SRC),
+        ("app/web/server.cinch", WEB_SERVER_SRC),
+        ("app/web/scale.cinch", WEB_SCALE_SRC),
+        ("app/web/sim.cinch", WEB_SIM_SRC),
+        ("app/web.cinch", WEB_FACADE_SRC),
         ("app/Main.cinch", main_src),
     ];
 
@@ -149,108 +141,6 @@ fn web_scale_2m_example_runs_leak_free() {
 
 #[test]
 fn web_facade_and_ws_echo_roundtrip_runs_leak_free() {
-    let facade_smoke_src = r#"module Main where
-
-  import Algebra.Semigroup
-  import Data.Bool
-  import Data.Bytes
-  import Data.Json
-  import Data.List
-  import Data.Machine
-  import Data.Option
-  import Data.Result
-  import Data.String
-  import Engine.Types
-  import Net.Http.Types as Http
-  import Relation.Eq
-  import Text.Scan hiding (string-join)
-  import Web
-  import Web.Html as Html
-  import Web.Live.Template as Live
-
-  import syntax "../syntax/html.syntax.json" as html
-  import syntax "../syntax/live.syntax.json" as live
-
-  has-substr :: String -> String -> Bool
-  has-substr needle haystack = string-contains needle haystack
-
-  bytes-to-str :: Bytes -> String
-  bytes-to-str bs = case string-from-bytes bs of
-    Some s -> s
-    None -> ""
-
-  main :: Unit ->{IO, MVar} Int
-  main _ =
-    let secret = string-to-bytes "facade-secret" in
-    let page = Html.render-html (html!{<p class="hi">#{"hello <facade>"}</p>}) in
-    let html-ok = has-substr "&lt;facade&gt;" page in
-    let live-s = Live.render-live-html-string (live!{<div phx-click="ping">#{"ok"}</div>}) in
-    let live-ok = has-substr "phx-click=\"ping\"" live-s in
-    let ping-route =
-          dir-provide (dir-get <&> dir-path-exact "/ping")
-            (\_ -> dir-complete-text 200 "pong") in
-    let app = web-app-with-route ping-route web-app-empty in
-    let srv = sim-server-new app secret in
-    let http-ok =
-          has-substr "pong"
-            (bytes-to-str
-              (sim-http1-exchange srv
-                (string-to-bytes "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n"))) in
-    let ws-ctx =
-          mk-request-ctx Http.MethodGet "/socket" ""
-            [ MkHeaderPair "Upgrade" "websocket"
-            , MkHeaderPair "Connection" "Upgrade"
-            , MkHeaderPair "Sec-WebSocket-Key" "dGhlIHNhbXBsZSBub25jZQ=="
-            ]
-            (bytes-new 0) in
-    let ws-ok = (
-          case web-server-ws-upgrade-response ws-ctx of
-            None -> False
-            Some r ->
-              resp-status r == 101
-                && (case lookup-header "sec-websocket-accept" (resp-headers r) of
-                      Some accept -> accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
-                      None -> False)
-        ) in
-    let echo-ok = (
-          case pubsub-new-standalone 0 16 8 32 of
-            None -> False
-            Some ps ->
-              case channel-shard-new ps 16 2 4 of
-                None ->
-                  let _dp = pubsub-destroy ps in
-                  False
-                Some shard ->
-                  let h = channel-shard-open shard 1 1 0 in
-                  let jf = PhoenixFrame
-                        { pf-join-ref = Some "1"
-                        , pf-ref = Some "1"
-                        , pf-topic = "room:echo"
-                        , pf-event = "phx_join"
-                        , pf-payload = JObjEnd
-                        } in
-                  let pf = PhoenixFrame
-                        { pf-join-ref = Some "1"
-                        , pf-ref = Some "2"
-                        , pf-topic = "room:echo"
-                        , pf-event = "echo"
-                        , pf-payload = JObj "msg" (JStr "ping") JObjEnd
-                        } in
-                  let _rj = channel-shard-dispatch-frame shard h jf in
-                  let rp = channel-shard-dispatch-frame shard h pf in
-                  let frame-rt = (
-                        case phoenix-decode-frame (phoenix-encode-frame pf) of
-                          Ok dec -> dec.pf-event == "echo" && rp.pf-event == "phx_reply"
-                          Err _ -> False
-                      ) in
-                  let _c = channel-shard-close shard h in
-                  let _ds = channel-shard-destroy shard in
-                  let _dp = pubsub-destroy ps in
-                  frame-rt
-        ) in
-    let plan = scale-compute-plan scale-config-default2m in
-    let scale-ok = eq-u32 plan.sp-shards 16 && plan.sp-fits-budget in
-    if html-ok && live-ok && http-ok && ws-ok && echo-ok && scale-ok then 0 else 1
-"#;
+    let facade_smoke_src = include_str!("../../packages/web/tests/facade.cinch");
     build_and_run_leaks_clean("web_facade_smoke", facade_smoke_src);
 }

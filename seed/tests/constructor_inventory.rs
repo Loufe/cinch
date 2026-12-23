@@ -6,23 +6,7 @@ mod common;
 /// accepted, even though the original checked ABI still contains both tags.
 #[test]
 fn none_only_zero_arity_class_default_survives_constructor_pruning() {
-    let source = r#"-- | A generic value method that needs only the absent Option constructor.
-module Main where
-  import Data.Core
-
-  -- | A distinguished value chosen explicitly for a carrier.
-  signature Zero a where
-    -- | Obtain the carrier's distinguished value without a value argument.
-    zero :: a
-
-  -- | Every option carrier chooses absence, independently of its payload type.
-  implicit instance Zero_Option a :: Zero (Option a) where
-    zero = None
-
-  -- | Complete successfully after the value-method dictionary is lowered.
-  main :: Int
-  main = 0
-"#;
+    let source = common::cinch_corpus::source("constructor_inventory", "none_only_zero_arity_class_default_survives_constructor_pruning");
     let directory = common::project("none_only_constructor_inventory", &[("Main.cinch", source)]);
     let executable = directory.join("consumer");
     let profile = cinch::core::TargetProfile {

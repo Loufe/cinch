@@ -8,11 +8,11 @@ use serde_json::Value;
 /// Compile and run checks; the exit status is the first failing check, 200 if none.
 fn run(checks: &[String]) {
     let dir = common::project("asn1", &[
-        ("Text.Asn1.cinch", include_str!("../prelude/Text/Asn1.cinch")),
-        ("Data.Bytes.Build.cinch", include_str!("../prelude/Data/Bytes/Build.cinch")),
-        ("Data.Bytes.Word.cinch", include_str!("../prelude/Data/Bytes/Word.cinch")),
-        ("Text.Hex.cinch", include_str!("../prelude/Text/Hex.cinch")),
-        ("Main.cinch", &format!("{HELPERS}\n  -- | Every check.\n  main :: Int\n  main = first [{}] 0\n", checks.join(",\n    "))),
+        ("text/asn1.cinch", include_str!("../../packages/stdlib/text/asn1.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_asn1", "run"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(checks.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing check; 200 means every check passed");
     common::cleanup(&dir);
@@ -33,30 +33,10 @@ fn asn1_matches_reference_der() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn asn1_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.Asn1", include_str!("../prelude/Text/Asn1.cinch"));
+    common::assert_documented("Text.Asn1", include_str!("../../packages/stdlib/text/asn1.cinch"));
 }
 
 /// Checked consumer helpers.
-const HELPERS: &str = r#"-- | Reference DER vector consumers.
-module Main where
-  import Text.Asn1
-  import Text.Hex
-  -- | Parse recorded bytes.
-  input :: String -> Bytes
-  input t = case hex-decode t of Ok b -> b; Err e -> bytes-new 0
-  -- | The value encodes to the reference bytes, and the reference bytes decode to a value with the same encoding.
-  valid-case :: String -> Asn1 -> Bool
-  valid-case der value =
-    hex-encode (asn1-encode value) == der && (case asn1-decode (input der) of Ok back -> hex-encode (asn1-encode back) == der; Err e -> False)
-  -- | A DER violation is rejected.
-  invalid-case :: String -> Bool
-  invalid-case der = case asn1-decode (input der) of Ok v -> False; Err e -> True
-  -- | A decoded time converts to the expected Unix seconds.
-  time-case :: String -> Int -> Bool
-  time-case der seconds = case asn1-decode (input der) of
-    Ok v -> (case asn1-time-seconds v of Some s -> s == seconds; None -> False)
-    Err e -> False
-  -- | Index of the first failing check, or 200 when all pass.
-  first :: List Bool -> Int -> Int
-  first values i = case values of Nil -> 200; Cons x rest -> if x then first rest (i + 1) else i
-"#;
+fn helpers_src() -> &'static str {
+    common::cinch_corpus::source("lib_asn1", "helpers")
+}

@@ -1,0 +1,1280 @@
+import algebra/semigroup
+import cinch/ast
+import cinch/ast as ast
+import cinch/ast/codec (type-unmodeled-count)
+import cinch/report
+import data/array as array
+import data/bool
+import data/bytes
+import data/char
+import data/list
+import data/nat hiding (rem)
+import data/option (None, Option, Some)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import data/string as string
+import text/lex (
+  ErrorKind, Fail, LToken, Lexed, Span, TAttr, TChar, TColon, TCon, TEOF, TFloat, TInnerAttr, TInt,
+  TLArrowOpt, TOp, TOpticDot, TPrimFrag, TProjDot, TPunct, TQualSlash, TStr, TTickName, TTickType,
+  TVar, TWord, Token, Tokens, bytes-slice, error-message, lt-span, lt-token, lt-virtual, mk-ltoken,
+  source, source-slice, span-col, span-end, span-start
+)
+import text/lex as lex
+import text/parse (Bundle, EFail, Error, ErrorBundle, Failed, Outcome, Parsed)
+
+export token-budget
+export PBad, POk, Ps, bytes-to-string, is-colon-t, is-deriving-arg-start, is-proj-dot-t, is-punct-t
+export is-qual-slash-t, join-dots, op-name-of, parens-followed-by-darrow
+export effect-row-items-f, parse-bounds, parse-enclosed-param, parse-params, parse-path,
+  parse-scheme, parse-type
+export parse-type-app, parse-type-atom, parse-type-infix, sp-of, starts-type-atom
+
+data Ps a
+  | POk: a -> List LToken -> Ps a
+  | PBad: Ps a
+
+-- A fixity fact: the associativity word and the precedence a
+-- pre-scan of the stream recovered.
+sp-of: LToken -> Span
+sp-of t = lt-span t
+
+is-punct-t: Token -> String -> Bool
+is-punct-t t s = case t of
+  TPunct x -> x == s
+  _ -> False
+
+-- The tight typing separator `:` (a spaced `:` is `TPunct ":"`, the
+-- list cons, and a `::` run is retired syntax the parser refuses).
+is-colon-t: Token -> Bool
+is-colon-t t = case t of
+  TColon -> True
+  _ -> False
+
+-- The tight qualification separator `/`.
+is-qual-slash-t: Token -> Bool
+is-qual-slash-t t = case t of
+  TQualSlash -> True
+  _ -> False
+
+-- The tight field projection `.`.
+is-proj-dot-t: Token -> Bool
+is-proj-dot-t t = case t of
+  TProjDot -> True
+  _ -> False
+
+op-name-of: Token -> Option String
+op-name-of t = case t of
+  TOp s -> Some s
+  TPunct p ->
+    if p == "|" then Some "|"
+    else if p == "$" then Some "$"
+    else None
+  _ -> None
+
+-- The operators an expression chain may continue with: the operator
+-- class, the contextual `|`, and the dollar application.
+bytes-to-string: Bytes -> String
+bytes-to-string b = case from-bytes b of
+  Some s -> s
+  None -> empty
+
+-- Packed structural signatures contain compiler-only names such as
+-- Api.View$port$retry and source$0. Join their contiguous tokens only
+-- when reading a scheme, leaving source identifiers and spaced $ alone.
+scheme-names: List LToken -> List LToken
+scheme-names tokens = case tokens of
+  first : rest -> case lt-token first of
+    TCon name | name == "View" || name == "Shape" -> scheme-name first TCon name rest
+    TVar "source" -> scheme-name first TVar "source" rest
+    _ -> first : scheme-names rest
+  [] -> []
+
+scheme-name: LToken -> (String -> Token) -> String -> List LToken -> List LToken
+scheme-name first build name tokens = case tokens of
+  sep : part : rest | is-punct-t (lt-token sep) "$" && span-end (sp-of first) == span-start (sp-of sep)
+      && span-end (sp-of sep) == span-start (sp-of part) ->
+    case scheme-name-part (lt-token part) of
+      "" -> first : scheme-names tokens
+      suffix ->
+        let joined = name <> "$" <> suffix
+            sp = sp-of first
+            site = Span (span-start sp) (span-end (sp-of part)) (lex/span-line sp) (span-col sp)
+        in scheme-name (mk-ltoken site False (build joined)) build joined rest
+  _ -> first : scheme-names tokens
+
+scheme-name-part: Token -> String
+scheme-name-part token = case token of
+  TVar s -> s
+  TCon s -> s
+  TWord s -> s
+  TInt s -> s
+  _ -> ""
+
+parse-scheme: String -> Bytes -> Outcome TypeExpr
+parse-scheme name src = case lex/tokens src of
+  Fail s k -> Failed (Bundle name src ([EFail s (error-message k)]))
+  Tokens toks -> case parse-type (if any (\t -> is-punct-t (lt-token t) "$") toks then scheme-names toks else toks) src of
+    POk ty rest -> if scheme-end rest && type-unmodeled-count ty == 0 then Parsed ty []
+      else Failed (Bundle name src ([EFail (type-expr-span ty) "unsupported or trailing interface scheme syntax"]))
+    PBad -> Failed (Bundle name src ([EFail (Span 0 0 1 1) "malformed interface scheme"]))
+
+scheme-end: List LToken -> Bool
+scheme-end toks = case toks of
+  [] -> True
+  [t] -> case lt-token t of TEOF -> True; other -> False
+  other -> False
+
+-- A path's segments joined by the qualification separator.
+join-dots: List String -> String
+join-dots rev = join (reverse rev) "/"
+
+-- A module path: `data/list/map`, `cinch/type`, `semigroup/(<>)`. A
+-- tight `/` separates the segments, and a segment may be a keyword
+-- spelling (`data`, `type`, `instance`, `export`) because the lexer
+-- reads a keyword followed by a tight `/` as a path segment. A
+-- parenthesized operator is the last segment of a qualified operator
+-- path.
+parse-path: List LToken -> Ps String
+parse-path toks = case toks of
+  t : rest -> case lt-token t of
+    TCon s -> path-more rest ([s])
+    TVar s -> path-more rest ([s])
+    TWord s -> path-more rest ([s])
+    TPunct p ->
+      if p == "(" then path-paren-op rest
+      else PBad
+    _ -> PBad
+  [] -> PBad
+
+-- `(op)` as a path's last segment (`semigroup/(<>)`).
+path-paren-op: List LToken -> Ps String
+path-paren-op toks = case toks of
+  op : rest -> case lt-token op of
+    TOp s -> case rest of
+      close : rest2 -> if is-punct-t (lt-token close) ")" then POk (concat-all ["(", s, ")"]) rest2 else PBad
+      [] -> PBad
+    TPunct s -> case rest of
+      close : rest2 -> if is-punct-t (lt-token close) ")" then POk (concat-all ["(", s, ")"]) rest2 else PBad
+      [] -> PBad
+    _ -> PBad
+  [] -> PBad
+
+path-more: List LToken -> List String -> Ps String
+path-more toks acc = case toks of
+  t : rest -> case lt-token t of
+    TQualSlash -> case rest of
+      t2 : rest2 -> case lt-token t2 of
+        TCon s -> path-more rest2 (s : acc)
+        TVar s -> path-more rest2 (s : acc)
+        TWord s -> path-more rest2 (s : acc)
+        TPunct p -> if p == "(" then (case path-paren-op rest2 of
+              POk op tail -> POk (join-dots (op : acc)) tail
+              PBad -> PBad)
+          else POk (join-dots acc) toks
+        _ -> POk (join-dots acc) toks
+      [] -> POk (join-dots acc) toks
+    _ -> POk (join-dots acc) toks
+  [] -> POk (join-dots acc) []
+
+-- A recursion budget, never a token count or a cursor. Walking the
+-- remaining list here makes a file of short declarations quadratic.
+-- Source bytes bound physical tokens. Allow room for layout opens,
+-- their matching closes, separators and EOF. Macro token trees without
+-- backing source still need their own length.
+token-budget: List LToken -> Bytes -> Nat
+token-budget toks src =
+  let n = len src
+  in if n == 0 then length-nat toks else n * 4 + 4
+
+type-fuel: List LToken -> Bytes -> Nat
+type-fuel toks src = token-budget toks src * 16 + 64
+
+parse-params: List LToken -> Bytes -> List TypeParam -> Ps (List TypeParam)
+parse-params toks src acc = parse-params-f toks src acc (type-fuel toks src)
+
+#[decreases(fuel)]
+parse-params-f: List LToken -> Bytes -> List TypeParam -> Nat -> Ps (List TypeParam)
+parse-params-f toks src acc fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    l : dots : r : tail | is-punct-t (lt-token l) "{" && is-punct-t (lt-token dots) ".." && is-punct-t (lt-token r) "}" -> POk (reverse acc) toks
+    t : rest -> case lt-token t of
+      TVar s ->
+        if s == "deriving" && is-deriving-arg-start rest then POk (reverse acc) toks
+        else parse-params-f rest src ((TypeParam (sp-of t) s None False) : acc) (fuel - 1)
+      TCon s -> parse-params-f rest src ((TypeParam (sp-of t) s None False) : acc) (fuel - 1)
+      TPunct p ->
+        if p == "(" then
+          case parse-enclosed-param-f (sp-of t) rest src ")" False (fuel - 1) of
+            POk parameter rest2 -> parse-params-f rest2 src (parameter : acc) (fuel - 1)
+            PBad -> PBad
+        else if p == "{" && not (lt-virtual t) then
+          case parse-enclosed-param-f (sp-of t) rest src "}" True (fuel - 1) of
+            POk parameter rest2 -> parse-params-f rest2 src (parameter : acc) (fuel - 1)
+            PBad -> PBad
+        else POk (reverse acc) toks
+      _ -> POk (reverse acc) toks
+    [] -> POk (reverse acc) []
+
+parse-enclosed-param: Span -> List LToken -> Bytes -> String -> Bool -> Ps TypeParam
+parse-enclosed-param sp toks src close is-implicit =
+  parse-enclosed-param-f sp toks src close is-implicit (type-fuel toks src)
+
+#[decreases(fuel)]
+parse-enclosed-param-f: Span -> List LToken -> Bytes -> String -> Bool -> Nat -> Ps TypeParam
+parse-enclosed-param-f sp toks src close is-implicit fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TVar name -> enclosed-param-kind-f sp name rest src close is-implicit (fuel - 1)
+      TCon name -> enclosed-param-kind-f sp name rest src close is-implicit (fuel - 1)
+      _ -> PBad
+    [] -> PBad
+
+#[decreases(fuel)]
+enclosed-param-kind-f: Span -> String -> List LToken -> Bytes -> String -> Bool -> Nat -> Ps TypeParam
+enclosed-param-kind-f sp name toks src close is-implicit fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest ->
+      if is-colon-t (lt-token t) then case parse-type-f rest src (fuel - 1) of
+        POk kind rest2 -> finish-param sp name (Some kind) rest2 close is-implicit
+        PBad -> PBad
+      else if is-implicit then finish-param sp name None toks close is-implicit
+      else PBad
+    [] -> PBad
+
+finish-param: Span -> String -> Option TypeExpr -> List LToken -> String -> Bool -> Ps TypeParam
+finish-param sp name kind toks close is-implicit = case toks of
+  t : rest ->
+    if is-punct-t (lt-token t) close then POk (TypeParam (span-join sp (sp-of t)) name kind is-implicit) rest
+    else PBad
+  [] -> PBad
+
+-- ------------------------------------------------------------------
+-- Patterns.
+-- ------------------------------------------------------------------
+
+parse-type: List LToken -> Bytes -> Ps TypeExpr
+parse-type toks src = parse-type-f toks src (type-fuel toks src)
+
+#[decreases(fuel)]
+parse-type-f: List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-type-f toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TWord w ->
+        if w == "forall" then forall-rest-f (sp-of t) rest src (fuel - 1)
+        else parse-type-using-f toks src (fuel - 1)
+      _ -> parse-type-using-f toks src (fuel - 1)
+    [] -> PBad
+
+#[decreases(fuel)]
+forall-rest-f: Span -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+forall-rest-f sp toks src fuel =
+  if fuel == 0 then PBad
+  else case parse-params-f toks src [] (fuel - 1) of
+    POk names rest -> case rest of
+      l : dots : r : d : rest2 | is-punct-t (lt-token l) "{" && is-punct-t (lt-token dots) ".." && is-punct-t (lt-token r) "}" && is-punct-t (lt-token d) "." ->
+        case parse-type-f rest2 src (fuel - 1) of
+          POk body rest3 -> POk (TForall sp (forall-param-spine sp (TypeParam sp ".." None True : names)) body) rest3
+          PBad -> PBad
+      d : rest2 ->
+        if is-punct-t (lt-token d) "." then case names of
+          [] -> PBad
+          first : more -> case parse-type-f rest2 src (fuel - 1) of
+            POk body rest3 -> POk (TForall sp (forall-param-spine sp names) body) rest3
+            PBad -> PBad
+        else PBad
+      [] -> PBad
+    PBad -> PBad
+
+-- A constraint prefix `(C1, C2) => T` (with optional names, `(r: Read a)
+-- =>`), a single constraint prefix `C T1 ... => U`, a computation type `[E] T`,
+-- or an arrow type.
+#[decreases(fuel)]
+parse-type-using-f: List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-type-using-f toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TPunct p ->
+        if p == "(" then
+          if parens-followed-by-darrow toks then constraint-prefix-f (sp-of t) rest src (fuel - 1)
+          else if darrow-at-depth-zero toks 0 then single-constraint-prefix-f (sp-of t) toks src (fuel - 1)
+          else parse-arrow-f toks src (fuel - 1)
+        else if p == "[" then case computation-type-f (sp-of t) toks src (fuel - 1) of
+          POk ty tail -> POk ty tail
+          PBad -> parse-arrow-f toks src (fuel - 1)
+        else if darrow-at-depth-zero toks 0 then single-constraint-prefix-f (sp-of t) toks src (fuel - 1)
+        else parse-arrow-f toks src (fuel - 1)
+      _ ->
+        if darrow-at-depth-zero toks 0 then single-constraint-prefix-f (sp-of t) toks src (fuel - 1)
+        else parse-arrow-f toks src (fuel - 1)
+    [] -> PBad
+
+darrow-at-depth-zero: List LToken -> Nat -> Bool
+darrow-at-depth-zero toks depth = case toks of
+  [] -> False
+  t : rest -> case lt-token t of
+    TPunct p ->
+      if p == "=>" && depth == 0 then True
+      else if depth == 0 && (p == "->" || p == ";" || p == "}" || p == ")" || p == "]" || p == "," || p == "|") then False
+      else if p == "(" || p == "[" || p == "{" then darrow-at-depth-zero rest (depth + 1)
+      else if p == ")" || p == "]" || p == "}" then darrow-at-depth-zero rest (if depth == 0 then 0 else depth - 1)
+      else darrow-at-depth-zero rest depth
+    TEOF -> False
+    _ -> darrow-at-depth-zero rest depth
+
+#[decreases(fuel)]
+single-constraint-prefix-f: Span -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+single-constraint-prefix-f sp toks src fuel =
+  if fuel == 0 then PBad
+  else case constraint-item-f toks src (fuel - 1) of
+    POk item rest -> case rest of
+      darrow : rest2 | is-punct-t (lt-token darrow) "=>" -> case parse-type-f rest2 src (fuel - 1) of
+        POk body tail -> POk (TUsing sp (type-bound-spine sp [item]) body) tail
+        PBad -> PBad
+      _ -> PBad
+    PBad -> PBad
+
+-- Does the parenthesized group at the head of `toks` end at a `=>`?
+parens-followed-by-darrow: List LToken -> Bool
+parens-followed-by-darrow toks = darrow-after-parens toks 0 0
+
+darrow-after-parens: List LToken -> Nat -> Nat -> Bool
+darrow-after-parens toks idx depth = case toks of
+  [] -> False
+  t : rest ->
+    let k = lt-token t in
+    if is-punct-t k "(" || is-punct-t k "[" || is-punct-t k "{" then
+      darrow-after-parens rest (idx + 1) (depth + 1)
+    else if is-punct-t k ")" || is-punct-t k "]" || is-punct-t k "}" then
+      if depth <= 1 then
+        (case rest of
+          next : more -> is-punct-t (lt-token next) "=>"
+          [] -> False)
+      else darrow-after-parens rest (idx + 1) (depth - 1)
+    else darrow-after-parens rest (idx + 1) depth
+
+-- `(C1, C2) => T`: the constraint list, `=>`, then the constrained type.
+#[decreases(fuel)]
+constraint-prefix-f: Span -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+constraint-prefix-f sp toks src fuel =
+  if fuel == 0 then PBad
+  else case constraint-items-f toks src [] (fuel - 1) of
+    POk items rest -> case rest of
+      darrow : rest2 | is-punct-t (lt-token darrow) "=>" -> case parse-type-f rest2 src (fuel - 1) of
+        POk body tail -> POk (TUsing sp (type-bound-spine sp items) body) tail
+        PBad -> PBad
+      other -> PBad
+    PBad -> PBad
+
+-- The items of a constraint list, each `C T1 ... Tn` or `name: C T1 ... Tn`,
+-- up to the closing `)`.
+#[decreases(fuel)]
+constraint-items-f: List LToken -> Bytes -> List (String, TypeExpr) -> Nat -> Ps (List (String, TypeExpr))
+constraint-items-f toks src acc fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest ->
+      if is-punct-t (lt-token t) ")" then POk (reverse acc) rest
+      else if is-punct-t (lt-token t) "," then constraint-items-f rest src acc (fuel - 1)
+      else (case constraint-item-f toks src (fuel - 1) of
+        POk item tail -> constraint-items-f tail src (item : acc) (fuel - 1)
+        PBad -> PBad)
+    [] -> PBad
+
+#[decreases(fuel)]
+constraint-item-f: List LToken -> Bytes -> Nat -> Ps (String, TypeExpr)
+constraint-item-f toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TVar name ->
+        case rest of
+          colon : rest2 | is-colon-t (lt-token colon) -> case parse-type-f rest2 src (fuel - 1) of
+            POk ty tail -> POk (name, ty) tail
+            PBad -> PBad
+          other -> case parse-type-infix-f toks src 0 (fuel - 1) of
+            POk ty tail -> POk ("", ty) tail
+            PBad -> PBad
+      other -> case parse-type-infix-f toks src 0 (fuel - 1) of
+        POk ty tail -> POk ("", ty) tail
+        PBad -> PBad
+    [] -> PBad
+
+-- `[E] T`: a computation type. The bracket group is the effect row and
+-- the type after it is the computation's result. A `[T]` with no row
+-- contents is the empty row.
+#[decreases(fuel)]
+computation-type-f: Span -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+computation-type-f sp toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    open : rest | is-punct-t (lt-token open) "[" ->
+      (case effect-row-items-f rest src [] [] (fuel - 1) of
+        POk row rest2 -> case rest2 of
+          close : rest3 | is-punct-t (lt-token close) "]" ->
+            (case parse-type-infix-f rest3 src 0 (fuel - 1) of
+              POk body tail ->
+                let thunk = TApp (span-join sp (type-expr-span body)) (TName sp "Thunk") (TArg sp row (TArg sp body (TArgsEnd sp))) in
+                arrow-suffix-f thunk tail src (fuel - 1)
+              PBad -> PBad)
+          other -> PBad
+        PBad -> PBad)
+    other -> PBad
+    [] -> PBad
+
+-- An effect row's labels and independent `..e` tails, up to (not including)
+-- the closing `]`. Each label is a path; a following parenthesized atom
+-- is its type argument, and a following constructor is its row argument.
+#[decreases(fuel)]
+effect-row-items-f: List LToken -> Bytes -> List TypeExpr -> List String -> Nat -> Ps TypeExpr
+effect-row-items-f toks src acc tail fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest ->
+      if is-punct-t (lt-token t) "]" then POk (row-of (tok-head-span toks) acc tail) toks
+      else if is-punct-t (lt-token t) "," then effect-row-items-f rest src acc tail (fuel - 1)
+      else if is-punct-t (lt-token t) ".." then
+        (case rest of
+          v : more -> case lt-token v of
+            TVar name -> if elem name tail then PBad else effect-row-items-f more src acc (name : tail) (fuel - 1)
+            TCon name -> effect-row-items-f more src (TName (sp-of v) (string/concat ".." name) : acc) tail (fuel - 1)
+            other -> PBad
+          [] -> PBad)
+      else if is-punct-t (lt-token t) "|" then PBad
+      else (case parse-effect-label-path toks of
+        POk label rest2 -> effect-row-label-f label rest2 src acc tail (fuel - 1)
+        PBad -> PBad)
+    [] -> PBad
+
+parse-effect-label-path: List LToken -> Ps String
+parse-effect-label-path toks = case toks of
+  t : rest -> case lt-token t of
+    TCon s -> effect-label-more rest s
+    TVar s -> effect-label-more rest s
+    TWord s -> effect-label-more rest s
+    _ -> PBad
+  [] -> PBad
+
+effect-label-more: List LToken -> String -> Ps String
+effect-label-more toks acc = case toks of
+  sep : t2 : rest2 ->
+    if is-qual-slash-t (lt-token sep) then case lt-token t2 of
+      TCon s2 -> effect-label-more rest2 (acc <> "/" <> s2)
+      TVar s2 -> effect-label-more rest2 (acc <> "/" <> s2)
+      TWord s2 -> effect-label-more rest2 (acc <> "/" <> s2)
+      _ -> POk acc toks
+    else if is-proj-dot-t (lt-token sep) || is-punct-t (lt-token sep) "." then case lt-token t2 of
+      TCon s2 -> effect-label-more rest2 (acc <> "." <> s2)
+      TVar s2 -> effect-label-more rest2 (acc <> "." <> s2)
+      TWord s2 -> effect-label-more rest2 (acc <> "." <> s2)
+      _ -> POk acc toks
+    else POk acc toks
+  _ -> POk acc toks
+
+#[decreases(fuel)]
+effect-row-label-f: String -> List LToken -> Bytes -> List TypeExpr -> List String -> Nat -> Ps TypeExpr
+effect-row-label-f label toks src acc tail fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest ->
+      if is-punct-t (lt-token t) "(" then
+        (case parse-type-atom-f toks src (fuel - 1) of
+          POk arg rest2 -> let sp = type-expr-span arg in
+            effect-row-items-f rest2 src (TApp sp (TName sp label) (TArg sp arg (TArgsEnd sp)) : acc) tail (fuel - 1)
+          PBad -> PBad)
+      else if is-punct-t (lt-token t) "," || is-punct-t (lt-token t) "]" || is-punct-t (lt-token t) ".." then
+        effect-row-items-f toks src (TName (tok-head-span toks) label : acc) tail (fuel - 1)
+      else case starts-type-atom (lt-token t) of
+        True -> (case parse-type-atom-f toks src (fuel - 1) of
+          POk arg rest2 -> let sp = type-expr-span arg in
+            effect-row-items-f rest2 src (TApp sp (TName sp label) (TArg sp arg (TArgsEnd sp)) : acc) tail (fuel - 1)
+          PBad -> PBad)
+        False -> effect-row-items-f toks src (TName (tok-head-span toks) label : acc) tail (fuel - 1)
+    [] -> POk (row-of (Span 0 0 1 1) acc tail) []
+
+row-of: Span -> List TypeExpr -> List String -> TypeExpr
+row-of sp acc tail = TRow sp (type-arg-spine sp (reverse acc)) (reverse tail)
+
+tok-head-span: List LToken -> Span
+tok-head-span ts = case ts of
+  t : _ -> lt-span t
+  [] -> Span 0 0 1 1
+
+parse-bounds: List LToken -> Bytes -> Ps TypeExpr
+parse-bounds toks src = parse-bounds-f toks src (type-fuel toks src)
+
+#[decreases(fuel)]
+parse-bounds-f: List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-bounds-f toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest ->
+      if is-punct-t (lt-token t) "(" then
+        case bound-items-f rest src [] (fuel - 1) of
+          POk bs rest2 -> case rest2 of
+            c : rest3 ->
+              if is-punct-t (lt-token c) ")" then POk (type-bound-spine (sp-of t) bs) rest3
+              else PBad
+            [] -> PBad
+          PBad -> PBad
+      else PBad
+    [] -> PBad
+
+#[decreases(fuel)]
+bound-items-f: List LToken -> Bytes -> List (String, TypeExpr) -> Nat -> Ps (List (String, TypeExpr))
+bound-items-f toks src acc fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TPunct p ->
+        if p == ")" then PBad
+        else bound-step-f toks src acc (fuel - 1)
+      _ -> bound-step-f toks src acc (fuel - 1)
+    [] -> PBad
+
+#[decreases(fuel)]
+bound-step-f: List LToken -> Bytes -> List (String, TypeExpr) -> Nat -> Ps (List (String, TypeExpr))
+bound-step-f toks src acc fuel =
+  if fuel == 0 then PBad
+  else case parse-bound-f toks src (fuel - 1) of
+    POk b rest -> case rest of
+      t : rest2 -> case lt-token t of
+        TPunct p ->
+          if p == "," then bound-items-f rest2 src (b : acc) (fuel - 1)
+          else POk (reverse (b : acc)) rest
+        _ -> POk (reverse (b : acc)) rest
+      [] -> POk (reverse (b : acc)) []
+    PBad -> PBad
+
+#[decreases(fuel)]
+parse-bound-f: List LToken -> Bytes -> Nat -> Ps (String, TypeExpr)
+parse-bound-f toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TVar s -> case rest of
+        d : rest2 ->
+          if is-colon-t (lt-token d) then
+            case parse-type-f rest2 src (fuel - 1) of
+              POk ty rest3 -> POk (s, ty) rest3
+              PBad -> PBad
+          else case parse-type-infix-f toks src 0 (fuel - 1) of
+            POk ty rest3 -> POk (empty, ty) rest3
+            PBad -> PBad
+        [] -> case parse-type-infix-f toks src 0 (fuel - 1) of
+          POk ty rest3 -> POk (empty, ty) rest3
+          PBad -> PBad
+      _ -> case parse-type-infix-f toks src 0 (fuel - 1) of
+        POk ty rest3 -> POk (empty, ty) rest3
+        PBad -> PBad
+    [] -> PBad
+
+#[decreases(fuel)]
+parse-arrow-f: List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-arrow-f toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TWord w ->
+        if w == "Sigma" then
+          case sigma-rest-f (sp-of t) rest src (fuel - 1) of
+            POk ty tail -> POk ty tail
+            PBad -> parse-arrow-infix-f toks src (fuel - 1)
+        else parse-arrow-infix-f toks src (fuel - 1)
+      TCon w ->
+        if w == "Sigma" then
+          case sigma-rest-f (sp-of t) rest src (fuel - 1) of
+            POk ty tail -> POk ty tail
+            PBad -> parse-arrow-infix-f toks src (fuel - 1)
+        else parse-arrow-infix-f toks src (fuel - 1)
+      TVar w | w == "exists" ->
+        case exists-rest-f (sp-of t) rest src [] (fuel - 1) of
+          POk ty tail -> POk ty tail
+          PBad -> parse-arrow-infix-f toks src (fuel - 1)
+      _ -> parse-arrow-infix-f toks src (fuel - 1)
+    [] -> PBad
+
+#[decreases(fuel)]
+exists-rest-f: Span -> List LToken -> Bytes -> List (String, TypeExpr) -> Nat -> Ps TypeExpr
+exists-rest-f sp toks src acc fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    lp : v : colon : rest | is-punct-t (lt-token lp) "(" && is-colon-t (lt-token colon) ->
+      case lt-token v of
+        TVar name -> case parse-type-f rest src (fuel - 1) of
+          POk dom rest2 -> case rest2 of
+            rp : rest3 | is-punct-t (lt-token rp) ")" ->
+              exists-rest-f sp rest3 src ((name, dom) : acc) (fuel - 1)
+            other -> PBad
+          PBad -> PBad
+        other -> PBad
+    dot : rest | is-punct-t (lt-token dot) "." && length-nat acc > 0 ->
+      case parse-type-f rest src (fuel - 1) of
+        POk body rest2 -> POk (wrap-exists sp acc body) rest2
+        PBad -> PBad
+    other -> PBad
+
+wrap-exists: Span -> List (String, TypeExpr) -> TypeExpr -> TypeExpr
+wrap-exists sp rev-binders body = case rev-binders of
+  [] -> body
+  (name, dom) : rest -> wrap-exists sp rest (TExists (span-join sp (type-expr-span body)) name dom body)
+
+#[decreases(fuel)]
+sigma-rest-f: Span -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+sigma-rest-f sp toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    lp : v : colon : rest ->
+      if is-punct-t (lt-token lp) "(" && is-colon-t (lt-token colon) then
+        case lt-token v of
+          TVar name ->
+            case parse-type-f rest src (fuel - 1) of
+              POk dom rest2 -> case rest2 of
+                rp : dot : rest3 ->
+                  if is-punct-t (lt-token rp) ")" && is-punct-t (lt-token dot) "." then
+                    case parse-type-f rest3 src (fuel - 1) of
+                      POk body rest4 -> POk (TSigma (span-join sp (type-expr-span body)) name dom body) rest4
+                      PBad -> PBad
+                  else PBad
+                other -> PBad
+              PBad -> PBad
+          other -> PBad
+      else PBad
+    other -> PBad
+
+#[decreases(fuel)]
+parse-arrow-infix-f: List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-arrow-infix-f toks src fuel =
+  if fuel == 0 then PBad
+  else case parse-type-infix-f toks src 0 (fuel - 1) of
+    POk lhs rest -> arrow-suffix-f lhs rest src (fuel - 1)
+    PBad -> PBad
+
+-- A leading computation type binds more tightly than a following arrow.
+-- Both plain and suspended domains share the multiplicity syntax.
+#[decreases(fuel)]
+arrow-suffix-f: TypeExpr -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+arrow-suffix-f lhs rest src fuel =
+  if fuel == 0 then PBad
+  else case rest of
+    t : rest2 -> case lt-token t of
+      TPunct p ->
+        if p == "->" then arrow-after-f lhs rest2 src (fuel - 1)
+        else if usage-marker p then case rest2 of
+          arrow : tail -> if is-punct-t (lt-token arrow) "->" then
+            case arrow-after-f lhs tail src (fuel - 1) of
+              POk ty remaining -> POk (TUsageArrow (type-expr-span ty) p ty) remaining
+              PBad -> PBad
+            else PBad
+          [] -> PBad
+        else POk lhs rest
+      _ -> POk lhs rest
+    [] -> POk lhs rest
+
+usage-marker: String -> Bool
+usage-marker name = name == "%0" || name == "%1"
+  || name == "%aff" || name == "%many"
+
+-- `->{E}` is retired: the effect row is written `[E] T`, so an arrow
+-- followed by `{` is refused by name rather than read as a refinement.
+#[decreases(fuel)]
+arrow-after-f: TypeExpr -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+arrow-after-f lhs toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    b : rest -> case lt-token b of
+      TPunct q ->
+        if q == "{" && not (lt-virtual b) && not (starts-brace-refinement rest) then
+          case parse-row-f (sp-of b) rest src (fuel - 1) of
+            POk row tail -> case parse-arrow-f tail src (fuel - 1) of
+              POk rhs rest2 -> POk (TFunEff (span-join (type-expr-span lhs) (type-expr-span rhs)) lhs row rhs) rest2
+              PBad -> PBad
+            PBad -> PBad
+        else if q == "[" && not (lt-virtual b) then
+          case effect-row-items-f rest src [] [] (fuel - 1) of
+            POk row (close : tail) | is-punct-t (lt-token close) "]" ->
+              case parse-type-using-f tail src (fuel - 1) of
+                POk rhs rest2 -> POk (TFunEff (span-join (type-expr-span lhs) (type-expr-span rhs)) lhs row rhs) rest2
+                PBad -> arrow-rhs-f lhs toks src (fuel - 1)
+            other -> arrow-rhs-f lhs toks src (fuel - 1)
+        else arrow-rhs-f lhs toks src (fuel - 1)
+      _ -> arrow-rhs-f lhs toks src (fuel - 1)
+    [] -> PBad
+
+-- Rows retain each label application and a separate optional row tail.
+-- A lone variable is the native `{e}` shorthand for an open row.
+#[decreases(fuel)]
+parse-row-f: Span -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-row-f sp toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TVar name -> row-tail sp toks []
+      TPunct p ->
+        if p == "}" then POk (TRow (span-join sp (sp-of t)) (type-arg-spine sp []) []) rest
+        else if p == "|" then row-tail sp rest []
+        else PBad
+      TOp op -> if op == "|" then row-tail sp rest [] else PBad
+      other -> row-label-f sp toks src [] (fuel - 1)
+    [] -> PBad
+
+row-tail: Span -> List LToken -> List TypeExpr -> Ps TypeExpr
+row-tail sp toks labels = case toks of
+  t : close : rest -> case lt-token t of
+    TVar name -> if is-punct-t (lt-token close) "}" then
+      POk (TRow (span-join sp (sp-of close)) (type-arg-spine sp (reverse labels)) [name]) rest else PBad
+    other -> PBad
+  other -> PBad
+
+#[decreases(fuel)]
+row-label-f: Span -> List LToken -> Bytes -> List TypeExpr -> Nat -> Ps TypeExpr
+row-label-f sp toks src labels fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TCon name -> case parse-path toks of
+        POk path tail -> row-label-args-f sp (TName (sp-of t) path) tail src labels [] (fuel - 1)
+        PBad -> PBad
+      other -> PBad
+    [] -> PBad
+
+#[decreases(fuel)]
+row-label-args-f: Span -> TypeExpr -> List LToken -> Bytes -> List TypeExpr -> List TypeExpr -> Nat -> Ps TypeExpr
+row-label-args-f sp head toks src labels args fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TVar name -> row-label-args-f sp head rest src labels ((TName (sp-of t) name) : args) (fuel - 1)
+      TCon name -> case args of
+        [] -> row-label-end-f sp head rest src labels ([TName (sp-of t) name]) (fuel - 1)
+        other -> row-label-end-f sp head toks src labels args (fuel - 1)
+      other -> row-label-end-f sp head toks src labels args (fuel - 1)
+    [] -> PBad
+
+#[decreases(fuel)]
+row-label-end-f: Span -> TypeExpr -> List LToken -> Bytes -> List TypeExpr -> List TypeExpr -> Nat -> Ps TypeExpr
+row-label-end-f sp head toks src labels args fuel =
+  if fuel == 0 then PBad
+  else
+    let label = case args of [] -> head; other -> TApp (type-expr-span head) head (type-arg-spine sp (reverse args)) in
+    case toks of
+      t : rest ->
+        if is-punct-t (lt-token t) "," then row-label-f sp rest src (label : labels) (fuel - 1)
+        else if is-punct-t (lt-token t) "}" then POk (TRow (span-join sp (sp-of t)) (type-arg-spine sp (reverse (label : labels))) []) rest
+        else if is-punct-t (lt-token t) "|" || (case lt-token t of TOp op -> op == "|"; other -> False) then row-tail sp rest (label : labels)
+        else PBad
+      [] -> PBad
+
+#[decreases(fuel)]
+arrow-rhs-f: TypeExpr -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+arrow-rhs-f lhs toks src fuel =
+  if fuel == 0 then PBad
+  else case parse-type-using-f toks src (fuel - 1) of
+    POk rhs rest -> POk (TFun (span-join (type-expr-span lhs) (type-expr-span rhs)) lhs rhs) rest
+    PBad -> PBad
+
+starts-type-atom: Token -> Bool
+starts-type-atom k = case k of
+  TVar s -> True
+  TCon s -> True
+  TInt s -> True
+  TStr b -> True
+  TTickName name -> True
+  TTickType name -> True
+  TWord w -> w == "refined"
+  TPunct p ->
+    p == "(" || p == "[" || p == "\\"
+  _ -> False
+
+parse-type-app: List LToken -> Bytes -> Ps TypeExpr
+parse-type-app toks src = parse-type-app-f toks src (type-fuel toks src)
+
+#[decreases(fuel)]
+parse-type-app-f: List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-type-app-f toks src fuel =
+  if fuel == 0 then PBad
+  else case parse-type-atom-f toks src (fuel - 1) of
+    POk head rest -> type-app-args-f head rest src [] (fuel - 1)
+    PBad -> PBad
+
+is-via-inst-start: List LToken -> Bool
+is-via-inst-start toks = case toks of
+  t : t2 : _ -> case (lt-token t, lt-token t2) of
+    (TVar w, TCon _) -> w == "via"
+    other -> False
+  other -> False
+
+is-thunk-or-lazy-first: TypeExpr -> List TypeExpr -> Bool
+is-thunk-or-lazy-first head acc = case acc of
+  [] -> case head of
+    TName _ name -> name == "Thunk" || name == "Lazy" || name == "b.Thunk" || name == "b.Lazy"
+    other -> False
+  other -> False
+
+has-row-tail-in-brackets: List LToken -> Nat -> Bool
+has-row-tail-in-brackets toks depth = case toks of
+  [] -> False
+  t : rest -> case lt-token t of
+    TPunct p ->
+      if p == ".." && depth == 1 then True
+      else if p == "[" || p == "(" || p == "{" then has-row-tail-in-brackets rest (depth + 1)
+      else if p == "]" || p == ")" || p == "}" then
+        if depth <= 1 then False else has-row-tail-in-brackets rest (depth - 1)
+      else has-row-tail-in-brackets rest depth
+    TEOF -> False
+    other -> has-row-tail-in-brackets rest depth
+
+#[decreases(fuel)]
+type-app-args-f: TypeExpr -> List LToken -> Bytes -> List TypeExpr -> Nat -> Ps TypeExpr
+type-app-args-f head toks src acc fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest ->
+      if is-via-inst-start toks then
+        let base = case acc of
+              [] -> head
+              _ -> TApp (type-expr-span head) head (type-arg-spine (type-expr-span head) (reverse acc)) in
+        case parse-path rest of
+          POk inst tail -> POk (TVia (type-expr-span base) base inst) tail
+          PBad -> POk base toks
+      else if (case lt-token t of TVar w -> w == "deriving" && is-deriving-arg-start rest; _ -> False) then
+        finish-type-app head toks acc
+      else if is-punct-t (lt-token t) "[" && not (lt-virtual t) && (is-thunk-or-lazy-first head acc || has-row-tail-in-brackets rest 1) then
+        case effect-row-items-f rest src [] [] (fuel - 1) of
+          POk row (close : tail) | is-punct-t (lt-token close) "]" ->
+            type-app-args-f head tail src (row : acc) (fuel - 1)
+          other -> finish-type-app head toks acc
+      else if starts-type-atom (lt-token t) then
+        case parse-type-atom-f toks src (fuel - 1) of
+          POk a rest2 -> type-app-args-f head rest2 src (a : acc) (fuel - 1)
+          PBad -> finish-type-app head toks acc
+      else if is-punct-t (lt-token t) "{" && not (lt-virtual t) then
+        if starts-brace-refinement rest then
+          case parse-brace-refinement-f (sp-of t) rest src (fuel - 1) of
+            POk ref tail -> type-app-args-f head tail src (ref : acc) (fuel - 1)
+            PBad -> PBad
+        else
+          -- Effect rows are arguments of Thunk/Lazy and row-parameterized
+          -- constructors. Preserve their labels and tail as structured AST.
+          case parse-row-f (sp-of t) rest src (fuel - 1) of
+            POk row tail -> type-app-args-f head tail src (row : acc) (fuel - 1)
+            PBad -> PBad
+      else finish-type-app head toks acc
+    [] -> finish-type-app head toks acc
+
+finish-type-app: TypeExpr -> List LToken -> List TypeExpr -> Ps TypeExpr
+finish-type-app head toks acc = case acc of
+  [] -> POk head toks
+  _ -> POk (TApp (type-expr-span head) head (type-arg-spine (type-expr-span head) (reverse acc))) toks
+
+parse-type-atom: List LToken -> Bytes -> Ps TypeExpr
+parse-type-atom toks src = parse-type-atom-f toks src (type-fuel toks src)
+
+#[decreases(fuel)]
+parse-type-atom-f: List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-type-atom-f toks src fuel =
+  if fuel == 0 then PBad
+  else case parse-type-atom-base-f toks src (fuel - 1) of
+    POk (TName sp name) (brace : fields) | is-punct-t (lt-token brace) "{" && not (lt-virtual brace) && not (is-thunk-or-lazy-first (TName sp name) []) && slot-args-start fields ->
+      (case slot-args sp name fields src [] (fuel - 1) of
+        POk applied tail -> parse-type-projections applied tail
+        PBad -> PBad)
+    POk base rest -> parse-type-projections base rest
+    PBad -> PBad
+
+-- A named application is atomic, including when nested in a larger
+-- application. Preserve ambiguous single puns and {} until resolution.
+slot-args-start: List LToken -> Bool
+slot-args-start toks = case toks of
+  t : rest -> case lt-token t of
+    TVar _ -> case rest of
+      next : _ -> is-punct-t (lt-token next) "=" || is-punct-t (lt-token next) "," || is-punct-t (lt-token next) "}"
+      _ -> False
+    TPunct p -> p == "}" || p == ".."
+    _ -> False
+  [] -> False
+
+#[decreases(fuel)]
+slot-args: Span -> String -> List LToken -> Bytes -> List (Span, String, TypeExpr) -> Nat -> Ps TypeExpr
+slot-args sp head toks src acc fuel =
+  if fuel == 0 then PBad else case toks of
+    close : rest | is-punct-t (lt-token close) "}" ->
+      POk (finish-slots sp head acc None) rest
+    dots : rest | is-punct-t (lt-token dots) ".." ->
+      let (name, more) = case rest of
+            t : tail -> (case lt-token t of TVar key -> (key, tail); _ -> ("", rest))
+            [] -> ("", [])
+          after = case more of
+            comma : tail | is-punct-t (lt-token comma) "," -> tail
+            _ -> more
+      in case after of
+        close : tail | is-punct-t (lt-token close) "}" -> POk (finish-slots sp head acc (Some name)) tail
+        _ -> PBad
+    t : rest -> case lt-token t of
+      TVar key ->
+        let value = case rest of
+              eq : more | is-punct-t (lt-token eq) "=" -> parse-type-f more src (fuel - 1)
+              _ -> POk (TNoKind (sp-of t)) rest
+        in case value of
+          POk ty (sep : tail) ->
+            let next = (sp-of t, key, ty) : acc in
+            if is-punct-t (lt-token sep) "," then slot-args sp head tail src next (fuel - 1)
+            else if is-punct-t (lt-token sep) "}" then POk (finish-slots sp head next None) tail
+            else PBad
+          _ -> PBad
+      _ -> PBad
+    [] -> PBad
+
+finish-slots: Span -> String -> List (Span, String, TypeExpr) -> Option String -> TypeExpr
+finish-slots sp head entries rest =
+  TNamed sp head (foldl (\acc entry -> case entry of (site, label, ty) -> TBound site label ty acc) (TBoundsEnd sp) entries) rest
+
+parse-type-projections: TypeExpr -> List LToken -> Ps TypeExpr
+parse-type-projections base toks = case toks of
+  dot : field : rest | is-proj-dot-t (lt-token dot) -> case lt-token field of
+    TVar name -> parse-type-projections (TProj (span-join (type-expr-span base) (sp-of field)) base name) rest
+    other -> POk base toks
+  other -> POk base toks
+
+is-builtin-type-dot: List LToken -> Bool
+is-builtin-type-dot toks = case toks of
+  dot : field : rest | is-proj-dot-t (lt-token dot) -> case lt-token field of
+    TCon _ -> True
+    TVar name -> name == "bytesLen" || name == "toNat" || name == "length" || name == "represent-to" || name == "represent-from"
+    other -> False
+  other -> False
+
+starts-proj-dot-con: List LToken -> Bool
+starts-proj-dot-con toks = case toks of
+  dot : next : _ -> (is-proj-dot-t (lt-token dot) || is-punct-t (lt-token dot) ".") && (case lt-token next of TCon _ -> True; _ -> False)
+  _ -> False
+
+starts-qual-slash: List LToken -> Bool
+starts-qual-slash toks = case toks of
+  t : _ -> is-qual-slash-t (lt-token t)
+  [] -> False
+
+starts-brace-refinement: List LToken -> Bool
+starts-brace-refinement toks = case toks of
+  v : c : _ -> case lt-token v of
+    TVar s -> s /= "_" && is-colon-t (lt-token c)
+    _ -> False
+  _ -> False
+
+is-pipe-tok: Token -> Bool
+is-pipe-tok k = is-punct-t k "|" || (case k of TOp op -> op == "|"; _ -> False)
+
+#[decreases(fuel)]
+shape-fields: Nat -> Span -> List LToken -> Bytes -> List (String, TypeExpr) -> Ps TypeExpr
+shape-fields fuel sp toks src acc =
+  if fuel == 0 then PBad else case toks of
+    close : rest | is-punct-t (lt-token close) "}" -> POk (TNamed sp "$shape" (type-bound-spine sp (reverse acc)) None) rest
+    comma : key : sep : rest | is-punct-t (lt-token comma) "," -> case lt-token key of
+      TVar label | is-colon-t (lt-token sep) -> case parse-type-f rest src (fuel - 1) of
+        POk ty tail -> shape-fields (fuel - 1) sp tail src ((label, ty) : acc)
+        PBad -> PBad
+      TPunct ".." -> case (lt-token sep, rest) of
+        (TVar row, close : tail) | is-punct-t (lt-token close) "}" ->
+          POk (TNamed sp "$shape" (type-bound-spine sp (reverse acc)) (Some row)) tail
+        _ -> PBad
+      TPunct "}" -> POk (TNamed sp "$shape" (type-bound-spine sp (reverse acc)) None) (sep : rest)
+      _ -> PBad
+    _ -> PBad
+
+#[decreases(fuel)]
+parse-brace-refinement-f: Span -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-brace-refinement-f sp toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    b : c : rest | is-colon-t (lt-token c) -> case lt-token b of
+      TVar name | name /= "_" ->
+        case parse-type-f rest src (fuel - 1) of
+          POk carrier rest2 -> case rest2 of
+            bar : rest3 | is-pipe-tok (lt-token bar) ->
+              case parse-type-f rest3 src (fuel - 1) of
+                POk pred rest4 -> case rest4 of
+                  close : tail | is-punct-t (lt-token close) "}" ->
+                    POk (TRefined (span-join sp (sp-of close)) (TIndexLambda (sp-of b) name pred) carrier) tail
+                  _ -> PBad
+                PBad -> PBad
+            _ -> shape-fields (fuel - 1) sp rest2 src [(name, carrier)]
+          PBad -> PBad
+      _ -> PBad
+    _ -> PBad
+
+#[decreases(fuel)]
+parse-type-atom-base-f: List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-type-atom-base-f toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TVar s ->
+        if s == "refined" then parse-refined-type-f (sp-of t) rest src (fuel - 1)
+        else if (s == "b" && is-builtin-type-dot rest) || starts-qual-slash rest || starts-proj-dot-con rest then
+          type-name-atom-acc (sp-of t) rest s
+        else POk (TName (sp-of t) s) rest
+      TCon s -> type-name-atom-acc (sp-of t) rest s
+      TTickName name -> POk (TUnmodeled (sp-of t) "type-level symbols are deferred") rest
+      TTickType name -> POk (TUnmodeled (sp-of t) "a type name quote belongs in a staging or macro name position; type-level symbols are deferred") rest
+      TInt s -> POk (TIndex (sp-of t) s) rest
+      TStr b -> POk (TStrLit (sp-of t) (bytes-to-string b)) rest
+      TOp op ->
+        if op == "-" then
+          case parse-type-atom-f rest src (fuel - 1) of
+            POk x rest2 -> POk (TNegate (span-join (sp-of t) (type-expr-span x)) x) rest2
+            PBad -> PBad
+        else PBad
+      TWord w ->
+        if w == "refined" then parse-refined-type-f (sp-of t) rest src (fuel - 1)
+        else PBad
+      TPunct p ->
+        case p of
+        "(" -> parse-paren-type-f (sp-of t) rest src (fuel - 1)
+        "[" -> parse-list-type-f (sp-of t) rest src (fuel - 1)
+        "\\" -> parse-index-lambda-f (sp-of t) rest src [] (fuel - 1)
+        "{" -> if not (lt-virtual t) then parse-brace-refinement-f (sp-of t) rest src (fuel - 1) else PBad
+        _ -> PBad
+      _ -> PBad
+    [] -> PBad
+
+-- Like a value lambda, the body extends to the surrounding delimiter.
+-- The type grammar keeps the binders lexical for later proof checking.
+#[decreases(fuel)]
+parse-index-lambda-f: Span -> List LToken -> Bytes -> List String -> Nat -> Ps TypeExpr
+parse-index-lambda-f sp toks src reversed fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    token : rest -> case lt-token token of
+      TVar name -> if name == "_" then PBad else parse-index-lambda-f sp rest src (name : reversed) (fuel - 1)
+      TPunct arrow -> if arrow /= "->" then PBad else (case reversed of
+        [] -> PBad
+        other -> (case parse-type-f rest src (fuel - 1) of
+          POk body tail -> POk (index-lambda-body sp reversed body) tail
+          PBad -> PBad))
+      other -> PBad
+    [] -> PBad
+index-lambda-body: Span -> List String -> TypeExpr -> TypeExpr
+index-lambda-body sp reversed body = case reversed of
+  [] -> body
+  name : rest -> index-lambda-body sp rest (TIndexLambda (span-join sp (type-expr-span body)) name body)
+
+-- The same structured tree represents index arithmetic and predicates.
+-- The parser records them; a checker must still prove their obligations.
+type-op-precedence: String -> Nat
+type-op-precedence op =
+  if op == "<->" then 1
+  else if op == "==>" then 2
+  else if op == "||" then 3
+  else if op == "&&" then 4
+  else if op == "==" || op == "/=" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "%|" then 5
+  else if op == "+" || op == "-" then 6
+  else if op == "*" || op == "/" || op == "%" then 7
+  else if op == "^" then 8
+  else 0
+
+repeat-type-pow: Span -> TypeExpr -> TypeExpr -> Nat -> TypeExpr
+repeat-type-pow sp base acc rem =
+  if rem == 0 then acc
+  else repeat-type-pow sp base (TInfix sp "*" acc base) (rem - 1)
+
+parse-small-pow-exp: String -> Option Nat
+parse-small-pow-exp s =
+  if s == "0" then Some 0 else if s == "1" then Some 1 else if s == "2" then Some 2
+  else if s == "3" then Some 3 else if s == "4" then Some 4 else if s == "5" then Some 5
+  else if s == "6" then Some 6 else if s == "7" then Some 7 else if s == "8" then Some 8
+  else if s == "9" then Some 9 else if s == "10" then Some 10 else if s == "11" then Some 11
+  else if s == "12" then Some 12 else if s == "13" then Some 13 else if s == "14" then Some 14
+  else if s == "15" then Some 15 else if s == "16" then Some 16 else None
+
+build-type-infix: Span -> String -> TypeExpr -> TypeExpr -> TypeExpr
+build-type-infix sp op lhs rhs =
+  if op == "^" then case rhs of
+    TIndex _ exp-str -> case parse-small-pow-exp exp-str of
+      Some k -> if k == 0 then TIndex sp "1" else repeat-type-pow sp lhs lhs (k - 1)
+      None -> TInfix sp op lhs rhs
+    other -> TInfix sp op lhs rhs
+  else if op == "%|" then
+    TExists sp "_k" (TName sp "Int") (TInfix sp "==" rhs (TInfix sp "*" lhs (TName sp "_k")))
+  else TInfix sp op lhs rhs
+
+parse-type-infix: List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-type-infix toks src minimum = parse-type-infix-f toks src minimum (type-fuel toks src)
+
+#[decreases(fuel)]
+parse-type-infix-f: List LToken -> Bytes -> Nat -> Nat -> Ps TypeExpr
+parse-type-infix-f toks src minimum fuel =
+  if fuel == 0 then PBad
+  else case parse-type-app-f toks src (fuel - 1) of
+    POk lhs rest -> type-infix-rest-f lhs rest src minimum (fuel - 1)
+    PBad -> PBad
+
+starts-prop-quant: List LToken -> Bool
+starts-prop-quant toks = case toks of
+  t : rest -> case lt-token t of
+    TWord "forall" -> True
+    TVar "exists" -> (case rest of lp : _ -> is-punct-t (lt-token lp) "("; [] -> False)
+    other -> False
+  [] -> False
+
+#[decreases(fuel)]
+type-infix-rest-f: TypeExpr -> List LToken -> Bytes -> Nat -> Nat -> Ps TypeExpr
+type-infix-rest-f lhs toks src minimum fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case op-name-of (lt-token t) of
+      Some op ->
+        let prec = type-op-precedence op in
+        if prec > 0 && prec >= minimum then
+          let is-prop-op = op == "&&" || op == "||" || op == "==>" || op == "<->" in
+          if is-prop-op && starts-prop-quant rest then
+            case parse-type-f rest src (fuel - 1) of
+              POk rhs rest2 -> POk (build-type-infix (span-join (type-expr-span lhs) (type-expr-span rhs)) op lhs rhs) rest2
+              PBad -> PBad
+          else
+            let rhs-min = if is-prop-op || op == "^" then prec else prec + 1 in
+            case parse-type-infix-f rest src rhs-min (fuel - 1) of
+              POk rhs rest2 -> type-infix-rest-f (build-type-infix (span-join (type-expr-span lhs) (type-expr-span rhs)) op lhs rhs) rest2 src minimum (fuel - 1)
+              PBad -> PBad
+        else POk lhs toks
+      None -> POk lhs toks
+    [] -> POk lhs []
+
+#[decreases(fuel)]
+parse-refined-type-f: Span -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-refined-type-f sp toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest ->
+      if is-punct-t (lt-token t) "(" then
+        case parse-type-infix-f rest src 0 (fuel - 1) of
+          POk predicate rest2 -> case rest2 of
+            close : rest3 ->
+              if is-punct-t (lt-token close) ")" then
+                case parse-type-app-f rest3 src (fuel - 1) of
+                  POk carrier rest4 -> POk (TRefined (span-join sp (type-expr-span carrier)) predicate carrier) rest4
+                  PBad -> PBad
+              else PBad
+            [] -> PBad
+          PBad -> PBad
+      else case parse-type-atom-f toks src (fuel - 1) of
+        POk predicate rest2 -> case parse-type-app-f rest2 src (fuel - 1) of
+          POk carrier rest3 -> POk (TRefined (span-join sp (type-expr-span carrier)) predicate carrier) rest3
+          PBad -> PBad
+        PBad -> PBad
+    [] -> PBad
+
+type-name-atom: Span -> List LToken -> List String -> Ps TypeExpr
+type-name-atom sp toks acc = type-name-atom-acc sp toks (join-dots acc)
+
+type-name-atom-acc: Span -> List LToken -> String -> Ps TypeExpr
+type-name-atom-acc sp toks acc = case toks of
+  t : t2 : rest2 ->
+    if is-qual-slash-t (lt-token t) then case lt-token t2 of
+      TVar s2 -> type-name-atom-acc sp rest2 (acc <> "/" <> s2)
+      TCon s2 -> type-name-atom-acc sp rest2 (acc <> "/" <> s2)
+      TWord s2 -> type-name-atom-acc sp rest2 (acc <> "/" <> s2)
+      _ -> POk (TName sp acc) toks
+    else if is-proj-dot-t (lt-token t) || is-punct-t (lt-token t) "." then case lt-token t2 of
+      TVar s2 -> type-name-atom-acc sp rest2 (acc <> "." <> s2)
+      TCon s2 -> type-name-atom-acc sp rest2 (acc <> "." <> s2)
+      TWord s2 -> type-name-atom-acc sp rest2 (acc <> "." <> s2)
+      _ -> POk (TName sp acc) toks
+    else POk (TName sp acc) toks
+  _ -> POk (TName sp acc) toks
+
+#[decreases(fuel)]
+parse-paren-type-f: Span -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-paren-type-f sp toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TPunct p ->
+        if p == ")" then POk (TName (span-join sp (sp-of t)) "()") rest
+        else if p == "->" then (case rest of
+          close : tail -> if is-punct-t (lt-token close) ")" then POk (TName (span-join sp (sp-of close)) "(->)") tail else PBad
+          [] -> PBad)
+        else paren-type-head-f sp toks src (fuel - 1)
+      _ -> paren-type-head-f sp toks src (fuel - 1)
+    [] -> PBad
+
+#[decreases(fuel)]
+paren-type-head-f: Span -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+paren-type-head-f sp toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest -> case lt-token t of
+      TVar name -> case rest of
+        d : rest2 ->
+          if is-colon-t (lt-token d) then
+            case parse-type-f rest2 src (fuel - 1) of
+              POk ty rest3 -> case rest3 of
+                e : rest4 ->
+                  if is-punct-t (lt-token e) ")" then POk (TBound (span-join sp (sp-of e)) name ty (TBoundsEnd (sp-of e))) rest4
+                  else PBad
+                [] -> PBad
+              PBad -> PBad
+          else paren-type-items-f sp toks src [] (fuel - 1)
+        [] -> paren-type-items-f sp toks src [] (fuel - 1)
+      _ -> paren-type-items-f sp toks src [] (fuel - 1)
+    [] -> PBad
+
+#[decreases(fuel)]
+paren-type-items-f: Span -> List LToken -> Bytes -> List TypeExpr -> Nat -> Ps TypeExpr
+paren-type-items-f sp toks src acc fuel =
+  if fuel == 0 then PBad
+  else case parse-type-f toks src (fuel - 1) of
+    POk ty rest -> case rest of
+      t2 : rest2 -> case lt-token t2 of
+        TPunct q ->
+          if q == "," then paren-type-items-f sp rest2 src (ty : acc) (fuel - 1)
+          else if q == ")" then
+            case acc of
+              [] -> POk ty rest2
+              _ -> POk (TTuple sp (type-arg-spine sp (reverse (ty : acc)))) rest2
+          else PBad
+        _ -> PBad
+      [] -> PBad
+    PBad -> PBad
+
+#[decreases(fuel)]
+parse-list-type-f: Span -> List LToken -> Bytes -> Nat -> Ps TypeExpr
+parse-list-type-f sp toks src fuel =
+  if fuel == 0 then PBad
+  else case toks of
+    t : rest ->
+      if is-punct-t (lt-token t) "]" then POk (TList (span-join sp (sp-of t)) (TArgsEnd sp)) rest
+      else list-type-items-f sp toks src [] (fuel - 1)
+    [] -> PBad
+
+#[decreases(fuel)]
+list-type-items-f: Span -> List LToken -> Bytes -> List TypeExpr -> Nat -> Ps TypeExpr
+list-type-items-f sp toks src acc fuel =
+  if fuel == 0 then PBad
+  else case parse-type-f toks src (fuel - 1) of
+    POk ty rest -> case rest of
+      t2 : rest2 ->
+        if is-punct-t (lt-token t2) "," then list-type-items-f sp rest2 src (ty : acc) (fuel - 1)
+        else if is-punct-t (lt-token t2) "]" then POk (TList (span-join sp (sp-of t2)) (type-arg-spine sp (reverse (ty : acc)))) rest2
+        else PBad
+      [] -> PBad
+    PBad -> PBad
+
+-- ------------------------------------------------------------------
+-- Deriving clauses (`deriving (...)` and `#[derive(...)]`) and AST
+-- desugaring (1:1 parity with `seed/src/derive.rs`).
+-- ------------------------------------------------------------------
+
+is-deriving-arg-start: List LToken -> Bool
+is-deriving-arg-start toks = case toks of
+  t : _ -> case lt-token t of
+    TPunct p -> p == "("
+    TCon _ -> True
+    _ -> False
+  [] -> False

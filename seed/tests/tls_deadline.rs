@@ -55,47 +55,7 @@ fn stalled_partial_tls_handshake_retains_the_absolute_deadline() {
     // Both branches must use bounded Net operations, including cleanup's
     // cancellation-ignoring branch. The peer sends only two header bytes.
     for honor_cancel in ["True", "False"] {
-        let source = r#"
-module Main where
-  import Crypto.Tls
-  import Data.Bool
-  import Data.Bytes
-  import Data.Nat
-  import Data.Result
-  import Data.String
-  import Effect.Clock
-  import Effect.Net
-  import Effect.Tls
-
-  deadline :: forall r. using (io :: Io r) => Nat ->{IO r} I64
-  deadline duration = case checked-nat-to-i64 (clock-monotonic-ns () + duration) of
-    None -> 9223372036854775807
-    Some n -> n
-
-  exercise :: forall r. using (io :: Io r) => Socket ->{IO r, Cancel r} Int
-  exercise sock =
-    let cfg = tls-config-with-curves [CurveX25519] (tls-config-with-server-name "broker.test" tls-config-default) in
-    case tls-client-until sock cfg (deadline 1000000000) __HONOR__ of
-      Err (TlsIoNet NetTimedOut) -> case net-write-deadline sock (string-to-bytes "T") (deadline 1000000000) of
-        Ok 1 -> 0
-        _ -> 1
-      Ok conn -> case tls-abort conn of
-        Ok _ -> 2
-        Err _ -> 2
-      Err _ -> 3
-
-  main :: Unit ->{IO r, Cancel r} Int
-  main u = with (io = newIO ()) in
-    case net-connect-until "127.0.0.1" __PORT__ (deadline 5000000000) of
-      Err _ -> 4
-      Ok sock ->
-        let result = exercise sock in
-        case net-close sock of
-          Ok _ -> result
-          Err _ -> case result of
-            0 -> 5
-            n -> n
-"#.replace("__HONOR__", honor_cancel);
+        let source = common::cinch_corpus::source("tls_deadline", "stalled_partial_tls_handshake_retains_the_absolute_deadline").replace("__HONOR__", honor_cancel);
         let (code, output) = with_peer(&source, 1, |mut streams, released| {
             let stream = &mut streams[0];
             receive_client_hello(stream)?;
@@ -114,74 +74,7 @@ module Main where
 
 #[test]
 fn partial_tls_handshake_cancellation_returns_then_permits_finite_cleanup() {
-    let source = r#"
-module Main where
-  import Crypto.Tls
-  import Data.Bool
-  import Data.Bytes
-  import Data.Nat
-  import Data.Result
-  import Data.String
-  import Effect.Clock
-  import Effect.Net
-  import Effect.Tls
-
-  deadline :: forall r. using (io :: Io r) => Unit ->{IO r} I64
-  deadline u = case checked-nat-to-i64 (clock-monotonic-ns () + 5000000000) of
-    None -> 9223372036854775807
-    Some n -> n
-
-  reader :: forall r. using (io :: Io r) => Socket ->{IO r, Cancel r} Result LoadError Nat
-  reader sock =
-    let cfg = tls-config-with-curves [CurveX25519] (tls-config-with-server-name "broker.test" tls-config-default) in
-    case tls-client-until sock cfg 9223372036854775807 True of
-      Err (TlsIoNet NetCancelled) ->
-        let sent = net-write-deadline sock (string-to-bytes "C") (deadline ()) in
-        let closed = net-close sock in
-        case (sent, closed) of
-          (Ok 1, Ok _) -> case ioWrite (string-to-bytes "C") of
-            _ -> Ok 0
-          (Err _, _) -> Err (LoadError 2)
-          (_, Err _) -> Err (LoadError 5)
-          _ -> Err (LoadError 2)
-      Ok conn -> case tls-abort conn of
-        Ok _ -> Err (LoadError 3)
-        Err _ -> Err (LoadError 3)
-      Err error ->
-        let _ = ioWrite (string-to-bytes (tls-io-error-message error)) in
-        case net-close sock of
-          Ok _ -> Err (LoadError 4)
-          Err _ -> Err (LoadError 4)
-
-  fail-after-partial :: forall r. using (io :: Io r) => Socket ->{IO r, Cancel r} Result LoadError Nat
-  fail-after-partial control =
-    let received = net-read-until control 1 (deadline ()) in
-    let closed = net-close control in
-    case (received, closed) of
-      (Err _, _) -> Err (LoadError 9)
-      (Ok _, Err _) -> Err (LoadError 13)
-      (Ok bytes, Ok _) -> case string-from-bytes bytes of
-        Some "R" -> Err (LoadError 7)
-        _ -> Err (LoadError 8)
-  work :: forall r. using (io :: Io r) => Socket -> Socket ->{Async r, IO r, Cancel r, Diverge} Result LoadError (Nat, Nat)
-  work sock control = withScope $ \scope -> do
-    worker <- spawn scope (\() -> reader sock)
-    failure <- spawn scope (\() -> fail-after-partial control)
-    joinAllOrCancel scope failure worker
-
-  main :: Unit ->{Async r, IO r, Cancel r, Diverge} Int
-  main u = with (io = newIO ()) in
-    case net-connect-until "127.0.0.1" __PORT__ (deadline ()) of
-      Err _ -> 10
-      Ok sock -> case net-connect-until "127.0.0.1" __PORT__ (deadline ()) of
-        Err _ -> case net-close sock of
-          Ok _ -> 11
-          Err _ -> 11
-        Ok control -> case work sock control of
-          Err (LoadError code) ->
-            if code == 7 then 0 else 12
-          _ -> 12
-"#;
+    let source = common::cinch_corpus::source("tls_deadline", "partial_tls_handshake_cancellation_returns_then_permits_finite_cleanup");
     let (code, output) = with_peer(source, 2, |mut streams, _| {
         let mut control = streams.pop().unwrap();
         let mut data = streams.pop().unwrap();

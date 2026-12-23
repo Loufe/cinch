@@ -61,12 +61,28 @@ impl Suite {
         run(&mut command, self.temp.path(), Duration::from_secs(180))
     }
     pub fn raw(&self, flags: &[&str]) -> Run { let mut cmd = Command::new(&self.compiler); cmd.arg("--interfaces").arg(&self.interfaces).arg("--objects").arg(&self.objects).args(flags); run(&mut cmd, self.temp.path(), Duration::from_secs(180)) }
-    pub fn effect_test(&self) -> String { fs::read_to_string(self.root.join("seed/prelude/Effect/Test.cinch")).or_else(|_| fs::read_to_string(self.root.join("compiler/prelude/Effect/Test.cinch"))).unwrap() }
-    pub fn effect_benchmark(&self) -> String { fs::read_to_string(cinch_bootstrap::bootstrap::seed_source_root(&self.root).join("prelude/Effect/Benchmark.cinch")).unwrap() }
+    pub fn fixture(&self, suite: &str, case: &str) -> String {
+        let path = self.root.join("seed/tests/cinch").join(suite).join(format!("{case}.cinch"));
+        fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+    }
+    #[allow(dead_code)]
+    pub fn with_test_library(&self, source: &str) -> String {
+        // The compiler's base interface set does not include effect/test.
+        let library = fs::read_to_string(self.root.join("packages/stdlib/effect/test.cinch")).unwrap();
+        let mut bundle = String::from("module effect/test\n");
+        for line in library.lines() {
+            bundle.push_str("  ");
+            bundle.push_str(line);
+            bundle.push('\n');
+        }
+        bundle.push_str(source);
+        bundle
+    }
     pub fn report(&self, name: &str) -> Json { json::parse(&fs::read_to_string(self.path(name)).unwrap()).unwrap() }
     pub fn diagnostics(&self, prefix: &str, output: &Run) -> String { fs::read_to_string(self.path(&format!("{prefix}.ll.diagnostics"))).unwrap_or_else(|_| format!("{}{}", output.stdout, output.stderr)) }
 }
 pub fn clang() -> String { env::var("CINCH_CLANG").unwrap_or_else(|_| sys::which("clang-19").or_else(|| sys::which("clang")).expect("clang required").to_string_lossy().into_owned()) }
 pub fn rows<'a>(json: &'a Json, key: &str) -> &'a [Json] { json.get(key).unwrap().as_array().unwrap() }
+#[allow(dead_code)]
 pub fn number(value: &Json) -> f64 { match value { Json::Int(n) => *n as f64, Json::Float(n) => *n, _ => panic!("not numeric: {value:?}") } }
 pub fn field<'a>(json: &'a Json, name: &str) -> &'a Json { json.get(name).unwrap() }

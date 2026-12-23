@@ -1,0 +1,35 @@
+
+import data/bool
+import data/machine
+import engine/types
+import engine/mem/dma-pool (Slice)
+import net/http/priority
+import net/http/v2/frame
+import net/http/v2/stream
+import net/http/v2/conn (Conn, feed, send-response, flush-data, frame-data-slice)
+
+#[no-alloc]
+audit-h2-hot-path: Conn -> Table -> Slice -> I64 -> I64 -> [MVar] U32
+audit-h2-hot-path conn tbl sl rx-buf tx-buf = do
+  _ <- preface-write-dma tx-buf 0 64
+  _ <- preface-match-dma rx-buf 0 24
+  hdr <- frame-read-header-dma rx-buf 0
+  let _vh = frame-validate-header hdr default-max-frame-size
+  _ <- frame-write-header-dma tx-buf 0 64 hdr
+  _ <- frame-write-headroom sl frame-data flag-end-stream 1 0
+  _ <- frame-strip-padding-dma rx-buf 9 16 flag-padded
+  slot <- stream-open tbl 1 65535 65535
+  _ <- stream-lookup tbl 1
+  _ <- stream-add-send-window tbl slot 1024
+  _ <- stream-consume-send-window tbl slot 16
+  _ <- stream-consume-recv-window tbl slot 16
+  _ <- stream-adjust-all-send-windows tbl (-100)
+  _ <- stream-close tbl 1
+  fr <- feed conn rx-buf 0 64 tx-buf 0 256
+  wr <- send-response conn 1 200 rx-buf 0 tx-buf 0 256
+  fl <- flush-data conn 1024 tx-buf 0 256
+  _ <- frame-data-slice conn 1 sl 0 1
+  wrapping-add-u32 fr.fr-consumed (wrapping-add-u32 wr.tx-pos fl.bytes-sent)
+
+main: Int
+main = 0

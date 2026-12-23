@@ -1,0 +1,57 @@
+
+import effect/concurrent/mvar as mvar
+import data/nat
+import data/result
+import data/string hiding (from-int, from-i64)
+import effect/clock
+import effect/concurrent/mvar (MVar, new-empty, put)
+import effect/net (Cancelled, Socket, close, connect-until, read-until, write-until, write-deadline)
+
+deadline: forall r. [IO r] I64
+deadline = case checked-add-u64 (monotonic-ns ()) 5000000000 of
+  None -> 9223372036854775807
+  Some total -> case checked-u64-to-i64 total of
+    None -> 9223372036854775807
+    Some n -> n
+
+#[diverges]
+worker: forall r. Socket -> MVar Unit -> [IO r, MVar, Cancel r] Result LoadError Nat
+worker s ready = case put ready () of
+  _ -> case read-until s 1 9223372036854775807 of
+    Err Cancelled -> case write-deadline s (to-bytes "C") (deadline) of
+      Ok 1 -> case close s of
+        _ -> case ioWrite (to-bytes "C") of
+          _ -> Ok 0
+      _ -> case close s of
+        _ -> Err (LoadError 2)
+    _ -> case close s of
+      _ -> Err (LoadError 3)
+
+#[diverges]
+work: forall r. Socket -> [Async r, IO r, MVar, Cancel r] Result LoadError (Nat, Nat)
+work s = let ready = new-empty () in withScope $ \scope -> do
+  failure <- spawn scope (\() -> case mvar/take ready of
+    _ -> Err (LoadError 7))
+  reader <- spawn scope (\() -> worker s ready)
+  joinAllOrCancel scope failure reader
+
+handshake: forall r. Socket -> I64 -> [IO r, Cancel r] Int
+handshake s limit = case write-until s (to-bytes "S") limit of
+  Ok 1 -> case read-until s 1 limit of
+    Ok b -> case from-bytes b of
+      Some "R" -> 0
+      _ -> 1
+    _ -> 2
+  _ -> 3
+
+#[diverges]
+main: [Async r, IO r, MVar, Cancel r] Int
+main = let limit = deadline in
+  case connect-until "127.0.0.1" __PORT__ limit of
+    Err e -> 4
+    Ok s -> case handshake s limit of
+      0 -> case work s of
+        Err (LoadError 7) -> 0
+        _ -> 5
+      _ -> case close s of
+        _ -> 6

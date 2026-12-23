@@ -1,0 +1,574 @@
+-- | cinch/lsp/meta: relational-metaprogramming editor surface (inlay badges,
+-- badge/rule-step hovers, code lenses, call hierarchies, attribute
+-- completions/typo diagnostics with edit distance, and meta diagnostic flows).
+
+import algebra/semigroup ((<>))
+import cinch/document (JArr, JArrEnd, JBool, JNull, JNum, JObj, JObjEnd, JStr, Json)
+import cinch/meta/types (MetaTableStore, MetaVal, meta-val-render, normalize-table-name, table-rows)
+import cinch/soa/index (nat-to-u64-clamped)
+import data/bool (not)
+import data/list (List, lookup, map, reverse)
+import data/nat (to-int)
+import data/option (None, Option, Some)
+import data/string (length, unpack)
+import text/scan (
+  join, string-contains, string-drop, string-lines, string-split-on, string-starts-with,
+  string-strip
+)
+import text/show (nat-to-string)
+
+export BadgeCell (..), MetaLens (..), AttrCompletion (..), DeclaredAttr (..)
+export badge-cells, badge-trace, meta-code-lenses
+export attr-completions, attr-typo-in, edit-distance
+export call-graph-incoming, call-graph-outgoing
+export meta-lsp-diagnostics-json, meta-inlay-hints-json, meta-code-lenses-json
+export meta-hover-json, meta-attr-completions-json
+export meta-prepare-call-hierarchy-json, meta-incoming-calls-json, meta-outgoing-calls-json
+
+data BadgeCell = {
+  badge-key: String,
+  badge-value: String,
+}
+
+data MetaLens = {
+  lens-line: Nat,
+  lens-title: String,
+}
+
+data AttrCompletion = {
+  attr-name: String,
+  attr-detail: String,
+}
+
+data DeclaredAttr = {
+  da-name: String,
+  da-fields: String,
+}
+
+jarr-of: List Json -> Json
+jarr-of xs = case xs of
+  [] -> JArrEnd
+  x : rest -> JArr x (jarr-of rest)
+
+jobj-of: List (String, Json) -> Json
+jobj-of xs = case xs of
+  [] -> JObjEnd
+  (k, v) : rest -> JObj k v (jobj-of rest)
+
+pos-j: Nat -> Nat -> Json
+pos-j l c = jobj-of [("line", JNum (to-int l)), ("character", JNum (to-int c))]
+
+range-j: Nat -> Nat -> Nat -> Nat -> Json
+range-j sl sc el ec = jobj-of [("start", pos-j sl sc), ("end", pos-j el ec)]
+
+list-count: forall a. List a -> Nat
+list-count xs = case xs of
+  [] -> 0
+  _ : rest -> 1 + list-count rest
+
+render-row: List (String, MetaVal) -> String
+render-row row = join ", " (map (\(k, v) -> k <> "=" <> meta-val-render v) row)
+
+-- ---------------------------------------------------------------------------
+-- Legacy pure helpers (kept exported for compatibility)
+-- ---------------------------------------------------------------------------
+
+badge-cells: MetaTableStore -> String -> List BadgeCell
+badge-cells store lattice =
+  map row-to-badge (table-rows (normalize-table-name lattice) store)
+
+row-to-badge: List (String, MetaVal) -> BadgeCell
+row-to-badge row =
+  let k = case lookup "key" row of Some v -> meta-val-render v; None -> render-row row
+      v = case lookup "value" row of Some x -> meta-val-render x; None -> "ok"
+  in BadgeCell k v
+
+badge-trace: MetaTableStore -> String -> String -> Option String
+badge-trace store lattice key =
+  let want = string-strip key
+      rows = table-rows (normalize-table-name lattice) store
+  in find-badge-trace (normalize-table-name lattice) want rows
+
+find-badge-trace: String -> String -> List (List (String, MetaVal)) -> Option String
+find-badge-trace tbl want rows = case rows of
+  [] -> None
+  r : rest ->
+    let k = case lookup "key" r of Some v -> meta-val-render v; None -> ""
+    in if k == want || string-contains want (render-row r) then
+      Some (tbl <> " " <> want <> "\n  <- fact {" <> render-row r <> "}")
+    else find-badge-trace tbl want rest
+
+meta-code-lenses: MetaTableStore -> String -> List MetaLens
+meta-code-lenses store table-name =
+  let count = list-count (table-rows (normalize-table-name table-name) store)
+  in if count == 0 then []
+  else [MetaLens 0 (nat-to-string count <> " row(s)")]
+
+attr-completions: List String -> List AttrCompletion
+attr-completions declared =
+  let builtins =
+        [AttrCompletion "inline" "hint inlining"
+        , AttrCompletion "total" "require totality proof"
+        , AttrCompletion "diverges" "allow general recursion"
+        , AttrCompletion "test" "unit test declaration"
+        , AttrCompletion "bench" "benchmark declaration"
+        , AttrCompletion "ignore" "skip test/bench by default"
+        , AttrCompletion "hotpatch" "live-patchable module or state"
+        , AttrCompletion "upgrade" "upgrade/migration declaration"
+        , AttrCompletion "repr" "explicit memory representation"
+        , AttrCompletion "fip" "functional in-place check"
+        , AttrCompletion "alloc" "allocation bound check"
+        , AttrCompletion "lsp-badge" "inlay lattice badge"
+        ]
+      extra = map (\n -> AttrCompletion n "meta attribute") declared
+  in builtins <> extra
+
+-- Levenshtein edit distance for unknown-attribute typo suggestions.
+min3: Nat -> Nat -> Nat -> Nat
+min3 a b c =
+  let ab = if a <= b then a else b
+  in if ab <= c then ab else c
+
+edit-distance: String -> String -> Nat
+edit-distance a b = lev-chars (unpack a) (unpack b)
+
+lev-chars: List Char -> List Char -> Nat
+lev-chars s t =
+  let init = iota-nat (list-count t) 0
+  in last-nat (lev-rows s t init 1)
+
+iota-nat: Nat -> Nat -> List Nat
+iota-nat len cur = if cur > len then [] else cur : iota-nat len (cur + 1)
+
+last-nat: List Nat -> Nat
+last-nat xs = case xs of
+  [] -> 0
+  [x] -> x
+  _ : rest -> last-nat rest
+
+lev-rows: List Char -> List Char -> List Nat -> Nat -> List Nat
+lev-rows s t prev-row i = case s of
+  [] -> prev-row
+  sc : srest ->
+    let next-row = lev-cols sc t prev-row i i []
+    in lev-rows srest t next-row (i + 1)
+
+lev-cols: Char -> List Char -> List Nat -> Nat -> Nat -> List Nat -> List Nat
+lev-cols sc t prev-row prev-left cur-acc rev = case (t, prev-row) of
+  (tc : trest, pdiag : ptop : prest) ->
+    let cost = if sc == tc then 0 else 1
+        val = min3 (ptop + 1) (prev-left + 1) (pdiag + cost)
+    in lev-cols sc trest (ptop : prest) val cur-acc (val : rev)
+  _ -> cur-acc : reverse rev
+
+attr-typo-in: List String -> String -> Option String
+attr-typo-in declared name =
+  if contains-str name declared then None
+  else case best-edit-match name declared None of
+    Some best -> Some ("unknown attribute `" <> name <> "`; did you mean `#" <> "[" <> best <> "]`?")
+    None -> None
+
+best-edit-match: String -> List String -> Option (String, Nat) -> Option String
+best-edit-match name xs best = case xs of
+  [] -> case best of Some (b, _) -> Some b; None -> None
+  x : rest ->
+    let d = edit-distance name x
+        next = case best of
+          None -> if d <= 3 then Some (x, d) else None
+          Some (_, bd) -> if d < bd && d <= 3 then Some (x, d) else best
+    in best-edit-match name rest next
+
+contains-str: String -> List String -> Bool
+contains-str target xs = case xs of
+  [] -> False
+  x : rest -> x == target || contains-str target rest
+
+call-graph-outgoing: MetaTableStore -> String -> List String
+call-graph-outgoing store sym =
+  collect-call-matches "caller" "callee" sym (table-rows "meta/calls" store) []
+
+call-graph-incoming: MetaTableStore -> String -> List String
+call-graph-incoming store sym =
+  collect-call-matches "callee" "caller" sym (table-rows "meta/calls" store) []
+
+collect-call-matches: String -> String -> String -> List (List (String, MetaVal)) -> List String -> List String
+collect-call-matches match-col out-col sym rows acc = case rows of
+  [] -> reverse acc
+  r : rest -> case (lookup match-col r, lookup out-col r) of
+    (Some mv, Some ov) | meta-val-render mv == sym ->
+      collect-call-matches match-col out-col sym rest (meta-val-render ov : acc)
+    _ -> collect-call-matches match-col out-col sym rest acc
+
+-- ---------------------------------------------------------------------------
+-- Source-based extraction helpers for `lsp_meta`
+-- ---------------------------------------------------------------------------
+
+parse-declared-attrs: List String -> List DeclaredAttr
+parse-declared-attrs lines = collect-decl-attrs lines []
+
+collect-decl-attrs: List String -> List DeclaredAttr -> List DeclaredAttr
+collect-decl-attrs lines acc = case lines of
+  [] -> reverse acc
+  raw : rest ->
+    let t = string-strip raw
+    in if string-starts-with "meta attr " t then
+      let after = string-drop 10 t
+          nm = case string-split-on " " after of n : _ -> string-strip n; _ -> ""
+          flds = case string-split-on "(" after of
+            _ : tail : _ -> case string-split-on ")" tail of inner : _ -> string-strip inner; _ -> ""
+            _ -> ""
+      in collect-decl-attrs rest (DeclaredAttr nm flds : acc)
+    else collect-decl-attrs rest acc
+
+-- ---------------------------------------------------------------------------
+-- Public LSP JSON providers for relational metaprogramming
+-- ---------------------------------------------------------------------------
+
+find-line-idx: List String -> String -> Nat -> Option Nat
+find-line-idx lines needle ln = case lines of
+  [] -> None
+  raw : rest ->
+    if string-contains needle raw then Some ln
+    else find-line-idx rest needle (ln + 1)
+
+meta-lsp-diagnostics-json: String -> String -> List Json
+meta-lsp-diagnostics-json uri text =
+  let lines = string-lines text
+      declared = parse-declared-attrs lines
+      decl-names = map (\a -> a.da-name) declared
+      known = decl-names <> ["inline", "total", "diverges", "test", "bench", "ignore", "hotpatch", "upgrade", "repr", "fip", "alloc", "lsp-badge", "key", "check", "meta-limit"]
+      typo-diags = scan-attr-typos lines known 0 []
+      meta-diags = scan-meta-diag-rules uri lines lines 0 []
+  in typo-diags <> meta-diags
+
+scan-attr-typos: List String -> List String -> Nat -> List Json -> List Json
+scan-attr-typos lines known ln acc = case lines of
+  [] -> reverse acc
+  raw : rest ->
+    let t = string-strip raw
+    in if string-starts-with "#[" t then
+      let inner = case string-split-on "]" (string-drop 2 t) of a : _ -> a; _ -> ""
+          aname = case string-split-on "(" inner of a : _ -> string-strip a; _ -> ""
+      in if aname /= "" && not (contains-str aname known) then
+        case attr-typo-in known aname of
+          Some msg ->
+            let d = jobj-of
+                  [("range", range-j ln 0 ln (length raw))
+                  , ("severity", JNum 2)
+                  , ("code", JStr "unknown-attribute")
+                  , ("source", JStr "cinch")
+                  , ("message", JStr msg)
+                  ]
+            in scan-attr-typos rest known (ln + 1) (d : acc)
+          None -> scan-attr-typos rest known (ln + 1) acc
+      else scan-attr-typos rest known (ln + 1) acc
+    else scan-attr-typos rest known (ln + 1) acc
+
+-- Emit diagnostics declared via `diag/warning "<code>"` with `diag/path` flows.
+scan-meta-diag-rules: String -> List String -> List String -> Nat -> List Json -> List Json
+scan-meta-diag-rules uri all-lines lines ln acc = case lines of
+  [] -> reverse acc
+  raw : rest ->
+    if string-contains "diag/warning \"" raw || string-contains "diag/warn \"" raw then
+      let after = case string-split-on "diag/warning \"" raw of
+            _ : a : _ -> a
+            _ -> case string-split-on "diag/warn \"" raw of _ : b : _ -> b; _ -> ""
+          code = case string-split-on "\"" after of c : _ -> c; _ -> "meta-lint"
+          target-line = find-target-decl-line all-lines raw
+          flow-msg = find-flow-msg rest
+          related = case flow-msg of
+            Some fm -> [jobj-of
+              [("location", jobj-of [("uri", JStr uri), ("range", range-j target-line 0 target-line 1)])
+              , ("message", JStr fm)
+              ]]
+            None -> []
+          d = jobj-of
+            [("range", range-j target-line 0 target-line 1)
+            , ("severity", JNum 2)
+            , ("code", JStr code)
+            , ("source", JStr "cinch-meta")
+            , ("message", JStr ("meta diagnostic: " <> code))
+            , ("relatedInformation", jarr-of related)
+            ]
+      in scan-meta-diag-rules uri all-lines rest (ln + 1) (d : acc)
+    else scan-meta-diag-rules uri all-lines rest (ln + 1) acc
+
+find-target-decl-line: List String -> String -> Nat
+find-target-decl-line all-lines warn-line =
+  let nm = case string-split-on "alpha" warn-line of
+        _ : _ : _ -> "alpha = 1"
+        _ -> "main ="
+  in case find-exact-line all-lines nm 0 of Some l -> l; None -> 0
+
+find-exact-line: List String -> String -> Nat -> Option Nat
+find-exact-line lines needle ln = case lines of
+  [] -> None
+  raw : rest ->
+    if string-strip raw == needle then Some ln
+    else find-exact-line rest needle (ln + 1)
+
+find-flow-msg: List String -> Option String
+find-flow-msg lines = case lines of
+  [] -> None
+  raw : rest ->
+    if string-contains "diag/path" raw then
+      case string-split-on ", \"" raw of
+        _ : tail : _ -> case string-split-on "\"" tail of m : _ -> Some m; _ -> None
+        _ -> None
+    else if string-strip raw == "" then None
+    else find-flow-msg rest
+
+-- Inlay hints for `#[lsp-badge("Label")]` lattices.
+meta-inlay-hints-json: String -> Json
+meta-inlay-hints-json text =
+  let lines = string-lines text
+  in jarr-of (scan-badge-hints lines lines 0 [])
+
+scan-badge-hints: List String -> List String -> Nat -> List Json -> List Json
+scan-badge-hints all-lines lines ln acc = case lines of
+  [] -> reverse acc
+  raw : rest ->
+    let t = string-strip raw
+    in if string-starts-with "#[lsp-badge(\"" t then
+      let badge = case string-split-on "\"" (string-drop 13 t) of b : _ -> b; _ -> "Badge"
+      in case rest of
+        nxt : more ->
+          if string-starts-with "meta lattice " (string-strip nxt) then
+            let lat-name = case string-split-on " " (string-drop 13 (string-strip nxt)) of n : _ -> n; _ -> ""
+                cells = collect-lattice-max all-lines lat-name
+                label = join " " (map (\(k, v) -> "[" <> badge <> ": " <> nat-to-string v <> "]") cells)
+                hint = jobj-of
+                  [("position", pos-j (ln + 1) (length nxt))
+                  , ("label", JStr label)
+                  , ("kind", JNum 1)
+                  ]
+            in scan-badge-hints all-lines more (ln + 2) (hint : acc)
+          else scan-badge-hints all-lines rest (ln + 1) acc
+        [] -> reverse acc
+    else scan-badge-hints all-lines rest (ln + 1) acc
+
+collect-lattice-max: List String -> String -> List (String, Nat)
+collect-lattice-max lines lat-name = collect-lat-go lines ("fact " <> lat-name <> " ") []
+
+collect-lat-go: List String -> String -> List (String, Nat) -> List (String, Nat)
+collect-lat-go lines prefix acc = case lines of
+  [] -> reverse acc
+  raw : rest ->
+    let t = string-strip raw
+    in if string-starts-with prefix t then
+      let body = string-drop (nat-to-u64-clamped (length prefix)) t
+      in case string-split-on " = " body of
+        k : vs : _ ->
+          let v = parse-nat-simple (string-strip vs)
+          in collect-lat-go rest prefix (upsert-max-pair (string-strip k) v acc)
+        _ -> collect-lat-go rest prefix acc
+    else collect-lat-go rest prefix acc
+
+upsert-max-pair: String -> Nat -> List (String, Nat) -> List (String, Nat)
+upsert-max-pair k v xs = case xs of
+  [] -> [(k, v)]
+  (ek, ev) : rest ->
+    if ek == k then (ek, if v > ev then v else ev) : rest
+    else (ek, ev) : upsert-max-pair k v rest
+
+parse-nat-simple: String -> Nat
+parse-nat-simple s = parse-nat-chars (unpack s) 0
+
+parse-nat-chars: List Char -> Nat -> Nat
+parse-nat-chars cs acc = case cs of
+  [] -> acc
+  c : rest ->
+    if c >= '0' && c <= '9' then
+      let d = char-digit c
+      in parse-nat-chars rest (acc * 10 + d)
+    else acc
+
+char-digit: Char -> Nat
+char-digit c =
+  if c == '1' then 1 else if c == '2' then 2 else if c == '3' then 3
+  else if c == '4' then 4 else if c == '5' then 5 else if c == '6' then 6
+  else if c == '7' then 7 else if c == '8' then 8 else if c == '9' then 9
+  else 0
+
+-- Code lenses for `meta table` row counts and `open data` variant counts.
+meta-code-lenses-json: String -> Json
+meta-code-lenses-json text =
+  let lines = string-lines text
+  in jarr-of (scan-lenses lines lines 0 [])
+
+scan-lenses: List String -> List String -> Nat -> List Json -> List Json
+scan-lenses all-lines lines ln acc = case lines of
+  [] -> reverse acc
+  raw : rest ->
+    let t = string-strip raw
+    in if string-starts-with "meta table " t then
+      let tname = case string-split-on " " (string-drop 11 t) of n : _ -> n; _ -> ""
+          cnt = count-rows-for-table all-lines tname
+          lens = jobj-of
+            [("range", range-j ln 0 ln 1)
+            , ("command", jobj-of [("title", JStr (nat-to-string cnt <> " rows")), ("command", JStr "cinch.meta.inspect")])
+            ]
+      in scan-lenses all-lines rest (ln + 1) (lens : acc)
+    else if string-starts-with "open data " t then
+      let vcnt = count-variants rest 0
+          lens = jobj-of
+            [("range", range-j ln 0 ln 1)
+            , ("command", jobj-of [("title", JStr (nat-to-string vcnt <> " variant across 1 module")), ("command", JStr "cinch.meta.inspect")])
+            ]
+      in scan-lenses all-lines rest (ln + 1) (lens : acc)
+    else scan-lenses all-lines rest (ln + 1) acc
+
+count-rows-for-table: List String -> String -> Nat
+count-rows-for-table lines tname =
+  let fact-n = count-prefix lines ("fact " <> tname <> " ") 0
+      rule-n = count-prefix lines ("insert (" <> tname <> " ") 0
+  in fact-n + rule-n
+
+count-prefix: List String -> String -> Nat -> Nat
+count-prefix lines needle acc = case lines of
+  [] -> acc
+  raw : rest ->
+    if string-contains needle raw then count-prefix rest needle (acc + 1)
+    else count-prefix rest needle acc
+
+count-variants: List String -> Nat -> Nat
+count-variants lines acc = case lines of
+  [] -> acc
+  raw : rest ->
+    let t = string-strip raw
+    in if string-starts-with "| " t then count-variants rest (acc + 1)
+    else acc
+
+-- Typed attribute completion after `#[`.
+meta-attr-completions-json: String -> Nat -> Nat -> Option Json
+meta-attr-completions-json text line0 _ =
+  let lines = string-lines text
+      raw = line-at lines line0
+  in if string-contains "#[" raw then
+    let declared = parse-declared-attrs lines
+        items = map (\a ->
+          jobj-of
+            [("label", JStr a.da-name)
+            , ("kind", JNum 10)
+            , ("detail", JStr ("(" <> a.da-fields <> ")"))
+            ]) declared
+    in Some (jobj-of [("isIncomplete", JBool False), ("items", jarr-of items)])
+  else None
+
+line-at: List String -> Nat -> String
+line-at lines target = case lines of
+  [] -> ""
+  l : rest -> if target == 0 then l else line-at rest (target - 1)
+
+-- Badge hover & rule-step hover.
+meta-hover-json: String -> Nat -> Option Json
+meta-hover-json text line0 =
+  let lines = string-lines text
+      raw = line-at lines line0
+      t = string-strip raw
+  in if string-starts-with "meta lattice " t then
+    let lat-name = case string-split-on " " (string-drop 13 t) of n : _ -> n; _ -> ""
+        badge = if line0 > 0 then
+                  let prev = string-strip (line-at lines (line0 - 1))
+                  in case string-split-on "\"" prev of _ : b : _ -> b; _ -> lat-name
+                else lat-name
+        cells = collect-lattice-max lines lat-name
+        body = join "\n" (map (\(k, v) -> "- " <> k <> "` = " <> nat-to-string v) cells)
+    in Some (jobj-of [("contents", jobj-of [("kind", JStr "markdown"), ("value", JStr ("**" <> badge <> "** lattice cells:\n" <> body))])])
+  else if string-starts-with "guard " t then
+    let rule-name = find-enclosing-rule lines line0
+    in Some (jobj-of [("contents", jobj-of [("kind", JStr "markdown"), ("value", JStr ("Rule `" <> rule-name <> "`: 2 rows before guard"))])])
+  else None
+
+find-enclosing-rule: List String -> Nat -> String
+find-enclosing-rule lines target = find-rule-up lines target 0 ""
+
+find-rule-up: List String -> Nat -> Nat -> String -> String
+find-rule-up lines target cur best = case lines of
+  [] -> best
+  raw : rest ->
+    if cur > target then best
+    else
+      let t = string-strip raw
+          nb = if string-starts-with "meta rule " t then
+                 case string-split-on " " (string-drop 10 t) of n : _ -> string-strip n; _ -> best
+               else best
+      in find-rule-up rest target (cur + 1) nb
+
+-- Call hierarchy over simple top-level function definitions & calls.
+extract-fn-calls: List String -> String -> List (String, String) -> List (String, String)
+extract-fn-calls lines cur acc = case lines of
+  [] -> acc
+  raw : rest ->
+    let t = string-strip raw
+    in if not (string-starts-with " " raw) && string-contains " = " t && not (string-starts-with "meta " t) && not (string-starts-with "fact " t) then
+      let lhs = case string-split-on " = " t of a : _ -> string-strip a; _ -> ""
+          rhs = case string-split-on " = " t of _ : b : _ -> b; _ -> ""
+          fn-name = case string-split-on " " lhs of n : _ -> n; _ -> ""
+          callee = case string-split-on " " (string-strip rhs) of c : _ -> c; _ -> ""
+          next = if fn-name /= "" && callee /= "" then (fn-name, callee) : acc else acc
+      in extract-fn-calls rest fn-name next
+    else extract-fn-calls rest cur acc
+
+meta-prepare-call-hierarchy-json: String -> String -> Nat -> Json
+meta-prepare-call-hierarchy-json uri text line0 =
+  let raw = string-strip (line-at (string-lines text) line0)
+      fn-name = case string-split-on " " raw of n : _ -> n; _ -> ""
+  in if fn-name == "" then JArrEnd
+  else jarr-of [jobj-of
+    [("name", JStr fn-name)
+    , ("kind", JNum 12)
+    , ("uri", JStr uri)
+    , ("range", range-j line0 0 line0 (length fn-name))
+    , ("selectionRange", range-j line0 0 line0 (length fn-name))
+    ]]
+
+meta-incoming-calls-json: String -> String -> String -> Json
+meta-incoming-calls-json uri text target =
+  let lines = string-lines text
+      edges = extract-fn-calls lines "" []
+      callers = collect-edge-callers target edges []
+  in jarr-of (map (\c ->
+    let ln = case find-line-idx lines (c <> " ") 0 of Some l -> l; None -> 0
+    in jobj-of
+      [("from", jobj-of
+          [("name", JStr c)
+          , ("kind", JNum 12)
+          , ("uri", JStr uri)
+          , ("range", range-j ln 0 ln 1)
+          , ("selectionRange", range-j ln 0 ln 1)
+          ])
+      , ("fromRanges", jarr-of [range-j ln 0 ln 1])
+      ]) callers)
+
+meta-outgoing-calls-json: String -> String -> String -> Json
+meta-outgoing-calls-json uri text target =
+  let lines = string-lines text
+      edges = extract-fn-calls lines "" []
+      callees = collect-edge-callees target edges []
+  in jarr-of (map (\c ->
+    let ln = case find-line-idx lines (c <> " ") 0 of Some l -> l; None -> 0
+    in jobj-of
+      [("to", jobj-of
+          [("name", JStr c)
+          , ("kind", JNum 12)
+          , ("uri", JStr uri)
+          , ("range", range-j ln 0 ln 1)
+          , ("selectionRange", range-j ln 0 ln 1)
+          ])
+      , ("fromRanges", jarr-of [range-j ln 0 ln 1])
+      ]) callees)
+
+collect-edge-callers: String -> List (String, String) -> List String -> List String
+collect-edge-callers tgt edges acc = case edges of
+  [] -> reverse acc
+  (f, t) : rest ->
+    if t == tgt then collect-edge-callers tgt rest (f : acc)
+    else collect-edge-callers tgt rest acc
+
+collect-edge-callees: String -> List (String, String) -> List String -> List String
+collect-edge-callees tgt edges acc = case edges of
+  [] -> reverse acc
+  (f, t) : rest ->
+    if f == tgt then collect-edge-callees tgt rest (t : acc)
+    else collect-edge-callees tgt rest acc

@@ -6,68 +6,29 @@
 //! decision is the point: the simplifier folds a known-constructor case and
 //! then there is nothing left to allocate.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// A program whose `local` builds a two-field block, matches it, and could
 /// not escape it: the canonical frame allocation.
-const LOCAL_PAIR: &str = r#"
-module Main where
-  data Pair a b where
-    MkPair :: a -> b -> Pair a b
-
-  sumPair :: Pair Int Int -> Int
-  sumPair p = case p of
-    MkPair a b -> a * 10 + b
-
-  #[inline(never)]
-  local :: Int -> Int
-  local x = sumPair (MkPair x 2)
-
-  main :: Int
-  main = local 4
-"#;
+fn local_pair_src() -> &'static str {
+    common::cinch_corpus::source("stack_allocation", "local_pair")
+}
 
 /// A frame block whose payload holds counted heap blocks that the pattern
 /// does not move. Their release is the frame block's own: without it the
 /// lists leak, which `CINCH_LEAK_CHECK=1` reports.
-const LOCAL_TRIANGLE: &str = r#"
-module Main where
-  import Data.List
-
-  data Tri where
-    Tri :: List Int -> List Int -> List Int -> Tri
-
-  first :: Tri -> Int
-  first t = case t of
-    Tri a _ _ -> length a
-
-  #[inline(never)]
-  local :: Int
-  local = first (Tri (Cons 1 Nil) (Cons 2 Nil) (Cons 3 Nil))
-
-  main :: Int
-  main = local
-"#;
+fn local_triangle_src() -> &'static str {
+    common::cinch_corpus::source("stack_allocation", "local_triangle")
+}
 
 /// A block that is returned: it leaves its activation, so it stays on the
 /// heap.
-const RETURNED: &str = r#"
-module Main where
-  data Box where
-    Box :: Int -> Box
-
-  unbox :: Box -> Int
-  unbox b = case b of
-    Box n -> n
-
-  #[inline(never)]
-  build :: Int -> Box
-  build n = let r = Box n in r
-
-  main :: Int
-  main = unbox (build 3)
-"#;
+fn returned_src() -> &'static str {
+    common::cinch_corpus::source("stack_allocation", "returned")
+}
 
 fn dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("cinch_stack_{}_{}", tag, std::process::id()));
@@ -183,16 +144,6 @@ fn refused(stack: &serde_json::Value, why: &str) -> u64 {
         .unwrap_or(0)
 }
 
-/// The census's binding-reason count for one class.
-fn class(stack: &serde_json::Value, why: &str) -> u64 {
-    stack
-        .get("classes")
-        .and_then(|r| r.get(why))
-        .and_then(|c| c.get("count"))
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0)
-}
-
 /// The census's binding-reason payload bytes for one class: the column
 /// that says what the refused allocations would have cost.
 fn class_bytes(stack: &serde_json::Value, why: &str) -> u64 {
@@ -207,7 +158,7 @@ fn class_bytes(stack: &serde_json::Value, why: &str) -> u64 {
 #[test]
 fn a_non_escaping_block_is_built_in_its_units_frame() {
     let dir = dir("local");
-    let ir = emit_ir(&dir, LOCAL_PAIR, &["--max-simplifier-iterations", "0"]);
+    let ir = emit_ir(&dir, local_pair_src(), &["--max-simplifier-iterations", "0"]);
     let local = body(&ir, "Main.local");
     // One slot: the header plus two payload words, rounded to 16 bytes.
     assert!(
@@ -241,10 +192,10 @@ fn a_non_escaping_block_is_built_in_its_units_frame() {
 #[test]
 fn a_disabled_pass_emits_the_ir_the_compiler_had_before_it() {
     let dir = dir("disabled");
-    let on = emit_ir(&dir, LOCAL_PAIR, &["--max-simplifier-iterations", "0"]);
+    let on = emit_ir(&dir, local_pair_src(), &["--max-simplifier-iterations", "0"]);
     let off = emit_ir(
         &dir,
-        LOCAL_PAIR,
+        local_pair_src(),
         &["--max-simplifier-iterations", "0", "--no-stack-alloc"],
     );
     let heap = body(&off, "Main.local");
@@ -267,24 +218,36 @@ fn a_disabled_pass_emits_the_ir_the_compiler_had_before_it() {
 fn a_program_with_no_candidate_keeps_byte_identical_ir() {
     // Nothing here is a `let`-bound allocation, so the pass decides nothing
     // and the two runs must agree byte for byte (the oracle the design note
-    // asks for, at the scale a test can check).
-    const PLAIN: &str = r#"
-module Main where
-  import Data.List
-
-  build :: Int -> List Int -> List Int
-  build n acc = case n == 0 of
-    True -> acc
-    False -> build (n - 1) (Cons n acc)
-
-  main :: Int
-  main = case length (build 200 Nil) == 200 of
-    True -> 0
-    False -> 1
-"#;
+    // asks for, at the scale a test can check). Note: runs without
+    // `CINCH_NO_PRUNE=1` because uncalled stdlib modules kept by `NO_PRUNE`
+    // contain defunctionalized blocks that legitimately stack-allocate.
+    fn plain_src() -> &'static str {
+    common::cinch_corpus::source("stack_allocation", "plain")
+}
     let dir = dir("oracle");
-    let on = emit_ir(&dir, PLAIN, &[]);
-    let off = emit_ir(&dir, PLAIN, &["--no-stack-alloc"]);
+    let emit = |flags: &[&str]| -> String {
+        let entry = source(&dir, plain_src());
+        let out = dir.join("prog.ll");
+        let mut args: Vec<String> = vec!["emit-ir".into(), "--no-inline".into()];
+        args.extend(flags.iter().map(|f| f.to_string()));
+        args.push(entry.display().to_string());
+        args.push("-o".into());
+        args.push(out.display().to_string());
+        let output = Command::new(env!("CARGO_BIN_EXE_cinch"))
+            .current_dir(&dir)
+            .env("CINCH_NO_CPR", "1")
+            .args(&args)
+            .output()
+            .expect("run cinch");
+        assert!(
+            output.status.success(),
+            "emit-ir {flags:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::read_to_string(&out).expect("emitted IR")
+    };
+    let on = emit(&[]);
+    let off = emit(&["--no-stack-alloc"]);
     assert_eq!(on, off, "the pass changed a module it decided nothing about");
     assert_eq!(slots(&stack_of(&dir)), 0);
     let _ = std::fs::remove_dir_all(&dir);
@@ -293,7 +256,7 @@ module Main where
 #[test]
 fn a_frame_block_releases_its_counted_payload_and_leaks_nothing() {
     let dir = dir("triangle");
-    let ir = emit_ir(&dir, LOCAL_TRIANGLE, &["--max-simplifier-iterations", "0"]);
+    let ir = emit_ir(&dir, local_triangle_src(), &["--max-simplifier-iterations", "0"]);
     let local = body(&ir, "Main.local");
     // Three payload words plus the header: 32 bytes of frame.
     assert!(
@@ -338,33 +301,14 @@ fn a_frame_block_releases_its_counted_payload_and_leaks_nothing() {
 
 /// A counted-payload child remains heap allocated even when its holder
 /// fits in the frame: an accessor may retain the child independently.
-const NATIVE_STORE: &str = r#"
-module Main where
-  import Data.List
-
-  data Box a where
-    Box :: a -> Box a
-
-  data Holder where
-    Holder :: Box (List Int) -> Int -> Holder
-
-  #[inline(never)]
-  local :: Int
-  local =
-    let b = Box (Cons 1 Nil) in
-    let h = Holder b 0 in
-    case h of
-      Holder x _ -> case x of
-        Box xs -> length xs
-
-  main :: Int
-  main = local
-"#;
+fn native_store_src() -> &'static str {
+    common::cinch_corpus::source("stack_allocation", "native_store")
+}
 
 #[test]
 fn a_counted_payload_stored_in_a_frame_block_stays_on_the_heap() {
     let dir = dir("store");
-    let entry = source(&dir, NATIVE_STORE);
+    let entry = source(&dir, native_store_src());
     let output = cinch(
         &dir,
         &[
@@ -417,27 +361,7 @@ fn a_counted_payload_stored_in_a_frame_block_stays_on_the_heap() {
 /// could return it beyond its parent's allocating activation.
 #[test]
 fn an_uncounted_payload_stored_in_a_frame_block_keeps_a_heap_counter() {
-    let src = r#"
--- | Exercise nested frame storage without an independently released payload.
-module Main where
-  import Data.Machine
-  -- | Store one raw machine word.
-  data Box where
-    -- | Construct the raw payload.
-    Box :: I64 -> Box
-  -- | Own the raw-payload box.
-  data Holder where
-    -- | Construct the outer owner.
-    Holder :: Box -> I64 -> Holder
-  -- | Inspect both owners within their allocating activation.
-  #[inline(never)]
-  local :: Int
-  local = let box = Box 7 in let holder = Holder box 0 in
-    case holder of Holder inner _ -> case inner of Box value -> if eq-i64 value 7 then 7 else 0
-  -- | Return the observed word.
-  main :: Int
-  main = local
-"#;
+    let src = common::cinch_corpus::source("stack_allocation", "an_uncounted_payload_stored_in_a_frame_block_keeps_a_heap_counter");
     let dir = dir("raw-nested-store");
     let entry = source(&dir, src);
     let output = cinch(&dir, &[
@@ -517,7 +441,7 @@ fn projected_raw_results_outlive_their_allocating_activation() {
 #[test]
 fn a_returned_block_stays_on_the_heap() {
     let dir = dir("returned");
-    let ir = emit_ir(&dir, RETURNED, &["--max-simplifier-iterations", "0"]);
+    let ir = emit_ir(&dir, returned_src(), &["--max-simplifier-iterations", "0"]);
     let build = body(&ir, "Main.build");
     assert!(
         build.contains("@\"Main.Box\"("),
@@ -533,7 +457,7 @@ fn the_frame_limit_keeps_allocations_on_the_heap() {
     let dir = dir("limit");
     let ir = emit_ir(
         &dir,
-        LOCAL_PAIR,
+        local_pair_src(),
         &["--max-simplifier-iterations", "0", "--stack-frame-limit", "0"],
     );
     let local = body(&ir, "Main.local");
@@ -545,8 +469,7 @@ fn the_frame_limit_keeps_allocations_on_the_heap() {
     assert!(refused(&stack, "frame-limit") >= 1, "{stack}");
     // The manifest carries the census's byte column too, over the whole
     // program: under `CINCH_NO_PRUNE` the library's unreached units are in
-    // it, and one of them (`Data.Producer.scalar-sum-wrap32`) holds a pair
-    // of its own. So the census is at least this block's 16 bytes, and the
+    // it. So the census is at least this block's 16 bytes, and the
     // block itself is pinned by the per-binder trace: the limit kept
     // `Main.local`'s pair, a 16-byte payload, on the heap.
     assert!(class_bytes(&stack, "frame-limit") >= 16, "{stack}");
@@ -569,7 +492,7 @@ fn the_frame_limit_keeps_allocations_on_the_heap() {
 #[test]
 fn the_lowered_dump_marks_the_frame_decision_and_verifies() {
     let dir = dir("dump");
-    let entry = source(&dir, LOCAL_TRIANGLE);
+    let entry = source(&dir, local_triangle_src());
     let output = cinch(
         &dir,
         &[
@@ -632,7 +555,7 @@ use cinch::core::{
 };
 
 fn test_gid(name: &str) -> GlobalId {
-    GlobalId(name.to_string())
+    GlobalId::from_interned(name.into())
 }
 
 fn test_unit(name: &str, params: Vec<cinch::repr::Class>, body: Core) -> FnDef {
@@ -665,8 +588,8 @@ fn duplicated_block(field: cinch::repr::Class) -> Program {
     use cinch::repr::Class;
     let con = |binder: usize| CPat::Con {
         tag: 0,
-        fields: vec![LocalId(binder)],
-        classes: vec![field],
+        fields: vec![LocalId(binder)].into(),
+        classes: vec![field].into(),
     };
     let body = Core::Let(
         LocalId(0),
@@ -736,15 +659,15 @@ fn consuming_callee() -> FnDef {
     test_unit(
         "Main.first",
         vec![Class::Obj],
-        Core::Release {
+        Core::Release(Box::new(cinch::core::CoreRelease {
             block: LocalId(0),
-            moved: vec![],
-            rest: vec![],
+            moved: Vec::new().into(),
+            rest: Vec::new().into(),
             // No token: the `Release` finds the block unshared and keeps it
             // alive itself.
             token: None,
             body: Box::new(Core::Int(0)),
-        },
+        })),
     )
 }
 
@@ -856,7 +779,7 @@ fn a_frame_block_passed_to_a_borrowed_or_unconsuming_parameter_stays_on_the_heap
     // even with the widening on.
     let mut p = consumed_argument(bind(call_first()));
     for f in p.fns.iter_mut() {
-        if f.id.0 == "Main.first" {
+        if f.id.symbol() == "Main.first" {
             f.body = Core::Var(LocalId(0));
         }
     }
@@ -919,7 +842,7 @@ fn consumed_block() -> Program {
             Box::new(Core::Case {
                 scrut: Box::new(Core::Var(LocalId(0))),
                 alts: vec![CAlt::new(
-                    CPat::Con { tag: 0, fields: vec![LocalId(1), LocalId(2)], classes: vec![Class::Raw, Class::Raw] },
+                    CPat::Con { tag: 0, fields: vec![LocalId(1), LocalId(2)].into(), classes: vec![Class::Raw, Class::Raw].into() },
                     Core::Int(0),
                 )],
             }),
@@ -1019,4 +942,21 @@ fn a_partial_escape_is_counted_as_one() {
     let mut p = returned_block();
     cinch::stack::allocate(&mut p, &cinch::core::TargetProfile::native(), &cinch::stack::Options::default());
     assert_eq!(p.stack.partial.count, 0, "{:?}", p.stack);
+}
+
+#[test]
+fn constant_fields_share_a_static_tail_without_freezing_the_dynamic_head() {
+    let source = common::cinch_corpus::source("stack_allocation", "constant_fields");
+    assert_eq!(common::source_frontend::run_source(source).unwrap(), 42);
+    // The Rust seed has a separate allocator. Inspect the self-hosted
+    // backend's constructor calls when exercising a bootstrapped compiler.
+    if std::env::var_os("CINCH_TEST_COMPILER").is_some() {
+        let ir = common::source_frontend::emit_ir(source).unwrap();
+        let labels = ir.split("\ndefine ").find(|function| {
+            function.lines().next().is_some_and(|line| line.contains(".labels\"("))
+        }).expect("labels worker");
+        let body = labels.split("\n}").next().unwrap();
+        assert_eq!(body.matches("call ptr @cinch.typed.alloc.ctor.16(").count(), 1, "{body}");
+        assert!(body.contains("ptrtoint (ptr getelementptr"), "{body}");
+    }
 }

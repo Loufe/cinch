@@ -1,0 +1,134 @@
+-- | HeadlessTesting: showcases Charm `teatest` (`TerminalUi.Test`) for
+-- deterministic, zero-TTY automated testing of Bubble Tea applications.
+--
+-- Builds a mini Task List TUI (`TextInput` + `List` + virtual `CmdTick` timer),
+-- drives it headlessly with synthetic key presses, typed text, terminal
+-- resizes, and virtual clock ticks, then prints a styled pass/fail report.
+
+import algebra/arithmetic
+import algebra/semigroup
+import data/bool
+import data/list
+import data/nat
+import data/option hiding (map)
+import data/string hiding (concat, from-i64, from-int, length, sb-is-empty)
+import data/string as string
+import relation/eq
+import terminal-ui (
+  App, Event, Key, KeyEnter, KeyEsc, Resize, advance-ms, apply-inline, bold, border, cmd-batch,
+  cmd-none, cmd-println, cmd-quit, cmd-set-title, cmd-tick, fg, hex-or, is-quit, join-lines, key,
+  key-event-to-string, model, mods-none, padding-xy, printed-lines, program-new, render-plain,
+  resize, rounded, send-key, textinput-focus, textinput-new, textinput-placeholder,
+  textinput-prompt, textinput-set-value, textinput-update, textinput-value, textinput-view,
+  textinput-width, type-text, view-contains, view-text, write-str
+)
+import terminal-ui/app as app
+import terminal-ui/style as style
+import terminal-ui/test as test
+import terminal-ui/text-input as text-input
+import text/show
+
+data TodoMsg
+  | OnEvent: Event -> TodoMsg
+  | OnTick: Nat -> TodoMsg
+  | Quit: TodoMsg
+
+data TodoModel = {
+  tm-input: text-input/Model,
+  tasks: List String,
+  ticks: Nat,
+  tm-width: Nat,
+  tm-height: Nat,
+}
+todo-app: App TodoModel TodoMsg
+todo-app =
+  let init-input = textinput-new
+        |> textinput-prompt "> "
+        |> textinput-placeholder "Add a task and press Enter"
+        |> textinput-width 36
+        |> textinput-focus
+  in
+  let init-model = TodoModel init-input [] 0 60 16 in
+  app/new
+    (init-model, cmd-batch [cmd-set-title "Headless Todo", cmd-tick 100 (\ms -> OnTick ms)])
+    (\msg m -> case msg of
+      Quit -> (m, cmd-quit)
+      OnTick ms ->
+        (TodoModel m.tm-input m.tasks (m.ticks + 1) m.tm-width m.tm-height, cmd-tick 100 (\t -> OnTick t))
+      OnEvent ev -> case ev of
+        Resize w h ->
+          (TodoModel m.tm-input m.tasks m.ticks w h, cmd-none)
+        Key ke ->
+          let k = key-event-to-string ke in
+          if k == "ctrl+c" || k == "esc" then (m, cmd-quit)
+          else if k == "enter" then
+            let val = textinput-value m.tm-input in
+            if string/length val == 0 then (m, cmd-none)
+            else
+              let cleared = textinput-set-value "" m.tm-input in
+              let next-tasks = m.tasks <> [val] in
+              (TodoModel cleared next-tasks m.ticks m.tm-width m.tm-height, cmd-println (string/concat "added: " val))
+          else
+            (TodoModel (textinput-update ev m.tm-input) m.tasks m.ticks m.tm-width m.tm-height, cmd-none)
+        _ -> (m, cmd-none))
+    (\ev -> Some (OnEvent ev))
+    (\m ->
+      let header = string/concat "Todo App (" (string/concat (nat-to-string (length-nat m.tasks)) (string/concat " tasks, ticks=" (string/concat (nat-to-string m.ticks) (string/concat ", " (string/concat (nat-to-string m.tm-width) (string/concat "x" (string/concat (nat-to-string m.tm-height) ")"))))))) in
+      let items = map (\t -> string/concat "  [ ] " t) m.tasks in
+      let body = join-lines ([header, "", textinput-view m.tm-input, ""] <> items) in
+      view-text (style/new |> border rounded |> padding-xy 2 1 |> (\s -> style/render s body)))
+
+check-line: String -> Bool -> String
+check-line name ok =
+  let badge = if ok
+        then style/new |> bold True |> fg (hex-or "#A6E3A1") |> (\s -> apply-inline s "PASS")
+        else style/new |> bold True |> fg (hex-or "#F38BA8") |> (\s -> apply-inline s "FAIL")
+  in
+  string/concat "  [" (string/concat badge (string/concat "] " name))
+
+main: [IO] Int
+main =
+  -- Drive the entire session deterministically without any TTY!
+  let p0 = program-new 60 16 todo-app in
+  let p1 = p0
+        |> type-text "Write Lipgloss gallery"
+        |> send-key (key KeyEnter mods-none)
+        |> type-text "Ship Braille canvas demo"
+        |> send-key (key KeyEnter mods-none)
+        |> resize 80 24
+        |> advance-ms 110
+        |> advance-ms 110
+        |> advance-ms 110
+  in
+  let snapshot = render-plain p1 in
+  let p2 = send-key (key KeyEsc mods-none) p1 in
+
+  let c1 = test/title p1 == "Headless Todo" in
+  let c2 = length-nat (model p1).tasks == 2 in
+  let c3 = (model p1).ticks == 3 in
+  let c4 = view-contains "Write Lipgloss gallery" p1 in
+  let c5 = view-contains "Ship Braille canvas demo" p1 in
+  let c6 = view-contains "80x24" p1 in
+  let c7 = length-nat (printed-lines p1) == 2 in
+  let c8 = not (is-quit p1) && is-quit p2 in
+  let all-ok = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 in
+
+  let report = join-lines
+        [style/new |> bold True |> fg (hex-or "#CBA6F7") |> (\s -> apply-inline s "Headless teatest Run Report")
+        , check-line "Initial window title command applied" c1
+        , check-line "Typed two tasks via synthetic key events" c2
+        , check-line "Virtual clock advanced 3x110ms -> 3 chained ticks" c3
+        , check-line "Rendered frame contains first task" c4
+        , check-line "Rendered frame contains second task" c5
+        , check-line "Synthetic resize updated layout to 80x24" c6
+        , check-line "CmdPrintln captured 2 log lines" c7
+        , check-line "Esc triggered clean quit command" c8
+        , ""
+        , style/new |> bold True |> fg (hex-or "#89B4FA") |> (\s -> apply-inline s "Captured Plain-Text Screen Snapshot:")
+        , snapshot
+        , ""
+        ]
+  in
+  do
+    _ <- write-str report
+    if all-ok then 0 else 1

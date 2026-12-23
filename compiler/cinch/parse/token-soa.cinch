@@ -1,0 +1,412 @@
+-- | Hot parser columns are two contiguous bytes per token. Keep the
+-- lexer's immutable located tokens in an indexed payload column instead
+-- of copying spans, strings, chars and byte literals into separate buffers.
+-- The native compiler shares the boundary loop, with its own layout bits.
+
+import cinch/parse/boundary (
+  delimiter-flags, scan-boundary, scan-brace-end, tok-flag-close, tok-flag-open, tuple-stop
+)
+import cinch/soa/index (TokenId, nat-to-u64-clamped, token-id-raw, u64-to-nat-clamped)
+import data/array as array
+import data/bool
+import data/bytes (get-u8, len, new, set-u8)
+import data/char (digit-value)
+import data/list (reverse)
+import data/list as list
+import data/machine (
+  bit-and-u8, bit-or-u8, eq-u64, eq-u8, le-u64, lt-u64, ne-u8, u8-to-nat, wrapping-add-u64,
+  wrapping-sub-u64
+)
+import data/option (None, Option, Some)
+import data/string (byte-length, char-at, empty, get-u8-at, length)
+import text/lex (
+  LToken, Span, TAttr, TChar, TColon, TCon, TEOF, TFloat, TInnerAttr, TInt, TLArrowOpt, TOp,
+  TOpticDot, TPrimFrag, TProjDot, TPunct, TQualSlash, TStr, TTickName, TTickType, TVar, TWord,
+  Token, lt-span, lt-token, lt-virtual, mk-ltoken, span-col, span-start
+)
+
+export tok-tag-var, tok-tag-con, tok-tag-op, tok-tag-int, tok-tag-float
+export tok-tag-str, tok-tag-char, tok-tag-word, tok-tag-punct, tok-tag-attr
+export tok-tag-inner-attr, tok-tag-colon, tok-tag-qual-slash, tok-tag-proj-dot
+export tok-tag-optic-dot, tok-tag-larrow-opt, tok-tag-prim-frag
+export tok-tag-tick-name, tok-tag-tick-type, tok-tag-eof
+export tok-flag-virtual, tok-flag-boundary, tok-flag-term-stop, tok-flag-eof
+export TokenTable (..), token-table-empty, token-table-from-list, token-table-length
+export token-table-tag, token-table-flags, token-table-span, token-table-text,
+  token-table-reconstruct
+export TokenSlice (..), tslice-all, tslice-len, tslice-is-empty, tslice-drop, tslice-sub
+export token-at, tokens-before, declaration-end
+export tslice-start-span, tslice-end-span, tslice-to-list
+export token-flags, module-eof, module-tokens, scan-fixities-soa, split-top-level-module-ranges-soa,
+  take-bal-end-soa
+
+-- ------------------------------------------------------------------
+-- Dense 1-byte token tags (0..19) & 1-byte classification flags
+-- ------------------------------------------------------------------
+
+tok-tag-var: U8
+tok-tag-var = 0
+tok-tag-con: U8
+tok-tag-con = 1
+tok-tag-op: U8
+tok-tag-op = 2
+tok-tag-int: U8
+tok-tag-int = 3
+tok-tag-float: U8
+tok-tag-float = 4
+tok-tag-str: U8
+tok-tag-str = 5
+tok-tag-char: U8
+tok-tag-char = 6
+tok-tag-word: U8
+tok-tag-word = 7
+tok-tag-punct: U8
+tok-tag-punct = 8
+tok-tag-attr: U8
+tok-tag-attr = 9
+tok-tag-inner-attr: U8
+tok-tag-inner-attr = 10
+tok-tag-colon: U8
+tok-tag-colon = 11
+tok-tag-qual-slash: U8
+tok-tag-qual-slash = 12
+tok-tag-proj-dot: U8
+tok-tag-proj-dot = 13
+tok-tag-optic-dot: U8
+tok-tag-optic-dot = 14
+tok-tag-larrow-opt: U8
+tok-tag-larrow-opt = 15
+tok-tag-prim-frag: U8
+tok-tag-prim-frag = 16
+tok-tag-tick-name: U8
+tok-tag-tick-name = 17
+tok-tag-tick-type: U8
+tok-tag-tick-type = 18
+tok-tag-eof: U8
+tok-tag-eof = 19
+
+tok-flag-virtual: U8
+tok-flag-virtual = 1
+tok-flag-boundary: U8
+tok-flag-boundary = 2
+tok-flag-term-stop: U8
+tok-flag-term-stop = tuple-stop
+tok-flag-eof: U8
+tok-flag-eof = 32
+
+zero-span: Span
+zero-span = Span 0 0 1 1
+
+data TokenTable = {
+  tags: Bytes,
+  flags: Bytes,
+  payload: Array LToken,
+  fixity-starts: list/List U64,
+  count: U64,
+}
+
+token-table-empty: TokenTable
+token-table-empty = TokenTable (new 0) (new 0) array/empty [] 0
+
+classify-punct-flags: String -> U8
+classify-punct-flags p =
+  if byte-length p == 1 then
+    let
+      code = u8-to-nat (get-u8-at p 0)
+      bits = delimiter-flags code
+    in if code == 125 || code == 59 then bit-or-u8 bits (bit-or-u8 tok-flag-boundary tok-flag-term-stop)
+       else if code == 93 then bit-or-u8 bits tok-flag-term-stop
+       else bits
+  else case p of
+    "[|" -> tok-flag-open
+    "|]" -> tok-flag-close
+    _ -> 0
+
+classify-word-flags: String -> U8
+classify-word-flags w = case w of
+  "then" -> tok-flag-term-stop
+  "else" -> tok-flag-term-stop
+  "of" -> tok-flag-term-stop
+  "in" -> tok-flag-term-stop
+  "where" -> tok-flag-term-stop
+  _ -> 0
+
+token-tag: Token -> U8
+token-tag tok = case tok of
+  TVar _ -> tok-tag-var
+  TCon _ -> tok-tag-con
+  TOp _ -> tok-tag-op
+  TInt _ -> tok-tag-int
+  TFloat _ -> tok-tag-float
+  TStr _ -> tok-tag-str
+  TChar _ -> tok-tag-char
+  TWord _ -> tok-tag-word
+  TPunct _ -> tok-tag-punct
+  TAttr _ -> tok-tag-attr
+  TInnerAttr _ -> tok-tag-inner-attr
+  TColon -> tok-tag-colon
+  TQualSlash -> tok-tag-qual-slash
+  TProjDot -> tok-tag-proj-dot
+  TOpticDot -> tok-tag-optic-dot
+  TLArrowOpt -> tok-tag-larrow-opt
+  TPrimFrag _ -> tok-tag-prim-frag
+  TTickName _ -> tok-tag-tick-name
+  TTickType _ -> tok-tag-tick-type
+  TEOF -> tok-tag-eof
+
+token-flags: Token -> U8
+token-flags tok = case tok of
+  TPunct p -> classify-punct-flags p
+  TWord w -> classify-word-flags w
+  TEOF -> bit-or-u8 tok-flag-boundary (bit-or-u8 tok-flag-term-stop tok-flag-eof)
+  _ -> 0
+
+fill-token-columns: list/List LToken -> Bytes -> Bytes -> Nat -> list/List U64 -> list/List U64
+fill-token-columns xs tags flags i starts = case xs of
+  [] -> reverse starts
+  t : rest ->
+    let
+      tok = lt-token t
+      bits = token-flags tok
+      fl = if lt-virtual t then bit-or-u8 bits tok-flag-virtual else bits
+      tag-written = if i < len tags then set-u8 tags i (token-tag tok) else ()
+      flag-written = if i < len flags then set-u8 flags i fl else ()
+      next = case tok of
+        TWord w | w == "infix" || w == "infixl" || w == "infixr" -> nat-to-u64-clamped i : starts
+        _ -> starts
+    in fill-token-columns rest tags flags (i + 1) next
+
+token-table-from-list: list/List LToken -> TokenTable
+token-table-from-list toks =
+  let
+    payload = array/from-list toks
+    n = array/length payload
+    tags = new n
+    flags = new n
+    starts = fill-token-columns toks tags flags 0 []
+  in TokenTable tags flags payload starts (nat-to-u64-clamped n)
+
+token-table-length: TokenTable -> U64
+token-table-length tbl = tbl.count
+
+column-byte: Bytes -> TokenId -> U8 -> U8
+column-byte col idx fallback =
+  let raw = token-id-raw idx
+  in if lt-u64 raw (nat-to-u64-clamped (len col)) then
+    let i = u64-to-nat-clamped raw
+    in if i < len col then get-u8 col i else fallback
+  else fallback
+
+token-table-tag: TokenTable -> TokenId -> U8
+token-table-tag tbl idx = column-byte tbl.tags idx tok-tag-eof
+
+token-table-flags: TokenTable -> TokenId -> U8
+token-table-flags tbl idx = column-byte tbl.flags idx tok-flag-eof
+
+token-table-reconstruct: TokenTable -> TokenId -> LToken
+token-table-reconstruct tbl idx =
+  let raw = token-id-raw idx
+  in case array/get tbl.payload (u64-to-nat-clamped raw) of
+    Some t | lt-u64 raw tbl.count -> t
+    _ -> mk-ltoken zero-span False TEOF
+
+token-table-span: TokenTable -> TokenId -> Span
+token-table-span tbl idx = lt-span (token-table-reconstruct tbl idx)
+
+token-table-text: TokenTable -> TokenId -> String
+token-table-text tbl idx = case lt-token (token-table-reconstruct tbl idx) of
+  TVar s -> s
+  TCon s -> s
+  TOp s -> s
+  TInt s -> s
+  TFloat s -> s
+  TWord s -> s
+  TPunct s -> s
+  TAttr s -> s
+  TInnerAttr s -> s
+  TPrimFrag s -> s
+  TTickName s -> s
+  TTickType s -> s
+  _ -> empty
+
+-- ------------------------------------------------------------------
+-- TokenSlice: O(1) cursor/window over a TokenTable
+-- ------------------------------------------------------------------
+
+data TokenSlice = {
+  table: TokenTable,
+  pos: U64,
+  end: U64,
+}
+
+tslice-all: TokenTable -> TokenSlice
+tslice-all tbl = TokenSlice { table = tbl, pos = 0, end = tbl.count }
+
+tslice-len: TokenSlice -> U64
+tslice-len s = if lt-u64 s.pos s.end then wrapping-sub-u64 s.end s.pos else 0
+
+tslice-is-empty: TokenSlice -> Bool
+tslice-is-empty s = not (lt-u64 s.pos s.end)
+
+-- Compare before adding so even a maximal offset cannot wrap backwards.
+slice-offset: TokenSlice -> U64 -> U64
+slice-offset s n =
+  if lt-u64 n (tslice-len s) then wrapping-add-u64 s.pos n else s.end
+
+tslice-drop: U64 -> TokenSlice -> TokenSlice
+tslice-drop n s = TokenSlice { ..s, pos = slice-offset s n }
+
+tslice-sub: U64 -> U64 -> TokenSlice -> TokenSlice
+tslice-sub start finish s =
+  let
+    clamped-lo = slice-offset s start
+    clamped-hi = slice-offset s finish
+  in if le-u64 clamped-lo clamped-hi then
+    TokenSlice { table = s.table, pos = clamped-lo, end = clamped-hi }
+  else TokenSlice { table = s.table, pos = clamped-lo, end = clamped-lo }
+
+tslice-start-span: TokenSlice -> Span
+tslice-start-span s =
+  if lt-u64 s.pos s.end then token-table-span s.table (TokenId s.pos) else zero-span
+
+tslice-end-span: TokenSlice -> Span
+tslice-end-span s =
+  if lt-u64 s.pos s.end then token-table-span s.table (TokenId (wrapping-sub-u64 s.end 1)) else zero-span
+
+#[decreases(hi)]
+tokens-before: TokenTable -> Nat -> Nat -> list/List LToken -> list/List LToken
+tokens-before tbl lo hi acc =
+  if hi > 0 && lo < hi then
+    tokens-before tbl lo (hi - 1) (token-table-reconstruct tbl (TokenId (nat-to-u64-clamped (hi - 1))) : acc)
+  else acc
+
+tslice-to-list: TokenSlice -> list/List LToken
+tslice-to-list s = tokens-before s.table (u64-to-nat-clamped s.pos) (u64-to-nat-clamped s.end) []
+
+-- ------------------------------------------------------------------
+-- Flat column scans (touching only 1-byte tags/flags columns!)
+-- ------------------------------------------------------------------
+
+parse-dec-nat-at: String -> Nat -> Nat -> Nat -> Nat
+parse-dec-nat-at s i n acc =
+  if i >= n then acc
+  else case char-at s i of
+    None -> acc
+    Some c -> case digit-value c of
+      Some d -> parse-dec-nat-at s (i + 1) n (acc * 10 + d)
+      None -> acc
+
+parse-dec-nat: String -> Nat
+parse-dec-nat s = parse-dec-nat-at s 0 (length s) 0
+
+assoc-of-word: String -> String
+assoc-of-word w = case w of
+  "infix" -> "none"
+  "infixl" -> "left"
+  _ -> "right"
+
+op-name-at: TokenTable -> U64 -> Option String
+op-name-at tbl idx =
+  let
+    tid = TokenId idx
+    tag = token-table-tag tbl tid
+  in if eq-u8 tag tok-tag-op then Some (token-table-text tbl tid)
+  else if eq-u8 tag tok-tag-punct then
+    let p = token-table-text tbl tid
+    in case p of
+      "|" -> Some "|"
+      "$" -> Some "$"
+      _ -> None
+  else None
+
+#[decreases(end - i)]
+collect-fix-entries-soa: TokenTable -> Nat -> Nat -> String -> Nat -> list/List (String, String, Nat) -> list/List (String, String, Nat)
+collect-fix-entries-soa tbl i end assoc prec acc =
+  if i >= end then acc
+  else case op-name-at tbl (nat-to-u64-clamped i) of
+    None -> acc
+    Some op ->
+      let
+        next = TokenId (nat-to-u64-clamped (i + 1))
+        acc1 = (op, assoc, prec) : acc
+      in if i + 1 < end && eq-u8 (token-table-tag tbl next) tok-tag-punct && token-table-text tbl next == "," then
+        collect-fix-entries-soa tbl (i + 2) end assoc prec acc1
+      else acc1
+
+-- Only fixity introducers need a payload lookup. An operator list cannot
+-- consume a TWord, so malformed entries never hide a later introducer.
+scan-fixities-loop: TokenTable -> list/List U64 -> list/List (String, String, Nat) -> list/List (String, String, Nat)
+scan-fixities-loop tbl starts acc = case starts of
+  [] -> reverse acc
+  i : rest ->
+    let next = wrapping-add-u64 i 1
+    in if eq-u8 (token-table-tag tbl (TokenId next)) tok-tag-int then
+      let
+        assoc = assoc-of-word (token-table-text tbl (TokenId i))
+        prec = parse-dec-nat (token-table-text tbl (TokenId next))
+        more = collect-fix-entries-soa tbl (u64-to-nat-clamped i + 2) (len tbl.tags) assoc prec acc
+      in scan-fixities-loop tbl rest more
+    else scan-fixities-loop tbl rest acc
+
+scan-fixities-soa: TokenTable -> list/List (String, String, Nat)
+scan-fixities-soa tbl = scan-fixities-loop tbl tbl.fixity-starts []
+
+-- | Find the exclusive end index of a balanced declaration region touching only
+-- the 1-byte `flags` column (zero cons allocation, zero list reversal).
+take-bal-end-soa: TokenSlice -> U64
+take-bal-end-soa s =
+  nat-to-u64-clamped (declaration-end s.table (u64-to-nat-clamped s.pos) (u64-to-nat-clamped s.end))
+
+declaration-end: TokenTable -> Nat -> Nat -> Nat
+declaration-end tbl i end =
+  scan-boundary tbl.flags i end 0 tok-flag-boundary tok-flag-open tok-flag-close
+
+token-at: TokenTable -> Nat -> LToken
+token-at tbl i = token-table-reconstruct tbl (TokenId (nat-to-u64-clamped i))
+
+-- The layout pass has already inserted implicit braces. Return token
+-- ranges, including the closing brace, without rescanning the source.
+#[decreases(end - i)]
+split-header-end-soa: TokenTable -> Nat -> Nat -> Option Nat
+split-header-end-soa tbl i end =
+  if i >= end then None
+  else
+    let
+      tid = TokenId (nat-to-u64-clamped i)
+      tag = token-table-tag tbl tid
+    in if eq-u8 tag tok-tag-eof then None
+    else if eq-u8 tag tok-tag-punct && token-table-text tbl tid == "{" then
+      let at = scan-brace-end tbl.flags (i + 1) end
+      in if at < end && eq-u8 (token-table-tag tbl (TokenId (nat-to-u64-clamped at))) tok-tag-punct then Some (at + 1)
+         else None
+    else split-header-end-soa tbl (i + 1) end
+
+#[decreases(end - i)]
+split-modules-loop-soa: TokenTable -> Nat -> Nat -> list/List TokenSlice -> Option (list/List TokenSlice)
+split-modules-loop-soa tbl i end acc =
+  if i >= end then Some (reverse acc)
+  else
+    let
+      tid = TokenId (nat-to-u64-clamped i)
+      tag = token-table-tag tbl tid
+    in if eq-u8 tag tok-tag-eof then Some (reverse acc)
+    else if eq-u8 tag tok-tag-punct && token-table-text tbl tid == ";" then
+      split-modules-loop-soa tbl (i + 1) end acc
+    else if eq-u8 tag tok-tag-word && token-table-text tbl tid == "module" && eq-u64 (span-col (token-table-span tbl tid)) 1 then
+      case split-header-end-soa tbl (i + 1) end of
+        Some more -> if more <= i || more > end then None
+          else split-modules-loop-soa tbl more end (TokenSlice tbl (nat-to-u64-clamped i) (nat-to-u64-clamped more) : acc)
+        _ -> None
+    else None
+
+split-top-level-module-ranges-soa: TokenTable -> Option (list/List TokenSlice)
+split-top-level-module-ranges-soa tbl = split-modules-loop-soa tbl 0 (len tbl.tags) []
+
+-- A synthetic EOF keeps recovery bounded to this module and preserves
+-- the byte offset used by parse-module-rest for the module's end span.
+module-eof: TokenSlice -> LToken
+module-eof s = mk-ltoken (token-table-span s.table (TokenId s.end)) False TEOF
+
+module-tokens: TokenSlice -> list/List LToken
+module-tokens s =
+  tokens-before s.table (u64-to-nat-clamped s.pos) (u64-to-nat-clamped s.end) [module-eof s]

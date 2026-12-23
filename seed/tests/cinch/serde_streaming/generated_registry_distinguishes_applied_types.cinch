@@ -1,0 +1,62 @@
+-- expect: run 7
+import data/bool as bool
+import meta/trace-registry
+import meta/compiler (decl)
+import data/trace as trace
+import data/serde
+import data/serde/json as json
+import data/serde/binary as binary
+import data/core (List, Nil, Cons, Result, Ok, Err)
+import effect/throw hiding (throwable-attachment)
+
+data Box a
+  | Box: a -> Box a
+
+meta rule derive-payloads = do
+  i <- codecs current-module
+  insert compiler/OpenVariant (variant i)
+  insert compiler/InstanceDecl (decl/here (writer i))
+  insert compiler/InstanceDecl (decl/here (reader i))
+
+meta rule register = do
+  xs <- sort-by (.symbol) (codecs current-module)
+  insert compiler/ValueDecl (decl/here (registry-decl 'registry xs))
+
+instance SerializeCount: Serialize (Box I64)
+  serialize-into sink x = case x of Box n -> sink.ser-i64 n
+
+instance DeserializeCount: Deserialize (Box I64)
+  deserialize-from src = do
+    n <- src.de-i64 ()
+    pure (Box n)
+
+instance SerializeName: Serialize (Box String)
+  serialize-into sink x = case x of Box name -> sink.ser-string name
+
+instance DeserializeName: Deserialize (Box String)
+  deserialize-from src = do
+    name <- src.de-string ()
+    pure (Box name)
+
+original: Caught Bool
+original = MkCaught False (MkTrace [metadata-segment (Box "blue"), metadata-segment (Box (19: I64))])
+
+matches: Result String (Caught Bool) -> Bool
+matches result = case result of
+  Ok (MkCaught False tr) -> case (trace/metas @(Box I64) tr, trace/metas @(Box String) tr) of
+    (Cons (Box 19) Nil, Cons (Box "blue") Nil) -> True
+    _ -> False
+  _ -> False
+
+unknown: Result String (Caught Bool) -> Bool
+unknown result = case result of
+  Err msg -> msg == "unregistered trace payload"
+  _ -> False
+
+main: Int
+main = case (binary/encode original, json/encode original) of
+  (Ok bytes, Ok json) ->
+    if bool/not (matches (binary/decode-with registry bytes)) then 1
+    else if bool/not (matches (json/decode-with registry json)) then 2
+    else if unknown (json/decode json) && unknown (binary/decode bytes) then 7 else 3
+  _ -> 4

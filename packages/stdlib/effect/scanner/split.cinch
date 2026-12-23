@@ -1,0 +1,185 @@
+import data/bool
+import data/bytes
+import data/bytes/utf8 as Utf8
+import data/char
+import data/int
+import data/machine
+import data/nat hiding (
+  add, add-assoc, add-comm, add-zero-left, add-zero-right, checked-to-i64, cmp, div, from-i64, mul,
+  mul-assoc, mul-comm, mul-distrib, mul-one-left, mul-one-right, mul-zero-left, mul-zero-right, rem,
+  sub, to-i64
+)
+-- | Byte-preserving token splitters with explicit absent, empty and final token states.
+-- Built-in tokens are fresh. Custom callbacks receive a private own-span and their
+-- returned tokens are snapshotted before retention. Empty nonterminal direct calls
+-- request more input; they never inspect storage outside the logical byte span.
+import data/nat as nat
+import data/option hiding (from-list)
+import data/string hiding (
+  compare, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, load-le64-at,
+  load-u128-at, sb-len, sb-new
+)
+import data/unicode/kernel (is-space)
+import effect/buffered/core hiding (CustomError, NoProgress, SourceError)
+import effect/buffered/internal/scan as Scan
+
+export ScanError, TooLong, NegativeAdvance, AdvanceTooFar, BadReadCount
+export FinalToken, NoProgress, EmptyTokens, EmptyTokensAfter, Started, SourceError, CustomError
+export ScanStep (..), ScanSplit, scan-split, scan-apply, scan-apply-between, scan-error-message
+export scan-bytes, scan-runes, scan-lines, scan-words
+
+-- | A checked scanner failure, final-token sentinel, source failure or explicit custom diagnostic.
+data ScanError
+  -- | The current token cannot fit in the configured buffer capacity and maximum.
+  | TooLong: ScanError
+  -- | A custom split callback reported a negative input advance.
+  | NegativeAdvance: Int -> ScanError
+  -- | A custom split callback advanced beyond its supplied logical byte span.
+  | AdvanceTooFar: Int -> Nat -> ScanError
+  -- | A source reported a negative, oversized or undersupplied byte count.
+  | BadReadCount: Nat -> Int -> Nat -> ScanError
+  -- | A split callback requests successful termination, optionally delivering one final token.
+  | FinalToken: ScanError
+  -- | A source returned 101 consecutive empty reads without a terminal event.
+  | NoProgress: ScanError
+  -- | A terminal split callback returned more than 100 tokens without advancing input.
+  | EmptyTokens: Nat -> ScanError
+  -- | Excessive terminal tokens also retain a previously observed structured source or split failure.
+  | EmptyTokensAfter: Nat -> ScanError -> ScanError
+  -- | Buffer or split configuration was attempted after scanning had begun.
+  | Started: String -> ScanError
+  -- | Preserve a source's original structured terminal error; ordinary end-of-input is suppressed by scanner-error.
+  | SourceError: BufferError -> ScanError
+  -- | A custom split callback supplied an application diagnostic.
+  | CustomError: String -> ScanError
+
+-- | Explain a scanner failure while retaining exact counts and original causes in its structured value.
+scan-error-message: ScanError -> String
+scan-error-message error = case error of
+  TooLong -> "scanner token too long"
+  NegativeAdvance count -> "scanner split returned a negative advance"
+  AdvanceTooFar count available -> "scanner split advanced beyond input"
+  BadReadCount wanted actual supplied -> "scanner source returned an invalid count"
+  FinalToken -> "final scanner token"
+  NoProgress -> "scanner source made no progress"
+  EmptyTokens count -> "scanner returned too many empty tokens without progress"
+  EmptyTokensAfter count prior -> "scanner returned too many empty tokens without progress"
+  Started operation -> "scanner configuration changed after scanning began"
+  SourceError cause -> buffer-error-message cause
+  CustomError message -> message
+
+-- | A signed advance, optional token and optional split error; Some empty bytes is a delivered empty token.
+data ScanStep
+  -- | Final-token errors take precedence over the advance count; other counts are checked by the scanner.
+  | ScanStep: Int -> Option Bytes -> Option ScanError -> ScanStep
+
+-- | A pure split capability receiving owned bytes and a flag indicating any terminal source status.
+data ScanSplit
+  -- | Private callback; application mutation is contained by own-span boundaries.
+  | Splitter: (Bytes -> Bool -> ScanStep) -> ScanSplit
+
+-- | Define a custom tokenization capability without exposing the scanner's private buffer.
+scan-split: (Bytes -> Bool -> ScanStep) -> ScanSplit
+scan-split callback = Splitter callback
+
+-- | Copy one validated input interval into independent token storage.
+part: Bytes -> Nat -> Nat -> Bytes
+part input at count = if at + count <= len input then
+  let output = new count in let copied = copy-range output input 0 at count in output
+  else new 0
+
+-- | Invoke a split capability with a fresh input own-span and own-span any mutable returned token.
+scan-apply: ScanSplit -> Bytes -> Bool -> ScanStep
+scan-apply split input terminal = scan-apply-between split input 0 (len input) terminal
+
+-- | Invoke a splitter over a checked owner span with exactly one callback-input own-span and one retained-token own-span.
+-- Offsets are absolute and invalid bounds return a checked error without invoking the callback.
+scan-apply-between: ScanSplit -> Bytes -> Nat -> Nat -> Bool -> ScanStep
+scan-apply-between split input start end terminal = if start <= end && end <= len input then
+  case split of
+    Splitter callback -> let own-span = part input start (end - start) in
+      case callback own-span terminal of
+        ScanStep advance token status -> case token of
+          None -> ScanStep advance None status
+          Some payload -> ScanStep advance (Some (part payload 0 (len payload))) status
+  else ScanStep 0 None (Some (CustomError "invalid split input interval"))
+
+-- | Split one arbitrary byte; an empty input safely requests more data or completes at end-of-input.
+scan-bytes: Bytes -> Bool -> ScanStep
+scan-bytes input terminal = if len input > 0 then ScanStep 1 (Some (part input 0 1)) None
+  else ScanStep 0 None None
+
+-- | Split one shortest-form Unicode scalar, replacing each malformed input byte with encoded U+FFFD.
+-- An incomplete nonterminal encoding requests more input; invalid and truncated terminal bytes consume one byte each.
+scan-runes: Bytes -> Bool -> ScanStep
+scan-runes input terminal = if len input == 0 then ScanStep 0 None None
+  else if not terminal && not (Utf8/full-rune input) then ScanStep 0 None None
+  else let step = Utf8/first input in let width = Utf8/step-width step in
+    case Utf8/step-status step of
+      Utf8/Invalid -> ScanStep 1 (Some (Utf8/encode-rune 65533)) None
+      other -> ScanStep (to-int width) (Some (part input 0 width)) None
+
+-- | Drop one optional terminal carriage return while retaining a fresh complete token.
+drop-cr: Bytes -> Bytes
+drop-cr input = let size = len input in
+  if size > 0 then let at = size - 1 in
+    if at < len input && get input at == 13 then part input 0 at else input
+  else input
+
+-- | Convert an unsigned 64-bit word to its exact mathematical natural number.
+u64-to-nat-exact: U64 -> Nat
+u64-to-nat-exact w = case checked-u64-to-i64 w of
+  Some i -> if 0 <= i then nat/from-i64 i else 0
+  None ->
+    let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
+    let lo = u32-to-nat (wrapping-u64-to-u32 w) in
+    nat/add (nat/mul hi 4294967296) lo
+
+-- | Convert a natural number to an unsigned 64-bit word, clamping at max-bound-u64.
+nat-to-u64-clamped: Nat -> U64
+nat-to-u64-clamped n = case nat/checked-to-i64 n of
+  Some i -> if le-i64 0 i then wrapping-i64-to-u64 i else 0
+  None ->
+    let hi-nat = nat/div n 4294967296 in
+    let lo-nat = nat/rem n 4294967296 in
+    case (nat/checked-to-i64 hi-nat, nat/checked-to-i64 lo-nat) of
+      (Some h, Some l) ->
+        if lt-i64 h 0 || gt-i64 h 4294967295 || lt-i64 l 0 then max-bound-u64
+        else bit-or-u64 (wrapping-shl-u64 (wrapping-i64-to-u64 h) 32) (wrapping-i64-to-u64 l)
+      _ -> max-bound-u64
+
+-- | Split LF-terminated lines, remove one optional preceding CR, and return a final nonempty unterminated line.
+scan-lines: Bytes -> Bool -> ScanStep
+scan-lines input terminal = case Scan/find-byte input 0 (wrapping-i64-to-u64 (len-i64 input)) 10 of
+  Some at-u64 -> let at = u64-to-nat-exact at-u64 in
+    ScanStep (to-int (at + 1)) (Some (drop-cr (part input 0 at))) None
+  None -> if terminal && len input > 0 then ScanStep (to-int (len input)) (Some (drop-cr (part input 0 (len input)))) None
+    else ScanStep 0 None None
+
+-- | Advance over complete Unicode whitespace, using machine lanes for consecutive ASCII whitespace.
+#[diverges]
+skip-space: Bytes -> Nat -> Nat
+skip-space input at = let next = u64-to-nat-exact (Scan/ascii-spaces input (nat-to-u64-clamped at) (wrapping-i64-to-u64 (len-i64 input))) in
+  if next < len input then
+    let step = Utf8/decode-at input next in let width = Utf8/step-width step in
+    if is-space (Utf8/step-char step) && width > 0 && next + width <= len input then skip-space input (next + width) else next
+  else next
+
+-- | Find a word's Unicode whitespace boundary, preserving raw bytes rather than repairing malformed encodings.
+#[diverges]
+word-end: Bytes -> Nat -> Nat -> Bool -> ScanStep
+word-end input start at terminal = let next = u64-to-nat-exact (Scan/ascii-word input (nat-to-u64-clamped at) (wrapping-i64-to-u64 (len-i64 input))) in
+  if next < len input then
+    let step = Utf8/decode-at input next in let width = Utf8/step-width step in
+    if width > 0 && next + width <= len input then
+      if is-space (Utf8/step-char step) && start <= next then
+        ScanStep (to-int (next + width)) (Some (part input start (next - start))) None
+      else word-end input start (next + width) terminal
+    else ScanStep (to-int start) None (Some (CustomError "invalid private word width"))
+  else if terminal && start < len input then
+    let count = len input - start in ScanStep (to-int (len input)) (Some (part input start count)) None
+  else ScanStep (to-int start) None None
+
+-- | Split nonempty words on the Unicode White_Space property, retaining arbitrary non-whitespace bytes exactly.
+scan-words: Bytes -> Bool -> ScanStep
+scan-words input terminal = let start = skip-space input 0 in word-end input start start terminal

@@ -4,8 +4,8 @@ mod common;
 mod numeric_provider;
 
 fn checked_with_nat_method(source: &str, method_body: &str) -> cinch::core::Program {
-    let original = include_str!("../prelude/Data/Nat.cinch");
-    let method = "(<) x y = lt-i64 (nat-cmp x y) 0";
+    let original = include_str!("../../packages/stdlib/data/nat.cinch");
+    let method = "(<) x y = lt-i64 (nat/cmp x y) 0";
     assert_eq!(original.matches(method).count(), 1);
     let mut family = numeric_provider::family().unwrap();
     numeric_provider::replace_method(&mut family, "Data.Nat", original, method, method_body).unwrap();
@@ -19,35 +19,14 @@ fn checked_with_nat_method(source: &str, method_body: &str) -> cinch::core::Prog
 #[test]
 fn compiled_cinch_reflects_only_actual_numeric_equations() {
     let dir = common::project("numeric_body_semantics", &[
-        ("Cinch.TotalSemantics.cinch", include_str!("../../compiler/Cinch.TotalSemantics.cinch")),
+        ("cinch/total-semantics.cinch", include_str!("../../compiler/cinch/total-semantics.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.TotalSemantics.cinch")),
     ]);
     let exe = common::build(&dir, "Main.cinch", "numeric-body-semantics").expect("compile body semantic recognizer");
-    let source = r#"module Main where
-  add :: Nat -> Nat -> Nat
-  add a b = a + b
-  multiply :: Nat -> Nat -> Nat
-  multiply a b = a * b
-  subtract :: Int -> Int -> Int
-  subtract a b = a - b
-  less :: Nat -> Nat -> Bool
-  less a b = a < b
-  swapped :: Nat -> Nat -> Bool
-  swapped a b = b < a
-  constant :: Nat -> Nat -> Bool
-  constant a b = False
-  altered :: Nat -> Nat -> Nat
-  altered a b = a + 2 * b
-  alias :: Nat -> Nat -> Nat
-  alias a b = let same = a in same + b
-  forward :: Nat -> Nat -> Nat
-  forward a b = add a b
-  main :: Int
-  main = 0
-"#;
+    let source = common::cinch_corpus::source("bootstrap_total_semantics", "compiled_cinch_reflects_only_actual_numeric_equations");
     let roots = ["Main.add", "Main.multiply", "Main.subtract", "Main.less", "Main.swapped", "Main.constant", "Main.altered", "Main.alias", "Main.forward"];
     for (label, method, comparison) in [
-        ("actual ordinary Nat order", "(<) x y = lt-i64 (nat-cmp x y) 0", "<"),
+        ("actual ordinary Nat order", "(<) x y = lt-i64 (nat/cmp x y) 0", "<"),
         ("same defining class and slot but different actual body", "(<) x y = False", "opaque"),
     ] {
         let checked = checked_with_nat_method(source, method);
@@ -93,7 +72,7 @@ fn compiled_cinch_reads_closed_bodies_without_inventing_unknown_branch_results()
     definitions.push(def("exhausted", vec![Sort::Nat], Sort::Nat, call("fuel13")));
     let graph = CheckedGraph::check(definitions.clone()).expect("independently check every graph sort and dependency");
     let dir = common::project("total_body_readings", &[
-        ("Cinch.TotalSemantics.cinch", include_str!("../../compiler/Cinch.TotalSemantics.cinch")),
+        ("cinch/total-semantics.cinch", include_str!("../../compiler/cinch/total-semantics.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.TotalBodyReadings.cinch")),
     ]);
     let exe = common::build(&dir, "Main.cinch", "total-body-readings").expect("compile closed-body evaluator");
@@ -120,28 +99,28 @@ fn compiled_cinch_reads_closed_bodies_without_inventing_unknown_branch_results()
 #[test]
 fn compiled_cinch_method_facts_require_the_actual_selected_implementation() {
     let dir = common::project("method_body_authority", &[
-        ("Cinch.Type.cinch", include_str!("../../compiler/Cinch.Type.cinch")),
-        ("Cinch.Core.cinch", include_str!("../../compiler/Cinch.Core.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
+        ("cinch/type.cinch", include_str!("../../compiler/cinch/type.cinch")),
+        ("cinch/core.cinch", include_str!("../../compiler/cinch/core.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.MethodBodyAuthority.cinch")),
     ]);
     let exe = common::build(&dir, "Main.cinch", "method-body-authority").expect("compile selected-method authority checker");
-    let original = include_str!("../prelude/Data/Nat.cinch");
-    let method = "(<) x y = lt-i64 (nat-cmp x y) 0";
+    let original = include_str!("../../packages/stdlib/data/nat.cinch");
+    let method = "(<) x y = lt-i64 (nat/cmp x y) 0";
     assert_eq!(original.matches(method).count(), 1);
     for (body, wanted) in [(method, true), ("(<) x y = False", false)] {
         let mut family = numeric_provider::family().unwrap();
         numeric_provider::replace_method(&mut family, "Data.Nat", original, method, body).unwrap();
-        let user = cinch::driver::parse_source("module Main where\n  main :: Int\n  main = 0\n", "method-provider.cinch", &family.base, &family.exported_fixities).unwrap();
+        let user = cinch::driver::parse_source(common::cinch_corpus::source("bootstrap_total_semantics", "compiled_cinch_method_facts_require_the_actual_selected_implementation"), "method-provider.cinch", &family.base, &family.exported_fixities).unwrap();
         let mut context = cinch::driver::StagingCx::default(); context.fixities = family.fixities; context.fixities.extend(user.fixities);
         let (program, interfaces, _) = cinch::check::check_program_multi(&family.modules, &user.modules, &std::collections::HashMap::new(), &context).unwrap();
         assert!(program.total_bodies.definitions().any(|definition| definition.identity == "Data.String.utf8-encode-width"), "the unrelated definition must actually exist before checking its exclusion from the method closure");
         let folder = dir.join(if wanted { "ordinary" } else { "changed" }); std::fs::create_dir_all(&folder).unwrap();
         let rows = interfaces.iter().filter(|i| i.module != "Main").map(|iface| {
             let path = folder.join(format!("{}.cinchif", iface.module)); std::fs::write(&path, iface.to_json()).unwrap();
-            cinch::lsp::Json::Arr(vec![cinch::lsp::Json::Str(iface.module.clone()), cinch::lsp::Json::Str(iface.iface_hash()), cinch::lsp::Json::Str(path.display().to_string())])
+            cinch::json_util::Json::Arr(vec![cinch::json_util::Json::Str(iface.module.clone()), cinch::json_util::Json::Str(iface.iface_hash()), cinch::json_util::Json::Str(path.display().to_string())])
         }).collect();
-        let manifest = cinch::lsp::Json::obj(vec![("schema", cinch::lsp::Json::Num(1.0)), ("interfaces", cinch::lsp::Json::Arr(rows))]);
+        let manifest = cinch::json_util::Json::obj(vec![("schema", cinch::json_util::Json::Num(1.0)), ("interfaces", cinch::json_util::Json::Arr(rows))]);
         std::fs::write(dir.join("interfaces.json"), manifest.to_text()).unwrap();
         std::fs::write(dir.join("expect-comparison.txt"), if wanted { "actual numeric comparison" } else { "" }).unwrap();
         let output = std::process::Command::new(&exe).current_dir(&dir)

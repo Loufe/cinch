@@ -1,0 +1,1247 @@
+-- | Flat SoA Per-Function IR & LLVM `RAGreedy`-Style Priority-Queue Register Allocator
+-- + Stack-Slot Coloring + Direct AArch64 Code Emitter in Pure Self-Hosted Cinch.
+--
+-- Exact algorithmic parity with `tools/cinch-stage4/src/{regalloc.rs,aarch64.rs}`:
+--   1. Live-interval analysis over flat `IrBuf` with backward-branch (TCO) loop extension.
+--   2. Priority-queue greedy allocation (binary max-heap over `U64Vec`) across 15 ARM64
+--      physical registers: caller-saved `x9, x10, x13, x14, x15` (0 prologue cost) and
+--      callee-saved `x19..x28` (saved/restored only for pairs actually used).
+--   3. Copy-coalescing hints on `IR_MOV` boundaries + loop-weighted eviction cascade (`tryEvict`).
+--   4. Zero-spill constant rematerialization (`movz`/`movn`) + intrusive-list Stack-Slot
+--      Coloring so disjoint spilled ranges share frame slots (zero arbitrary frame/field cap).
+
+-- ── Scalar Primitive Codes ──────────────────────────────────────────────────
+
+import data/bool as bool
+
+sp-add : Int
+sp-add = 1
+sp-sub : Int
+sp-sub = 2
+sp-mul : Int
+sp-mul = 3
+sp-div : Int
+sp-div = 4
+sp-mod : Int
+sp-mod = 5
+sp-eq : Int
+sp-eq = 6
+sp-neq : Int
+sp-neq = 7
+sp-lt : Int
+sp-lt = 8
+sp-le : Int
+sp-le = 9
+sp-gt : Int
+sp-gt = 10
+sp-ge : Int
+sp-ge = 11
+sp-band : Int
+sp-band = 12
+sp-bor : Int
+sp-bor = 13
+sp-bxor : Int
+sp-bxor = 14
+sp-shl : Int
+sp-shl = 15
+sp-shr : Int
+sp-shr = 16
+sp-ult : Int
+sp-ult = 17
+sp-ule : Int
+sp-ule = 18
+sp-ugt : Int
+sp-ugt = 19
+sp-uge : Int
+sp-uge = 20
+sp-udiv : Int
+sp-udiv = 21
+sp-umod : Int
+sp-umod = 22
+sp-not : Int
+sp-not = 23
+sp-bnot : Int
+sp-bnot = 24
+sp-id : Int
+sp-id = 25
+
+-- ── Flat IR Opcodes ─────────────────────────────────────────────────────────
+
+ir-no-vreg : Int
+ir-no-vreg = 0xffffffff
+
+iop-const-i64 : Int
+iop-const-i64 = 1
+iop-const-str : Int
+iop-const-str = 2
+iop-param : Int
+iop-param = 3
+iop-arg : Int
+iop-arg = 4
+iop-mov : Int
+iop-mov = 5
+iop-binop : Int
+iop-binop = 6
+iop-neg : Int
+iop-neg = 7
+iop-not : Int
+iop-not = 8
+iop-bnot : Int
+iop-bnot = 9
+iop-call-def : Int
+iop-call-def = 10
+iop-call-rt : Int
+iop-call-rt = 11
+iop-call-ind : Int
+iop-call-ind = 12
+iop-alloc-obj : Int
+iop-alloc-obj = 13
+iop-alloc-clos : Int
+iop-alloc-clos = 14
+iop-load-tag : Int
+iop-load-tag = 15
+iop-load-field : Int
+iop-load-field = 16
+iop-store-field : Int
+iop-store-field = 17
+iop-fn-addr : Int
+iop-fn-addr = 18
+iop-label : Int
+iop-label = 19
+iop-br : Int
+iop-br = 20
+iop-cbz : Int
+iop-cbz = 21
+iop-cbnz : Int
+iop-cbnz = 22
+iop-cmp-ne-br : Int
+iop-cmp-ne-br = 23
+iop-ret : Int
+iop-ret = 24
+iop-call-ext : Int
+iop-call-ext = 25
+
+-- Location kinds in `RaState`
+loc-dead : Int
+loc-dead = 0
+loc-reg : Int
+loc-reg = 1
+loc-spill : Int
+loc-spill = 2
+loc-remat : Int
+loc-remat = 3
+
+-- Branch fixup kinds
+fx-b : Int
+fx-b = 0
+fx-cbz : Int
+fx-cbz = 1
+fx-cbnz : Int
+fx-cbnz = 2
+fx-bne : Int
+fx-bne = 3
+
+-- Register pool constants: 0..4 caller-saved (x9,x10,x13,x14,x15), 5..14 callee-saved (x19..x28)
+ra-num-caller : Int
+ra-num-caller = 5
+ra-num-regs : Int
+ra-num-regs = 15
+
+ra-pool-to-arm64 : Int -> Int
+ra-pool-to-arm64 p =
+  if p == 0 then 9
+  else if p == 1 then 10
+  else if p == 2 then 13
+  else if p == 3 then 14
+  else if p == 4 then 15
+  else 14 + p
+
+-- ── Flat Reusable `IrBuf` & `RaState` (Allocated Once, Reused Per Function) ─
+
+data IrBuf = {
+  ib-op: Int, -- U8Vec
+  ib-dst: Int, -- U32Vec
+  ib-sa: Int, -- U32Vec
+  ib-sb: Int, -- U32Vec
+  ib-aux: Int, -- U32Vec
+  ib-meta: Int, -- U64Vec[4]: [0]=nvregs, [1]=nlabels, [2]=has_call
+}
+
+ir-buf-new : Int -> IrBuf
+ir-buf-new cap =
+  IrBuf
+    (buf-new cap)
+    (buf-new (shl-u64 cap 2))
+    (buf-new (shl-u64 cap 2))
+    (buf-new (shl-u64 cap 2))
+    (buf-new (shl-u64 cap 2))
+    (buf-resize-zero (buf-new 32) 32)
+
+ir-buf-reset : IrBuf -> Int
+ir-buf-reset ib =
+  let
+    _ = buf-set-len ib.ib-op 0
+    _ = buf-set-len ib.ib-dst 0
+    _ = buf-set-len ib.ib-sa 0
+    _ = buf-set-len ib.ib-sb 0
+    _ = buf-set-len ib.ib-aux 0
+    _ = u64v-set ib.ib-meta 0 0
+    _ = u64v-set ib.ib-meta 1 0
+    _ = u64v-set ib.ib-meta 2 0
+  in 0
+
+ir-alloc-vreg : IrBuf -> Int
+ir-alloc-vreg ib =
+  let
+    v = u64v-get ib.ib-meta 0
+    _ = u64v-set ib.ib-meta 0 (v + 1)
+  in v
+
+ir-alloc-label : IrBuf -> Int
+ir-alloc-label ib =
+  let
+    l = u64v-get ib.ib-meta 1
+    _ = u64v-set ib.ib-meta 1 (l + 1)
+  in l
+
+ir-push : IrBuf -> Int -> Int -> Int -> Int -> Int -> Int
+ir-push ib op dst sa sb aux =
+  let
+    _ = buf-push-u8 ib.ib-op op
+    _ = buf-push-u32 ib.ib-dst dst
+    _ = buf-push-u32 ib.ib-sa sa
+    _ = buf-push-u32 ib.ib-sb sb
+    _ = buf-push-u32 ib.ib-aux aux
+  in 0
+
+data RaState = {
+  ra-start: Int, -- U32Vec[nvregs]
+  ra-end: Int, -- U32Vec[nvregs]
+  ra-uses: Int, -- U32Vec[nvregs]
+  ra-luses: Int, -- U32Vec[nvregs]
+  ra-defs: Int, -- U32Vec[nvregs]
+  ra-flags: Int, -- U8Vec[nvregs]: bit0=crosses_call, bit1=has_remat
+  ra-remat: Int, -- U64Vec[nvregs]
+  ra-hint: Int, -- U32Vec[nvregs]
+  ra-weight: Int, -- U64Vec[nvregs]
+  ra-evict: Int, -- U8Vec[nvregs]
+  ra-pool: Int, -- U32Vec[nvregs] (ir-no-vreg or 0..14)
+  ra-next: Int, -- U32Vec[nvregs] (intrusive next link in reg/slot bucket)
+  ra-loc-k: Int, -- U8Vec[nvregs]
+  ra-loc-v: Int, -- U64Vec[nvregs]
+  ra-reg-head: Int, -- U32Vec[15]
+  ra-slot-head: Int, -- U32Vec[nslots]
+  ra-calls: Int, -- U32Vec of call inst indices
+  ra-lpos: Int, -- U32Vec[nlabels]
+  ra-be-s: Int, -- U32Vec of back-edge loop starts
+  ra-be-e: Int, -- U32Vec of back-edge loop ends
+  ra-heap: Int, -- U64Vec max-heap priority queue
+  ra-spilled: Int, -- U32Vec of spilled vregs
+  ra-fx-w: Int, -- U32Vec branch fixup word_idx
+  ra-fx-l: Int, -- U32Vec branch fixup label_id
+  ra-fx-k: Int, -- U8Vec branch fixup kind
+  ra-lword: Int, -- U32Vec[nlabels] emitted word position
+}
+
+ra-state-new : Int -> RaState
+ra-state-new cap =
+  RaState
+    (buf-new (shl-u64 cap 2))
+    (buf-new (shl-u64 cap 2))
+    (buf-new (shl-u64 cap 2))
+    (buf-new (shl-u64 cap 2))
+    (buf-new (shl-u64 cap 2))
+    (buf-new cap)
+    (buf-new (shl-u64 cap 3))
+    (buf-new (shl-u64 cap 2))
+    (buf-new (shl-u64 cap 3))
+    (buf-new cap)
+    (buf-new (shl-u64 cap 2))
+    (buf-new (shl-u64 cap 2))
+    (buf-new cap)
+    (buf-new (shl-u64 cap 3))
+    (buf-new 64)
+    (buf-new 256)
+    (buf-new 1024)
+    (buf-new 512)
+    (buf-new 64)
+    (buf-new 64)
+    (buf-new (shl-u64 cap 3))
+    (buf-new 1024)
+    (buf-new 1024)
+    (buf-new 1024)
+    (buf-new 256)
+    (buf-new 512)
+
+-- ── Init Helpers ────────────────────────────────────────────────────────────
+
+ra-fill-u32 : Int -> Int -> Int -> Int -> Int
+ra-fill-u32 b i n val =
+  if i >= n then 0
+  else
+    let _ = u32v-set b i val
+    in ra-fill-u32 b (i + 1) n val
+
+ra-is-inline-rt : Int -> Bool
+ra-is-inline-rt rt-id =
+  rt-id == rt-buf-len || rt-id == rt-buf-data
+  || rt-id == rt-buf-get-u8 || rt-id == rt-buf-get-u32 || rt-id == rt-buf-get-u64
+  || rt-id == rt-buf-set-u8 || rt-id == rt-buf-set-u32 || rt-id == rt-buf-set-u64
+  || rt-id == rt-buf-set-u32-be
+
+ra-is-call-op : Int -> Int -> Int -> Bool
+ra-is-call-op op sa sb =
+  if op == iop-call-def || op == iop-call-ind || op == iop-call-ext || op == iop-alloc-clos then True
+  else if op == iop-alloc-obj then sb > 0
+  else if op == iop-call-rt then bool/not (ra-is-inline-rt sa)
+  else False
+
+ra-is-small-remat : Int -> Bool
+ra-is-small-remat val =
+  le-u64 val 0xffff || (val < 0 && val >= (-65536))
+
+ra-rec-def : RaState -> Int -> Int -> Int -> Int
+ra-rec-def ra v pos nv =
+  if v == ir-no-vreg || v >= nv then 0
+  else
+    let
+      s = u32v-get ra.ra-start v
+      e = u32v-get ra.ra-end v
+      _ = if pos < s then u32v-set ra.ra-start v pos else 0
+      _ = if pos > e then u32v-set ra.ra-end v pos else 0
+    in u32v-set ra.ra-defs v (u32v-get ra.ra-defs v + 1)
+
+ra-rec-use : RaState -> Int -> Int -> Int -> Int
+ra-rec-use ra v pos nv =
+  if v == ir-no-vreg || v >= nv then 0
+  else
+    let
+      s = u32v-get ra.ra-start v
+      e = u32v-get ra.ra-end v
+      _ = if pos < s then u32v-set ra.ra-start v pos else 0
+      _ = if pos > e then u32v-set ra.ra-end v pos else 0
+    in u32v-set ra.ra-uses v (u32v-get ra.ra-uses v + 1)
+
+-- ── Pass 1: Live-Interval Scan Over `IrBuf` ─────────────────────────────────
+
+ra-scan-ir : IrBuf -> RaState -> Int -> Int -> Int -> Int
+ra-scan-ir ib ra i n nv =
+  if i >= n then 0
+  else
+    let
+      op = buf-get-u8 ib.ib-op i
+      dst = u32v-get ib.ib-dst i
+      sa = u32v-get ib.ib-sa i
+      sb = u32v-get ib.ib-sb i
+      _ = if ra-is-call-op op sa sb then
+        let
+          _ = u32v-push ra.ra-calls i
+          _ = u64v-set ib.ib-meta 2 1
+        in 0
+      else 0
+      _ = if op == iop-label then
+        u32v-set ra.ra-lpos dst i
+      else if op == iop-br then
+        let lp = u32v-get ra.ra-lpos dst
+        in if lp /= ir-no-vreg && lp < i then
+          let
+            _ = u32v-push ra.ra-be-s lp
+            _ = u32v-push ra.ra-be-e i
+          in 0
+        else 0
+      else if op == iop-cbz || op == iop-cbnz then
+        let
+          _ = ra-rec-use ra sa i nv
+          lp = u32v-get ra.ra-lpos dst
+        in if lp /= ir-no-vreg && lp < i then
+          let
+            _ = u32v-push ra.ra-be-s lp
+            _ = u32v-push ra.ra-be-e i
+          in 0
+        else 0
+      else if op == iop-cmp-ne-br then
+        let
+          _ = ra-rec-use ra sa i nv
+          _ = ra-rec-use ra sb i nv
+          lp = u32v-get ra.ra-lpos dst
+        in if lp /= ir-no-vreg && lp < i then
+          let
+            _ = u32v-push ra.ra-be-s lp
+            _ = u32v-push ra.ra-be-e i
+          in 0
+        else 0
+      else if op == iop-const-i64 then
+        let
+          _ = ra-rec-def ra dst i nv
+          val = bor-u64 sa (shl-u64 sb 32)
+        in if dst < nv && ra-is-small-remat val then
+          let
+            _ = buf-set-u8 ra.ra-flags dst (bor-u64 (buf-get-u8 ra.ra-flags dst) 2)
+            _ = u64v-set ra.ra-remat dst val
+          in 0
+        else 0
+      else if op == iop-const-str || op == iop-param || op == iop-fn-addr
+           || op == iop-alloc-obj || op == iop-call-def || op == iop-call-rt || op == iop-call-ext then
+        ra-rec-def ra dst i nv
+      else if op == iop-arg || op == iop-ret then
+        ra-rec-use ra sa i nv
+      else if op == iop-mov then
+        let
+          _ = ra-rec-use ra sa i nv
+          _ = ra-rec-def ra dst i nv
+          _ = if dst < nv && sa < nv then
+            let
+              _ = if u32v-get ra.ra-hint dst == ir-no-vreg then u32v-set ra.ra-hint dst sa else 0
+              _ = if u32v-get ra.ra-hint sa == ir-no-vreg then u32v-set ra.ra-hint sa dst else 0
+            in 0
+          else 0
+        in 0
+      else if op == iop-binop then
+        let
+          _ = ra-rec-use ra sa i nv
+          _ = ra-rec-use ra sb i nv
+        in ra-rec-def ra dst i nv
+      else if op == iop-neg || op == iop-not || op == iop-bnot
+           || op == iop-load-tag || op == iop-load-field
+           || op == iop-alloc-clos || op == iop-call-ind then
+        let
+          _ = ra-rec-use ra sa i nv
+        in ra-rec-def ra dst i nv
+      else if op == iop-store-field then
+        let
+          _ = ra-rec-use ra dst i nv
+        in ra-rec-use ra sa i nv
+      else 0
+    in ra-scan-ir ib ra (i + 1) n nv
+
+-- ── Pass 2: Extend Intervals Across Backward Loops (TCO) & Loop Bonus ───────
+
+ra-extend-one-loop : RaState -> Int -> Int -> Int -> Int -> Int
+ra-extend-one-loop ra ls le v nv =
+  if v >= nv then 0
+  else
+    let
+      s = u32v-get ra.ra-start v
+      e = u32v-get ra.ra-end v
+      _ = if s /= ir-no-vreg then
+        if s <= ls && e >= ls then
+          let
+            _ = if e < le then u32v-set ra.ra-end v le else 0
+            u = sh-max (u32v-get ra.ra-uses v) 1
+          in u32v-set ra.ra-luses v (u32v-get ra.ra-luses v + u)
+        else if s >= ls && e <= le then
+          let u = sh-max (u32v-get ra.ra-uses v) 1
+          in u32v-set ra.ra-luses v (u32v-get ra.ra-luses v + u)
+        else 0
+      else 0
+    in ra-extend-one-loop ra ls le (v + 1) nv
+
+ra-extend-loops : RaState -> Int -> Int -> Int -> Int
+ra-extend-loops ra bi nb nv =
+  if bi >= nb then 0
+  else
+    let
+      ls = u32v-get ra.ra-be-s bi
+      le = u32v-get ra.ra-be-e bi
+      _ = ra-extend-one-loop ra ls le 0 nv
+    in ra-extend-loops ra (bi + 1) nb nv
+
+-- ── Binary Max-Heap Priority Queue Over `U64Vec` ────────────────────────────
+
+ra-heap-sift-up : Int -> Int -> Int
+ra-heap-sift-up hp idx =
+  if idx <= 0 then 0
+  else
+    let
+      par = shr-u64 (idx - 1) 1
+      cv = u64v-get hp idx
+      pv = u64v-get hp par
+    in if gt-u64 cv pv then
+      let
+        _ = u64v-set hp idx pv
+        _ = u64v-set hp par cv
+      in ra-heap-sift-up hp par
+    else 0
+
+ra-heap-push : Int -> Int -> Int -> Int -> Int
+ra-heap-push hp stg len v =
+  let
+    key = bor-u64 (shl-u64 stg 60) (bor-u64 (shl-u64 (band-u64 len 0xfffffffff) 24) (band-u64 (0xffffff - v) 0xffffff))
+    idx = u64v-push hp key
+  in ra-heap-sift-up hp idx
+
+ra-heap-sift-down : Int -> Int -> Int -> Int
+ra-heap-sift-down hp idx n =
+  let l = shl-u64 idx 1 + 1
+  in if l >= n then 0
+  else
+    let
+      r = l + 1
+      lv = u64v-get hp l
+      best = if r < n && gt-u64 (u64v-get hp r) lv then r else l
+      cv = u64v-get hp idx
+      bv = u64v-get hp best
+    in if gt-u64 bv cv then
+      let
+        _ = u64v-set hp idx bv
+        _ = u64v-set hp best cv
+      in ra-heap-sift-down hp best n
+    else 0
+
+ra-heap-pop-vreg : Int -> Int
+ra-heap-pop-vreg hp =
+  let
+    n = u64v-len hp
+    top = u64v-get hp 0
+    last-v = u64v-get hp (n - 1)
+    _ = buf-set-len hp (shl-u64 (n - 1) 3)
+    _ = if n > 1 then
+      let
+        _ = u64v-set hp 0 last-v
+      in ra-heap-sift-down hp 0 (n - 1)
+    else 0
+  in 0xffffff - band-u64 top 0xffffff
+
+-- ── Pass 3: Binary-Search Call Crossing, Spill Weights & Heap Enqueue ───────
+
+ra-bsearch-call : Int -> Int -> Int -> Int -> Int
+ra-bsearch-call calls lo hi target =
+  if lo >= hi then lo
+  else
+    let mid = shr-u64 (lo + hi) 1
+    in if u32v-get calls mid <= target then
+      ra-bsearch-call calls (mid + 1) hi target
+    else
+      ra-bsearch-call calls lo mid target
+
+ra-prep-intervals : RaState -> Int -> Int -> Int -> Int
+ra-prep-intervals ra v nv ncalls =
+  if v >= nv then 0
+  else
+    let
+      s = u32v-get ra.ra-start v
+      e = u32v-get ra.ra-end v
+      _ = if s /= ir-no-vreg then
+        let
+          fl0 = buf-get-u8 ra.ra-flags v
+          -- Multi-def values cannot be rematerialized
+          fl1 = if u32v-get ra.ra-defs v > 1 then band-u64 fl0 1 else fl0
+          -- Strict interior call check `s < c && c < e`
+          crosses = if ncalls > 0 && s < e then
+            let ci = ra-bsearch-call ra.ra-calls 0 ncalls s
+            in ci < ncalls && u32v-get ra.ra-calls ci < e
+          else False
+          fl2 = if crosses then bor-u64 fl1 1 else fl1
+          _ = buf-set-u8 ra.ra-flags v fl2
+          len = sh-max (e - s) 1
+          wu = u32v-get ra.ra-uses v + u32v-get ra.ra-luses v * 10 + 1
+          rem-scale = if band-u64 fl2 2 /= 0 then 358 else 1024
+          w = (wu * rem-scale) / len
+          _ = u64v-set ra.ra-weight v w
+        in ra-heap-push ra.ra-heap 2 len v
+      else 0
+    in ra-prep-intervals ra (v + 1) nv ncalls
+
+-- ── Pass 4: LLVM `RAGreedy` Priority-Queue Assignment + `tryEvict` ──────────
+
+ra-overlaps : Int -> Int -> Int -> Int -> Bool
+ra-overlaps s1 e1 s2 e2 = s1 <= e2 && s2 <= e1
+
+ra-reg-is-free : RaState -> Int -> Int -> Int -> Int -> Bool
+ra-reg-is-free ra cur s e hint-v =
+  if cur == ir-no-vreg then True
+  else
+    let
+      cs = u32v-get ra.ra-start cur
+      ce = u32v-get ra.ra-end cur
+      ok = if cur == hint-v && (ce == s || e == cs) then True
+           else bool/not (ra-overlaps s e cs ce)
+    in if ok then ra-reg-is-free ra (u32v-get ra.ra-next cur) s e hint-v
+    else False
+
+ra-find-free-reg : RaState -> Int -> Int -> Int -> Int -> Int -> Int
+ra-find-free-reg ra p nregs s e hint-v =
+  if p >= nregs then -1
+  else if ra-reg-is-free ra (u32v-get ra.ra-reg-head p) s e hint-v then p
+  else ra-find-free-reg ra (p + 1) nregs s e hint-v
+
+-- Returns max conflicting weight if evictable, or `-1` if any conflict blocks eviction!
+ra-evict-cost : RaState -> Int -> Int -> Int -> Int -> Int -> Int
+ra-evict-cost ra cur s e my-w max-w =
+  if cur == ir-no-vreg then max-w
+  else
+    let
+      cs = u32v-get ra.ra-start cur
+      ce = u32v-get ra.ra-end cur
+      nxt = u32v-get ra.ra-next cur
+    in if ra-overlaps s e cs ce then
+      let
+        ow = u64v-get ra.ra-weight cur
+        ev = buf-get-u8 ra.ra-evict cur
+      in if ow >= my-w || ev >= 4 then -1
+      else ra-evict-cost ra nxt s e my-w (sh-max max-w ow)
+    else
+      ra-evict-cost ra nxt s e my-w max-w
+
+ra-find-evict-reg : RaState -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+ra-find-evict-reg ra p nregs s e my-w best-p best-w =
+  if p >= nregs then best-p
+  else
+    let c = ra-evict-cost ra (u32v-get ra.ra-reg-head p) s e my-w 0
+    in if c >= 0 && (best-p < 0 || c < best-w) then
+      ra-find-evict-reg ra (p + 1) nregs s e my-w p c
+    else
+      ra-find-evict-reg ra (p + 1) nregs s e my-w best-p best-w
+
+-- Unlink conflicting intervals from `reg-head[p]` and re-enqueue them at stage=1!
+ra-evict-from-reg : RaState -> Int -> Int -> Int -> Int -> Int -> Int
+ra-evict-from-reg ra p prev cur s e =
+  if cur == ir-no-vreg then 0
+  else
+    let
+      nxt = u32v-get ra.ra-next cur
+      cs = u32v-get ra.ra-start cur
+      ce = u32v-get ra.ra-end cur
+    in if ra-overlaps s e cs ce then
+      let
+        _ = if prev == ir-no-vreg then u32v-set ra.ra-reg-head p nxt
+            else u32v-set ra.ra-next prev nxt
+        _ = u32v-set ra.ra-pool cur ir-no-vreg
+        _ = buf-set-u8 ra.ra-evict cur (buf-get-u8 ra.ra-evict cur + 1)
+        _ = ra-heap-push ra.ra-heap 1 (sh-max (ce - cs) 1) cur
+      in ra-evict-from-reg ra p prev nxt s e
+    else
+      ra-evict-from-reg ra p cur nxt s e
+
+ra-assign-to-reg : RaState -> Int -> Int -> Int
+ra-assign-to-reg ra v p =
+  let
+    old-h = u32v-get ra.ra-reg-head p
+    _ = u32v-set ra.ra-next v old-h
+    _ = u32v-set ra.ra-reg-head p v
+  in u32v-set ra.ra-pool v p
+
+ra-greedy-loop : RaState -> Int -> Int -> Int
+ra-greedy-loop ra ncaller nregs =
+  if u64v-len ra.ra-heap == 0 then 0
+  else
+    let
+      v = ra-heap-pop-vreg ra.ra-heap
+      s = u32v-get ra.ra-start v
+      e = u32v-get ra.ra-end v
+      crosses = band-u64 (buf-get-u8 ra.ra-flags v) 1 /= 0
+      pstart = if crosses then ncaller else 0
+      hv = u32v-get ra.ra-hint v
+      -- 1. Try copy-coalescing hint register first!
+      hint-p = if hv /= ir-no-vreg then
+        let hp = u32v-get ra.ra-pool hv
+        in if hp /= ir-no-vreg && hp >= pstart && ra-reg-is-free ra (u32v-get ra.ra-reg-head hp) s e hv then hp
+        else -1
+      else -1
+      chosen = if hint-p >= 0 then hint-p else ra-find-free-reg ra pstart nregs s e hv
+      _ = if chosen >= 0 then
+        ra-assign-to-reg ra v chosen
+      else
+        let
+          ev-p = ra-find-evict-reg ra pstart nregs s e (u64v-get ra.ra-weight v) (-1) 0
+        in if ev-p >= 0 then
+          let
+            _ = ra-evict-from-reg ra ev-p ir-no-vreg (u32v-get ra.ra-reg-head ev-p) s e
+          in ra-assign-to-reg ra v ev-p
+        else
+          u32v-push ra.ra-spilled v
+    in ra-greedy-loop ra ncaller nregs
+
+-- ── Pass 5: Build Final `VRegLoc` + Constant Remat + Stack-Slot Coloring ───
+
+ra-slot-is-free : RaState -> Int -> Int -> Int -> Bool
+ra-slot-is-free ra cur s e =
+  if cur == ir-no-vreg then True
+  else if ra-overlaps s e (u32v-get ra.ra-start cur) (u32v-get ra.ra-end cur) then False
+  else ra-slot-is-free ra (u32v-get ra.ra-next cur) s e
+
+ra-find-free-slot : RaState -> Int -> Int -> Int -> Int -> Int
+ra-find-free-slot ra sl nslots s e =
+  if sl >= nslots then -1
+  else if ra-slot-is-free ra (u32v-get ra.ra-slot-head sl) s e then sl
+  else ra-find-free-slot ra (sl + 1) nslots s e
+
+ra-color-spills : RaState -> Int -> Int -> Int
+ra-color-spills ra i nsp =
+  if i >= nsp then 0
+  else
+    let
+      v = u32v-get ra.ra-spilled i
+      fl = buf-get-u8 ra.ra-flags v
+      _ = if band-u64 fl 2 /= 0 then
+        let
+          _ = buf-set-u8 ra.ra-loc-k v loc-remat
+          _ = u64v-set ra.ra-loc-v v (u64v-get ra.ra-remat v)
+        in 0
+      else
+        let
+          s = u32v-get ra.ra-start v
+          e = u32v-get ra.ra-end v
+          nslots = u32v-len ra.ra-slot-head
+          found = ra-find-free-slot ra 0 nslots s e
+          sl = if found >= 0 then found else u32v-push ra.ra-slot-head ir-no-vreg
+          old-h = u32v-get ra.ra-slot-head sl
+          _ = u32v-set ra.ra-next v old-h
+          _ = u32v-set ra.ra-slot-head sl v
+          _ = buf-set-u8 ra.ra-loc-k v loc-spill
+          _ = u64v-set ra.ra-loc-v v sl
+        in 0
+    in ra-color-spills ra (i + 1) nsp
+
+ra-pool-to-x86 : Int -> Int
+ra-pool-to-x86 p =
+  if p == 0 then 10
+  else if p == 1 then 3
+  else if p == 2 then 12
+  else if p == 3 then 13
+  else if p == 4 then 14
+  else 15
+
+ra-finalize-regs-isa : RaState -> Int -> Int -> Int -> Int -> Int
+ra-finalize-regs-isa ra isa v nv max-c =
+  if v >= nv then max-c
+  else
+    let
+      p = u32v-get ra.ra-pool v
+      ncaller = if isa == 0 then ra-num-caller else 1
+    in if p /= ir-no-vreg then
+      let
+        phys = if isa == 0 then ra-pool-to-arm64 p else ra-pool-to-x86 p
+        _ = buf-set-u8 ra.ra-loc-k v loc-reg
+        _ = u64v-set ra.ra-loc-v v phys
+        nc = if p >= ncaller then sh-max max-c (p - ncaller) else max-c
+      in ra-finalize-regs-isa ra isa (v + 1) nv nc
+    else
+      ra-finalize-regs-isa ra isa (v + 1) nv max-c
+
+-- Returns `(save_units << 32) | num_spill_slots`
+-- `isa == 0`: ARM64 (`save_units` = callee pairs 0..5); `isa == 1`: x86-64 (`save_units` = callee regs 0..5)
+ra-allocate-isa : IrBuf -> RaState -> Int -> Int
+ra-allocate-isa ib ra isa =
+  let
+    nv = u64v-get ib.ib-meta 0
+    nl = u64v-get ib.ib-meta 1
+    ninst = buf-len ib.ib-op
+    ncaller = if isa == 0 then ra-num-caller else 1
+    nregs = if isa == 0 then ra-num-regs else 6
+  in if nv == 0 then 0
+  else
+    let
+      _ = buf-resize-zero ra.ra-start (shl-u64 nv 2)
+      _ = ra-fill-u32 ra.ra-start 0 nv ir-no-vreg
+      _ = buf-resize-zero ra.ra-end (shl-u64 nv 2)
+      _ = buf-resize-zero ra.ra-uses (shl-u64 nv 2)
+      _ = buf-resize-zero ra.ra-luses (shl-u64 nv 2)
+      _ = buf-resize-zero ra.ra-defs (shl-u64 nv 2)
+      _ = buf-resize-zero ra.ra-flags nv
+      _ = buf-resize-zero ra.ra-remat (shl-u64 nv 3)
+      _ = buf-resize-zero ra.ra-hint (shl-u64 nv 2)
+      _ = ra-fill-u32 ra.ra-hint 0 nv ir-no-vreg
+      _ = buf-resize-zero ra.ra-weight (shl-u64 nv 3)
+      _ = buf-resize-zero ra.ra-evict nv
+      _ = buf-resize-zero ra.ra-pool (shl-u64 nv 2)
+      _ = ra-fill-u32 ra.ra-pool 0 nv ir-no-vreg
+      _ = buf-resize-zero ra.ra-next (shl-u64 nv 2)
+      _ = ra-fill-u32 ra.ra-next 0 nv ir-no-vreg
+      _ = buf-resize-zero ra.ra-loc-k nv
+      _ = buf-resize-zero ra.ra-loc-v (shl-u64 nv 3)
+      _ = buf-resize-zero ra.ra-reg-head (shl-u64 nregs 2)
+      _ = ra-fill-u32 ra.ra-reg-head 0 nregs ir-no-vreg
+      _ = buf-set-len ra.ra-slot-head 0
+      _ = buf-set-len ra.ra-calls 0
+      _ = buf-resize-zero ra.ra-lpos (shl-u64 (sh-max nl 1) 2)
+      _ = ra-fill-u32 ra.ra-lpos 0 (sh-max nl 1) ir-no-vreg
+      _ = buf-set-len ra.ra-be-s 0
+      _ = buf-set-len ra.ra-be-e 0
+      _ = buf-set-len ra.ra-heap 0
+      _ = buf-set-len ra.ra-spilled 0
+      _ = ra-scan-ir ib ra 0 ninst nv
+      _ = ra-extend-loops ra 0 (u32v-len ra.ra-be-s) nv
+      _ = ra-prep-intervals ra 0 nv (u32v-len ra.ra-calls)
+      _ = ra-greedy-loop ra ncaller nregs
+      max-c = ra-finalize-regs-isa ra isa 0 nv (-1)
+      _ = ra-color-spills ra 0 (u32v-len ra.ra-spilled)
+      save-units = if max-c < 0 then 0 else if isa == 0 then shr-u64 max-c 1 + 1 else max-c + 1
+      nslots = u32v-len ra.ra-slot-head
+    in bor-u64 (shl-u64 save-units 32) nslots
+
+ra-allocate : IrBuf -> RaState -> Int
+ra-allocate ib ra = ra-allocate-isa ib ra 0
+
+ra-allocate-x86 : IrBuf -> RaState -> Int
+ra-allocate-x86 ib ra = ra-allocate-isa ib ra 1
+
+-- ── Direct ARM64 Emission From `IrBuf` + `RaState` (Zero Frame/Field Cap!) ──
+
+ra-emit-ldr-sp : Int -> Int -> Int -> Int
+ra-emit-ldr-sp wbuf rt off =
+  if off <= 32760 then u32v-push wbuf (a64-ldr-uoff rt r-sp off)
+  else
+    let
+      _ = a64-emit-imm64 wbuf r-x17 off
+      _ = u32v-push wbuf (a64-add-from-sp-reg r-x17 r-x17)
+    in u32v-push wbuf (a64-ldr-uoff rt r-x17 0)
+
+ra-emit-str-sp : Int -> Int -> Int -> Int
+ra-emit-str-sp wbuf rt off =
+  if off <= 32760 then u32v-push wbuf (a64-str-uoff rt r-sp off)
+  else
+    let
+      _ = a64-emit-imm64 wbuf r-x17 off
+      _ = u32v-push wbuf (a64-add-from-sp-reg r-x17 r-x17)
+    in u32v-push wbuf (a64-str-uoff rt r-x17 0)
+
+ra-emit-ldr-field : Int -> Int -> Int -> Int -> Int
+ra-emit-ldr-field wbuf rt base boff =
+  if boff <= 32760 then u32v-push wbuf (a64-ldr-uoff rt base boff)
+  else
+    let _ = a64-emit-imm64 wbuf r-x17 boff
+    in u32v-push wbuf (a64-ldr-x-reg rt base r-x17)
+
+ra-emit-str-field : Int -> Int -> Int -> Int -> Int
+ra-emit-str-field wbuf rt base boff =
+  if boff <= 32760 then u32v-push wbuf (a64-str-uoff rt base boff)
+  else
+    let _ = a64-emit-imm64 wbuf r-x17 boff
+    in u32v-push wbuf (a64-str-x-reg rt base r-x17)
+
+ra-load-vreg : RaState -> Int -> Int -> Int -> Int -> Int
+ra-load-vreg ra wbuf v scratch sp-base =
+  let
+    k = buf-get-u8 ra.ra-loc-k v
+    lv = u64v-get ra.ra-loc-v v
+  in if k == loc-reg then lv
+  else if k == loc-remat then
+    let _ = a64-emit-imm64 wbuf scratch lv
+    in scratch
+  else if k == loc-spill then
+    let _ = ra-emit-ldr-sp wbuf scratch (sp-base + shl-u64 lv 3)
+    in scratch
+  else
+    let _ = u32v-push wbuf (a64-movz scratch 0 0)
+    in scratch
+
+ra-dst-reg : RaState -> Int -> Int
+ra-dst-reg ra v =
+  if buf-get-u8 ra.ra-loc-k v == loc-reg then u64v-get ra.ra-loc-v v else r-x16
+
+ra-store-dst : RaState -> Int -> Int -> Int -> Int -> Int
+ra-store-dst ra wbuf v reg sp-base =
+  if buf-get-u8 ra.ra-loc-k v == loc-spill then
+    ra-emit-str-sp wbuf reg (sp-base + shl-u64 (u64v-get ra.ra-loc-v v) 3)
+  else 0
+
+ra-save-callee : Int -> Int -> Int -> Int
+ra-save-callee wbuf p n =
+  if p >= n then 0
+  else
+    let
+      r1 = 19 + shl-u64 p 1
+      off = 16 + shl-u64 p 4
+      _ = u32v-push wbuf (a64-str-uoff r1 r-sp off)
+      _ = u32v-push wbuf (a64-str-uoff (r1 + 1) r-sp (off + 8))
+    in ra-save-callee wbuf (p + 1) n
+
+ra-rest-callee : Int -> Int -> Int -> Int
+ra-rest-callee wbuf p n =
+  if p >= n then 0
+  else
+    let
+      r1 = 19 + shl-u64 p 1
+      off = 16 + shl-u64 p 4
+      _ = u32v-push wbuf (a64-ldr-uoff r1 r-sp off)
+      _ = u32v-push wbuf (a64-ldr-uoff (r1 + 1) r-sp (off + 8))
+    in ra-rest-callee wbuf (p + 1) n
+
+ra-emit-binop-inst : Int -> Int -> Int -> Int -> Int -> Int
+ra-emit-binop-inst wbuf sp rd ra-r rb-r =
+  if sp == sp-add then u32v-push wbuf (a64-add-reg rd ra-r rb-r)
+  else if sp == sp-sub then u32v-push wbuf (a64-sub-reg rd ra-r rb-r)
+  else if sp == sp-mul then u32v-push wbuf (a64-mul rd ra-r rb-r)
+  else if sp == sp-div then u32v-push wbuf (a64-sdiv rd ra-r rb-r)
+  else if sp == sp-mod then
+    let _ = u32v-push wbuf (a64-sdiv r-x11 ra-r rb-r)
+    in u32v-push wbuf (a64-msub rd r-x11 rb-r ra-r)
+  else if sp == sp-udiv then u32v-push wbuf (a64-udiv rd ra-r rb-r)
+  else if sp == sp-umod then
+    let _ = u32v-push wbuf (a64-udiv r-x11 ra-r rb-r)
+    in u32v-push wbuf (a64-msub rd r-x11 rb-r ra-r)
+  else if sp == sp-band then u32v-push wbuf (a64-and-reg rd ra-r rb-r)
+  else if sp == sp-bor then u32v-push wbuf (a64-orr-reg rd ra-r rb-r)
+  else if sp == sp-bxor then u32v-push wbuf (a64-eor-reg rd ra-r rb-r)
+  else if sp == sp-shl then u32v-push wbuf (a64-lslv rd ra-r rb-r)
+  else if sp == sp-shr then u32v-push wbuf (a64-lsrv rd ra-r rb-r)
+  else
+    let
+      _ = u32v-push wbuf (a64-cmp-reg ra-r rb-r)
+      cond = if sp == sp-eq then c-eq
+             else if sp == sp-neq then c-ne
+             else if sp == sp-lt then c-lt
+             else if sp == sp-le then c-le
+             else if sp == sp-gt then c-gt
+             else if sp == sp-ge then c-ge
+             else if sp == sp-ult then c-lo
+             else if sp == sp-ule then c-ls
+             else if sp == sp-ugt then c-hi
+             else c-hs
+    in u32v-push wbuf (a64-cset rd cond)
+
+ra-add-reloc : Int -> Int -> Int -> Int -> Int -> Int -> Int
+ra-add-reloc rw rt rk widx tgt kind =
+  let
+    _ = u32v-push rw widx
+    _ = u32v-push rt tgt
+    _ = buf-push-u8 rk kind
+  in 0
+
+ra-add-fixup : RaState -> Int -> Int -> Int -> Int
+ra-add-fixup ra widx lid fk =
+  let
+    _ = u32v-push ra.ra-fx-w widx
+    _ = u32v-push ra.ra-fx-l lid
+    _ = buf-push-u8 ra.ra-fx-k fk
+  in 0
+
+ra-emit-insts : IrBuf -> RaState -> Int -> Int -> Int -> Int -> Int -> Int
+ra-emit-insts ib ra wbuf rw rt rk sp-base i =
+  if i >= buf-len ib.ib-op then 0
+  else
+    let
+      op = buf-get-u8 ib.ib-op i
+      dst = u32v-get ib.ib-dst i
+      sa = u32v-get ib.ib-sa i
+      sb = u32v-get ib.ib-sb i
+      aux = u32v-get ib.ib-aux i
+      _ = if op == iop-const-i64 then
+        let lk = buf-get-u8 ra.ra-loc-k dst
+        in if lk == loc-dead || lk == loc-remat then 0
+        else
+          let
+            rd = ra-dst-reg ra dst
+            val = bor-u64 sa (shl-u64 sb 32)
+            _ = a64-emit-imm64 wbuf rd val
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-const-str then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            rd = ra-dst-reg ra dst
+            w = u32v-push wbuf (a64-adrp rd 0)
+            _ = u32v-push wbuf (a64-add-imm rd rd 0)
+            _ = ra-add-reloc rw rt rk w sa rl-rodata-adrp-add
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-param then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            rd = ra-dst-reg ra dst
+            preg = sh-min sa 7
+            _ = if rd /= preg then u32v-push wbuf (a64-mov-reg rd preg) else 0
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-arg then
+        let
+          areg = sh-min dst 7
+          rs = ra-load-vreg ra wbuf sa areg sp-base
+        in if rs /= areg then u32v-push wbuf (a64-mov-reg areg rs) else 0
+      else if op == iop-mov then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            rd = ra-dst-reg ra dst
+            rs = ra-load-vreg ra wbuf sa rd sp-base
+            _ = if rd /= rs then u32v-push wbuf (a64-mov-reg rd rs) else 0
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-binop then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            ra-r = ra-load-vreg ra wbuf sa r-x16 sp-base
+            rb-r = ra-load-vreg ra wbuf sb r-x12 sp-base
+            rd = ra-dst-reg ra dst
+            _ = ra-emit-binop-inst wbuf aux rd ra-r rb-r
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-neg then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            ra-r = ra-load-vreg ra wbuf sa r-x16 sp-base
+            rd = ra-dst-reg ra dst
+            _ = u32v-push wbuf (a64-sub-reg rd r-xzr ra-r)
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-not then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            ra-r = ra-load-vreg ra wbuf sa r-x16 sp-base
+            rd = ra-dst-reg ra dst
+            _ = u32v-push wbuf (a64-cmp-imm ra-r 0)
+            _ = u32v-push wbuf (a64-cset rd c-eq)
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-bnot then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            ra-r = ra-load-vreg ra wbuf sa r-x16 sp-base
+            rd = ra-dst-reg ra dst
+            _ = u32v-push wbuf (a64-mvn rd ra-r)
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-call-def then
+        let
+          w = u32v-push wbuf (a64-bl 0)
+          _ = ra-add-reloc rw rt rk w sa rl-bl26-def
+        in if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            rd = ra-dst-reg ra dst
+            _ = if rd /= r-x0 then u32v-push wbuf (a64-mov-reg rd r-x0) else 0
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-call-ext then
+        let
+          w = u32v-push wbuf (a64-bl 0)
+          _ = ra-add-reloc rw rt rk w sa rl-bl26-extern
+        in if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            rd = ra-dst-reg ra dst
+            _ = if rd /= r-x0 then u32v-push wbuf (a64-mov-reg rd r-x0) else 0
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-call-ind then
+        let
+          rf = ra-load-vreg ra wbuf sa r-x16 sp-base
+          _ = u32v-push wbuf (a64-blr rf)
+        in if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            rd = ra-dst-reg ra dst
+            _ = if rd /= r-x0 then u32v-push wbuf (a64-mov-reg rd r-x0) else 0
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-call-rt then
+        let
+          dead = buf-get-u8 ra.ra-loc-k dst == loc-dead
+          rd = ra-dst-reg ra dst
+          _ = if sa == rt-buf-len then
+            if dead then 0 else u32v-push wbuf (a64-ldr-uoff rd r-x0 8)
+          else if sa == rt-buf-data then
+            if dead then 0 else u32v-push wbuf (a64-ldr-uoff rd r-x0 0)
+          else if sa == rt-buf-get-u8 then
+            if dead then 0
+            else
+              let _ = u32v-push wbuf (a64-ldr-uoff r-x16 r-x0 0)
+              in u32v-push wbuf (a64-ldrb-reg rd r-x16 r-x1)
+          else if sa == rt-buf-get-u32 then
+            if dead then 0
+            else
+              let _ = u32v-push wbuf (a64-ldr-uoff r-x16 r-x0 0)
+              in u32v-push wbuf (a64-ldr-w-reg rd r-x16 r-x1)
+          else if sa == rt-buf-get-u64 then
+            if dead then 0
+            else
+              let _ = u32v-push wbuf (a64-ldr-uoff r-x16 r-x0 0)
+              in u32v-push wbuf (a64-ldr-x-reg rd r-x16 r-x1)
+          else if sa == rt-buf-set-u8 then
+            let
+              _ = u32v-push wbuf (a64-ldr-uoff r-x16 r-x0 0)
+              _ = u32v-push wbuf (a64-strb-reg r-x2 r-x16 r-x1)
+            in if bool/not dead && rd /= r-x0 then u32v-push wbuf (a64-mov-reg rd r-x0) else 0
+          else if sa == rt-buf-set-u32 then
+            let
+              _ = u32v-push wbuf (a64-ldr-uoff r-x16 r-x0 0)
+              _ = u32v-push wbuf (a64-str-w-reg r-x2 r-x16 r-x1)
+            in if bool/not dead && rd /= r-x0 then u32v-push wbuf (a64-mov-reg rd r-x0) else 0
+          else if sa == rt-buf-set-u64 then
+            let
+              _ = u32v-push wbuf (a64-ldr-uoff r-x16 r-x0 0)
+              _ = u32v-push wbuf (a64-str-x-reg r-x2 r-x16 r-x1)
+            in if bool/not dead && rd /= r-x0 then u32v-push wbuf (a64-mov-reg rd r-x0) else 0
+          else if sa == rt-buf-set-u32-be then
+            let
+              _ = u32v-push wbuf (a64-rev32 r-x11 r-x2)
+              _ = u32v-push wbuf (a64-ldr-uoff r-x16 r-x0 0)
+              _ = u32v-push wbuf (a64-str-w-reg r-x11 r-x16 r-x1)
+            in if bool/not dead && rd /= r-x0 then u32v-push wbuf (a64-mov-reg rd r-x0) else 0
+          else
+            let
+              w = u32v-push wbuf (a64-bl 0)
+              _ = ra-add-reloc rw rt rk w sa rl-bl26-rt
+            in if bool/not dead && rd /= r-x0 then u32v-push wbuf (a64-mov-reg rd r-x0) else 0
+        in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-alloc-obj then
+        let
+          dead = buf-get-u8 ra.ra-loc-k dst == loc-dead
+          rd = ra-dst-reg ra dst
+          _ = if sb == 0 then
+            if dead then 0 else a64-emit-imm64 wbuf rd sa
+          else
+            let
+              _ = a64-emit-imm64 wbuf r-x0 (shl-u64 sb 3)
+              _ = a64-emit-imm64 wbuf r-x1 sa
+              _ = u32v-push wbuf (a64-movz r-x2 0 0)
+              w = u32v-push wbuf (a64-bl 0)
+              _ = ra-add-reloc rw rt rk w rt-alloc-ctor rl-bl26-rt
+            in if bool/not dead && rd /= r-x0 then u32v-push wbuf (a64-mov-reg rd r-x0) else 0
+        in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-alloc-clos then
+        let
+          rf = ra-load-vreg ra wbuf sa r-x0 sp-base
+          _ = if rf /= r-x0 then u32v-push wbuf (a64-mov-reg r-x0 rf) else 0
+          _ = u32v-push wbuf (a64-movz r-x1 1 0)
+          _ = a64-emit-imm64 wbuf r-x2 sb
+          _ = u32v-push wbuf (a64-movz r-x3 0 0)
+          w = u32v-push wbuf (a64-bl 0)
+          _ = ra-add-reloc rw rt rk w rt-alloc-closure rl-bl26-rt
+        in if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            rd = ra-dst-reg ra dst
+            _ = if rd /= r-x0 then u32v-push wbuf (a64-mov-reg rd r-x0) else 0
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-load-tag then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            ro = ra-load-vreg ra wbuf sa r-x12 sp-base
+            rd = ra-dst-reg ra dst
+            _ = if rd /= ro then u32v-push wbuf (a64-mov-reg rd ro) else 0
+            _ = u32v-push wbuf (a64-cmp-imm-lsl12 ro 1)
+            _ = u32v-push wbuf (a64-b-cond c-lo 3)
+            _ = u32v-push wbuf (a64-ldur rd ro (-8))
+            _ = u32v-push wbuf (a64-and-mask24 rd rd)
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-load-field then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            ro = ra-load-vreg ra wbuf sa r-x16 sp-base
+            rd = ra-dst-reg ra dst
+            _ = ra-emit-ldr-field wbuf rd ro (shl-u64 sb 3)
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-store-field then
+        let
+          ro = ra-load-vreg ra wbuf dst r-x16 sp-base
+          rv = ra-load-vreg ra wbuf sa r-x12 sp-base
+        in ra-emit-str-field wbuf rv ro (shl-u64 sb 3)
+      else if op == iop-fn-addr then
+        if buf-get-u8 ra.ra-loc-k dst == loc-dead then 0
+        else
+          let
+            rd = ra-dst-reg ra dst
+            w = u32v-push wbuf a64-nop
+            _ = u32v-push wbuf (a64-adr rd 0)
+            _ = ra-add-reloc rw rt rk w sa rl-fn-adrp-add
+          in ra-store-dst ra wbuf dst rd sp-base
+      else if op == iop-label then
+        u32v-set ra.ra-lword dst (u32v-len wbuf)
+      else if op == iop-br then
+        let w = u32v-push wbuf (a64-b 0)
+        in ra-add-fixup ra w dst fx-b
+      else if op == iop-cbz then
+        let
+          rc = ra-load-vreg ra wbuf sa r-x16 sp-base
+          w = u32v-push wbuf (a64-cbz rc 0)
+        in ra-add-fixup ra w dst fx-cbz
+      else if op == iop-cbnz then
+        let
+          rc = ra-load-vreg ra wbuf sa r-x16 sp-base
+          w = u32v-push wbuf (a64-cbnz rc 0)
+        in ra-add-fixup ra w dst fx-cbnz
+      else if op == iop-cmp-ne-br then
+        let
+          ra-r = ra-load-vreg ra wbuf sa r-x16 sp-base
+          rb-r = ra-load-vreg ra wbuf sb r-x12 sp-base
+          _ = u32v-push wbuf (a64-cmp-reg ra-r rb-r)
+          w = u32v-push wbuf (a64-b-cond c-ne 0)
+        in ra-add-fixup ra w dst fx-bne
+      else if op == iop-ret then
+        if sa /= ir-no-vreg then
+          let rv = ra-load-vreg ra wbuf sa r-x0 sp-base
+          in if rv /= r-x0 then u32v-push wbuf (a64-mov-reg r-x0 rv) else 0
+        else u32v-push wbuf (a64-movz r-x0 0 0)
+      else 0
+    in ra-emit-insts ib ra wbuf rw rt rk sp-base (i + 1)
+
+ra-patch-fixups : RaState -> Int -> Int -> Int -> Int
+ra-patch-fixups ra wbuf i n =
+  if i >= n then 0
+  else
+    let
+      widx = u32v-get ra.ra-fx-w i
+      lid = u32v-get ra.ra-fx-l i
+      fk = buf-get-u8 ra.ra-fx-k i
+      tgt = u32v-get ra.ra-lword lid
+      delta = tgt - widx
+      _ = if fk == fx-b then
+        u32v-set wbuf widx (a64-b delta)
+      else if fk == fx-cbz then
+        let reg = band-u64 (u32v-get wbuf widx) 31
+        in u32v-set wbuf widx (a64-cbz reg delta)
+      else if fk == fx-cbnz then
+        let reg = band-u64 (u32v-get wbuf widx) 31
+        in u32v-set wbuf widx (a64-cbnz reg delta)
+      else
+        u32v-set wbuf widx (a64-b-cond c-ne delta)
+    in ra-patch-fixups ra wbuf (i + 1) n
+
+ra-compile-fn-to-arm64 : IrBuf -> RaState -> Int -> Int -> Int -> Int -> Int
+ra-compile-fn-to-arm64 ib ra wbuf rw rt rk =
+  let
+    packed = ra-allocate ib ra
+    save-pairs = shr-u64 packed 32
+    nslots = band-u64 packed 0xffffffff
+    has-call = u64v-get ib.ib-meta 2 /= 0
+    need-frame = has-call || save-pairs > 0 || nslots > 0
+    sp-base = 16 + shl-u64 save-pairs 4
+    frame = if need-frame then sh-align-up (sp-base + shl-u64 nslots 3) 16 else 0
+    nl = sh-max (u64v-get ib.ib-meta 1) 1
+    _ = buf-resize-zero ra.ra-lword (shl-u64 nl 2)
+    _ = buf-set-len ra.ra-fx-w 0
+    _ = buf-set-len ra.ra-fx-l 0
+    _ = buf-set-len ra.ra-fx-k 0
+    -- Prologue (0 instructions for pure-register leaf functions!)
+    _ = if need-frame then
+      let
+        _ = if frame <= 504 then
+          u32v-push wbuf (a64-stp-pre r-x29 r-x30 r-sp (-frame))
+        else if frame <= 4080 then
+          let
+            _ = u32v-push wbuf (a64-sub-imm r-sp r-sp frame)
+            _ = u32v-push wbuf (a64-str-uoff r-x29 r-sp 0)
+            _ = u32v-push wbuf (a64-str-uoff r-x30 r-sp 8)
+          in 0
+        else
+          let
+            _ = a64-emit-imm64 wbuf r-x16 frame
+            _ = u32v-push wbuf (a64-sub-sp-reg r-x16)
+            _ = u32v-push wbuf (a64-str-uoff r-x29 r-sp 0)
+            _ = u32v-push wbuf (a64-str-uoff r-x30 r-sp 8)
+          in 0
+        _ = u32v-push wbuf (a64-mov-sp r-x29 r-sp)
+      in ra-save-callee wbuf 0 save-pairs
+    else 0
+    -- Emit register-allocated ARM64 body
+    _ = ra-emit-insts ib ra wbuf rw rt rk sp-base 0
+    -- Patch all intra-function branches
+    _ = ra-patch-fixups ra wbuf 0 (u32v-len ra.ra-fx-w)
+    -- Epilogue
+    _ = if need-frame then
+      let
+        _ = ra-rest-callee wbuf 0 save-pairs
+      in if frame <= 504 then
+        u32v-push wbuf (a64-ldp-post r-x29 r-x30 r-sp frame)
+      else if frame <= 4080 then
+        let
+          _ = u32v-push wbuf (a64-ldr-uoff r-x29 r-sp 0)
+          _ = u32v-push wbuf (a64-ldr-uoff r-x30 r-sp 8)
+        in u32v-push wbuf (a64-add-imm r-sp r-sp frame)
+      else
+        let
+          _ = u32v-push wbuf (a64-ldr-uoff r-x29 r-sp 0)
+          _ = u32v-push wbuf (a64-ldr-uoff r-x30 r-sp 8)
+          _ = a64-emit-imm64 wbuf r-x16 frame
+        in u32v-push wbuf (a64-add-sp-reg r-x16)
+    else 0
+  in u32v-push wbuf a64-ret

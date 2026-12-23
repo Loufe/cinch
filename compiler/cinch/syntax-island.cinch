@@ -1,0 +1,348 @@
+-- Expand declared grammars before ordinary parsing, preserving source lines.
+import algebra/semigroup
+import cinch/syntax-island/declaration (
+  ImpErr, ImpNone, ImpOkModAs, ImpOkModList, ImpOkPath, MSEmpty, ModSyntaxTable,
+  attr-has-no-macros, bind-module-import-list, collect-identifiers-bytes, find-line-start-back,
+  followed-by-module-header, mod-syntax-lookup-exact, prescan-module-syntaxes,
+  resolve-module-grammar, scan-syntax-decl-block, skip-attr-bracket, skip-horiz-ws-bytes,
+  try-parse-import-syntax, try-parse-module-header-named
+)
+import cinch/syntax-island/grammar (
+  SAEmpty, SyntaxAliases, SyntaxCache, bind-syntax-alias, empty-syntax-cache,
+  load-syntax-grammar, lookup-syntax-alias
+)
+import cinch/syntax-island/lexical (
+  MkSyntaxExpandError, SyntaxExpandError, advance-one-scalar, count-nl-range,
+  flatten-single-line, format-syntax-error, is-ascii-ws-byte, is-decl-expansion,
+  is-horiz-ws-byte, is-ident-start-byte, repeat-newlines, scan-ident-invocation, scan-word-end,
+  skip-host-token-bytes, skip-line-comment-bytes, slice-bytes-safe, slice-to-str,
+  starts-ascii-at, unescape-source-label
+)
+import cinch/syntax-island/matcher (ACEmpty, IslandCtx, ParseState, parse-and-expand-island)
+import data/bytes as w-bytes
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
+import data/list (reverse)
+import data/nat (saturating-sub)
+import data/option (Option, Some, None)
+import data/result (Result, Ok, Err)
+import data/string as w-string
+import prim/machine (lt-i64)
+
+export expand-syntax-islands, expand-syntax-islands-detailed, expand-syntax-islands-pure
+export expand-syntax-islands-with-cache
+
+-- Expand nested syntax islands inside an already-registered region (used for
+-- `host: true` recursive expansion where imports cannot appear).
+expand-region-bytes: String -> Option String -> SyntaxAliases -> HashMap String Unit -> Bool -> Bytes -> Nat -> Nat -> Bool -> SyntaxCache -> Nat -> Nat -> Result SyntaxExpandError (Bytes, SyntaxCache, Nat, Nat)
+expand-region-bytes source-file label-opt aliases used no-macros bs base-line base-col preserve-nl cache fresh-next exps =
+  let len = w-bytes/len bs in
+  expand-region-loop source-file label-opt aliases used no-macros bs len base-line base-col preserve-nl cache fresh-next exps 0 0 base-line base-col Nil
+
+#[diverges]
+expand-region-loop: String -> Option String -> SyntaxAliases -> HashMap String Unit -> Bool -> Bytes -> Nat -> Nat -> Nat -> Bool -> SyntaxCache -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> List String -> Result SyntaxExpandError (Bytes, SyntaxCache, Nat, Nat)
+expand-region-loop source-file label-opt aliases used no-macros bs len base-line base-col preserve-nl cache fresh-next exps pos copied ln cl acc =
+  if pos >= len || pos >= w-bytes/len bs then
+    let tail = slice-to-str bs copied len in
+    let out-str = w-string/concat-all (reverse (Cons tail acc)) in
+    Ok (w-string/to-bytes out-str, cache, fresh-next, exps)
+  else
+    let disp = case label-opt of Some l -> l; None -> source-file in
+    case skip-host-token-bytes bs pos len of
+      Err msg -> Err (MkSyntaxExpandError disp ln cl msg)
+      Ok (Some next) ->
+        let (next2, ln2, cl2) = advance-line-col bs pos next ln cl in
+        expand-region-loop source-file label-opt aliases used no-macros bs len base-line base-col preserve-nl cache fresh-next exps next2 copied ln2 cl2 acc
+      Ok None ->
+        case scan-ident-invocation bs pos len of
+          Some (alias, body-start) ->
+            case lookup-syntax-alias alias aliases of
+              None ->
+                -- Skip past the unregistered identifier so suffixes aren't re-checked.
+                let id-end = saturating-sub body-start 2 in
+                expand-region-loop source-file label-opt aliases used no-macros bs len base-line base-col preserve-nl cache fresh-next exps id-end copied ln (cl + saturating-sub id-end pos) acc
+              Some grammar ->
+                if no-macros then
+                  Err (MkSyntaxExpandError disp ln cl ("syntax island '" <> alias <> "!{...}' rejected under #[no-macros] policy"))
+                else
+                  let rem-bytes = slice-bytes-safe bs body-start len in
+                  let (_, body-ln, body-cl) = advance-line-col bs pos body-start ln cl in
+                  let ctx = IslandCtx grammar source-file label-opt aliases rem-bytes (w-bytes/len rem-bytes) body-ln body-cl used no-macros in
+                  let st0 = ParseState ACEmpty 0 0 fresh-next exps cache 0 "" in
+                  case parse-and-expand-island ctx st0 of
+                    Err err -> Err err
+                    Ok (raw-out, end-rel, st1) ->
+                      let island-end = body-start + end-rel in
+                      let span-nl = count-nl-range bs pos island-end 0 in
+                      let flat-out = flatten-single-line raw-out in
+                      let nl-pad = if preserve-nl then repeat-newlines span-nl Nil else "" in
+                      let wrapped =
+                            if preserve-nl && is-decl-expansion flat-out then
+                              w-string/concat flat-out nl-pad
+                            else
+                              w-string/concat-all ["( ", flat-out, nl-pad, " )"] in
+                      let prefix = slice-to-str bs copied pos in
+                      let (_, next-ln, next-cl) = advance-line-col bs pos island-end ln cl in
+                      expand-region-loop source-file label-opt aliases used no-macros bs len base-line base-col preserve-nl (st1.ps-cache) (st1.ps-fresh-next) (st1.ps-expansions) island-end island-end next-ln next-cl (Cons wrapped (Cons prefix acc))
+          None ->
+            let b = w-bytes/get bs pos in
+            if is-ident-start-byte b then
+              let id-end = scan-word-end bs (pos + 1) len in
+              expand-region-loop source-file label-opt aliases used no-macros bs len base-line base-col preserve-nl cache fresh-next exps id-end copied ln (cl + saturating-sub id-end pos) acc
+            else
+              let (next, ln2, cl2) = advance-one-scalar bs pos len ln cl in
+              expand-region-loop source-file label-opt aliases used no-macros bs len base-line base-col preserve-nl cache fresh-next exps next copied ln2 cl2 acc
+#[decreases(target-off - pos)]
+advance-line-col: Bytes -> Nat -> Nat -> Nat -> Nat -> (Nat, Nat, Nat)
+advance-line-col bs pos target-off ln cl =
+  if pos >= target-off || pos >= w-bytes/len bs then (pos, ln, cl)
+  else
+    let b = w-bytes/get bs pos in
+    if b == 10 then advance-line-col bs (pos + 1) target-off (ln + 1) 1
+    else if b < 128 || b >= 192 then advance-line-col bs (pos + 1) target-off ln (cl + 1)
+    else advance-line-col bs (pos + 1) target-off ln cl
+
+-- Top-level module-aware scanner tracking `-- source:` labels, `module ... where`,
+-- `#[no-macros]`, `syntax <name> where`, `import syntax`, and `<alias>!{...}` invocations.
+data ScanState = {
+  ss-source-file: String,
+  ss-label-opt: Option String,
+  ss-cur-module: Option String,
+  ss-aliases: SyntaxAliases,
+  ss-mod-syntaxes: ModSyntaxTable,
+  ss-no-macros: Bool,
+  ss-pending-no-macros: Bool,
+  ss-used-idents: HashMap String Unit,
+  ss-cache: SyntaxCache,
+  ss-fresh-next: Nat,
+  ss-expansions: Nat,
+
+}
+join-comma-names: List String -> String
+join-comma-names xs = case xs of
+  Nil -> ""
+  Cons a Nil -> a
+  Cons a rest -> a <> ", " <> join-comma-names rest
+
+#[diverges]
+scan-file-bytes: ScanState -> Bytes -> Nat -> Nat -> Nat -> Nat -> Nat -> Bool -> List String -> [IO] Result SyntaxExpandError (Bytes, SyntaxCache)
+scan-file-bytes ss bs len pos copied ln cl at-line-head acc =
+  if pos >= len || pos >= w-bytes/len bs then
+    let tail = slice-to-str bs copied len in
+    let out-bytes = w-string/to-bytes (w-string/concat-all (reverse (Cons tail acc))) in
+    Ok (out-bytes, ss.ss-cache)
+  else
+    let disp = case ss.ss-label-opt of Some l -> l; None -> ss.ss-source-file in
+    if cl == 1 && starts-ascii-at bs pos len "-- source: " then
+      let line-end = skip-line-comment-bytes bs (pos + 11) len in
+      let clean-end =
+            let last = saturating-sub line-end 1 in
+            if line-end > pos + 11 then
+              if last < w-bytes/len bs then
+                if w-bytes/get bs last == 13 then last else line-end
+              else line-end
+            else line-end in
+      let raw-lbl = slice-to-str bs (pos + 11) clean-end in
+      let lbl = unescape-source-label raw-lbl in
+      let next-ss = ScanState (ss.ss-source-file) (Some lbl) None SAEmpty (ss.ss-mod-syntaxes) False False (ss.ss-used-idents) (ss.ss-cache) (ss.ss-fresh-next) (ss.ss-expansions) in
+      let (_, ln2, cl2) = advance-line-col bs pos line-end ln cl in
+      scan-file-bytes next-ss bs len line-end copied ln2 cl2 False acc
+    else case skip-host-token-bytes bs pos len of
+      Err msg -> Err (MkSyntaxExpandError disp ln cl msg)
+      Ok (Some next) ->
+        let (_, ln2, cl2) = advance-line-col bs pos next ln cl in
+        scan-file-bytes ss bs len next copied ln2 cl2 False acc
+      Ok None ->
+        if at-line-head && is-horiz-ws-byte (w-bytes/get bs pos) then
+          let next-p = skip-horiz-ws-bytes bs pos len in
+          let next-cl = cl + saturating-sub next-p pos in
+          scan-file-bytes ss bs len next-p copied ln next-cl True acc
+        else case skip-attr-bracket bs pos len of
+          Some (attr-body, after-attr) ->
+            let has-nm = attr-has-no-macros attr-body in
+            let is-mod-next = if has-nm then followed-by-module-header bs after-attr len else False in
+            let next-ss =
+                  if has-nm then
+                    ScanState (ss.ss-source-file) (ss.ss-label-opt) (ss.ss-cur-module) (ss.ss-aliases) (ss.ss-mod-syntaxes) True (ss.ss-pending-no-macros || is-mod-next) (ss.ss-used-idents) (ss.ss-cache) (ss.ss-fresh-next) (ss.ss-expansions)
+                  else ss in
+            let (_, ln2, cl2) = advance-line-col bs pos after-attr ln cl in
+            scan-file-bytes next-ss bs len after-attr copied ln2 cl2 False acc
+          None ->
+            let handled-mod = if at-line-head then try-parse-module-header-named bs pos len else None in
+            case handled-mod of
+              Some (mod-name, after-mod) ->
+                let next-ss = ScanState (ss.ss-source-file) (ss.ss-label-opt) (Some mod-name) SAEmpty (ss.ss-mod-syntaxes) (ss.ss-pending-no-macros) False (ss.ss-used-idents) (ss.ss-cache) (ss.ss-fresh-next) (ss.ss-expansions) in
+                let (_, ln2, cl2) = advance-line-col bs pos after-mod ln cl in
+                scan-file-bytes next-ss bs len after-mod copied ln2 cl2 False acc
+              None ->
+                let syn-decl-opt =
+                      if at-line-head then
+                        let ls = find-line-start-back bs pos in
+                        scan-syntax-decl-block bs ls pos len
+                      else None in
+                case syn-decl-opt of
+                  Some (syn-name, _, block-end) ->
+                    let next-aliases = case ss.ss-cur-module of
+                          Some mname -> case mod-syntax-lookup-exact mname syn-name (ss.ss-mod-syntaxes) of
+                            Some g -> case bind-syntax-alias syn-name g (ss.ss-aliases) of
+                              Ok a2 -> a2
+                              Err _ -> ss.ss-aliases
+                            None -> ss.ss-aliases
+                          None -> ss.ss-aliases in
+                    let span-nl = count-nl-range bs pos block-end 0 in
+                    let nl-pad = repeat-newlines span-nl Nil in
+                    let prefix = slice-to-str bs copied pos in
+                    let replacement = w-string/concat-all ["-- syntax decl ", syn-name, nl-pad] in
+                    let next-ss = ScanState (ss.ss-source-file) (ss.ss-label-opt) (ss.ss-cur-module) next-aliases (ss.ss-mod-syntaxes) (ss.ss-no-macros) False (ss.ss-used-idents) (ss.ss-cache) (ss.ss-fresh-next) (ss.ss-expansions) in
+                    let (_, ln2, cl2) = advance-line-col bs pos block-end ln cl in
+                    scan-file-bytes next-ss bs len block-end block-end ln2 cl2 False (Cons replacement (Cons prefix acc))
+                  None ->
+                    let imp-res = if at-line-head then try-parse-import-syntax bs pos len else ImpNone in
+                    case imp-res of
+                      ImpErr err-pos msg ->
+                        let (_, err-ln, err-cl) = advance-line-col bs pos err-pos ln cl in
+                        Err (MkSyntaxExpandError disp err-ln err-cl msg)
+                      ImpOkPath indent rel-path alias line-end ->
+                        if ss.ss-no-macros then
+                          Err (MkSyntaxExpandError disp ln cl ("syntax import '" <> alias <> "' rejected under #[no-macros] policy"))
+                        else case load-syntax-grammar (ss.ss-cache) (ss.ss-source-file) (ss.ss-label-opt) rel-path of
+                          Err msg -> Err (MkSyntaxExpandError disp ln cl msg)
+                          Ok (grammar, next-cache) ->
+                            case bind-syntax-alias alias grammar (ss.ss-aliases) of
+                              Err msg -> Err (MkSyntaxExpandError disp ln cl msg)
+                              Ok next-aliases ->
+                                let prefix = slice-to-str bs copied (saturating-sub pos (w-string/byte-length indent)) in
+                                let replacement = w-string/concat-all [indent, "-- syntax import ", alias] in
+                                let next-ss = ScanState (ss.ss-source-file) (ss.ss-label-opt) (ss.ss-cur-module) next-aliases (ss.ss-mod-syntaxes) (ss.ss-no-macros) False (ss.ss-used-idents) next-cache (ss.ss-fresh-next) (ss.ss-expansions) in
+                                let (_, ln2, cl2) = advance-line-col bs pos line-end ln cl in
+                                scan-file-bytes next-ss bs len line-end line-end ln2 cl2 False (Cons replacement (Cons prefix acc))
+                      ImpOkModAs indent mod-name alias line-end ->
+                        if ss.ss-no-macros then
+                          Err (MkSyntaxExpandError disp ln cl ("syntax import '" <> alias <> "' rejected under #[no-macros] policy"))
+                        else case resolve-module-grammar (ss.ss-source-file) (ss.ss-label-opt) mod-name None alias (ss.ss-mod-syntaxes) of
+                          Err msg -> Err (MkSyntaxExpandError disp ln cl msg)
+                          Ok (grammar, next-ms) ->
+                            case bind-syntax-alias alias grammar (ss.ss-aliases) of
+                              Err msg -> Err (MkSyntaxExpandError disp ln cl msg)
+                              Ok next-aliases ->
+                                let prefix = slice-to-str bs copied (saturating-sub pos (w-string/byte-length indent)) in
+                                let replacement = w-string/concat-all [indent, "-- syntax import ", alias] in
+                                let next-ss = ScanState (ss.ss-source-file) (ss.ss-label-opt) (ss.ss-cur-module) next-aliases next-ms (ss.ss-no-macros) False (ss.ss-used-idents) (ss.ss-cache) (ss.ss-fresh-next) (ss.ss-expansions) in
+                                let (_, ln2, cl2) = advance-line-col bs pos line-end ln cl in
+                                scan-file-bytes next-ss bs len line-end line-end ln2 cl2 False (Cons replacement (Cons prefix acc))
+                      ImpOkModList indent mod-name items line-end ->
+                        if ss.ss-no-macros then
+                          Err (MkSyntaxExpandError disp ln cl ("syntax import from '" <> mod-name <> "' rejected under #[no-macros] policy"))
+                        else case bind-module-import-list (ss.ss-source-file) (ss.ss-label-opt) mod-name items (ss.ss-aliases) (ss.ss-mod-syntaxes) Nil of
+                          Err msg -> Err (MkSyntaxExpandError disp ln cl msg)
+                          Ok (next-aliases, next-ms, imported-names) ->
+                            let prefix = slice-to-str bs copied (saturating-sub pos (w-string/byte-length indent)) in
+                            let replacement = w-string/concat-all [indent, "-- syntax import ", join-comma-names imported-names] in
+                            let next-ss = ScanState (ss.ss-source-file) (ss.ss-label-opt) (ss.ss-cur-module) next-aliases next-ms (ss.ss-no-macros) False (ss.ss-used-idents) (ss.ss-cache) (ss.ss-fresh-next) (ss.ss-expansions) in
+                            let (_, ln2, cl2) = advance-line-col bs pos line-end ln cl in
+                            scan-file-bytes next-ss bs len line-end line-end ln2 cl2 False (Cons replacement (Cons prefix acc))
+                      ImpNone ->
+                        case scan-ident-invocation bs pos len of
+                          Some (alias, body-start) ->
+                            case lookup-syntax-alias alias (ss.ss-aliases) of
+                              None ->
+                                let id-end = saturating-sub body-start 2 in
+                                let next-ss = clear-pending-nm ss in
+                                scan-file-bytes next-ss bs len id-end copied ln (cl + saturating-sub id-end pos) False acc
+                              Some grammar ->
+                                if ss.ss-no-macros then
+                                  Err (MkSyntaxExpandError disp ln cl ("syntax island '" <> alias <> "!{...}' rejected under #[no-macros] policy"))
+                                else
+                                  let rem-bytes = slice-bytes-safe bs body-start len in
+                                  let (_, body-ln, body-cl) = advance-line-col bs pos body-start ln cl in
+                                  let ctx = IslandCtx grammar (ss.ss-source-file) (ss.ss-label-opt) (ss.ss-aliases) rem-bytes (w-bytes/len rem-bytes) body-ln body-cl (ss.ss-used-idents) (ss.ss-no-macros) in
+                                  let st0 = ParseState ACEmpty 0 0 (ss.ss-fresh-next) (ss.ss-expansions) (ss.ss-cache) 0 "" in
+                                  case parse-and-expand-island ctx st0 of
+                                    Err err -> Err err
+                                    Ok (raw-out, end-rel, st1) ->
+                                      let island-end = body-start + end-rel in
+                                      let span-nl = count-nl-range bs pos island-end 0 in
+                                      let flat-out = flatten-single-line raw-out in
+                                      let nl-pad = repeat-newlines span-nl Nil in
+                                      let wrapped =
+                                            if is-decl-expansion flat-out then
+                                              w-string/concat flat-out nl-pad
+                                            else
+                                              w-string/concat-all ["( ", flat-out, nl-pad, " )"] in
+                                      let prefix = slice-to-str bs copied pos in
+                                      let next-ss = ScanState (ss.ss-source-file) (ss.ss-label-opt) (ss.ss-cur-module) (ss.ss-aliases) (ss.ss-mod-syntaxes) (ss.ss-no-macros) False (ss.ss-used-idents) (st1.ps-cache) (st1.ps-fresh-next) (st1.ps-expansions) in
+                                      let (_, ln2, cl2) = advance-line-col bs pos island-end ln cl in
+                                      scan-file-bytes next-ss bs len island-end island-end ln2 cl2 False (Cons wrapped (Cons prefix acc))
+                          None ->
+                            let b = w-bytes/get bs pos in
+                            if b == 10 then
+                              scan-file-bytes ss bs len (pos + 1) copied (ln + 1) 1 True acc
+                            else if is-ident-start-byte b then
+                              let id-end = scan-word-end bs (pos + 1) len in
+                              let next-ss = clear-pending-nm ss in
+                              scan-file-bytes next-ss bs len id-end copied ln (cl + saturating-sub id-end pos) False acc
+                            else
+                              let next-ss = if is-ascii-ws-byte b then ss else clear-pending-nm ss in
+                              let (next, ln2, cl2) = advance-one-scalar bs pos len ln cl in
+                              scan-file-bytes next-ss bs len next copied ln2 cl2 False acc
+
+clear-pending-nm: ScanState -> ScanState
+clear-pending-nm ss =
+  if ss.ss-pending-no-macros then
+    ScanState (ss.ss-source-file) (ss.ss-label-opt) (ss.ss-cur-module) (ss.ss-aliases) (ss.ss-mod-syntaxes) (ss.ss-no-macros) False (ss.ss-used-idents) (ss.ss-cache) (ss.ss-fresh-next) (ss.ss-expansions)
+  else ss
+
+import-syntax-needle: Bytes
+import-syntax-needle = w-string/to-bytes "import syntax"
+
+syntax-decl-needle: Bytes
+syntax-decl-needle = w-string/to-bytes "syntax "
+
+has-import-syntax-bytes: Bytes -> Bool
+has-import-syntax-bytes bs =
+  not (lt-i64 (w-bytes/find-substring-from bs 0 import-syntax-needle) 0)
+    || not (lt-i64 (w-bytes/find-substring-from bs 0 syntax-decl-needle) 0)
+
+-- Public entry points
+expand-syntax-islands-detailed: SyntaxCache -> String -> Bytes -> [IO] Result SyntaxExpandError (Bytes, SyntaxCache)
+expand-syntax-islands-detailed cache source-file input =
+  if not (has-import-syntax-bytes input) then
+    Ok (input, cache)
+  else
+    let len = w-bytes/len input in
+    case prescan-module-syntaxes source-file input len 0 (Some source-file) True MSEmpty of
+      Err msg -> Err (MkSyntaxExpandError source-file 1 1 msg)
+      Ok mod-syntaxes ->
+        let used = collect-identifiers-bytes input 0 len hash-map/empty in
+        let ss0 = ScanState source-file None (Some source-file) SAEmpty mod-syntaxes False False used cache 0 0 in
+        scan-file-bytes ss0 input len 0 0 1 1 True Nil
+
+expand-syntax-islands-with-cache: SyntaxCache -> String -> Bytes -> [IO] Result String (Bytes, SyntaxCache)
+expand-syntax-islands-with-cache cache source-file input =
+  case expand-syntax-islands-detailed cache source-file input of
+    Ok res -> Ok res
+    Err err -> Err (format-syntax-error err)
+
+expand-syntax-islands: String -> Bytes -> [IO] Result String Bytes
+expand-syntax-islands source-file input =
+  if not (has-import-syntax-bytes input) then
+    Ok input
+  else
+    case expand-syntax-islands-detailed empty-syntax-cache source-file input of
+      Ok (out, _) -> Ok out
+      Err err -> Err (format-syntax-error err)
+
+-- Pure helper expanding registered syntax islands with an explicit alias map
+-- (no filesystem access).
+expand-syntax-islands-pure: SyntaxAliases -> String -> Bytes -> Result String Bytes
+expand-syntax-islands-pure aliases source-file input =
+  case aliases of
+    SAEmpty -> Ok input
+    _ ->
+      let len = w-bytes/len input in
+      let used = collect-identifiers-bytes input 0 len hash-map/empty in
+      let no-macros =
+            not (lt-i64 (w-bytes/find-substring-from input 0 (w-string/to-bytes "#[no-macros]")) 0) in
+      case expand-region-bytes source-file None aliases used no-macros input 1 1 True empty-syntax-cache 0 0 of
+        Ok (out, _, _, _) -> Ok out
+        Err err -> Err (format-syntax-error err)

@@ -1,0 +1,94 @@
+import algebra/semigroup
+import data/json
+import data/machine
+import engine/types
+import net/http/types as Http
+import text/scan hiding (join)
+import web
+import web/html as Html
+import web/live/template as Live
+import data/bytes as w-bytes
+import data/string as w-string
+
+
+has-substr: String -> String -> Bool
+has-substr needle haystack = string-contains needle haystack
+
+bytes-to-str: Bytes -> String
+bytes-to-str bs = case w-string/from-bytes bs of
+  Some s -> s
+  None -> ""
+
+main: [IO, MVar] Int
+main =
+  let secret = w-string/to-bytes "facade-secret" in
+  let page = Html/render-html (( (Html/html-frag [(Html/html-el "p" [(Html/html-attr "class" ("hi"))] [(Html/html-text ("hello <facade>"))])]) )) in
+  let html-ok = has-substr "&lt;facade&gt;" page in
+  let live-s = Live/render-live-html-string (( (Live/live-frag [(Live/live-el "div" [(Live/live-event "click" ("ping"))] [(Live/live-dyn-text ("ok"))])]) )) in
+  let live-ok = has-substr "phx-click=\"ping\"" live-s in
+  let ping-route =
+        dir-provide (dir-get <&> dir-path-exact "/ping")
+          (\_ -> dir-complete-text 200 "pong") in
+  let app = web-app-with-route ping-route web-app-empty in
+  let srv = sim-server-new app secret in
+  do
+    http-ok <-
+          has-substr "pong"
+            (bytes-to-str
+              (sim-http1-exchange srv
+                (w-string/to-bytes "GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n")))
+    ws-ctx <-
+          mk-request-ctx Http/Get "/socket" ""
+            [ MkHeaderPair "Upgrade" "websocket"
+            , MkHeaderPair "Connection" "Upgrade"
+            , MkHeaderPair "Sec-WebSocket-Key" "dGhlIHNhbXBsZSBub25jZQ=="
+            ]
+            (w-bytes/new 0)
+    ws-ok <- (
+          case web-server-ws-upgrade-response ws-ctx of
+            None -> False
+            Some r ->
+              resp-status r == 101
+                && (case lookup-header "sec-websocket-accept" (resp-headers r) of
+                      Some accept -> accept == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+                      None -> False)
+        )
+    echo-ok <- (
+          case pubsub-new-standalone 0 16 8 32 of
+            None -> False
+            Some ps ->
+              case channel-shard-new ps 16 2 4 of
+                None -> do
+                  _dp <- pubsub-destroy ps
+                  False
+                Some shard -> do
+                  h <- channel-shard-open shard 1 1 0
+                  jf <- PhoenixFrame
+                        { pf-join-ref = Some "1"
+                        , pf-ref = Some "1"
+                        , pf-topic = "room:echo"
+                        , pf-event = "phx_join"
+                        , pf-payload = JObjEnd
+                        }
+                  pf <- PhoenixFrame
+                        { pf-join-ref = Some "1"
+                        , pf-ref = Some "2"
+                        , pf-topic = "room:echo"
+                        , pf-event = "echo"
+                        , pf-payload = JObj "msg" (JStr "ping") JObjEnd
+                        }
+                  _rj <- channel-shard-dispatch-frame shard h jf
+                  rp <- channel-shard-dispatch-frame shard h pf
+                  frame-rt <- (
+                        case phoenix-decode-frame (phoenix-encode-frame pf) of
+                          Ok dec -> dec.pf-event == "echo" && rp.pf-event == "phx_reply"
+                          Err _ -> False
+                      )
+                  _c <- channel-shard-close shard h
+                  _ds <- channel-shard-destroy shard
+                  _dp <- pubsub-destroy ps
+                  frame-rt
+        )
+    plan <- scale-compute-plan scale-config-default2m
+    scale-ok <- eq-u32 plan.sp-shards 16 && plan.sp-fits-budget
+    if html-ok && live-ok && http-ok && ws-ok && echo-ok && scale-ok then 0 else 1

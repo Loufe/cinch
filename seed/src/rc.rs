@@ -92,6 +92,7 @@ fn concrete(c: Class) -> Class {
 /// ([`crate::core::share_repeated_subterms`]): that needs the final
 /// specialized program and must precede counting, which balances each
 /// unit separately.
+#[crate::grows_stack]
 pub fn insert(program: Program, profile: &crate::core::TargetProfile) -> crate::Result<Program> {
     insert_with(program, profile, None)
 }
@@ -144,6 +145,7 @@ pub fn insert_closed(program: Program, profile: &crate::core::TargetProfile) -> 
 /// `boundary` is `None` for the all-owned convention ([`insert`]); a
 /// closed program is the boundary that defines everything and imports
 /// nothing.
+#[crate::grows_stack]
 fn insert_with(
     program: Program,
     profile: &crate::core::TargetProfile,
@@ -170,6 +172,7 @@ pub fn insert_closed_with_projection(program: Program, profile: &crate::core::Ta
         Some(&Boundary { modules: &[], imported: &none, closed: true }), Some(projection))
 }
 
+#[crate::grows_stack]
 fn insert_with_projection_impl(
     mut program: Program,
     profile: &crate::core::TargetProfile,
@@ -201,18 +204,37 @@ fn insert_with_projection_impl(
     // An open program runs a lending unit's body in a word-typed worker
     // behind its owned symbol (`crate::core::LentEntry`), which a wide
     // position cannot cross; a wide unit there keeps every parameter owned.
+    // A tail-call group shares one worker signature, so a wide member keeps
+    // the whole group owned.
     if boundary.is_some_and(|b| !b.closed) {
-        let wide: std::collections::HashSet<&str> = program
+        let mut wide: std::collections::HashSet<&str> = program
             .fns
             .iter()
             .filter(|f| {
                 f.repr.result.is_some_and(|c| c == crate::repr::Class::Wide || c.is_val())
                     || f.repr.params.iter().any(|c| *c == crate::repr::Class::Wide || c.is_val())
             })
-            .map(|f| f.id.0.as_str())
+            .map(|f| f.id.as_str())
             .collect();
+        wide.extend(
+            program
+                .imported_units
+                .iter()
+                .filter(|(_, u)| {
+                    u.result.is_some_and(|c| c == crate::repr::Class::Wide || c.is_val())
+                        || u.params.iter().any(|c| *c == crate::repr::Class::Wide || c.is_val())
+                })
+                .map(|(name, _)| name.as_str()),
+        );
         if !wide.is_empty() {
-            modes.retain(|k, _| !wide.contains(k.as_str()));
+            let wide_groups: std::collections::HashSet<String> = crate::core::tail_groups(&program)
+                .into_iter()
+                .filter(|(group, _)| group.members.iter().any(|m| wide.contains(m.as_str())))
+                .flat_map(|(group, _)| group.members)
+                .collect();
+            modes.retain(|k, _| {
+                prims.contains(k.as_str()) || !(wide.contains(k.as_str()) || wide_groups.contains(k.as_str()))
+            });
         }
     }
     program.lent = modes.iter().filter(|(k, _)| prims.contains(*k)).map(|(k, m)| (k.clone(), m.clone())).collect();
@@ -237,9 +259,37 @@ fn insert_with_projection_impl(
             program.lent_entries.insert(unit.clone(), entry);
         }
     }
-    let results: HashMap<String, Class> = program.fns.iter()
-        .filter_map(|f| f.repr.result.map(|c| (f.id.0.clone(), concrete(c))))
+    let mut results: HashMap<String, Class> = program
+        .imported_units
+        .iter()
+        .filter_map(|(k, u)| u.result.map(|c| (k.clone(), concrete(c))))
         .collect();
+    for f in &program.fns {
+        if let Some(c) = f.repr.result {
+            results.insert(f.id.to_string(), concrete(c));
+        }
+    }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        use rayon::prelude::*;
+        let trace = verifying() && std::env::var_os("CINCH_RC_TRACE").is_some();
+        program.fns.par_iter_mut().try_for_each(|f| -> crate::Result<()> {
+            if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
+                return Ok(());
+            }
+            let borrowed = borrowed_params(&modes, f);
+            let body = transform(f, &modes, &borrowed, &ctors, &results);
+            if trace {
+                verify(f, &body, &modes, &borrowed).map_err(|m| {
+                    eprintln!("cinch-rc: {}\n  input: {:?}\n  output: {:?}", f.id, f.body, body);
+                    crate::Error::plain(format!("compiler bug: ownership verifier rejected {}: {m}", f.id))
+                })?;
+            }
+            f.body = body;
+            Ok(())
+        })?;
+    }
+    #[cfg(target_os = "wasi")]
     for f in &mut program.fns {
         if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
             continue;
@@ -281,16 +331,37 @@ pub(crate) fn verifying() -> bool {
 /// pass that runs after counting and moves or rewrites a body calls this on
 /// what it produced: the certificate has to cover the program code
 /// generation reads, not the one the counting pass handed over.
+#[crate::grows_stack]
 pub fn verify_program(program: &Program) -> crate::Result<()> {
     let modes: Modes = program.borrowed.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let globals: HashMap<&str, &FnDef> = program.fns.iter().map(|f| (f.id.0.as_str(), f)).collect();
+    let globals: HashMap<&str, &FnDef> = program.fns.iter().map(|f| (f.id.as_str(), f)).collect();
+    #[cfg(not(target_os = "wasi"))]
+    {
+        use rayon::prelude::*;
+        program.fns.par_iter().try_for_each(|f| -> crate::Result<()> {
+            if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
+                return Ok(());
+            }
+            let borrowed = borrowed_params(&modes, f);
+            verify_body(&param_classes(f), &f.body, &modes, &borrowed, Some(&globals), Some(&program.imported_units))
+                .map_err(|m| crate::Error::plain(format!("compiler bug: ownership verifier rejected {}: {m}", f.id)))
+        })?;
+    }
+    #[cfg(target_os = "wasi")]
     for f in &program.fns {
         if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
             continue;
         }
         let borrowed = borrowed_params(&modes, f);
-        verify_body(&param_classes(f), &f.body, &modes, &borrowed, Some(&globals))
-            .map_err(|m| crate::Error::plain(format!("compiler bug: ownership verifier rejected {}: {m}", f.id)))?;
+        verify_body(
+            &param_classes(f),
+            &f.body,
+            &modes,
+            &borrowed,
+            Some(&globals),
+            Some(&program.imported_units),
+        )
+        .map_err(|m| crate::Error::plain(format!("compiler bug: ownership verifier rejected {}: {m}", f.id)))?;
     }
     Ok(())
 }
@@ -330,6 +401,7 @@ impl BorrowReport {
             details.entry((unit.to_string(), param)).or_insert(detail);
         }
     }
+    #[crate::grows_stack]
     fn reuse_scrutinees(&mut self, body: &Core, ctors: &Ctors) -> Set {
         let mut out = Set::new();
         if self.work_enabled {
@@ -365,25 +437,25 @@ impl BorrowReport {
                 continue;
             }
             for (i, class) in param_classes(f).into_iter().enumerate().filter(|(_, c)| counted(*c)) {
-                let lent = modes.get(&f.id.0).is_some_and(|m| m[i]);
+                let lent = modes.get(f.id.as_str()).is_some_and(|m| m[i]);
                 let reason = if !closed && (f.repr.result == Some(Class::Wide) || f.repr.params.contains(&Class::Wide)) {
                     "wide-boundary"
                 } else if lent {
                     "lent"
                 } else if program.main.as_ref() == Some(&f.id) {
                     "entry"
-                } else if excluded.contains(&f.id.0) {
+                } else if excluded.contains(f.id.as_str()) {
                     "owned-boundary"
-                } else if !defines(&f.id.0) {
+                } else if !defines(&f.id.symbol()) {
                     "imported-owned"
                 } else {
-                    reasons.get(&(f.id.0.clone(), i)).copied().unwrap_or("owned")
+                    reasons.get(&(f.id.to_string(), i)).copied().unwrap_or("owned")
                 };
                 let mut row = serde_json::json!({
-                    "unit": f.id.0, "param": i + 1, "class": format!("{class:?}"), "reason": reason
+                    "unit": f.id.symbol(), "param": i + 1, "class": format!("{class:?}"), "reason": reason
                 });
                 if reason == "owned-use" {
-                    if let Some(detail) = self.owned_details.as_ref().and_then(|d| d.get(&(f.id.0.clone(), i))) {
+                    if let Some(detail) = self.owned_details.as_ref().and_then(|d| d.get(&(f.id.to_string(), i))) {
                         row["use"] = (*detail).into();
                     }
                 }
@@ -403,7 +475,7 @@ impl BorrowReport {
 }
 
 fn borrowed_params(modes: &Modes, f: &FnDef) -> Set {
-    modes.get(&f.id.0).map_or_else(Set::new, |m| (0..m.len()).filter(|i| m[*i]).collect())
+    modes.get(f.id.as_str()).map_or_else(Set::new, |m| (0..m.len()).filter(|i| m[*i]).collect())
 }
 
 /// Generic child traversal omits application heads. These walkers need
@@ -440,13 +512,15 @@ fn computed_call_head(e: &Core) -> Option<&Core> {
 /// reaches the same rule from the other side (`OwnReason.isForced` for a
 /// reset target, `PropagateBorrow`), and without it the two passes cancel:
 /// a borrowed scrutinee never reaches the unique path a reuse needs.
+#[crate::grows_stack]
 fn reuse_scrutinees<const MEASURE: bool>(body: &Core, ctors: &Ctors, out: &mut Set, work: &mut BorrowWork) {
     if MEASURE { work.reuse_nodes += 1; }
     if let Core::Case { scrut, alts } = body {
         if let Core::Var(p) = &**scrut {
             for a in alts {
-                if let CPat::Con { tag, fields, .. } = &a.pat {
-                    if reuse_allocation_anywhere::<MEASURE>(&a.body, fields.len(), *tag, ctors, work) {
+                if let CPat::Con { tag, fields, classes } = &a.pat {
+                    let layout = ReuseLayout::of(fields.len(), classes.iter().copied());
+                    if reuse_allocation_anywhere::<MEASURE>(&a.body, layout, *tag, ctors, work) {
                         out.insert(p.0);
                     }
                 }
@@ -461,6 +535,7 @@ fn reuse_scrutinees<const MEASURE: bool>(body: &Core, ctors: &Ctors, out: &mut S
     }
 }
 
+#[crate::grows_stack]
 fn borrow_modes(
     program: &Program,
     ctors: &Ctors,
@@ -479,7 +554,7 @@ fn borrow_modes(
     // what that object published, or none (owned).
     let mut fixed: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Some(main) = &program.main {
-        excluded.insert(main.0.clone());
+        excluded.insert(main.to_string());
     }
     if let crate::core::GlobalAllocatorPlan::Custom { alloc_fn, free_fn, realloc_fn } =
         &program.global_allocator
@@ -501,24 +576,26 @@ fn borrow_modes(
     }
     let mut modes: Modes = HashMap::new();
     let mut prims: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // A primitive's wrapper takes its lent convention at its own symbol,
-    // with no owned entry beside it, and an object emits it `linkonce_odr`
-    // under the runtime name every other object and the stage compiler
-    // also define: a mixture of conventions would be resolved by the
-    // linker, not by anyone who knows. So only a closed program lends to
-    // primitives.
-    let lend_prims = boundary.closed;
+    // In an open object, a lent primitive runs its zero-RC body in a
+    // module-private `@"<sym>#borrow"` worker while keeping its public
+    // `linkonce_odr` / exported `@"<sym>"` entry owned, matching the
+    // self-hosted compiler (`RuntimeIr.Ownership`). That avoids link-time
+    // convention mismatches across objects while eliminating per-call RC
+    // retain/release inside `base.o` and `library.o`.
+    let lend_prims = true;
     for f in &program.fns {
-        if f.ctor.is_some() || f.meta.prim_body || excluded.contains(&f.id.0) {
+        if f.ctor.is_some() || f.meta.prim_body || excluded.contains(f.id.as_str()) {
             continue;
         }
         if f.prim.is_some() && !lend_prims {
             continue;
         }
-        if f.prim.is_none() && !defines(&f.id.0) {
-            if let Some((m, _)) = boundary.imported.get(&f.id.0).filter(|(m, _)| m.len() == f.arity() && m.iter().any(|b| *b)) {
-                modes.insert(f.id.0.clone(), m.clone());
-                fixed.insert(f.id.0.clone());
+        if !defines(&f.id.symbol()) {
+            if f.prim.is_none() {
+                if let Some((m, _)) = boundary.imported.get(f.id.as_str()).filter(|(m, _)| m.len() == f.arity() && m.iter().any(|b| *b)) {
+                    modes.insert(f.id.to_string(), m.clone());
+                    fixed.insert(f.id.to_string());
+                }
             }
             continue;
         }
@@ -528,10 +605,23 @@ fn borrow_modes(
             .map(|(i, c)| counted(c) && f.prim.is_none_or(|op| !crate::codegen::prim_consumes(op, i)))
             .collect();
         if m.iter().any(|b| *b) {
-            modes.insert(f.id.0.clone(), m);
+            modes.insert(f.id.to_string(), m);
             if f.prim.is_some() {
-                prims.insert(f.id.0.clone());
+                prims.insert(f.id.to_string());
             }
+        }
+    }
+    for (symbol, (m, _)) in boundary.imported {
+        if defines(symbol) || modes.contains_key(symbol) || excluded.contains(symbol.as_str()) {
+            continue;
+        }
+        if program
+            .imported_units
+            .get(symbol)
+            .is_some_and(|u| m.len() == u.params.len() && m.iter().any(|b| *b))
+        {
+            modes.insert(symbol.clone(), m.clone());
+            fixed.insert(symbol.clone());
         }
     }
     for (symbol, op) in prim_ops {
@@ -547,10 +637,10 @@ fn borrow_modes(
     let units: Vec<(&FnDef, UnitFacts)> = program
         .fns
         .iter()
-        .filter(|f| f.prim.is_none() && f.ctor.is_none() && !f.meta.prim_body && defines(&f.id.0))
+        .filter(|f| f.prim.is_none() && f.ctor.is_none() && !f.meta.prim_body && defines(&f.id.symbol()))
         .map(|f| (f, UnitFacts::of(&param_classes(f), &f.body)))
         .collect();
-    let index: HashMap<&str, usize> = units.iter().enumerate().map(|(i, (f, _))| (f.id.0.as_str(), i)).collect();
+    let index: HashMap<&str, usize> = units.iter().enumerate().map(|(i, (f, _))| (f.id.as_str(), i)).collect();
     // Who calls each unit directly: a change to a unit's modes revisits
     // its callers (their parameters may now flow into an owned position)
     // and the unit itself (its tail calls see its own parameters).
@@ -588,7 +678,7 @@ fn borrow_modes(
             let mut details = report.reasons.as_ref().map(|_| HashMap::new());
             owned_uses(&f.body, &names, &modes, cx, &mut owned, &mut details, "return");
             for &p in &owned {
-                report.record_owned(&f.id.0, p, details.as_ref().and_then(|d| d.get(&p)).copied().unwrap_or("other"));
+                report.record_owned(&f.id.symbol(), p, details.as_ref().and_then(|d| d.get(&p)).copied().unwrap_or("other"));
             }
             // A reuse target is owned by construction (Lean's forced
             // ownership rule for a reset target).
@@ -605,16 +695,16 @@ fn borrow_modes(
                 if cache_reuse { reuse_checked[u] = true; }
             }
             for &p in &owned {
-                report.record(&f.id.0, p, "reuse");
+                report.record(&f.id.symbol(), p, "reuse");
             }
             owned.retain(|p| mine.contains(p));
             if !owned.is_empty() {
-                let m = modes.get_mut(&f.id.0).expect("a unit with borrowed parameters");
+                let m = modes.get_mut(f.id.as_str()).expect("a unit with borrowed parameters");
                 for p in &owned {
                     m[*p] = false;
                     mine.remove(p);
                 }
-                killed.push(f.id.0.clone());
+                killed.push(f.id.to_string());
             }
         }
         // What its calls pass to borrowed parameters.
@@ -646,12 +736,18 @@ fn callee_modes<'m>(modes: &'m Modes, head: &Core, args: usize) -> Option<&'m [b
     static VIEW_IS_MODES: [bool; 2] = [true, true];
     static VIEW_CARRIER_MODES: [bool; 1] = [true];
     match head {
-        Core::Global(g, _) => modes.get(&g.0).map(Vec::as_slice),
+        Core::Global(g, _) => modes.get(g.as_str()).map(Vec::as_slice),
         Core::Prim(crate::core::PrimOp::WordCmp { .. }) if args == 2 => Some(&WORD_CMP_MODES[..]),
         Core::Prim(crate::core::PrimOp::WordOp { op: crate::core::WordOp::TestMask }) if args == 2 => Some(&WORD_CMP_MODES[..]),
         Core::Prim(crate::core::PrimOp::ViewProxyNew { .. }) if args == 2 => Some(&VIEW_NEW_MODES[..]),
         Core::Prim(crate::core::PrimOp::ViewProxyIs) if args == 2 => Some(&VIEW_IS_MODES[..]),
         Core::Prim(crate::core::PrimOp::ViewProxyCarrier { .. }) if args == 1 => Some(&VIEW_CARRIER_MODES[..]),
+        Core::Prim(crate::core::PrimOp::Value(
+            crate::core::ValOp::StackBorrowMut
+            | crate::core::ValOp::RawCellBorrowMut
+            | crate::core::ValOp::ValBorrowPtr { .. }
+            | crate::core::ValOp::Touch,
+        )) if args == 1 => Some(&VIEW_CARRIER_MODES[..]),
         Core::Prim(op) => modes.get(&op.symbol()).map(Vec::as_slice),
         _ => None,
     }
@@ -662,6 +758,7 @@ fn callee_modes<'m>(modes: &'m Modes, head: &Core, args: usize) -> Option<&'m [b
 /// quotation body names (`quoted`; the runtime evaluator calls it with
 /// the owned convention) and every primitive used other than saturated.
 /// Record the primitive operations `e` calls saturated by symbol.
+#[crate::grows_stack]
 fn value_uses(
     e: &Core,
     quoted: bool,
@@ -677,7 +774,7 @@ fn value_uses(
         // calls what it names with the owned convention.
         Core::Global(g, _) => {
             if quoted {
-                out.insert(g.0.clone());
+                out.insert(g.to_string());
             }
         }
         Core::Prim(op) => {
@@ -685,19 +782,19 @@ fn value_uses(
         }
         Core::Lam { fn_id, .. } => {
             if quoted {
-                out.insert(fn_id.0.clone());
+                out.insert(fn_id.to_string());
             }
         }
         Core::App(h, args) => match &**h {
             Core::Global(g, _) => {
                 if quoted {
-                    out.insert(g.0.clone());
+                    out.insert(g.to_string());
                 }
             }
             Core::Prim(op) => {
                 if matches!(op, crate::core::PrimOp::ViewProxyNew { .. } | crate::core::PrimOp::ViewProxyIs) {
                     if let Some(Core::Global(step, _)) = args.get(1) {
-                        out.insert(step.0.clone());
+                        out.insert(step.to_string());
                     }
                 }
                 if quoted || op.arity() != args.len() {
@@ -718,10 +815,11 @@ fn value_uses(
 
 /// Every direct call head of `e` that may carry modes: a unit or a
 /// primitive symbol.
+#[crate::grows_stack]
 fn direct_callees(e: &Core, out: &mut impl FnMut(String)) {
     if let Core::App(h, _) = e {
         match &**h {
-            Core::Global(g, _) => out(g.0.clone()),
+            Core::Global(g, _) => out(g.to_string()),
             Core::Prim(op) => out(op.symbol()),
             other => direct_callees(other, out),
         }
@@ -734,6 +832,7 @@ fn direct_callees(e: &Core, out: &mut impl FnMut(String)) {
 /// Add to `out` the parameters that `e` uses other than in a borrowed
 /// position, for the parameters `names` maps from their names (the
 /// parameter and its [`let_alias`] renamings).
+#[crate::grows_stack]
 fn owned_uses(e: &Core, names: &HashMap<usize, usize>, modes: &Modes, cx: &UnitFacts, out: &mut Set,
     details: &mut Option<HashMap<usize, &'static str>>, context: &'static str) {
     let named = |c: &Core| match c {
@@ -809,8 +908,12 @@ fn owned_uses(e: &Core, names: &HashMap<usize, usize>, modes: &Modes, cx: &UnitF
                 Core::Global(..) | Core::Prim(_) => "owned-argument",
                 _ => "dynamic-argument",
             };
+            let env_var = |c: &Core| match c {
+                Core::ClosureEnv { closure, .. } => named(closure),
+                _ => None,
+            };
             for (i, a) in args.iter().enumerate() {
-                if !(callee.is_some_and(|m| m[i]) && named(a).is_some()) {
+                if !(callee.is_some_and(|m| m[i]) && (named(a).is_some() || env_var(a).is_some())) {
                     owned_uses(a, names, modes, cx, out, details, argument_context);
                 }
             }
@@ -829,6 +932,7 @@ fn owned_uses(e: &Core, names: &HashMap<usize, usize>, modes: &Modes, cx: &UnitF
 /// renamings and the fields of a `case` on any of them. Each callee
 /// whose modes change is pushed to `killed`.
 #[allow(clippy::too_many_arguments)]
+#[crate::grows_stack]
 fn call_sites(
     e: &Core,
     tail: bool,
@@ -843,7 +947,7 @@ fn call_sites(
     match e {
         Core::App(h, args) => {
             let key = match &**h {
-                Core::Global(g, _) => Some(g.0.as_str().into()),
+                Core::Global(g, _) => Some(g.as_str().into()),
                 Core::Prim(op) => Some(std::borrow::Cow::Owned(op.symbol())),
                 other => {
                     call_sites(other, false, mine, cx, modes, prims, fixed, killed, report);
@@ -868,6 +972,8 @@ fn call_sites(
                         let fine = !m[i]
                             || match a {
                                 Core::Var(x) => !tail || leaf || mine.contains(&x.0) || !cx.classes.get(&x.0).copied().is_some_and(counted),
+                                Core::ClosureEnv { closure, .. }
+                                    if matches!(&**closure, Core::Var(x) if !tail || leaf || mine.contains(&x.0) || !cx.classes.get(&x.0).copied().is_some_and(counted)) => true,
                                 // A literal owns nothing a callee could keep or a caller
                                 // must release (an immediate, or an immortal static
                                 // block), so lending one costs nothing.
@@ -954,7 +1060,9 @@ struct UnitFacts {
 }
 
 impl UnitFacts {
+    #[crate::grows_stack]
     fn of(params: &[Class], body: &Core) -> UnitFacts {
+        #[crate::grows_stack]
         fn walk(e: &Core, out: &mut Set) {
             if let Core::LazyInit(l, _) | Core::BoxInit(l, ..) | Core::RefSet(l, ..) = e {
                 out.insert(l.0);
@@ -994,7 +1102,9 @@ fn param_classes(f: &FnDef) -> Vec<Class> {
 
 /// Every binder's class: the parameters', and the `let` and pattern
 /// binders' recorded classes.
+#[crate::grows_stack]
 fn binder_classes(params: &[Class], body: &Core) -> HashMap<usize, Class> {
+    #[crate::grows_stack]
     fn walk(e: &Core, out: &mut HashMap<usize, Class>) {
         match e {
             Core::Let(x, c, ..) => {
@@ -1005,7 +1115,8 @@ fn binder_classes(params: &[Class], body: &Core) -> HashMap<usize, Class> {
                     out.insert(x.0, concrete(*c));
                 }
             }
-            Core::Release { token, .. } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { token, ..  } = &**rel;
                 if let Some(t) = token {
                     out.insert(t.0, Class::Raw);
                 }
@@ -1050,13 +1161,34 @@ fn binder_classes(params: &[Class], body: &Core) -> HashMap<usize, Class> {
     out
 }
 
+/// A single wide scalar needs two uncounted words. Keep it separate
+/// from a pair of word fields, even when their payload sizes agree.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReuseLayout {
+    Words(usize),
+    SingleWide,
+    Unsupported,
+}
+
+impl ReuseLayout {
+    fn of(arity: usize, classes: impl Iterator<Item = Class>) -> Self {
+        for class in classes {
+            if class == Class::Wide && arity == 1 {
+                return Self::SingleWide;
+            }
+            if class == Class::Wide || class.is_val() {
+                return Self::Unsupported;
+            }
+        }
+        Self::Words(arity)
+    }
+}
+
 /// What the reuse insertion reads about one constructor unit.
 #[derive(Clone)]
 struct CtorFact {
-    /// The runtime field count. A constructor without a boundary layout
-    /// plan allocates exactly one payload word per field, so this is also
-    /// its payload word count.
     fields: usize,
+    tag: usize,
     /// The constructor has a boundary layout plan (attribute annotations
     /// specification section 4.3): its payload words are its recorded C
     /// layout, not its fields, so its cells are not interchangeable with
@@ -1082,6 +1214,7 @@ struct Ctors {
 }
 
 impl Ctors {
+    #[crate::grows_stack]
     fn of(program: &Program) -> Ctors {
         let mut by_unit: HashMap<String, CtorFact> = HashMap::new();
         let mut by_data: HashMap<String, Vec<(usize, CtorFact)>> = HashMap::new();
@@ -1092,14 +1225,14 @@ impl Ctors {
             // A wide field takes two payload words, so a constructor with
             // one is, like a boundary layout, not word-for-word
             // interchangeable with a uniform constructor of its field count.
-            let planned = program.plans.contains_key(&f.id.0)
-                || program.plans.contains_key(crate::repr::base_unit(&f.id.0).as_ref())
-                || f.repr.fields.iter().any(|c| *c == Class::Wide || c.is_val());
-            let fact = CtorFact { fields, planned, data: f.repr.data.clone(), classes: f.repr.fields.clone() };
+            let planned = program.plans.contains_key(f.id.as_str())
+                || program.plans.contains_key(crate::repr::base_unit(&f.id.symbol()).as_ref())
+                || ReuseLayout::of(fields, f.repr.fields.iter().copied()) == ReuseLayout::Unsupported;
+            let fact = CtorFact { tag, fields, planned, data: f.repr.data.clone(), classes: f.repr.fields.clone() };
             if let Some(d) = &f.repr.data {
                 by_data.entry(d.clone()).or_default().push((tag, fact.clone()));
             }
-            by_unit.insert(f.id.0.clone(), fact);
+            by_unit.insert(f.id.to_string(), fact);
         }
         Ctors { by_unit, by_data }
     }
@@ -1117,7 +1250,7 @@ impl Ctors {
     /// what the reuse overwrites.
     fn payload_words(&self, data: &str, tag: usize, fields: usize) -> Option<usize> {
         let ctor = self.at_tag(data, tag)?;
-        (!ctor.planned && ctor.fields == fields).then_some(fields)
+        (!ctor.planned && ctor.fields == fields && !ctor.classes.contains(&Class::Wide)).then_some(fields)
     }
 }
 
@@ -1139,42 +1272,43 @@ impl Ctors {
 /// for the whole tail, allocated one per element. Every argument is
 /// evaluated after the `Release` bound the token and before the call, so
 /// the reuse is reached on the same path that reached the `Release`.
+#[crate::grows_stack]
 fn insert_reuse(
     e: &Core,
     token: usize,
-    words: usize,
+    layout: ReuseLayout,
     tag: usize,
     fields: &[LocalId],
     relaxed: bool,
     ctors: &Ctors,
 ) -> Option<Core> {
-    if let Some(r) = reuse_allocation(e, token, words, tag, fields, relaxed, ctors) {
+    if let Some(r) = reuse_allocation(e, token, layout, tag, fields, relaxed, ctors) {
         return Some(r);
     }
     match e {
         Core::Let(x, c, v, b) => {
             // The value is evaluated first, so its allocation is the
             // earlier one: reuse it and leave the continuation alone.
-            if let Some(v2) = insert_reuse(v, token, words, tag, fields, relaxed, ctors) {
+            if let Some(v2) = insert_reuse(v, token, layout, tag, fields, relaxed, ctors) {
                 return Some(Core::Let(*x, *c, Box::new(v2), b.clone()));
             }
-            let b2 = insert_reuse(b, token, words, tag, fields, relaxed, ctors)?;
+            let b2 = insert_reuse(b, token, layout, tag, fields, relaxed, ctors)?;
             Some(Core::Let(*x, *c, v.clone(), Box::new(b2)))
         }
-        Core::Dup(x, c, b) => insert_reuse(b, token, words, tag, fields, relaxed, ctors)
+        Core::Dup(x, c, b) => insert_reuse(b, token, layout, tag, fields, relaxed, ctors)
             .map(|b2| Core::Dup(*x, *c, Box::new(b2))),
-        Core::Drop(x, c, b) => insert_reuse(b, token, words, tag, fields, relaxed, ctors)
+        Core::Drop(x, c, b) => insert_reuse(b, token, layout, tag, fields, relaxed, ctors)
             .map(|b2| Core::Drop(*x, *c, Box::new(b2))),
         // The computed head runs before the arguments and the transfer.
         // Its unconditional spine can take the token under the same rule
         // as an argument. Leaf heads cannot allocate here.
         Core::App(f, args) => {
             if computed_call_head(e).is_some() {
-                if let Some(head) = insert_reuse(f, token, words, tag, fields, relaxed, ctors) {
+                if let Some(head) = insert_reuse(f, token, layout, tag, fields, relaxed, ctors) {
                     return Some(Core::App(Box::new(head), args.clone()));
                 }
             }
-            let (i, a2) = insert_reuse_in_args(args, token, words, tag, fields, relaxed, ctors)?;
+            let (i, a2) = insert_reuse_in_args(args, token, layout, tag, fields, relaxed, ctors)?;
             let mut args = args.clone();
             args[i] = a2;
             Some(Core::App(f.clone(), args))
@@ -1183,7 +1317,7 @@ fn insert_reuse(
         // same order and with the same "evaluated before the transfer"
         // rule, so its arguments are on the spine for the same reason.
         Core::Jump { id, args } => {
-            let (i, a2) = insert_reuse_in_args(args, token, words, tag, fields, relaxed, ctors)?;
+            let (i, a2) = insert_reuse_in_args(args, token, layout, tag, fields, relaxed, ctors)?;
             let mut args = args.clone();
             args[i] = a2;
             Some(Core::Jump { id: *id, args })
@@ -1194,17 +1328,18 @@ fn insert_reuse(
 
 /// The first argument of `args` that a reuse can be written into, with the
 /// rewritten argument.
+#[crate::grows_stack]
 fn insert_reuse_in_args(
     args: &[Core],
     token: usize,
-    words: usize,
+    layout: ReuseLayout,
     tag: usize,
     fields: &[LocalId],
     relaxed: bool,
     ctors: &Ctors,
 ) -> Option<(usize, Core)> {
     for (i, a) in args.iter().enumerate() {
-        if let Some(a2) = insert_reuse(a, token, words, tag, fields, relaxed, ctors) {
+        if let Some(a2) = insert_reuse(a, token, layout, tag, fields, relaxed, ctors) {
             return Some((i, a2));
         }
     }
@@ -1247,16 +1382,17 @@ fn insert_reuse_in_args(
 /// it, or the exit that found the token still bound. `Some` only when at
 /// least one arm took a pair, because otherwise the release would bind a
 /// token that no path reads.
+#[crate::grows_stack]
 fn branch_reuse(
     e: &Core,
     token: usize,
-    words: usize,
+    layout: ReuseLayout,
     tag: usize,
     fields: &[LocalId],
     ctors: &Ctors,
 ) -> Option<Core> {
-    if let Some(reused) = insert_reuse(e, token, words, tag, fields, false, ctors)
-        .or_else(|| insert_reuse(e, token, words, tag, fields, true, ctors))
+    if let Some(reused) = insert_reuse(e, token, layout, tag, fields, false, ctors)
+        .or_else(|| insert_reuse(e, token, layout, tag, fields, true, ctors))
     {
         return Some(reused);
     }
@@ -1265,28 +1401,29 @@ fn branch_reuse(
             // `v` has no unconditional straight-line reuse (checked by
             // `insert_reuse(e)` above), so descending only into `b` consumes
             // `token` at most once on any execution path.
-            let b2 = branch_reuse(b, token, words, tag, fields, ctors)?;
+            let b2 = branch_reuse(b, token, layout, tag, fields, ctors)?;
             Some(Core::Let(*x, *c, v.clone(), Box::new(b2)))
         }
-        Core::Dup(x, c, b) => branch_reuse(b, token, words, tag, fields, ctors)
+        Core::Dup(x, c, b) => branch_reuse(b, token, layout, tag, fields, ctors)
             .map(|b2| Core::Dup(*x, *c, Box::new(b2))),
-        Core::Drop(x, c, b) => branch_reuse(b, token, words, tag, fields, ctors)
+        Core::Drop(x, c, b) => branch_reuse(b, token, layout, tag, fields, ctors)
             .map(|b2| Core::Drop(*x, *c, Box::new(b2))),
-        Core::Release { block, moved, rest, token: inner_tok, body } => {
-            let b2 = branch_reuse(body, token, words, tag, fields, ctors)?;
-            Some(Core::Release {
+        Core::Release(rel) => {
+            let crate::core::CoreRelease { block, moved, rest, token: inner_tok, body  } = &**rel;
+            let b2 = branch_reuse(body, token, layout, tag, fields, ctors)?;
+            Some(Core::Release(Box::new(crate::core::CoreRelease {
                 block: *block,
                 moved: moved.clone(),
                 rest: rest.clone(),
                 token: *inner_tok,
                 body: Box::new(b2),
-            })
+            })))
         }
         Core::Case { scrut, alts } if !alts.is_empty() => {
             let mut bodies = Vec::with_capacity(alts.len());
             let mut any = false;
             for a in alts {
-                match branch_reuse(&a.body, token, words, tag, fields, ctors) {
+                match branch_reuse(&a.body, token, layout, tag, fields, ctors) {
                     Some(body) => {
                         any = true;
                         bodies.push(body);
@@ -1311,21 +1448,21 @@ fn branch_reuse(
             Some(Core::Case { scrut: scrut.clone(), alts })
         }
         Core::If(c, t, f) => {
-            let then_r = branch_reuse(&t.body, token, words, tag, fields, ctors);
-            let else_r = branch_reuse(&f.body, token, words, tag, fields, ctors);
+            let then_r = branch_reuse(&t.body, token, layout, tag, fields, ctors);
+            let else_r = branch_reuse(&f.body, token, layout, tag, fields, ctors);
             if then_r.is_none() && else_r.is_none() {
                 return None;
             }
             Some(Core::If(
                 c.clone(),
-                CBranch {
+                CBranch(Box::new(crate::core::CBranchInner {
                     weight: t.weight,
                     body: Box::new(then_r.unwrap_or_else(|| (*t.body).clone())),
-                },
-                CBranch {
+                })),
+                CBranch(Box::new(crate::core::CBranchInner {
                     weight: f.weight,
                     body: Box::new(else_r.unwrap_or_else(|| (*f.body).clone())),
-                },
+                })),
             ))
         }
         _ => None,
@@ -1357,21 +1494,22 @@ fn already_set(args: &[Core], fields: &[LocalId]) -> Vec<u32> {
 /// block of `words` payload words with tag `tag` (the borrow inference's
 /// ownership question, which ignores whether the spine makes the reuse
 /// legal).
-fn reuse_allocation_anywhere<const MEASURE: bool>(e: &Core, words: usize, tag: usize, ctors: &Ctors, work: &mut BorrowWork) -> bool {
+#[crate::grows_stack]
+fn reuse_allocation_anywhere<const MEASURE: bool>(e: &Core, layout: ReuseLayout, tag: usize, ctors: &Ctors, work: &mut BorrowWork) -> bool {
     if MEASURE { work.allocation_nodes += 1; }
     // Both passes are asked, so the forced-ownership rule covers exactly
     // what either pass could reuse.
-    if compatible_ctor(e, words, tag, false, ctors).is_some()
-        || compatible_ctor(e, words, tag, true, ctors).is_some()
+    if compatible_ctor(e, layout, tag, false, ctors).is_some()
+        || compatible_ctor(e, layout, tag, true, ctors).is_some()
     {
         return true;
     }
-    if computed_call_head(e).is_some_and(|head| reuse_allocation_anywhere::<MEASURE>(head, words, tag, ctors, work)) {
+    if computed_call_head(e).is_some_and(|head| reuse_allocation_anywhere::<MEASURE>(head, layout, tag, ctors, work)) {
         return true;
     }
     crate::core::child_slots_imm(e)
         .into_iter()
-        .any(|k| reuse_allocation_anywhere::<MEASURE>(k, words, tag, ctors, work))
+        .any(|k| reuse_allocation_anywhere::<MEASURE>(k, layout, tag, ctors, work))
 }
 
 /// The constructor and fields of a saturated allocation whose cell is
@@ -1393,7 +1531,7 @@ fn reuse_allocation_anywhere<const MEASURE: bool>(e: &Core, words: usize, tag: u
 /// disagreement there would be a live-reference bug and is refused.
 fn compatible_ctor<'a>(
     e: &'a Core,
-    words: usize,
+    layout: ReuseLayout,
     tag: usize,
     relaxed: bool,
     ctors: &Ctors,
@@ -1406,10 +1544,20 @@ fn compatible_ctor<'a>(
     };
     // A mutable cell's address is observable through the borrow that
     // names it, so it is never built in another value's storage.
-    if id.0 == crate::core::MUTABLE_CELL {
+    if id.symbol() == crate::core::MUTABLE_CELL {
         return None;
     }
-    let fact = ctors.by_unit.get(&id.0)?;
+    let fact = ctors.by_unit.get(id.as_str())?;
+    if layout == ReuseLayout::SingleWide {
+        // Both cells have the same tag and exactly one inline i128.
+        // No class parameters, boundary layouts or counted fields.
+        return (!relaxed && !fact.planned && fact.tag == tag && fact.fields == 1
+            && args.len() == 1 && fact.classes == [Class::Wide]).then_some((id, args));
+    }
+    let ReuseLayout::Words(words) = layout else { return None };
+    if fact.classes.contains(&Class::Wide) {
+        return None;
+    }
     // Nullary constructors (`words == 0`) are immortal static singletons with
     // no heap cell to reuse. Rejecting them here also prevents `reuse_scrutinees`
     // from forcing ownership on borrowed lookups whose base arm is `Tip -> None`.
@@ -1424,7 +1572,7 @@ fn compatible_ctor<'a>(
     }
     // The family-crossing proof: both sides unplanned, the same payload
     // word count, and a word class agreeing at every slot.
-    if dying.planned || dying.fields != words {
+    if dying.planned || dying.fields != words || dying.classes.contains(&Class::Wide) {
         return None;
     }
     if dying.classes.len() != fact.classes.len() || dying.classes.is_empty() {
@@ -1440,18 +1588,18 @@ fn compatible_ctor<'a>(
 fn reuse_allocation(
     e: &Core,
     token: usize,
-    words: usize,
+    layout: ReuseLayout,
     tag: usize,
     fields: &[LocalId],
     relaxed: bool,
     ctors: &Ctors,
 ) -> Option<Core> {
-    let (ctor, args) = compatible_ctor(e, words, tag, relaxed, ctors)?;
+    let (ctor, args) = compatible_ctor(e, layout, tag, relaxed, ctors)?;
     Some(Core::Reuse {
         token: LocalId(token),
         ctor: ctor.clone(),
-        already_set: already_set(args, fields),
-        args: args.clone(),
+        already_set: already_set(args, fields).into(),
+        args: args.clone().into(),
     })
 }
 
@@ -1459,7 +1607,9 @@ fn reuse_allocation(
 /// must travel as an owned argument, not as an implicit lexical capture.
 /// Close source-produced joins before borrow inference and counting, just as
 /// the simplifier closes the joins it introduces itself.
+#[crate::grows_stack]
 fn close_join_captures(program: &mut Program, mut projection: Option<&mut crate::production_provenance::ProductionSourceProjection>) {
+    #[crate::grows_stack]
     fn free(e: &Core, classes: &HashMap<usize, Class>) -> Set {
         let mut out = Set::new();
         let mention = |out: &mut Set, local: LocalId| {
@@ -1514,6 +1664,7 @@ fn close_join_captures(program: &mut Program, mut projection: Option<&mut crate:
         out
     }
 
+    #[crate::grows_stack]
     fn rename(e: &mut Core, captures: &HashMap<usize, LocalId>) {
         match e {
             Core::Var(local) | Core::BoxInit(local, ..)
@@ -1532,6 +1683,7 @@ fn close_join_captures(program: &mut Program, mut projection: Option<&mut crate:
         for child in crate::core::child_slots(e) { rename(child, captures); }
     }
 
+    #[crate::grows_stack]
     fn pass_captures(e: &mut Core, target: crate::core::JoinId, captures: &Set) {
         match e {
             Core::Jump { id, args } if *id == target => {
@@ -1554,6 +1706,7 @@ fn close_join_captures(program: &mut Program, mut projection: Option<&mut crate:
         for child in crate::core::child_slots(e) { pass_captures(child, target, captures); }
     }
 
+    #[crate::grows_stack]
     fn close(e: &mut Core, classes: &mut HashMap<usize, Class>, next: &mut usize, unit: &crate::core::GlobalId, mut projection: Option<&mut crate::production_provenance::ProductionSourceProjection>) {
         if let Core::Join { id, params, body, rest } = e {
             let mut captures = free(body, classes);
@@ -1595,6 +1748,7 @@ fn close_join_captures(program: &mut Program, mut projection: Option<&mut crate:
     }
 }
 
+#[crate::grows_stack]
 fn transform(f: &FnDef, modes: &Modes, borrowed: &Set, ctors: &Ctors, results: &HashMap<String, Class>) -> Core {
     transform_body(&param_classes(f), &f.body, true, modes, borrowed, ctors, results)
 }
@@ -1605,6 +1759,7 @@ fn transform(f: &FnDef, modes: &Modes, borrowed: &Set, ctors: &Ctors, results: &
 /// runtime evaluator runs the operations the pass places there exactly
 /// as code generation runs them in a unit, and it has no form for drop
 /// specialisation, so `specialize` is off there.
+#[crate::grows_stack]
 fn transform_body(
     params: &[Class],
     body: &Core,
@@ -1663,6 +1818,7 @@ impl Pass<'_> {
         self.class.get(&x).copied().unwrap_or(Class::Raw)
     }
 
+    #[crate::grows_stack]
     fn counted(&self, x: usize) -> bool {
         counted(self.class_of(x))
     }
@@ -1675,6 +1831,7 @@ impl Pass<'_> {
         x
     }
 
+    #[crate::grows_stack]
     fn fresh(&mut self, c: Class) -> usize {
         let t = self.next;
         self.next += 1;
@@ -1683,13 +1840,14 @@ impl Pass<'_> {
     }
 
     /// The free counted binders of an input node, before aliasing.
+    #[crate::grows_stack]
     fn fv(&mut self, e: &Core) -> Rc<Set> {
         let key = e as *const Core;
         if let Some(s) = self.fv.get(&key) {
             return s.clone();
         }
         let mut s = Set::new();
-        let mut add = |s: &mut Set, x: &LocalId, this: &Pass| {
+        let add = |s: &mut Set, x: &LocalId, this: &Pass| {
             if this.counted(x.0) {
                 s.insert(x.0);
             }
@@ -1754,6 +1912,7 @@ impl Pass<'_> {
     }
 
     /// The owned binders an input node needs, through the aliases.
+    #[crate::grows_stack]
     fn need(&mut self, e: &Core) -> Set {
         let fv = self.fv(e);
         fv.iter().map(|x| self.resolve(*x)).collect()
@@ -1770,6 +1929,7 @@ impl Pass<'_> {
 
     /// `e` evaluated while owning `owned`, of which `live` must still be
     /// owned afterwards: everything else is consumed by `e` or dropped.
+    #[crate::grows_stack]
     fn go(&mut self, e: &Core, owned: &Set, live: &Set) -> Core {
         // The fault path never returns: nothing after it runs.
         if matches!(e, Core::Fault) {
@@ -1797,6 +1957,7 @@ impl Pass<'_> {
 
     /// Subexpressions evaluated in order, each owning what the previous
     /// left, with `live` owned after the last.
+    #[crate::grows_stack]
     fn seq(&mut self, es: &[&Core], owned: &Set, live: &Set) -> Vec<Core> {
         let mut after: Vec<Set> = vec![live.clone(); es.len()];
         for i in (0..es.len().saturating_sub(1)).rev() {
@@ -1814,6 +1975,7 @@ impl Pass<'_> {
         out
     }
 
+    #[crate::grows_stack]
     fn node(&mut self, e: &Core, owned: &Set, live: &Set) -> Core {
         match e {
             Core::Var(x) => {
@@ -1836,17 +1998,17 @@ impl Pass<'_> {
             }
             Core::Lam { fn_id, env, classes } => {
                 let es: Vec<&Core> = env.iter().collect();
-                Core::Lam { fn_id: fn_id.clone(), env: self.seq(&es, owned, live), classes: classes.clone() }
+                Core::Lam { fn_id: fn_id.clone(), env: self.seq(&es, owned, live).into(), classes: classes.clone() }
             }
             Core::InstDict(g, args, v) => {
                 let es: Vec<&Core> = args.iter().collect();
-                Core::InstDict(g.clone(), self.seq(&es, owned, live), v.clone())
+                Core::InstDict(g.clone(), self.seq(&es, owned, live).into(), v.clone())
             }
             Core::Quote { template, holes, body } => {
                 let es: Vec<&Core> = holes.iter().collect();
                 Core::Quote {
                     template: template.clone(),
-                    holes: self.seq(&es, owned, live),
+                    holes: (self.seq(&es, owned, live)).into(),
                     body: body.as_ref().map(|b| Box::new(transform_body(&[], b, false, self.modes, &Set::new(), self.ctors, self.results))),
                 }
             }
@@ -1854,7 +2016,9 @@ impl Pass<'_> {
                 // A renaming binds nothing: `x`'s uses are `y`'s.
                 let Core::Var(y) = &**v else { unreachable!("a let alias binds a variable") };
                 let y = self.resolve(y.0);
-                self.alias.insert(x.0, y);
+                if y != x.0 {
+                    self.alias.insert(x.0, y);
+                }
                 self.go(b, owned, live)
             }
             Core::Let(x, c, v, b) => {
@@ -1880,8 +2044,8 @@ impl Pass<'_> {
                 let f2 = self.go(&f.body, &after, live);
                 Core::If(
                     Box::new(c2),
-                    CBranch { weight: t.weight, body: Box::new(t2) },
-                    CBranch { weight: f.weight, body: Box::new(f2) },
+                    CBranch(Box::new(crate::core::CBranchInner { weight: t.weight, body: Box::new(t2) })),
+                    CBranch(Box::new(crate::core::CBranchInner { weight: f.weight, body: Box::new(f2) })),
                 )
             }
             Core::Case { scrut, alts } => {
@@ -1948,16 +2112,16 @@ impl Pass<'_> {
                 let (i, site, class) = (*i, site.clone(), *class);
                 self.borrowed(d, owned, live, class, move |d| Core::DictProj(Box::new(d), i, site, class))
             }
-            Core::ClosureIs { closure, fn_id, env_len } => {
-                let (fn_id, env_len) = (fn_id.clone(), *env_len);
+            Core::ClosureIs { closure, fn_id, env_len, check_env_len } => {
+                let (fn_id, env_len, check_env_len) = (fn_id.clone(), *env_len, *check_env_len);
                 self.borrowed(closure, owned, live, Class::Raw, move |c| {
-                    Core::ClosureIs { closure: Box::new(c), fn_id, env_len }
+                    Core::ClosureIs { closure: Box::new(c), fn_id, env_len, check_env_len }
                 })
             }
-            Core::ClosureEnv { closure, index, class } => {
-                let (index, class) = (*index, *class);
+            Core::ClosureEnv { closure, index, class, borrowed } => {
+                let (index, class, borrowed) = (*index, *class, *borrowed);
                 self.borrowed(closure, owned, live, class, move |c| {
-                    Core::ClosureEnv { closure: Box::new(c), index, class }
+                    Core::ClosureEnv { closure: Box::new(c), index, class, borrowed }
                 })
             }
             Core::Demand(d, class) => {
@@ -2016,6 +2180,7 @@ impl Pass<'_> {
         self.expr_class(scrut).unwrap_or(Class::Raw)
     }
 
+    #[crate::grows_stack]
     fn expr_class(&self, e: &Core) -> Option<Class> {
         match e {
             Core::Var(x) => Some(self.class_of(self.resolve(x.0))),
@@ -2031,12 +2196,21 @@ impl Pass<'_> {
     /// more is dropped after the call returns. A borrowed parameter's
     /// computed argument is uncounted by the inference's call-site rule,
     /// so it is evaluated as any other argument.
+    #[crate::grows_stack]
     fn borrowing_call(&mut self, head: &Core, args: &[Core], modes: &[bool], owned: &Set, live: &Set) -> Core {
-        let lent = |i: usize| modes[i] && matches!(args[i], Core::Var(_));
+        let lent = |i: usize| {
+            modes[i]
+                && (matches!(args[i], Core::Var(_))
+                    || matches!(&args[i], Core::ClosureEnv { closure, .. } if matches!(&**closure, Core::Var(_))))
+        };
         let reads: Set = (0..args.len())
             .filter(|i| lent(*i))
             .filter_map(|i| match &args[i] {
                 Core::Var(x) => Some(self.resolve(x.0)),
+                Core::ClosureEnv { closure, .. } => match &**closure {
+                    Core::Var(x) => Some(self.resolve(x.0)),
+                    _ => None,
+                },
                 _ => None,
             })
             .filter(|x| self.counted(*x))
@@ -2050,6 +2224,15 @@ impl Pass<'_> {
         let args: Vec<Core> = (0..args.len())
             .map(|i| match &args[i] {
                 Core::Var(x) if lent(i) => Core::Var(LocalId(self.resolve(x.0))),
+                Core::ClosureEnv { closure, index, class, .. } if lent(i) => {
+                    let Core::Var(x) = &**closure else { unreachable!() };
+                    Core::ClosureEnv {
+                        closure: Box::new(Core::Var(LocalId(self.resolve(x.0)))),
+                        index: *index,
+                        class: *class,
+                        borrowed: true,
+                    }
+                }
                 _ => vals.next().expect("an owned argument"),
             })
             .collect();
@@ -2061,7 +2244,7 @@ impl Pass<'_> {
             // insert a box after counting, with no drop for that box.
             let class = match &call {
                 Core::App(head, _) => match &**head {
-                    Core::Global(id, _) => self.results.get(&id.0).copied(),
+                    Core::Global(id, _) => self.results.get(id.as_str()).copied(),
                     Core::Prim(op) => crate::codegen::prim_result_class(*op),
                     _ => None,
                 },
@@ -2079,6 +2262,7 @@ impl Pass<'_> {
 
     /// Emit drop-specialization (`Core::Release`) and optional cell reuse for
     /// a `case` arm body where scrutinee `s` is dead.
+    #[crate::grows_stack]
     fn emit_release_body(
         &mut self,
         s: usize,
@@ -2092,6 +2276,7 @@ impl Pass<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[crate::grows_stack]
     fn emit_release_body_with_sink(
         &mut self,
         s: usize,
@@ -2122,37 +2307,37 @@ impl Pass<'_> {
             .filter(|x| self.counted(*x) && !used.contains(x))
             .map(with_class)
             .collect();
-        let words = fields.len();
-        let found = insert_reuse(&body, self.next, words, tag, fields, false, self.ctors)
-            .or_else(|| insert_reuse(&body, self.next, words, tag, fields, true, self.ctors));
+        let layout = ReuseLayout::of(fields.len(), fields.iter().map(|x| self.class_of(x.0)));
+        let found = insert_reuse(&body, self.next, layout, tag, fields, false, self.ctors)
+            .or_else(|| insert_reuse(&body, self.next, layout, tag, fields, true, self.ctors));
         match found {
             Some(body) => {
                 let token = self.fresh(Class::Raw);
-                Core::Release {
+                Core::Release(Box::new(crate::core::CoreRelease {
                     block: LocalId(s),
                     moved,
                     rest,
                     token: Some(LocalId(token)),
                     body: Box::new(body),
-                }
+                }))
             }
             None => {
                 let token = self.fresh(Class::Raw);
-                match branch_reuse(&body, token, words, tag, fields, self.ctors) {
-                    Some(body) => Core::Release {
+                match branch_reuse(&body, token, layout, tag, fields, self.ctors) {
+                    Some(body) => Core::Release(Box::new(crate::core::CoreRelease {
                         block: LocalId(s),
                         moved,
                         rest,
                         token: Some(LocalId(token)),
                         body: Box::new(body),
-                    },
-                    None => Core::Release {
+                    })),
+                    None => Core::Release(Box::new(crate::core::CoreRelease {
                         block: LocalId(s),
                         moved,
                         rest,
                         token: None,
                         body: Box::new(body),
-                    },
+                    })),
                 }
             }
         }
@@ -2162,6 +2347,7 @@ impl Pass<'_> {
     /// on at least one reachable branch (allowing `Core::Release` to sink there
     /// while leaving `else s` branches free of premature field dups; Lorenzen
     /// & Leijen, "Reference Counting with Frame Limited Reuse", ICFP 2022).
+    #[crate::grows_stack]
     fn can_sink_release(&mut self, s: usize, fields: &[LocalId], body: &Core) -> bool {
         match body {
             Core::If(c, t, f) => {
@@ -2201,6 +2387,7 @@ impl Pass<'_> {
         }
     }
 
+    #[crate::grows_stack]
     fn sink_release_branch(
         &mut self,
         s: usize,
@@ -2245,6 +2432,7 @@ impl Pass<'_> {
         }
     }
 
+    #[crate::grows_stack]
     fn sink_release_body(
         &mut self,
         s: usize,
@@ -2266,8 +2454,8 @@ impl Pass<'_> {
                 let f2 = self.sink_release_branch(s, tag, fields, &f.body, &after, live);
                 Core::If(
                     Box::new(c2),
-                    CBranch { weight: t.weight, body: Box::new(t2) },
-                    CBranch { weight: f.weight, body: Box::new(f2) },
+                    CBranch(Box::new(crate::core::CBranchInner { weight: t.weight, body: Box::new(t2) })),
+                    CBranch(Box::new(crate::core::CBranchInner { weight: f.weight, body: Box::new(f2) })),
                 )
             }
             Core::Case { scrut, alts } => {
@@ -2311,10 +2499,12 @@ impl Pass<'_> {
     }
 
     /// The alternatives of a `case` on the owned-or-raw binder `s`.
+    #[crate::grows_stack]
     fn case_on(&mut self, s: usize, alts: &[CAlt<Core>], owned: &Set, live: &Set) -> Core {
         self.case_on_with_sink(s, alts, owned, live, None)
     }
 
+    #[crate::grows_stack]
     fn case_on_with_sink(
         &mut self,
         s: usize,
@@ -2434,6 +2624,7 @@ impl Pass<'_> {
 
     /// A node that reads its container `d` (borrowed) and yields an owned
     /// result of class `class` (code generation dups the loaded word).
+    #[crate::grows_stack]
     fn borrowed(
         &mut self,
         d: &Core,
@@ -2479,6 +2670,7 @@ impl Pass<'_> {
     /// evaluating `v` (owned). Keep the cell live while `v` runs, even if
     /// the write is the last use of the cell.
     #[allow(clippy::too_many_arguments)]
+    #[crate::grows_stack]
     fn write_through(
         &mut self,
         l: usize,
@@ -2520,15 +2712,23 @@ fn pat_binders(p: &CPat) -> Vec<usize> {
 /// its live scrutinee until a `Dup`), an owned use or `Drop` takes one, a
 /// `Dup` adds one, a borrowed read needs one, and every path that returns
 /// ends with none held.
+#[crate::grows_stack]
 pub fn verify(f: &FnDef, body: &Core, modes: &Modes, borrowed: &Set) -> Result<(), String> {
-    verify_body(&param_classes(f), body, modes, borrowed, None)
+    verify_body(&param_classes(f), body, modes, borrowed, None, None)
 }
 
 /// [`verify`] for a body whose parameters have the classes `params`, of
 /// which those in `lent` are borrowed: alive throughout, holding no
 /// reference of their own.
-fn verify_body(params: &[Class], body: &Core, modes: &Modes, lent: &Set,
-    globals: Option<&HashMap<&str, &FnDef>>) -> Result<(), String> {
+#[crate::grows_stack]
+fn verify_body(
+    params: &[Class],
+    body: &Core,
+    modes: &Modes,
+    lent: &Set,
+    globals: Option<&HashMap<&str, &FnDef>>,
+    imported_units: Option<&std::collections::BTreeMap<String, crate::core::ImportedUnitAbi>>,
+) -> Result<(), String> {
     let class = binder_classes(params, body);
     let mut st = State { cnt: HashMap::new(), parent: HashMap::new() };
     for i in 0..params.len() {
@@ -2536,7 +2736,7 @@ fn verify_body(params: &[Class], body: &Core, modes: &Modes, lent: &Set,
             st.cnt.insert(i, 1);
         }
     }
-    let mut v = Verifier { class, modes, lent: lent.clone(), globals };
+    let mut v = Verifier { class, modes, lent: lent.clone(), globals, imported_units };
     if v.value(body, &mut st)? {
         v.ended(&st)?;
     }
@@ -2556,18 +2756,45 @@ struct Verifier<'m, 'g, 'p> {
     /// Borrowed parameters.
     lent: Set,
     globals: Option<&'g HashMap<&'p str, &'p FnDef>>,
+    imported_units: Option<&'p std::collections::BTreeMap<String, crate::core::ImportedUnitAbi>>,
 }
 
 impl Verifier<'_, '_, '_> {
     /// Independent of argument naming: a borrowed computed result may
     /// remain anonymous only when it owns no reference. Static closures
     /// and constructor words are immortal; a zero-arity global executes.
+    #[crate::grows_stack]
     fn safe_borrow_argument(&self, head: &Core, index: usize, arg: &Core) -> bool {
         let globals = self.globals.expect("program verification has unit metadata");
         let raw = |class: Class| matches!(class, Class::Raw | Class::Wide | Class::Val { .. });
-        let result = |name: &str| globals.get(name).and_then(|f| f.repr.result);
+        let arity_of = |name: &str| {
+            globals
+                .get(name)
+                .map(|f| f.arity())
+                .or_else(|| self.imported_units.and_then(|m| m.get(name).map(|u| u.params.len())))
+        };
+        let result = |name: &str| {
+            globals
+                .get(name)
+                .and_then(|f| f.repr.result)
+                .or_else(|| self.imported_units.and_then(|m| m.get(name).and_then(|u| u.result)))
+        };
+        let param_class = |name: &str, idx: usize| {
+            globals
+                .get(name)
+                .and_then(|f| f.repr.params.get(idx).copied())
+                .or_else(|| {
+                    self.imported_units
+                        .and_then(|m| m.get(name).and_then(|u| u.params.get(idx).copied()))
+                })
+        };
         match arg {
-            Core::Let(_, _, _, body) => return self.safe_borrow_argument(head, index, body),
+            // A count operation in front of the result does not change what
+            // the result owns: a value read from a block that is then dropped.
+            Core::Let(_, _, _, body) | Core::Dup(_, _, body) | Core::Drop(_, _, body) => {
+                return self.safe_borrow_argument(head, index, body)
+            }
+            Core::Release(rel) => return self.safe_borrow_argument(head, index, &rel.body),
             Core::If(_, yes, no) => return self.safe_borrow_argument(head, index, &yes.body)
                 && self.safe_borrow_argument(head, index, &no.body),
             Core::Case { alts, .. } => return alts.iter()
@@ -2575,8 +2802,9 @@ impl Verifier<'_, '_, '_> {
             _ => {}
         }
         let immortal = match arg {
-            Core::Int(_) | Core::Bool(_) | Core::Unit | Core::ConstSym(_) | Core::Ctor(..) => true,
-            Core::Global(g, _) => globals.get(g.0.as_str()).is_some_and(|f| f.arity() > 0),
+            Core::Int(_) | Core::Bool(_) | Core::Unit | Core::ConstSym(_) | Core::ConstString { .. }
+            | Core::Ctor(..) => true,
+            Core::Global(g, _) => arity_of(&g.symbol()).is_some_and(|a| a > 0),
             Core::Prim(op) => op.arity() > 0,
             Core::ConstBig { digits, .. } => digits.parse::<i64>()
                 .is_ok_and(|v| v.unsigned_abs() < 1 << 29),
@@ -2585,10 +2813,10 @@ impl Verifier<'_, '_, '_> {
         if immortal { return true; }
         let class = match arg {
             Core::Var(x) => self.class.get(&x.0).copied(),
-            Core::Global(g, _) => result(&g.0),
+            Core::Global(g, _) => result(&g.symbol()),
             Core::Prim(op) => crate::codegen::prim_result_class(*op),
             Core::App(h, args) => match &**h {
-                Core::Global(g, _) if globals.get(g.0.as_str()).is_some_and(|f| f.arity() == args.len()) => result(&g.0),
+                Core::Global(g, _) if arity_of(&g.symbol()).is_some_and(|a| a == args.len()) => result(&g.symbol()),
                 Core::Prim(op) if op.arity() == args.len() => crate::codegen::prim_result_class(*op),
                 Core::Ctor(..) => Some(Class::Obj),
                 _ => None,
@@ -2616,8 +2844,7 @@ impl Verifier<'_, '_, '_> {
         // A typed raw parameter also proves the result of a computed
         // application raw when its head does not expose a result class.
         match head {
-            Core::Global(g, _) => globals.get(g.0.as_str())
-                .and_then(|f| f.repr.params.get(index)).copied().is_some_and(raw),
+            Core::Global(g, _) => param_class(&g.symbol(), index).is_some_and(raw),
             Core::Prim(op) => crate::codegen::prim_param_classes(*op).get(index).copied().is_some_and(raw),
             _ => false,
         }
@@ -2627,6 +2854,7 @@ impl Verifier<'_, '_, '_> {
         self.class.get(&x).copied().is_some_and(counted)
     }
 
+    #[crate::grows_stack]
     fn alive(&self, st: &State, x: usize) -> bool {
         if self.lent.contains(&x) || st.cnt.get(&x).copied().unwrap_or(0) > 0 {
             return true;
@@ -2689,6 +2917,7 @@ impl Verifier<'_, '_, '_> {
 
     /// Evaluate `e` for its owned value; `Ok(false)` when it never
     /// returns (the fault path).
+    #[crate::grows_stack]
     fn value(&mut self, e: &Core, st: &mut State) -> Result<bool, String> {
         match e {
             Core::Fault => Ok(false),
@@ -2716,7 +2945,8 @@ impl Verifier<'_, '_, '_> {
                 self.take(st, x.0, "drop")?;
                 self.value(b, st)
             }
-            Core::Release { block, moved, body, .. } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, moved, body, ..  } = &**rel;
                 // The moved fields are read through the block before it
                 // is released, and each ends with its own reference.
                 for (m, _) in moved {
@@ -2756,7 +2986,16 @@ impl Verifier<'_, '_, '_> {
                 for (i, a) in args.iter().enumerate() {
                     match a {
                         Core::Var(x) if modes[i] => reads.push(x.0),
+                        Core::ClosureEnv { closure, borrowed: true, .. } if modes[i] => {
+                            let Core::Var(x) = &**closure else {
+                                return Err(format!("borrowed closure-env on non-variable closure: {}", short(a)));
+                            };
+                            reads.push(x.0);
+                        }
                         _ => {
+                            if matches!(a, Core::ClosureEnv { borrowed: true, .. }) {
+                                return Err(format!("borrowed closure-env in owned argument {}: {}", i + 1, short(a)));
+                            }
                             if modes[i] && self.globals.is_some() && !self.safe_borrow_argument(f, i, a) {
                                 return Err(format!("unbound owned argument {} to a borrowed parameter: {}", i + 1, short(a)));
                             }
@@ -2779,7 +3018,8 @@ impl Verifier<'_, '_, '_> {
             Core::Reuse { args, .. } => self.all(args, st),
             Core::Quote { holes, body, .. } => {
                 if let Some(b) = body {
-                    verify_body(&[], b, self.modes, &Set::new(), self.globals).map_err(|m| format!("in a quotation body: {m}"))?;
+                    verify_body(&[], b, self.modes, &Set::new(), self.globals, self.imported_units)
+                        .map_err(|m| format!("in a quotation body: {m}"))?;
                 }
                 self.all(holes, st)
             }
@@ -2822,10 +3062,23 @@ impl Verifier<'_, '_, '_> {
                 }
                 self.join(st, outs)
             }
+            Core::ClosureEnv { closure: d, borrowed, .. } => {
+                if *borrowed {
+                    return Err("borrowed closure-env outside a borrowed call argument".into());
+                }
+                match &**d {
+                    Core::Var(r) => {
+                        self.read(st, r.0)?;
+                        Ok(true)
+                    }
+                    other => {
+                        Err(format!("a projection from an unbound container {}", short(other)))
+                    }
+                }
+            }
             Core::Proj(d, _)
             | Core::DictProj(d, ..)
             | Core::ClosureIs { closure: d, .. }
-            | Core::ClosureEnv { closure: d, .. }
             | Core::Demand(d, _)
             | Core::BoxGet(d, _)
             | Core::BoxClear(d, _) => match &**d {
@@ -2901,6 +3154,7 @@ impl Verifier<'_, '_, '_> {
         }
     }
 
+    #[crate::grows_stack]
     fn all(&mut self, es: &[Core], st: &mut State) -> Result<bool, String> {
         for a in es {
             if !self.value(a, st)? {
@@ -2934,33 +3188,61 @@ fn short(e: &Core) -> String {
 /// right. An argument whose class is not known is left in place, and with
 /// it every argument after it. Values (locals, immediate constants and
 /// static closures of positive-arity units) need no name.
+#[crate::grows_stack]
 fn name_call_arguments(program: &mut Program) {
-    let results: HashMap<String, Class> = program
-        .fns
+    let mut results: HashMap<String, Class> = program
+        .imported_units
         .iter()
-        .filter_map(|f| f.repr.result.map(|c| (f.id.0.clone(), c)))
+        .filter_map(|(k, u)| u.result.map(|c| (k.clone(), c)))
         .filter(|(_, c)| !c.is_param())
         .collect();
-    let arity: HashMap<String, usize> = program.fns.iter().map(|f| (f.id.0.clone(), f.params.len())).collect();
+    for f in &program.fns {
+        if let Some(c) = f.repr.result {
+            if !c.is_param() {
+                results.insert(f.id.to_string(), c);
+            }
+        }
+    }
+    let mut arity: HashMap<String, usize> = program
+        .imported_units
+        .iter()
+        .map(|(k, u)| (k.clone(), u.params.len()))
+        .collect();
+    for f in &program.fns {
+        arity.insert(f.id.to_string(), f.params.len());
+    }
     // A saturated call's argument has the callee's parameter class, which
     // names an argument whose own form does not fix one. A callee with
     // fixed modes (another object's unit) needs that: no call here can
     // withdraw its lent mode, so every counted computed argument must
     // reach it as a local the caller releases.
-    let params: HashMap<String, Vec<Class>> = program
-        .fns
+    let mut params: HashMap<String, Vec<Class>> = program
+        .imported_units
         .iter()
-        .filter(|f| f.ctor.is_none())
-        .map(|f| (f.id.0.clone(), f.repr.params.clone()))
+        .map(|(k, u)| (k.clone(), u.params.clone()))
         .collect();
+    for f in &program.fns {
+        if f.ctor.is_none() {
+            params.insert(f.id.to_string(), f.repr.params.clone());
+        }
+    }
     let cx = Callees { results: &results, arity: &arity, params: &params };
-    for f in program.fns.iter_mut() {
+    let process = |f: &mut crate::core::FnDef| {
         if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
-            continue;
+            return;
         }
         let mut next = max_local_in(&f.body).max(f.params.len()) + 1;
         let mut classes: HashMap<usize, Class> = HashMap::new();
         name_args_in(&mut f.body, &cx, &mut classes, &mut next);
+    };
+    #[cfg(not(target_os = "wasi"))]
+    {
+        use rayon::prelude::*;
+        program.fns.par_iter_mut().for_each(process);
+    }
+    #[cfg(target_os = "wasi")]
+    for f in program.fns.iter_mut() {
+        process(f);
     }
 }
 
@@ -2974,9 +3256,11 @@ fn max_local_in(e: &Core) -> usize {
 fn trivial_argument(e: &Core, cx: &Callees<'_>) -> bool {
     matches!(
         e,
+        // String literals are immortal static blocks. Keep their addresses
+        // available to constant initializers, including the trace site table.
         Core::Var(_) | Core::Int(_) | Core::Bool(_) | Core::Unit | Core::ConstSym(_)
-            | Core::Prim(_) | Core::Ctor(..)
-    ) || matches!(e, Core::Global(g, _) if cx.arity.get(&g.0).is_some_and(|n| *n > 0))
+            | Core::ConstString { .. } | Core::Prim(_) | Core::Ctor(..)
+    ) || matches!(e, Core::Global(g, _) if cx.arity.get(g.as_str()).is_some_and(|n| *n > 0))
         || small_literal(e)
 }
 
@@ -2999,11 +3283,11 @@ fn argument_class(e: &Core, cx: &Callees<'_>, classes: &HashMap<usize, Class>) -
     match e {
         // A positive-arity global is a static closure; a zero-arity
         // global executes its thunk and owns the resulting value.
-        Core::Global(g, _) => cx.arity.get(&g.0).and_then(|a| {
-            if *a == 0 { cx.results.get(&g.0).copied() } else { Some(Class::Obj) }
+        Core::Global(g, _) => cx.arity.get(g.as_str()).and_then(|a| {
+            if *a == 0 { cx.results.get(g.as_str()).copied() } else { Some(Class::Obj) }
         }),
         Core::App(head, args) => match &**head {
-            Core::Global(g, _) => cx.arity.get(&g.0).and_then(|a| applied(args.len(), *a, cx.results.get(&g.0).copied())),
+            Core::Global(g, _) => cx.arity.get(g.as_str()).and_then(|a| applied(args.len(), *a, cx.results.get(g.as_str()).copied())),
             Core::Prim(op) => applied(args.len(), op.arity(), crate::codegen::prim_result_class(*op).filter(|c| !matches!(c, Class::Param(_)))),
             Core::Ctor(..) => Some(Class::Obj),
             _ => None,
@@ -3019,6 +3303,7 @@ struct Callees<'a> {
     params: &'a HashMap<String, Vec<Class>>,
 }
 
+#[crate::grows_stack]
 fn name_args_in(e: &mut Core, cx: &Callees<'_>, classes: &mut HashMap<usize, Class>, next: &mut usize) {
     if let Core::Let(l, c, _, _) = e {
         classes.insert(l.0, *c);
@@ -3033,7 +3318,7 @@ fn name_args_in(e: &mut Core, cx: &Callees<'_>, classes: &mut HashMap<usize, Cla
     }
     let Core::App(head, args) = e else { return };
     let (saturated, params) = match &**head {
-        Core::Global(g, _) => (cx.arity.get(&g.0) == Some(&args.len()), cx.params.get(&g.0)),
+        Core::Global(g, _) => (cx.arity.get(g.as_str()) == Some(&args.len()), cx.params.get(g.as_str())),
         Core::Prim(op) => (op.arity() == args.len(), None),
         _ => (false, None),
     };
@@ -3044,7 +3329,9 @@ fn name_args_in(e: &mut Core, cx: &Callees<'_>, classes: &mut HashMap<usize, Cla
     // argument has a known class: those are named; the rest stay.
     let mut plan: Vec<Option<Class>> = Vec::with_capacity(args.len());
     for (i, a) in args.iter().enumerate() {
-        if trivial_argument(a, cx) {
+        if trivial_argument(a, cx)
+            || matches!(a, Core::ClosureEnv { closure, .. } if matches!(&**closure, Core::Var(_)))
+        {
             plan.push(None);
             continue;
         }
@@ -3076,6 +3363,7 @@ fn name_args_in(e: &mut Core, cx: &Callees<'_>, classes: &mut HashMap<usize, Cla
     *e = out;
 }
 
+#[crate::grows_stack]
 fn expr_class_in(e: &Core, classes: &HashMap<usize, Class>) -> Option<Class> {
     match e {
         Core::Var(x) => Some(classes.get(&x.0).copied().unwrap_or(Class::Raw)),
@@ -3100,6 +3388,31 @@ fn expr_class_in(e: &Core, classes: &HashMap<usize, Class>) -> Option<Class> {
             Some(concrete(*c))
         }
         Core::App(f, _) if matches!(**f, Core::Ctor(..)) => Some(Class::Obj),
+        Core::App(f, _)
+            if matches!(
+                **f,
+                Core::Prim(crate::core::PrimOp::Value(crate::core::ValOp::RawCellBorrowMut))
+            ) =>
+        {
+            Some(Class::Obj)
+        }
+        Core::App(f, _)
+            if matches!(
+                **f,
+                Core::Prim(crate::core::PrimOp::Value(
+                    crate::core::ValOp::StackBorrowMut
+                        | crate::core::ValOp::ValBorrowPtr { .. }
+                        | crate::core::ValOp::StackAlloc { .. }
+                        | crate::core::ValOp::PlaceGep { .. }
+                        | crate::core::ValOp::PlaceIndex { .. }
+                        | crate::core::ValOp::RefAsPtr
+                        | crate::core::ValOp::StaticAddr { .. }
+                        | crate::core::ValOp::Touch
+                ))
+            ) =>
+        {
+            Some(Class::Raw)
+        }
         _ => None,
     }
 }
@@ -3111,19 +3424,26 @@ fn expr_class_in(e: &Core, classes: &HashMap<usize, Class>) -> Option<Class> {
 /// or because every closed-program call site passes a statically-unique
 /// value), then marks `Core::Release` sites whose `block` is statically
 /// unique in `program.unique_releases`.
+#[crate::grows_stack]
 fn prove_uniqueness(program: &mut Program, closed: bool) {
     program.unique_releases.clear();
     let non_nullary_ctors: HashSet<&str> = program
         .fns
         .iter()
         .filter(|f| f.ctor.is_some_and(|(_, arity)| arity > 0))
-        .map(|f| f.id.0.as_str())
+        .map(|f| f.id.as_str())
         .collect();
-    let arities: HashMap<&str, usize> = program
-        .fns
+    let mut arities: HashMap<&str, usize> = program
+        .imported_units
         .iter()
-        .map(|f| (f.id.0.as_str(), f.arity()))
+        .map(|(name, u)| (name.as_str(), u.params.len()))
         .collect();
+    arities.extend(
+        program
+            .fns
+            .iter()
+            .map(|f| (f.id.as_str(), f.arity())),
+    );
     let exported: HashSet<&str> = program
         .foreigns
         .values()
@@ -3139,12 +3459,13 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
     let instance_methods: HashSet<&str> = program
         .instances
         .iter()
-        .flat_map(|inst| inst.methods.iter().map(|m| m.0.as_str()))
+        .flat_map(|inst| inst.methods.iter().map(|m| m.as_str()))
         .collect();
-    let main_unit = program.main.as_ref().map(|g| g.0.as_str());
+    let main_unit = program.main.as_ref().map(|g| g.as_str());
 
     // Collect every unit that escapes as a first-class value (closure, partial
     // application, or dictionary slot) and every unit with at least one direct call.
+    #[crate::grows_stack]
     fn scan_refs(
         e: &Core,
         arities: &HashMap<&str, usize>,
@@ -3153,20 +3474,20 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
     ) {
         match e {
             Core::Global(g, _) => {
-                indirect.insert(g.0.clone());
+                indirect.insert(g.to_string());
             }
             Core::Lam { fn_id, env, .. } => {
-                indirect.insert(fn_id.0.clone());
+                indirect.insert(fn_id.to_string());
                 for a in env {
                     scan_refs(a, arities, indirect, direct_called);
                 }
             }
             Core::App(h, args) => {
                 if let Core::Global(g, _) = &**h {
-                    if arities.get(g.0.as_str()) == Some(&args.len()) {
-                        direct_called.insert(g.0.clone());
+                    if arities.get(g.as_str()) == Some(&args.len()) {
+                        direct_called.insert(g.to_string());
                     } else {
-                        indirect.insert(g.0.clone());
+                        indirect.insert(g.to_string());
                     }
                 } else {
                     scan_refs(h, arities, indirect, direct_called);
@@ -3200,25 +3521,26 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
         f.prim.is_none()
             && f.ctor.is_none()
             && !f.meta.prim_body
-            && !foreign_imports.contains(f.id.0.as_str())
+            && !foreign_imports.contains(f.id.as_str())
             && !matches!(
-                program.lent_entries.get(&f.id.0),
+                program.lent_entries.get(f.id.as_str()),
                 Some(crate::core::LentEntry::Imported { .. })
             )
     };
     let is_internal = |f: &FnDef| {
         closed
             && body_available(f)
-            && main_unit != Some(f.id.0.as_str())
-            && !exported.contains(f.id.0.as_str())
-            && !instance_methods.contains(f.id.0.as_str())
-            && !indirect.contains(&f.id.0)
-            && direct_called.contains(&f.id.0)
+            && main_unit != Some(f.id.as_str())
+            && !exported.contains(f.id.as_str())
+            && !instance_methods.contains(f.id.as_str())
+            && !indirect.contains(f.id.as_str())
+            && direct_called.contains(f.id.as_str())
     };
 
     // Collect locals that are duplicated or could acquire an external alias
     // before a Release (any Dup, mutable store, or argument to a borrowed
     // primitive/unknown call).
+    #[crate::grows_stack]
     fn collect_aliased(
         e: &Core,
         borrowed_map: &std::collections::BTreeMap<String, Vec<bool>>,
@@ -3239,8 +3561,8 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
             }
             Core::App(h, args) => {
                 let is_known_local = match &**h {
-                    Core::Global(g, _) if arities.get(g.0.as_str()) == Some(&args.len()) => {
-                        Some(g.0.as_str())
+                    Core::Global(g, _) if arities.get(g.as_str()) == Some(&args.len()) => {
+                        Some(g.as_str())
                     }
                     _ => None,
                 };
@@ -3278,16 +3600,22 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
         }
         let mut aliased = HashSet::new();
         collect_aliased(&f.body, &program.borrowed, &arities, &mut aliased);
-        aliased_by_unit.insert(f.id.0.clone(), aliased);
+        aliased_by_unit.insert(f.id.to_string(), aliased);
     }
 
     // Greatest fixed point over `returns_unique` and `unique_params`.
     let mut returns_unique: HashSet<String> = program
         .fns
         .iter()
-        .filter(|f| body_available(f) && f.repr.result == Some(Class::Obj))
-        .map(|f| f.id.0.clone())
+        .filter(|f| {
+            (body_available(f) && f.repr.result == Some(Class::Obj))
+                || (matches!(f.repr.result, Some(Class::Obj | Class::TObj))
+                    && program.type_returns_unique.contains(f.id.as_str()))
+        })
+        .map(|f| f.id.to_string())
+        .chain(program.type_returns_unique.iter().cloned())
         .collect();
+    let fixed_returns_unique: HashSet<String> = program.type_returns_unique.iter().cloned().collect();
 
     let mut unique_params: HashMap<String, Vec<bool>> = HashMap::new();
     let mut fixed_unique_params: HashMap<String, Vec<bool>> = HashMap::new();
@@ -3295,30 +3623,31 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
         if !body_available(f) {
             continue;
         }
-        let borrowed = program.borrowed.get(&f.id.0);
+        let borrowed = program.borrowed.get(f.id.as_str());
         let internal = is_internal(f);
         let mut mask = vec![false; f.arity()];
         let mut fixed = vec![false; f.arity()];
         for i in 0..f.arity() {
-            let is_obj = f.repr.params.get(i).copied() == Some(Class::Obj);
+            let cls = f.repr.params.get(i).copied();
             let is_bor = borrowed.and_then(|m| m.get(i)).copied().unwrap_or(false);
-            if is_obj && !is_bor {
-                if f.meta.unique_params.contains(&i) {
+            if !is_bor {
+                if f.meta.unique_params.contains(&i) && matches!(cls, Some(Class::Obj | Class::TObj)) {
                     mask[i] = true;
                     fixed[i] = true;
-                } else if internal {
+                } else if internal && cls == Some(Class::Obj) {
                     mask[i] = true;
                 }
             }
         }
         if mask.iter().any(|&b| b) {
-            unique_params.insert(f.id.0.clone(), mask);
+            unique_params.insert(f.id.to_string(), mask);
         }
         if fixed.iter().any(|&b| b) {
-            fixed_unique_params.insert(f.id.0.clone(), fixed);
+            fixed_unique_params.insert(f.id.to_string(), fixed);
         }
     }
 
+    #[crate::grows_stack]
     fn is_unique_expr(
         e: &Core,
         unique_locals: &HashSet<usize>,
@@ -3331,10 +3660,10 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
             Core::Var(x) => unique_locals.contains(&x.0),
             Core::Reuse { .. } | Core::Fault => true,
             Core::App(h, args) => match &**h {
-                Core::Ctor(g, _) => !args.is_empty() && non_nullary_ctors.contains(g.0.as_str()),
+                Core::Ctor(g, _) => !args.is_empty() && non_nullary_ctors.contains(g.as_str()),
                 Core::Global(g, _) => {
-                    arities.get(g.0.as_str()) == Some(&args.len())
-                        && returns_unique.contains(&g.0)
+                    arities.get(g.as_str()) == Some(&args.len())
+                        && returns_unique.contains(g.as_str())
                 }
                 _ => false,
             },
@@ -3350,8 +3679,11 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
                     is_unique_expr(body, unique_locals, aliased, returns_unique, non_nullary_ctors, arities)
                 }
             }
-            Core::Dup(_, _, body) | Core::Drop(_, _, body) | Core::Release { body, .. } => {
+            Core::Dup(_, _, body) | Core::Drop(_, _, body) => {
                 is_unique_expr(body, unique_locals, aliased, returns_unique, non_nullary_ctors, arities)
+            }
+            Core::Release(r) => {
+                is_unique_expr(&r.body, unique_locals, aliased, returns_unique, non_nullary_ctors, arities)
             }
             Core::If(_, t, f) => {
                 is_unique_expr(&t.body, unique_locals, aliased, returns_unique, non_nullary_ctors, arities)
@@ -3375,6 +3707,7 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
         }
     }
 
+    #[crate::grows_stack]
     fn walk_calls_and_releases(
         e: &Core,
         unique_locals: &mut HashSet<usize>,
@@ -3405,7 +3738,8 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
                     unique_locals.remove(&x.0);
                 }
             }
-            Core::Release { block, body, .. } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, body, ..  } = &**rel;
                 if let Some(rec) = record_release.as_deref_mut() {
                     if unique_locals.contains(&block.0) {
                         rec.insert(block.0);
@@ -3440,9 +3774,9 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
             }
             Core::App(h, args) => {
                 if let Core::Global(g, _) = &**h {
-                    if arities.get(g.0.as_str()) == Some(&args.len()) {
-                        if let Some(mask) = unique_params.get_mut(&g.0) {
-                            let fixed = fixed_unique_params.get(&g.0);
+                    if arities.get(g.as_str()) == Some(&args.len()) {
+                        if let Some(mask) = unique_params.get_mut(g.as_str()) {
+                            let fixed = fixed_unique_params.get(g.as_str());
                             for (i, a) in args.iter().enumerate() {
                                 if mask.get(i).copied().unwrap_or(false)
                                     && !fixed.and_then(|f| f.get(i)).copied().unwrap_or(false)
@@ -3478,12 +3812,22 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
         }
     }
 
+    let type_unique_by_unit = &program.type_unique_locals;
     let seed_locals = |f: &FnDef, aliased: &HashSet<usize>, up: &HashMap<String, Vec<bool>>| -> HashSet<usize> {
         let mut s = HashSet::new();
-        if let Some(mask) = up.get(&f.id.0) {
+        if let Some(mask) = up.get(f.id.as_str()) {
             for (i, &u) in mask.iter().enumerate() {
                 if u && !aliased.contains(&i) {
                     s.insert(i);
+                }
+            }
+        }
+        if let Some(tu) = type_unique_by_unit.get(f.id.as_str()) {
+            let borrowed = program.borrowed.get(f.id.as_str());
+            for &id in tu {
+                let is_bor = id < f.arity() && borrowed.and_then(|m| m.get(id)).copied().unwrap_or(false);
+                if !is_bor && !aliased.contains(&id) {
+                    s.insert(id);
                 }
             }
         }
@@ -3496,12 +3840,13 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
             if !body_available(f) {
                 continue;
             }
-            let aliased = &aliased_by_unit[&f.id.0];
+            let aliased = &aliased_by_unit[f.id.as_str()];
             let mut locals = seed_locals(f, aliased, &unique_params);
-            if returns_unique.contains(&f.id.0)
+            if returns_unique.contains(f.id.as_str())
+                && !fixed_returns_unique.contains(f.id.as_str())
                 && !is_unique_expr(&f.body, &locals, aliased, &returns_unique, &non_nullary_ctors, &arities)
             {
-                returns_unique.remove(&f.id.0);
+                returns_unique.remove(f.id.as_str());
                 changed = true;
             }
             walk_calls_and_releases(
@@ -3514,13 +3859,84 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
         }
     }
 
-    // Final pass: collect statically-unique `Core::Release` blocks per unit.
+    // Final pass: collect statically-unique `Core::Release` blocks per unit,
+    // and elide redundant `EnsureUnique` COW checks on statically-unique locals.
+    #[crate::grows_stack]
+    fn elide_ensure_unique(
+        e: &mut Core,
+        unique_locals: &mut HashSet<usize>,
+        aliased: &HashSet<usize>,
+        returns_unique: &HashSet<String>,
+        non_nullary_ctors: &HashSet<&str>,
+        arities: &HashMap<&str, usize>,
+        ensure_unique_units: &HashSet<String>,
+    ) {
+        match e {
+            Core::Let(x, c, v, body) => {
+                elide_ensure_unique(v, unique_locals, aliased, returns_unique, non_nullary_ctors, arities, ensure_unique_units);
+                let inserted = matches!(*c, Class::Obj | Class::TObj)
+                    && !aliased.contains(&x.0)
+                    && is_unique_expr(v, unique_locals, aliased, returns_unique, non_nullary_ctors, arities)
+                    && unique_locals.insert(x.0);
+                elide_ensure_unique(body, unique_locals, aliased, returns_unique, non_nullary_ctors, arities, ensure_unique_units);
+                if inserted {
+                    unique_locals.remove(&x.0);
+                }
+            }
+            Core::App(h, args) => {
+                for a in args.iter_mut() {
+                    elide_ensure_unique(a, unique_locals, aliased, returns_unique, non_nullary_ctors, arities, ensure_unique_units);
+                }
+                let is_eu = match &**h {
+                    Core::Prim(
+                        crate::core::PrimOp::Platform(crate::core::PlatformOp::BytesEnsureUnique)
+                        | crate::core::PrimOp::Array { op: crate::arrays::ArrayOp::EnsureUnique, .. },
+                    ) => args.len() == 1,
+                    Core::Prim(crate::core::PrimOp::Slots { op: crate::slots::SlotOp::EnsureUnique, .. }) => args.len() == 4,
+                    Core::Global(g, _) if ensure_unique_units.contains(g.as_str()) => !args.is_empty(),
+                    _ => false,
+                };
+                if is_eu {
+                    let arg_uniq = matches!(&args[0], Core::Var(v) if unique_locals.contains(&v.0));
+                    let rest_pure = args[1..].iter().all(|a| matches!(a, Core::Var(_) | Core::Int(_) | Core::Unit));
+                    if arg_uniq && rest_pure {
+                        let first = args.swap_remove(0);
+                        *e = first;
+                        return;
+                    }
+                }
+                elide_ensure_unique(h, unique_locals, aliased, returns_unique, non_nullary_ctors, arities, ensure_unique_units);
+            }
+            _ => {
+                for child in crate::core::child_slots(e) {
+                    elide_ensure_unique(child, unique_locals, aliased, returns_unique, non_nullary_ctors, arities, ensure_unique_units);
+                }
+            }
+        }
+    }
+
+    let ensure_unique_units: HashSet<String> = program
+        .fns
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.prim,
+                Some(
+                    crate::core::PrimOp::Platform(crate::core::PlatformOp::BytesEnsureUnique)
+                    | crate::core::PrimOp::Array { op: crate::arrays::ArrayOp::EnsureUnique, .. }
+                    | crate::core::PrimOp::Slots { op: crate::slots::SlotOp::EnsureUnique, .. }
+                )
+            )
+        })
+        .map(|f| f.id.to_string())
+        .collect();
+
     let mut dummy_changed = false;
     for f in &program.fns {
         if !body_available(f) {
             continue;
         }
-        let aliased = &aliased_by_unit[&f.id.0];
+        let aliased = &aliased_by_unit[f.id.as_str()];
         let mut locals = seed_locals(f, aliased, &unique_params);
         let mut rec = BTreeSet::new();
         walk_calls_and_releases(
@@ -3528,8 +3944,20 @@ fn prove_uniqueness(program: &mut Program, closed: bool) {
             &mut unique_params, &fixed_unique_params, &mut dummy_changed, Some(&mut rec),
         );
         if !rec.is_empty() {
-            program.unique_releases.insert(f.id.0.clone(), rec);
+            program.unique_releases.insert(f.id.to_string(), rec);
         }
+    }
+    let receives_frame = program.stack.receives_frame.clone();
+    for f in &mut program.fns {
+        if !body_available(f) || receives_frame.contains(f.id.as_str()) {
+            continue;
+        }
+        let aliased = &aliased_by_unit[f.id.as_str()];
+        let mut locals = seed_locals(f, aliased, &unique_params);
+        elide_ensure_unique(
+            &mut f.body, &mut locals, aliased, &returns_unique, &non_nullary_ctors, &arities,
+            &ensure_unique_units,
+        );
     }
 }
 
@@ -3543,12 +3971,12 @@ mod owned_use_tests {
         let var = || Core::Var(LocalId(0));
         for (body, expected) in [
             (var(), "return"),
-            (Core::App(Box::new(Core::Ctor(GlobalId("Main.Box".into()), vec![])), vec![var()]), "constructor-field"),
-            (Core::Lam { fn_id: GlobalId("Main.worker".into()), env: vec![var()], classes: vec![] }, "capture"),
+            (Core::App(Box::new(Core::Ctor(GlobalId::new("Main.Box"), vec![])), vec![var()]), "constructor-field"),
+            (Core::Lam { fn_id: GlobalId::new("Main.worker"), env: vec![var()].into(), classes: Default::default() }, "capture"),
             (Core::RefSet(LocalId(9), Box::new(var()), Class::Obj), "store"),
             (Core::App(Box::new(var()), vec![Core::Unit]), "dynamic-callee"),
             (Core::App(Box::new(Core::Var(LocalId(9))), vec![var()]), "dynamic-argument"),
-            (Core::App(Box::new(Core::Global(GlobalId("Main.take".into()), vec![])), vec![var()]), "owned-argument"),
+            (Core::App(Box::new(Core::Global(GlobalId::new("Main.take"), vec![])), vec![var()]), "owned-argument"),
         ] {
             let facts = UnitFacts::of(&[Class::Obj], &body);
             let mut out = Set::new();
@@ -3567,7 +3995,7 @@ mod owned_use_tests {
         // singletons and must not claim cell reuse (which previously forced `s`
         // to be owned instead of lent).
         let tip = FnDef {
-            id: GlobalId("T.Tip".into()),
+            id: GlobalId::new("T.Tip"),
             params: vec![],
             body: Core::Unit,
             prim: None,
@@ -3577,7 +4005,7 @@ mod owned_use_tests {
             repr: UnitRepr { fields: vec![], data: Some("T.Tree".into()), ..UnitRepr::default() },
         };
         let bin = FnDef {
-            id: GlobalId("T.Bin".into()),
+            id: GlobalId::new("T.Bin"),
             params: vec!["x".into(), "l".into(), "r".into()],
             body: Core::Unit,
             prim: None,
@@ -3592,7 +4020,7 @@ mod owned_use_tests {
             },
         };
         let none = FnDef {
-            id: GlobalId("T.None".into()),
+            id: GlobalId::new("T.None"),
             params: vec![],
             body: Core::Unit,
             prim: None,
@@ -3602,7 +4030,7 @@ mod owned_use_tests {
             repr: UnitRepr { fields: vec![], data: Some("T.Opt".into()), ..UnitRepr::default() },
         };
         let some = FnDef {
-            id: GlobalId("T.Some".into()),
+            id: GlobalId::new("T.Some"),
             params: vec!["v".into()],
             body: Core::Unit,
             prim: None,
@@ -3617,23 +4045,23 @@ mod owned_use_tests {
             },
         };
         let lookup = FnDef {
-            id: GlobalId("T.lookup".into()),
+            id: GlobalId::new("T.lookup"),
             params: vec!["s".into()],
             body: Core::Case {
                 scrut: Box::new(Core::Var(LocalId(0))),
                 alts: vec![
                     CAlt::new(
-                        CPat::Con { tag: 0, fields: vec![], classes: vec![] },
-                        Core::App(Box::new(Core::Ctor(GlobalId("T.None".into()), vec![])), vec![]),
+                        CPat::Con { tag: 0, fields: vec![].into(), classes: vec![].into() },
+                        Core::App(Box::new(Core::Ctor(GlobalId::new("T.None"), vec![])), vec![]),
                     ),
                     CAlt::new(
                         CPat::Con {
                             tag: 1,
-                            fields: vec![LocalId(1), LocalId(2), LocalId(3)],
-                            classes: vec![Class::Obj, Class::Obj, Class::Obj],
+                            fields: vec![LocalId(1), LocalId(2), LocalId(3)].into(),
+                            classes: vec![Class::Obj, Class::Obj, Class::Obj].into(),
                         },
                         Core::App(
-                            Box::new(Core::Ctor(GlobalId("T.Some".into()), vec![])),
+                            Box::new(Core::Ctor(GlobalId::new("T.Some"), vec![])),
                             vec![Core::Var(LocalId(1))],
                         ),
                     ),
@@ -3662,7 +4090,7 @@ mod owned_use_tests {
         // leaves `s` dead and must emit `Core::Release` + `Core::Reuse`, while
         // the `else` branch returns `s` with zero dups/drops, passing `verify`.
         let bin = FnDef {
-            id: GlobalId("T.Bin".into()),
+            id: GlobalId::new("T.Bin"),
             params: vec!["k".into(), "v".into()],
             body: Core::Unit,
             prim: None,
@@ -3671,26 +4099,26 @@ mod owned_use_tests {
             meta: FnMeta::default(),
             repr: UnitRepr {
                 params: vec![Class::Obj, Class::Obj],
-                fields: vec![Class::Obj, Class::Obj],
+                fields: vec![Class::Obj, Class::Obj].into(),
                 data: Some("T.Pair".into()),
                 ..UnitRepr::default()
             },
         };
         let upd = FnDef {
-            id: GlobalId("T.upd".into()),
+            id: GlobalId::new("T.upd"),
             params: vec!["flag".into(), "s".into()],
             body: Core::Case {
                 scrut: Box::new(Core::Var(LocalId(1))),
                 alts: vec![CAlt::new(
                     CPat::Con {
                         tag: 0,
-                        fields: vec![LocalId(2), LocalId(3)],
-                        classes: vec![Class::Obj, Class::Obj],
+                        fields: vec![LocalId(2), LocalId(3)].into(),
+                        classes: vec![Class::Obj, Class::Obj].into(),
                     },
                     Core::If(
                         Box::new(Core::Var(LocalId(0))),
                         CBranch::new(Core::App(
-                            Box::new(Core::Ctor(GlobalId("T.Bin".into()), vec![])),
+                            Box::new(Core::Ctor(GlobalId::new("T.Bin"), vec![])),
                             vec![Core::Var(LocalId(2)), Core::Var(LocalId(2))],
                         )),
                         CBranch::new(Core::Var(LocalId(1))),
@@ -3710,13 +4138,13 @@ mod owned_use_tests {
         let program = Program::from_functions(vec![bin, upd]);
         let profile = crate::core::TargetProfile { reclaim: true, ..crate::core::TargetProfile::native() };
         let out = insert_closed(program, &profile).expect("rc insert_closed");
-        let f = out.fns.iter().find(|f| f.id.0 == "T.upd").expect("T.upd");
+        let f = out.fns.iter().find(|f| f.id.symbol() == "T.upd").expect("T.upd");
         let Core::Case { alts, .. } = &f.body else { panic!("expected Case") };
         let Core::If(_, yes, no) = &*alts[0].body else {
             panic!("expected branch-sunk If at arm entry, got {:?}", alts[0].body);
         };
         assert!(
-            matches!(&*yes.body, Core::Release { token: Some(_), .. }),
+            matches!(&*yes.body, Core::Release(r) if r.token.is_some()),
             "expected Core::Release with reuse token on dead-scrutinee branch, got {:?}",
             yes.body
         );
@@ -3733,7 +4161,7 @@ mod owned_use_tests {
         // Recursive `branch_reuse` must thread the release token through `Let`
         // and nested `If` so every deep constructor arm emits `Core::Reuse`.
         let bin = FnDef {
-            id: GlobalId("T.Bin".into()),
+            id: GlobalId::new("T.Bin"),
             params: vec!["k".into(), "v".into()],
             body: Core::Unit,
             prim: None,
@@ -3742,7 +4170,7 @@ mod owned_use_tests {
             meta: FnMeta::default(),
             repr: UnitRepr {
                 params: vec![Class::Obj, Class::Obj],
-                fields: vec![Class::Obj, Class::Obj],
+                fields: vec![Class::Obj, Class::Obj].into(),
                 data: Some("T.Pair".into()),
                 ..UnitRepr::default()
             },
@@ -3754,31 +4182,31 @@ mod owned_use_tests {
             Box::new(Core::If(
                 Box::new(Core::Var(LocalId(1))),
                 CBranch::new(Core::App(
-                    Box::new(Core::Ctor(GlobalId("T.Bin".into()), vec![])),
+                    Box::new(Core::Ctor(GlobalId::new("T.Bin"), vec![])),
                     vec![Core::Var(LocalId(5)), Core::Var(LocalId(4))],
                 )),
                 CBranch::new(Core::App(
-                    Box::new(Core::Ctor(GlobalId("T.Bin".into()), vec![])),
+                    Box::new(Core::Ctor(GlobalId::new("T.Bin"), vec![])),
                     vec![Core::Var(LocalId(4)), Core::Var(LocalId(5))],
                 )),
             )),
         );
         let upd = FnDef {
-            id: GlobalId("T.upd2".into()),
+            id: GlobalId::new("T.upd2"),
             params: vec!["a".into(), "b".into(), "s".into()],
             body: Core::Case {
                 scrut: Box::new(Core::Var(LocalId(2))),
                 alts: vec![CAlt::new(
                     CPat::Con {
                         tag: 0,
-                        fields: vec![LocalId(3), LocalId(4)],
-                        classes: vec![Class::Obj, Class::Obj],
+                        fields: vec![LocalId(3), LocalId(4)].into(),
+                        classes: vec![Class::Obj, Class::Obj].into(),
                     },
                     Core::If(
                         Box::new(Core::Var(LocalId(0))),
                         CBranch::new(deep),
                         CBranch::new(Core::App(
-                            Box::new(Core::Ctor(GlobalId("T.Bin".into()), vec![])),
+                            Box::new(Core::Ctor(GlobalId::new("T.Bin"), vec![])),
                             vec![Core::Var(LocalId(4)), Core::Var(LocalId(3))],
                         )),
                     ),
@@ -3797,7 +4225,8 @@ mod owned_use_tests {
         let program = Program::from_functions(vec![bin, upd]);
         let profile = crate::core::TargetProfile { reclaim: true, ..crate::core::TargetProfile::native() };
         let out = insert_closed(program, &profile).expect("rc insert_closed");
-        let f = out.fns.iter().find(|f| f.id.0 == "T.upd2").expect("T.upd2");
+        let f = out.fns.iter().find(|f| f.id.symbol() == "T.upd2").expect("T.upd2");
+        #[crate::grows_stack]
         fn count_reuse(e: &Core) -> usize {
             let mut n = usize::from(matches!(e, Core::Reuse { .. }));
             for c in crate::core::child_slots_imm(e) {
@@ -3807,7 +4236,7 @@ mod owned_use_tests {
         }
         let Core::Case { alts, .. } = &f.body else { panic!("expected Case") };
         assert!(
-            matches!(&*alts[0].body, Core::Release { token: Some(_), .. }),
+            matches!(&*alts[0].body, Core::Release(r) if r.token.is_some()),
             "expected Core::Release with reuse token, got {:?}",
             alts[0].body
         );
@@ -3830,7 +4259,7 @@ mod owned_use_tests {
         // `t` stays live in EQ (so Release cannot sit above the inner Case),
         // and sinks into LT and GT with `already_set` preserving unchanged fields!
         let node = FnDef {
-            id: GlobalId("T.Node".into()),
+            id: GlobalId::new("T.Node"),
             params: vec!["l".into(), "k".into(), "r".into()],
             body: Core::Unit,
             prim: None,
@@ -3840,13 +4269,13 @@ mod owned_use_tests {
             repr: UnitRepr {
                 data: Some("T.Tree".into()),
                 params: vec![Class::Obj, Class::Raw, Class::Obj],
-                fields: vec![Class::Obj, Class::Raw, Class::Obj],
+                fields: vec![Class::Obj, Class::Raw, Class::Obj].into(),
                 result: Some(Class::Obj),
                 ..UnitRepr::default()
             },
         };
         let eq_c = FnDef {
-            id: GlobalId("T.EQ".into()),
+            id: GlobalId::new("T.EQ"),
             params: vec![],
             body: Core::Unit,
             prim: None,
@@ -3856,7 +4285,7 @@ mod owned_use_tests {
             repr: UnitRepr { data: Some("T.Ord".into()), result: Some(Class::Raw), ..UnitRepr::default() },
         };
         let lt_c = FnDef {
-            id: GlobalId("T.LT".into()),
+            id: GlobalId::new("T.LT"),
             params: vec![],
             body: Core::Unit,
             prim: None,
@@ -3866,7 +4295,7 @@ mod owned_use_tests {
             repr: UnitRepr { data: Some("T.Ord".into()), result: Some(Class::Raw), ..UnitRepr::default() },
         };
         let gt_c = FnDef {
-            id: GlobalId("T.GT".into()),
+            id: GlobalId::new("T.GT"),
             params: vec![],
             body: Core::Unit,
             prim: None,
@@ -3876,7 +4305,7 @@ mod owned_use_tests {
             repr: UnitRepr { data: Some("T.Ord".into()), result: Some(Class::Raw), ..UnitRepr::default() },
         };
         let pass = FnDef {
-            id: GlobalId("T.pass".into()),
+            id: GlobalId::new("T.pass"),
             params: vec!["x".into()],
             body: Core::Var(LocalId(0)),
             prim: None,
@@ -3890,30 +4319,30 @@ mod owned_use_tests {
             },
         };
         let upd = FnDef {
-            id: GlobalId("T.upd_ord".into()),
+            id: GlobalId::new("T.upd_ord"),
             params: vec!["ord".into(), "t".into()],
             body: Core::Case {
                 scrut: Box::new(Core::Var(LocalId(1))),
                 alts: vec![CAlt::new(
                     CPat::Con {
                         tag: 0,
-                        fields: vec![LocalId(2), LocalId(3), LocalId(4)],
-                        classes: vec![Class::Obj, Class::Raw, Class::Obj],
+                        fields: vec![LocalId(2), LocalId(3), LocalId(4)].into(),
+                        classes: vec![Class::Obj, Class::Raw, Class::Obj].into(),
                     },
                     Core::Case {
                         scrut: Box::new(Core::Var(LocalId(0))),
                         alts: vec![
                             CAlt::new(
-                                CPat::Con { tag: 0, fields: vec![], classes: vec![] },
+                                CPat::Con { tag: 0, fields: vec![].into(), classes: vec![].into() },
                                 Core::Var(LocalId(1)),
                             ),
                             CAlt::new(
-                                CPat::Con { tag: 1, fields: vec![], classes: vec![] },
+                                CPat::Con { tag: 1, fields: vec![].into(), classes: vec![].into() },
                                 Core::App(
-                                    Box::new(Core::Ctor(GlobalId("T.Node".into()), vec![])),
+                                    Box::new(Core::Ctor(GlobalId::new("T.Node"), vec![])),
                                     vec![
                                         Core::App(
-                                            Box::new(Core::Global(GlobalId("T.pass".into()), vec![])),
+                                            Box::new(Core::Global(GlobalId::new("T.pass"), vec![])),
                                             vec![Core::Var(LocalId(2))],
                                         ),
                                         Core::Var(LocalId(3)),
@@ -3922,14 +4351,14 @@ mod owned_use_tests {
                                 ),
                             ),
                             CAlt::new(
-                                CPat::Con { tag: 2, fields: vec![], classes: vec![] },
+                                CPat::Con { tag: 2, fields: vec![].into(), classes: vec![].into() },
                                 Core::App(
-                                    Box::new(Core::Ctor(GlobalId("T.Node".into()), vec![])),
+                                    Box::new(Core::Ctor(GlobalId::new("T.Node"), vec![])),
                                     vec![
                                         Core::Var(LocalId(2)),
                                         Core::Var(LocalId(3)),
                                         Core::App(
-                                            Box::new(Core::Global(GlobalId("T.pass".into()), vec![])),
+                                            Box::new(Core::Global(GlobalId::new("T.pass"), vec![])),
                                             vec![Core::Var(LocalId(4))],
                                         ),
                                     ],
@@ -3952,7 +4381,7 @@ mod owned_use_tests {
         let program = Program::from_functions(vec![node, eq_c, lt_c, gt_c, pass, upd]);
         let profile = crate::core::TargetProfile { reclaim: true, ..crate::core::TargetProfile::native() };
         let out = insert_closed(program, &profile).expect("rc insert_closed");
-        let f = out.fns.iter().find(|f| f.id.0 == "T.upd_ord").expect("T.upd_ord");
+        let f = out.fns.iter().find(|f| f.id.symbol() == "T.upd_ord").expect("T.upd_ord");
         let Core::Case { alts, .. } = &f.body else { panic!("expected outer Case") };
         let Core::Case { alts: inner_alts, .. } = &*alts[0].body else {
             panic!("expected sunk inner Case without premature Release, got {:?}", alts[0].body);
@@ -3963,20 +4392,20 @@ mod owned_use_tests {
             inner_alts[0].body
         );
         match &*inner_alts[1].body {
-            Core::Release { token: Some(_), body, .. } => {
-                let Core::Reuse { already_set, .. } = &**body else {
-                    panic!("expected Reuse in LT arm, got {:?}", body);
+            Core::Release(rel) if rel.token.is_some() => {
+                let Core::Reuse { already_set, .. } = &*rel.body else {
+                    panic!("expected Reuse in LT arm, got {:?}", rel.body);
                 };
-                assert_eq!(already_set, &vec![1, 2], "LT arm must skip storing k and r");
+                assert_eq!(already_set.as_slice(), &[1, 2], "LT arm must skip storing k and r");
             }
             other => panic!("expected Release+Reuse in LT arm, got {:?}", other),
         }
         match &*inner_alts[2].body {
-            Core::Release { token: Some(_), body, .. } => {
-                let Core::Reuse { already_set, .. } = &**body else {
-                    panic!("expected Reuse in GT arm, got {:?}", body);
+            Core::Release(rel) if rel.token.is_some() => {
+                let Core::Reuse { already_set, .. } = &*rel.body else {
+                    panic!("expected Reuse in GT arm, got {:?}", rel.body);
                 };
-                assert_eq!(already_set, &vec![0, 1], "GT arm must skip storing l and k");
+                assert_eq!(already_set.as_slice(), &[0, 1], "GT arm must skip storing l and k");
             }
             other => panic!("expected Release+Reuse in GT arm, got {:?}", other),
         }

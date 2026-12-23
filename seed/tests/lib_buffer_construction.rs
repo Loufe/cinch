@@ -1,11 +1,12 @@
 //! Bounded scalar packing and typed byte-list construction across explicit base-source epochs.
+mod common;
 use cinch::driver::Mode;
 use serde_json::Value;
 
 /// Every embedded implementation changed by this checkpoint is overridden and receipted independently.
 const SOURCES: [(&str, &str); 2] = [
-    ("Data.String", include_str!("../prelude/Data/String.cinch")),
-    ("Data.Bytes", include_str!("../prelude/Data/Bytes.cinch")),
+    ("data/string", include_str!("../../packages/stdlib/data/string.cinch")),
+    ("data/bytes", include_str!("../../packages/stdlib/data/bytes.cinch")),
 ];
 /// Shared consumers avoid reconstructing expected output with the constructor being tested.
 const HELPERS: &str = include_str!("fixtures/string-construction-consumer.cinchpart");
@@ -64,24 +65,26 @@ fn checks(group: &str, rows: &[Value]) -> Vec<String> {
 fn run(checks: &[String], opt_level: u8, overrides: bool) {
     let directory = tempfile::tempdir().unwrap();
     for (name, module) in [
-        ("Text.Hex", include_str!("../prelude/Text/Hex.cinch")),
+        ("text/hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
-            "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            "data/bytes/word",
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
-        std::fs::write(directory.path().join(format!("{name}.cinch")), module).unwrap();
+        let module_path = directory.path().join(format!("{name}.cinch"));
+        std::fs::create_dir_all(module_path.parent().unwrap()).unwrap();
+        std::fs::write(module_path, module).unwrap();
     }
     let mut source = format!(
         "{}\n{EXTRA}\n",
         HELPERS.replace(
-            "  import Data.String\n",
-            "  import Data.String\n  import Effect.Process\n"
+            common::cinch_corpus::source("lib_buffer_construction", "run"),
+            common::cinch_corpus::source("lib_buffer_construction", "run_2")
         )
     );
     let mut names = Vec::new();
     for (i, batch) in checks.chunks(8).enumerate() {
-        source.push_str(&format!("\n  -- | Observe independent typed-constructor fixture batch {i}.\n  checks{i} :: Unit -> Bool\n  checks{i} unit = all [\n"));
+        source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_buffer_construction", "run_3"), &[("_n_i", &(i).to_string())]));
         source.push_str(
             &batch
                 .iter()
@@ -96,7 +99,7 @@ fn run(checks: &[String], opt_level: u8, overrides: bool) {
     for (i, name) in names.iter().enumerate().rev() {
         dispatch = format!("if batch == \"{i}\" then {name} else {dispatch}");
     }
-    source.push_str(&format!("\n  -- | Select one bounded poison-quarantine fixture batch.\n  selected :: String -> Bool\n  selected batch = {dispatch}\n  -- | Observe one independent process batch.\n  main :: Unit ->{{IO r}} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n"));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_buffer_construction", "run_4"), &[("_n_dispatch", &(dispatch).to_string())]));
     let mut selected = Vec::new();
     for (name, text) in SOURCES {
         let chosen = if overrides {
@@ -105,7 +108,9 @@ fn run(checks: &[String], opt_level: u8, overrides: bool) {
             text.to_owned()
         };
         if overrides {
-            std::fs::write(directory.path().join(format!("{name}.cinch")), &chosen).unwrap();
+            let module_path = directory.path().join(format!("{name}.cinch"));
+            std::fs::create_dir_all(module_path.parent().unwrap()).unwrap();
+            std::fs::write(module_path, &chosen).unwrap();
         }
         selected.push((name, chosen));
     }
@@ -220,18 +225,18 @@ fn rust_typed_constructors_fresh_embedded_epoch_passes_o0_deep_cases() {
 #[test]
 fn rust_typed_constructor_changed_declarations_have_canonical_documentation() {
     for (name, text) in SOURCES {
-        let parsed = cinch::cinchdoc::parse_source(text, Some(name), name, None, false).unwrap();
+        let parsed = common::stage3_cli::doc_extract(text, Some(name), name).unwrap();
         let mut ds = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut ds);
-        let wanted: Vec<&str> = if name == "Data.String" {
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut ds);
+        let wanted: Vec<&str> = if name == "data/string" {
             vec!["pack", "pack-size", "pack-copy"]
         } else {
             vec![
-                "bytes-from-list",
-                "byte-list-size",
-                "bytes-fill-into",
-                "bytes-from-u8s",
-                "u8s-fill-into",
+                "from-list",
+                "byte-list-size-i64",
+                "bytes-fill-lin",
+                "from-u8s",
+                "u8s-fill-lin",
             ]
         };
         for label in wanted {

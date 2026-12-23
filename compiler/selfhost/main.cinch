@@ -1,0 +1,353 @@
+-- | Self-Hosted Cinch Native Compiler CLI (`cinch-selfhost`).
+--
+-- Usage:
+--   cinch-selfhost build <file.cinch | dir>... -o <out_exe>
+--
+-- Reads `.cinch` files (or discovers modules from `<dir>/package.toml`),
+-- runs the pure-Cinch flat-SoA Lexer -> Parser -> AArch64 Codegen -> Mach-O+SHA256 Linker,
+-- writes a kernel-executable signed arm64 binary atomically, and reports timing in us/ms!
+
+-- ── Path & `package.toml` Manifest Discovery ────────────────────────────────
+
+join-path : Int -> Int -> Int
+join-path dir rel =
+  let
+    out = buf-new (buf-len dir + buf-len rel + 4)
+    _ = buf-push-buf out dir 0 (buf-len dir)
+    _ = if buf-len dir > 0 && buf-get-u8 dir (buf-len dir - 1) /= 47 then
+      buf-push-u8 out 47 -- '/'
+    else 0
+    _ = buf-push-buf out rel 0 (buf-len rel)
+  in out
+
+ends-with-cinch : Int -> Bool
+ends-with-cinch p =
+  let n = buf-len p
+  in n >= 6
+     && buf-get-u8 p (n - 6) == 46 -- '.'
+     && buf-get-u8 p (n - 5) == 99 -- 'c'
+     && buf-get-u8 p (n - 4) == 105 -- 'i'
+     && buf-get-u8 p (n - 3) == 110 -- 'n'
+     && buf-get-u8 p (n - 2) == 99 -- 'c'
+     && buf-get-u8 p (n - 1) == 104 -- 'h'
+
+-- Append a single `.cinch` source file into `src-buf` and record `(mod_start, mod_end)`!
+ingest-one-file : Int -> Int -> Int -> SourceFiles -> Int
+ingest-one-file path rel src-buf files =
+  let
+    fdata = fs-read-file path
+  in if fdata == 0 then
+    let
+      _ = io-eprint-buf (str-to-buf "error: failed to read file: ")
+      _ = io-eprint-buf path
+      _ = io-eprint-buf (str-to-buf "\n")
+    in -1
+  else
+    let
+      s0 = buf-len src-buf
+      _ = buf-push-buf src-buf fdata 0 (buf-len fdata)
+      _ = buf-push-u8 src-buf 10
+      s1 = buf-len src-buf
+      _ = u32v-push files.file-starts s0
+      _ = u32v-push files.file-ends s1
+      width = if ends-with-cinch rel then buf-len rel - 6 else buf-len rel
+      _ = u64v-push files.file-names (buf-fnv1a rel 0 width)
+      _ = buf-free fdata
+    in 0
+
+-- Scan `package.toml` for every `path = "<rel>"` entry and ingest each module!
+find-quote : Int -> Int -> Int -> Int
+find-quote buf pos end =
+  if pos >= end then -1
+  else if buf-get-u8 buf pos == 34 then pos
+  else find-quote buf (pos + 1) end
+
+ingest-manifest-loop : Int -> Int -> Int -> Int -> Int -> SourceFiles -> Int
+ingest-manifest-loop dir mbuf pos end src-buf files =
+  if pos + 7 >= end then 0
+  else if buf-get-u8 mbuf pos == 112 -- 'p'
+       && buf-get-u8 mbuf (pos + 1) == 97 -- 'a'
+       && buf-get-u8 mbuf (pos + 2) == 116 -- 't'
+       && buf-get-u8 mbuf (pos + 3) == 104 -- 'h'
+       then
+    let
+      q0 = find-quote mbuf (pos + 4) end
+    in if q0 < 0 then 0
+    else
+      let q1 = find-quote mbuf (q0 + 1) end
+      in if q1 < 0 then 0
+      else
+        let
+          rel = buf-new (q1 - q0)
+          _ = buf-push-buf rel mbuf (q0 + 1) (q1 - q0 - 1)
+          full = join-path dir rel
+          _ = ingest-one-file full rel src-buf files
+          _ = buf-free rel
+          _ = buf-free full
+        in ingest-manifest-loop dir mbuf (q1 + 1) end src-buf files
+  else
+    ingest-manifest-loop dir mbuf (pos + 1) end src-buf files
+
+ingest-input : Int -> Int -> SourceFiles -> Int
+ingest-input arg src-buf files =
+  if ends-with-cinch arg then
+    ingest-one-file arg arg src-buf files
+  else
+    let
+      mname = str-to-buf "package.toml"
+      mpath = join-path arg mname
+      mbuf = fs-read-file mpath
+      _ = buf-free mname
+      _ = buf-free mpath
+    in if mbuf == 0 then
+      ingest-one-file arg arg src-buf files
+    else
+      let
+        _ = ingest-manifest-loop arg mbuf 0 (buf-len mbuf) src-buf files
+        _ = buf-free mbuf
+      in 0
+
+-- ── CLI Argument Parser (`build <inputs...> -o <out>`) ──────────────────────
+
+parse-cli-loop : Int -> Int -> Int -> SourceFiles -> Int -> Int
+parse-cli-loop i argc src-buf files out-slot =
+  if i >= argc then 0
+  else
+    let
+      arg = cli-argv i
+      flag-o = str-to-buf "-o"
+      flag-out = str-to-buf "--out"
+      flag-tgt = str-to-buf "--target"
+      flag-cpk = str-to-buf "--emit-cpk"
+      flag-icpk = str-to-buf "--import-cpk"
+      flag-dylib = str-to-buf "--link-dylib"
+      flag-chk = str-to-buf "--check-only"
+      is-o = buf-eq arg flag-o || buf-eq arg flag-out
+      is-tgt = buf-eq arg flag-tgt
+      is-cpk = buf-eq arg flag-cpk
+      is-icpk = buf-eq arg flag-icpk
+      is-dylib = buf-eq arg flag-dylib
+      is-chk = buf-eq arg flag-chk
+      _ = buf-free flag-o
+      _ = buf-free flag-out
+      _ = buf-free flag-tgt
+      _ = buf-free flag-cpk
+      _ = buf-free flag-icpk
+      _ = buf-free flag-dylib
+      _ = buf-free flag-chk
+    in if is-o && i + 1 < argc then
+      let
+        next-out = cli-argv (i + 1)
+        _ = buf-set-u64 out-slot 0 next-out
+        _ = buf-free arg
+      in parse-cli-loop (i + 2) argc src-buf files out-slot
+    else if is-tgt && i + 1 < argc then
+      let
+        tval = cli-argv (i + 1)
+        t-lx = str-to-buf "linux-x86_64"
+        t-lx2 = str-to-buf "x86_64-unknown-linux-gnu"
+        isa = if buf-eq tval t-lx || buf-eq tval t-lx2 then 1 else 0
+        _ = buf-set-u64 out-slot 8 isa
+        _ = buf-free t-lx
+        _ = buf-free t-lx2
+        _ = buf-free tval
+        _ = buf-free arg
+      in parse-cli-loop (i + 2) argc src-buf files out-slot
+    else if is-cpk && i + 1 < argc then
+      let
+        cpk-p = cli-argv (i + 1)
+        _ = buf-set-u64 out-slot 16 cpk-p
+        _ = buf-free arg
+      in parse-cli-loop (i + 2) argc src-buf files out-slot
+    else if is-icpk && i + 1 < argc then
+      let
+        icpk-p = cli-argv (i + 1)
+        icpk-list = buf-get-u64 out-slot 32
+        _ = u64v-push icpk-list icpk-p
+        _ = buf-free arg
+      in parse-cli-loop (i + 2) argc src-buf files out-slot
+    else if is-dylib && i + 1 < argc then
+      let
+        dyl-p = cli-argv (i + 1)
+        dyl-list = buf-get-u64 out-slot 40
+        _ = u64v-push dyl-list dyl-p
+        _ = buf-free arg
+      in parse-cli-loop (i + 2) argc src-buf files out-slot
+    else if is-chk then
+      let
+        _ = buf-set-u64 out-slot 24 1
+        _ = buf-free arg
+      in parse-cli-loop (i + 1) argc src-buf files out-slot
+    else
+      let
+        _ = ingest-input arg src-buf files
+        _ = buf-free arg
+      in parse-cli-loop (i + 1) argc src-buf files out-slot
+
+lex-all-mods : TokSlab -> Int -> Int -> Int -> Int -> Int
+lex-all-mods ts mod-starts mod-ends i n =
+  if i >= n then 0
+  else
+    let
+      s0 = u32v-get mod-starts i
+      s1 = u32v-get mod-ends i
+      _ = lex-module-into ts s0 s1
+    in lex-all-mods ts mod-starts mod-ends (i + 1) n
+
+load-all-cpks : CpkLoaded -> OpHashes -> Int -> Int -> Int -> Int
+load-all-cpks ld oh list i n =
+  if i >= n then 0
+  else
+    let
+      p = u64v-get list i
+      rc = cpk-load-file-into ld oh p
+    in if rc < 0 then
+      let
+        _ = io-eprint-buf (str-to-buf "error: invalid or corrupted CINCHPK1 .cpk file: ")
+        _ = io-eprint-buf p
+        _ = io-eprint-buf (str-to-buf "\n")
+      in -1
+    else load-all-cpks ld oh list (i + 1) n
+
+-- ── Entry Point ─────────────────────────────────────────────────────────────
+
+main : Int
+main =
+  let
+    t0 = time-now-ns
+    argc = cli-argc
+  in if argc < 2 then
+    let _ = io-eprint-buf (str-to-buf "usage: cinch-selfhost build <file.cinch | dir>... -o <out_exe> [--import-cpk <pkg.cpk>] [--emit-cpk <out.cpk>]\n")
+    in 2
+  else
+    let
+      arg1 = cli-argv 1
+      cmd-build = str-to-buf "build"
+      start-i = if buf-eq arg1 cmd-build then 2 else 1
+      _ = buf-free arg1
+      _ = buf-free cmd-build
+      src-buf = buf-new 65536
+      mod-starts = buf-new 256
+      mod-ends = buf-new 256
+      files = SourceFiles mod-starts mod-ends (buf-new 512)
+      icpk-list = buf-new 64
+      dyl-list = buf-new 64
+      out-slot = buf-resize-zero (buf-new 48) 48
+      _ = buf-set-u64 out-slot 32 icpk-list
+      _ = buf-set-u64 out-slot 40 dyl-list
+      _ = parse-cli-loop start-i argc src-buf files out-slot
+      out-ptr = buf-get-u64 out-slot 0
+      target-isa = buf-get-u64 out-slot 8
+      cpk-path = buf-get-u64 out-slot 16
+      check-only = buf-get-u64 out-slot 24
+      out-path = if out-ptr /= 0 then out-ptr else str-to-buf "a.out"
+      n-mods = u32v-len mod-starts
+    in if n-mods == 0 then
+      let _ = io-eprint-buf (str-to-buf "error: no input .cinch files\n")
+      in 1
+    else
+      let
+        t-ing = time-now-ns
+        ts = tok-slab-new src-buf
+        _ = lex-all-mods-par ts mod-starts mod-ends n-mods
+        t-lex = time-now-ns
+        kw = kw-hashes-new 0
+        oh = op-hashes-new 0
+        cpk-ld = cpk-loaded-new 0
+        cpk-rc = load-all-cpks cpk-ld oh icpk-list 0 (u64v-len icpk-list)
+      in if cpk-rc < 0 then 1
+      else
+        let
+        aslab = parse-all-decls ts kw oh
+        t-parse = time-now-ns
+        -- Full language & formal verification passes (Imports/.cpk, HM/Pi/Refinement,
+        -- Classes/Fundeps/Represent, Row Effects, Maranget Exhaustiveness, Rewrite/Simplify,
+        -- #[fip]/#[alloc]/Totality/bv_decide/machine BFS)
+        ims = run-imports-pass ts aslab cpk-ld files
+        tys = run-typecheck-pass ts aslab oh ims
+        cs = run-classes-pass ts aslab ims
+        es = run-effects-pass ts aslab
+        ms = run-match-pass ts aslab cpk-ld.cpkl-adt-cstart cpk-ld.cpkl-adt-clen cpk-ld.cpkl-ctor-h
+        rs = run-rewrite-pass ts aslab oh
+        vf = run-verify-pass ts aslab oh ims
+        hard-errs = u64v-get cs.cl-stats 5
+                  + u64v-get es.ef-stats 6
+                  + u64v-get ms.mg-stats 5
+                  + u64v-get vf.vf-stats 5
+        _ = if cpk-path /= 0 then
+          let
+            cpk = build-cpk-interface n-mods ts aslab tys ms vf oh
+            _ = fs-write-file cpk-path cpk
+            _ = buf-free cpk
+          in 0
+        else 0
+      in if hard-errs > 0 then
+        let
+          _ = io-eprint-buf (str-to-buf "selfhost: rejected (class=")
+          _ = io-print-int (u64v-get cs.cl-stats 5)
+          _ = io-eprint-buf (str-to-buf "eff=")
+          _ = io-print-int (u64v-get es.ef-stats 6)
+          _ = io-eprint-buf (str-to-buf "match=")
+          _ = io-print-int (u64v-get ms.mg-stats 5)
+          _ = io-eprint-buf (str-to-buf "verify=")
+          _ = io-print-int (u64v-get vf.vf-stats 5)
+        in 1
+      else if check-only /= 0 then
+        let
+          t-end = time-now-ns
+          _ = io-print-buf (str-to-buf "selfhost checked | mods=")
+          _ = io-print-int n-mods
+          _ = io-print-buf (str-to-buf "total_us=")
+          _ = io-print-int ((t-end - t0) / 1000)
+        in 0
+      else
+        let
+          cg = compile-ast-for-target ts aslab oh target-isa cpk-ld
+          t-cg = time-now-ns
+          main-did = fm-get cg.cg-fn-map (fm-get ims.im-values (sh-hash-str "main"))
+        in if u64v-get cg.cg-meta 0 /= 0 then
+          let _ = io-eprint-buf (str-to-buf "error: unresolved function target\n")
+          in 1
+        else if u64v-get cg.cg-meta 1 /= 0 then
+          let _ = io-eprint-buf (str-to-buf "error: ambiguous record field, specify the record type\n")
+          in 1
+        else if main-did < 0 then
+          let _ = io-eprint-buf (str-to-buf "error: missing `main` entrypoint\n")
+          in 1
+        else
+          let
+            main-off = u32v-get cg.cg-fn-off main-did
+            img = if target-isa == 0 then build-selfhost-macho-with-dylibs cg main-off dyl-list
+                  else build-selfhost-elf64 cg main-off
+            t-link = time-now-ns
+            rc = fs-write-exec out-path img
+            t-end = time-now-ns
+            total-us = (t-end - t0) / 1000
+            ing-us = (t-ing - t0) / 1000
+            lex-us = (t-lex - t-ing) / 1000
+            parse-us = (t-parse - t-lex) / 1000
+            cg-us = (t-cg - t-parse) / 1000
+            link-us = (t-link - t-cg) / 1000
+            wr-us = (t-end - t-link) / 1000
+            _ = io-print-buf (str-to-buf "selfhost built ")
+            _ = io-print-buf out-path
+            _ = io-print-buf (str-to-buf " | mods=")
+            _ = io-print-int n-mods
+            _ = io-print-buf (str-to-buf "total_us=")
+            _ = io-print-int total-us
+            _ = io-print-buf (str-to-buf "ingest_us=")
+            _ = io-print-int ing-us
+            _ = io-print-buf (str-to-buf "lex_us=")
+            _ = io-print-int lex-us
+            _ = io-print-buf (str-to-buf "parse_us=")
+            _ = io-print-int parse-us
+            _ = io-print-buf (str-to-buf "codegen_us=")
+            _ = io-print-int cg-us
+            _ = io-print-buf (str-to-buf "link_us=")
+            _ = io-print-int link-us
+            _ = io-print-buf (str-to-buf "write_us=")
+            _ = io-print-int wr-us
+            _ = io-print-buf (str-to-buf "bytes=")
+            _ = io-print-int (buf-len img)
+            _ = buf-free img
+          in if rc == 0 then 0 else 1

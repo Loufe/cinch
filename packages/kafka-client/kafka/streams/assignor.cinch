@@ -1,0 +1,162 @@
+import algebra/semigroup
+import data/bool
+import data/bytes
+import data/core
+import data/list hiding (Cons, List, Nil)
+import data/list as list
+import data/machine
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, get-u8-at, length, load-le64-at,
+  load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import data/string as string
+import kafka/client/assignor (
+  CooperativeStickyAssignor, MemberAssignment, MemberSubscription, assign-partitions
+)
+import kafka/common
+import kafka/streams/topology (Topology, TopologyTask)
+-- | Assign connected source/partition tasks as indivisible cooperative units.
+-- Project each task to one virtual partition, run the actual checked sticky
+-- assignor, then expand it back to all source partitions. ANY retained source
+-- claim owns the virtual task, so partial revocation never grants half a task.
+import kafka/streams/topology as topology
+import text/base64
+
+export task-assigner, assignment-protocol
+
+data TaskShape = {
+  name: String,
+  sources: list/List String,
+  count: I32,
+}
+same: String -> String -> Bool
+same a b = eq-i64 (string/compare a b) 0
+
+member: String -> list/List String -> Bool
+member name names = case names of
+  list/Nil -> False
+  list/Cons other rest -> same name other || member name rest
+
+all-sources: list/List String -> list/List String -> Bool
+all-sources sources topics = case sources of
+  list/Nil -> True
+  list/Cons source rest -> member source topics && all-sources rest topics
+
+count-for: String -> list/List (String, I32) -> Option I32
+count-for source counts = case counts of
+  list/Nil -> None
+  list/Cons (name, count) rest -> if same source name then Some count else count-for source rest
+
+matching-counts: list/List String -> list/List (String, I32) -> I32 -> Bool
+matching-counts sources counts expected = case sources of
+  list/Nil -> True
+  list/Cons source rest -> case count-for source counts of
+    None -> False
+    Some count -> eq-i32 count expected && matching-counts rest counts expected
+
+disjoint-sources: list/List String -> list/List String -> Bool
+disjoint-sources sources seen = case sources of
+  list/Nil -> True
+  list/Cons source rest -> not (same source "") && not (member source seen) && disjoint-sources rest (list/Cons source seen)
+
+unique-plans: list/List TopologyTask -> list/List String -> list/List String -> Bool
+unique-plans plans names sources = case plans of
+  list/Nil -> True
+  list/Cons plan rest ->
+    not (member plan.task-name names) && disjoint-sources plan.source-topics sources &&
+      unique-plans rest (list/Cons plan.task-name names) ((<>) plan.source-topics sources)
+
+task-shapes: list/List TopologyTask -> list/List (String, I32) -> Result String (list/List TaskShape)
+task-shapes plans counts = case plans of
+  list/Nil -> Ok list/Nil
+  list/Cons plan rest -> case plan.source-topics of
+    list/Nil -> Err "Streams task assigner requires a source per component"
+    list/Cons first _ -> case count-for first counts of
+      None -> Err "Streams task assigner is missing source partition counts"
+      Some count ->
+        if le-i32 count 0 || not (matching-counts plan.source-topics counts count) then Err "Streams task sources must have equal positive partition counts"
+        else case task-shapes rest counts of
+          Err why -> Err why
+          Ok more -> Ok (list/Cons (TaskShape { name = plan.task-name, sources = plan.source-topics, count = count }) more)
+
+virtual-counts: list/List TaskShape -> list/List (String, I32)
+virtual-counts shapes = case shapes of
+  list/Nil -> list/Nil
+  list/Cons shape rest -> list/Cons (shape.name, shape.count) (virtual-counts rest)
+
+eligible-topics: list/List TaskShape -> list/List String -> list/List String
+eligible-topics shapes topics = case shapes of
+  list/Nil -> list/Nil
+  list/Cons shape rest -> if all-sources shape.sources topics then list/Cons shape.name (eligible-topics rest topics) else eligible-topics rest topics
+
+any-source-claimed: TaskShape -> I32 -> list/List TopicPartition -> Bool
+any-source-claimed shape partition claims = case claims of
+  list/Nil -> False
+  list/Cons tp rest -> (eq-i32 tp.partition partition && member tp.topic shape.sources) || any-source-claimed shape partition rest
+
+owned-range: TaskShape -> I32 -> list/List TopicPartition -> list/List TopicPartition
+owned-range shape partition claims =
+  if ge-i32 partition shape.count then list/Nil
+  else
+    let rest = owned-range shape (wrapping-add-i32 partition 1) claims in
+    if any-source-claimed shape partition claims then list/Cons (TopicPartition { topic = shape.name, partition = partition }) rest else rest
+
+virtual-claims: list/List TaskShape -> list/List TopicPartition -> list/List TopicPartition
+virtual-claims shapes claims = case shapes of
+  list/Nil -> list/Nil
+  list/Cons shape rest -> (<>) (owned-range shape 0 claims) (virtual-claims rest claims)
+
+virtual-subscriptions: list/List TaskShape -> list/List MemberSubscription -> list/List MemberSubscription
+virtual-subscriptions shapes subscriptions = case subscriptions of
+  list/Nil -> list/Nil
+  list/Cons subscription rest -> list/Cons (MemberSubscription {
+    member-id = subscription.member-id,
+    topics = eligible-topics shapes subscription.topics,
+    owned-partitions = virtual-claims shapes subscription.owned-partitions
+  }) (virtual-subscriptions shapes rest)
+
+contains-partition: String -> I32 -> list/List TopicPartition -> Bool
+contains-partition name partition parts = case parts of
+  list/Nil -> False
+  list/Cons tp rest -> (same name tp.topic && eq-i32 partition tp.partition) || contains-partition name partition rest
+
+source-partitions: list/List String -> I32 -> list/List TopicPartition
+source-partitions sources partition = case sources of
+  list/Nil -> list/Nil
+  list/Cons source rest -> list/Cons (TopicPartition { topic = source, partition = partition }) (source-partitions rest partition)
+
+expand-range: TaskShape -> I32 -> list/List TopicPartition -> list/List TopicPartition
+expand-range shape partition virtual =
+  if ge-i32 partition shape.count then list/Nil
+  else
+    let rest = expand-range shape (wrapping-add-i32 partition 1) virtual in
+    if contains-partition shape.name partition virtual then (<>) (source-partitions shape.sources partition) rest else rest
+
+expand-parts: list/List TaskShape -> list/List TopicPartition -> list/List TopicPartition
+expand-parts shapes virtual = case shapes of
+  list/Nil -> list/Nil
+  list/Cons shape rest -> (<>) (expand-range shape 0 virtual) (expand-parts rest virtual)
+
+expand-assignments: list/List TaskShape -> list/List MemberAssignment -> list/List MemberAssignment
+expand-assignments shapes assignments = case assignments of
+  list/Nil -> list/Nil
+  list/Cons assignment rest -> list/Cons (MemberAssignment {
+    member-id = assignment.member-id, partitions = expand-parts shapes assignment.partitions
+  }) (expand-assignments shapes rest)
+
+assign-tasks: list/List TaskShape -> list/List (String, I32) -> list/List MemberSubscription -> list/List MemberAssignment
+assign-tasks shapes counts subscriptions =
+  expand-assignments shapes (assign-partitions CooperativeStickyAssignor counts (virtual-subscriptions shapes subscriptions))
+
+task-assigner: list/List TopologyTask -> list/List (String, I32) -> Result String (list/List MemberSubscription -> list/List MemberAssignment)
+task-assigner plans counts =
+  if not (unique-plans plans list/Nil list/Nil) then Err "Streams task names/sources overlap across components"
+  else case task-shapes plans counts of
+    Err why -> Err why
+    Ok shapes -> Ok (assign-tasks shapes (virtual-counts shapes))
+
+-- A group cannot silently mix incompatible task graphs during a deployment.
+assignment-protocol: Topology -> String
+assignment-protocol topology = string/concat "cinch-streams-" (url-encode (topology/identity topology))

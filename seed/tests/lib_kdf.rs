@@ -6,9 +6,9 @@ mod common;
 #[test]
 fn key_derivations_match_rfc_and_independent_vectors() {
     let dir = common::project("key_derivation", &[
-        ("Crypto.Kdf.cinch", include_str!("../prelude/Crypto/Kdf.cinch")),
-        ("Data.Bytes.Build.cinch", include_str!("../prelude/Data/Bytes/Build.cinch")),
-        ("Text.Digest.cinch", include_str!("../prelude/Text/Digest.cinch")),
+        ("crypto/kdf.cinch", include_str!("../../packages/stdlib/crypto/kdf.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("text/digest.cinch", include_str!("../../packages/stdlib/text/digest.cinch")),
         ("Main.cinch", include_str!("fixtures/kdf-consumer.cinch")),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 0);
@@ -18,13 +18,13 @@ fn key_derivations_match_rfc_and_independent_vectors() {
 #[test]
 fn prepared_hmac_keys_and_states_match_sha256_and_sha512_vectors() {
     let dir = common::project("hmac_states", &[
-        ("Crypto.Hmac.cinch", include_str!("../prelude/Crypto/Hmac.cinch")),
-        ("Crypto.Kdf.cinch", include_str!("../prelude/Crypto/Kdf.cinch")),
-        ("Crypto.ConstantTime.cinch", include_str!("../prelude/Crypto/ConstantTime.cinch")),
-        ("Data.Bytes.Build.cinch", include_str!("../prelude/Data/Bytes/Build.cinch")),
-        ("Data.Bytes.Word.cinch", include_str!("../prelude/Data/Bytes/Word.cinch")),
-        ("Text.Digest.cinch", include_str!("../prelude/Text/Digest.cinch")),
-        ("Text.Hex.cinch", include_str!("../prelude/Text/Hex.cinch")),
+        ("crypto/hmac.cinch", include_str!("../../packages/stdlib/crypto/hmac.cinch")),
+        ("crypto/kdf.cinch", include_str!("../../packages/stdlib/crypto/kdf.cinch")),
+        ("crypto/constant-time.cinch", include_str!("../../packages/stdlib/crypto/constant-time.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/digest.cinch", include_str!("../../packages/stdlib/text/digest.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
         ("Main.cinch", include_str!("fixtures/hmac-consumer.cinch")),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 0);

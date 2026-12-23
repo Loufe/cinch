@@ -1,0 +1,84 @@
+-- Runnable Vulkan verification example (works on both hardware GPUs and Mesa lavapipe).
+-- Demonstrates:
+--   1. `Vulkan.Zero` auto-populated `sType` structs
+--   2. `Vulkan.Flags` phantom-typed bitmasks (cannot mix BufferUsage & ImageUsage)
+--   3. `Vulkan.Extends` compile-time `pNext` chain verification from `vk.xml`
+--   4. Live `libvulkan` loader calls (`vkEnumerateInstanceVersion`, `vkCreateInstance`,
+--      `vkEnumeratePhysicalDevices`, `vkDestroyInstance`)
+
+import algebra/semigroup
+import data/bytes
+import data/int as int
+import data/nat
+import data/result
+import prim/machine
+import text/show
+import vulkan (
+  BufferCreateInfo, BufferUsage, MkVkBufferUsageFlags2CreateInfoKHR, PNextChain, api-version-major,
+  api-version-minor, api-version-patch, name, pnext-empty, pnext-extend,
+  vk-buffer-usage-transfer-dst-bit, vk-buffer-usage-vertex-buffer-bit, vk-create-instance-default,
+  vk-destroy-instance-handle, vk-enumerate-physical-device-count, vk-instance-version, zero
+)
+import vulkan/flags as flags
+
+-- Compile-time proof that `VkBufferCreateInfo` accepts `VkBufferUsageFlags2CreateInfoKHR`
+-- in its `pNext` chain (extracted directly from Khronos `vk.xml`).
+verified-buffer-chain: PNextChain BufferCreateInfo
+verified-buffer-chain =
+  pnext-extend MkVkBufferUsageFlags2CreateInfoKHR 0 pnext-empty
+
+-- Type-safe algebraic flag composition: only `BufferUsage` flags compose together.
+vertex-transfer-usage: flags/Flags BufferUsage
+vertex-transfer-usage =
+  flags/or vk-buffer-usage-vertex-buffer-bit vk-buffer-usage-transfer-dst-bit
+
+-- `zero` automatically populates `sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO`.
+default-buf-info: BufferCreateInfo
+default-buf-info = zero
+
+u32-str: U32 -> String
+u32-str x = int-to-string (int/from-i64 (u32-to-i64 x))
+
+#[inline(never)]
+hold-bytes: forall a. Bytes -> a -> a
+hold-bytes b x = case len b of
+  _ -> x
+
+foreign import ccall "write" c-write: I32 -> I64 -> I64 -> [IO] I64
+
+say: String -> [IO] Unit
+say s = do
+  let bs = to-bytes (s <> "\n")
+  wr <- c-write 1 (bytes-data bs) (int/to-i64 (to-int (len bs)))
+  let _ = hold-bytes bs wr
+  ()
+
+main: [Foreign, IO] Int
+main = do
+  let _chain = verified-buffer-chain
+  let _usage = vertex-transfer-usage
+  let _info = default-buf-info
+  case vk-instance-version of
+    Err e -> do
+      say ("vkEnumerateInstanceVersion failed: " <> name e)
+      1
+    Ok ver -> do
+      let maj = u32-str (api-version-major ver)
+      let min = u32-str (api-version-minor ver)
+      let pat = u32-str (api-version-patch ver)
+      say ("Vulkan loader API: " <> maj <> "." <> min <> "." <> pat)
+      case vk-create-instance-default of
+        Err e -> do
+          say ("vkCreateInstance failed: " <> name e)
+          2
+        Ok inst ->
+          case vk-enumerate-physical-device-count inst of
+            Err e -> do
+              vk-destroy-instance-handle inst
+              say ("vkEnumeratePhysicalDevices failed: " <> name e)
+              3
+            Ok count -> do
+              say ("Vulkan physical devices detected: " <> u32-str count)
+              say ("VkBufferCreateInfo default sType = " <> u32-str default-buf-info.s-type)
+              vk-destroy-instance-handle inst
+              if ge-u32 count 1 then 0 else 4

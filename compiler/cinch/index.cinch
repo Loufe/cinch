@@ -1,0 +1,342 @@
+-- Index syntax shared by dependent types and proof reification. Numeric
+-- identities, not display names, determine binding. The typed elaborator
+-- must still check carriers, application types, purity and totality before
+-- an index can enter a proof context or be reified for runtime execution.
+
+import cinch/document
+import data/bool as bool
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list (any, elem, filter, foldl, foldr, length-nat, lookup)
+import data/list as list
+import data/nat (from-int, to-int)
+import relation/eq (Eq)
+import text/scan (string-starts-with)
+
+export IndexTerm, ICharacter, IInteger, IBound, IRigid, IGlobal, IMeta, IApply, ILambda
+export IAdd, ISubtract, IMultiply, IProj, IForce, IDelay, ICodata, ICodataField, ICodataEnd,
+  Eq_IndexTerm
+export index-tree, index-from-tree
+export index-equal, index-free-bound, index-free-metas, index-occurs
+export index-scoped, index-escapes, substitute-index, substitute-index-metas
+export graph-neighbors, reverse-graph-edges, fold-graph-components, graph-walk
+
+data IndexTerm
+  | IInteger: Int -> IndexTerm
+  | IBound: Nat -> String -> IndexTerm
+  | IRigid: Nat -> String -> Nat -> IndexTerm
+  | IGlobal: String -> IndexTerm
+  | IMeta: Nat -> IndexTerm
+  | IApply: IndexTerm -> IndexTerm -> IndexTerm
+  | ILambda: Nat -> String -> IndexTerm -> IndexTerm
+  | IAdd: IndexTerm -> IndexTerm -> IndexTerm
+  | ISubtract: IndexTerm -> IndexTerm -> IndexTerm
+  | IMultiply: IndexTerm -> IndexTerm -> IndexTerm
+  | ICharacter: Char -> IndexTerm
+  | IProj: IndexTerm -> String -> IndexTerm
+  | IForce: IndexTerm -> IndexTerm
+  | IDelay: IndexTerm -> IndexTerm
+  | ICodata: String -> IndexTerm -> IndexTerm
+  | ICodataField: String -> IndexTerm -> IndexTerm -> IndexTerm
+  | ICodataEnd: IndexTerm
+
+merge: list/List Nat -> list/List Nat -> list/List Nat
+merge first second = foldl (\acc id -> if elem id acc then acc else id : acc) second first
+without: Nat -> list/List Nat -> list/List Nat
+without id ids = filter (\first -> first /= id) ids
+
+index-free-bound: IndexTerm -> list/List Nat
+index-free-bound term = case term of
+  IBound id name -> [id]
+  ILambda id name body -> without id (index-free-bound body)
+  IApply f x -> merge (index-free-bound f) (index-free-bound x)
+  IAdd a b -> merge (index-free-bound a) (index-free-bound b)
+  ISubtract a b -> merge (index-free-bound a) (index-free-bound b)
+  IMultiply a b -> merge (index-free-bound a) (index-free-bound b)
+  IProj base field -> index-free-bound base
+  IForce inner -> index-free-bound inner
+  IDelay inner -> index-free-bound inner
+  ICodata name fields -> index-free-bound fields
+  ICodataField field value rest -> merge (index-free-bound value) (index-free-bound rest)
+  other -> []
+index-free-metas: IndexTerm -> list/List Nat
+index-free-metas term = case term of
+  IMeta id -> [id]
+  ILambda id name body -> index-free-metas body
+  IApply f x -> merge (index-free-metas f) (index-free-metas x)
+  IAdd a b -> merge (index-free-metas a) (index-free-metas b)
+  ISubtract a b -> merge (index-free-metas a) (index-free-metas b)
+  IMultiply a b -> merge (index-free-metas a) (index-free-metas b)
+  IProj base field -> index-free-metas base
+  IForce inner -> index-free-metas inner
+  IDelay inner -> index-free-metas inner
+  ICodata name fields -> index-free-metas fields
+  ICodataField field value rest -> merge (index-free-metas value) (index-free-metas rest)
+  other -> []
+index-occurs: Nat -> IndexTerm -> Bool
+index-occurs id term = elem id (index-free-metas term)
+
+-- Both sides of the correspondence are checked: a free identity must
+-- not match a bound one, including under nested shadowing.
+right-name: Nat -> list/List (Nat, Nat) -> Option Nat
+right-name id pairs = case pairs of [] -> None; (left, right) : rest -> if id == right then Some left else right-name id rest
+equal-bound: list/List (Nat, Nat) -> Nat -> Nat -> Bool
+equal-bound pairs a b = case (lookup a pairs, right-name b pairs) of
+  (Some right, Some left) -> right == b && left == a
+  (None, None) -> a == b
+  other -> False
+equal-under: list/List (Nat, Nat) -> IndexTerm -> IndexTerm -> Bool
+equal-under pairs first second = case (first, second) of
+  (ICharacter a, ICharacter b) -> a == b
+  (IInteger a, IInteger b) -> a == b
+  (IBound a name, IBound b other) -> equal-bound pairs a b
+  (IRigid a name level, IRigid b other depth) -> a == b && level == depth
+  (IGlobal first, IGlobal second) -> first == second
+  (IMeta a, IMeta b) -> a == b
+  (ILambda a name body, ILambda b other rhs) -> equal-under ((a, b) : pairs) body rhs
+  (IApply f x, IApply g y) -> equal-under pairs f g && equal-under pairs x y
+  (IAdd a b, IAdd c d) -> equal-under pairs a c && equal-under pairs b d
+  (ISubtract a b, ISubtract c d) -> equal-under pairs a c && equal-under pairs b d
+  (IMultiply a b, IMultiply c d) -> equal-under pairs a c && equal-under pairs b d
+  (IProj a f, IProj b g) -> f == g && equal-under pairs a b
+  (IForce a, IForce b) -> equal-under pairs a b
+  (IDelay a, IDelay b) -> equal-under pairs a b
+  (ICodata n1 fs1, ICodata n2 fs2) -> n1 == n2 && equal-under pairs fs1 fs2
+  (ICodataField f1 v1 r1, ICodataField f2 v2 r2) -> f1 == f2 && equal-under pairs v1 v2 && equal-under pairs r1 r2
+  (ICodataEnd, ICodataEnd) -> True
+  other -> False
+index-equal: IndexTerm -> IndexTerm -> Bool
+index-equal first second = equal-under [] first second
+
+instance Eq_IndexTerm: Eq IndexTerm
+  (==) a b = index-equal a b
+  (/=) a b = bool/not (index-equal a b)
+
+-- Scope membership is separate from carrier checking and the
+-- purity/totality of applications. It does not license proof use.
+-- Unsolved index metas cannot become invented runtime witnesses.
+index-scoped: list/List Nat -> list/List Nat -> list/List String -> IndexTerm -> Bool
+index-scoped bound rigid globals term = case term of
+  ICharacter c -> True
+  IInteger value -> True
+  IBound id name -> elem id bound
+  IRigid id name level -> elem id rigid || string-starts-with "$sing_" name || string-starts-with "$gadt_" name
+  IGlobal identity -> elem identity globals
+  IMeta id -> False
+  ILambda id name body -> index-scoped (id : bound) rigid globals body
+  IApply f x -> index-scoped bound rigid globals f && index-scoped bound rigid globals x
+  IAdd a b -> index-scoped bound rigid globals a && index-scoped bound rigid globals b
+  ISubtract a b -> index-scoped bound rigid globals a && index-scoped bound rigid globals b
+  IMultiply a b -> index-scoped bound rigid globals a && index-scoped bound rigid globals b
+  IProj base field -> index-scoped bound rigid globals base
+  IForce inner -> index-scoped bound rigid globals inner
+  IDelay inner -> index-scoped bound rigid globals inner
+  ICodata name fields -> index-scoped bound rigid globals fields
+  ICodataField field value rest -> index-scoped bound rigid globals value && index-scoped bound rigid globals rest
+  ICodataEnd -> True
+index-escapes: Nat -> IndexTerm -> Bool
+index-escapes level term = case term of
+  IRigid id name depth -> depth > level
+  ILambda id name body -> index-escapes level body
+  IApply f x -> index-escapes level f || index-escapes level x
+  IAdd a b -> index-escapes level a || index-escapes level b
+  ISubtract a b -> index-escapes level a || index-escapes level b
+  IMultiply a b -> index-escapes level a || index-escapes level b
+  IProj base field -> index-escapes level base
+  IForce inner -> index-escapes level inner
+  IDelay inner -> index-escapes level inner
+  ICodata name fields -> index-escapes level fields
+  ICodataField field value rest -> index-escapes level value || index-escapes level rest
+  other -> False
+
+mask: Nat -> list/List (Nat, IndexTerm) -> list/List (Nat, IndexTerm)
+mask id pairs = filter (\pair -> case pair of (key, value) -> id /= key) pairs
+captures: Nat -> list/List (Nat, IndexTerm) -> Bool
+captures id pairs = any (\pair -> case pair of (key, value) -> elem id (index-free-bound value)) pairs
+greater: Nat -> Nat -> Nat
+greater a b = if a > b then a else b
+maximum-id: IndexTerm -> Nat
+maximum-id term = case term of
+  IBound id name -> id
+  IRigid id name level -> id
+  IMeta id -> id
+  ILambda id name body -> greater id (maximum-id body)
+  IApply f x -> greater (maximum-id f) (maximum-id x)
+  IAdd a b -> greater (maximum-id a) (maximum-id b)
+  ISubtract a b -> greater (maximum-id a) (maximum-id b)
+  IMultiply a b -> greater (maximum-id a) (maximum-id b)
+  IProj base field -> maximum-id base
+  IForce inner -> maximum-id inner
+  IDelay inner -> maximum-id inner
+  ICodata name fields -> maximum-id fields
+  ICodataField field value rest -> greater (maximum-id value) (maximum-id rest)
+  other -> 0
+maximum-pairs: list/List (Nat, IndexTerm) -> Nat
+maximum-pairs pairs = case pairs of [] -> 0; (key, value) : rest -> greater key (greater (maximum-id value) (maximum-pairs rest))
+
+index-height: IndexTerm -> Nat
+index-height term = case term of
+  ILambda id name body -> 1 + index-height body
+  IApply f x -> 1 + greater (index-height f) (index-height x)
+  IAdd a b -> 1 + greater (index-height a) (index-height b)
+  ISubtract a b -> 1 + greater (index-height a) (index-height b)
+  IMultiply a b -> 1 + greater (index-height a) (index-height b)
+  IProj base field -> 1 + index-height base
+  IForce inner -> 1 + index-height inner
+  IDelay inner -> 1 + index-height inner
+  ICodata name fields -> 1 + index-height fields
+  ICodataField field value rest -> 1 + greater (index-height value) (index-height rest)
+  other -> 1
+
+rename-bound: Nat -> Nat -> String -> IndexTerm -> IndexTerm
+rename-bound id fresh fresh-name term = case term of
+  IBound cur name -> if cur == id then IBound fresh fresh-name else term
+  IApply f x -> IApply (rename-bound id fresh fresh-name f) (rename-bound id fresh fresh-name x)
+  IAdd a b -> IAdd (rename-bound id fresh fresh-name a) (rename-bound id fresh fresh-name b)
+  ISubtract a b -> ISubtract (rename-bound id fresh fresh-name a) (rename-bound id fresh fresh-name b)
+  IMultiply a b -> IMultiply (rename-bound id fresh fresh-name a) (rename-bound id fresh fresh-name b)
+  IProj base field -> IProj (rename-bound id fresh fresh-name base) field
+  IForce inner -> IForce (rename-bound id fresh fresh-name inner)
+  IDelay inner -> IDelay (rename-bound id fresh fresh-name inner)
+  ICodata name fields -> ICodata name (rename-bound id fresh fresh-name fields)
+  ICodataField field value rest -> ICodataField field (rename-bound id fresh fresh-name value) (rename-bound id fresh fresh-name rest)
+  ILambda lid name body -> if lid == id then term else ILambda lid name (rename-bound id fresh fresh-name body)
+  other -> term
+
+-- Substitutions are simultaneous. Inserted replacements are not
+-- recursively substituted, so even a cyclic supplied map terminates.
+-- An inference store must separately reject cyclic solutions by occurs.
+#[decreases(fuel)]
+substitute-worker-f: Nat -> Bool -> list/List (Nat, IndexTerm) -> IndexTerm -> IndexTerm
+substitute-worker-f fuel metas pairs term =
+  if fuel == 0 then term
+  else case term of
+    IBound id name -> if metas then term else (case lookup id pairs of Some value -> value; None -> term)
+    IMeta id -> if metas then (case lookup id pairs of Some value -> value; None -> term) else term
+    IApply f x -> IApply (substitute-worker-f (fuel - 1) metas pairs f) (substitute-worker-f (fuel - 1) metas pairs x)
+    IAdd a b -> IAdd (substitute-worker-f (fuel - 1) metas pairs a) (substitute-worker-f (fuel - 1) metas pairs b)
+    ISubtract a b -> ISubtract (substitute-worker-f (fuel - 1) metas pairs a) (substitute-worker-f (fuel - 1) metas pairs b)
+    IMultiply a b -> IMultiply (substitute-worker-f (fuel - 1) metas pairs a) (substitute-worker-f (fuel - 1) metas pairs b)
+    IProj base field -> IProj (substitute-worker-f (fuel - 1) metas pairs base) field
+    IForce inner -> IForce (substitute-worker-f (fuel - 1) metas pairs inner)
+    IDelay inner -> IDelay (substitute-worker-f (fuel - 1) metas pairs inner)
+    ICodata name fields -> ICodata name (substitute-worker-f (fuel - 1) metas pairs fields)
+    ICodataField field value rest -> ICodataField field (substitute-worker-f (fuel - 1) metas pairs value) (substitute-worker-f (fuel - 1) metas pairs rest)
+    ILambda id name body ->
+      let kept = if metas then pairs else mask id pairs in
+      if captures id kept then
+        let fresh = greater (maximum-id term) (maximum-pairs kept) + 1
+            renamed = rename-bound id fresh name body
+        in ILambda fresh name (substitute-worker-f (fuel - 1) metas kept renamed)
+      else ILambda id name (substitute-worker-f (fuel - 1) metas kept body)
+    other -> term
+
+substitute-worker: Bool -> list/List (Nat, IndexTerm) -> IndexTerm -> IndexTerm
+substitute-worker metas pairs term = substitute-worker-f (index-height term + 1) metas pairs term
+substitute-index: list/List (Nat, IndexTerm) -> IndexTerm -> IndexTerm
+substitute-index pairs term = substitute-worker False pairs term
+substitute-index-metas: list/List (Nat, IndexTerm) -> IndexTerm -> IndexTerm
+substitute-index-metas pairs term = substitute-worker True pairs term
+
+-- Complete structural trees retain binding identity and rigid levels.
+-- Decoding establishes syntax only; index-scoped and typed admissibility
+-- remain separate checks before a term may enter a proof context.
+index-fields: list/List Json -> Json
+index-fields fields = foldr JArr JArrEnd fields
+index-node: String -> list/List Json -> Json
+index-node tag fields = JArr (JStr tag) (index-fields fields)
+index-tree: IndexTerm -> Json
+index-tree term = case term of
+  ICharacter c -> index-node "char" [JStr (pack [c])]
+  IInteger value -> index-node "int" [JNum value]
+  IBound id name -> index-node "bound" [JNum (to-int id), JStr name]
+  IRigid id name level -> index-node "rigid" [JNum (to-int id), JStr name, JNum (to-int level)]
+  IGlobal identity -> index-node "global" [JStr identity]
+  IMeta id -> index-node "meta" [JNum (to-int id)]
+  IApply f x -> index-node "apply" [index-tree f, index-tree x]
+  ILambda id name body -> index-node "lambda" [JNum (to-int id), JStr name, index-tree body]
+  IAdd a b -> index-node "add" [index-tree a, index-tree b]
+  ISubtract a b -> index-node "sub" [index-tree a, index-tree b]
+  IMultiply a b -> index-node "mul" [index-tree a, index-tree b]
+  IProj base field -> index-node "proj" [index-tree base, JStr field]
+  IForce inner -> index-node "force" [index-tree inner]
+  IDelay inner -> index-node "delay" [index-tree inner]
+  ICodata name fields -> index-node "codata" [JStr name, index-tree fields]
+  ICodataField field value rest -> index-node "codata-field" [JStr field, index-tree value, index-tree rest]
+  ICodataEnd -> index-node "codata-end" []
+index-natural: Json -> Option Nat
+index-natural doc = case doc of JNum n -> if n < 0 then None else Some (from-int n); other -> None
+index-from-tree: Json -> Option IndexTerm
+index-from-tree doc = case doc of
+  JArr (JStr tag) JArrEnd ->
+    if tag == "codata-end" then Some ICodataEnd else None
+  JArr (JStr tag) (JArr value JArrEnd) ->
+    if tag == "int" then (case value of JNum n -> Some (IInteger n); other -> None)
+    else if tag == "char" then (case value of JStr text -> (case unpack text of [c] -> Some (ICharacter c); other -> None); other -> None)
+    else if tag == "meta" then (case index-natural value of Some n -> Some (IMeta n); None -> None)
+    else if tag == "global" then (case value of JStr identity -> Some (IGlobal identity); other -> None)
+    else if tag == "force" then (case index-from-tree value of Some inner -> Some (IForce inner); None -> None)
+    else if tag == "delay" then (case index-from-tree value of Some inner -> Some (IDelay inner); None -> None)
+    else None
+  JArr (JStr tag) (JArr a (JArr b JArrEnd)) ->
+    if tag == "bound" then (case (index-natural a, b) of (Some id, JStr name) -> Some (IBound id name); other -> None)
+    else if tag == "proj" then (case (index-from-tree a, b) of (Some base, JStr field) -> Some (IProj base field); other -> None)
+    else if tag == "codata" then (case (a, index-from-tree b) of (JStr name, Some fields) -> Some (ICodata name fields); other -> None)
+    else case (index-from-tree a, index-from-tree b) of
+      (Some left, Some right) -> if tag == "apply" then Some (IApply left right) else if tag == "add" then Some (IAdd left right)
+        else if tag == "sub" then Some (ISubtract left right) else if tag == "mul" then Some (IMultiply left right) else None
+      other -> None
+  JArr (JStr tag) (JArr a (JArr b (JArr c JArrEnd))) ->
+    if tag == "codata-field" then (case (a, index-from-tree b, index-from-tree c) of
+      (JStr field, Some value, Some rest) -> Some (ICodataField field value rest)
+      other -> None)
+    else case (index-natural a, b) of
+      (Some id, JStr name) -> if tag == "lambda" then (case index-from-tree c of Some body -> Some (ILambda id name body); None -> None)
+        else if tag == "rigid" then (case index-natural c of Some level -> Some (IRigid id name level); None -> None) else None
+      other -> None
+  other -> None
+
+graph-neighbors: HashMap String (list/List String) -> String -> list/List String
+graph-neighbors graph name = case hash-map/lookup name graph of Some edges -> edges; None -> []
+
+reverse-graph-edges: String -> list/List String -> HashMap String (list/List String) -> HashMap String (list/List String)
+reverse-graph-edges name edges reversed = case edges of
+  [] -> reversed
+  callee : rest -> reverse-graph-edges name rest (hash-map/insert callee (name : (graph-neighbors reversed callee)) reversed)
+
+edges-budget: list/List (list/List String) -> Nat
+edges-budget ess = foldr (\es acc -> 1 + length-nat es + acc) 0 ess
+
+-- Each descent consumes a vertex from the initial work list or an
+-- outgoing edge of a newly visited vertex. Count those edges once per
+-- direction, even when every vertex forms a singleton component.
+#[decreases(fuel)]
+graph-finish-order-f: Nat -> HashMap String (list/List String) -> list/List String -> HashMap String (list/List String) -> list/List String -> (HashMap String (list/List String), list/List String)
+graph-finish-order-f fuel graph vertices seen order =
+  if fuel == 0 then (seen, order)
+  else case vertices of
+    [] -> (seen, order)
+    name : rest -> case hash-map/lookup name seen of
+      Some ignored -> graph-finish-order-f (fuel - 1) graph rest seen order
+      None -> case graph-finish-order-f (fuel - 1) graph (graph-neighbors graph name) (hash-map/insert name [] seen) order of
+        (visited, children) -> graph-finish-order-f (fuel - 1) graph rest visited (name : children)
+
+graph-walk: HashMap String (list/List String) -> list/List String -> (HashMap String (list/List String), list/List String)
+graph-walk graph vertices =
+  let limit = edges-budget (hash-map/values graph) + length-nat vertices + 1 in
+  graph-finish-order-f limit graph vertices empty []
+
+-- Kosaraju's second pass visits components in decreasing finish order.
+-- The callback receives the component number, root and DFS member order.
+fold-graph-components: forall a. HashMap String (list/List String) -> HashMap String (list/List String) -> list/List String -> (Nat -> String -> list/List String -> a -> a) -> a -> a
+fold-graph-components forward backward vertices step initial =
+  case graph-walk forward vertices of
+    (_, order) -> visit-components backward (edges-budget (hash-map/values backward) + 2) order empty 0 step initial
+
+visit-components: forall a. HashMap String (list/List String) -> Nat -> list/List String -> HashMap String (list/List String) -> Nat -> (Nat -> String -> list/List String -> a -> a) -> a -> a
+visit-components backward limit order seen index step acc = case order of
+  [] -> acc
+  name : rest -> case hash-map/lookup name seen of
+    Some _ -> visit-components backward limit rest seen index step acc
+    None -> case graph-finish-order-f limit backward [name] seen [] of
+      (visited, members) -> visit-components backward limit rest visited (index + 1) step (step index name members acc)

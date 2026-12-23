@@ -6,21 +6,7 @@ use std::process::Command;
 fn cinch_packed_float_arrays_preserve_ieee_payloads() {
     // Native produces only the checked external scalar fixture. The client,
     // array construction, updates, reads and bounds are compiled by Cinch.
-    let provider = common::project("array_float_provider", &[("FloatBits.cinch", r#"module FloatBits where
-  export float32-from-bits, float32-bits, float64-from-bits, float64-bits
-  foreign import ccall "cinch_test_from_f32_bits" make32 :: U32 ->{Global} F32
-  foreign import ccall "cinch_test_f32_bits" read32 :: F32 ->{Global} U32
-  foreign import ccall "cinch_test_from_f64_bits" make64 :: U64 ->{Global} F64
-  foreign import ccall "cinch_test_f64_bits" read64 :: F64 ->{Global} U64
-  float32-from-bits :: U32 ->{Global} F32
-  float32-from-bits bits = make32 bits
-  float32-bits :: F32 ->{Global} U32
-  float32-bits value = read32 value
-  float64-from-bits :: U64 ->{Global} F64
-  float64-from-bits bits = make64 bits
-  float64-bits :: F64 ->{Global} U64
-  float64-bits value = read64 value
-"#)]);
+    let provider = common::project("array_float_provider", &[("FloatBits.cinch", common::cinch_corpus::source("bootstrap_array_float_bits", "cinch_packed_float_arrays_preserve_ieee_payloads"))]);
     let object = provider.join("provider.o");
     let profile = cinch::core::TargetProfile { rc_debug: true, ..cinch::core::TargetProfile::native() };
     std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn({
@@ -45,13 +31,13 @@ uint64_t cinch_test_f64_bits(double value) { uint64_t bits; memcpy(&bits, &value
     let result = Command::new(&clang).arg("-c").arg(&c_source).arg("-o").arg(&float_object).output().unwrap();
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let dir = common::project("array_float_consumer", &[
-        ("Cinch.Check.cinch", include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.RuntimeIr.cinch", include_str!("../../compiler/Cinch.RuntimeIr.cinch")),
-        ("Cinch.Resolve.cinch", include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
+        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/runtime-ir.cinch", include_str!("../../compiler/cinch/runtime-ir.cinch")),
+        ("cinch/resolve.cinch", include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.RuntimeObject.cinch")),
     ]);
     let metadata = common::editable_object_fixture(&object, &provider.join("build"));
@@ -76,27 +62,7 @@ uint64_t cinch_test_f64_bits(double value) { uint64_t bits; memcpy(&bits, &value
     for (index, (width, patterns)) in cases.iter().enumerate() {
         let sentinel = if *width == 32 { 0x80000000_u64 } else { 0x8000000000000000_u64 };
         let checks = patterns.iter().map(|bits| format!("check {bits}")).collect::<Vec<_>>().join(" && ");
-        let source = format!(r#"module Main where
-  import Data.Core
-  import FloatBits (float{width}-from-bits as from-bits, float{width}-bits as bits-of)
-  foreign import ccall "cinch.runtime.arrayFromListF{width}" packed :: List F{width} -> Array F{width}
-  foreign import ccall "cinch.runtime.arrayGet" get :: forall a. Array a -> Nat -> Option a
-  foreign import ccall "cinch.runtime.arraySet" set :: forall a. Array a -> Nat -> a -> Option (Array a)
-  foreign import ccall "cinch.runtime.arraySlice" slice :: forall a. Array a -> Nat -> Nat -> Option (Array a)
-  foreign import ccall "cinch.runtime.arrayAppend" append :: forall a. Array a -> Array a -> Array a
-  foreign import ccall "cinch.runtime.arrayReplicate" repeat :: forall a. Nat -> a -> Array a
-  same-at :: U{width} -> Array F{width} -> Nat ->{{Global}} Bool
-  same-at bits values index = case get values index of None -> False; Some value -> bits-of value == bits
-  check :: U{width} ->{{Global}} Bool
-  check bits = let value = from-bits bits in let original = packed (Cons value (Cons (from-bits {sentinel}) Nil)) in
-    case set original 0 (from-bits {sentinel}) of
-      None -> False
-      Some updated -> case slice original 0 1 of
-        None -> False
-        Some cut -> same-at bits original 0 && same-at {sentinel} original 1 && same-at {sentinel} updated 0 && same-at bits cut 0 && same-at bits (append original (repeat 1 value)) 2
-  main :: Unit ->{{Global}} Int
-  main unit = if {checks} then 42 else 1
-"#);
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_array_float_bits", "cinch_packed_float_arrays_preserve_ieee_payloads_2"), &[("width", &(width).to_string()), ("sentinel", &(sentinel).to_string()), ("checks", &(checks).to_string())]);
         std::fs::write(dir.join(format!("input-{index}.source")), source).unwrap();
     }
     std::fs::write(dir.join("batch.count"), vec![b'x'; cases.len()]).unwrap();

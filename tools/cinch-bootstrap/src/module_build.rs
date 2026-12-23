@@ -9,11 +9,13 @@ use crate::sha256;
 use crate::shard_ir::{self, ObjectCache};
 use crate::shared_cache;
 use crate::sys;
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::{Ordering, Reverse};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 use std::fs;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::{mpsc, Arc, Mutex};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Instant;
 
@@ -127,6 +129,15 @@ pub struct Graph {
     pub closure: BTreeMap<String, Vec<String>>,
 }
 
+// A new specialization changes its producer's ABI delta and therefore
+// the keys of every transitive client. Once a request arrives, drain the
+// current jobs and collect requests from ready siblings before restarting
+// the walk. Otherwise long downstream chains compile against a delta that
+// we already know will change. The normal cache checks still run on retry.
+fn dispatch_before_restart(imports: &[String], requested: &[(String, Json)]) -> bool {
+    requested.is_empty() || requested.iter().any(|(owner, _)| imports.contains(owner))
+}
+
 pub fn module_graph(files: BTreeMap<String, Vec<u8>>) -> Result<Graph, String> {
     let sources: BTreeMap<_, _> = files
         .into_iter()
@@ -137,17 +148,17 @@ pub fn module_graph(files: BTreeMap<String, Vec<u8>>) -> Result<Graph, String> {
         .map(|(name, data)| {
             let found: BTreeSet<_> = String::from_utf8_lossy(data)
                 .lines()
-                .filter(|l| l.starts_with(char::is_whitespace))
+                .filter(|l| !l.trim_start().starts_with("--"))
                 .filter_map(|l| {
                     let mut w = l.split_whitespace();
                     if w.next() != Some("import") {
                         return None;
                     }
                     let dep = w.next()?;
-                    if dep.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+                    if dep.as_bytes().first().is_some_and(|b| b.is_ascii_alphanumeric())
                         && dep
                             .chars()
-                            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+                            .all(|c| c.is_alphanumeric() || c == '_' || c == '.' || c == '/' || c == '-')
                         && dep != name
                         && sources.contains_key(dep)
                     {
@@ -216,6 +227,75 @@ pub fn module_graph(files: BTreeMap<String, Vec<u8>>) -> Result<Graph, String> {
     })
 }
 
+/// Compute each module's remaining critical-path weight in source bytes:
+/// `weight(m) = bytes(m) + max_{d in direct_dependents(m)} weight(d)`.
+/// Scheduling ready modules highest-weight-first (LPT) prioritizes modules
+/// that unblock the longest downstream chains.
+pub fn critical_path_weights(graph: &Graph) -> BTreeMap<String, u64> {
+    // Reverse topological order means all clients have contributed their
+    // maximum weight before we add the module's own bytes.
+    let mut weights = BTreeMap::<String, u64>::new();
+    for name in graph.order.iter().rev().filter(|n| *n != "Main") {
+        let own = graph.sources.get(name).map_or(0, |source| source.len() as u64);
+        let weight = own.saturating_add(weights.get(name).copied().unwrap_or(0));
+        weights.insert(name.clone(), weight);
+        for dep in &graph.imports[name] {
+            if dep != "Main" && weight > weights.get(dep).copied().unwrap_or(0) {
+                weights.insert(dep.clone(), weight);
+            }
+        }
+    }
+    weights
+}
+
+// A module's index is also its scheduling priority. Only publication of
+// an immediate dependency can make a new module eligible for lookup.
+struct ModuleSchedule<'a> {
+    modules: Vec<(&'a String, u64)>,
+    index: BTreeMap<&'a str, usize>,
+    dependents: Vec<Vec<usize>>,
+    remaining: Vec<usize>,
+    ready: BTreeSet<usize>,
+}
+
+impl<'a> ModuleSchedule<'a> {
+    fn new(graph: &'a Graph) -> Self {
+        let weights = critical_path_weights(graph);
+        let mut modules: Vec<_> = graph.order.iter()
+            .filter(|n| *n != "Main")
+            .map(|name| (name, weights[name]))
+            .collect();
+        modules.sort_unstable_by_key(|&(name, weight)| (std::cmp::Reverse(weight), name));
+        let index: BTreeMap<_, _> = modules.iter().enumerate()
+            .map(|(i, (name, _))| (name.as_str(), i))
+            .collect();
+        let mut dependents = vec![Vec::new(); modules.len()];
+        let mut remaining = vec![0; modules.len()];
+        let mut ready = BTreeSet::new();
+        for (i, &(name, _)) in modules.iter().enumerate() {
+            for dep in &graph.imports[name] {
+                if dep != "Main" {
+                    dependents[index[dep.as_str()]].push(i);
+                    remaining[i] += 1;
+                }
+            }
+            if remaining[i] == 0 {
+                ready.insert(i);
+            }
+        }
+        Self { modules, index, dependents, remaining, ready }
+    }
+
+    fn published(&mut self, name: &str) {
+        for &client in &self.dependents[self.index[name]] {
+            self.remaining[client] -= 1;
+            if self.remaining[client] == 0 {
+                self.ready.insert(client);
+            }
+        }
+    }
+}
+
 pub fn fnv_decimal(data: &[u8]) -> String {
     data.iter()
         .fold(0xcbf29ce484222325u64, |v, b| {
@@ -232,26 +312,30 @@ fn hash(value: &Json) -> String {
 /// cache key component. Returns `None` if the flags are non-cacheable (e.g.
 /// `-fprofile-generate`).
 pub fn flags_cache_key(clang_flags: &[String]) -> Result<Option<String>, String> {
-    if clang_flags.is_empty() {
-        return Ok(Some(String::new()));
+    Ok(normalized_flags(clang_flags)?.as_deref().map(flags_digest))
+}
+
+fn normalized_flags(flags: &[String]) -> Result<Option<Vec<String>>, String> {
+    ObjectCache::admits(flags)
+        .then(|| ObjectCache::normalized_flags(flags))
+        .transpose()
+}
+
+fn flags_digest(flags: &[String]) -> String {
+    if flags.is_empty() {
+        String::new()
+    } else {
+        sha256::digest(flags.join("\0").as_bytes())
     }
-    if !ObjectCache::admits(clang_flags) {
-        return Ok(None);
+}
+
+fn object_flags(opt: usize, extra: &[String]) -> Vec<String> {
+    let mut flags = shard_ir::ir_compile_flags(opt);
+    if sys::host_system() == "Linux" {
+        flags.extend(["-ffunction-sections".into(), "-fdata-sections".into()]);
     }
-    let mut parts = Vec::with_capacity(clang_flags.len());
-    for flag in clang_flags {
-        if let Some(p) = flag
-            .strip_prefix("-fprofile-use=")
-            .or_else(|| flag.strip_prefix("-fprofile-instr-use="))
-        {
-            let h = sha256::file_hash(Path::new(p))
-                .map_err(|e| format!("hash profile {p}: {e}"))?;
-            parts.push(format!("-fprofile-use-sha256={h}"));
-        } else {
-            parts.push(flag.clone());
-        }
-    }
-    Ok(Some(sha256::digest(parts.join("\0").as_bytes())))
+    flags.extend_from_slice(extra);
+    flags
 }
 
 /// Short backend identifier keyed on `(opt, clang_toolchain, flags_key)`.
@@ -268,8 +352,12 @@ fn compute_backend_key(
 
 #[derive(Clone)]
 pub struct Base {
+    scalar_imports: Option<Arc<scalars::Imports>>,
     pub runtime: PathBuf,
     pub object: PathBuf,
+    pub object_sha: String,
+    pub interface_package: PathBuf,
+    pub interface_package_sha: String,
     pub target: String,
     pub manifest: Json,
     pub rows: BTreeMap<String, Row>,
@@ -295,10 +383,9 @@ impl Base {
             .map(|r| (r.0.clone(), r))
             .collect();
         let target = text(field(&p.configuration, "target")?)?.to_owned();
-        let identity = hash(&array([
-            field(&p.configuration, "object_sha256")?.clone(),
-            field(&p.configuration, "metadata_sha256")?.clone(),
-        ]));
+        let object_sha = text(field(&p.configuration, "object_sha256")?)?.to_owned();
+        let meta_sha = text(field(&p.configuration, "metadata_sha256")?)?.to_owned();
+        let identity = hash(&array([s(&object_sha), s(&meta_sha)]));
         let target_tag = &sha256::digest(target.as_bytes())[..12];
         let stub = out.join(format!("provider-stub-{target_tag}.o"));
         if !stub.is_file() {
@@ -323,8 +410,12 @@ impl Base {
             }
         }
         Ok(Self {
+            scalar_imports: None,
             runtime: p.runtime.clone(),
             object: p.object.clone(),
+            object_sha,
+            interface_package: p.interface_package.clone(),
+            interface_package_sha: meta_sha,
             target,
             manifest,
             rows,
@@ -379,8 +470,12 @@ impl Base {
             }
         }
         Ok(Self {
+            scalar_imports: None,
             runtime: runtime.to_path_buf(),
             object: object.to_path_buf(),
+            object_sha,
+            interface_package: interface_package.to_path_buf(),
+            interface_package_sha: meta_sha,
             target: target.to_owned(),
             manifest,
             rows,
@@ -396,6 +491,478 @@ pub fn merge_manifest(
     base: &Json,
     deltas: &[Json],
     rows: &BTreeMap<String, Row>,
+    stub_fnv: &str,
+) -> Result<Json, String> {
+    let layers: Vec<_> = deltas.iter().collect();
+    let refs = rows.iter().map(|(name, row)| (name.as_str(), row)).collect();
+    merge_manifest_refs(base, &layers, &refs, stub_fnv)
+}
+
+pub fn delta_of(
+    module: &str,
+    identity: &str,
+    produced: &Json,
+    provider: &Json,
+) -> Result<Json, String> {
+    delta_of_from_layers(module, identity, produced, provider, &[])
+}
+
+/// Compute `delta` directly against `base_manifest` and upstream `dep_deltas`
+/// without cloning or merging the full 20k-unit base manifest JSON.
+fn delta_of_from_layers(
+    module: &str,
+    identity: &str,
+    produced: &Json,
+    base_manifest: &Json,
+    dep_deltas: &[&Json],
+) -> Result<Json, String> {
+    let facts = field(produced, "facts")?;
+    let mut delta = json::obj([
+        ("module", s(module)),
+        ("iface_hash", s(identity)),
+        ("units", field(produced, "units")?.clone()),
+    ]);
+    for name in MAPS {
+        let base_map = map(field(base_manifest, name)?)?;
+        let added = facts
+            .get(name)
+            .and_then(Json::as_object)
+            .into_iter()
+            .flat_map(|m| m.iter())
+            .filter(|(k, v)| {
+                let prev = dep_deltas
+                    .iter()
+                    .rev()
+                    .find_map(|d| d.get(name).and_then(Json::as_object).and_then(|m| m.get(*k)))
+                    .or_else(|| base_map.get(*k));
+                prev != Some(*v)
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        set(&mut delta, name, Json::Object(added));
+    }
+    // A layer replaces every family of each class it supplies. Borrow
+    // the rows and check only the newest layer defining a candidate's
+    // class, including all siblings from that layer.
+    let base = list(field(base_manifest, "method_families")?)?;
+    let mut overrides = Vec::new();
+    for dep in dep_deltas.iter().rev() {
+        let rows = list(field(dep, "method_families")?)?;
+        if !rows.is_empty() {
+            overrides.push(rows);
+        }
+    }
+    let added = facts
+        .get("method_families")
+        .and_then(Json::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|candidate| {
+            let class = candidate.get("class");
+            let active = overrides.iter().copied()
+                .find(|rows| rows.iter().any(|row| row.get("class") == class))
+                .unwrap_or(base);
+            !active.contains(candidate)
+        })
+        .cloned();
+    set(&mut delta, "method_families", array(added));
+    Ok(delta)
+}
+
+// Score only workers already idle. Ties keep the previous most-recently
+// idle policy. These hints never replace layers in the request or bypass
+// the worker's own admission and content-key checks.
+fn warmest_worker<'a>(
+    idle: impl Iterator<Item = &'a BTreeSet<String>>,
+    keys: &[&str],
+) -> Option<usize> {
+    idle.enumerate()
+        .max_by_key(|(_, loaded)| keys.iter().filter(|&&key| loaded.contains(key)).count())
+        .map(|(index, _)| index)
+}
+
+struct ServeWorker {
+    loaded: BTreeSet<String>,
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    started: Instant,
+}
+
+impl ServeWorker {
+    fn spawn(config: &Config, objects_config: &Path) -> Result<Option<Self>, String> {
+        let mut cmd = Command::new(&config.compiler);
+        cmd.arg("--serve-object");
+        if let Some(ref triple) = config.target_triple {
+            cmd.args(["--target", triple]);
+        }
+        cmd.args([
+            "--interfaces",
+            &path_str(&config.base.interface_package),
+            "--objects",
+            &path_str(objects_config),
+        ]);
+        cmd.current_dir(&config.out)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        cmd.envs(&config.env);
+        let started = Instant::now();
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(_) => return Ok(None),
+        };
+        let stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+        };
+        let stdout_pipe = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+        };
+        let mut stdout = BufReader::new(stdout_pipe);
+        let mut line = String::new();
+        match stdout.read_line(&mut line) {
+            Ok(n) if n > 0 && line.trim() == "ready" => Ok(Some(Self {
+                loaded: BTreeSet::new(),
+                child,
+                stdin,
+                stdout,
+                started,
+            })),
+            _ => {
+                drop(stdin);
+                let _ = child.kill();
+                let _ = child.wait();
+                Ok(None)
+            }
+        }
+    }
+
+    fn send_line(&mut self, line: &[u8]) -> Result<(), String> {
+        self.stdin.write_all(line)
+            .and_then(|_| self.stdin.write_all(b"\n"))
+            .and_then(|_| self.stdin.flush())
+            .map_err(|e| format!("serve-object write failed: {e}"))
+    }
+
+    fn run_request(&mut self, request: &[u8], pipeline: &mut Pipeline) -> Result<i32, String> {
+        self.send_line(request)?;
+        loop {
+            let mut reply = String::new();
+            if io(self.stdout.read_line(&mut reply))? == 0 {
+                return Err("serve-object worker exited unexpectedly".into());
+            }
+            let doc = json::parse(&reply).map_err(|e| format!("serve-object bad reply: {e}"))?;
+            if doc.get_bool("await") == Some(true) {
+                let pending = pipeline.pending.as_mut().ok_or("unexpected dependency wait")?;
+                let ready = pending.admit()?;
+                self.send_line(if ready { b"resume" } else { b"cancel" })?;
+            } else if doc.get_bool("preview") == Some(true) {
+                let (name, tx) = pipeline.announce.take().ok_or("unexpected interface preview")?;
+                let _ = tx.send(Event::Preview(name));
+            } else {
+                return doc.get_i64("status").map(|code| code as i32)
+                    .ok_or_else(|| format!("serve-object reply missing status: {}", reply.trim()));
+            }
+        }
+    }
+
+    fn request_shutdown(&mut self) {
+        let _ = self.stdin.write_all(b"quit\n");
+        let _ = self.stdin.flush();
+    }
+
+    fn shutdown(mut self) -> sys::ProcUsage {
+        self.request_shutdown();
+        self.reap()
+    }
+
+    fn reap(self) -> sys::ProcUsage {
+        drop(self.stdin);
+        drop(self.stdout);
+        sys::wait_child_measured(self.child, self.started).unwrap_or_default()
+    }
+}
+
+struct ServePoolState {
+    disabled: bool,
+    live: usize,
+    idle: Vec<ServeWorker>,
+    reaped_usage: sys::ProcUsage,
+}
+
+struct ServeObjectPool {
+    config: Arc<Config>,
+    objects_config: PathBuf,
+    state: Mutex<ServePoolState>,
+}
+
+enum ServedOutput<'a> {
+    Layer { package: &'a Path, roots: Option<&'a Path> },
+    Client { publish_interfaces: bool },
+}
+
+impl ServeObjectPool {
+    fn new(config: Arc<Config>) -> Result<Arc<Self>, String> {
+        let disabled = std::env::var("CINCH_SERVE_OBJECT")
+            .ok()
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+        let objects_config = config.out.join("serve-base-objects.json");
+        if !disabled {
+            write_json_atomic(
+                &objects_config,
+                &json::obj([
+                    ("schema", n(1)),
+                    ("target", s(&config.base.target)),
+                    ("object", s(path_str(&config.base.object))),
+                    ("metadata", s(path_str(&config.base.interface_package))),
+                    ("object_sha256", s(&config.base.object_sha)),
+                    ("metadata_sha256", s(&config.base.interface_package_sha)),
+                ]),
+            )?;
+        }
+        Ok(Arc::new(Self {
+            config,
+            objects_config,
+            state: Mutex::new(ServePoolState {
+                disabled,
+                live: 0,
+                idle: Vec::new(),
+                reaped_usage: sys::ProcUsage::default(),
+            }),
+        }))
+    }
+
+    fn capacity(&self) -> Option<usize> {
+        let st = self.state.lock().ok()?;
+        (!st.disabled).then_some(st.live)
+    }
+
+    fn start_worker(&self) -> Result<(), String> {
+        let worker = ServeWorker::spawn(&self.config, &self.objects_config)?;
+        let mut st = self.state.lock().map_err(|e| e.to_string())?;
+        if let Some(worker) = worker {
+            st.live += 1;
+            st.idle.push(worker);
+        } else {
+            // A compiler without worker support uses the one-shot path.
+            st.disabled = true;
+        }
+        Ok(())
+    }
+
+    fn checkout(&self, keys: &[&str]) -> Result<Option<ServeWorker>, String> {
+        let mut st = self.state.lock().map_err(|e| e.to_string())?;
+        if let Some(index) = warmest_worker(st.idle.iter().map(|w| &w.loaded), keys) {
+            return Ok(Some(st.idle.remove(index)));
+        }
+        // A cache-only graph may reach the entry without a worker.
+        if st.disabled {
+            return Ok(None);
+        }
+        drop(st);
+        self.start_worker()?;
+        Ok(self.state.lock().map_err(|e| e.to_string())?.idle.pop())
+    }
+
+    fn request(
+        &self,
+        name: &str,
+        source: &Path,
+        ir: &Path,
+        output: ServedOutput<'_>,
+        dependencies: &[String],
+        built: &BTreeMap<String, Arc<Built>>,
+        pipeline: &mut Pipeline,
+    ) -> Result<Option<i32>, String> {
+        let keys: Vec<_> = dependencies.iter().filter_map(|dep| built.get(dep))
+            .map(|layer| layer.layer_sha256.as_str()).collect();
+        let Some(mut worker) = self.checkout(&keys)? else {
+            return Ok(None);
+        };
+        let layers = array(dependencies.iter().map(|dep| {
+            if let Some(wait) = pipeline.pending.as_ref().filter(|wait| &wait.name == dep) {
+                return wait.layer();
+            }
+            let layer = &built[dep];
+            let dir = layer.external_dir.clone()
+                .unwrap_or_else(|| self.config.out.join("modules").join(module_dir_name(dep)));
+            json::obj([
+                ("cpk", s(path_str(&dir.join("layer.cpk")))),
+                ("delta", s(path_str(&dir.join("delta.json")))),
+                ("key", s(&layer.layer_sha256)),
+            ])
+        }));
+        let mut fields = vec![
+            ("name", s(name)),
+            ("source", s(path_str(source))),
+            ("ir", s(path_str(ir))),
+            ("layers", layers),
+        ];
+        match output {
+            ServedOutput::Layer { package, roots } => {
+                if pipeline.announce.is_some() {
+                    fields.push(("preview", s(path_str(&package.with_file_name(PREVIEW)))));
+                }
+                fields.push(("abi", s(path_str(package))));
+                fields.push(("roots", s(roots.map(path_str).unwrap_or_default())));
+            }
+            ServedOutput::Client { publish_interfaces } => {
+                let mode = match (self.config.opt >= 2, publish_interfaces) {
+                    (true, true) => "release-interfaces",
+                    (true, false) => "release-ir",
+                    (false, true) => "interfaces",
+                    (false, false) => "ir",
+                };
+                fields.push(("client", s(mode)));
+                if publish_interfaces {
+                    // The builder publishes compiler.ll.cpk from the module rows and
+                    // main.ll.cpk. Avoid also encoding the base and every dependency
+                    // into the worker's standalone build/<entry>.cpk.
+                    fields.push(("save_build", Json::Bool(false)));
+                }
+            }
+        }
+        let request = pack_interfaces::canonical(&json::obj(fields));
+        match worker.run_request(&request, pipeline) {
+            Ok(code) => {
+                if code == 0 || code == ROOTS_REQUESTED {
+                    for key in keys {
+                        if !worker.loaded.contains(key) {
+                            worker.loaded.insert(key.to_owned());
+                        }
+                    }
+                }
+                self.checkin(worker);
+                // A worker rejecting the protocol returns bad-args before
+                // parsing the source. Never retry a compilation refusal.
+                if code == PIPELINE_BAD_ARGS && matches!(output, ServedOutput::Client { .. }) {
+                    return Ok(None);
+                }
+                Ok(Some(code))
+            }
+            Err(error) => {
+                if std::env::var_os("CINCH_MODULE_TRACE").is_some() {
+                    eprintln!("worker error: {error}");
+                }
+                self.record_dead(worker);
+                Ok(None)
+            }
+        }
+    }
+
+    fn checkin(&self, worker: ServeWorker) {
+        if let Ok(mut st) = self.state.lock() {
+            st.idle.push(worker);
+        } else {
+            let _ = worker.shutdown();
+        }
+    }
+
+    fn record_dead(&self, worker: ServeWorker) {
+        let u = worker.shutdown();
+        if let Ok(mut st) = self.state.lock() {
+            st.live -= 1;
+            merge_usage(&mut st.reaped_usage, &u);
+        }
+    }
+
+    fn shutdown(&self) -> sys::ProcUsage {
+        let (mut workers, mut usage) = match self.state.lock() {
+            Ok(mut st) => {
+                let ws = std::mem::take(&mut st.idle);
+                let u = std::mem::take(&mut st.reaped_usage);
+                (ws, u)
+            }
+            Err(_) => return sys::ProcUsage::default(),
+        };
+        // Release all resident interface caches concurrently. Waiting for one
+        // process before telling the next to quit serializes their teardown.
+        for w in &mut workers {
+            w.request_shutdown();
+        }
+        for w in workers {
+            let u = w.reap();
+            merge_usage(&mut usage, &u);
+        }
+        usage
+    }
+}
+
+fn layer(module: &str, file: &Path) -> Result<(Row, Json), String> {
+    let bytes = io(fs::read(file))?;
+    decode_layer(module, &bytes)
+}
+
+fn decode_layer(module: &str, bytes: &[u8]) -> Result<(Row, Json), String> {
+    let mut p = PackedInterfaces::parse(bytes)?;
+    let mut docs = p.documents()?;
+    if docs.len() != 1 || docs[0].0 != module {
+        return Err(format!(
+            "{module}: packed module layer must contain only its own contract"
+        ));
+    }
+    Ok((docs.remove(0), p.metadata()?))
+}
+
+#[derive(Clone)]
+struct Config {
+    out: PathBuf,
+    compiler: PathBuf,
+    compiler_id: String,
+    clang: String,
+    clang_toolchain: String,
+    clang_flags: Vec<String>,
+    object_command: Vec<String>,
+    batch_command: objects::BatchCommand,
+    object_key_flags: Option<Vec<String>>,
+    flags_key: Option<String>,
+    backend_key: Option<String>,
+    opt: usize,
+    keep: bool,
+    publish_interfaces: bool,
+    env: BTreeMap<String, String>,
+    base: Base,
+    graph: Graph,
+    shared_module_cache: Option<PathBuf>,
+    prebuilt: Option<StageModules>,
+    compare_modules: Option<BTreeMap<String, (String, String)>>,
+    compare_main_ir: Option<String>,
+    target_triple: Option<String>,
+    skip_link: bool,
+    link_flags: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Built {
+    key: String,
+    delta: Json,
+    row: Row,
+    ir_sha256: String,
+    layer_sha256: String,
+    objects: Vec<PathBuf>,
+    shards: Vec<PathBuf>,
+    cache_entries: Vec<String>,
+    reused: bool,
+    shared_hit: bool,
+    external_dir: Option<PathBuf>,
+    seconds: f64,
+    usage: sys::ProcUsage,
+}
+
+fn merge_manifest_refs(
+    base: &Json,
+    deltas: &[&Json],
+    rows: &BTreeMap<&str, &Row>,
     stub_fnv: &str,
 ) -> Result<Json, String> {
     let mut merged = base.clone();
@@ -453,117 +1020,33 @@ pub fn merge_manifest(
     Ok(merged)
 }
 
-pub fn delta_of(
-    module: &str,
-    identity: &str,
-    produced: &Json,
-    provider: &Json,
-) -> Result<Json, String> {
-    let facts = field(produced, "facts")?;
-    let mut delta = json::obj([
-        ("module", s(module)),
-        ("iface_hash", s(identity)),
-        ("units", field(produced, "units")?.clone()),
-    ]);
-    for name in MAPS {
-        let previous = map(field(provider, name)?)?;
-        let added = facts
-            .get(name)
-            .and_then(Json::as_object)
-            .into_iter()
-            .flat_map(|m| m.iter())
-            .filter(|(k, v)| previous.get(*k) != Some(*v))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        set(&mut delta, name, Json::Object(added));
-    }
-    let known = list(field(provider, "method_families")?)?;
-    set(
-        &mut delta,
-        "method_families",
-        array(
-            facts
-                .get("method_families")
-                .and_then(Json::as_array)
-                .into_iter()
-                .flatten()
-                .filter(|v| !known.contains(v))
-                .cloned(),
-        ),
-    );
-    Ok(delta)
-}
-
-fn layer(module: &str, file: &Path) -> Result<(Row, Json), String> {
-    let bytes = io(fs::read(file))?;
-    let mut p = PackedInterfaces::parse(&bytes)?;
-    let mut docs = p.documents()?;
-    if docs.len() != 1 || docs[0].0 != module {
-        return Err(format!(
-            "{module}: packed module layer must contain only its own contract"
-        ));
-    }
-    Ok((docs.remove(0), p.metadata()?))
-}
-
-#[derive(Clone)]
-struct Config {
-    out: PathBuf,
-    compiler: PathBuf,
-    compiler_id: String,
-    clang: String,
-    clang_toolchain: String,
-    clang_flags: Vec<String>,
-    flags_key: Option<String>,
-    backend_key: Option<String>,
-    opt: usize,
-    keep: bool,
-    publish_interfaces: bool,
-    env: BTreeMap<String, String>,
-    base: Base,
-    graph: Graph,
-    shared_module_cache: Option<PathBuf>,
-    compare_modules: Option<BTreeMap<String, (String, String)>>,
-    compare_main_ir: Option<String>,
-    target_triple: Option<String>,
-    skip_link: bool,
-    link_flags: Vec<String>,
-}
-
-#[derive(Clone)]
-struct Built {
-    key: String,
-    delta: Json,
-    row: Row,
-    ir_sha256: String,
-    layer_sha256: String,
-    objects: Vec<PathBuf>,
-    shards: Vec<PathBuf>,
-    cache_entries: Vec<String>,
-    reused: bool,
-    shared_hit: bool,
-    seconds: f64,
-    usage: sys::ProcUsage,
-}
-
 fn provider(
     config: &Config,
     directory: &Path,
     dependencies: &[String],
     built: &BTreeMap<String, Arc<Built>>,
 ) -> Result<Json, String> {
-    let mut rows = config.base.rows.clone();
-    let mut deltas = Vec::new();
+    let mut rows: BTreeMap<&str, &Row> = config
+        .base
+        .rows
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect();
+    let mut deltas: Vec<&Json> = Vec::with_capacity(dependencies.len());
     for name in dependencies {
         let b = &built[name];
-        rows.insert(name.clone(), b.row.clone());
-        deltas.push(b.delta.clone());
+        rows.insert(name.as_str(), &b.row);
+        deltas.push(&b.delta);
     }
-    let merged = merge_manifest(&config.base.manifest, &deltas, &rows, &config.base.stub_fnv)?;
+    let merged = merge_manifest_refs(&config.base.manifest, &deltas, &rows, &config.base.stub_fnv)?;
+    let row_refs: Vec<(&str, &str, &Json)> = rows
+        .values()
+        .map(|(n, d, doc)| (n.as_str(), d.as_str(), doc))
+        .collect();
     let manifest = directory.join("provider.cpk");
     pack_interfaces::publish(
         &manifest,
-        &pack_interfaces::pack(&rows.into_values().collect::<Vec<_>>(), Some(&merged))?,
+        &pack_interfaces::pack_refs(&row_refs, Some(&merged))?,
     )?;
     write_json_atomic(
         &directory.join("objects.json"),
@@ -649,6 +1132,10 @@ fn slice_ir_for_backend(
     Ok((shards, objects))
 }
 
+fn module_dir_name(module: &str) -> String {
+    module.replace('/', "__")
+}
+
 /// Try to restore a module from `<shared_module_cache>/<module>/<frontend_key>/`.
 ///
 /// - If `backend_key` is `Some` and `objects.<bk>.json` (or legacy `objects.json`)
@@ -663,7 +1150,7 @@ fn try_restore_shared_module(
     backend_key: Option<&str>,
     local_dir: &Path,
 ) -> Option<Built> {
-    let entry_dir = shared_root.join(module).join(key);
+    let entry_dir = shared_root.join(module_dir_name(module)).join(key);
     let src_cpk = entry_dir.join("layer.cpk");
     let src_delta = entry_dir.join("delta.json");
     let src_ir_sha = entry_dir.join("ir.sha256");
@@ -744,6 +1231,7 @@ fn try_restore_shared_module(
                 cache_entries: obj_names,
                 reused: true,
                 shared_hit: true,
+                external_dir: None,
                 seconds: 0.0,
                 usage: sys::ProcUsage::default(),
             });
@@ -779,6 +1267,7 @@ fn try_restore_shared_module(
         cache_entries: Vec::new(),
         reused: true,
         shared_hit: true,
+        external_dir: None,
         seconds: 0.0,
         usage: sys::ProcUsage::default(),
     })
@@ -787,7 +1276,7 @@ fn try_restore_shared_module(
 /// Publish frontend artifacts (`layer.cpk`, `delta.json`, `ir.sha256`, `unit.ll`)
 /// into `<shared_root>/<module>/<frontend_key>/`.
 fn publish_shared_frontend(shared_root: &Path, module: &str, local_dir: &Path, built: &Built) {
-    let dst = shared_root.join(module).join(&built.key);
+    let dst = shared_root.join(module_dir_name(module)).join(&built.key);
     if dst.join("unit.ll").is_file() && dst.join("layer.cpk").is_file() {
         return;
     }
@@ -829,7 +1318,7 @@ fn publish_shared_backend_objects(
         return;
     }
     publish_shared_frontend(shared_root, module, local_dir, built);
-    let dst = shared_root.join(module).join(&built.key);
+    let dst = shared_root.join(module_dir_name(module)).join(&built.key);
     if !dst.is_dir() {
         return;
     }
@@ -839,26 +1328,178 @@ fn publish_shared_backend_objects(
     );
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum MissAction {
+    Compile,
+    Start,
+    Wait,
+}
+
+// Worker startup competes for the same cores as compilation. Grow on
+// demand, leaving jobs in priority order until a worker is actually ready.
+// A returning worker can serve the next miss even during another startup.
+fn dispatch_miss(active: usize, capacity: Option<usize>, jobs: usize, starting: bool) -> MissAction {
+    // The standalone compiler only needs a job slot.
+    if capacity.is_none_or(|live| active < live) {
+        MissAction::Compile
+    } else if !starting && active < jobs {
+        MissAction::Start
+    } else {
+        MissAction::Wait
+    }
+}
+
 enum Front {
+    Deferred,
+    Miss(PendingModule),
     Ready(Built),
+    /// The module's package, published although its code requests library
+    /// roots; the diagnostics name them.
+    Partial(Built, String),
     Refused(String),
 }
 
-fn build_one(
+const PIPELINE_BAD_ARGS: i32 = 1;
+
+/// The compiler's status for a module that checked and published its
+/// package but calls library variants the library object lacks
+/// (`pipeline-roots-requested`).
+const ROOTS_REQUESTED: i32 = 8;
+
+fn requested_diagnostics(directory: &Path, code: i32) -> Option<String> {
+    (code == ROOTS_REQUESTED).then(|| {
+        fs::read_to_string(directory.join("unit.ll.diagnostics")).unwrap_or_default()
+    })
+}
+
+// The checked link manifest selects the actual objects, even when the stage
+// retains several PGO variants. Never label those objects with local flags.
+#[derive(Clone)]
+struct StageModules {
+    stage: PathBuf,
+    main_ir: String,
+    digests: BTreeMap<String, (String, String)>,
+    objects: BTreeMap<String, Vec<PathBuf>>,
+}
+
+impl StageModules {
+    fn load(stage: &Path) -> Result<Self, String> {
+        let manifest = stage.join("modules.json");
+        let receipt = read_json_strict(&stage.join("stage.json"))?;
+        let expected = text(field(field(&receipt, "artifacts")?, "modules.json")?)?;
+        if io(sha256::file_hash(&manifest))? != expected {
+            return Err("prebuilt modules.json differs from its stage receipt".into());
+        }
+        let (main_ir, digests) = read_modules_manifest(&manifest)?;
+        let link = read_json_strict(&stage.join("link-objects.json"))?;
+        let mut objects = BTreeMap::<String, Vec<PathBuf>>::new();
+        for entry in list(field(&link, "objects")?)? {
+            let path = Path::new(text(entry)?);
+            let Some(name) = path.strip_prefix("modules").ok()
+                .and_then(|p| p.iter().next()).and_then(|s| s.to_str()) else {
+                return Err(format!("invalid prebuilt object path: {}", path.display()));
+            };
+            if name == "Main" { continue; }
+            let object = io(stage.join(path).canonicalize())?;
+            if !object.starts_with(stage.join("modules").join(name)) || !object.is_file() {
+                return Err(format!("invalid prebuilt object: {}", object.display()));
+            }
+            objects.entry(name.to_owned()).or_default().push(object);
+        }
+        Ok(Self { stage: stage.to_owned(), main_ir, digests, objects })
+    }
+
+    fn objects_for_ir(&self, module: &str, ir: &str) -> Option<&Vec<PathBuf>> {
+        let (expected, _) = self.digests.get(module)?;
+        if ir != expected { return None; }
+        self.objects.get(&module_dir_name(module))
+    }
+
+    fn lookup(&self, module: &str, key: &str) -> Result<Option<Built>, String> {
+        let name = module_dir_name(module);
+        let dir = self.stage.join("modules").join(&name);
+        let Some((ir, digest)) = self.digests.get(module) else { return Ok(None) };
+        if fs::read_to_string(dir.join("key")).ok().as_deref() != Some(key) {
+            return Ok(None);
+        }
+        let Some(objects) = self.objects.get(&name) else { return Ok(None) };
+        let packed = dir.join("layer.cpk");
+        if io(sha256::file_hash(&packed))? != *digest {
+            return Err(format!("{module}: prebuilt interface differs from its stage manifest"));
+        }
+        Ok(Some(Built {
+            key: key.to_owned(),
+            delta: read_json_strict(&dir.join("delta.json"))?,
+            row: layer(module, &packed)?.0,
+            ir_sha256: ir.clone(),
+            layer_sha256: digest.clone(),
+            objects: objects.clone(),
+            shards: Vec::new(),
+            cache_entries: Vec::new(),
+            reused: true,
+            shared_hit: false,
+            external_dir: Some(dir),
+            seconds: 0.0,
+            usage: sys::ProcUsage::default(),
+        }))
+    }
+}
+
+// Keep the exact dependency snapshot used to derive the cache key until
+// the miss receives a worker. Cache hits need no compiler process.
+enum PendingKey {
+    Known(String),
+    Await(PendingLayer),
+}
+
+struct PendingModule {
+    key: PendingKey,
+    roots: Vec<Json>,
+    dependencies: BTreeMap<String, Arc<Built>>,
+}
+
+struct ModulePaths {
+    stamp: PathBuf,
+    packed: PathBuf,
+    saved: PathBuf,
+    ir_sha_file: PathBuf,
+    local_ir: PathBuf,
+}
+
+impl ModulePaths {
+    fn new(directory: &Path) -> Self {
+        Self {
+            stamp: directory.join("key"),
+            packed: directory.join("layer.cpk"),
+            saved: directory.join("delta.json"),
+            ir_sha_file: directory.join("ir.sha256"),
+            local_ir: directory.join("unit.ll"),
+        }
+    }
+}
+
+fn lookup_module(
     config: &Config,
     cache_dir: &Path,
     module: &str,
-    roots: &[Json],
-    built: &BTreeMap<String, Arc<Built>>,
+    roots: Vec<Json>,
+    built: BTreeMap<String, Arc<Built>>,
 ) -> Result<Front, String> {
-    let directory = config.out.join("modules").join(module);
+    let directory = config.out.join("modules").join(module_dir_name(module));
     io(fs::create_dir_all(&directory))?;
-    let key = hash(&frontend_key(config, module, roots, built));
-    let stamp = directory.join("key");
-    let packed = directory.join("layer.cpk");
-    let saved = directory.join("delta.json");
-    let ir_sha_file = directory.join("ir.sha256");
-    let local_ir = directory.join("unit.ll");
+    let key = hash(&frontend_key(config, module, &roots, &built));
+    if let Some(stage) = &config.prebuilt {
+        if let Some(hit) = stage.lookup(module, &key)? {
+            return Ok(Front::Ready(hit));
+        }
+    }
+    let ModulePaths {
+        stamp,
+        packed,
+        saved,
+        ir_sha_file,
+        local_ir,
+    } = ModulePaths::new(&directory);
     let bk = config.backend_key.as_deref();
 
     // 1. Check local workspace cache (full hit first, then frontend-only hit).
@@ -892,6 +1533,7 @@ fn build_one(
                                     cache_entries: Vec::new(),
                                     reused: true,
                                     shared_hit: false,
+                                    external_dir: None,
                                     seconds: 0.0,
                                     usage: sys::ProcUsage::default(),
                                 }));
@@ -917,6 +1559,7 @@ fn build_one(
                 cache_entries: Vec::new(),
                 reused: true,
                 shared_hit: false,
+                external_dir: None,
                 seconds: 0.0,
                 usage: sys::ProcUsage::default(),
             }));
@@ -932,22 +1575,51 @@ fn build_one(
         }
     }
 
-    // 3. Compile fresh frontend (`--emit-object`).
+    Ok(Front::Miss(PendingModule {
+        key: PendingKey::Known(key),
+        roots,
+        dependencies: built,
+    }))
+}
+
+fn compile_module(
+    config: &Config,
+    serve_pool: &ServeObjectPool,
+    module: &str,
+    job: PendingModule,
+    notify: Option<mpsc::Sender<Event>>,
+) -> Result<Front, String> {
+    let PendingModule { key, roots, dependencies: mut built } = job;
+    let (known, pending) = match key {
+        PendingKey::Known(key) => (Some(key), None),
+        PendingKey::Await(layer) => (None, Some(layer)),
+    };
+    let mut pipeline = Pipeline {
+        announce: notify.map(|tx| (module.to_owned(), tx)),
+        pending,
+    };
+    let directory = config.out.join("modules").join(module_dir_name(module));
+    let ModulePaths {
+        stamp,
+        packed,
+        saved,
+        ir_sha_file,
+        local_ir,
+    } = ModulePaths::new(&directory);
+    let bk = config.backend_key.as_deref();
+    // 3. Compile fresh frontend (prefer persistent `--serve-object` worker pool,
+    //    falling back transparently to per-module `--emit-object`).
     remove(&stamp)?;
     if let Some(bk_str) = bk {
         remove(&directory.join(objects_list_filename(bk_str)))?;
     }
     let source = format!("{module}.cinch");
-    io(fs::write(
-        directory.join(&source),
-        &config.graph.sources[module],
-    ))?;
-    let previous = provider(config, &directory, &config.graph.closure[module], built)?;
-    let mut argv = vec![path_str(&config.compiler), "--emit-object".into()];
-    if let Some(ref triple) = config.target_triple {
-        argv.extend(["--target".into(), triple.clone()]);
+    let source_path = directory.join(&source);
+    if let Some(parent) = source_path.parent() {
+        io(fs::create_dir_all(parent))?;
     }
-    if !roots.is_empty() {
+    io(fs::write(&source_path, &config.graph.sources[module]))?;
+    let requests_path = if !roots.is_empty() {
         let requests = directory.join("roots.json");
         write_json_atomic(
             &requests,
@@ -958,38 +1630,131 @@ fn build_one(
                 ("methods", array([])),
             ]),
         )?;
-        argv.extend(["--object-roots".into(), path_str(&requests)]);
-    }
-    argv.extend([
-        "--interfaces".into(),
-        path_str(&directory.join("provider.cpk")),
-        "--objects".into(),
-        path_str(&directory.join("objects.json")),
-        source,
-        "unit.ll".into(),
-        "-".into(),
-        "layer.cpk".into(),
-    ]);
+        Some(requests)
+    } else {
+        None
+    };
+
     let started = Instant::now();
-    let (code, log, usage) = capture_measured(&argv, &directory, Some(&config.env))?;
-    if code != 0 {
-        return Ok(Front::Refused(
-            fs::read_to_string(directory.join("unit.ll.diagnostics"))
-                .ok()
-                .filter(|s| !s.is_empty())
-                .unwrap_or(log),
+    let served = serve_pool.request(
+        &source,
+        &source_path,
+        &local_ir,
+        ServedOutput::Layer { package: &packed, roots: requests_path.as_deref() },
+        &config.graph.closure[module],
+        &built,
+        &mut pipeline,
+    )?;
+
+    // No output, diagnostic or stamp from speculative work is usable
+    // without the final dependency. Retry normally if the worker exited
+    // before reaching its ABI barrier, including on an early refusal.
+    if let Some(wait) = pipeline.pending {
+        let Some(layer) = wait.accepted else { return Ok(Front::Deferred) };
+        if std::env::var_os("CINCH_MODULE_TRACE").is_some() {
+            eprintln!("pipeline: {module} checked ahead of {}", wait.name);
+        }
+        built.insert(wait.name, layer);
+    }
+    let key = known.unwrap_or_else(|| hash(&frontend_key(config, module, &roots, &built)));
+    let (previous, usage, code) = if let Some(code) = served {
+        if code != 0 && code != ROOTS_REQUESTED {
+            return Ok(Front::Refused(
+                fs::read_to_string(directory.join("unit.ll.diagnostics"))
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("serve-object exited with status {code}")),
+            ));
+        }
+        (None, sys::ProcUsage::default(), code)
+    } else {
+        let previous = provider(config, &directory, &config.graph.closure[module], &built)?;
+        let mut argv = vec![path_str(&config.compiler), "--emit-object".into()];
+        if let Some(ref triple) = config.target_triple {
+            argv.extend(["--target".into(), triple.clone()]);
+        }
+        if let Some(ref requests) = requests_path {
+            argv.extend(["--object-roots".into(), path_str(requests)]);
+        }
+        argv.extend([
+            "--interfaces".into(),
+            path_str(&directory.join("provider.cpk")),
+            "--objects".into(),
+            path_str(&directory.join("objects.json")),
+            source,
+            "unit.ll".into(),
+            "-".into(),
+            "layer.cpk".into(),
+        ]);
+        let (code, log, usage) = capture_measured(&argv, &directory, Some(&config.env))?;
+        if code != 0 && code != ROOTS_REQUESTED {
+            return Ok(Front::Refused(
+                fs::read_to_string(directory.join("unit.ll.diagnostics"))
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if log.trim().is_empty() {
+                            format!("--emit-object exited with status {code} without diagnostics")
+                        } else {
+                            log
+                        }
+                    }),
+            ));
+        }
+        if !config.keep {
+            remove(&directory.join("provider.cpk"))?;
+        }
+        (Some(previous), usage, code)
+    };
+    let bytes = io(fs::read(&packed))?;
+    let (row, metadata) = decode_layer(module, &bytes)?;
+    let layer_sha256 = sha256::digest(&bytes);
+    let delta = if let Some(provider) = previous {
+        delta_of(module, &row.1, &metadata, &provider)?
+    } else {
+        let dep_deltas: Vec<&Json> = config.graph.closure[module]
+            .iter()
+            .map(|dep| &built[dep].delta)
+            .collect();
+        delta_of_from_layers(
+            module,
+            &row.1,
+            &metadata,
+            &config.base.manifest,
+            &dep_deltas,
+        )?
+    };
+    if let Some(diagnostics) = requested_diagnostics(&directory, code) {
+        // Checked and published, but its code calls library variants the
+        // library object lacks: dependents compile against its package
+        // while the requests are gathered. Write `delta.json` so `--serve-object`
+        // dependents can read this module's layer delta, while omitting IR,
+        // `key` stamp, and shared-cache publication so the next build compiles
+        // it again against the grown library.
+        write_json_atomic(&saved, &delta)?;
+        return Ok(Front::Partial(
+            Built {
+                key,
+                delta,
+                row,
+                ir_sha256: String::new(),
+                layer_sha256,
+                objects: Vec::new(),
+                shards: Vec::new(),
+                cache_entries: Vec::new(),
+                reused: false,
+                shared_hit: false,
+                external_dir: None,
+                seconds: started.elapsed().as_secs_f64(),
+                usage,
+            },
+            diagnostics,
         ));
     }
-    let (row, metadata) = layer(module, &packed)?;
-    let delta = delta_of(module, &row.1, &metadata, &previous)?;
     let ir_sha256 = io(sha256::file_hash(&local_ir))?;
-    let layer_sha256 = io(sha256::file_hash(&packed))?;
     let (shards, objects) = slice_ir_for_backend(module, &local_ir, &directory, bk)?;
     write_json_atomic(&saved, &delta)?;
     io(fs::write(&ir_sha_file, format!("{ir_sha256}\n")))?;
-    if !config.keep {
-        remove(&directory.join("provider.cpk"))?;
-    }
     // Always write the frontend stamp & publish frontend artifacts (independent of backend/PGO).
     io(fs::write(stamp, &key))?;
     let result = Built {
@@ -1003,6 +1768,7 @@ fn build_one(
         cache_entries: Vec::new(),
         reused: false,
         shared_hit: false,
+        external_dir: None,
         seconds: started.elapsed().as_secs_f64(),
         usage,
     };
@@ -1012,52 +1778,185 @@ fn build_one(
     Ok(Front::Ready(result))
 }
 
-type Job = Box<dyn FnOnce() + Send>;
+const PRIORITY_FRONTEND: u8 = 1;
+const PRIORITY_OBJECT: u8 = 0;
+
+mod objects;
+mod scalars;
+mod overlap;
+use overlap::{PendingLayer, Pipeline, PREVIEW};
+
+enum Job {
+    Single(Box<dyn FnOnce() + Send>),
+    Object(objects::ObjectTask),
+}
+
+struct PrioritizedJob {
+    tier: u8,
+    weight: u64,
+    seq: Reverse<u64>,
+    job: Job,
+}
+
+impl PartialEq for PrioritizedJob {
+    fn eq(&self, other: &Self) -> bool {
+        (self.tier, self.weight, self.seq) == (other.tier, other.weight, other.seq)
+    }
+}
+
+impl Eq for PrioritizedJob {}
+
+impl PartialOrd for PrioritizedJob {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PrioritizedJob {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.tier, self.weight, self.seq).cmp(&(other.tier, other.weight, other.seq))
+    }
+}
+
+struct PoolQueue {
+    heap: BinaryHeap<PrioritizedJob>,
+    closed: bool,
+    next_seq: u64,
+}
+
+impl PoolQueue {
+    fn pop_ready(&mut self) -> Option<Box<dyn FnOnce() + Send>> {
+        let item = self.heap.pop()?;
+        let first = match item.job {
+            Job::Single(run) => return Some(run),
+            Job::Object(task) => task,
+        };
+        // Only group jobs already ready in this pass. Bound memory in cc1
+        // and keep large shards parallel, without delaying a frontend.
+        const MAX_INPUTS: usize = 8;
+        // Fit two full-size IR shards in one invocation. The input count
+        // still bounds batches of tiny modules and their diagnostic output.
+        const MAX_BYTES: u64 = 2 * SHARD_BYTES;
+        let mut bytes = item.weight;
+        let mut tasks = vec![first];
+        while tasks.len() < MAX_INPUTS && self.heap.peek().is_some_and(|next| {
+            matches!(next.job, Job::Object(_)) && bytes.saturating_add(next.weight) <= MAX_BYTES
+        }) {
+            let next = self.heap.pop().unwrap();
+            bytes += next.weight;
+            let Job::Object(task) = next.job else { unreachable!() };
+            tasks.push(task);
+        }
+        Some(Box::new(move || objects::run(tasks)))
+    }
+}
+
 struct Pool {
-    sender: Option<mpsc::Sender<Job>>,
+    state: Arc<(Mutex<PoolQueue>, Condvar)>,
     threads: Vec<thread::JoinHandle<()>>,
 }
 
 impl Pool {
     fn new(jobs: usize) -> Self {
-        let (tx, rx) = mpsc::channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
+        let state = Arc::new((
+            Mutex::new(PoolQueue {
+                heap: BinaryHeap::new(),
+                closed: false,
+                next_seq: 0,
+            }),
+            Condvar::new(),
+        ));
         let threads = (0..jobs.max(1))
             .map(|_| {
-                let rx = rx.clone();
+                let state = state.clone();
                 thread::spawn(move || loop {
-                    let next = rx.lock().unwrap().recv();
-                    match next {
-                        Ok(job) => job(),
-                        Err(_) => break,
+                    let job = {
+                        let (lock, cv) = &*state;
+                        let mut q = lock.lock().unwrap();
+                        loop {
+                            if let Some(run) = q.pop_ready() {
+                                break Some(run);
+                            }
+                            if q.closed {
+                                break None;
+                            }
+                            q = cv.wait(q).unwrap();
+                        }
+                    };
+                    match job {
+                        Some(run) => run(),
+                        None => break,
                     }
                 })
             })
             .collect();
-        Self {
-            sender: Some(tx),
-            threads,
-        }
+        Self { state, threads }
     }
-    fn submit(&self, job: impl FnOnce() + Send + 'static) {
-        self.sender.as_ref().unwrap().send(Box::new(job)).unwrap();
+
+    fn submit_frontend(
+        &self,
+        weight: u64,
+        name: String,
+        tx: mpsc::Sender<Event>,
+        build: impl FnOnce(&str) -> Result<Front, String> + Send + 'static,
+    ) {
+        self.submit_priority(PRIORITY_FRONTEND, weight, move || {
+            let result = build(&name);
+            // Hold this slot until the coordinator queues newly unblocked
+            // frontends. Otherwise an object job can occupy the last slot
+            // just before a dependency unlocks the critical path. Dropping
+            // the completion (including on error) releases the worker.
+            let (release, wait) = mpsc::channel();
+            if tx.send(Event::Front(name, result, release)).is_ok() {
+                let _ = wait.recv();
+            }
+        });
+    }
+
+    fn submit_priority(&self, tier: u8, weight: u64, job: impl FnOnce() + Send + 'static) {
+        self.enqueue(tier, weight, Job::Single(Box::new(job)));
+    }
+
+    fn enqueue(&self, tier: u8, weight: u64, job: Job) {
+        let (lock, cv) = &*self.state;
+        let mut q = lock.lock().unwrap();
+        let seq = Reverse(q.next_seq);
+        q.next_seq = q.next_seq.wrapping_add(1);
+        q.heap.push(PrioritizedJob {
+            tier,
+            weight,
+            seq,
+            job,
+        });
+        cv.notify_one();
     }
 }
 
 impl Drop for Pool {
     fn drop(&mut self) {
-        self.sender.take();
+        {
+            let (lock, cv) = &*self.state;
+            let mut q = lock.lock().unwrap();
+            q.closed = true;
+            cv.notify_all();
+        }
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
     }
 }
 
+enum ObjectUnit {
+    Entry,
+    Shard(String, usize),
+}
+
 enum Event {
-    Front(String, Result<Front, String>),
+    Preview(String),
+    WorkerReady(Result<(), String>),
+    Front(String, Result<Front, String>, mpsc::Sender<()>),
     Object(
-        String,
-        usize,
+        ObjectUnit,
         Result<(bool, Option<String>, u64, sys::ProcUsage), String>,
     ),
 }
@@ -1072,6 +1971,8 @@ pub struct PassOptions {
     pub clang_flags: Vec<String>,
     pub output_bin: Option<PathBuf>,
     pub extra_roots: Vec<PathBuf>,
+    /// Development links only. Unchanged modules retain the checked build’s optimization.
+    pub prebuilt_stage: Option<PathBuf>,
     pub compare_modules: Option<BTreeMap<String, (String, String)>>,
     pub compare_main_ir: Option<String>,
     pub target_triple: Option<String>,
@@ -1151,6 +2052,11 @@ pub fn sweep_orphaned_module_dirs(out: &Path, graph: &Graph) -> usize {
     let Ok(entries) = fs::read_dir(&modules_dir) else {
         return 0;
     };
+    let active: BTreeSet<String> = graph
+        .sources
+        .keys()
+        .map(|name| module_dir_name(name))
+        .collect();
     let mut removed = 0usize;
     for entry in entries.flatten() {
         let p = entry.path();
@@ -1158,7 +2064,7 @@ pub fn sweep_orphaned_module_dirs(out: &Path, graph: &Graph) -> usize {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name != "Main" && !graph.sources.contains_key(&name) {
+        if name != "Main" && !active.contains(&name) {
             if fs::remove_dir_all(&p).is_ok() {
                 removed += 1;
             }
@@ -1169,15 +2075,17 @@ pub fn sweep_orphaned_module_dirs(out: &Path, graph: &Graph) -> usize {
 
 struct Builder {
     config: Arc<Config>,
+    serve_pool: Arc<ServeObjectPool>,
     pinned_roots: BTreeMap<String, Vec<Json>>,
     roots: BTreeMap<String, Vec<Json>>,
     pruned_modules: BTreeSet<String>,
     shared_roots_path: Option<PathBuf>,
     built: BTreeMap<String, Arc<Built>>,
     pending_entries: BTreeMap<String, Vec<Option<String>>>,
-    pool: Pool,
-    tx: mpsc::Sender<Event>,
+    // Disconnect pending completions before joining pool threads on drop.
     rx: mpsc::Receiver<Event>,
+    tx: mpsc::Sender<Event>,
+    pool: Pool,
     objects_pending: usize,
     compiled: usize,
     reused: usize,
@@ -1264,8 +2172,7 @@ impl Builder {
 
     fn object_done(
         &mut self,
-        module: String,
-        idx: usize,
+        unit: ObjectUnit,
         result: Result<(bool, Option<String>, u64, sys::ProcUsage), String>,
     ) -> Result<(), String> {
         self.objects_pending -= 1;
@@ -1277,25 +2184,36 @@ impl Builder {
         } else {
             self.objects_compiled += 1;
         }
-        if let (Some(slots), Some(name)) = (self.pending_entries.get_mut(&module), entry_name) {
-            if idx < slots.len() {
-                slots[idx] = Some(name);
+        if let (ObjectUnit::Shard(module, idx), Some(name)) = (unit, entry_name) {
+            if let Some(slot) = self.pending_entries.get_mut(&module).and_then(|v| v.get_mut(idx)) {
+                *slot = Some(name);
+            }
+        }
+        Ok(())
+    }
+
+    fn drain_objects(&mut self) -> Result<(), String> {
+        while self.objects_pending > 0 {
+            match self.rx.recv().map_err(|e| e.to_string())? {
+                Event::Object(unit, r) => self.object_done(unit, r)?,
+                Event::WorkerReady(_) | Event::Preview(_) | Event::Front(..) => return Err("unexpected frontend completion".into()),
             }
         }
         Ok(())
     }
 
     fn finish_objects(&mut self) -> Result<(), String> {
-        while self.objects_pending > 0 {
-            match self.rx.recv().map_err(|e| e.to_string())? {
-                Event::Object(m, idx, r) => self.object_done(m, idx, r)?,
-                Event::Front(..) => return Err("unexpected frontend completion".into()),
-            }
-        }
+        self.drain_objects()?;
         let bk = self.config.backend_key.clone();
         let shared_root = self.config.shared_module_cache.clone();
         for (name, b) in &mut self.built {
-            let local_dir = self.config.out.join("modules").join(name);
+            // Frozen objects were built with the ladder's flags. Never publish
+            // them under the local backend key, even after a frontend miss.
+            if b.shards.is_empty() {
+                self.objects_reused += b.objects.len();
+                continue;
+            }
+            let local_dir = self.config.out.join("modules").join(module_dir_name(name));
             if let Some(ref bk_str) = bk {
                 write_json_atomic(
                     &local_dir.join(objects_list_filename(bk_str)),
@@ -1315,7 +2233,6 @@ impl Builder {
     }
 
     fn schedule_objects(&mut self, module: &str, b: &Built) {
-        static STORE: Mutex<()> = Mutex::new(());
         if b.shards.is_empty() {
             return;
         }
@@ -1325,94 +2242,99 @@ impl Builder {
                 .insert(module.to_string(), vec![None; b.shards.len()]);
         }
         for (idx, (shard, target)) in b.shards.iter().zip(&b.objects).enumerate() {
-            let (shard, target) = (shard.clone(), target.clone());
-            let cache = self.cache.clone();
-            let config = self.config.clone();
-            let tx = self.tx.clone();
-            let mod_name = module.to_string();
-            self.objects_pending += 1;
-            self.pool.submit(move || {
-                let result = (|| {
-                    let mut flags = vec![format!("-O{}", config.opt), "-Wno-override-module".into()];
-                    if sys::host_system() == "Linux" {
-                        flags.extend(["-ffunction-sections".into(), "-fdata-sections".into()]);
-                    }
-                    flags.extend(config.clang_flags.iter().cloned());
-                    let entry = if cacheable && ObjectCache::admits(&flags) {
-                        Some(cache.key(&shard, &flags)?)
-                    } else {
-                        None
-                    };
-                    if let Some(ref entry_path) = entry {
-                        if entry_path.is_file() {
-                            remove(&target)?;
-                            if fs::hard_link(entry_path, &target).is_err() {
-                                io(fs::copy(entry_path, &target))?;
-                            }
-                            shared_cache::touch_mtime(entry_path);
-                            let entry_name = entry_path
-                                .file_name()
-                                .unwrap()
-                                .to_string_lossy()
-                                .into_owned();
-                            return Ok((true, Some(entry_name), 0, sys::ProcUsage::default()));
-                        }
-                    }
-                    let mut argv = vec![config.clang.clone()];
-                    argv.extend(flags);
-                    argv.extend(["-c".into(), path_str(&shard), "-o".into(), path_str(&target)]);
-                    let (code, log, usage) = capture_measured(&argv, shard.parent().unwrap(), None)?;
-                    let pgo_warns = count_pgo_mismatch_warnings(&log);
-                    if code != 0 {
-                        return Err(format!(
-                            "clang refused {}:\n{}",
-                            shard.display(),
-                            tail(&log, 2000)
-                        ));
-                    }
-                    let entry_name = if let Some(ref entry_path) = entry {
-                        let _guard = STORE.lock().map_err(|e| e.to_string())?;
-                        cache.store(entry_path, &target)?;
-                        Some(
-                            entry_path
-                                .file_name()
-                                .unwrap()
-                                .to_string_lossy()
-                                .into_owned(),
-                        )
-                    } else {
-                        None
-                    };
-                    Ok((false, entry_name, pgo_warns, usage))
-                })();
-                let _ = tx.send(Event::Object(mod_name, idx, result));
-            });
+            // Only a fresh, unsplit unit has a digest computed from these
+            // exact bytes in this pass. Rehash cached inputs and split shards.
+            let digest = (!b.reused && b.shards.len() == 1).then_some(b.ir_sha256.as_str());
+            self.schedule_object(ObjectUnit::Shard(module.to_owned(), idx), shard, target, digest);
+        }
+    }
+
+    fn schedule_object(
+        &mut self,
+        unit: ObjectUnit,
+        shard: &Path,
+        target: &Path,
+        digest: Option<&str>,
+    ) {
+        let shard_bytes = fs::metadata(shard).map(|m| m.len()).unwrap_or(0);
+        self.objects_pending += 1;
+        let task = objects::ObjectTask {
+            unit,
+            shard: shard.to_owned(),
+            target: target.to_owned(),
+            digest: digest.map(str::to_owned),
+            cache: self.cache.clone(),
+            config: self.config.clone(),
+            tx: self.tx.clone(),
+        };
+        if matches!(task.unit, ObjectUnit::Shard(..)) && objects::can_batch(&self.config) {
+            self.pool.enqueue(PRIORITY_OBJECT, shard_bytes, Job::Object(task));
+        } else {
+            self.pool.submit_priority(PRIORITY_OBJECT, shard_bytes, move || objects::run(vec![task]));
         }
     }
 
     fn walk(&mut self) -> Result<Vec<(String, Json)>, String> {
-        let modules: Vec<_> = self
-            .config
-            .graph
-            .order
-            .iter()
-            .filter(|n| n.as_str() != "Main")
-            .cloned()
-            .collect();
-        let mut queued = BTreeSet::new();
-        let mut completed = BTreeSet::new();
+        let config = self.config.clone();
+        let mut schedule = ModuleSchedule::new(&config.graph);
         let mut running = 0;
+        let mut misses = Vec::from_iter(schedule.modules.iter().map(|_| None));
+        let mut compiling = BTreeSet::new();
+        let mut previews = Vec::new();
+        let mut starting = false;
         let mut requested = Vec::new();
         let mut errors = Vec::new();
+        let mut library_requests = String::new();
+        let mut partial_modules = Vec::new();
+        let mut handoff = None;
+        let mut waiting = overlap::Subscribers::new();
+        // Warm lookups depend on completed ABI hashes and must still run first.
+        let overlap = config.shared_module_cache.is_none() && config.prebuilt.is_none()
+            && self.pool.threads.len() > 1 && std::env::var("CINCH_MODULE_OVERLAP").as_deref() != Ok("0");
         loop {
             if errors.is_empty() {
-                for name in &modules {
-                    if !queued.contains(name)
-                        && self.config.graph.imports[name]
-                            .iter()
-                            .all(|n| n == "Main" || completed.contains(n))
-                    {
-                        queued.insert(name.clone());
+                let capacity = self.serve_pool.capacity();
+                schedule.ready.retain(|&i| {
+                    let (name, weight) = schedule.modules[i];
+                    if compiling.contains(name) {
+                        return true;
+                    }
+                    if misses[i].is_some() {
+                        match dispatch_miss(
+                            compiling.len(),
+                            capacity,
+                            self.pool.threads.len(),
+                            starting,
+                        ) {
+                            MissAction::Wait => return true,
+                            MissAction::Start => {
+                                let pool = self.serve_pool.clone();
+                                let tx = self.tx.clone();
+                                self.pool.submit_priority(PRIORITY_FRONTEND, weight, move || {
+                                    let _ = tx.send(Event::WorkerReady(pool.start_worker()));
+                                });
+                                starting = true;
+                                return true;
+                            }
+                            MissAction::Compile => {
+                                let job = misses[i].take().unwrap();
+                                let config = self.config.clone();
+                                let pool = self.serve_pool.clone();
+                                let notify = (overlap && !schedule.dependents[i].is_empty()).then(|| self.tx.clone());
+                                compiling.insert(name.clone());
+                                running += 1;
+                                self.pool.submit_frontend(
+                                    weight,
+                                    name.clone(),
+                                    self.tx.clone(),
+                                    move |name| compile_module(&config, &pool, name, job, notify),
+                                );
+                            }
+                        }
+                    } else {
+                        if !dispatch_before_restart(&self.config.graph.imports[name], &requested) {
+                            return true;
+                        }
                         running += 1;
                         let config = self.config.clone();
                         let cache_dir = self.cache.directory.clone();
@@ -1423,27 +2345,78 @@ impl Builder {
                             .collect();
                         let roots = self.roots.get(&name).cloned().unwrap_or_default();
                         let tx = self.tx.clone();
-                        self.pool.submit(move || {
-                            let result = build_one(&config, &cache_dir, &name, &roots, &built);
-                            let _ = tx.send(Event::Front(name, result));
+                        self.pool.submit_frontend(weight, name, tx, move |name| {
+                            lookup_module(&config, &cache_dir, name, roots, built)
                         });
                     }
-                }
+                    false
+                });
             }
-            if running == 0 {
+            drop(handoff.take());
+            if running == 0 && !starting {
                 break;
             }
-            match self.rx.recv().map_err(|e| e.to_string())? {
-                Event::Object(m, idx, r) => {
-                    if let Err(e) = self.object_done(m, idx, r) {
+            let changed = match self.rx.recv().map_err(|e| e.to_string())? {
+                Event::Object(unit, r) => {
+                    if let Err(e) = self.object_done(unit, r) {
                         errors.push(e);
                     }
+                    None
                 }
-                Event::Front(name, result) => {
+                Event::Preview(name) => {
+                    previews.push(config.out.join("modules").join(module_dir_name(&name)).join(PREVIEW));
+                    waiting.entry(name.clone()).or_default();
+                    Some(name)
+                }
+                Event::WorkerReady(result) => {
+                    starting = false;
+                    if let Err(e) = result {
+                        errors.push(e);
+                    }
+                    None
+                }
+                Event::Front(name, result, release) => {
+                    handoff = Some(release);
                     running -= 1;
-                    match result {
-                        Err(e) => errors.push(e),
-                        Ok(Front::Refused(text)) => {
+                    compiling.remove(&name);
+                    let mut resume = Vec::new();
+                    for (i, tx) in waiting.remove(&name).unwrap_or_default() {
+                        schedule.ready.remove(&i);
+                        if misses[i].take().is_none() {
+                            // Drop the sender on every producer failure, including
+                            // root retries, so a waiting compiler cannot hang.
+                            resume.push((i, tx));
+                        }
+                    }
+                    let built = match result {
+                        Ok(Front::Deferred) => {
+                            let i = schedule.index[name.as_str()];
+                            if schedule.remaining[i] == 0 {
+                                schedule.ready.insert(i);
+                            }
+                            continue;
+                        }
+                        Ok(Front::Miss(job)) => {
+                            let i = schedule.index[name.as_str()];
+                            misses[i] = Some(job);
+                            schedule.ready.insert(i);
+                            continue;
+                        }
+                        Err(e) => {
+                            errors.push(e);
+                            continue;
+                        }
+                        Ok(Front::Partial(b, text)) if self.roots_from(&text).is_empty() => {
+                            // Only the library lacks what this module calls:
+                            // its dependents compile against its package, so
+                            // one build gathers every module's requests.
+                            library_requests.push_str(&text);
+                            library_requests.push('\n');
+                            partial_modules.push(name.clone());
+                            self.compiled += 1;
+                            Arc::new(b)
+                        }
+                        Ok(Front::Partial(_, text)) | Ok(Front::Refused(text)) => {
                             let wanted = self.roots_from(&text);
                             if !wanted.is_empty() {
                                 for r in wanted {
@@ -1463,7 +2436,7 @@ impl Builder {
                                 if let Err(e) = self.prune_module_roots_to_pinned(&name) {
                                     errors.push(e);
                                 } else {
-                                    queued.remove(&name);
+                                    schedule.ready.insert(schedule.index[name.as_str()]);
                                 }
                             } else {
                                 errors.push(format!(
@@ -1471,8 +2444,17 @@ impl Builder {
                                     text.chars().take(3000).collect::<String>()
                                 ));
                             }
+                            continue;
                         }
-                        Ok(Front::Ready(b)) => {
+                        Ok(Front::Ready(mut b)) => {
+                            // A contract change can force rechecking dependents
+                            // without changing their generated machine-code inputs.
+                            if let Some(stage) = &self.config.prebuilt {
+                                if let Some(objects) = stage.objects_for_ir(&name, &b.ir_sha256) {
+                                    b.objects.clone_from(objects);
+                                    b.shards.clear();
+                                }
+                            }
                             merge_usage(&mut self.frontend_usage, &b.usage);
                             if let Some(ref expected) = self.config.compare_modules {
                                 if let Some((exp_ir, exp_layer)) = expected.get(&name) {
@@ -1499,16 +2481,62 @@ impl Builder {
                                 self.compiled += 1;
                                 println!("{name}: checked and emitted in {:.1} s", b.seconds);
                             }
-                            self.schedule_objects(&name, &b);
-                            self.built.insert(name.clone(), Arc::new(b));
-                            completed.insert(name);
+                            if !(self.config.skip_link && self.config.compare_modules.is_some()) {
+                                self.schedule_objects(&name, &b);
+                            }
+                            Arc::new(b)
                         }
+                    };
+                    self.built.insert(name.clone(), built.clone());
+                    schedule.published(&name);
+                    for (i, tx) in resume {
+                        schedule.ready.remove(&i);
+                        let _ = tx.send(built.clone());
                     }
+                    Some(name)
+                }
+            };
+            // Both a preview and the publication of a sibling import can
+            // make a client eligible. Queue in the ordinary priority order.
+            if let Some(dep) = changed.filter(|_| !waiting.is_empty() && errors.is_empty() && requested.is_empty()) {
+                for (i, producer) in schedule.preview_clients(&dep, &config.graph, &config.out, &waiting) {
+                    let client = schedule.modules[i].0;
+                    let (tx, rx) = mpsc::channel();
+                    let dependencies = config.graph.closure[client].iter()
+                        .filter(|other| **other != producer)
+                        .map(|other| (other.clone(), self.built[other].clone()))
+                        .collect();
+                    misses[i] = Some(PendingModule {
+                        key: PendingKey::Await(PendingLayer::new(&config, &producer, rx)),
+                        roots: self.roots.get(client).cloned().unwrap_or_default(),
+                        dependencies,
+                    });
+                    waiting.get_mut(&producer).unwrap().push((i, tx));
+                    schedule.ready.insert(i);
                 }
             }
         }
+        for path in previews {
+            remove(&path)?;
+        }
         if !errors.is_empty() {
             return Err(errors.join("\n"));
+        }
+        if !partial_modules.is_empty() {
+            let wanted = bootstrap_objects::requested_roots(&library_requests);
+            let path = self.config.out.join("requested-library-roots.json");
+            write_json_atomic(&path, &wanted)?;
+            let count = |key: &str| wanted.get(key).and_then(Json::as_array).map_or(0, Vec::len);
+            return Err(format!(
+                "{} module(s) need roots the library object lacks ({} units, {} dictionaries, {} methods), gathered in one pass: {}\nadd them with `tooling/bootstrap.sh add-roots {}` and rebuild the library; modules: {}",
+                partial_modules.len(),
+                count("units"),
+                count("dictionaries"),
+                count("methods"),
+                path.display(),
+                path.display(),
+                partial_modules.join(", ")
+            ));
         }
         Ok(requested)
     }
@@ -1551,17 +2579,10 @@ impl Builder {
 
     fn add_roots(&mut self, requested: Vec<(String, Json)>) -> Result<(), String> {
         for (module, unit) in requested {
-            let units = self.roots.entry(module).or_default();
-            if !units.contains(&unit) {
-                units.push(unit);
-            }
+            self.roots.entry(module).or_default().push(unit);
         }
         for units in self.roots.values_mut() {
-            units.sort_by(|a, b| {
-                a.get_str("symbol")
-                    .cmp(&b.get_str("symbol"))
-                    .then(a.get_str("classes").cmp(&b.get_str("classes")))
-            });
+            roots_merge::normalize_module_units(units);
         }
         self.save_roots()
     }
@@ -1579,9 +2600,12 @@ impl Builder {
         Err("root requests did not settle".into())
     }
 
-    fn link(&mut self, output: &Path) -> Result<(String, Option<Row>), String> {
+    fn link(
+        &mut self,
+        output: &Path,
+        start_package: impl FnOnce(Vec<Arc<Built>>, Row),
+    ) -> Result<String, String> {
         for _ in 0..64 {
-            self.finish_objects()?;
             let c = &self.config;
             let cacheable = c.backend_key.is_some();
             let modules: Vec<_> = c
@@ -1596,7 +2620,11 @@ impl Builder {
                 .sources
                 .get("Main")
                 .ok_or("compiler graph has no Main")?;
+            // Optimized executable entries can specialize checked portable
+            // bodies. Their contents can change without changing the ABI.
+            let release = c.opt >= 2;
             let main_front_key = hash(&array([
+                Json::Bool(release),
                 n(MODULE_CACHE_SCHEMA),
                 s(&c.compiler_id),
                 s(&c.base.identity),
@@ -1611,90 +2639,94 @@ impl Builder {
                                 s(name),
                                 b.delta.get("iface_hash").cloned().unwrap_or(Json::Null),
                                 s(hash(&b.delta)),
+                                if release { s(&b.layer_sha256) } else { Json::Null },
                             ])
                         })
                         .collect::<Vec<_>>(),
                 ),
             ]));
-            let link_key = hash(&array([
-                s(&main_front_key),
-                n(c.opt),
-                s(&c.clang_toolchain),
-                s(c.flags_key.as_deref().unwrap_or("__uncached__")),
-                array(
-                    modules
-                        .iter()
-                        .map(|name| {
-                            let b = &self.built[name];
-                            Ok(array([
-                                s(name),
-                                array(
-                                    b.objects
-                                        .iter()
-                                        .map(|p| io(sha256::file_hash(p)).map(s))
-                                        .collect::<Result<Vec<_>, String>>()?,
-                                ),
-                            ]))
-                        })
-                        .collect::<Result<Vec<_>, String>>()?,
-                ),
-            ]));
+            let skip_objects = c.skip_link && c.compare_main_ir.is_some();
+            let entry = c.prebuilt.as_ref().and_then(|stage| {
+                let dir = stage.stage.join("modules/Main");
+                (fs::read_to_string(dir.join("front.key")).ok().as_deref() == Some(&main_front_key)
+                    && dir.join("main.o").is_file()
+                    && dir.join("main.ll.cpk").is_file()
+                    && sha256::file_hash(&dir.join("main.ll")).ok().as_ref() == Some(&stage.main_ir))
+                    .then_some(dir)
+            });
             let directory = c.out.join("modules/Main");
             io(fs::create_dir_all(&directory))?;
             let front_stamp = directory.join("front.key");
             let link_stamp = directory.join("key");
-            let main_ll = directory.join("main.ll");
-            let main_o = directory.join("main.o");
-            let main_cpk = directory.join("main.ll.cpk");
+            let inputs = entry.as_ref().unwrap_or(&directory);
+            let main_ll = inputs.join("main.ll");
+            let main_o = inputs.join("main.o");
+            let main_cpk = inputs.join("main.ll.cpk");
             let link_objects_path = c.out.join("link-objects.json");
-            if cacheable
-                && fs::read_to_string(&link_stamp).ok().as_deref() == Some(&link_key)
-                && (c.skip_link || output.is_file())
-                && main_ll.is_file()
-                && main_o.is_file()
-                && link_objects_path.is_file()
-                && (!c.publish_interfaces || main_cpk.is_file())
-            {
-                println!("entry: reused");
-                let main_row = if c.publish_interfaces {
-                    Some(layer("Main", &main_cpk)?.0)
-                } else {
-                    None
-                };
-                return Ok((io(sha256::file_hash(&main_ll))?, main_row));
-            }
-            remove(&link_stamp)?;
             let started = Instant::now();
             let need_frontend = fs::read_to_string(&front_stamp).ok().as_deref()
                 != Some(&main_front_key)
                 || !main_ll.is_file()
                 || (c.publish_interfaces && !main_cpk.is_file());
-            if need_frontend {
+            if entry.is_none() && need_frontend {
+                remove(&link_stamp)?;
                 remove(&front_stamp)?;
                 io(fs::write(directory.join("Main.cinch"), main_source))?;
-                provider(c, &directory, &modules, &self.built)?;
-                let mode = if c.publish_interfaces {
-                    "--emit-ir-with-interfaces"
-                } else {
-                    "--emit-ir-only"
-                };
-                let mut argv = vec![
-                    path_str(&c.compiler),
-                    mode.into(),
-                ];
-                if let Some(ref triple) = c.target_triple {
-                    argv.extend(["--target".into(), triple.clone()]);
+                // The entry is a client of every compiled layer. Reuse the
+                // worker's decoded contracts instead of packing the graph
+                // into a temporary provider and immediately decoding it.
+                remove(&main_ll)?;
+                remove(&directory.join("main.ll.diagnostics"))?;
+                if c.publish_interfaces {
+                    remove(&main_cpk)?;
+                    remove(&directory.join("main.ll.manifest.json"))?;
                 }
-                argv.extend([
-                    "--interfaces".into(),
-                    path_str(&directory.join("provider.cpk")),
-                    "--objects".into(),
-                    path_str(&directory.join("objects.json")),
-                    "Main.cinch".into(),
-                    "main.ll".into(),
-                ]);
-                let (code, log, f_usage) = capture_measured(&argv, &directory, Some(&c.env))?;
-                merge_usage(&mut self.frontend_usage, &f_usage);
+                // Without layers a worker preserves the original base order.
+                // Publishing a graph still requires provider's sorted order.
+                let served = if c.keep || (c.publish_interfaces && modules.is_empty()) {
+                    None
+                } else {
+                    self.serve_pool.request(
+                        "Main.cinch",
+                        &directory.join("Main.cinch"),
+                        &main_ll,
+                        ServedOutput::Client { publish_interfaces: c.publish_interfaces },
+                        &modules,
+                        &self.built,
+                        &mut Pipeline::default(),
+                    )?
+                };
+                let (code, log) = if let Some(code) = served {
+                    (code, String::new())
+                } else {
+                    provider(c, &directory, &modules, &self.built)?;
+                    let mode = if c.publish_interfaces {
+                        "--emit-ir-with-interfaces"
+                    } else {
+                        "--emit-ir-only"
+                    };
+                    let mut argv = vec![path_str(&c.compiler), mode.into()];
+                    if release {
+                        argv.push("--release".into());
+                    }
+                    if let Some(ref triple) = c.target_triple {
+                        argv.extend(["--target".into(), triple.clone()]);
+                    }
+                    argv.extend([
+                        "--interfaces".into(),
+                        path_str(&directory.join("provider.cpk")),
+                        "--objects".into(),
+                        path_str(&directory.join("objects.json")),
+                        "Main.cinch".into(),
+                        "main.ll".into(),
+                    ]);
+                    let (code, log, f_usage) = capture_measured(&argv, &directory, Some(&c.env))?;
+                    merge_usage(&mut self.frontend_usage, &f_usage);
+                    (code, log)
+                };
+                println!("entry frontend: {} in {:.2} s",
+                    if served.is_some() { "resident" } else { "standalone" },
+                    started.elapsed().as_secs_f64());
                 if code != 0 {
                     let diagnostics =
                         fs::read_to_string(directory.join("main.ll.diagnostics")).unwrap_or(log);
@@ -1732,93 +2764,151 @@ impl Builder {
             } else {
                 None
             };
-            let mut compile_main = vec![
-                c.clang.clone(),
-                format!("-O{}", c.opt),
-                "-Wno-override-module".into(),
-            ];
-            if sys::host_system() == "Linux" {
-                compile_main.extend(["-ffunction-sections".into(), "-fdata-sections".into()]);
+            let matching_main = c.prebuilt.as_ref()
+                .filter(|stage| stage.main_ir == main_ll_sha)
+                .map(|stage| stage.stage.join("modules/Main/main.o"))
+                .filter(|path| path.is_file());
+            let build_main = !skip_objects && entry.is_none() && matching_main.is_none();
+            // A fresh frontend has already invalidated the link stamp. Start
+            // its object now, while independent shards are still in flight.
+            // On a possible link hit, wait for the full key before submitting.
+            let queued_main = build_main && !link_stamp.is_file();
+            if queued_main {
+                self.schedule_object(ObjectUnit::Entry, &main_ll, &main_o, Some(&main_ll_sha));
             }
-            compile_main.extend(c.clang_flags.iter().cloned());
-            compile_main.extend(["-c".into(), "main.ll".into(), "-o".into(), "main.o".into()]);
-            let (cc_code, cc_log, cc_usage) = capture_measured(&compile_main, &directory, None)?;
-            merge_usage(&mut self.clang_usage, &cc_usage);
-            self.pgo_mismatch_warnings += count_pgo_mismatch_warnings(&cc_log);
-            if cc_code != 0 {
-                return Err(format!("clang refused main.ll:\n{}", tail(&cc_log, 3000)));
+            let pending = self.objects_pending;
+            let wait_started = Instant::now();
+            self.finish_objects()?;
+            if pending > 0 {
+                println!("entry: drained {pending} object results in {:.2} s",
+                    wait_started.elapsed().as_secs_f64());
             }
-
-            let mut link_objs: Vec<PathBuf> = vec![main_o.clone()];
-            for name in &modules {
-                link_objs.extend(self.built[name].objects.iter().cloned());
+            // The graph is settled and finish_objects has made its last
+            // cache-entry updates. Share the immutable rows with the packer
+            // while hashing and linking, including on a link cache hit.
+            if let Some(main) = main_row {
+                start_package(self.built.values().cloned().collect(), main);
             }
-            let rel_objs: Vec<Json> = link_objs
-                .iter()
-                .map(|p| {
-                    let rel = p.strip_prefix(&c.out).unwrap_or(p);
-                    s(path_str(rel))
-                })
-                .collect();
-            write_json_atomic(
-                &link_objects_path,
-                &json::obj([
-                    ("schema", n(1)),
-                    ("target", s(&c.base.target)),
-                    ("base_object", s(path_str(&c.base.object))),
-                    ("objects", Json::Array(rel_objs)),
-                ]),
-            )?;
-            if !c.skip_link {
-                let mut argv = vec![
-                    c.clang.clone(),
-                    format!("-O{}", c.opt),
-                    "-Wno-override-module".into(),
-                ];
-                let tgt = c.target_triple.as_deref().unwrap_or(&c.base.target);
-                if tgt.contains("-apple-") || tgt.contains("-darwin") {
-                    argv.push("-Wl,-dead_strip".into());
-                } else if tgt.contains("-linux-") {
-                    argv.push("-Wl,--gc-sections".into());
+            let c = &self.config;
+            let link_key = hash(&array([
+                s(io(sha256::file_hash(&c.base.runtime))?),
+                array(c.link_flags.iter().map(s)),
+                s(c.prebuilt.as_ref().map(|stage| path_str(&stage.stage)).unwrap_or_default()),
+                s(&main_front_key),
+                n(c.opt),
+                s(&c.clang_toolchain),
+                s(c.flags_key.as_deref().unwrap_or("__uncached__")),
+                if skip_objects {
+                    array([])
+                } else {
+                    array(
+                        modules
+                            .iter()
+                            .map(|name| {
+                                let b = &self.built[name];
+                                Ok(array([
+                                    s(name),
+                                    array(
+                                        b.objects
+                                            .iter()
+                                            .map(|p| io(sha256::file_hash(p)).map(s))
+                                            .collect::<Result<Vec<_>, String>>()?,
+                                    ),
+                                ]))
+                            })
+                            .collect::<Result<Vec<_>, String>>()?,
+                    )
+                },
+            ]));
+            if cacheable
+                && fs::read_to_string(&link_stamp).ok().as_deref() == Some(&link_key)
+                && (c.skip_link || output.is_file())
+                && main_ll.is_file()
+                && (skip_objects || ((main_o.is_file() || c.prebuilt.is_some()) && link_objects_path.is_file()))
+                && (!c.publish_interfaces || main_cpk.is_file())
+            {
+                println!("entry: reused");
+                return Ok(main_ll_sha);
+            }
+            remove(&link_stamp)?;
+            if build_main && !queued_main {
+                self.schedule_object(ObjectUnit::Entry, &main_ll, &main_o, Some(&main_ll_sha));
+                self.drain_objects()?;
+            }
+            let c = &self.config;
+            if !skip_objects {
+                let mut link_objs: Vec<PathBuf> = vec![matching_main.unwrap_or(main_o)];
+                for name in &modules {
+                    link_objs.extend(self.built[name].objects.iter().cloned());
                 }
-                argv.extend(c.clang_flags.iter().cloned());
-                for obj in &link_objs {
-                    argv.push(path_str(obj));
-                }
-                argv.extend([
-                    path_str(&c.base.object),
-                    path_str(&c.base.runtime),
-                    "-o".into(),
-                    path_str(output),
-                ]);
-                if tgt.contains("-linux-") {
-                    argv.extend(["-ldl".into(), "-lpthread".into(), "-lm".into()]);
-                } else if tgt.contains("-freebsd")
-                    || tgt.contains("-openbsd")
-                    || tgt.contains("-netbsd")
-                    || tgt.contains("-dragonfly")
-                {
-                    argv.extend(["-lpthread".into(), "-lm".into()]);
-                } else if tgt.contains("-illumos") || tgt.contains("-solaris") {
-                    argv.extend(["-lsocket".into(), "-lnsl".into(), "-lpthread".into(), "-lm".into()]);
-                }
-                argv.extend(c.link_flags.iter().cloned());
-                let (code, log, l_usage) = capture_measured(&argv, &directory, None)?;
-                merge_usage(&mut self.link_usage, &l_usage);
-                self.pgo_mismatch_warnings += count_pgo_mismatch_warnings(&log);
-                if code != 0 {
-                    return Err(format!("the link failed:\n{}", tail(&log, 3000)));
+                let rel_objs: Vec<Json> = link_objs
+                    .iter()
+                    .map(|p| {
+                        let rel = p.strip_prefix(&c.out).unwrap_or(p);
+                        s(path_str(rel))
+                    })
+                    .collect();
+                write_json_atomic(
+                    &link_objects_path,
+                    &json::obj([
+                        ("schema", n(1)),
+                        ("target", s(&c.base.target)),
+                        ("base_object", s(path_str(&c.base.object))),
+                        ("objects", Json::Array(rel_objs)),
+                    ]),
+                )?;
+                if !c.skip_link {
+                    let mut argv = vec![
+                        c.clang.clone(),
+                        format!("-O{}", c.opt),
+                        "-Wno-override-module".into(),
+                    ];
+                    let tgt = c.target_triple.as_deref().unwrap_or(&c.base.target);
+                    if tgt.contains("-apple-") || tgt.contains("-darwin") {
+                        argv.push("-Wl,-dead_strip".into());
+                    } else if tgt.contains("-linux-") {
+                        argv.push("-Wl,--gc-sections".into());
+                    }
+                    argv.extend(c.clang_flags.iter().cloned());
+                    for obj in &link_objs {
+                        argv.push(path_str(obj));
+                    }
+                    argv.extend([
+                        path_str(&c.base.object),
+                        path_str(&c.base.runtime),
+                        "-o".into(),
+                        path_str(output),
+                    ]);
+                    if tgt.contains("-linux-") {
+                        argv.extend(["-ldl".into(), "-lpthread".into(), "-lm".into()]);
+                    } else if tgt.contains("-freebsd")
+                        || tgt.contains("-openbsd")
+                        || tgt.contains("-netbsd")
+                        || tgt.contains("-dragonfly")
+                    {
+                        argv.extend(["-lpthread".into(), "-lm".into()]);
+                    } else if tgt.contains("-illumos") || tgt.contains("-solaris") {
+                        argv.extend(["-lsocket".into(), "-lnsl".into(), "-lpthread".into(), "-lm".into()]);
+                    }
+                    argv.extend(c.link_flags.iter().cloned());
+                    let (code, log, l_usage) = capture_measured(&argv, &directory, None)?;
+                    merge_usage(&mut self.link_usage, &l_usage);
+                    self.pgo_mismatch_warnings += count_pgo_mismatch_warnings(&log);
+                    if code != 0 {
+                        return Err(format!("the link failed:\n{}", tail(&log, 3000)));
+                    }
                 }
             }
             if cacheable {
                 io(fs::write(&link_stamp, &link_key))?;
             }
             println!(
-                "entry: compiled{} in {:.1} s",
+                "entry: {}{} in {:.1} s",
+                if entry.is_some() { "reused from ladder" } else { "built" },
                 if c.skip_link { " (link skipped)" } else { " and linked" },
                 started.elapsed().as_secs_f64()
             );
-            return Ok((main_ll_sha, main_row));
+            return Ok(main_ll_sha);
         }
         Err("entry root requests did not settle".into())
     }
@@ -1840,14 +2930,15 @@ pub fn load_roots_files(files: &[PathBuf]) -> Result<BTreeMap<String, Vec<Json>>
         if file.is_file() {
             let doc = read_json_strict(file)?;
             for (name, units) in map(field(&doc, "modules")?)? {
-                for unit in list(units)? {
-                    let entry = roots.entry(name.clone()).or_default();
-                    if !entry.contains(unit) {
-                        entry.push(unit.clone());
-                    }
+                let units = list(units)?;
+                if !units.is_empty() {
+                    roots.entry(name.clone()).or_default().extend_from_slice(units);
                 }
             }
         }
+    }
+    for units in roots.values_mut() {
+        roots_merge::normalize_module_units(units);
     }
     Ok(roots)
 }
@@ -1869,7 +2960,15 @@ pub fn run_pass(
     sweep_orphaned_module_dirs(pass_out, graph);
 
     let compiler_id = io(sha256::file_hash(compiler))?;
-    let flags_key = flags_cache_key(&opts.clang_flags)?;
+    let (driver, extra) = shard_ir::ir_driver(&opts.clang, None, &opts.clang_flags);
+    let mut object_command = vec![driver];
+    object_command.extend(object_flags(opts.opt, &extra));
+    let mut normalized = normalized_flags(&extra)?;
+    if let Some(imports) = &base.scalar_imports {
+        imports.configure(&mut object_command, normalized.as_mut());
+    }
+    let flags_key = normalized.as_deref().map(flags_digest);
+    let object_key_flags = normalized.as_deref().map(|flags| object_flags(opts.opt, flags));
     let backend_key = compute_backend_key(opts.opt, &cache.toolchain, flags_key.as_deref());
     let shared_module_cache = shared_cache.map(|c| c.join("module-cache"));
     let shared_roots_path = shared_cache.map(|c| c.join("module-roots.json"));
@@ -1886,6 +2985,14 @@ pub fn run_pass(
     // Drop roots for modules no longer in the graph.
     roots.retain(|name, _| graph.sources.contains_key(name));
 
+    // The build pool already parallelizes modules. Use the same budget for
+    // resident workers, one-shot frontends and the entry point. Even a small
+    // entry can capture the entire interface graph in a parallel closure.
+    let mut frontend_env = environment.clone();
+    if std::env::var_os("CINCH_THREADS").is_none() {
+        frontend_env.entry("CINCH_THREADS".into()).or_insert_with(|| "1".into());
+    }
+
     let config = Arc::new(Config {
         out: pass_out.to_path_buf(),
         compiler: compiler.to_path_buf(),
@@ -1893,15 +3000,19 @@ pub fn run_pass(
         clang: opts.clang.clone(),
         clang_toolchain: cache.toolchain.clone(),
         clang_flags: opts.clang_flags.clone(),
+        object_command,
+        batch_command: Default::default(),
+        object_key_flags,
         flags_key,
         backend_key,
         opt: opts.opt,
         keep: opts.keep,
         publish_interfaces: opts.publish_interfaces,
-        env: environment.clone(),
+        env: frontend_env,
         base: base.clone(),
         graph: graph.clone(),
         shared_module_cache,
+        prebuilt: opts.prebuilt_stage.as_deref().map(StageModules::load).transpose()?,
         compare_modules: opts.compare_modules.clone(),
         compare_main_ir: opts.compare_main_ir.clone(),
         target_triple: opts.target_triple.clone(),
@@ -1909,8 +3020,10 @@ pub fn run_pass(
         link_flags: opts.link_flags.clone(),
     });
     let (tx, rx) = mpsc::channel();
+    let serve_pool = ServeObjectPool::new(config.clone())?;
     let mut builder = Builder {
         config,
+        serve_pool,
         pinned_roots,
         roots,
         pruned_modules: BTreeSet::new(),
@@ -1932,25 +3045,34 @@ pub fn run_pass(
         link_usage: sys::ProcUsage::default(),
         cache,
     };
-    builder.run()?;
     let executable = opts
         .output_bin
         .clone()
         .unwrap_or_else(|| pass_out.join("cinch"));
-    let (main_ll_sha256, main_row) = builder.link(&executable)?;
-    if opts.publish_interfaces {
-        let mut all_rows: Vec<Row> = builder
-            .built
-            .values()
-            .map(|b| b.row.clone())
-            .collect();
-        if let Some(row) = main_row {
-            all_rows.push(row);
+    let main_ll_sha256 = thread::scope(|scope| -> Result<_, String> {
+        let mut package = None;
+        let result = builder.run().and_then(|()| {
+            builder.link(&executable, |modules, main| {
+                package = Some(scope.spawn(move || {
+                    let mut rows: Vec<_> = modules.iter().map(|m| &m.row)
+                        .chain(std::iter::once(&main))
+                        .map(|(name, digest, doc)| (name.as_str(), digest.as_str(), doc))
+                        .collect();
+                    rows.sort_by_key(|row| row.0);
+                    pack_interfaces::pack_refs(&rows, None)
+                }));
+            })
+        });
+        let serve_usage = builder.serve_pool.shutdown();
+        merge_usage(&mut builder.frontend_usage, &serve_usage);
+        let digest = result?;
+        // Never publish the package for a failed link.
+        if let Some(job) = package {
+            let packed = job.join().map_err(|_| "interface packer panicked")??;
+            pack_interfaces::publish(&pass_out.join("compiler.ll.cpk"), &packed)?;
         }
-        all_rows.sort_by(|a, b| a.0.cmp(&b.0));
-        let packed = pack_interfaces::pack(&all_rows, None)?;
-        pack_interfaces::publish(&pass_out.join("compiler.ll.cpk"), &packed)?;
-    }
+        Ok(digest)
+    })?;
     let executable_sha256 = if opts.skip_link {
         String::new()
     } else {
@@ -2001,7 +3123,11 @@ pub fn diff_passes(a: &PassSummary, b: &PassSummary) -> Vec<String> {
     if a.main_ll_sha256 != b.main_ll_sha256 {
         diffs.push("Main (main.ll differs)".into());
     }
-    if a.executable_sha256 != b.executable_sha256 && diffs.is_empty() {
+    if !a.executable_sha256.is_empty()
+        && !b.executable_sha256.is_empty()
+        && a.executable_sha256 != b.executable_sha256
+        && diffs.is_empty()
+    {
         diffs.push("cinch (linked executable differs)".into());
     }
     diffs
@@ -2069,15 +3195,54 @@ mod tests {
     }
 
     #[test]
+    fn prepared_object_keys_preserve_flag_order_and_refresh_between_passes() {
+        let tmp = sys::TempDir::new("cinch-object-flags-").unwrap();
+        let profile = tmp.path().join("p.profdata");
+        fs::write(&profile, b"first").unwrap();
+        let flags = vec![
+            "-g".into(),
+            format!("-fprofile-instr-use={}", profile.display()),
+            "-g0".into(),
+        ];
+        let cache = ObjectCache {
+            directory: tmp.path().to_owned(),
+            toolchain: "clang".into(),
+            hits: 0,
+            misses: 0,
+        };
+        let prepared = normalized_flags(&flags).unwrap().unwrap();
+        let ir = sha256::digest(b"unit");
+        let key = |extra: &[String]| cache.key_for_digest(&ir, &object_flags(2, extra));
+
+        // Original on-disk format: toolchain, IR digest, then each clang flag.
+        let mut parts = vec![cache.toolchain.clone(), ir.clone()];
+        parts.extend(object_flags(2, &[]));
+        parts.push("-g".into());
+        parts.push(format!("-fprofile-use-sha256={}", sha256::digest(b"first")));
+        parts.push("-g0".into());
+        let expected = sha256::digest(parts.join("\0").as_bytes());
+        fs::remove_file(&profile).unwrap();
+        assert_eq!(key(&prepared), tmp.path().join(format!("{expected}.o")));
+        assert!(normalized_flags(&flags).unwrap().is_none());
+
+        fs::write(&profile, b"second").unwrap();
+        assert_ne!(key(&prepared), key(&normalized_flags(&flags).unwrap().unwrap()));
+    }
+
+    #[test]
     fn frontend_key_is_independent_of_opt_clang_and_pgo_flags() {
         let graph = module_graph(BTreeMap::from([
-            ("A.cinch".into(), b"module A where\n".to_vec()),
-            ("B.cinch".into(), b"module B where\n  import A\n".to_vec()),
+            ("A.cinch".into(), b"\n".to_vec()),
+            ("B.cinch".into(), b"import A\n".to_vec()),
         ]))
         .unwrap();
         let base = Base {
+            scalar_imports: None,
             runtime: PathBuf::new(),
             object: PathBuf::new(),
+            object_sha: String::new(),
+            interface_package: PathBuf::new(),
+            interface_package_sha: String::new(),
             target: "target".into(),
             manifest: json::obj([]),
             rows: BTreeMap::new(),
@@ -2093,6 +3258,9 @@ mod tests {
             clang: "clang".into(),
             clang_toolchain: "clang-19".into(),
             clang_flags: Vec::new(),
+            object_command: vec!["clang".into()],
+            batch_command: Default::default(),
+            object_key_flags: Some(object_flags(1, &[])),
             flags_key: Some(String::new()),
             backend_key: compute_backend_key(1, "clang-19", Some("")),
             opt: 1,
@@ -2102,6 +3270,7 @@ mod tests {
             base: base.clone(),
             graph: graph.clone(),
             shared_module_cache: None,
+            prebuilt: None,
             compare_modules: None,
             compare_main_ir: None,
             target_triple: None,
@@ -2128,6 +3297,7 @@ mod tests {
                 cache_entries: Vec::new(),
                 reused: false,
                 shared_hit: false,
+                external_dir: None,
                 seconds: 0.0,
                 usage: sys::ProcUsage::default(),
             }),
@@ -2180,6 +3350,7 @@ mod tests {
             cache_entries: vec!["entry0.o".into()],
             reused: false,
             shared_hit: false,
+            external_dir: None,
             seconds: 0.1,
             usage: sys::ProcUsage::default(),
         };
@@ -2222,8 +3393,8 @@ mod tests {
         fs::create_dir_all(mods.join("Main")).unwrap();
         fs::create_dir_all(mods.join("DeletedMod")).unwrap();
         let graph = module_graph(BTreeMap::from([
-            ("Keep.cinch".into(), b"module Keep where\n".to_vec()),
-            ("Main.cinch".into(), b"module Main where\n  import Keep\n".to_vec()),
+            ("Keep.cinch".into(), b"\n".to_vec()),
+            ("Main.cinch".into(), b"import Keep\n".to_vec()),
         ]))
         .unwrap();
         let removed = sweep_orphaned_module_dirs(tmp.path(), &graph);
@@ -2236,13 +3407,17 @@ mod tests {
     #[test]
     fn dependency_source_bodies_do_not_invalidate_contract_keys() {
         let graph = module_graph(BTreeMap::from([
-            ("A.cinch".into(), b"module A where\n".to_vec()),
-            ("B.cinch".into(), b"module B where\n  import A\n".to_vec()),
+            ("A.cinch".into(), b"\n".to_vec()),
+            ("B.cinch".into(), b"import A\n".to_vec()),
         ]))
         .unwrap();
         let base = Base {
+            scalar_imports: None,
             runtime: PathBuf::new(),
             object: PathBuf::new(),
+            object_sha: String::new(),
+            interface_package: PathBuf::new(),
+            interface_package_sha: String::new(),
             target: "target".into(),
             manifest: json::obj([]),
             rows: BTreeMap::new(),
@@ -2258,6 +3433,9 @@ mod tests {
             clang: "clang".into(),
             clang_toolchain: "clang-20".into(),
             clang_flags: Vec::new(),
+            object_command: vec!["clang".into()],
+            batch_command: Default::default(),
+            object_key_flags: Some(object_flags(1, &[])),
             flags_key: Some(String::new()),
             backend_key: Some("bk".into()),
             opt: 1,
@@ -2267,6 +3445,7 @@ mod tests {
             base,
             graph,
             shared_module_cache: None,
+            prebuilt: None,
             compare_modules: None,
             compare_main_ir: None,
             target_triple: None,
@@ -2291,6 +3470,7 @@ mod tests {
                 cache_entries: Vec::new(),
                 reused: false,
                 shared_hit: false,
+                external_dir: None,
                 seconds: 0.0,
                 usage: sys::ProcUsage::default(),
             }),
@@ -2326,8 +3506,8 @@ mod tests {
             executable_sha256: "exe1".into(),
             main_ll_sha256: "main1".into(),
             module_digests: BTreeMap::from([
-                ("Cinch.A".into(), ("irA".into(), "cpkA".into())),
-                ("Cinch.B".into(), ("irB".into(), "cpkB".into())),
+                ("alpha".into(), ("irA".into(), "cpkA".into())),
+                ("beta".into(), ("irB".into(), "cpkB".into())),
             ]),
             compiled: 2,
             reused: 0,
@@ -2346,10 +3526,47 @@ mod tests {
         diverged.executable_sha256 = "exe2".into();
         diverged
             .module_digests
-            .insert("Cinch.B".into(), ("irB-changed".into(), "cpkB".into()));
+            .insert("beta".into(), ("irB-changed".into(), "cpkB".into()));
         assert_eq!(
             diff_passes(&base, &diverged),
-            vec!["Cinch.B (unit.ll differs)".to_string()]
+            vec!["beta (unit.ll differs)".to_string()]
+        );
+    }
+
+    #[test]
+    fn layered_delta_matches_merged_provider_with_class_replacements() {
+        let family = |class: &str, method: &str| {
+            json::obj([("class", s(class)), ("method", s(method))])
+        };
+        let manifest = |families: Vec<Json>| json::obj([
+            ("method_families", array(families)),
+            ("interfaces", array([])),
+            ("units", array([])),
+            ("constructors", json::obj([])),
+            ("dictionaries", json::obj([])),
+        ]);
+        let base = manifest(vec![family("A", "base"), family("B", "keep")]);
+        let mut rows = BTreeMap::new();
+        let mut layer = |name: &str, methods: &[&str]| {
+            rows.insert(name.to_string(), (name.to_string(), name.to_string(), json::obj([])));
+            let mut delta = manifest(methods.iter().map(|m| family("A", m)).collect());
+            set(&mut delta, "module", s(name));
+            set(&mut delta, "iface_hash", s(name));
+            delta
+        };
+        let layers = [layer("First", &["old"]), layer("Last", &["x", "y"]), layer("Empty", &[])];
+        let facts = manifest(vec![
+            family("A", "base"), family("A", "old"), family("A", "x"),
+            family("A", "y"), family("B", "keep"), family("C", "new"),
+        ]);
+        let produced = json::obj([("facts", facts), ("units", array([]))]);
+        let merged = merge_manifest(&base, &layers, &rows, "stub").unwrap();
+        let refs: Vec<_> = layers.iter().collect();
+        let direct = delta_of_from_layers("Test", "id", &produced, &base, &refs).unwrap();
+        assert_eq!(direct, delta_of("Test", "id", &produced, &merged).unwrap());
+        assert_eq!(
+            direct.get("method_families"),
+            Some(&array([family("A", "base"), family("A", "old"), family("C", "new")]))
         );
     }
 
@@ -2364,5 +3581,181 @@ mod tests {
         let (main, back) = read_modules_manifest(&path).unwrap();
         assert_eq!(main, "main-sha");
         assert_eq!(back, digests);
+    }
+
+    #[test]
+    fn resumed_roots_match_fresh_discovery_order() {
+        let tmp = sys::TempDir::new("cinch-resumed-roots-").unwrap();
+        let pinned = tmp.path().join("pinned.json");
+        let discovered = tmp.path().join("discovered.json");
+        let unit = |name: &str, classes: &str| json::obj([("symbol", s(name)), ("classes", s(classes))]);
+        let save = |path: &Path, units| {
+            let modules = json::obj([("M", Json::Array(units))]);
+            write_json_atomic(path, &json::obj([("modules", modules)])).unwrap();
+        };
+        let first = unit("M.a", "RO");
+        let second = unit("M.a", "RR");
+        let last = unit("M.z", "R");
+        save(&pinned, vec![last.clone(), second.clone()]);
+        save(&discovered, vec![first.clone(), second.clone(), last.clone()]);
+        let resumed = load_roots_files(&[pinned.clone(), discovered.clone()]).unwrap();
+        assert_eq!(resumed, load_roots_files(&[discovered, pinned]).unwrap());
+        assert_eq!(resumed["M"], vec![first, second, last]);
+    }
+
+    #[test]
+    fn pending_roots_collect_siblings_before_restarting_the_walk() {
+        let pending = vec![("Producer".to_owned(), Json::Null)];
+        let client = vec!["Other".to_owned(), "Producer".to_owned()];
+        let downstream = vec!["Client".to_owned()];
+        assert!(dispatch_before_restart(&client, &pending));
+        assert!(!dispatch_before_restart(&downstream, &pending));
+        assert!(!dispatch_before_restart(&[], &pending));
+        assert!(dispatch_before_restart(&downstream, &[]));
+        assert!(dispatch_before_restart(&[], &[]));
+    }
+
+    #[test]
+    fn critical_path_weights_ranks_longest_downstream_chain_first() {
+        // Diamond DAG:
+        //   Root (10B) -> Heavy (200B) -> Leaf (50B)
+        //   Root (10B) -> Light (20B)  -> Leaf (50B)
+        //   Alone (90B)
+        let pad = |header: &str, total: usize| {
+            let mut s = header.to_string();
+            while s.len() < total {
+                s.push(' ');
+            }
+            s.into_bytes()
+        };
+        let sources = BTreeMap::from([
+            ("Root.cinch".into(), pad("-- Root\n", 40)),
+            (
+                "Heavy.cinch".into(),
+                pad("import Root\n", 200),
+            ),
+            (
+                "Light.cinch".into(),
+                pad("import Root\n", 50),
+            ),
+            (
+                "Leaf.cinch".into(),
+                pad("import Heavy\nimport Light\n", 60),
+            ),
+            ("Alone.cinch".into(), pad("-- Alone\n", 90)),
+        ]);
+        let graph = module_graph(sources).unwrap();
+        let weights = critical_path_weights(&graph);
+        assert_eq!(weights["Leaf"], 60);
+        assert_eq!(weights["Heavy"], 260);
+        assert_eq!(weights["Light"], 110);
+        assert_eq!(weights["Root"], 300);
+        assert_eq!(weights["Alone"], 90);
+        assert!(weights["Root"] > weights["Heavy"]);
+        assert!(weights["Heavy"] > weights["Light"]);
+        assert!(weights["Light"] > weights["Alone"]);
+
+        let mut schedule = ModuleSchedule::new(&graph);
+        let next = |s: &mut ModuleSchedule| s.ready.pop_first().map(|i| s.modules[i].0.clone());
+        assert_eq!(next(&mut schedule).as_deref(), Some("Root"));
+        schedule.published("Root");
+        assert_eq!(next(&mut schedule).as_deref(), Some("Heavy"));
+        assert_eq!(next(&mut schedule).as_deref(), Some("Light"));
+        schedule.published("Light");
+        assert_eq!(next(&mut schedule).as_deref(), Some("Alone"));
+        assert_eq!(next(&mut schedule), None);
+        schedule.published("Heavy");
+        assert_eq!(next(&mut schedule).as_deref(), Some("Leaf"));
+    }
+
+    #[test]
+    fn frontend_handoff_lets_new_dependencies_overtake_queued_objects() {
+        let pool = Pool::new(1);
+        let (tx, rx) = mpsc::channel();
+        let (order, results) = mpsc::channel();
+        pool.submit_frontend(1, "dependency".into(), tx, |_| Err("refused".into()));
+        let object = order.clone();
+        pool.submit_priority(PRIORITY_OBJECT, 100, move || object.send("object").unwrap());
+        let Event::Front(_, Err(_), release) = rx.recv().unwrap() else {
+            panic!("expected frontend error");
+        };
+        // The coordinator still has a ready sibling to dispatch on retry.
+        pool.submit_priority(PRIORITY_FRONTEND, 1, move || order.send("frontend").unwrap());
+        drop(release);
+        drop(pool);
+        assert_eq!(results.into_iter().collect::<Vec<_>>(), ["frontend", "object"]);
+    }
+
+    #[test]
+    fn prefer_cached_layer_versions_without_waiting_for_a_busy_worker() {
+        let idle = [
+            BTreeSet::from(["old".to_owned(), "common".to_owned()]),
+            BTreeSet::from(["new".to_owned(), "common".to_owned()]),
+            BTreeSet::new(),
+        ];
+        assert_eq!(warmest_worker(idle.iter(), &["old", "common"]), Some(0));
+        assert_eq!(warmest_worker(idle.iter(), &["new", "common"]), Some(1));
+        assert_eq!(warmest_worker(idle.iter(), &["common"]), Some(1));
+        assert_eq!(warmest_worker(idle.iter(), &[]), Some(2));
+        assert_eq!(warmest_worker(idle[..0].iter(), &["common"]), None);
+    }
+
+    #[test]
+    fn cold_misses_do_not_reserve_workers_that_are_still_starting() {
+        use MissAction::*;
+        assert_eq!(dispatch_miss(0, Some(0), 4, false), Start);
+        assert_eq!(dispatch_miss(0, Some(0), 4, true), Wait);
+        assert_eq!(dispatch_miss(1, Some(1), 4, false), Start);
+        assert_eq!(dispatch_miss(0, Some(1), 4, true), Compile);
+        assert_eq!(dispatch_miss(1, Some(1), 1, false), Wait);
+        assert_eq!(dispatch_miss(1, None, 4, false), Compile);
+    }
+
+    #[test]
+    fn priority_pool_runs_frontend_and_heavy_jobs_before_objects() {
+        let pool = Pool::new(1);
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        // Block the single worker so all subsequent submissions queue up together.
+        {
+            let gate = gate.clone();
+            pool.submit_priority(PRIORITY_FRONTEND, u64::MAX, move || {
+                let (lock, cv) = &*gate;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cv.wait(open).unwrap();
+                }
+            });
+        }
+        // Give the worker a moment to pick up the blocker job.
+        while {
+            let (lock, _) = &*pool.state;
+            !lock.lock().unwrap().heap.is_empty()
+        } {
+            thread::yield_now();
+        }
+
+        let submit = |tier: u8, weight: u64, label: &'static str| {
+            let order = order.clone();
+            pool.submit_priority(tier, weight, move || {
+                order.lock().unwrap().push(label);
+            });
+        };
+        submit(PRIORITY_OBJECT, 100, "obj-small");
+        submit(PRIORITY_OBJECT, 5000, "obj-large");
+        submit(PRIORITY_FRONTEND, 200, "front-light");
+        submit(PRIORITY_FRONTEND, 9000, "front-heavy");
+
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        drop(pool);
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["front-heavy", "front-light", "obj-large", "obj-small"]
+        );
     }
 }

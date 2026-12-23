@@ -1,0 +1,190 @@
+-- | cinch/report/sarif: SARIF 2.1.0 diagnostic output for relational
+-- metaprogramming lints, errors, code flows, and verified quickfixes.
+
+import algebra/semigroup ((<>))
+import cinch/document (JArr, JArrEnd, JBool, JNum, JObj, JObjEnd, JStr, Json, ordered-json-bytes)
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
+import data/list (List, foldl, map, reverse)
+import data/nat (to-int)
+import data/option (None, Option, Some)
+import data/string (from-bytes)
+import text/scan (join, string-split-on)
+
+export SarifFlowStep (..), SarifFix (..), SarifDiagnostic (..)
+export render-sarif-report
+
+data SarifFlowStep = {
+  flow-line: Nat,
+  flow-col: Nat,
+  flow-message: String,
+}
+
+data SarifFix = {
+  fix-module: Option String,
+  fix-line: Nat,
+  fix-col: Nat,
+  fix-replacement: String,
+  fix-description: String,
+  fix-verified: Option Bool,
+}
+
+data SarifDiagnostic = {
+  sarif-severity: String,
+  sarif-code: String,
+  sarif-module: String,
+  sarif-line: Nat,
+  sarif-col: Nat,
+  sarif-message: String,
+  sarif-code-flow: List SarifFlowStep,
+  sarif-fix: Option SarifFix,
+}
+
+clamp-pos: Nat -> Nat
+clamp-pos n = if n == 0 then 1 else n
+
+sarif-level: String -> String
+sarif-level sev = case sev of
+  "Error" -> "error"
+  "error" -> "error"
+  "Warning" -> "warning"
+  "warning" -> "warning"
+  _ -> "note"
+
+module-uri: String -> HashMap String String -> String
+module-uri mod-name files = case hash-map/lookup mod-name files of
+  Some path -> path
+  None -> join "/" (string-split-on "." mod-name) <> ".cinch"
+
+jobj-from-list: List (String, Json) -> Json
+jobj-from-list pairs = case pairs of
+  [] -> JObjEnd
+  (k, v) : rest -> JObj k v (jobj-from-list rest)
+
+jarr-from-list: List Json -> Json
+jarr-from-list items = case items of
+  [] -> JArrEnd
+  x : rest -> JArr x (jarr-from-list rest)
+
+region-json: Nat -> Nat -> Json
+region-json line col =
+  jobj-from-list
+    [("startLine", JNum (to-int (clamp-pos line)))
+    , ("startColumn", JNum (to-int (clamp-pos col)))
+    ]
+
+location-json: String -> Nat -> Nat -> Json
+location-json uri line col =
+  jobj-from-list
+    [("physicalLocation", jobj-from-list
+        [("artifactLocation", jobj-from-list [("uri", JStr uri)])
+        , ("region", region-json line col)
+        ])
+    ]
+
+build-rule-json: SarifDiagnostic -> Json
+build-rule-json d =
+  jobj-from-list
+    [("id", JStr d.sarif-code)
+    , ("name", JStr d.sarif-code)
+    , ("shortDescription", jobj-from-list [("text", JStr d.sarif-message)])
+    , ("defaultConfiguration", jobj-from-list [("level", JStr (sarif-level d.sarif-severity))])
+    ]
+
+collect-unique-rules: List SarifDiagnostic -> List String -> List Json -> List Json
+collect-unique-rules diags seen acc = case diags of
+  [] -> reverse acc
+  d : rest ->
+    if has-str d.sarif-code seen then collect-unique-rules rest seen acc
+    else collect-unique-rules rest (d.sarif-code : seen) (build-rule-json d : acc)
+
+has-str: String -> List String -> Bool
+has-str target xs = case xs of
+  [] -> False
+  x : rest -> x == target || has-str target rest
+
+build-flow-loc: String -> SarifFlowStep -> Json
+build-flow-loc uri step =
+  jobj-from-list
+    [("location", jobj-from-list
+        [("physicalLocation", jobj-from-list
+            [("artifactLocation", jobj-from-list [("uri", JStr uri)])
+            , ("region", region-json step.flow-line step.flow-col)
+            ])
+        , ("message", jobj-from-list [("text", JStr step.flow-message)])
+        ])
+    ]
+
+build-fix-json: String -> HashMap String String -> SarifFix -> Option Json
+build-fix-json default-uri files fix = case fix.fix-verified of
+  Some False -> None
+  _ ->
+    let edit-uri = case fix.fix-module of
+          Some m -> module-uri m files
+          None -> default-uri
+    in Some $ jobj-from-list
+      [("description", jobj-from-list [("text", JStr fix.fix-description)])
+      , ("artifactChanges", jarr-from-list
+          [jobj-from-list
+              [("artifactLocation", jobj-from-list [("uri", JStr edit-uri)])
+              , ("replacements", jarr-from-list
+                  [jobj-from-list
+                      [("deletedRegion", region-json fix.fix-line fix.fix-col)
+                      , ("insertedContent", jobj-from-list [("text", JStr fix.fix-replacement)])
+                      ]
+                  ])
+              ]
+          ])
+      ]
+
+build-result-json: HashMap String String -> SarifDiagnostic -> Json
+build-result-json files d =
+  let uri = module-uri d.sarif-module files
+      base =
+        [("ruleId", JStr d.sarif-code)
+        , ("level", JStr (sarif-level d.sarif-severity))
+        , ("message", jobj-from-list [("text", JStr d.sarif-message)])
+        , ("locations", jarr-from-list [location-json uri d.sarif-line d.sarif-col])
+        ]
+      with-flows = case d.sarif-code-flow of
+        [] -> base
+        steps -> base <>
+          [("codeFlows", jarr-from-list
+              [jobj-from-list
+                  [("threadFlows", jarr-from-list
+                      [jobj-from-list
+                          [("locations", jarr-from-list (map (build-flow-loc uri) steps))]
+                      ])
+                  ]
+              ])
+          ]
+      with-fixes = case d.sarif-fix of
+        None -> with-flows
+        Some fix -> case build-fix-json uri files fix of
+          None -> with-flows
+          Some fx -> with-flows <> [("fixes", jarr-from-list [fx])]
+  in jobj-from-list with-fixes
+
+-- | Render diagnostics as a SARIF 2.1.0 JSON document.
+render-sarif-report: List SarifDiagnostic -> HashMap String String -> String
+render-sarif-report diags files =
+  let rules = collect-unique-rules diags [] []
+      results = map (build-result-json files) diags
+      doc = jobj-from-list
+        [("$schema", JStr "https://raw.githubusercontent.com/oasis-tcs/sarif-spec/master/Schemata/sarif-schema-2.1.0.json")
+        , ("version", JStr "2.1.0")
+        , ("runs", jarr-from-list
+            [jobj-from-list
+                [("tool", jobj-from-list
+                    [("driver", jobj-from-list
+                        [("name", JStr "cinch")
+                        , ("rules", jarr-from-list rules)
+                        ])
+                    ])
+                , ("results", jarr-from-list results)
+                ]
+            ])
+        ]
+  in case from-bytes (ordered-json-bytes doc) of
+    Some s -> s
+    None -> "{}"

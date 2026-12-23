@@ -221,7 +221,7 @@ pub fn run_tests(here: &Path) -> Result<usize, String> {
     let config = scratch.0.join("config.json");
     let editor = Json::Str(here.join("editor").to_string_lossy().into_owned()).to_canonical();
     fs::write(&config,format!(r##"{{"parser-directories":[{editor}],"theme":{{"tag":"#ff5555","keyword":"#5555ff","string":"#55ff55","variable":"#ffffff","function":"#ffff55","operator":"#55ffff"}}}}"##)).map_err(|e|e.to_string())?;
-    let source = here.join("examples/Html.cinch");
+    let source = here.join("examples/html.cinch");
     let o = scratch.run(
         here,
         &[

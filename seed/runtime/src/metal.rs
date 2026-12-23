@@ -210,13 +210,6 @@ mod objc {
     }
 
     #[inline]
-    pub unsafe fn msg2_usize_void(obj: *mut c_void, s: *mut c_void, a1: usize, a2: usize) {
-        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, usize) =
-            unsafe { std::mem::transmute(api().unwrap().msg_send) };
-        unsafe { f(obj, s, a1, a2) }
-    }
-
-    #[inline]
     pub unsafe fn msg2_ptr_err(
         obj: *mut c_void,
         s: *mut c_void,
@@ -318,12 +311,6 @@ mod objc {
         }
         let desc = unsafe { msg0(err, sel(b"localizedDescription\0")) };
         unsafe { nsstring_to_rust(desc) }
-    }
-
-    pub unsafe fn retain(obj: *mut c_void) {
-        if !obj.is_null() {
-            unsafe { msg0(obj, sel(b"retain\0")) };
-        }
     }
 
     pub unsafe fn release(obj: *mut c_void) {
@@ -766,47 +753,48 @@ kernel void stencil2d_u8_tiled(
     dst[fbase + gid.y * p.width + gid.x] = uchar(clamp(q, 0, 255));
 }
 
-kernel void stencil2d_f32_tiled(
+// Every thread reads its nine taps straight from `src`. Interior texels take
+// the branch-free path; only the one-texel border resolves the edge policy.
+inline float stencil_tap_f32(device const float* src, uint fbase, int y, int x, int h, int w, uint policy) {
+    int ry = resolve_coord(y, h, policy);
+    int rx = resolve_coord(x, w, policy);
+    return (ry < 0 || rx < 0) ? 0.0f : src[fbase + uint(ry * w + rx)];
+}
+
+kernel void stencil2d_f32_direct(
     device const float* src [[buffer(0)]],
     device float* dst [[buffer(1)]],
     constant StencilF32Params& p [[buffer(2)]],
-    uint3 gid [[thread_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]],
-    uint3 tgid [[threadgroup_position_in_grid]]
+    uint3 gid [[thread_position_in_grid]]
 ) {
-    uint frame = gid.z;
-    if (frame >= p.frames) return;
+    if (gid.x >= p.width || gid.y >= p.height || gid.z >= p.frames) return;
     int h = int(p.height);
     int w = int(p.width);
-    uint fbase = frame * p.height * p.width;
-
-    threadgroup float tile[18][18];
-    int tile_x0 = int(tgid.x) * 16 - 1;
-    int tile_y0 = int(tgid.y) * 16 - 1;
-
-    uint flat_tid = lid.y * 16 + lid.x;
-    for (uint k = flat_tid; k < 18 * 18; k += 256) {
-        int ty = int(k / 18);
-        int tx = int(k % 18);
-        int ry = resolve_coord(tile_y0 + ty, h, p.edge_policy);
-        int rx = resolve_coord(tile_x0 + tx, w, p.edge_policy);
-        tile[ty][tx] = (ry < 0 || rx < 0) ? 0.0f : src[fbase + uint(ry * w + rx)];
+    int y = int(gid.y);
+    int x = int(gid.x);
+    uint fbase = gid.z * p.height * p.width;
+    uint c = fbase + gid.y * p.width + gid.x;
+    float acc;
+    if (x >= 1 && y >= 1 && x + 1 < w && y + 1 < h) {
+        device const float* r0 = src + (c - p.width);
+        device const float* r1 = src + c;
+        device const float* r2 = src + (c + p.width);
+        acc = p.w0 * r0[-1] + p.w1 * r0[0] + p.w2 * r0[1]
+            + p.w3 * r1[-1] + p.w4 * r1[0] + p.w5 * r1[1]
+            + p.w6 * r2[-1] + p.w7 * r2[0] + p.w8 * r2[1];
+    } else {
+        uint e = p.edge_policy;
+        acc = p.w0 * stencil_tap_f32(src, fbase, y - 1, x - 1, h, w, e)
+            + p.w1 * stencil_tap_f32(src, fbase, y - 1, x, h, w, e)
+            + p.w2 * stencil_tap_f32(src, fbase, y - 1, x + 1, h, w, e)
+            + p.w3 * stencil_tap_f32(src, fbase, y, x - 1, h, w, e)
+            + p.w4 * stencil_tap_f32(src, fbase, y, x, h, w, e)
+            + p.w5 * stencil_tap_f32(src, fbase, y, x + 1, h, w, e)
+            + p.w6 * stencil_tap_f32(src, fbase, y + 1, x - 1, h, w, e)
+            + p.w7 * stencil_tap_f32(src, fbase, y + 1, x, h, w, e)
+            + p.w8 * stencil_tap_f32(src, fbase, y + 1, x + 1, h, w, e);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (gid.x >= p.width || gid.y >= p.height) return;
-    uint ly = lid.y + 1;
-    uint lx = lid.x + 1;
-    float acc = p.w0 * tile[ly - 1][lx - 1]
-              + p.w1 * tile[ly - 1][lx]
-              + p.w2 * tile[ly - 1][lx + 1]
-              + p.w3 * tile[ly][lx - 1]
-              + p.w4 * tile[ly][lx]
-              + p.w5 * tile[ly][lx + 1]
-              + p.w6 * tile[ly + 1][lx - 1]
-              + p.w7 * tile[ly + 1][lx]
-              + p.w8 * tile[ly + 1][lx + 1];
-    dst[fbase + gid.y * p.width + gid.x] = acc;
+    dst[c] = acc;
 }
 
 // ---------------------------------------------------------------------------
@@ -1150,10 +1138,14 @@ impl Drop for ResidentBuffer {
     fn drop(&mut self) {
         #[cfg(target_os = "macos")]
         if !self.mtl_buf.is_null() {
-            unsafe { objc::release(self.mtl_buf) };
+            MTL_RECYCLE.give(self.ctx_id as usize, self.bytes, self.mtl_buf);
         }
     }
 }
+
+/// Released Metal buffers awaiting reuse; see [`crate::device_recycle`].
+#[cfg(target_os = "macos")]
+static MTL_RECYCLE: crate::device_recycle::Recycler = crate::device_recycle::Recycler::new(objc::release);
 
 struct DeviceCtx {
     backend: &'static str,
@@ -1371,6 +1363,27 @@ impl DeviceCtx {
     #[cfg(target_os = "macos")]
     fn alloc_mtl_buf(&mut self, ctx_id: i64, bytes: usize) -> Result<Arc<ResidentBuffer>, String> {
         let mtl_buf = unsafe { objc::new_buffer_uninit(self.mtl_device, bytes) };
+        self.wrap_mtl_buf(ctx_id, bytes, mtl_buf)
+    }
+
+    /// A buffer whose contents are unspecified: a recycled one of the same
+    /// size when this context has released one, a fresh one otherwise. The
+    /// caller must write every byte it later reads.
+    #[cfg(target_os = "macos")]
+    fn alloc_mtl_scratch(&mut self, ctx_id: i64, bytes: usize) -> Result<Arc<ResidentBuffer>, String> {
+        let mtl_buf = MTL_RECYCLE
+            .take(ctx_id as usize, bytes)
+            .unwrap_or_else(|| unsafe { objc::new_buffer_uninit(self.mtl_device, bytes) });
+        self.wrap_mtl_buf(ctx_id, bytes, mtl_buf)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn wrap_mtl_buf(
+        &mut self,
+        ctx_id: i64,
+        bytes: usize,
+        mtl_buf: *mut c_void,
+    ) -> Result<Arc<ResidentBuffer>, String> {
         if mtl_buf.is_null() {
             return Err(format!("Metal buffer allocation exhausted ({bytes} bytes)"));
         }
@@ -1513,12 +1526,19 @@ pub extern "C" fn cinch_device_open(kind: i64) -> i64 {
     let mut st = store().lock().unwrap_or_else(|e| e.into_inner());
     let id = st.next_id;
     st.next_id += 1;
+    #[cfg(target_os = "macos")]
+    if ctx.backend == "metal" {
+        MTL_RECYCLE.open(id as usize);
+    }
     st.ctxs.insert(id, Arc::new(Mutex::new(ctx)));
     id
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cinch_device_close(ctx_id: i64) -> i64 {
+    // Closed before the buffers go, so they are released and not recycled.
+    #[cfg(target_os = "macos")]
+    MTL_RECYCLE.close(ctx_id as usize);
     let mut st = store().lock().unwrap_or_else(|e| e.into_inner());
     st.bufs.retain(|_, b| b.ctx_id != ctx_id);
     if st.ctxs.remove(&ctx_id).is_some() {
@@ -1576,7 +1596,13 @@ pub unsafe extern "C" fn cinch_device_upload_raw(
     let buf = if ctx.backend == "metal" {
         #[cfg(target_os = "macos")]
         {
-            match ctx.alloc_mtl_buf(ctx_id, bytes) {
+            // A null source leaves the buffer as allocated, so it must be zeroed.
+            let alloc = if src_ptr.is_null() {
+                ctx.alloc_mtl_buf(ctx_id, bytes)
+            } else {
+                ctx.alloc_mtl_scratch(ctx_id, bytes)
+            };
+            match alloc {
                 Ok(b) => {
                     if bytes > 0 && !src_ptr.is_null() {
                         unsafe {
@@ -1834,7 +1860,7 @@ pub unsafe extern "C" fn cinch_device_dot_f32(
                     return DEV_ERR_COMPILE_FAILED;
                 }
             };
-            let partials = match ctx.alloc_mtl_buf(ctx_id, num_blocks * 4) {
+            let partials = match ctx.alloc_mtl_scratch(ctx_id, num_blocks * 4) {
                 Ok(b) => b,
                 Err(e) => {
                     ctx.telemetry.last_error = e;
@@ -1906,7 +1932,7 @@ pub unsafe extern "C" fn cinch_device_dot_f32(
                     return DEV_ERR_COMPILE_FAILED;
                 }
             };
-            let partials = match ctx.alloc_mtl_buf(ctx_id, num_groups * 4) {
+            let partials = match ctx.alloc_mtl_scratch(ctx_id, num_groups * 4) {
                 Ok(b) => b,
                 Err(e) => {
                     ctx.telemetry.last_error = e;
@@ -2542,7 +2568,7 @@ pub unsafe extern "C" fn cinch_device_stencil_histogram_u8(
 
         // Ping-pong resident device buffers for stencil (0 host copies!)
         let ping = if nsteps >= 1 {
-            match ctx.alloc_mtl_buf(ctx_id, total_pixels) {
+            match ctx.alloc_mtl_scratch(ctx_id, total_pixels) {
                 Ok(b) => Some(b),
                 Err(e) => {
                     ctx.telemetry.last_error = e;
@@ -2553,7 +2579,7 @@ pub unsafe extern "C" fn cinch_device_stencil_histogram_u8(
             None
         };
         let pong = if nsteps >= 2 {
-            match ctx.alloc_mtl_buf(ctx_id, total_pixels) {
+            match ctx.alloc_mtl_scratch(ctx_id, total_pixels) {
                 Ok(b) => Some(b),
                 Err(e) => {
                     ctx.telemetry.last_error = e;
@@ -2873,7 +2899,7 @@ pub unsafe extern "C" fn cinch_device_stencil2d_f32(
     #[cfg(target_os = "macos")]
     if ctx.backend == "metal" {
         let _pool = objc::AutoreleasePool::push();
-        let ping = match ctx.alloc_mtl_buf(ctx_id, total * 4) {
+        let ping = match ctx.alloc_mtl_scratch(ctx_id, total * 4) {
             Ok(b) => b,
             Err(e) => {
                 ctx.telemetry.last_error = e;
@@ -2881,7 +2907,7 @@ pub unsafe extern "C" fn cinch_device_stencil2d_f32(
             }
         };
         let pong = if nsteps >= 2 {
-            match ctx.alloc_mtl_buf(ctx_id, total * 4) {
+            match ctx.alloc_mtl_scratch(ctx_id, total * 4) {
                 Ok(b) => Some(b),
                 Err(e) => {
                     ctx.telemetry.last_error = e;
@@ -2891,7 +2917,7 @@ pub unsafe extern "C" fn cinch_device_stencil2d_f32(
         } else {
             None
         };
-        let pso = match ctx.pipeline(BUILTIN_MSL_SOURCE, "stencil2d_f32_tiled") {
+        let pso = match ctx.pipeline(BUILTIN_MSL_SOURCE, "stencil2d_f32_direct") {
             Ok(p) => p,
             Err(e) => {
                 ctx.telemetry.last_error = e;
@@ -2974,10 +3000,10 @@ pub unsafe extern "C" fn cinch_device_stencil2d_f32(
         });
         ctx.telemetry.last_plan = DeviceLaunchPlan {
             op: format!("stencil2d-f32(steps={nsteps})"),
-            schedule: format!("metal-tiled-16x16-halo(frames={f},h={h},w={w},pingpong=2bufs)"),
+            schedule: format!("metal-direct-3x3(frames={f},h={h},w={w},pingpong=2bufs)"),
             grid: [gx * 16, gy * 16, f],
             threadgroup: [16, 16, 1],
-            threadgroup_mem_bytes: 18 * 18 * 4,
+            threadgroup_mem_bytes: 0,
             numerical_mode: "ieee754-f32".to_string(),
         };
         drop(ctx);
@@ -3094,7 +3120,7 @@ pub unsafe extern "C" fn cinch_device_spmv_csr_f32(
     #[cfg(target_os = "macos")]
     if ctx.backend == "metal" {
         let _pool = objc::AutoreleasePool::push();
-        let out_y = match ctx.alloc_mtl_buf(ctx_id, r * 4) {
+        let out_y = match ctx.alloc_mtl_scratch(ctx_id, r * 4) {
             Ok(b) => b,
             Err(e) => {
                 ctx.telemetry.last_error = e;

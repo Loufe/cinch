@@ -2,7 +2,7 @@
 
 The selected Ring module remains source `9c286064`. The separate candidate
 `0dd49d9c` is reproducible with
-`tooling/ring-storage-pinning-candidate.patch`; it has not been adopted.
+[`tooling/ring-storage-pinning-candidate.patch`](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/tooling/ring-storage-pinning-candidate.patch); it has not been adopted.
 
 The private relocation traversal takes the already allocated dense node array
 instead of repeatedly resolving the smaller arena's storage. It pattern

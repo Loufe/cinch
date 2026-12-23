@@ -34,9 +34,9 @@ def byte_literal(value: str) -> str:
     """Prefer compact scalar literals and retain arbitrary invalid UTF-8 bytes exactly."""
     data = bytes.fromhex(value)
     try:
-        return '(string-to-bytes ' + literal(data.decode('utf-8')) + ')'
+        return '(string/to-bytes ' + literal(data.decode('utf-8')) + ')'
     except UnicodeDecodeError:
-        return '(bytes-from-list ' + list_of([str(byte) for byte in data]) + ')'
+        return '(bytes/from-list ' + list_of([str(byte) for byte in data]) + ')'
 
 
 def fixture_name(index: int) -> str:
@@ -123,7 +123,7 @@ def build_fixture(work: Path, clang: str, compiler: Path | None = None) -> dict:
         '  import Text.QuotedPrintable\n'
         '  -- | Keep pure-Cinch classify-sixteen-mask reachable in emitted LLVM IR.\n'
         '  main :: Int\n'
-        '  main = int-from-i64 (u32-to-i64 (classify-sixteen-mask 0 0))\n'
+        '  main = int/from-i64 (u32-to-i64 (classify-sixteen-mask 0 0))\n'
     )
     raw_ir = probe / 'probe.ll'
     run([str(cinch), 'emit-ir', str(probe / 'Main.cinch'), '-o', str(raw_ir)], probe, env={**os.environ, 'RUST_MIN_STACK': '67108864', 'CINCH_STACK_SIZE': '64M'})

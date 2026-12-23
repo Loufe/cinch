@@ -1,0 +1,397 @@
+import algebra/semigroup
+import category/foldable (all, find, foldl, foldr)
+import cinch/document
+import cinch/index
+import cinch/promote
+import cinch/structural
+import cinch/structural-document
+import cinch/type/syntax (
+  Cell, CellStore, ErrorLog, KFun, KRow, KType, KValue, Kind, MismatchError, Quant, Store,
+  TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd, UForall, UFun, UFunEff, UIndex,
+  UIndexBorrowRead, UIndexByteLength, UIndexCall, UIndexConstructor, UIndexForget, UIndexList,
+  UIndexMath, UIndexMeasure, UIndexPromote, UIndexStringLength, UIndexStructural, UIndexTuple,
+  UMeta, UPi, UProofFun, UPropAnd, UPropApp, UPropAscii, UPropExists, UPropFinite, UPropForall,
+  UPropIff, UPropImplies, UPropLit, UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot,
+  UPropNotNaN, UPropNotNull, UPropOr, UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals,
+  URefine, URequire, URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, cell,
+  cells-max-level, contains-id, empty-cells, empty-family-index, find-cell, kind-is-ground,
+  largest-id, lower-cell-level, mathematical-carrier, max-cell-level, merge-ids, prepend-error,
+  promoted-ctor-name, promoted-str-name, push-cell, put-cell, readable-identities, same-tag, tree,
+  type-all-ids, type-application, type-text
+)
+import data/bool as bool
+import data/list (lookup, zip-with)
+import data/list as list
+import text/lex/token (Span)
+
+export app-head-name, apply-app-spine, arrow-constructor, arrow-constructor-kind, display-type-text,
+  empty-store, enter-level, fresh-id, function-pi, kind-result-carrier, known-metas,
+  lookup-active-repr, lookup-type-family, lower, mismatch, opaque-carrier, patterns-apart, pi-level,
+  promoted-arity-of, promoted-fn-kind, push-cell, repr-type-key, reserve-type-ids, restore-level,
+  shared-rigids, split-args-at, store-active-reprs, strip-str-prefix, thunk-kind, unwrap-app-spine,
+  utypes-to-pvals
+
+repr-type-key: UType -> String
+repr-type-key ty = case ty of
+  UVia inner _ -> repr-type-key inner
+  UCon name _ -> name
+  UApp head arg -> concat-all ["(", repr-type-key head, " ", repr-type-key arg, ")"]
+  other -> type-text ty
+
+thunk-kind: Kind
+thunk-kind = KFun KRow (KFun KType KType)
+opaque-kind: Kind -> Kind
+opaque-kind kind = case kind of
+  KValue carrier -> KValue (opaque-carrier carrier)
+  KFun a b -> if kind-is-ground kind then kind else KFun (opaque-kind a) (opaque-kind b)
+  other -> kind
+opaque-carrier: UType -> UType
+opaque-carrier ty = case ty of
+  UPropLit value -> ty
+  UCompare relation left right -> UCompare relation (opaque-carrier left) (opaque-carrier right)
+  UPropAnd left right -> UPropAnd (opaque-carrier left) (opaque-carrier right)
+  UPropImplies left right -> UPropImplies (opaque-carrier left) (opaque-carrier right)
+  UPropIff left right -> UPropIff (opaque-carrier left) (opaque-carrier right)
+  UPropForall name dom body -> UPropForall name (opaque-carrier dom) (opaque-carrier body)
+  UPropExists name dom body -> UPropExists name (opaque-carrier dom) (opaque-carrier body)
+  UPropApp name args -> UPropApp name (opaque-carrier args)
+  UPropOr left right -> UPropOr (opaque-carrier left) (opaque-carrier right)
+  UPropNot body -> UPropNot (opaque-carrier body)
+  UPropNonZero body -> UPropNonZero (opaque-carrier body)
+  UPropNotNull body -> UPropNotNull (opaque-carrier body)
+  UPropAscii body -> UPropAscii (opaque-carrier body)
+  UPropOrdered body -> UPropOrdered (opaque-carrier body)
+  UPropNotNaN body -> UPropNotNaN (opaque-carrier body)
+  UPropFinite body -> UPropFinite (opaque-carrier body)
+  UPropPositive body -> UPropPositive (opaque-carrier body)
+  UPropNonNegative body -> UPropNonNegative (opaque-carrier body)
+  UPropNonZeroPending body -> UPropNonZeroPending (opaque-carrier body)
+  URequire predicates body -> URequire (opaque-carrier predicates) (opaque-carrier body)
+  URefine id name carrier predicate -> URefine id name (opaque-carrier carrier) (opaque-carrier predicate)
+  UIndexForget value -> UIndexForget (opaque-carrier value)
+  UIndexByteLength value -> UIndexByteLength (opaque-carrier value)
+  UIndexMeasure measure value -> UIndexMeasure measure (opaque-carrier value)
+  UIndexStringLength value -> UIndexStringLength (opaque-carrier value)
+  UIndexBorrowRead value -> UIndexBorrowRead (opaque-carrier value)
+  UIndexConstructor name arrow input -> UIndexConstructor name (opaque-carrier arrow) (opaque-carrier input)
+  UIndexList element fields -> UIndexList (opaque-carrier element) (opaque-carrier fields)
+  UIndexTuple element fields -> UIndexTuple (opaque-carrier element) (opaque-carrier fields)
+  UIndexCall function args -> UIndexCall function (opaque-carrier args)
+  UIndexStructural function actuals args -> UIndexStructural function (opaque-carrier actuals) (opaque-carrier args)
+  UIndexPromote value -> UIndexPromote (opaque-carrier value)
+  UIndexMath op left right -> UIndexMath op (opaque-carrier left) (opaque-carrier right)
+  UMeta id k -> URigid (id * 2) "#kind-meta" 0 (opaque-kind k)
+  URigid id name level k -> URigid (id * 2 + 1) name level (opaque-kind k)
+  UCon name k -> if kind-is-ground k then ty else UCon name (opaque-kind k)
+  UBound id name k -> if kind-is-ground k then ty else UBound id name (opaque-kind k)
+  UIndex carrier value -> UIndex (opaque-carrier carrier) (opaque-index value)
+  UPi id name domain row result -> UPi id name (opaque-carrier domain) (opaque-carrier row) (opaque-carrier result)
+  UApp f x -> UApp (opaque-carrier f) (opaque-carrier x)
+  UFun a b -> UFun (opaque-carrier a) (opaque-carrier b)
+  UFunEff a row b -> UFunEff (opaque-carrier a) (opaque-carrier row) (opaque-carrier b)
+  UUsageArrow usage arrow -> UUsageArrow usage (opaque-carrier arrow)
+  UProofFun a row b -> UProofFun (opaque-carrier a) (opaque-carrier row) (opaque-carrier b)
+  URow UEnd -> ty
+  URow labels -> URow (opaque-carrier labels)
+  URowJoin a b -> URowJoin (opaque-carrier a) (opaque-carrier b)
+  UTuple fields -> UTuple (opaque-carrier fields)
+  USigma id name domain body -> USigma id name (opaque-carrier domain) (opaque-carrier body)
+  UForall qs body -> UForall qs (opaque-carrier body)
+  UQual qs body -> UQual (opaque-uquals qs) (opaque-carrier body)
+  UVia inner inst -> UVia (opaque-carrier inner) inst
+  UArg first rest -> UArg (opaque-carrier first) (opaque-carrier rest)
+  other -> ty
+opaque-uquals: UQuals -> UQuals
+opaque-uquals qs = case qs of
+  UQEnd -> UQEnd
+  UQCons name ty rest -> UQCons name (opaque-carrier ty) (opaque-uquals rest)
+opaque-index: IndexTerm -> IndexTerm
+opaque-index term = case term of
+  IMeta id -> IRigid (id * 2) "#kind-meta" 0
+  IRigid id name level -> IRigid (id * 2 + 1) name level
+  IApply f x -> IApply (opaque-index f) (opaque-index x)
+  ILambda id name body -> ILambda id name (opaque-index body)
+  IAdd a b -> IAdd (opaque-index a) (opaque-index b)
+  ISubtract a b -> ISubtract (opaque-index a) (opaque-index b)
+  IMultiply a b -> IMultiply (opaque-index a) (opaque-index b)
+  IProj base field -> IProj (opaque-index base) field
+  IForce inner -> IForce (opaque-index inner)
+  IDelay inner -> IDelay (opaque-index inner)
+  ICodata name fields -> ICodata name (opaque-index fields)
+  ICodataField field value rest -> ICodataField field (opaque-index value) (opaque-index rest)
+  other -> term
+
+strip-trailing-quote: list/List Char -> list/List Char
+strip-trailing-quote cs = case cs of
+  [] -> []
+  [c] -> if code c == 34 then [] else [c]
+  c : rest -> c : (strip-trailing-quote rest)
+
+strip-str-prefix: String -> String
+strip-str-prefix name = if promoted-str-name name then
+  (case unpack name of
+    c1 : rest -> pack (strip-trailing-quote rest)
+    other -> name)
+  else name
+
+promoted-fn-kind: Nat -> Bool -> Kind
+promoted-fn-kind arity returns-idx =
+  if arity == 0 then (if returns-idx then KValue (UCon "Nat" KType) else KType)
+  else KFun KType (promoted-fn-kind (arity - 1) returns-idx)
+
+empty-store: String -> Store
+empty-store label = Store label 0 0 empty-cells (ErrorLog 0 [] False "" [] [] []) [] False 0 [] [] 0 [] empty-family-index
+
+store-active-reprs: Store -> list/List (String, String)
+store-active-reprs st = st.errors.active-reprs
+
+enter-level: Store -> Store
+enter-level st = Store { ..st, level = st.level + 1 }
+
+restore-level: Nat -> Store -> Store
+restore-level lvl st = Store { ..st, level = lvl }
+
+add-mismatch-error: Span -> UType -> UType -> Store -> Store
+add-mismatch-error sp a b st =
+  Store { ..st, errors = prepend-error (MismatchError st.label sp a b) st.errors }
+
+known-metas: list/List Nat -> Store -> Bool
+known-metas ids st = all (\id -> case find-cell id st of Some _ -> True; None -> False) ids
+
+fresh-id: Store -> (Nat, Store)
+fresh-id st = (st.next, Store { ..st, next = st.next + 1 })
+
+arrow-constructor-kind: Kind
+arrow-constructor-kind = KFun KType (KFun KType KType)
+arrow-constructor: UType
+arrow-constructor = UCon "(->)" arrow-constructor-kind
+-- The partial application is a constructor. Once saturated it is the
+-- same checked pure arrow used by ordinary function signatures.
+promoted-arity-of: list/List PromotedFn -> String -> Option Nat
+promoted-arity-of proms id = case lookup-promoted-fn id proms of
+  Some f -> Some (f.fn-arity)
+  None -> promoted-builtin-arity id
+
+index-to-pval: list/List PromotedFn -> UType -> IndexTerm -> PVal UType
+index-to-pval proms carrier term = case term of
+  IInteger n -> if mathematical-carrier carrier then PVNat n else PVOpaque (UIndex carrier term)
+  IAdd a b -> PVSymAdd (index-to-pval proms carrier a) (index-to-pval proms carrier b)
+  ISubtract a b -> PVSymSub (index-to-pval proms carrier a) (index-to-pval proms carrier b)
+  IMultiply a b -> PVSymMul (index-to-pval proms carrier a) (index-to-pval proms carrier b)
+  other -> PVOpaque (UIndex carrier term)
+
+utype-to-pval: list/List PromotedFn -> UType -> PVal UType
+utype-to-pval proms ty = case ty of
+  UIndex carrier term -> index-to-pval proms carrier term
+  UIndexMath op l r ->
+    if same-tag op "+" then PVSymAdd (utype-to-pval proms l) (utype-to-pval proms r)
+    else if same-tag op "-" then PVSymSub (utype-to-pval proms l) (utype-to-pval proms r)
+    else if same-tag op "*" then PVSymMul (utype-to-pval proms l) (utype-to-pval proms r)
+    else PVOpaque ty
+  UCon name k ->
+    if same-tag name "ctor:True" then PVBool True
+    else if same-tag name "ctor:False" then PVBool False
+    else if promoted-str-name name then PVStr (strip-str-prefix name)
+    else if promoted-ctor-name name then PVCon name PVEnd
+    else if is-promoted-fn-name name then
+      let id = strip-promoted-fn-name name in
+      case promoted-arity-of proms id of
+        Some arity -> PVPartial id arity PVEnd
+        None -> PVOpaque ty
+    else PVOpaque ty
+  UTuple fields -> PVTuple (uarg-to-pvals proms fields)
+  UApp f x -> case app-pvals proms f (PVArg (utype-to-pval proms x) PVEnd) of
+    (Some name, args) ->
+      if promoted-ctor-name name then PVCon name args
+      else if is-promoted-fn-name name then
+        let id = strip-promoted-fn-name name in
+        case promoted-arity-of proms id of
+          Some arity -> PVPartial id arity args
+          None -> PVOpaque ty
+      else PVOpaque ty
+    other -> PVOpaque ty
+  other -> PVOpaque ty
+
+app-pvals: list/List PromotedFn -> UType -> PValList UType -> (Option String, PValList UType)
+app-pvals proms ty acc = case ty of
+  UCon name k -> (Some name, acc)
+  UApp f x -> app-pvals proms f (PVArg (utype-to-pval proms x) acc)
+  other -> (None, PVEnd)
+
+uarg-to-pvals: list/List PromotedFn -> UType -> PValList UType
+uarg-to-pvals proms spine = case spine of
+  UEnd -> PVEnd
+  UArg h rest -> PVArg (utype-to-pval proms h) (uarg-to-pvals proms rest)
+  other -> PVEnd
+
+utypes-to-pvals: list/List PromotedFn -> list/List UType -> PValList UType
+utypes-to-pvals proms = foldr (\h acc -> PVArg (utype-to-pval proms h) acc) PVEnd
+
+kind-result-carrier: Kind -> UType
+kind-result-carrier k = case k of
+  KFun _ b -> kind-result-carrier b
+  KValue c -> if mathematical-carrier c then c else UCon "Nat" KType
+  other -> UCon "Nat" KType
+
+lookup-type-family: String -> list/List TypeFamilyRuleSet -> Option TypeFamilyRuleSet
+lookup-type-family name = find (\f -> same-tag name f.identity)
+
+is-type-family-head: list/List TypeFamilyRuleSet -> UType -> Bool
+is-type-family-head fams ty = case ty of
+  UCon name k -> is-promoted-fn-name name || (case lookup-type-family name fams of Some r -> True; None -> False)
+  UApp f x -> is-type-family-head fams f
+  other -> False
+
+unwrap-app-spine: UType -> list/List UType -> (UType, list/List UType)
+unwrap-app-spine ty acc = case ty of
+  UApp f x -> unwrap-app-spine f (x : acc)
+  other -> (ty, acc)
+
+apply-app-spine: UType -> list/List UType -> UType
+apply-app-spine = foldl type-application
+
+split-args-at: Nat -> list/List UType -> (UType, list/List UType)
+split-args-at n args =
+  if n == 0 then (UEnd, args)
+  else case args of
+    [] -> (UEnd, [])
+    x : rest -> case split-args-at (n - 1) rest of
+      (spine, tail) -> (UArg x spine, tail)
+
+app-head-name: UType -> Option String
+app-head-name ty = case ty of
+  UCon name _ -> Some name
+  UApp f _ -> app-head-name f
+  other -> None
+
+is-pat-var: list/List Nat -> UType -> Bool
+is-pat-var pvars ty = case ty of
+  UBound id name k -> contains-id id pvars
+  UIndex carrier (IBound id name) -> contains-id id pvars
+  other -> False
+
+patterns-apart: list/List TypeFamilyRuleSet -> list/List Nat -> UType -> list/List Nat -> UType -> Bool
+patterns-apart fams pv1 a pv2 b = patterns-apart-b 4096 fams pv1 a pv2 b
+
+#[decreases(budget)]
+patterns-apart-b: Nat -> list/List TypeFamilyRuleSet -> list/List Nat -> UType -> list/List Nat -> UType -> Bool
+patterns-apart-b budget fams pv1 a pv2 b =
+  if budget == 0 then False
+  else if is-pat-var pv1 a || is-pat-var pv2 b then False
+  else if is-type-family-head fams a || is-type-family-head fams b then False
+  else case a of
+    UMeta id k -> False
+    URigid id n l k -> False
+    UIndexMath op1 x1 y1 -> False
+    UIndex c1 (IRigid id n l) -> False
+    UIndex c1 (IMeta id) -> False
+    UIndex c1 t1 -> case b of
+      UMeta id k -> False
+      URigid id n l k -> False
+      UIndexMath op2 x2 y2 -> False
+      UIndex c2 (IRigid id n l) -> False
+      UIndex c2 (IMeta id) -> False
+      UIndex c2 t2 -> case t1 of
+        IInteger n1 -> case t2 of IInteger n2 -> n1 /= n2; other -> False
+        other -> False
+      UCon n2 k2 -> True
+      UApp f2 x2 -> True
+      UTuple ys -> True
+      other -> False
+    UCon n1 k1 -> case b of
+      UMeta id k -> False
+      URigid id n l k -> False
+      UIndexMath op2 x2 y2 -> False
+      UIndex c2 (IRigid id n l) -> False
+      UIndex c2 (IMeta id) -> False
+      UCon n2 k2 -> bool/not (same-tag n1 n2)
+      UApp f2 x2 -> True
+      UTuple ys -> True
+      UIndex c2 t2 -> True
+      other -> False
+    UApp f1 x1 -> case b of
+      UMeta id k -> False
+      URigid id n l k -> False
+      UIndexMath op2 x2 y2 -> False
+      UIndex c2 (IRigid id n l) -> False
+      UIndex c2 (IMeta id) -> False
+      UCon n2 k2 -> True
+      UApp f2 x2 ->
+        case unwrap-app-spine a [] of
+          (h1, args1) -> case unwrap-app-spine b [] of
+            (h2, args2) ->
+              if patterns-apart-b (budget - 1) fams pv1 h1 pv2 h2 then True
+              else if length-nat args1 /= length-nat args2 then True
+              else lists-apart-b (budget - 1) fams pv1 args1 pv2 args2
+      UTuple ys -> True
+      UIndex c2 t2 -> True
+      other -> False
+    UTuple xs -> case b of
+      UMeta id k -> False
+      URigid id n l k -> False
+      UIndexMath op2 x2 y2 -> False
+      UIndex c2 (IRigid id n l) -> False
+      UIndex c2 (IMeta id) -> False
+      UTuple ys -> patterns-apart-b (budget - 1) fams pv1 xs pv2 ys
+      UCon n2 k2 -> True
+      UApp f2 x2 -> True
+      UIndex c2 t2 -> True
+      other -> False
+    UArg a1 r1 -> case b of
+      UArg a2 r2 -> patterns-apart-b (budget - 1) fams pv1 a1 pv2 a2 || patterns-apart-b (budget - 1) fams pv1 r1 pv2 r2
+      other -> False
+    UFun a1 b1 -> case b of
+      UFun a2 b2 -> patterns-apart-b (budget - 1) fams pv1 a1 pv2 a2 || patterns-apart-b (budget - 1) fams pv1 b1 pv2 b2
+      other -> False
+    other -> False
+
+#[decreases(budget)]
+lists-apart-b: Nat -> list/List TypeFamilyRuleSet -> list/List Nat -> list/List UType -> list/List Nat -> list/List UType -> Bool
+lists-apart-b budget fams pv1 xs pv2 ys =
+  if budget == 0 then False
+  else case xs of
+    a : ra -> case ys of
+      b : rb -> patterns-apart-b (budget - 1) fams pv1 a pv2 b || lists-apart-b (budget - 1) fams pv1 ra pv2 rb
+      [] -> False
+    [] -> False
+
+lower: Nat -> list/List Nat -> Store -> Store
+lower limit ids st = foldl (\acc id -> lower-cell-level id limit acc) st ids
+
+-- `same-tag` is plain `==` on `String` (cinch/type/syntax); the search
+-- here is `lookup` by key.
+lookup-active-repr: String -> list/List (String, String) -> Option String
+lookup-active-repr = lookup
+
+mismatch: Span -> UType -> UType -> Store -> Store
+mismatch sp a b st = add-mismatch-error sp a b st
+
+display-type-text: UType -> String
+display-type-text ty = readable-identities (type-text ty)
+
+-- Source globals encode the defining module and member separately. Interface
+-- globals encode their complete identity in one run. Render both with the
+-- same spelling, retaining qualification when a message names two owners.
+function-pi: UType -> UType
+function-pi ty = let fresh = largest-id (type-all-ids ty) + 1 in case ty of
+  UFun domain result -> UPi fresh "_" domain (URow UEnd) result
+  UFunEff domain row result -> UPi fresh "_" domain row result
+  other -> ty
+
+reserve-type-ids: UType -> UType -> Store -> Store
+reserve-type-ids first second st =
+  let highest = largest-id (merge-ids (type-all-ids first) (type-all-ids second))
+  in Store { ..st, next = if st.next > highest then st.next else highest + 1 }
+
+pi-level: Store -> Nat
+pi-level st =
+  let highest = cells-max-level st.cells
+  in (if st.level > highest then st.level else highest) + 1
+
+-- Two polytypes are equal when their binders agree in number and kind
+-- and their bodies unify over one shared set of rigid variables, opened
+-- one level deeper than every existing metavariable: `bind-other`'s
+-- escape check then refuses any older metavariable that would capture
+-- one (design/rank-n-polymorphism.md section 3). Polytypes are invariant.
+shared-rigids: list/List Quant -> list/List (Nat, UType) -> list/List (Nat, UType)
+shared-rigids = zip-with (\r (_, rigid) -> (r.id, rigid))

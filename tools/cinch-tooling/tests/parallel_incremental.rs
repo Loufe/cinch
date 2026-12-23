@@ -103,8 +103,9 @@ impl Stage {
         Process::spawn(self.command(arguments, directory)).wait(COMPILE_TIMEOUT)
     }
 
-    fn emit(&self, source: &Path, output: &Path, directory: &Path) {
-        let mut arguments = vec!["--emit-ir-only".into()];
+    /// A cold build with the strategy of the session it is compared with.
+    fn emit(&self, strategy: &str, source: &Path, output: &Path, directory: &Path) {
+        let mut arguments = vec![strategy.into(), "--emit-ir-only".into()];
         arguments.extend(self.provider());
         arguments.extend([display(source), display(output)]);
         let result = self.run(&arguments, directory);
@@ -284,6 +285,57 @@ fn at_least(event: &Json, key: &str, expected: i64) {
 }
 
 #[test]
+fn object_worker_authenticates_shared_package_and_matches_separate_inputs() {
+    let stage = Stage::admitted();
+    let temp = sys::TempDir::new("cinch-worker-package-").unwrap();
+    let root = temp.path();
+    let source = root.join("Main.cinch");
+    fs::write(&source, original()).unwrap();
+    let mut config = json::parse(&fs::read_to_string(&stage.objects).unwrap()).unwrap();
+    let package = PathBuf::from(config.get_str("metadata").unwrap());
+    let separate = root.join("separate.cpk");
+    fs::copy(&package, &separate).unwrap();
+
+    let args = |interfaces: &Path, objects: &Path| {
+        vec![
+            "--serve-object".into(),
+            "--interfaces".into(),
+            display(interfaces),
+            "--objects".into(),
+            display(objects),
+        ]
+    };
+    let compile = |interfaces: &Path, name: &str| {
+        let ir = root.join(name);
+        let mut worker = Process::spawn(stage.command(&args(interfaces, &stage.objects), root));
+        assert_eq!(worker.line().trim(), "ready");
+        let request = json::obj([
+            ("name", Json::Str("Main".into())),
+            ("source", Json::Str(display(&source))),
+            ("ir", Json::Str(display(&ir))),
+            ("client", Json::Str("ir".into())),
+            ("layers", Json::Array(vec![])),
+        ]);
+        integer(&worker.request(&(request.to_canonical() + "\n")), "status", 0);
+        worker.send("quit\n");
+        worker.wait(COMPILE_TIMEOUT).expect_code(0, "object worker");
+        sha256::file_hash(&ir).unwrap()
+    };
+    assert_eq!(compile(&package, "shared.ll"), compile(&separate, "split.ll"));
+
+    let invalid = root.join("invalid.json");
+    cinch_tooling::set(&mut config, "metadata_sha256", Json::Str("0".repeat(64)));
+    cinch_tooling::write(&invalid, &config).unwrap();
+    let refused = stage.run(&args(&package, &invalid), root);
+    refused.expect_code(7, "incorrect package digest");
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stdout).trim(),
+        "error: bootstrap.object: runtime object artifact digest mismatch"
+    );
+    stage.unchanged();
+}
+
+#[test]
 fn parallel_worker_counts_produce_byte_identical_ir() {
     let stage = Stage::admitted();
     let temp = sys::TempDir::new("cinch-worker-ir-").unwrap();
@@ -302,7 +354,16 @@ fn parallel_worker_counts_produce_byte_identical_ir() {
         result.expect_code(0, &format!("worker count {workers}, strategy {strategy}"));
         digests.insert((workers, strategy), sha256::file_hash(&output).unwrap());
     }
-    assert_eq!(digests.values().collect::<BTreeSet<_>>().len(), 1, "parallel/profile settings changed IR: {digests:?}");
+    // Throughput lowering may borrow and specialize between the definitions of
+    // a module and latency lowering may not, so each strategy has its own IR.
+    // Neither the worker count nor the spelling of the strategy changes it.
+    for throughput in [true, false] {
+        let same: BTreeSet<_> = digests.iter()
+            .filter(|((_, strategy), _)| (*strategy == "--throughput") == throughput)
+            .map(|(_, digest)| digest)
+            .collect();
+        assert_eq!(same.len(), 1, "parallel/profile settings changed IR: {digests:?}");
+    }
     stage.unchanged();
 }
 
@@ -372,7 +433,7 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
     at_least(&done, "reused_units", 1);
     let incremental_ir = fs::read(&ir).unwrap();
     let fresh = root.join("fresh_body_edit.ll");
-    stage.emit(&source, &fresh, root);
+    stage.emit("--latency", &source, &fresh, root);
     let fresh_ir = fs::read(&fresh).unwrap();
     assert_eq!(incremental_ir, fresh_ir, "body-only incremental IR differs from cold emission");
 
@@ -405,7 +466,9 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
     let (plan, done) = stream.rebuild();
     string(&plan, "kind", "full");
     integer(&done, "status", 0);
-    assert_eq!(fs::read(&ir).unwrap(), fresh_ir);
+    let fresh_throughput = root.join("fresh_throughput.ll");
+    stage.emit("--throughput", &source, &fresh_throughput, root);
+    assert!(fs::read(&ir).unwrap() == fs::read(&fresh_throughput).unwrap(), "throughput session IR differs from cold emission");
     stream.send("quit\n");
     stream.wait(RUN_TIMEOUT).expect_code(0, "serve-stream shutdown");
 
@@ -421,7 +484,8 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
     fs::write(&source, edited_body()).unwrap();
     server.send("\n");
     assert_eq!(server.line(), "0\n");
-    assert_eq!(fs::read(&serve_ir).unwrap(), fresh_ir);
+    // `--serve-ir` defaults to throughput; only `--serve-stream` picks latency.
+    assert!(fs::read(&serve_ir).unwrap() == fs::read(&fresh_throughput).unwrap(), "serve-ir output differs from cold emission");
     server.wait(RUN_TIMEOUT).expect_code(0, "serve-ir EOF shutdown");
 
     let clang = clang();
@@ -439,7 +503,12 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
 
 fn clang() -> String {
     std::env::var("CINCH_CLANG").ok().filter(|value| !value.is_empty())
-        .unwrap_or_else(|| sys::which("clang-19").or_else(|| sys::which("clang")).map(|p| display(&p)).expect("clang is required for real native ownership checks"))
+        .unwrap_or_else(|| {
+            ["clang-20", "clang-19", "clang"].into_iter()
+                .find_map(sys::which)
+                .map(|p| display(&p))
+                .expect("clang is required for real native ownership checks")
+        })
 }
 
 fn ownership(concurrent: bool) {

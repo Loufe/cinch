@@ -4,7 +4,7 @@
 //!
 //! A block word is any word that is neither 0 nor an immediate (low bit
 //! 1). [`cinch_dup`] and [`cinch_drop`] ignore every other word and every
-//! block that is never counted (`rc == 0`: statics, interned `Sym` cells;
+//! block that is never counted (`rc == 0`: statics, interned `Symbol` cells;
 //! `rc == RC_FRAME`: a block in an activation's stack frame), so a `TObj`
 //! or nullable `Obj` word can be passed as it is. Generated code inlines
 //! the same fast paths and calls [`cinch_drop_slow`] only when a count is
@@ -861,8 +861,8 @@ pub(crate) unsafe fn take_field(word: i64, slot: usize) -> i64 {
 #[inline]
 unsafe fn release(root: *mut u8, h: u64, debug: bool) {
     let local = crate::small::local();
-    if unsafe { is_leaf_block(root, h) } {
-        unsafe { dispose(root, h, debug, local) };
+    if block::kind(h) == block::KIND_FINALIZED || unsafe { is_leaf_block(root, h) } {
+        unsafe { dispose_fast(root, h, debug, local) };
         return;
     }
     unsafe { release_graph(root, h, debug, local) };
@@ -935,15 +935,15 @@ unsafe fn release_graph(
                     _ => unsafe { take_atomic(c) },
                 };
                 if let Some(ch) = dying {
-                    if unsafe { is_leaf_block(c, ch) } {
-                        unsafe { dispose(c, ch, debug, local) };
+                    if block::kind(ch) == block::KIND_FINALIZED || unsafe { is_leaf_block(c, ch) } {
+                        unsafe { dispose_fast(c, ch, debug, local) };
                         continue;
                     }
                     if !live_kind(block::kind(ch)) {
                         corrupt();
                     }
                     if !debug && !recording_disposal_order() && mask == 0 {
-                        unsafe { dispose(cur, h, debug, local) };
+                        unsafe { dispose_fast(cur, h, debug, local) };
                         cur = c;
                         h = ch;
                         continue 'outer;
@@ -1007,7 +1007,7 @@ unsafe fn release_graph(
                     _ => unsafe { take_atomic(c) },
                 };
                 if let Some(ch) = dying {
-                    if unsafe { is_leaf_block(c, ch) } {
+                    if block::kind(ch) == block::KIND_FINALIZED || unsafe { is_leaf_block(c, ch) } {
                         // Leaf child: dispose directly without parking `cur`.
                         unsafe { dispose(c, ch, debug, local) };
                         continue;
@@ -1048,7 +1048,7 @@ unsafe fn release_graph(
             h = ch;
             continue;
         }
-        unsafe { dispose(cur, h, debug, local) };
+        unsafe { dispose_fast(cur, h, debug, local) };
         if parent.is_null() {
             return;
         }
@@ -1062,6 +1062,9 @@ unsafe fn release_graph(
     }
 }
 
+/// Keep allocator and destructor dispatch out of the scan loop. Inlining
+/// duplicates both at every leaf and tail-descent site.
+///
 /// Free the dead block `p` (header `h`, its kind intact) after releasing
 /// what its runtime box owns outside the block.
 ///
@@ -1069,7 +1072,21 @@ unsafe fn release_graph(
 ///
 /// `p` is a dead heap block whose children have been released; `debug`
 /// and `local` are as [`block::free_in`] takes them.
-#[inline]
+#[inline(always)]
+unsafe fn dispose_fast(p: *mut u8, h: u64, debug: bool, local: Option<&crate::small::Heap>) {
+    let k = block::kind(h);
+    if !debug
+        && !recording_disposal_order()
+        && block::kind_has_shape(k)
+        && !block::shape_escaped(block::layout(h))
+        && unsafe { crate::heap::try_free_small_fast(local, p.sub(block::HEADER_BYTES)) }
+    {
+        return;
+    }
+    unsafe { dispose(p, h, debug, local) };
+}
+
+#[inline(never)]
 unsafe fn dispose(p: *mut u8, h: u64, debug: bool, local: Option<&crate::small::Heap>) {
     #[cfg(test)]
     FREE_LOG.with(|log| {
@@ -1077,6 +1094,9 @@ unsafe fn dispose(p: *mut u8, h: u64, debug: bool, local: Option<&crate::small::
             v.push(p as usize);
         }
     });
+    if block::kind(h) == block::KIND_FINALIZED {
+        unsafe { crate::finalized::finalize_block(p, h) };
+    }
     unsafe {
         crate::abi::drop_box_payload(p, block::kind(h));
         block::free_in(p, h, debug, local);
@@ -1202,6 +1222,24 @@ mod tests {
     }
 
     #[test]
+    fn releasing_a_constructor_runs_the_destructor_of_a_shared_array_element_once() {
+        cinch_reclaim_enable();
+        let value = unsafe { crate::abi::cinch_bytes_new(4) };
+        let format = block::SCAN_OBJ as i64;
+        let cell = unsafe { crate::mvar::cinch_mvar_new(value, format, 1) };
+        let array = unsafe { crate::arrays::cinch_array_replicate(2, cell, format) };
+        unsafe { cinch_drop(cell) };
+        let parent = ctor(PAIR_RO, &[0, array]);
+
+        // Only the MVar destructor can release the byte buffer it owns.
+        let mut freed = freed_by(|| unsafe { cinch_drop(parent) });
+        let mut expected = [parent, array, cell, value].map(|w| w as usize);
+        freed.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(freed, expected);
+    }
+
+    #[test]
     fn children_are_released_in_reverse_slot_order_before_their_parent() {
         let leaves: Vec<i64> = (0..4).map(|_| ctor(NIL, &[])).collect();
         // The third child has its own child, freed before it.
@@ -1220,7 +1258,7 @@ mod tests {
         let digits = b"340282366920938463463374607431768211456";
         let big = unsafe { crate::abi::cinch_nat_from_decimal(digits.as_ptr(), digits.len()) };
         assert!(is_block_word(big));
-        let small = unsafe { crate::abi::cinch_nat_from_i64(41) };
+        let small = crate::abi::cinch_nat_from_i64(41);
         assert!(!is_block_word(small));
         let tail = ctor(CONS_T, &[small, immortal_nil()]);
         let xs = ctor(CONS_T, &[big, tail]);
@@ -1264,7 +1302,7 @@ mod tests {
     fn closures_scan_their_filled_slots_by_shape() {
         crate::block::install_test_layouts();
         let obj = ctor(NIL, &[]);
-        let boxed = unsafe { crate::abi::cinch_int_from_i64(i64::MIN) };
+        let boxed = crate::abi::cinch_int_from_i64(i64::MIN);
         // Two of three parameters filled: the raw third slot is not there.
         let clo = unsafe { allocate_described(5 * 8, KIND_CLOSURE, CLOSURE_OTR, false) }.cast::<i64>();
         unsafe {
@@ -1507,7 +1545,7 @@ mod tests {
         let shared = ctor(NIL, &[]);
         unsafe { cinch_dup(shared) };
         let other = ctor(NIL, &[]);
-        let boxed = unsafe { crate::abi::cinch_int_from_i64(i64::MIN) };
+        let boxed = crate::abi::cinch_int_from_i64(i64::MIN);
         // Three filled parameters `(Obj, TObj, Raw)`: the raw word is an
         // even non-pointer that must not be read as a block.
         let clo = unsafe { allocate_described(6 * 8, KIND_CLOSURE, CLOSURE_OTR, false) }.cast::<i64>();

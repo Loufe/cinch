@@ -62,7 +62,7 @@ def main() -> None:
     directory=args.artifacts.resolve();directory.mkdir(parents=True)
     modules={}
     for name in MODULES:
-        path=ROOT/'seed/prelude'/(name.replace('.','/')+'.cinch')
+        path=ROOT/'packages/stdlib'/(name.replace('.','/')+'.cinch')
         if args.candidate_sources and name in ('Data.Uuid','Effect.Uuid'):
             candidate=args.candidate_sources.resolve()/(name+'.cinch')
             if candidate.is_file():path=candidate

@@ -1,0 +1,210 @@
+-- | cinch/repl/cli: self-hosted `cinch repl` entrypoint.
+--
+-- Modes:
+--   * interactive TTY: launches `cinch/terminal-ui` full-screen TUI
+--   * `--plain` or piped stdio: line-oriented loop with multi-line continuation
+--   * `--protocol`: JSON-lines RPC for programmatic drivers & tests
+--     `{"op":"eval","line":"..."}` -> `{"kind":"output","text":"..."}` | `{"kind":"incomplete"}` | `{"kind":"quit"}`
+--     `{"op":"complete","prefix":"..."}` -> `{"items":[...]}`
+--     `{"op":"history"}` -> `{"items":[...]}`
+-- Options:
+--   * `--compiler <path>` (overrides `CINCH_REPL_COMPILER` for runtime probes)
+
+import algebra/semigroup ((<>))
+import cinch/document (JArr, JArrEnd, JObj, JObjEnd, JStr, Json, ordered-json-bytes, parse-json)
+import cinch/repl/env (self-executable)
+import cinch/repl/eval (
+  OutIncomplete, OutQuit, OutText, ReplOutcome, ReplState, init-repl-state, repl-complete,
+  repl-eval-line, repl-flush-pending, repl-history, repl-should-flush-before
+)
+import cinch/repl/tui (run-repl-tui)
+import data/list (List, elem, reverse)
+import data/option (None, Option, Some)
+import data/path (from-string)
+import data/string (from-bytes, pack, to-bytes, unpack)
+import effect/env as effect-env
+import effect/process (command, run)
+import terminal-ui/term (stdin-is-tty, stdout-is-tty)
+import text/parse (Parsed)
+import text/scan (string-strip)
+
+export run-repl-cli
+
+write-str: String -> [IO] Unit
+write-str s = case ioWrite (to-bytes s) of _ -> ()
+
+#[diverges]
+read-line-stdin: List Char -> [IO] Option String
+read-line-stdin acc = case ioRead 1 of
+  None -> case acc of
+    [] -> None
+    _ -> Some (pack (reverse acc))
+  Some chunk -> case from-bytes chunk of
+    None -> read-line-stdin acc
+    Some s -> case unpack s of
+      c : _ ->
+        if c == '\n' then Some (pack (reverse acc))
+        else if c == '\r' then read-line-stdin acc
+        else read-line-stdin (c : acc)
+      [] -> read-line-stdin acc
+
+resolve-cwd: [IO] String
+resolve-cwd =
+  case run (command (from-string "/bin/pwd") []) "" of
+    Ok (0, bs) -> case from-bytes bs of
+      Some s -> string-strip s
+      None -> "."
+    _ -> "."
+
+resolve-compiler: Option String -> [IO] String
+resolve-compiler flag = case flag of
+  Some c -> c
+  None -> do
+    e <- effect-env/lookup "CINCH_REPL_COMPILER"
+    exe-opt <- self-executable
+    case e of
+      Ok (Some c) | c /= "" -> c
+      _ -> case exe-opt of
+        Some exe -> exe
+        None -> "cinch"
+
+extract-compiler-flag: List String -> Option String
+extract-compiler-flag args = case args of
+  "--compiler" : path : _ -> Some path
+  _ : rest -> extract-compiler-flag rest
+  [] -> None
+
+-- ---------------------------------------------------------- plain loop
+
+flush-before-plain: ReplState -> String -> [IO] ReplState
+flush-before-plain st raw =
+  if repl-should-flush-before st raw then flush-and-print-plain st
+  else st
+
+flush-and-print-plain: ReplState -> [IO] ReplState
+flush-and-print-plain st = do
+  (sf, flushed) <- repl-flush-pending st
+  case flushed of
+    Some (OutText prev) | prev /= "" -> print-and-return sf (prev <> "\n")
+    _ -> sf
+
+print-and-return: forall a. a -> String -> [IO] a
+print-and-return val msg = do
+  _ <- write-str msg
+  val
+
+#[diverges]
+print-and-loop: ReplState -> String -> [IO] Int
+print-and-loop next msg = do
+  _ <- write-str (msg <> "\n")
+  plain-loop next
+
+#[diverges]
+plain-loop: ReplState -> [IO] Int
+plain-loop st = case read-line-stdin [] of
+  None -> do
+    (_, flushed) <- repl-flush-pending st
+    case flushed of
+      Some (OutText txt) | txt /= "" -> print-and-return 0 (txt <> "\n")
+      _ -> 0
+  Some raw -> do
+    st1 <- flush-before-plain st raw
+    (next, out) <- repl-eval-line st1 raw
+    case out of
+      OutQuit -> 0
+      OutIncomplete -> plain-loop next
+      OutText msg ->
+        if msg == "" then plain-loop next
+        else print-and-loop next msg
+
+-- ------------------------------------------------------- JSON-lines protocol
+
+json-str-field: String -> Json -> Option String
+json-str-field key doc = case doc of
+  JObj k (JStr v) rest -> if k == key then Some v else json-str-field key rest
+  JObj _ _ rest -> json-str-field key rest
+  _ -> None
+
+json-str-arr: List String -> Json
+json-str-arr xs = case xs of
+  [] -> JArrEnd
+  s : rest -> JArr (JStr s) (json-str-arr rest)
+
+write-json: Json -> [IO] Unit
+write-json doc = case from-bytes (ordered-json-bytes doc) of
+  Some txt -> write-str (txt <> "\n")
+  None -> write-str "{\"kind\":\"output\",\"text\":\"error: json encode failed\"}\n"
+
+#[diverges]
+protocol-loop: ReplState -> [IO] Int
+protocol-loop st = case read-line-stdin [] of
+  None -> 0
+  Some raw ->
+    if string-strip raw == "" then protocol-loop st
+    else case parse-json "<protocol>" (to-bytes raw) of
+      Parsed doc [] -> case json-str-field "op" doc of
+        Some "eval" ->
+          let line = case json-str-field "line" doc of Some l -> l; None -> "" in
+          do
+            (next, out) <- repl-eval-line st line
+            case out of
+              OutQuit -> do
+                _ <- write-json (JObj "kind" (JStr "quit") JObjEnd)
+                0
+              OutIncomplete -> do
+                _ <- write-json (JObj "kind" (JStr "incomplete") JObjEnd)
+                protocol-loop next
+              OutText txt -> do
+                _ <- write-json (JObj "kind" (JStr "output") (JObj "text" (JStr txt) JObjEnd))
+                protocol-loop next
+        Some "complete" ->
+          let prefix = case json-str-field "prefix" doc of Some p -> p; None -> ""
+              items = repl-complete st prefix
+          in do
+            _ <- write-json (JObj "items" (json-str-arr items) JObjEnd)
+            protocol-loop st
+        Some "history" ->
+          let items = repl-history st in
+          do
+            _ <- write-json (JObj "items" (json-str-arr items) JObjEnd)
+            protocol-loop st
+        _ -> do
+          _ <- write-json (JObj "kind" (JStr "output") (JObj "text" (JStr "error: unknown protocol op") JObjEnd))
+          protocol-loop st
+      _ -> do
+        _ <- write-json (JObj "kind" (JStr "output") (JObj "text" (JStr "error: invalid protocol JSON") JObjEnd))
+        protocol-loop st
+
+run-repl-plain: String -> String -> String -> [IO] Int
+run-repl-plain root compiler store = do
+  st <- init-repl-state root compiler store
+  plain-loop st
+
+run-repl-protocol: String -> String -> String -> [IO] Int
+run-repl-protocol root compiler store = do
+  st <- init-repl-state root compiler store
+  protocol-loop st
+
+run-auto-repl: String -> String -> String -> [IO] Int
+run-auto-repl root compiler store = do
+  is-in-tty <- stdin-is-tty
+  is-out-tty <- stdout-is-tty
+  case is-in-tty && is-out-tty of
+    True -> run-repl-tui root compiler store
+    False -> run-repl-plain root compiler store
+
+dispatch-repl-mode: List String -> String -> String -> String -> [IO] Int
+dispatch-repl-mode args root compiler store =
+  if elem "--protocol" args then
+    run-repl-protocol root compiler store
+  else if elem "--plain" args then
+    run-repl-plain root compiler store
+  else
+    run-auto-repl root compiler store
+
+-- | Entry point for `cinch repl [--plain | --protocol] [--compiler PATH]`.
+run-repl-cli: List String -> [IO] Int
+run-repl-cli args = do
+  root <- resolve-cwd
+  compiler <- resolve-compiler (extract-compiler-flag args)
+  dispatch-repl-mode args root compiler "/tmp/cinch-repl-store"

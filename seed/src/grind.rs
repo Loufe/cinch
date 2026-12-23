@@ -12,6 +12,9 @@
 use std::collections::{HashMap, HashSet};
 use crate::omega::{omega_entails, OmegaCert, OmegaCitation, OmegaProof};
 
+#[path = "grind_ematch.rs"]
+mod ematch;
+
 /// Compact stack-allocated bitset covering IDs `0..1024` with zero heap
 /// allocations, spilling into `extra` only if an ID reaches `>= 1024`.
 #[derive(Clone, Debug)]
@@ -22,6 +25,7 @@ struct BitSet {
 
 impl BitSet {
     #[inline(always)]
+    #[crate::grows_stack]
     fn new() -> Self {
         Self { inline: [0; 16], extra: Vec::new() }
     }
@@ -136,6 +140,7 @@ const MAX_SPOLY_PAIRS: usize = 12;
 const MAX_SPOLY_DEG: usize = 4;
 const MAX_POLY_WORKLIST: usize = 48;
 const MAX_MONO_LEMMAS: usize = 64;
+const MAX_EMATCH_ROUNDS: usize = 4;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ENode {
@@ -367,6 +372,7 @@ impl SmallWitness {
     }
 
     #[inline]
+    #[crate::grows_stack]
     fn push(&mut self, a: NodeId, b: NodeId) {
         if a == b {
             return;
@@ -470,6 +476,7 @@ impl GMono {
     }
 
     #[inline(always)]
+    #[crate::grows_stack]
     fn len(&self) -> usize {
         match self {
             Self::Packed(w) => (*w >> 60) as usize,
@@ -478,6 +485,7 @@ impl GMono {
     }
 
     #[inline(always)]
+    #[crate::grows_stack]
     fn is_empty(&self) -> bool {
         match self {
             Self::Packed(w) => (*w >> 60) == 0,
@@ -500,6 +508,7 @@ impl GMono {
     }
 
     #[inline]
+    #[crate::grows_stack]
     fn contains(&self, var: NodeId) -> bool {
         match self {
             Self::Packed(w) => {
@@ -1363,6 +1372,7 @@ fn small_vis_contains(vis: &[u32; 16], len: usize, key: u32) -> bool {
 }
 
 impl<'a> EGraph<'a> {
+    #[crate::grows_stack]
     fn new(ctor_info: &'a dyn Fn(&str) -> Option<CtorInfo>) -> Self {
         Self {
             nodes: Vec::new(),
@@ -1440,13 +1450,13 @@ impl<'a> EGraph<'a> {
     fn ctor_name(s: &str) -> Option<&'static str> {
         if matches!(
             s,
-            "True" | "ctor:True" | "ctor:Bool.True" | "Data.Core.True" | "b.True"
+            "True" | "ctor:True" | "ctor:Bool.True" | "data/core.True" | "b.True"
         ) || s.ends_with(".True")
         {
             Some("Bool.True")
         } else if matches!(
             s,
-            "False" | "ctor:False" | "ctor:Bool.False" | "Data.Core.False" | "b.False"
+            "False" | "ctor:False" | "ctor:Bool.False" | "data/core.False" | "b.False"
         ) || s.ends_with(".False")
         {
             Some("Bool.False")
@@ -1471,21 +1481,22 @@ impl<'a> EGraph<'a> {
         // Built-in promoted constructor owners for unit tests / standalone calls
         // that pass `&|_| None`.
         match (clean, arity) {
-            ("Data.Core.Nil", 0) => Some(("Data.Core.List".to_string(), clean.to_string())),
-            ("Data.Core.Cons", 2) => Some(("Data.Core.List".to_string(), clean.to_string())),
-            ("Data.Core.None" | "Data.Option.None", 0) => {
-                Some(("Data.Core.Option".to_string(), "Data.Core.None".to_string()))
+            ("data/core.Nil", 0) => Some(("data/core.List".to_string(), clean.to_string())),
+            ("data/core.Cons", 2) => Some(("data/core.List".to_string(), clean.to_string())),
+            ("data/core.None" | "data/option.None", 0) => {
+                Some(("data/core.Option".to_string(), "data/core.None".to_string()))
             }
-            ("Data.Core.Some" | "Data.Option.Some", 1) => {
-                Some(("Data.Core.Option".to_string(), "Data.Core.Some".to_string()))
+            ("data/core.Some" | "data/option.Some", 1) => {
+                Some(("data/core.Option".to_string(), "data/core.Some".to_string()))
             }
-            ("Data.Core.Ok", 1) | ("Data.Core.Err", 1) => {
-                Some(("Data.Core.Result".to_string(), clean.to_string()))
+            ("data/core.Ok", 1) | ("data/core.Err", 1) => {
+                Some(("data/core.Result".to_string(), clean.to_string()))
             }
             _ => None,
         }
     }
 
+    #[crate::grows_stack]
     fn flatten_app<'b>(f: &'b ITerm, args: &'b [ITerm]) -> (&'b ITerm, Vec<ITerm>) {
         match f {
             ITerm::App(inner_f, inner_args) => {
@@ -1512,6 +1523,7 @@ impl<'a> EGraph<'a> {
         }
     }
 
+    #[crate::grows_stack]
     fn intern(&mut self, t: &ITerm) -> NodeId {
         let norm = t.normalize();
         if self.nodes.len() >= MAX_NODES {
@@ -2258,12 +2270,12 @@ impl<'a> EGraph<'a> {
     fn collect_nonzero_nodes(&self, facts: &[Fact], sorts: &Sorts) -> (BitSet, Vec<(NodeId, Vec<HypId>)>) {
         let mut bits = BitSet::new();
         let mut deps: Vec<(NodeId, Vec<HypId>)> = Vec::new();
-        let mut record = |eg: &EGraph, t_id: NodeId, h_opt: Option<HypId>, extra_id: Option<(NodeId, NodeId)>| {
+        let mut record = |eg: &EGraph, t_id: NodeId, f_opt: Option<&Fact>, extra_id: Option<(NodeId, NodeId)>| {
             let root = eg.find(t_id);
             if bits.insert(root) {
                 let mut d = Vec::new();
-                if let Some(h) = h_opt {
-                    push_hyp(&mut d, h);
+                if let Some(f) = f_opt {
+                    push_fact_deps(&mut d, f);
                 }
                 eg.explain(t_id, root, &mut d);
                 if let Some((x, y)) = extra_id {
@@ -2293,57 +2305,57 @@ impl<'a> EGraph<'a> {
             match op {
                 IdxCmp::Ne => {
                     if let Some((0, nb)) = self.class_const(rb) {
-                        record(self, ia, Some(f.hyp), Some((ib, nb)));
+                        record(self, ia, Some(f), Some((ib, nb)));
                     }
                     if let Some((0, na)) = self.class_const(ra) {
-                        record(self, ib, Some(f.hyp), Some((ia, na)));
+                        record(self, ib, Some(f), Some((ia, na)));
                     }
                 }
                 IdxCmp::Gt => {
                     if let Some((k, nb)) = self.class_const(rb) {
                         if k >= 0 {
-                            record(self, ia, Some(f.hyp), Some((ib, nb)));
+                            record(self, ia, Some(f), Some((ib, nb)));
                         }
                     }
                     if let Some((k, na)) = self.class_const(ra) {
                         if k <= 0 {
-                            record(self, ib, Some(f.hyp), Some((ia, na)));
+                            record(self, ib, Some(f), Some((ia, na)));
                         }
                     }
                 }
                 IdxCmp::Ge => {
                     if let Some((k, nb)) = self.class_const(rb) {
                         if k >= 1 {
-                            record(self, ia, Some(f.hyp), Some((ib, nb)));
+                            record(self, ia, Some(f), Some((ib, nb)));
                         }
                     }
                     if let Some((k, na)) = self.class_const(ra) {
                         if k <= -1 {
-                            record(self, ib, Some(f.hyp), Some((ia, na)));
+                            record(self, ib, Some(f), Some((ia, na)));
                         }
                     }
                 }
                 IdxCmp::Lt => {
                     if let Some((k, nb)) = self.class_const(rb) {
                         if k <= 0 {
-                            record(self, ia, Some(f.hyp), Some((ib, nb)));
+                            record(self, ia, Some(f), Some((ib, nb)));
                         }
                     }
                     if let Some((k, na)) = self.class_const(ra) {
                         if k >= 0 {
-                            record(self, ib, Some(f.hyp), Some((ia, na)));
+                            record(self, ib, Some(f), Some((ia, na)));
                         }
                     }
                 }
                 IdxCmp::Le => {
                     if let Some((k, nb)) = self.class_const(rb) {
                         if k <= -1 {
-                            record(self, ia, Some(f.hyp), Some((ib, nb)));
+                            record(self, ia, Some(f), Some((ib, nb)));
                         }
                     }
                     if let Some((k, na)) = self.class_const(ra) {
                         if k >= 1 {
-                            record(self, ib, Some(f.hyp), Some((ia, na)));
+                            record(self, ib, Some(f), Some((ia, na)));
                         }
                     }
                 }
@@ -3048,6 +3060,7 @@ impl<'a> EGraph<'a> {
     }
 
     /// Look up the already-interned `NodeId` of `t` without mutating the graph.
+    #[crate::grows_stack]
     fn lookup(&self, t: &ITerm) -> Option<NodeId> {
         let norm = t.normalize();
         match &norm {
@@ -3175,6 +3188,7 @@ impl<'a> EGraph<'a> {
     /// Rewrite an `ITerm` to e-graph canonical representatives for linear
     /// arithmetic while preserving linear `Bin` structure (`+`, `-`, `const * x`).
     /// Appends every hypothesis index justifying the rewrites to `used`.
+    #[crate::grows_stack]
     fn rewrite_term_for_la(&self, t: &ITerm, used: &mut Vec<HypId>) -> ITerm {
         let norm = t.normalize();
         match &norm {
@@ -3209,6 +3223,7 @@ impl<'a> EGraph<'a> {
         self.node_terms[rep].clone()
     }
 
+    #[crate::grows_stack]
     fn rewrite_prop_for_la(&self, p: &PTerm, used: &mut Vec<HypId>) -> PTerm {
         match p {
             PTerm::Cmp(op, a, b) => PTerm::Cmp(
@@ -3239,6 +3254,7 @@ impl<'a> EGraph<'a> {
 
     /// Check if two propositions are congruent modulo the E-graph, collecting
     /// the exact explanations for operand equivalences.
+    #[crate::grows_stack]
     fn props_congruent(&self, a: &PTerm, b: &PTerm, used: &mut Vec<HypId>) -> bool {
         if a == b {
             return true;
@@ -3369,6 +3385,7 @@ fn flip_cmp_args(op: IdxCmp) -> IdxCmp {
 
 /// Normalize propositional negations (De Morgan, double negation, comparison
 /// negation) into a clean NNF-like form.
+#[crate::grows_stack]
 fn normalize_prop(p: &PTerm) -> PTerm {
     match p {
         PTerm::Not(inner) => match inner.as_ref() {
@@ -3392,42 +3409,66 @@ fn normalize_prop(p: &PTerm) -> PTerm {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 struct Fact {
     hyp: HypId,
+    extra_deps: Vec<HypId>,
     prop: PTerm,
 }
 
+fn push_fact_deps(out: &mut Vec<HypId>, f: &Fact) {
+    push_hyp(out, f.hyp);
+    merge_hyps(out, &f.extra_deps);
+}
+
+fn fact_just(f: &Fact) -> Just {
+    if f.extra_deps.is_empty() {
+        Just::Hyp(f.hyp)
+    } else {
+        let mut d = Vec::with_capacity(1 + f.extra_deps.len());
+        push_fact_deps(&mut d, f);
+        Just::Linear(d)
+    }
+}
+
 fn flatten_fact(hyp: HypId, prop: &PTerm, out: &mut Vec<Fact>) {
+    flatten_fact_with_deps(hyp, &[], prop, out);
+}
+
+#[crate::grows_stack]
+fn flatten_fact_with_deps(hyp: HypId, extra_deps: &[HypId], prop: &PTerm, out: &mut Vec<Fact>) {
     let norm = normalize_prop(prop);
     match &norm {
         PTerm::Lit(true) => {}
         PTerm::And(a, b) => {
-            flatten_fact(hyp, a, out);
-            flatten_fact(hyp, b, out);
+            flatten_fact_with_deps(hyp, extra_deps, a, out);
+            flatten_fact_with_deps(hyp, extra_deps, b, out);
         }
         PTerm::Pred(PredFn::NonZero, a) => {
-            out.push(Fact { hyp, prop: norm.clone() });
+            out.push(Fact { hyp, extra_deps: extra_deps.to_vec(), prop: norm.clone() });
             out.push(Fact {
                 hyp,
+                extra_deps: extra_deps.to_vec(),
                 prop: PTerm::Cmp(IdxCmp::Ne, a.clone(), Box::new(ITerm::Num("0".into()))),
             });
         }
         PTerm::Not(inner) => {
             if let PTerm::Pred(PredFn::NonZero, a) = inner.as_ref() {
-                out.push(Fact { hyp, prop: norm.clone() });
+                out.push(Fact { hyp, extra_deps: extra_deps.to_vec(), prop: norm.clone() });
                 out.push(Fact {
                     hyp,
+                    extra_deps: extra_deps.to_vec(),
                     prop: PTerm::Cmp(IdxCmp::Eq, a.clone(), Box::new(ITerm::Num("0".into()))),
                 });
             } else {
-                out.push(Fact { hyp, prop: norm });
+                out.push(Fact { hyp, extra_deps: extra_deps.to_vec(), prop: norm });
             }
         }
-        _ => out.push(Fact { hyp, prop: norm }),
+        _ => out.push(Fact { hyp, extra_deps: extra_deps.to_vec(), prop: norm }),
     }
 }
 
+#[crate::grows_stack]
 fn intern_prop_terms(eg: &mut EGraph, p: &PTerm) {
     match p {
         PTerm::Cmp(_, a, b) | PTerm::Eq(a, b) | PTerm::Bisim(_, a, b) => {
@@ -3442,11 +3483,13 @@ fn intern_prop_terms(eg: &mut EGraph, p: &PTerm) {
             eg.intern(a);
         }
         PTerm::Not(q) => intern_prop_terms(eg, q),
-        PTerm::And(a, b) | PTerm::Or(a, b) | PTerm::Implies(a, b) | PTerm::Iff(a, b) => {
+        PTerm::And(a, b) | PTerm::Or(a, b) | PTerm::Iff(a, b) => {
             intern_prop_terms(eg, a);
             intern_prop_terms(eg, b);
         }
-        PTerm::Forall(_, _, body) | PTerm::Exists(_, _, body) => intern_prop_terms(eg, body),
+        PTerm::Implies(..) => {}
+        PTerm::Exists(_, _, body) => intern_prop_terms(eg, body),
+        PTerm::Forall(..) => {}
         PTerm::App(_, args) => {
             for a in args {
                 eg.intern(a);
@@ -3504,6 +3547,7 @@ impl Affine {
         out
     }
 
+    #[crate::grows_stack]
     fn of_term(t: &ITerm) -> Self {
         let norm = t.normalize();
         match &norm {
@@ -3531,12 +3575,12 @@ impl Affine {
     }
 }
 
-/// Assert an equality `a == b` (from `hyp`) into `eg`, plus affine-derived
+/// Assert an equality `a == b` (justified by `just`) into `eg`, plus affine-derived
 /// atomic equalities such as `x + 1 == y + 1 => x == y` and `x + 2 == 5 => x == 3`.
-fn assert_equality(eg: &mut EGraph, hyp: HypId, a: &ITerm, b: &ITerm) {
+fn assert_equality_deps(eg: &mut EGraph, just: Just, a: &ITerm, b: &ITerm) {
     let ia = eg.intern(a);
     let ib = eg.intern(b);
-    eg.merge(ia, ib, Just::Hyp(hyp));
+    eg.merge(ia, ib, just.clone());
 
     let diff = Affine::of_term(a).add(&Affine::of_term(b).scale(-1));
     match diff.terms.as_slice() {
@@ -3544,7 +3588,7 @@ fn assert_equality(eg: &mut EGraph, hyp: HypId, a: &ITerm, b: &ITerm) {
             if diff.constant != 0 {
                 let n0 = eg.intern_const(0);
                 let nc = eg.intern_const(diff.constant);
-                eg.merge(n0, nc, Just::Hyp(hyp));
+                eg.merge(n0, nc, just);
             }
         }
         [(t, c)] => {
@@ -3552,14 +3596,14 @@ fn assert_equality(eg: &mut EGraph, hyp: HypId, a: &ITerm, b: &ITerm) {
                 let val = (-diff.constant) / *c;
                 let it = eg.intern(t);
                 let iv = eg.intern_const(val);
-                eg.merge(it, iv, Just::Hyp(hyp));
+                eg.merge(it, iv, just);
             }
         }
         [(t1, c1), (t2, c2)] => {
             if diff.constant == 0 && *c1 != 0 && *c1 == -*c2 {
                 let i1 = eg.intern(t1);
                 let i2 = eg.intern(t2);
-                eg.merge(i1, i2, Just::Hyp(hyp));
+                eg.merge(i1, i2, just);
             }
         }
         _ => {}
@@ -3582,7 +3626,7 @@ fn check_cc_contradiction(eg: &EGraph, facts: &[Fact]) -> Option<Vec<HypId>> {
     for f in facts {
         if matches!(f.prop, PTerm::Lit(false)) {
             let mut used = Vec::new();
-            push_hyp(&mut used, f.hyp);
+            push_fact_deps(&mut used, f);
             return Some(used);
         }
     }
@@ -3599,14 +3643,14 @@ fn check_cc_contradiction(eg: &EGraph, facts: &[Fact]) -> Option<Vec<HypId>> {
                 let rb = eg.find(ib);
                 if *op == IdxCmp::Ne && ra == rb {
                     let mut used = Vec::new();
-                    push_hyp(&mut used, f.hyp);
+                    push_fact_deps(&mut used, f);
                     eg.explain(ia, ib, &mut used);
                     return Some(used);
                 }
                 if let (Some((ca, na)), Some((cb, nb))) = (eg.class_const(ra), eg.class_const(rb)) {
                     if !eval_cmp_i128(*op, ca, cb) {
                         let mut used = Vec::new();
-                        push_hyp(&mut used, f.hyp);
+                        push_fact_deps(&mut used, f);
                         eg.explain(ia, na, &mut used);
                         eg.explain(ib, nb, &mut used);
                         return Some(used);
@@ -3624,8 +3668,8 @@ fn check_cc_contradiction(eg: &EGraph, facts: &[Fact]) -> Option<Vec<HypId>> {
                 }
                 let mut used = Vec::new();
                 if eg.props_congruent(inner, &f2.prop, &mut used) {
-                    push_hyp(&mut used, f1.hyp);
-                    push_hyp(&mut used, f2.hyp);
+                    push_fact_deps(&mut used, f1);
+                    push_fact_deps(&mut used, f2);
                     return Some(used);
                 }
             }
@@ -3634,6 +3678,7 @@ fn check_cc_contradiction(eg: &EGraph, facts: &[Fact]) -> Option<Vec<HypId>> {
     None
 }
 
+#[crate::grows_stack]
 fn check_cc_goal(
     eg: &EGraph,
     facts: &[Fact],
@@ -3705,6 +3750,14 @@ fn check_cc_goal(
                 return Some(used);
             }
         }
+        PTerm::And(a, b) => {
+            if let Some(mut u1) = check_cc_goal(eg, facts, a, sorts, eval_app) {
+                if let Some(u2) = check_cc_goal(eg, facts, b, sorts, eval_app) {
+                    merge_hyps(&mut u1, &u2);
+                    return Some(u1);
+                }
+            }
+        }
         _ => {}
     }
 
@@ -3712,7 +3765,7 @@ fn check_cc_goal(
     for f in facts {
         let mut used = Vec::new();
         if eg.props_congruent(&f.prop, goal, &mut used) {
-            push_hyp(&mut used, f.hyp);
+            push_fact_deps(&mut used, f);
             return Some(used);
         }
     }
@@ -3741,6 +3794,7 @@ fn grind_hash_bytes(h: u64, bytes: &[u8]) -> u64 {
     grind_mix64(acc)
 }
 
+#[crate::grows_stack]
 fn grind_hash_iterm(t: &ITerm) -> u64 {
     match t {
         ITerm::Var(s) => grind_hash_bytes(0x5641_5201, s.as_str().as_bytes()),
@@ -3808,6 +3862,7 @@ fn grind_hash_iterm(t: &ITerm) -> u64 {
     }
 }
 
+#[crate::grows_stack]
 fn grind_hash_pterm(p: &PTerm) -> u64 {
     match p {
         PTerm::Lit(b) => grind_hash_combine(0x504C_4901, u64::from(*b)),
@@ -3891,6 +3946,7 @@ struct PTermIndex {
 
 impl PTermIndex {
     #[inline]
+    #[crate::grows_stack]
     fn new(_cap: usize) -> Self {
         Self {
             inline_hashes: [0; 16],
@@ -3949,6 +4005,7 @@ struct ITermIndex {
 
 impl ITermIndex {
     #[inline]
+    #[crate::grows_stack]
     fn new(_cap: usize) -> Self {
         Self {
             inline_hashes: [0; 16],
@@ -4029,8 +4086,11 @@ fn build_la_context(
 
     // 1. Rewrite every hypothesis fact to canonical E-graph representatives.
     for f in facts {
+        if matches!(f.prop, PTerm::Forall(..) | PTerm::Implies(..)) {
+            continue;
+        }
         let mut used = Vec::new();
-        push_hyp(&mut used, f.hyp);
+        push_fact_deps(&mut used, f);
         let rewritten = eg.rewrite_prop_for_la(&f.prop, &mut used);
         if hyp_idx.insert_unique(rewritten, &mut hyps).is_some() {
             deps.push(used);
@@ -4141,6 +4201,7 @@ fn extract_term_offset(eg: &EGraph, t: &ITerm) -> Option<(NodeId, i128)> {
     eg.lookup(t).map(|id| (id, 0))
 }
 
+#[crate::grows_stack]
 fn peel_scalar_node(
     eg: &EGraph,
     id: NodeId,
@@ -4371,14 +4432,14 @@ fn emit_product_monotonicity_lemmas(
                 let rb = eg.find(ib);
                 if let Some((0, nb)) = eg.class_const(rb) {
                     let mut d = Vec::new();
-                    push_hyp(&mut d, f.hyp);
+                    push_fact_deps(&mut d, f);
                     eg.explain(ia, ra, &mut d);
                     eg.explain(ib, nb, &mut d);
                     record_sign(&mut signs, SIGN_NZ, &mut nz_deps, ra, d);
                 }
                 if let Some((0, na)) = eg.class_const(ra) {
                     let mut d = Vec::new();
-                    push_hyp(&mut d, f.hyp);
+                    push_fact_deps(&mut d, f);
                     eg.explain(ib, rb, &mut d);
                     eg.explain(ia, na, &mut d);
                     record_sign(&mut signs, SIGN_NZ, &mut nz_deps, rb, d);
@@ -4405,7 +4466,7 @@ fn emit_product_monotonicity_lemmas(
                 if let Some((k, nk)) = eg.class_const(c_rep) {
                     let eff = if is_lower { k + strict_delta } else { k - strict_delta };
                     let mut d = Vec::new();
-                    push_hyp(&mut d, f.hyp);
+                    push_fact_deps(&mut d, f);
                     eg.explain(t_id, rt, &mut d);
                     eg.explain(c_rep, nk, &mut d);
                     if is_lower && eff >= 0 {
@@ -4445,7 +4506,7 @@ fn emit_product_monotonicity_lemmas(
             }
 
             let mut od = Vec::new();
-            push_hyp(&mut od, f.hyp);
+            push_fact_deps(&mut od, f);
             eg.explain(ia, ra, &mut od);
             eg.explain(ib, rb, &mut od);
             match op {
@@ -4466,7 +4527,7 @@ fn emit_product_monotonicity_lemmas(
                     let rta = eg.find(ta);
                     let rtb = eg.find(tb);
                     let mut od = Vec::new();
-                    push_hyp(&mut od, f.hyp);
+                    push_fact_deps(&mut od, f);
                     eg.explain(ta, rta, &mut od);
                     eg.explain(tb, rtb, &mut od);
                     match op {
@@ -5053,10 +5114,12 @@ fn emit_product_monotonicity_lemmas(
     }
 }
 
+#[crate::grows_stack]
 fn omega_proof_uses_negated_goal(proof: &OmegaProof) -> bool {
     fn visit_cit(c: &OmegaCitation) -> bool {
         matches!(c, OmegaCitation::NegatedGoal(_))
     }
+    #[crate::grows_stack]
     fn visit_cert(cert: &OmegaCert) -> bool {
         match cert {
             OmegaCert::Farkas(ws) => ws.iter().any(|(_, c)| visit_cit(c)),
@@ -5136,7 +5199,9 @@ fn run_la_probe(
     run_la_omega(hyps, deps, goal, goal_deps, sorts)
 }
 
+#[crate::grows_stack]
 fn collect_prop_terms(p: &PTerm, out: &mut Vec<ITerm>) {
+    #[crate::grows_stack]
     fn visit_idx(t: &ITerm, out: &mut Vec<ITerm>) {
         let n = t.normalize();
         if !out.contains(&n) {
@@ -5283,6 +5348,7 @@ impl Rat {
     }
 
     #[inline]
+    #[crate::grows_stack]
     fn checked_add(self, rhs: Self) -> Option<Self> {
         if self.den == 1 && rhs.den == 1 {
             return Some(Self { num: self.num.checked_add(rhs.num)?, den: 1 });
@@ -5300,6 +5366,7 @@ impl Rat {
     }
 
     #[inline]
+    #[crate::grows_stack]
     fn checked_sub(self, rhs: Self) -> Option<Self> {
         if self.den == 1 && rhs.den == 1 {
             return Some(Self { num: self.num.checked_sub(rhs.num)?, den: 1 });
@@ -5308,6 +5375,7 @@ impl Rat {
     }
 
     #[inline]
+    #[crate::grows_stack]
     fn checked_mul(self, rhs: Self) -> Option<Self> {
         if self.num == 0 || rhs.num == 0 {
             return Some(Self::zero());
@@ -5330,6 +5398,7 @@ impl Rat {
         self.checked_mul(Self::new(rhs.den, rhs.num)?)
     }
 
+    #[crate::grows_stack]
     fn cmp_exact(self, rhs: Self) -> std::cmp::Ordering {
         if self.den == rhs.den {
             return self.num.cmp(&rhs.num);
@@ -5370,6 +5439,7 @@ impl Rat {
 }
 
 impl Ord for Rat {
+    #[crate::grows_stack]
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.cmp_exact(*other)
     }
@@ -5389,6 +5459,7 @@ struct LinConstraint {
     is_eq: bool,
 }
 
+#[crate::grows_stack]
 fn collect_lin_constraints(p: &PTerm, out: &mut Vec<LinConstraint>) {
     match p {
         PTerm::And(a, b) => {
@@ -5556,6 +5627,7 @@ fn extract_diff_scc_equalities(
         sccs: Vec<Vec<usize>>,
     }
     impl<'a> Tarjan<'a> {
+        #[crate::grows_stack]
         fn dfs(&mut self, v: usize) {
             self.indices[v] = self.index;
             self.lowlink[v] = self.index;
@@ -5644,6 +5716,7 @@ struct SimplexModel {
 }
 
 impl SimplexModel {
+    #[crate::grows_stack]
     fn eval_term(&self, t: &ITerm) -> Option<Rat> {
         let norm = t.normalize();
         if let ITerm::Num(s) = &norm {
@@ -6478,11 +6551,13 @@ fn propagate_la_equalities(
 fn pick_split(
     facts: &[Fact],
     ctor_info: &dyn Fn(&str) -> Option<CtorInfo>,
-) -> Option<(usize, HypId, PTerm, PTerm)> {
+) -> Option<(usize, Vec<HypId>, PTerm, PTerm)> {
     // 1. Prefer explicit disjunctions `a || b` (including De Morgan `Not (a && b)`).
     for (idx, f) in facts.iter().enumerate() {
         if let PTerm::Or(a, b) = &f.prop {
-            return Some((idx, f.hyp, (**a).clone(), (**b).clone()));
+            let mut deps = Vec::new();
+            push_fact_deps(&mut deps, f);
+            return Some((idx, deps, (**a).clone(), (**b).clone()));
         }
     }
     // 2. Fall back to splitting numeric disequalities `a /= b` into `a < b || b < a`
@@ -6515,9 +6590,11 @@ fn pick_split(
                 _ => false,
             };
             if !is_ctor(a) && !is_ctor(b) {
+                let mut deps = Vec::new();
+                push_fact_deps(&mut deps, f);
                 return Some((
                     idx,
-                    f.hyp,
+                    deps,
                     PTerm::Cmp(IdxCmp::Lt, a.clone(), b.clone()),
                     PTerm::Cmp(IdxCmp::Lt, b.clone(), a.clone()),
                 ));
@@ -6527,6 +6604,7 @@ fn pick_split(
     None
 }
 
+#[crate::grows_stack]
 fn solve_branch(
     facts: &[Fact],
     goal: &PTerm,
@@ -6551,42 +6629,52 @@ fn solve_branch(
     }
 
     // Build and saturate the E-graph for this branch.
+    let mut active_facts: Vec<Fact> = facts.to_vec();
+    let mut quant_rules: Vec<ematch::QuantRule> = Vec::new();
+    for f in &active_facts {
+        if let Some(q) = ematch::extract_quant_rule(f) {
+            quant_rules.push(q);
+        }
+    }
+    let mut em_state = ematch::EmatchState::default();
+    let mut em_rounds = 0usize;
+
     let mut eg = EGraph::new(ctor_info);
-    for f in facts {
+    for f in &active_facts {
         intern_prop_terms(&mut eg, &f.prop);
     }
     intern_prop_terms(&mut eg, &goal);
-    for f in facts {
+    for f in &active_facts {
         match &f.prop {
             PTerm::Eq(a, b) | PTerm::Cmp(IdxCmp::Eq, a, b) => {
-                assert_equality(&mut eg, f.hyp, a, b);
+                assert_equality_deps(&mut eg, fact_just(f), a, b);
             }
             _ => {}
         }
     }
-    eg.propagate(eval_app, facts, sorts);
+    eg.propagate(eval_app, &active_facts, sorts);
 
-    // Nelson-Oppen combination loop: CC <-> Linear Arithmetic (plus Presburger omega fallback).
+    // Nelson-Oppen combination loop: CC <-> E-Matching <-> Linear Arithmetic (plus Presburger omega fallback).
     for round in 0..MAX_NO_ROUNDS {
-        if let Some(used) = check_cc_contradiction(&eg, facts) {
+        if let Some(used) = check_cc_contradiction(&eg, &active_facts) {
             return Some(used);
         }
-        if let Some(used) = check_cc_goal(&eg, facts, &goal, sorts, eval_app) {
+        if let Some(used) = check_cc_goal(&eg, &active_facts, &goal, sorts, eval_app) {
             return Some(used);
         }
 
         // For disjunctive goals, try proving either disjunct directly before
         // paying for LA/case splitting.
         if let PTerm::Or(a, b) = &goal {
-            if let Some(used) = check_cc_goal(&eg, facts, a, sorts, eval_app)
-                .or_else(|| check_cc_goal(&eg, facts, b, sorts, eval_app))
+            if let Some(used) = check_cc_goal(&eg, &active_facts, a, sorts, eval_app)
+                .or_else(|| check_cc_goal(&eg, &active_facts, b, sorts, eval_app))
             {
                 return Some(used);
             }
         }
 
-        // CC -> Linear Arithmetic (fast linear solver first, then Presburger `omega`).
-        let (la_hyps, la_deps) = build_la_context(&eg, facts, sorts);
+        // CC -> Linear Arithmetic (fast linear solver first, then E-Matching, then Presburger `omega`).
+        let (la_hyps, la_deps) = build_la_context(&eg, &active_facts, sorts);
         let mut goal_deps = Vec::new();
         let rewritten_goal = eg.rewrite_prop_for_la(&goal, &mut goal_deps);
 
@@ -6607,6 +6695,27 @@ fn solve_branch(
             let rb = eg.rewrite_prop_for_la(b, &mut gd_b);
             if let Some(used) = run_la_fast(&la_hyps, &la_deps, &rb, &gd_b, sorts) {
                 return Some(used);
+            }
+        }
+
+        // Pattern-guided congruence-aware E-matching & modulo-CC/LA modus ponens.
+        if (!quant_rules.is_empty()
+            || active_facts.iter().any(|f| matches!(f.prop, PTerm::Implies(..))))
+            && em_rounds < MAX_EMATCH_ROUNDS
+        {
+            if ematch::saturate_round(
+                &mut eg,
+                &mut active_facts,
+                &mut quant_rules,
+                &mut em_state,
+                sorts,
+                eval_app,
+                &la_hyps,
+                &la_deps,
+            ) {
+                em_rounds += 1;
+                eg.propagate(eval_app, &active_facts, sorts);
+                continue;
             }
         }
 
@@ -6631,7 +6740,7 @@ fn solve_branch(
 
         // Linear Arithmetic -> CC equality sharing.
         if round + 1 < MAX_NO_ROUNDS
-            && propagate_la_equalities(&mut eg, facts, &la_hyps, &la_deps, sorts, eval_app)
+            && propagate_la_equalities(&mut eg, &active_facts, &la_hyps, &la_deps, sorts, eval_app)
         {
             continue;
         }
@@ -6640,16 +6749,20 @@ fn solve_branch(
 
     // Bounded case splitting on disjunctive hypotheses.
     if split_depth > 0 && *budget > 0 {
-        if let Some((idx, hyp, left, right)) = pick_split(facts, ctor_info) {
+        if let Some((idx, split_deps, left, right)) = pick_split(&active_facts, ctor_info) {
             *budget -= 1;
-            let mut base: Vec<Fact> = Vec::with_capacity(facts.len());
-            for (i, f) in facts.iter().enumerate() {
+            let mut base: Vec<Fact> = Vec::with_capacity(active_facts.len());
+            for (i, f) in active_facts.iter().enumerate() {
                 if i != idx {
                     base.push(f.clone());
                 }
             }
+            let (split_h, split_extra) = match split_deps.split_first() {
+                Some((&h, r)) => (h, r),
+                None => (SENTINEL_HYP, &[][..]),
+            };
             let mut left_facts = base.clone();
-            flatten_fact(hyp, &left, &mut left_facts);
+            flatten_fact_with_deps(split_h, split_extra, &left, &mut left_facts);
             if let Some(mut u1) = solve_branch(
                 &left_facts,
                 &goal,
@@ -6660,7 +6773,7 @@ fn solve_branch(
                 budget,
             ) {
                 let mut right_facts = base;
-                flatten_fact(hyp, &right, &mut right_facts);
+                flatten_fact_with_deps(split_h, split_extra, &right, &mut right_facts);
                 if let Some(u2) = solve_branch(
                     &right_facts,
                     &goal,
@@ -6671,7 +6784,7 @@ fn solve_branch(
                     budget,
                 ) {
                     merge_hyps(&mut u1, &u2);
-                    push_hyp(&mut u1, hyp);
+                    merge_hyps(&mut u1, &split_deps);
                     return Some(u1);
                 }
             }
@@ -6682,7 +6795,7 @@ fn solve_branch(
     if let PTerm::Not(inner) = &goal {
         if *budget > 0 {
             *budget -= 1;
-            let mut extended = facts.to_vec();
+            let mut extended = active_facts.clone();
             flatten_fact(SENTINEL_HYP, inner, &mut extended);
             if let Some(used) = solve_branch(
                 &extended,
@@ -6700,8 +6813,8 @@ fn solve_branch(
 
     // Disjunctive goal fallback when no case split closed it directly.
     if let PTerm::Or(a, b) = &goal {
-        if let Some(u) = solve_branch(facts, a, sorts, eval_app, ctor_info, 0, budget)
-            .or_else(|| solve_branch(facts, b, sorts, eval_app, ctor_info, 0, budget))
+        if let Some(u) = solve_branch(&active_facts, a, sorts, eval_app, ctor_info, 0, budget)
+            .or_else(|| solve_branch(&active_facts, b, sorts, eval_app, ctor_info, 0, budget))
         {
             return Some(u);
         }
@@ -7612,8 +7725,8 @@ mod tests {
         let hyps = vec![
             eq(var("z"), var("z")),
             eq(
-                app("Data.Core.Some", vec![app("Pair", vec![var("a"), var("c")])]),
-                app("Data.Core.Some", vec![app("Pair", vec![var("b"), var("d")])]),
+                app("data/core.Some", vec![app("Pair", vec![var("a"), var("c")])]),
+                app("data/core.Some", vec![app("Pair", vec![var("b"), var("d")])]),
             ),
         ];
         let goal = PTerm::And(
@@ -7633,7 +7746,7 @@ mod tests {
 
         // Negative: Some a == Some b must NOT equate arbitrary c, and opt != Some a when unconstrained.
         assert!(grind_solve_with_eval_and_ctors(
-            &[eq(app("Data.Core.Some", vec![var("a")]), app("Data.Core.Some", vec![var("b")]))],
+            &[eq(app("data/core.Some", vec![var("a")]), app("data/core.Some", vec![var("b")]))],
             1,
             &eq(var("a"), var("c")),
             &sorts,
@@ -7650,8 +7763,8 @@ mod tests {
         let hyps = vec![
             eq(var("z"), num(0)),
             eq(
-                app("Data.Core.Some", vec![add(var("x"), num(1))]),
-                app("Data.Core.Some", vec![add(var("y"), num(2))]),
+                app("data/core.Some", vec![add(var("x"), num(1))]),
+                app("data/core.Some", vec![add(var("y"), num(2))]),
             ),
             eq(var("y"), num(10)),
         ];
@@ -7675,8 +7788,8 @@ mod tests {
         // h0: z == z (unrelated), h1: opt == Some x, h2: opt == None |- 1 == 2
         let hyps = vec![
             eq(var("z"), var("z")),
-            eq(var("opt"), app("Data.Core.Some", vec![var("x")])),
-            eq(var("opt"), app("Data.Core.None", vec![])),
+            eq(var("opt"), app("data/core.Some", vec![var("x")])),
+            eq(var("opt"), app("data/core.None", vec![])),
         ];
         let used = grind_solve_with_eval_and_ctors(
             &hyps,
@@ -7811,5 +7924,115 @@ mod tests {
             &sorts,
         )
         .is_none());
+    }
+
+    #[test]
+    fn ematch_congruence_multibinder_conditional_and_nat_domain_soundness() {
+        let ge = |a: ITerm, b: ITerm| PTerm::Cmp(IdxCmp::Ge, Box::new(a), Box::new(b));
+        let lt = |a: ITerm, b: ITerm| PTerm::Cmp(IdxCmp::Lt, Box::new(a), Box::new(b));
+        let add = |a: ITerm, b: ITerm| ITerm::Bin(IdxOp::Add, Box::new(a), Box::new(b));
+        let imp = |a: PTerm, b: PTerm| PTerm::Implies(Box::new(a), Box::new(b));
+        let forall_int = |v: &str, b: PTerm| PTerm::Forall(v.to_string(), Box::new(crate::types::Ty::Int), Box::new(b));
+        let forall_nat = |v: &str, b: PTerm| PTerm::Forall(v.to_string(), Box::new(crate::types::Ty::Nat), Box::new(b));
+        let sorts = Sorts {
+            vars: vec![
+                ("a".to_string(), IntSort::Int),
+                ("b".to_string(), IntSort::Int),
+                ("c".to_string(), IntSort::Int),
+                ("d".to_string(), IntSort::Int),
+                ("k".to_string(), IntSort::Int),
+                ("n".to_string(), IntSort::Nat),
+                ("z".to_string(), IntSort::Int),
+            ],
+            fns: vec![
+                ("f".to_string(), 1, IntSort::Int),
+                ("g".to_string(), 1, IntSort::Int),
+                ("h".to_string(), 1, IntSort::Int),
+                ("m".to_string(), 2, IntSort::Int),
+            ],
+            values: vec![],
+        };
+
+        // 1. Congruence-aware E-matching (de Moura & Bjorner CADE 2007):
+        // Irrelevant h0 must NOT appear in exact provenance.
+        let hyps1 = vec![
+            le(var("z"), num(99)),
+            eq(var("a"), app("g", vec![var("b")])),
+            forall_int("x", eq(app("f", vec![app("g", vec![var("x")])]), var("x"))),
+        ];
+        let used1 = grind_solve(&hyps1, hyps1.len(), &eq(app("f", vec![var("a")]), var("b")), &sorts)
+            .expect("congruence-aware E-matching should match f(a) against f(g(b)) via a == g(b)");
+        assert_eq!(used1, vec![1, 2]);
+
+        // 2. Multi-binder quantifier + modulo-congruence matching on both arguments:
+        let hyps2 = vec![
+            le(var("z"), num(99)),
+            eq(app("g", vec![var("a")]), var("c")),
+            eq(app("h", vec![var("b")]), var("d")),
+            forall_int(
+                "x",
+                forall_int(
+                    "y",
+                    eq(
+                        app("m", vec![app("g", vec![var("x")]), app("h", vec![var("y")])]),
+                        add(var("x"), var("y")),
+                    ),
+                ),
+            ),
+        ];
+        let used2 = grind_solve(
+            &hyps2,
+            hyps2.len(),
+            &eq(app("m", vec![var("c"), var("d")]), add(var("a"), var("b"))),
+            &sorts,
+        )
+        .expect("multi-binder modulo-CC E-matching should instantiate (x -> a, y -> b)");
+        assert_eq!(used2, vec![1, 2, 3]);
+
+        // 3. Conditional E-matching + modulo-CC Implies modus ponens:
+        let hyps3 = vec![
+            eq(var("z"), num(100)),
+            eq(app("g", vec![var("a")]), var("c")),
+            eq(var("c"), num(0)),
+            forall_int(
+                "x",
+                imp(
+                    eq(app("g", vec![var("x")]), num(0)),
+                    eq(app("f", vec![var("x")]), num(1)),
+                ),
+            ),
+        ];
+        let used3 = grind_solve(&hyps3, hyps3.len(), &eq(app("f", vec![var("a")]), num(1)), &sorts)
+            .expect("conditional E-matching should discharge g(a) == 0 via g(a) == c == 0");
+        assert_eq!(used3, vec![1, 2, 3]);
+
+        // 4. Nat-domain soundness: negative Int k MUST NOT instantiate `forall (x :: Nat). x >= 0`.
+        let hyps4 = vec![
+            lt(var("k"), num(0)),
+            forall_nat("x", ge(var("x"), num(0))),
+        ];
+        assert!(grind_solve(&hyps4, hyps4.len(), &ge(var("k"), num(0)), &sorts).is_none());
+
+        // 5. Nat-domain soundness: unchecked k == -5 MUST NOT instantiate `forall (x :: Nat). f x == 1`.
+        let hyps5 = vec![
+            eq(var("k"), num(-5)),
+            forall_nat("x", eq(app("f", vec![var("x")]), num(1))),
+        ];
+        assert!(grind_solve(&hyps5, hyps5.len(), &eq(app("f", vec![var("k")]), num(1)), &sorts).is_none());
+
+        // 6. Nat-domain admissible: `n :: Nat` DOES instantiate `forall (x :: Nat). f x == 1`.
+        let hyps6 = vec![forall_nat("x", eq(app("f", vec![var("x")]), num(1)))];
+        let used6 = grind_solve(&hyps6, hyps6.len(), &eq(app("f", vec![var("n")]), num(1)), &sorts)
+            .expect("Nat variable n should instantiate forall (x :: Nat)");
+        assert_eq!(used6, vec![0]);
+
+        // 7. Nat-domain via proven non-negativity: `k :: Int` with `k >= 0` DOES instantiate `forall (x :: Nat)`.
+        let hyps7 = vec![
+            ge(var("k"), num(0)),
+            forall_nat("x", eq(app("f", vec![var("x")]), num(1))),
+        ];
+        let used7 = grind_solve(&hyps7, hyps7.len(), &eq(app("f", vec![var("k")]), num(1)), &sorts)
+            .expect("Int variable k with k >= 0 should instantiate forall (x :: Nat)");
+        assert_eq!(used7, vec![0, 1]);
     }
 }

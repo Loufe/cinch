@@ -1,0 +1,46 @@
+-- expect: run 0
+-- modules: fixture/steps.cinch
+import data/bool as bool
+import fixture/steps
+import data/nat
+import data/result
+import data/bytes
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+
+codata Pulse = {
+  out: Nat,
+  rest: Later Pulse,
+}
+
+corec scan: Nat -> Pulse
+corec scan s = Pulse {
+  out = s,
+  rest = delay (\() -> scan (advance s))
+}
+
+#[decreases(n)]
+drive: Pulse -> Nat -> Nat -> Nat -> [IO] Nat
+drive xs n stop acc =
+  if n == 0 then acc else do
+    x <- produce xs.out
+    case classify x of
+      Err msg -> do
+        _ <- ioWrite (to-bytes msg)
+        _ <- produce (force xs.rest).out
+        acc
+      Ok keep -> if bool/not keep then drive (force xs.rest) (n - 1) stop acc else do
+        _ <- ioWrite (to-bytes "+")
+        if x == stop then acc + x else drive (force xs.rest) (n - 1) stop (acc + x)
+
+run: Nat -> Nat -> [IO] Nat
+run n stop = do
+  value <- drive (scan 1) n stop 0
+  _ <- ioWrite (to-bytes "|")
+  value
+
+main: [IO] Int
+main = do
+  empty <- run 0 3
+  early <- run 20 3
+  failed <- run 20 5
+  if empty == 0 && early == 4 && failed == 4 then 0 else 1

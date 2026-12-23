@@ -7,59 +7,59 @@ use cinch::driver::Mode;
 const SOURCES: [(&str, &str); 14] = [
     (
         "Effect.Buffered",
-        include_str!("../prelude/Effect/Buffered.cinch"),
+        include_str!("../../packages/stdlib/effect/buffered.cinch"),
     ),
     (
         "Effect.Buffered.Core",
-        include_str!("../prelude/Effect/Buffered/Core.cinch"),
+        include_str!("../../packages/stdlib/effect/buffered/core.cinch"),
     ),
     (
         "Effect.Buffered.Internal.Cell",
-        include_str!("../prelude/Effect/Buffered/Internal/Cell.cinch"),
+        include_str!("../../packages/stdlib/effect/buffered/internal/cell.cinch"),
     ),
     (
         "Effect.Buffered.Internal.Scan",
-        include_str!("../prelude/Effect/Buffered/Internal/Scan.cinch"),
+        include_str!("../../packages/stdlib/effect/buffered/internal/scan.cinch"),
     ),
     (
         "Effect.Buffered.Reader",
-        include_str!("../prelude/Effect/Buffered/Reader.cinch"),
+        include_str!("../../packages/stdlib/effect/buffered/reader.cinch"),
     ),
     (
         "Effect.Buffered.Writer",
-        include_str!("../prelude/Effect/Buffered/Writer.cinch"),
+        include_str!("../../packages/stdlib/effect/buffered/writer.cinch"),
     ),
     (
         "Effect.Scanner",
-        include_str!("../prelude/Effect/Scanner.cinch"),
+        include_str!("../../packages/stdlib/effect/scanner.cinch"),
     ),
     (
         "Effect.Scanner.Split",
-        include_str!("../prelude/Effect/Scanner/Split.cinch"),
+        include_str!("../../packages/stdlib/effect/scanner/split.cinch"),
     ),
     (
         "Effect.Stream",
-        include_str!("../prelude/Effect/Stream.cinch"),
+        include_str!("../../packages/stdlib/effect/stream.cinch"),
     ),
     (
         "Data.Bytes.Build",
-        include_str!("../prelude/Data/Bytes/Build.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/build.cinch"),
     ),
     (
         "Data.Bytes.Utf8",
-        include_str!("../prelude/Data/Bytes/Utf8.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
     ),
     (
         "Data.Bytes.Word",
-        include_str!("../prelude/Data/Bytes/Word.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
     ),
     (
         "Data.Unicode.Kernel",
-        include_str!("../prelude/Data/Unicode/Kernel.cinch"),
+        include_str!("../../packages/stdlib/data/unicode/kernel.cinch"),
     ),
     (
         "Data.Unicode.Tables",
-        include_str!("../prelude/Data/Unicode/Tables.cinch"),
+        include_str!("../../packages/stdlib/data/unicode/tables.cinch"),
     ),
 ];
 
@@ -121,7 +121,7 @@ fn buffered_continuation_cells_require_io_and_hide_storage() {
     let accepted = project();
     std::fs::write(
         accepted.path().join("Main.cinch"),
-        "-- | Positive controls for effectful cell use.\nmodule Main where\n  import Effect.Buffered.Internal.Cell\n  import Data.Nat\n  -- | Allocate with the required region effect.\n  good-new :: forall r. Nat ->{IO r} IoCell r Nat\n  good-new value = cell-new value\n  -- | Read with the required region effect.\n  good-read :: forall r. IoCell r Nat ->{IO r} Nat\n  good-read cell = cell-read cell\n  -- | Write with the required region effect.\n  good-write :: forall r. IoCell r Nat ->{IO r} Unit\n  good-write cell = cell-write cell 0\n  -- | Typecheck-only sentinel.\n  main :: Int\n  main = 0\n",
+        common::cinch_corpus::source("lib_buffered_io", "buffered_continuation_cells_require_io_and_hide_storage"),
     )
     .unwrap();
     common::drive_with_profile(
@@ -134,15 +134,13 @@ fn buffered_continuation_cells_require_io_and_hide_storage() {
     )
     .unwrap();
     for declaration in [
-        "bad :: forall r. Nat -> IoCell r Nat\n  bad value = cell-new value",
-        "bad :: forall r. IoCell r Nat -> Nat\n  bad cell = cell-read cell",
-        "bad :: forall r. IoCell r Nat -> Unit\n  bad cell = cell-write cell 0",
-        "bad :: forall r. IoCell r Nat -> Array Nat\n  bad cell = case cell of StoredCell storage -> storage",
+        common::cinch_corpus::source("lib_buffered_io", "buffered_continuation_cells_require_io_and_hide_storage_2"),
+        common::cinch_corpus::source("lib_buffered_io", "buffered_continuation_cells_require_io_and_hide_storage_3"),
+        common::cinch_corpus::source("lib_buffered_io", "buffered_continuation_cells_require_io_and_hide_storage_4"),
+        common::cinch_corpus::source("lib_buffered_io", "buffered_continuation_cells_require_io_and_hide_storage_5"),
     ] {
         let directory = project();
-        let source = format!(
-            "-- | Deliberate rejection of a missing I/O effect.\nmodule Main where\n  import Effect.Buffered.Internal.Cell\n  import Data.Nat\n  -- | This intentionally invalid definition omits its required I/O effect.\n  {declaration}\n  -- | Typecheck-only sentinel.\n  main :: Int\n  main = 0\n"
-        );
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("lib_buffered_io", "buffered_continuation_cells_require_io_and_hide_storage_6"), &[("_n_declaration", &(declaration).to_string())]);
         std::fs::write(directory.path().join("Main.cinch"), source).unwrap();
         let result = common::drive_with_profile(
             Mode::Check,
@@ -162,12 +160,12 @@ fn buffered_family_declarations_have_canonical_documentation() {
     for (name, source) in SOURCES.into_iter().filter(|(name, _)| {
         name.starts_with("Effect.Buffered") || name.starts_with("Effect.Scanner")
     }) {
-        let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+        let parsed = common::stage3_cli::doc_extract(source, Some(name), name).unwrap();
         assert!(parsed.doc.is_some());
         assert!(parsed.diagnostics.is_empty());
         assert!(parsed.orphans.is_empty());
         let mut declarations = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
         for declaration in declarations {
             let doc = declaration.doc.as_ref().unwrap();
             assert!(!doc.legacy);

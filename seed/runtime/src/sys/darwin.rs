@@ -26,11 +26,6 @@ pub(crate) type Key = usize;
 /// excluded.
 pub(crate) const PATH_MAX: usize = 1024;
 
-/// `O_RDONLY`.
-const O_RDONLY: i32 = 0;
-/// `O_CLOEXEC`: the descriptor must not survive an `exec`.
-const O_CLOEXEC: i32 = 0x100_0000;
-
 /// `PROT_NONE`.
 const PROT_NONE: i32 = 0;
 /// `PROT_READ`.
@@ -58,15 +53,6 @@ mod c {
 
     unsafe extern "C" {
         pub(super) fn CC_SHA256(data: *const c_void, len: u32, digest: *mut u8) -> *mut u8;
-        pub(super) fn CC_SHA512(data: *const c_void, len: u32, digest: *mut u8) -> *mut u8;
-        pub(super) fn CCHmac(
-            algorithm: u32,
-            key: *const c_void,
-            key_len: usize,
-            data: *const c_void,
-            data_len: usize,
-            mac_out: *mut c_void,
-        );
         pub(super) fn write(fd: i32, buf: *const u8, n: usize) -> isize;
         pub(super) fn read(fd: i32, buf: *mut u8, n: usize) -> isize;
         pub(super) fn close(fd: i32) -> i32;
@@ -121,16 +107,6 @@ mod c {
         pub(super) fn dlopen(path: *const u8, mode: i32) -> *mut c_void;
         pub(super) fn dlsym(handle: *mut c_void, symbol: *const u8) -> *mut c_void;
         pub(super) fn dlclose(handle: *mut c_void) -> i32;
-        pub(super) fn kqueue() -> i32;
-        pub(super) fn kevent(
-            kq: i32,
-            changelist: *const super::Kevent,
-            nchanges: i32,
-            eventlist: *mut super::Kevent,
-            nevents: i32,
-            timeout: *const super::Timespec,
-        ) -> i32;
-        pub(super) fn pipe(fds: *mut i32) -> i32;
         pub(super) fn sysctlbyname(
             name: *const u8,
             oldp: *mut c_void,
@@ -144,8 +120,6 @@ mod c {
     }
 }
 
-/// `kCCHmacAlgSHA256` from `<CommonCrypto/CommonHMAC.h>`.
-const CC_HMAC_ALG_SHA256: u32 = 2;
 
 pub(crate) fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     let len = u32::try_from(data.len()).ok()?;
@@ -155,30 +129,6 @@ pub(crate) fn sha256(data: &[u8]) -> Option<[u8; 32]> {
     (!result.is_null()).then_some(digest)
 }
 
-pub(crate) fn sha512(data: &[u8]) -> Option<[u8; 64]> {
-    let len = u32::try_from(data.len()).ok()?;
-    let mut digest = [0u8; 64];
-    // CommonCrypto reads exactly len bytes and writes 64 bytes to digest.
-    let result = unsafe { c::CC_SHA512(data.as_ptr().cast(), len, digest.as_mut_ptr()) };
-    (!result.is_null()).then_some(digest)
-}
-
-pub(crate) fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
-    let mut mac = [0u8; 32];
-    // CommonCrypto reads `key.len()` and `message.len()` bytes (zero-length
-    // slices are accepted without dereferencing) and writes 32 bytes to `mac`.
-    unsafe {
-        c::CCHmac(
-            CC_HMAC_ALG_SHA256,
-            key.as_ptr().cast(),
-            key.len(),
-            message.as_ptr().cast(),
-            message.len(),
-            mac.as_mut_ptr().cast(),
-        );
-    }
-    mac
-}
 
 /// The error number of a call that answered `last`: 0 when the answer is
 /// a value, and `__error()`'s number when it is negative. Every call
@@ -299,10 +249,6 @@ pub(crate) fn close(fd: i64) -> (i64, i64) {
 pub(crate) fn open(name: &[u8], flags: i32) -> (i64, i64) {
     // The mode is read only with `O_CREAT`, which no caller here sets.
     pair(i64::from(unsafe { c::open(name.as_ptr(), flags, 0i32) }))
-}
-
-pub(crate) fn open_read(name: &[u8]) -> (i64, i64) {
-    open(name, O_RDONLY | O_CLOEXEC)
 }
 
 pub(crate) fn getenv(name: &[u8]) -> *const u8 {
@@ -503,97 +449,3 @@ pub(crate) fn sysctl_flag_nul(name_nul: &[u8]) -> bool {
     };
     rc == 0 && val != 0
 }
-
-// ---------------------------------------------------------------------------
-// File watching (kqueue EVFILT_VNODE + non-blocking wakeup pipe)
-// ---------------------------------------------------------------------------
-
-/// `O_EVTONLY` on Darwin: open a vnode solely for event notifications so
-/// watching a directory does not block unmount or consume extra locks.
-const O_EVTONLY: i32 = 0x8000;
-const F_SETFD: i32 = 2;
-const FD_CLOEXEC: i32 = 1;
-const F_GETFL: i32 = 3;
-const F_SETFL: i32 = 4;
-const O_NONBLOCK: i32 = 0x0004;
-
-/// Darwin `struct kevent`.
-#[repr(C)]
-#[derive(Copy, Clone, Default)]
-pub(crate) struct Kevent {
-    pub ident: usize,
-    pub filter: i16,
-    pub flags: u16,
-    pub fflags: u32,
-    pub data: isize,
-    pub udata: *mut c_void,
-}
-
-/// Darwin `struct timespec`.
-#[repr(C)]
-#[derive(Copy, Clone)]
-pub(crate) struct Timespec {
-    pub tv_sec: isize,
-    pub tv_nsec: isize,
-}
-
-pub(crate) fn kqueue_create() -> (i64, i64) {
-    let (fd, err) = pair(i64::from(unsafe { c::kqueue() }));
-    if fd >= 0 {
-        unsafe {
-            c::fcntl(fd as i32, F_SETFD, FD_CLOEXEC);
-        }
-    }
-    (fd, err)
-}
-
-pub(crate) fn kevent_wait(
-    kq: i64,
-    changes: &[Kevent],
-    events: &mut [Kevent],
-    timeout_ms: Option<u64>,
-) -> (i64, i64) {
-    let ts = timeout_ms.map(|ms| Timespec {
-        tv_sec: (ms / 1000) as isize,
-        tv_nsec: ((ms % 1000) * 1_000_000) as isize,
-    });
-    let ts_ptr = match &ts {
-        Some(t) => t as *const Timespec,
-        None => std::ptr::null(),
-    };
-    pair(i64::from(unsafe {
-        c::kevent(
-            kq as i32,
-            changes.as_ptr(),
-            changes.len() as i32,
-            events.as_mut_ptr(),
-            events.len() as i32,
-            ts_ptr,
-        )
-    }))
-}
-
-pub(crate) fn open_evtonly(path_nul: &[u8]) -> (i64, i64) {
-    pair(i64::from(unsafe {
-        c::open(path_nul.as_ptr(), O_EVTONLY | O_CLOEXEC, 0i32)
-    }))
-}
-
-pub(crate) fn pipe_nonblock() -> Result<(i64, i64), i64> {
-    let mut fds = [0i32; 2];
-    let (r, e) = pair(i64::from(unsafe { c::pipe(fds.as_mut_ptr()) }));
-    if r < 0 {
-        return Err(e);
-    }
-    for &fd in &fds {
-        unsafe {
-            c::fcntl(fd, F_SETFD, FD_CLOEXEC);
-            let fl = c::fcntl(fd, F_GETFL);
-            if fl >= 0 {
-                c::fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-            }
-        }
-    }
-    Ok((i64::from(fds[0]), i64::from(fds[1])))
-}
-

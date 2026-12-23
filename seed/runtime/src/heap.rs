@@ -37,7 +37,7 @@
 //!   blocks and bytes, peak live bytes). The rest count only Cinch value
 //!   blocks, the ones with a header word ([`crate::block`]): cumulative
 //!   header blocks and their bytes including the header, how many of them
-//!   were born immortal (interned `Sym` cells; static blocks live in the
+//!   were born immortal (interned `Symbol` cells; static blocks live in the
 //!   data section and are never allocated), how many were freed (by
 //!   `cinch_free` or the drop machinery of [`crate::rc`]), and how many
 //!   are live (`header-blocks - freed`, immortal ones included).
@@ -85,29 +85,31 @@ pub const DEFAULT_HEAP_LIMIT: u64 = 8 << 30;
 /// The counters of one thread (on its small heap), or of the threads
 /// that have none ([`UNHOMED`]). The stats line's values are the sums
 /// over every tally.
+#[repr(C)]
 pub(crate) struct Tally {
+    /// Bytes this thread has added to [`Live::reserved`] beyond its own
+    /// net allocation, spent before it touches the shared counter again
+    /// ([`charge`]). Always 0 in [`UNHOMED`]. Kept first at a fixed ABI
+    /// offset for `@cinch.typed.alloc.ctor.{8,16,24}`.
+    pub(crate) credit: AtomicU64,
     blocks: AtomicU64,
     bytes: AtomicU64,
     header_blocks: AtomicU64,
     header_bytes: AtomicU64,
     immortal: AtomicU64,
     freed: AtomicU64,
-    /// Bytes this thread has added to [`Live::reserved`] beyond its own
-    /// net allocation, spent before it touches the shared counter again
-    /// ([`charge`]). Always 0 in [`UNHOMED`].
-    credit: AtomicU64,
 }
 
 impl Tally {
     const fn new() -> Self {
         Tally {
+            credit: AtomicU64::new(0),
             blocks: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             header_blocks: AtomicU64::new(0),
             header_bytes: AtomicU64::new(0),
             immortal: AtomicU64::new(0),
             freed: AtomicU64::new(0),
-            credit: AtomicU64::new(0),
         }
     }
 }
@@ -351,6 +353,7 @@ fn reserve(credit: &AtomicU64, need: u64) {
         // here on.
         MODE.store(EXACT, Relaxed);
         credit.store(0, Relaxed);
+        crate::small::sync_fast_sole_heap();
         let reserved = LIVE.reserved.fetch_sub(CREDIT, Relaxed) - CREDIT;
         check_cap(reserved);
     }
@@ -481,15 +484,23 @@ pub(crate) fn fast_alloc_enabled() -> bool {
     SLOW_ALLOC_HOOKS.load(Relaxed) == 0
 }
 
-/// Whether generated code may pop directly from `CINCH_FAST_SOLE_HEAP`:
-/// requires zero active slow hooks AND no `CINCH_ALLOC_STATS`, `CINCH_LEAK_CHECK`,
-/// `CINCH_RC_DEBUG`, or `CINCH_HEAP_LIMIT`.
+/// Whether generated code may pop directly from `CINCH_FAST_SOLE_HEAP_V2`:
+/// requires zero active slow hooks, `MODE == BATCHED`, and no
+/// `CINCH_ALLOC_STATS`, `CINCH_LEAK_CHECK`, `CINCH_RC_DEBUG`, or explicit
+/// `CINCH_HEAP_LIMIT`.
 pub(crate) fn inline_alloc_allowed() -> bool {
     if !fast_alloc_enabled() {
         return false;
     }
     let c = &*CONFIG;
-    !c.stats && !c.leak_check && !c.rc_debug && !c.explicit_limit
+    if c.stats || c.leak_check || c.rc_debug || c.explicit_limit {
+        return false;
+    }
+    if MODE.load(Relaxed) == UNREAD {
+        LIMIT.store(if c.limit == 0 { u64::MAX } else { c.limit }, Relaxed);
+        let _ = MODE.compare_exchange(UNREAD, BATCHED, Relaxed, Relaxed);
+    }
+    MODE.load(Relaxed) == BATCHED
 }
 
 #[inline(always)]
@@ -745,15 +756,40 @@ pub(crate) unsafe fn free_raw_system(ptr: *mut u8, layout: Layout) {
 /// `base` is the start of a live block [`alloc_block`] returned, not
 /// used again.
 #[inline(always)]
+pub(crate) unsafe fn try_free_small_fast(local: Option<&Heap>, base: *mut u8) -> bool {
+    if fast_free_enabled() && small::owns(base) {
+        count_freed(local);
+        discharge(local, unsafe { small::block_size(base) });
+        unsafe { small::free(base, local) };
+        true
+    } else {
+        false
+    }
+}
+
+#[inline(always)]
 pub(crate) unsafe fn free_block(local: Option<&Heap>, base: *mut u8, layout: impl FnOnce() -> Layout) {
     count_freed(local);
-    if fast_free_enabled() {
-        if small::owns(base) {
-            discharge(local, unsafe { small::block_size(base) });
-            unsafe { small::free(base, local) };
-        } else {
-            unsafe { free_system(local, base, layout()) };
-        }
+    let fast = fast_free_enabled();
+    if fast && small::owns(base) {
+        discharge(local, unsafe { small::block_size(base) });
+        unsafe { small::free(base, local) };
+    } else {
+        unsafe { free_block_fallback(local, base, fast, layout) };
+    }
+}
+
+// Keep allocator dispatch and layout reconstruction off the small-block
+// release path. Use the same hook snapshot that selected this path.
+#[inline(never)]
+unsafe fn free_block_fallback(
+    local: Option<&Heap>,
+    base: *mut u8,
+    fast: bool,
+    layout: impl FnOnce() -> Layout,
+) {
+    if fast {
+        unsafe { free_system(local, base, layout()) };
         return;
     }
     if let Some(freed) = unsafe { crate::allocator::try_free_custom(base) } {
@@ -1159,5 +1195,29 @@ mod tests {
         assert!(n1 >= n0 + 4096);
         assert!(peak >= 4096);
         drop(v);
+    }
+
+    #[test]
+    fn inline_credit_accounting_never_underflows_live_reserved() {
+        let local = small::local().expect("small heap available");
+        // Ensure MODE is initialized.
+        charge(Some(local), 24);
+        discharge(Some(local), 24);
+        // Simulate 200,000 inline-allocated + runtime-freed cycles (4.8 MiB total,
+        // far exceeding CREDIT = 64 KiB) using the exact protocol emitted by
+        // `@cinch.typed.alloc.ctor.{8,16,24}`: decrement `credit` when `credit >= 24`,
+        // otherwise fall back to `charge`.
+        for _ in 0..200_000 {
+            let cr = local.tally.credit.load(Relaxed);
+            if MODE.load(Relaxed) == BATCHED && cr >= 24 {
+                local.tally.credit.store(cr - 24, Relaxed);
+            } else {
+                charge(Some(local), 24);
+            }
+            discharge(Some(local), 24);
+        }
+        // `LIVE.reserved` must remain well below 1 GiB (never wrapped to ~u64::MAX).
+        let reserved = LIVE.reserved.load(Relaxed);
+        assert!(reserved < (1 << 30), "LIVE.reserved underflowed or grew unexpectedly: {reserved}");
     }
 }

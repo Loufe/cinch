@@ -15,11 +15,11 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "seed/tests/fixtures/base64-encoding-vectors.json"
 HELPERS = ROOT / "seed/tests/fixtures/base64-encoding-consumer.cinch"
 MODULES = {
-    "Text.Base64.Encoding": "seed/prelude/Text/Base64/Encoding.cinch",
-    "Effect.Base64": "seed/prelude/Effect/Base64.cinch",
-    "Effect.Stream": "seed/prelude/Effect/Stream.cinch",
-    "Text.Hex": "seed/prelude/Text/Hex.cinch",
-    "Data.Bytes.Word": "seed/prelude/Data/Bytes/Word.cinch",
+    "Text.Base64.Encoding": "packages/stdlib/text/base64/encoding.cinch",
+    "Effect.Base64": "packages/stdlib/effect/base64.cinch",
+    "Effect.Stream": "packages/stdlib/effect/stream.cinch",
+    "Text.Hex": "packages/stdlib/text/hex.cinch",
+    "Data.Bytes.Word": "packages/stdlib/data/bytes/word.cinch",
 }
 GROUPS = [*(f"valid-{i}" for i in range(9)), *(f"malformed-{i}" for i in range(9)), "strict", "buffers", "streams", "long-stream"]
 
@@ -41,11 +41,11 @@ def quoted(value: str) -> str:
 
 def configuration(fixture: dict) -> str:
     """Use public fixed constructors and recorded independent custom alphabet bytes."""
-    entries = ["base64-standard-encoding", "(base64-strict base64-standard-encoding)", "base64-url-encoding", "base64-raw-standard-encoding", "(base64-strict base64-raw-url-encoding)"]
+    entries = ["standard-encoding", "(encoding/strict encoding/standard-encoding)", "url-encoding", "raw-standard-encoding", "(encoding/strict encoding/raw-url-encoding)"]
     for scheme in fixture["schemes"][5:]:
         padding = "None" if scheme["padding"] == -1 else f"(Some {scheme['padding']})"
         entries.append(f"(custom {quoted(scheme['alphabet'])} {padding} {flag(scheme['strict'])})")
-    lines = ["  -- | Select each independent fixture's exact public encoding configuration.", "  configuration :: Nat -> Base64Encoding", "  configuration n ="]
+    lines = ["  -- | Select each independent fixture's exact public encoding configuration.", "  configuration :: Nat -> encoding/Encoding", "  configuration n ="]
     lines += [f"    {'if' if i == 0 else 'else if'} n == {i} then {entry}" for i, entry in enumerate(entries[:-1])]
     lines += [f"    else {entries[-1]}", ""]
     return "\n".join(lines)
@@ -72,20 +72,20 @@ def source(name: str) -> str:
                 checks.append(f"malformed (configuration {index}) {quoted(row['input'])} {quoted(row['decoded'])} {flag(row['error'])}")
     elif name == "strict":
         for row in fixture["strict"]:
-            encoding = "base64-raw-standard-encoding" if row["raw"] else "base64-standard-encoding"
-            checks.append(f"malformed (base64-strict {encoding}) {quoted(row['input'].encode().hex())} {quoted(row['decoded'])} {flag(row['error'])}")
+            encoding = "raw-standard-encoding" if row["raw"] else "standard-encoding"
+            checks.append(f"malformed (encoding/strict {encoding}) {quoted(row['input'].encode().hex())} {quoted(row['decoded'])} {flag(row['error'])}")
         checks += ["precise-errors ()", "configuration-errors ()", "text-conversion ()"]
         for row in fixture["construct"]:
             alphabet = bytes.fromhex(row["input"])
             if len(alphabet) != 64:
-                pattern = f"Base64AlphabetLength {len(alphabet)}"
+                pattern = f"encoding/AlphabetLength {len(alphabet)}"
             elif "newline" in row["reference_failure"]:
                 offset = next(i for i, value in enumerate(alphabet) if value in (10, 13))
                 pattern = f"Base64AlphabetNewline {offset}"
             else:
                 offset = next(i for i, value in enumerate(alphabet) if value in alphabet[:i])
                 pattern = f"Base64AlphabetDuplicate {offset}"
-            checks.append(f"(case base64-encoding (hex {quoted(row['input'])}) of Err ({pattern}) -> True; other -> False)")
+            checks.append(f"(case encoding/encoding (hex {quoted(row['input'])}) of Err ({pattern}) -> True; other -> False)")
     elif name == "buffers":
         checks = ["buffers ()", "aliases ()"]
     elif name == "streams":

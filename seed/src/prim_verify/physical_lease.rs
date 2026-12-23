@@ -85,6 +85,7 @@ fn physical_origin(arguments: std::fmt::Arguments<'_>) -> String {
 
 /// These constructors are private to the checked evaluator. A Bool parameter,
 /// nominal Obj/Bytes, raw pointer or serialized event cannot create one.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 enum PhysicalEffect {
     Allocate { generation: u64, base: NodeId, bytes: NodeId, success: NodeId },
@@ -109,6 +110,7 @@ enum PhysicalEffect {
     Access { address: NodeId, bytes: u64, write: bool, permission: NodeId },
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct PhysicalEvent {
     reach: NodeId,
@@ -451,7 +453,7 @@ fn lower_physical_foreign(
 fn physical_raw_origin(source: Option<&CheckedCoreAssertionContext<'_>>, name: &str,
     bits: u16, write: bool,
     production: Option<&crate::driver::CountedProgramView<'_>>) -> Result<String, String> {
-    let identity = crate::core::GlobalId(name.to_owned());
+    let identity = crate::core::GlobalId::from_interned(name.to_owned().into());
     let (definition, program, scheme, profile) = if let Some(view) = production {
         (view.definition(&identity)?, view.program(), view.scheme(&identity)?, Some(view.profile()))
     } else {
@@ -713,30 +715,14 @@ fn actual_vector_body_certificate(pod: PodContext<'_>,
 
 fn lower_actual_pure_primitive_body(g: &mut SemGraph, primitive: &crate::core::PrimPlan,
     body_index: usize, arguments: &[CoreVal], reach: NodeId, uf: &mut UfRegistry) -> Result<NodeId, String> {
-    use crate::core::PrimAbiTy;
     let body = primitive.bodies.get(body_index).ok_or("actual retained pure body is absent")?;
     if body.family != "llvm" { return Err("actual pure runtime variant is not LLVM".into()); }
-    let integer = |ty: &PrimAbiTy| match ty {
-        PrimAbiTy::Int { bits, .. } => u16::try_from(*bits).map(SemTy::Bv)
-            .map_err(|_| "actual pure primitive scalar is too wide".to_owned()),
-        _ => Err("actual pure dispatch primitive requires its machine scalar ABI".into()),
-    };
-    let parameters = primitive.args.iter().enumerate().map(|(index, ty)| Ok(SemParam {
-        index, name: format!("actual_arg_{index}"), ty: integer(ty)?,
-        signed: matches!(ty, PrimAbiTy::Int { signed: true, .. }) })).collect::<Result<Vec<_>, String>>()?;
-    let returned_type = integer(&primitive.res)?;
-    let lowered = lower_llvm_fragment(&body.fragment, &parameters, returned_type).map_err(|error| error.to_string())?;
-    let args = arguments.iter().zip(&parameters).map(|(argument, parameter)|
-        coerce_bv(g, argument.as_scalar()?, parameter.ty)).collect::<Result<Vec<_>, _>>()?;
-    let map = g.import_graph(&lowered.graph, &args);
-    let (value, poison) = lowered.result.as_scalar().ok_or("actual pure primitive returned an aggregate")?;
-    let invalid = g.or(map[lowered.ub_cond.0 as usize], map[poison.0 as usize]);
+    let body = std::sync::Arc::new(PrimBody::from_plan(primitive, &body.fragment)
+        .ok_or("actual pure dispatch primitive requires its machine scalar ABI")?);
+    let arguments = arguments.iter().map(CoreVal::as_scalar).collect::<Result<Vec<_>, _>>()?;
+    let (result, invalid) = apply_prim_body(g, &body, &arguments, reach)?;
     uf.faults.push(g.and(reach, invalid));
-    let result = map[value.0 as usize];
-    match returned_type {
-        SemTy::Bv(bits) if bits < 64 => Ok(g.bv_zext(result, 64)),
-        _ => Ok(result),
-    }
+    Ok(result)
 }
 
 fn lower_actual_vector_primitive_body(g: &mut SemGraph, pod: PodContext<'_>,
@@ -778,7 +764,7 @@ fn lower_actual_primitive_dispatch(g: &mut SemGraph, name: &str, arguments: &[Co
         && primitive.res == (A::Int { bits: 64, signed: false }) && !primitive.res_bool;
     if memory_effect.is_none() && !vector_candidate
         && (!primitive.pure || primitive.runtime_variants.is_empty()) { return Ok(None) }
-    let definition = pod_checked_definition(pod, &crate::core::GlobalId(name.to_owned()))?;
+    let definition = pod_checked_definition(pod, &crate::core::GlobalId::from_interned(name.to_owned().into()))?;
     if arguments.len() != primitive.arity || arguments.len() != definition.arity() {
         return Err("actual dispatched primitive differs from its checked runtime telescope".into());
     }
@@ -847,7 +833,7 @@ fn lower_checked_vector_call(g: &mut SemGraph, name: &str, arguments: &[CoreVal]
         return lower_actual_primitive_dispatch(g, name, arguments, reach, dma, pod, uf);
     };
     let program = pod_actual_program(pod)?;
-    let definition = pod_checked_definition(pod, &crate::core::GlobalId(name.to_owned()))?;
+    let definition = pod_checked_definition(pod, &crate::core::GlobalId::from_interned(name.to_owned().into()))?;
     let profile = pod_checked_profile(pod)?;
     let primitive = program.prims.iter().find(|primitive| primitive.unit == name)
         .ok_or("vector application has no actual checked primitive plan")?;
@@ -926,6 +912,7 @@ pub fn build_core_vector_assertion_obligation_with_context(
         Some(context), None, physical, requests, None, None, CoreActivationContract::AllAmbientStates)
 }
 
+#[crate::grows_stack]
 fn physical_type_contains(ty: &Ty, owner: &Ty) -> bool {
     if ty == owner { return true; }
     match ty {
@@ -935,6 +922,7 @@ fn physical_type_contains(ty: &Ty, owner: &Ty) -> bool {
     }
 }
 
+#[crate::grows_stack]
 fn physical_handles(value: &CoreVal, headers: &mut Vec<usize>, addresses: &mut Vec<NodeId>) {
     match value {
         CoreVal::PhysicalAtomic(index) => headers.push(*index),

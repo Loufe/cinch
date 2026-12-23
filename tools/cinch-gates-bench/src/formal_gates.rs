@@ -562,7 +562,7 @@ fn collect_spec_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 pub fn discover_wave_spec_files(repo_root: &Path) -> Vec<PathBuf> {
-    let prelude = repo_root.join("seed/prelude");
+    let prelude = repo_root.join("packages/stdlib");
     let mut found = Vec::new();
     for root_name in WAVE_SPEC_ROOTS {
         let root_dir = prelude.join(root_name);
@@ -575,7 +575,7 @@ pub fn discover_wave_spec_files(repo_root: &Path) -> Vec<PathBuf> {
 }
 
 fn gate_wave_proof_modules(cinch_bin: &str, repo_root: &Path) -> JsonValue {
-    let prelude = repo_root.join("seed/prelude");
+    let prelude = repo_root.join("packages/stdlib");
     let mut checks: Vec<JsonValue> = Vec::new();
     let mut passed = true;
 
@@ -820,7 +820,7 @@ pub fn decode_cpk_module_doc(cpk_path: &Path, target_module: &str) -> Result<Opt
 }
 
 fn gate_wave_cache_line_audit(cinch_bin: &str, repo_root: &Path) -> JsonValue {
-    let spsc_src = repo_root.join("seed/prelude/Engine/Ring/Spsc.cinch");
+    let spsc_src = repo_root.join("packages/stdlib/engine/ring/spsc.cinch");
     if !spsc_src.is_file() {
         return JsonValue::object(vec![
             ("gate", JsonValue::from("wave_cache_line_audit")),
@@ -942,9 +942,9 @@ fn gate_wave_cache_line_audit(cinch_bin: &str, repo_root: &Path) -> JsonValue {
 
 fn gate_wave_prim_verify_jpl(cinch_bin: &str, repo_root: &Path) -> JsonValue {
     let targets = [
-        repo_root.join("seed/prelude/Prim/SimdExt.cinch"),
-        repo_root.join("seed/prelude/Prim/Wide.cinch"),
-        repo_root.join("seed/prelude/Text/Crc64.cinch"),
+        repo_root.join("packages/stdlib/prim/simd-ext.cinch"),
+        repo_root.join("packages/stdlib/prim/wide.cinch"),
+        repo_root.join("packages/stdlib/text/crc64.cinch"),
     ];
     let mut checks: Vec<JsonValue> = Vec::new();
     let mut passed = true;
@@ -1020,9 +1020,9 @@ fn gate_wave_prim_verify_jpl(cinch_bin: &str, repo_root: &Path) -> JsonValue {
 
 fn gate_wave_audit_unsafe(cinch_bin: &str, repo_root: &Path) -> JsonValue {
     let targets = [
-        repo_root.join("seed/prelude/Prim/Atomic.cinch"),
-        repo_root.join("seed/prelude/Prim/Sys/Io/Linux.cinch"),
-        repo_root.join("seed/prelude/Prim/Sys/Io/Darwin.cinch"),
+        repo_root.join("packages/stdlib/prim/atomic.cinch"),
+        repo_root.join("packages/stdlib/prim/sys/io/linux.cinch"),
+        repo_root.join("packages/stdlib/prim/sys/io/darwin.cinch"),
     ];
     let mut checks: Vec<JsonValue> = Vec::new();
     let mut passed = true;
@@ -1189,7 +1189,7 @@ pub fn print_wave_sweep_table(summary: &JsonValue) {
         } else if gname == "wave_prim_verify_jpl" {
             for chk in checks {
                 let f = chk.get("file").and_then(|v| v.as_str()).unwrap_or("");
-                let rel = f.split("seed/prelude/").last().unwrap_or(f);
+                let rel = f.split("packages/stdlib/").last().unwrap_or(f);
                 let label = format!("prim-jpl: {rel}");
                 let ver = chk.get("verified").and_then(|v| v.as_u64()).unwrap_or(0);
                 let tot = chk
@@ -1213,7 +1213,7 @@ pub fn print_wave_sweep_table(summary: &JsonValue) {
         } else if gname == "wave_proof_modules" {
             for chk in checks {
                 let f = chk.get("file").and_then(|v| v.as_str()).unwrap_or("");
-                let rel = f.split("seed/prelude/").last().unwrap_or(f);
+                let rel = f.split("packages/stdlib/").last().unwrap_or(f);
                 let label = format!("impl-proof: {rel}");
                 let ok = chk.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
                 let viols = if ok { 0 } else { 1 };
@@ -1241,7 +1241,7 @@ pub fn print_wave_sweep_table(summary: &JsonValue) {
         } else if gname == "wave_audit_unsafe" {
             for chk in checks {
                 let f = chk.get("file").and_then(|v| v.as_str()).unwrap_or("");
-                let rel = f.split("seed/prelude/").last().unwrap_or(f);
+                let rel = f.split("packages/stdlib/").last().unwrap_or(f);
                 let label = format!("unsafe-audit: {rel}");
                 let u = chk.get("unsafe").and_then(|v| v.as_u64()).unwrap_or(0);
                 let atom = chk.get("atomics").and_then(|v| v.as_u64()).unwrap_or(0);

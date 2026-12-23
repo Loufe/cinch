@@ -42,6 +42,13 @@ fn item_sort_key(field: &str, item: &Json) -> SortKey {
     SortKey::Canonical(canonical)
 }
 
+/// A resumed build must request specializations in the same order as
+/// the pass that discovered them. Use the pin merge order for both.
+pub(crate) fn normalize_module_units(units: &mut Vec<Json>) {
+    units.sort_by_cached_key(|unit| item_sort_key("units", unit));
+    units.dedup();
+}
+
 fn collect_array_set(field: &str, val: Option<&Json>) -> Result<BTreeMap<SortKey, Json>, String> {
     let mut map = BTreeMap::new();
     let Some(val) = val else {
@@ -362,13 +369,13 @@ mod tests {
 
     #[test]
     fn merges_module_object_roots_maps_concurrently() {
-        let base = parse(r#"{"schema": 1, "modules": {"Cinch.A": [{"classes": "O", "symbol": "Cinch.A.f"}]}}"#);
-        let ours = parse(r#"{"schema": 1, "modules": {"Cinch.A": [{"classes": "O", "symbol": "Cinch.A.f"}], "Cinch.B": [{"classes": "R", "symbol": "Cinch.B.g"}]}}"#);
-        let theirs = parse(r#"{"schema": 1, "modules": {"Cinch.A": [{"classes": "O", "symbol": "Cinch.A.f"}, {"classes": "R", "symbol": "Cinch.A.h"}]}}"#);
+        let base = parse(r#"{"schema": 1, "modules": {"alpha": [{"classes": "O", "symbol": "alpha.f"}]}}"#);
+        let ours = parse(r#"{"schema": 1, "modules": {"alpha": [{"classes": "O", "symbol": "alpha.f"}], "beta": [{"classes": "R", "symbol": "beta.g"}]}}"#);
+        let theirs = parse(r#"{"schema": 1, "modules": {"alpha": [{"classes": "O", "symbol": "alpha.f"}, {"classes": "R", "symbol": "alpha.h"}]}}"#);
         let merged = merge_roots_json(&base, &ours, &theirs).unwrap();
         let mods = merged.get("modules").unwrap().as_object().unwrap();
-        assert_eq!(mods["Cinch.A"].as_array().unwrap().len(), 2);
-        assert_eq!(mods["Cinch.B"].as_array().unwrap().len(), 1);
+        assert_eq!(mods["alpha"].as_array().unwrap().len(), 2);
+        assert_eq!(mods["beta"].as_array().unwrap().len(), 1);
     }
 
     #[test]

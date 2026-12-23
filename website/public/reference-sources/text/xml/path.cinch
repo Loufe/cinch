@@ -1,0 +1,274 @@
+-- | Wireform's XPath subset and context-preserving XML cursors.
+
+import text/xml/value as value
+import data/list as list
+import algebra/semigroup
+import data/char
+import data/list (reverse)
+import data/nat
+import data/result
+import data/string hiding (from-int, from-i64)
+import text/scan (string-strip, string-unwords, string-words)
+import text/xml (QualifiedName, Qualified, SaxAttribute, SaxAttr)
+import text/xml/value (Text, ValueEnd, value-children, value-attributes, value-name, value-text)
+
+export Cursor (..), XmlCursorEnd, cursor, cursor-node, cursor-parent
+export cursor-children, cursor-descendants, cursor-ancestors
+export cursor-following, cursor-preceding
+export PathStep, Child, Descendant, AttributePath, Position, Equals, Self, Parent
+export parse-path, query, query-path, query-cursors, normalize-space
+
+-- | A node, its parent cursor, and sibling context in both directions.
+data Cursor
+  | Cursor: value/Node -> Cursor -> list/List value/Node -> list/List value/Node -> Cursor
+  | XmlCursorEnd: Cursor
+
+-- | Construct a cursor at the root of a query.
+cursor: value/Node -> Cursor
+cursor node = Cursor node XmlCursorEnd list/Nil list/Nil
+
+-- | Read the selected node.
+cursor-node: Cursor -> value/Node
+cursor-node cursor = case cursor of Cursor node _ _ _ -> node; _ -> ValueEnd
+
+-- | The cursor of the containing element.
+cursor-parent: Cursor -> Cursor
+cursor-parent cursor = case cursor of Cursor _ ancestor _ _ -> ancestor; _ -> XmlCursorEnd
+
+-- | Direct children, including non-element nodes.
+cursor-children: Cursor -> list/List Cursor
+cursor-children cursor = forward cursor list/Nil (value-children (cursor-node cursor))
+
+-- | Make cursors for a document-order suffix.
+forward: Cursor -> list/List value/Node -> list/List value/Node -> list/List Cursor
+forward ancestor before after = case after of
+  list/Nil -> list/Nil
+  list/Cons node rest -> list/Cons (Cursor node ancestor before rest) (forward ancestor (list/Cons node before) rest)
+
+-- | Make cursors for a reverse-order prefix.
+backward: Cursor -> list/List value/Node -> list/List value/Node -> list/List Cursor
+backward ancestor before after = case before of
+  list/Nil -> list/Nil
+  list/Cons node rest -> list/Cons (Cursor node ancestor rest after) (backward ancestor rest (list/Cons node after))
+
+-- | All following siblings in document order.
+cursor-following: Cursor -> list/List Cursor
+cursor-following cursor = case cursor of
+  Cursor node ancestor before after -> forward ancestor (list/Cons node before) after
+  _ -> list/Nil
+
+-- | All preceding siblings, nearest first.
+cursor-preceding: Cursor -> list/List Cursor
+cursor-preceding cursor = case cursor of
+  Cursor node ancestor before after -> backward ancestor before (list/Cons node after)
+  _ -> list/Nil
+
+-- | All ancestor cursors, nearest first.
+#[diverges]
+cursor-ancestors: Cursor -> list/List Cursor
+cursor-ancestors cursor = case cursor-parent cursor of
+  XmlCursorEnd -> list/Nil
+  ancestor -> list/Cons ancestor (cursor-ancestors ancestor)
+
+-- | All descendant cursors in preorder.
+cursor-descendants: Cursor -> list/List Cursor
+cursor-descendants cursor = descendants-of (cursor-children cursor) list/Nil
+
+-- | Traverse child forests in preorder.
+#[diverges]
+descendants-of: list/List Cursor -> list/List Cursor -> list/List Cursor
+descendants-of cursors tail = case cursors of
+  list/Nil -> tail
+  list/Cons cursor rest ->
+    list/Cons cursor (descendants-of (cursor-children cursor) (descendants-of rest tail))
+
+-- | A step of Wireform's XPath subset. Positions are one-based.
+data PathStep
+  | Child: String -> PathStep
+  | Descendant: String -> PathStep
+  | AttributePath: String -> PathStep
+  | Position: Nat -> PathStep
+  | Equals: String -> String -> PathStep
+  | Self: PathStep
+  | Parent: PathStep
+
+-- | Parse slash-separated names, descendant axes and bracket predicates.
+parse-path: String -> Result String (list/List PathStep)
+parse-path source =
+  if source == "" then Err "empty XML path" else parse-steps (unpack source) False list/Nil
+
+parse-steps: list/List Char -> Bool -> list/List PathStep -> Result String (list/List PathStep)
+parse-steps chars deep acc = case chars of
+  list/Nil -> Ok (reverse acc)
+  list/Cons c tail -> if eq c '/' then parse-slash tail acc else parse-step chars deep acc
+
+parse-slash: list/List Char -> list/List PathStep -> Result String (list/List PathStep)
+parse-slash chars acc = case chars of
+  list/Cons c tail -> if eq c '/' then parse-steps tail True acc else parse-steps chars False acc
+  list/Nil -> Err "trailing slash in XML path"
+
+parse-step: list/List Char -> Bool -> list/List PathStep -> Result String (list/List PathStep)
+parse-step chars deep acc =
+    case read-step chars list/Nil of
+      (list/Nil, _) -> Err "expected an XML path step"
+      (letters, rest) ->
+        let step = read-axis (pack (reverse letters)) deep in
+        read-predicates rest (list/Cons step acc)
+
+read-step: list/List Char -> list/List Char -> (list/List Char, list/List Char)
+read-step chars acc = case chars of
+  list/Nil -> (acc, list/Nil)
+  list/Cons c rest -> if eq c '/' || eq c '[' then (acc, chars) else read-step rest (list/Cons c acc)
+
+read-axis: String -> Bool -> PathStep
+read-axis name deep = case name of
+  "." -> Self
+  ".." -> Parent
+  _ -> case unpack name of
+    list/Cons c tail -> if eq c '@' then AttributePath (pack tail) else named-axis name deep
+    _ -> named-axis name deep
+
+named-axis: String -> Bool -> PathStep
+named-axis name deep = if deep then Descendant name else Child name
+
+#[diverges]
+read-predicates: list/List Char -> list/List PathStep -> Result String (list/List PathStep)
+read-predicates chars acc = case chars of
+  list/Cons c rest ->
+    if eq c '[' then
+      case read-bracket rest None list/Nil of
+        Err error -> Err error
+        Ok (content, next) -> case parse-predicate (string-strip (pack (reverse content))) of
+          Err error -> Err error
+          Ok predicate -> read-predicates next (list/Cons predicate acc)
+    else if eq c '/' then parse-steps chars False acc
+    else Err "expected a slash or predicate"
+  list/Nil -> Ok (reverse acc)
+
+read-bracket: list/List Char -> Option Char -> list/List Char -> Result String (list/List Char, list/List Char)
+read-bracket chars quote acc = case chars of
+  list/Nil -> Err "unterminated XML path predicate"
+  list/Cons c rest -> case quote of
+    Some q -> read-bracket rest (if eq c q then None else quote) (list/Cons c acc)
+    None ->
+      if eq c ']' then Ok (acc, rest)
+      else read-bracket rest (if eq c '\'' || eq c '"' then Some c else None) (list/Cons c acc)
+
+parse-predicate: String -> Result String PathStep
+parse-predicate value = if value == "" then Err "empty XML path predicate" else case path-number (unpack value) 0 of
+  Some index -> Ok (Position index)
+  None -> case split-equal (unpack value) list/Nil of
+    None -> Ok (Child value)
+    Some (key, rhs) ->
+      let name = string-strip (pack (reverse key)) in
+      case unpack (string-strip (pack rhs)) of
+        list/Cons q rest ->
+          if eq q '\'' || eq q '"' then read-equality name q rest list/Nil
+          else Err "expected a quoted XML path comparison"
+        _ -> Err "missing XML path comparison value"
+
+split-equal: list/List Char -> list/List Char -> Option (list/List Char, list/List Char)
+split-equal chars prefix = case chars of
+  list/Nil -> None
+  list/Cons c rest -> if eq c '=' then Some (prefix, rest) else split-equal rest (list/Cons c prefix)
+
+read-equality: String -> Char -> list/List Char -> list/List Char -> Result String PathStep
+read-equality name q chars acc = case chars of
+  list/Nil -> Err "unterminated XML path comparison"
+  list/Cons c rest ->
+    if eq c q then
+      case rest of list/Nil -> Ok (Equals name (pack (reverse acc))); _ -> Err "trailing text in XML path comparison"
+    else read-equality name q rest (list/Cons c acc)
+
+path-number: list/List Char -> Nat -> Option Nat
+path-number chars acc = case chars of
+  list/Nil -> Some acc
+  list/Cons c rest ->
+    let d = code c in
+    if d >= 48 && d <= 57 then path-number rest (acc * 10 + (d - 48)) else None
+
+-- | Query from an existing cursor and retain the result contexts.
+query-cursors: list/List PathStep -> Cursor -> list/List Cursor
+query-cursors path cursor = run-path path (list/Cons cursor list/Nil)
+
+-- | Evaluate a path relative to a value.
+query: list/List PathStep -> value/Node -> list/List value/Node
+query path node = result-nodes (query-cursors path (cursor node))
+
+-- | Parse and evaluate a path string.
+query-path: String -> value/Node -> Result String (list/List value/Node)
+query-path path node = case parse-path path of
+  Err error -> Err error
+  Ok steps -> Ok (query steps node)
+
+result-nodes: list/List Cursor -> list/List value/Node
+result-nodes cursors = case cursors of
+  list/Nil -> list/Nil
+  list/Cons cursor rest -> list/Cons (cursor-node cursor) (result-nodes rest)
+
+run-path: list/List PathStep -> list/List Cursor -> list/List Cursor
+run-path steps cursors = case steps of
+  list/Nil -> cursors
+  list/Cons step rest -> run-path rest (case step of Position n -> select-position n cursors; _ -> apply-step step cursors)
+
+select-position: Nat -> list/List Cursor -> list/List Cursor
+select-position n cursors = case cursors of
+  list/Nil -> list/Nil
+  list/Cons cursor rest -> if n == 1 then [cursor] else if n > 1 then select-position (n - 1) rest else list/Nil
+
+apply-step: PathStep -> list/List Cursor -> list/List Cursor
+apply-step step cursors = case cursors of
+  list/Nil -> list/Nil
+  list/Cons cursor rest -> apply-one step cursor <> apply-step step rest
+
+#[diverges]
+apply-one: PathStep -> Cursor -> list/List Cursor
+apply-one step cursor = case step of
+  Self -> [cursor]
+  Parent -> case cursor-parent cursor of XmlCursorEnd -> list/Nil; ancestor -> [ancestor]
+  Child name -> named-cursors name (cursor-children cursor)
+  Descendant name -> named-descendants name (cursor-children cursor)
+  AttributePath name -> attribute-cursors name cursor (value-attributes (cursor-node cursor))
+  Equals key value ->
+    if has-text value (apply-one (read-axis key False) cursor) then [cursor] else list/Nil
+  Position _ -> list/Nil
+
+named-cursors: String -> list/List Cursor -> list/List Cursor
+named-cursors name cursors = case cursors of
+  list/Nil -> list/Nil
+  list/Cons cursor rest ->
+    case value-name (cursor-node cursor) of
+      Some qualified -> if matches-name name qualified then list/Cons cursor (named-cursors name rest) else named-cursors name rest
+      None -> named-cursors name rest
+
+named-descendants: String -> list/List Cursor -> list/List Cursor
+named-descendants name cursors = named-cursors name cursors <> deeper name cursors
+
+#[diverges]
+deeper: String -> list/List Cursor -> list/List Cursor
+deeper name cursors = case cursors of
+  list/Nil -> list/Nil
+  list/Cons cursor rest -> named-descendants name (cursor-children cursor) <> deeper name rest
+
+matches-name: String -> QualifiedName -> Bool
+matches-name test name = case name of
+  Qualified local prefix _ ->
+    if test == "*" || test == local then True
+    else case prefix of Some p -> test == concat-all [p, ":", local]; None -> False
+
+attribute-cursors: String -> Cursor -> list/List SaxAttribute -> list/List Cursor
+attribute-cursors name ancestor attrs = case attrs of
+  list/Nil -> list/Nil
+  list/Cons (SaxAttr key value) rest ->
+    if matches-name name key then
+      list/Cons (Cursor (Text (to-bytes value)) ancestor list/Nil list/Nil) (attribute-cursors name ancestor rest)
+    else attribute-cursors name ancestor rest
+
+has-text: String -> list/List Cursor -> Bool
+has-text value cursors = case cursors of
+  list/Nil -> False
+  list/Cons cursor rest -> value-text (cursor-node cursor) == value || has-text value rest
+
+-- | Collapse whitespace runs and remove leading and trailing whitespace.
+normalize-space: String -> String
+normalize-space value = string-unwords (string-words value)

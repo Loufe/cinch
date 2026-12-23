@@ -1,0 +1,114 @@
+-- High-level ergonomic WebGL2 helpers for Cinch Wasm modules.
+
+import data/bytes
+import data/int as int
+import data/machine
+import prim/machine
+import webgl/enums
+import webgl/handles
+import webgl/raw
+import webgl/types
+
+export gl-clear-frame, gl-set-viewport, gl-enable-alpha-blend, gl-enable-additive-blend
+export gl-compile-program, gl-bind-program
+export gl-uniform-loc, gl-set-uniform-f32, gl-set-uniform-vec2, gl-set-uniform-vec3,
+  gl-set-uniform-vec4
+export gl-set-uniform-i32, gl-set-uniform-f32-array
+export gl-new-array-buffer, gl-upload-f32-bytes, gl-interleaved-vbo, gl-write-f32
+export gl-quad, gl-viewport-width, gl-viewport-height
+
+#[inline(never)]
+hold-bytes: forall a. Bytes -> a -> a
+hold-bytes _ x = x
+
+#[inline(never)]
+hold-two-bytes: forall a. Bytes -> Bytes -> a -> a
+hold-two-bytes _ _ x = x
+
+bytes-addr: Bytes -> U32
+bytes-addr b = wrapping-i64-to-u32 (bytes-data b)
+
+bytes-size: Bytes -> U32
+bytes-size b = wrapping-i64-to-u32 (int/to-i64 (to-int (len b)))
+
+gl-clear-frame: Color4 -> [Foreign, IO] Unit
+gl-clear-frame c = do
+  gl-clear-color c.cr c.cg c.cb c.ca
+  gl-clear gl-color-buffer-bit
+
+gl-set-viewport: Viewport -> [Foreign, IO] Unit
+gl-set-viewport vp = gl-viewport vp.vx vp.vy vp.vw vp.vh
+
+gl-enable-alpha-blend: [Foreign, IO] Unit
+gl-enable-alpha-blend = do
+  gl-enable gl-blend
+  gl-blend-func gl-src-alpha gl-one-minus-src-alpha
+
+gl-enable-additive-blend: [Foreign, IO] Unit
+gl-enable-additive-blend = do
+  gl-enable gl-blend
+  gl-blend-func gl-src-alpha gl-one
+
+gl-compile-program: forall (r: Region). String -> String -> [Foreign, IO] Program r
+gl-compile-program vert-src frag-src = do
+  let vb = to-bytes vert-src
+  let fb = to-bytes frag-src
+  raw-h <- gl-create-program (bytes-addr vb) (bytes-size vb) (bytes-addr fb) (bytes-size fb)
+  let h = hold-two-bytes vb fb raw-h
+  mk-webgl-program h
+
+gl-bind-program: forall (r: Region). Program r -> [Foreign, IO] Unit
+gl-bind-program p = gl-use-program (program-id p)
+
+gl-uniform-loc: forall (r: Region) ty. Program r -> String -> [Foreign, IO] Uniform ty
+gl-uniform-loc p name = do
+  let nb = to-bytes name
+  raw-loc <- gl-get-uniform-location (program-id p) (bytes-addr nb) (bytes-size nb)
+  let loc = hold-bytes nb raw-loc
+  mk-webgl-uniform loc
+
+gl-set-uniform-f32: Uniform F32 -> F32 -> [Foreign, IO] Unit
+gl-set-uniform-f32 u v = gl-uniform1f (uniform-loc u) v
+
+gl-set-uniform-vec2: Uniform Vec2 -> Vec2 -> [Foreign, IO] Unit
+gl-set-uniform-vec2 u v = gl-uniform2f (uniform-loc u) v.x v.y
+
+gl-set-uniform-vec3: Uniform Vec3 -> Vec3 -> [Foreign, IO] Unit
+gl-set-uniform-vec3 u v = gl-uniform3f (uniform-loc u) v.x v.y v.z
+
+gl-set-uniform-vec4: Uniform Vec4 -> Vec4 -> [Foreign, IO] Unit
+gl-set-uniform-vec4 u v = gl-uniform4f (uniform-loc u) v.x v.y v.z v.w
+
+gl-set-uniform-i32: Uniform I32 -> I32 -> [Foreign, IO] Unit
+gl-set-uniform-i32 u v = gl-uniform1i (uniform-loc u) v
+
+gl-set-uniform-f32-array: Uniform F32 -> Bytes -> U32 -> [Foreign, IO] Unit
+gl-set-uniform-f32-array u buf count =
+  hold-bytes buf (gl-uniform1fv (uniform-loc u) (bytes-addr buf) count)
+
+gl-new-array-buffer: forall (r: Region). [Foreign, IO] Buffer r ArrayBuffer
+gl-new-array-buffer = mk-webgl-buffer (gl-create-buffer)
+
+gl-upload-f32-bytes: forall (r: Region). Buffer r ArrayBuffer -> Bytes -> U32 -> U32 -> [Foreign, IO] Unit
+gl-upload-f32-bytes buf buf-bytes count usage =
+  hold-bytes buf-bytes (gl-upload-f32-buffer (buffer-id buf) gl-array-buffer (bytes-addr buf-bytes) count usage)
+
+gl-interleaved-vbo: forall (r: Region). Buffer r ArrayBuffer -> U32 -> I32 -> I32 -> I32 -> I32 -> [Foreign, IO] Unit
+gl-interleaved-vbo buf mode stride-floats a0-size a1-size vert-count =
+  gl-draw-vertex-buffer (buffer-id buf) mode stride-floats a0-size a1-size vert-count
+
+gl-quad: [Foreign, IO] Unit
+gl-quad = gl-draw-fullscreen-quad
+
+gl-viewport-width: [Foreign, IO] I32
+gl-viewport-width = gl-canvas-width
+
+gl-viewport-height: [Foreign, IO] I32
+gl-viewport-height = gl-canvas-height
+
+gl-write-f32: Bytes -> Nat -> F32 -> Unit
+gl-write-f32 buf idx val =
+  let off = idx * 4 in
+  if off + 4 <= len buf then
+    store-le32 buf off (f32-bits val)
+  else ()

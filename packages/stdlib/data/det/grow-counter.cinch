@@ -1,0 +1,43 @@
+-- | Data.Det.GrowCounter: monotonic additive concurrent counter (`GrowCounter`).
+--
+-- A deterministic counter LVar whose value only increases via `grow-counter-add`.
+-- Threshold waits (`grow-counter-await-at-least`) block until the counter
+-- reaches at least `want`, which is order-independent across schedules.
+
+import data/result (Err, Ok, Result)
+import effect/concurrent/atomic (Acquire, Atomic, MemoryOrder, SeqCst, fetch-add, load, store)
+import effect/concurrent/atomic as atomic
+import effect/det (Error, FreezeConflict)
+
+export GrowCounter
+export new, add, freeze, await-at-least
+
+-- | A monotonic additive counter cell. Constructors are private.
+data GrowCounter
+  | MkGrowCounter: Atomic U64 -> Atomic Bool -> GrowCounter
+
+-- | Allocate a `GrowCounter` starting at `0`.
+new: [MVar] GrowCounter
+new = MkGrowCounter (atomic/new (0: U64)) (atomic/new False)
+
+-- | Monotonically add `delta` to the counter.
+add: GrowCounter -> U64 -> [MVar] Result Error Unit
+add (MkGrowCounter val frozen) delta =
+  if load frozen Acquire then
+    Err (FreezeConflict "Data.Det.GrowCounter: add after freeze")
+  else
+    case fetch-add val delta SeqCst of
+      _ -> Ok ()
+
+-- | Wait until the counter reaches at least `want`.
+#[diverges]
+await-at-least: GrowCounter -> U64 -> [MVar] Unit
+await-at-least (MkGrowCounter val frozen) want =
+  if load val Acquire >= want then ()
+  else await-at-least (MkGrowCounter val frozen) want
+
+-- | Freeze the counter (rejecting future adds) and return its final total.
+freeze: GrowCounter -> [MVar] U64
+freeze (MkGrowCounter val frozen) =
+  case store frozen True SeqCst of
+    _ -> load val SeqCst

@@ -69,7 +69,7 @@ fn codec_wit_binding_matches_the_canonical_table() {
     // The surface scheme of the raw binding.
     assert_eq!(
         b.scheme,
-        "decode :: forall region. Ref region Bytes -> U32 ->{Foreign Component, Diverge} Result DecodeError Bytes"
+        common::cinch_corpus::source("wasm", "codec_wit_binding_matches_the_canonical_table")
     );
 }
 
@@ -81,23 +81,44 @@ fn boundary_error_vocabulary_has_the_documented_shape() {
     let ad = codec_adapter();
     assert_eq!(ad.boundary_error_payload, "DecodeError");
     let v = &ad.vocab;
-    assert!(v.contains("data DecodeError where"), "{v}");
-    assert!(v.contains("Malformed :: DecodeError"), "{v}");
-    assert!(v.contains("TooLarge :: DecodeError"), "{v}");
+    assert!(v.contains(common::cinch_corpus::source("wasm", "boundary_error_vocabulary_has_the_documented_shape")), "{v}");
+    assert!(v.contains("| Malformed: DecodeError"), "{v}");
+    assert!(v.contains("| TooLarge: DecodeError"), "{v}");
     assert!(
-        v.contains("data BoundaryError where"),
+        v.contains(common::cinch_corpus::source("wasm", "boundary_error_vocabulary_has_the_documented_shape_2")),
         "{v}"
     );
-    assert!(v.contains("ForeignError :: DecodeError -> BoundaryError"), "{v}");
-    assert!(v.contains("ContractViolation :: BoundaryError"), "{v}");
+    assert!(v.contains("| ForeignError: DecodeError -> BoundaryError"), "{v}");
+    assert!(v.contains("| ContractViolation: BoundaryError"), "{v}");
     assert!(!v.contains("ForeignFailure"), "one error type needs no opaque failure: {v}");
+}
+
+/// A `.wit` file beside a source adds its vocabulary to the prelude the
+/// source checks against. The prelude facade declares at column 1, so the
+/// generated declarations must too: indented ones end the facade's
+/// top-level block early and every check in the directory fails to parse
+/// the prelude.
+#[test]
+fn a_source_beside_a_wit_file_checks_against_its_vocabulary() {
+    let dir = std::env::temp_dir().join(format!("cinch-wit-beside-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::write(dir.join("codec.wit"), CODEC_WIT).expect("write codec.wit");
+    std::fs::write(
+        dir.join("main.cinch"),
+        common::cinch_corpus::source("wasm", "the_wit_vocabulary_joins_the_prelude"),
+    )
+    .expect("write main.cinch");
+    let checked = common::check(&dir, "main.cinch");
+    let _ = std::fs::remove_dir_all(&dir);
+    checked.expect("the WIT vocabulary joins the prelude the source checks against");
 }
 
 /// A WASI stream is not a productive `Stream a` (section 6): the
 /// adapter maps `stream<t>` to its own `WasiStream t` with the degraded
-/// observation vocabulary (`Diverge` on the arrows, separate data and
-/// completion channels through `stream` and `future`), never to the
-/// codata `Stream`.
+/// observation vocabulary (a foreign computation per observation, separate
+/// data and completion channels through `stream` and `future`), never to
+/// the codata `Stream`.
 #[test]
 fn wasi_stream_is_an_asynchronous_source_not_a_productive_stream() {
     let pkg = parse_wit(
@@ -114,12 +135,12 @@ interface feeder {
     assert!(ad.streams, "the adapter notices stream types");
     let feed = &ad.bindings[0];
     assert_eq!(feed.result.spelling(), "WasiStream U8");
-    // The degraded observation type: the observation rows carry the
-    // `Diverge` label and the vocabulary never names the codata `Stream`.
-    assert!(ad.vocab.contains("data WasiStream a where"), "{}", ad.vocab);
-    assert!(ad.vocab.contains("StreamFailed :: StreamError"), "{}", ad.vocab);
+    // The degraded observation type: each observation is a foreign
+    // computation, and the vocabulary never names the codata `Stream`.
+    assert!(ad.vocab.contains(common::cinch_corpus::source("wasm", "wasi_stream_is_an_asynchronous_source_not_a_productive_stream")), "{}", ad.vocab);
+    assert!(ad.vocab.contains("| StreamFailed: StreamError"), "{}", ad.vocab);
     assert!(!ad.vocab.contains("codata"), "{}", ad.vocab);
-    assert!(feed.scheme.contains("Diverge"), "{}", feed.scheme);
+    assert_eq!(feed.scheme, "feed: [Foreign Component] WasiStream U8");
 }
 
 /// `Usize` width keys on the target (primitive types specification
@@ -127,15 +148,7 @@ interface feeder {
 /// 32, and a wasm32 artifact carries the Wasm triple.
 #[test]
 fn usize_width_and_emission_key_on_the_target() {
-    let wide = |v: &str| format!(
-        "
-module Wide where
-  wide :: Usize
-  wide = {v}
-  main :: Int
-  main = if wide == wide then 0 else 1
-"
-    );
+    let wide = |v: &str| common::cinch_corpus::fill(&common::cinch_corpus::source("wasm", "usize_width_and_emission_key_on_the_target"), &[("_n_v", &(v).to_string())]);
     assert!(
         check_sources(&wide("4294967296"), "<test>").is_ok(),
         "the literal fits the host's 64-bit Usize"
@@ -165,13 +178,7 @@ module Wide where
 /// program at compile time.
 #[test]
 fn eval_is_profile_gated_and_recorded_as_an_assumption() {
-    let src = r#"
-module UsesEval where
-  run :: Nat
-  run = eval [| 40 + 2 |]
-  main :: Int
-  main = if run == 42 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("wasm", "eval_is_profile_gated_and_recorded_as_an_assumption");
     let mut no_eval = TargetProfile::native();
     no_eval.allow_eval = false;
     let err = check_sources_profile(src, "<test>", &no_eval)
@@ -202,11 +209,7 @@ module UsesEval where
 fn missing_required_capabilities_are_rejected_at_admission() {
     let mut needing = TargetProfile::wasm32(ArtifactProfile::CoreWasm);
     needing.required.push("wasm.simd".to_string());
-    let src = r#"
-module Trivial where
-  main :: Int
-  main = 0
-"#;
+    let src = common::cinch_corpus::source("wasm", "missing_required_capabilities_are_rejected_at_admission");
     let program = cinch::driver::check_sources_profile(src, "<test>", &needing)
         .expect("checking needs no admission");
     let err = cinch::driver::admit_artifact(&needing, &program, &[])
@@ -227,14 +230,7 @@ module Trivial where
 /// the quote is typed by construction and its value is the program's.
 #[test]
 fn eval_of_a_typed_quote_runs_end_to_end() {
-    let src = r#"
-module EvalRun where
-  run :: Nat
-  run = eval [| 40 + 2 |]
-
-  main :: Int
-  main = if run == 42 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("wasm", "eval_of_a_typed_quote_runs_end_to_end");
     let code = run_source(src).expect("the program compiles");
     assert_eq!(code, 0, "eval [| 40 + 2 |] evaluates to 42");
 }
@@ -252,21 +248,7 @@ fn the_canonical_glue_emits_the_codec_marshalling() {
     let dir = std::env::temp_dir().join(format!("cinch-glue-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     std::fs::write(dir.join("codec.wit"), CODEC_WIT).expect("write codec.wit");
-    let src = r#"
-module Decoder where
-  decode :: forall region. Ref region Bytes -> U32 ->{Foreign Component, Diverge} Result DecodeError Bytes
-  decode input limit = Raw.decode input limit
-
-module GlueProbe where
-  wrap :: forall region. Ref region Bytes -> U32 ->{Foreign Component, Diverge} Result BoundaryError Bytes
-  wrap input limit =
-    case Raw.decode input limit of
-      Err e -> Err (ForeignError e)
-      Ok bytes -> Ok bytes
-
-  main :: Int
-  main = 0
-"#;
+    let src = common::cinch_corpus::source("wasm", "the_canonical_glue_emits_the_codec_marshalling");
     let path = dir.join("client.cinch");
     std::fs::write(&path, src).expect("write client.cinch");
     let wasm = TargetProfile::wasm32(ArtifactProfile::WasiComponent);
@@ -319,15 +301,7 @@ module GlueProbe where
 /// the same loader choice.
 #[test]
 fn variant_packaging_selects_before_instantiation_and_round_trips() {
-    let src = r#"
-module Pack where
-  step :: Nat -> Nat
-  step n = n + 1
-  twice :: Nat -> Nat
-  twice n = step (step n)
-  main :: Int
-  main = if twice 40 == 42 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("wasm", "variant_packaging_selects_before_instantiation_and_round_trips");
     let mut specialized = TargetProfile::wasm32(ArtifactProfile::WasiComponent);
     specialized.required.push("wasm.simd".to_string());
     specialized.features.push("wasm.simd".to_string());
@@ -367,13 +341,7 @@ module Pack where
 /// code (supercompilation and JIT specification section 6).
 #[test]
 fn the_packaged_variants_round_trip_through_the_variant_machinery() {
-    let src = r#"
-module Pack2 where
-  step :: Nat -> Nat
-  step n = n + 1
-  main :: Int
-  main = if step 41 == 42 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("wasm", "the_packaged_variants_round_trip_through_the_variant_machinery");
     let mut specialized = TargetProfile::wasm32(ArtifactProfile::WasiComponent);
     specialized.required.push("wasm.simd".to_string());
     specialized.features.push("wasm.simd".to_string());
@@ -388,36 +356,9 @@ module Pack2 where
     let hash_word = |h: &str| i64::from_str_radix(&h[..15], 16).expect("hash word");
     let spec_w = hash_word(&dist.variants[0].ir_hash);
     let base_w = hash_word(&dist.variants[1].ir_hash);
-    let evo = format!(
-        "
-module VariantRT where
-  foreign import ccall \"cinch_evo_module_new\" evoNew :: I64 ->{{Global, IO}} I64
-  foreign import ccall \"cinch_evo_version_new\" evoVer :: I64 -> I64 -> I64 ->{{Global, IO}} I64
-  foreign import ccall \"cinch_evo_feature_avail\" evoFeat :: I64 -> I64 ->{{Global, IO}} I64
-  foreign import ccall \"cinch_evo_variant_install\" evoVInst :: I64 -> I64 -> I64 -> I64 ->{{Global, IO}} I64
-  foreign import ccall \"cinch_evo_variant_check_guard\" evoVGuard :: I64 -> I64 ->{{Global, IO}} I64
-  foreign import ccall \"cinch_evo_variant_enter\" evoVEnt :: I64 ->{{Global, IO}} I64
-  foreign import ccall \"cinch_evo_variant_retire\" evoVRet :: I64 ->{{Global, IO}} I64
-  foreign import ccall \"cinch_evo_variant_retired\" evoVRetd :: I64 ->{{Global, IO}} I64
-  foreign import ccall \"cinch_evo_variant_resident\" evoVRes :: I64 ->{{Global, IO}} I64
-  foreign import ccall \"cinch_evo_frame_version\" evoFVer :: I64 ->{{Global, IO}} I64
-
-  main :: Unit ->{{Global, IO}} Int
-  main u =
-    let m = evoNew 0 in
-    let vb = evoVer m {base_w} 0 in
-    let vs = evoVer m {spec_w} 0 in
-    let av = evoFeat 7 1 in
-    let v = evoVInst m vb vs 7 in
-    let g = evoVGuard v 7 in
-    let bad = evoVGuard v 8 in
-    let f = evoVEnt v in
-    let fv = evoFVer f in
-    let rr = evoVRet v in
-    let retd = evoVRetd v in
-    let res = evoVRes v in
-    if g == 0 then (if bad < 0 then (if fv == vs then (if retd == 1 then (if res == 1 then 0 else 1) else 2) else 3) else 4) else 5
-"
+    let evo = common::cinch_corpus::fill(
+        common::cinch_corpus::source("wasm", "the_variant_round_trip_compiles_and_runs"),
+        &[("base_w", &(base_w).to_string()), ("spec_w", &(spec_w).to_string())],
     );
     let code = run_source(&evo)
         .expect("the variant round trip compiles and runs");
@@ -434,17 +375,7 @@ fn the_manifest_records_the_wasm_feature_profile_and_adapters() {
     let dir = std::env::temp_dir().join(format!("cinch-manifest-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     std::fs::write(dir.join("codec.wit"), CODEC_WIT).expect("write codec.wit");
-    let src = r#"
-module GlueProbe where
-  wrap :: forall region. Ref region Bytes -> U32 ->{Foreign Component, Diverge} Result BoundaryError Bytes
-  wrap input limit =
-    case Raw.decode input limit of
-      Err e -> Err (ForeignError e)
-      Ok bytes -> Ok bytes
-
-  main :: Int
-  main = 0
-"#;
+    let src = common::cinch_corpus::source("wasm", "the_manifest_records_the_wasm_feature_profile_and_adapters");
     let path = dir.join("client.cinch");
     std::fs::write(&path, src).expect("write client.cinch");
     let wasm = TargetProfile::wasm32(ArtifactProfile::WasiComponent);
@@ -487,16 +418,7 @@ module GlueProbe where
 /// half the linker can fill.
 #[test]
 fn static_blocks_and_size_typed_calls_follow_the_pointer_width() {
-    let src = r#"
-module Wide where
-  import Data.List
-  double :: Int -> Int
-  double x = x * 2
-  n :: Int
-  n = length (map double (replicate 2 5))
-  main :: Int
-  main = if n == 2 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("wasm", "static_blocks_and_size_typed_calls_follow_the_pointer_width");
     let ir = common::source_frontend::emit_ir_profile(
         src,
         &TargetProfile::wasm32(ArtifactProfile::CoreWasm),
@@ -538,18 +460,7 @@ module Wide where
 /// calls `__wasm_call_ctors` enables counting twice, which is idempotent.
 #[test]
 fn the_wasm_entry_enables_reclamation_itself() {
-    let src = r#"
-module Wide where
-  import Data.List
-  add-k :: Int -> Int -> Int
-  add-k k x = x + k
-  shifted :: Int -> Int
-  shifted = add-k 3
-  n :: Int
-  n = length (map shifted (replicate 2 5))
-  main :: Int
-  main = if n == 2 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("wasm", "the_wasm_entry_enables_reclamation_itself");
     let ir = common::source_frontend::emit_ir_profile(
         src,
         &TargetProfile::wasm32(ArtifactProfile::CoreWasm),

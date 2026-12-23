@@ -22,6 +22,11 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKLOADS = ["clean-component", "clean-segments", "base", "ext", "compiled-match", "match", "join", "absolute-control"]
 SOURCE = r'''-- | Timed portable slash-path pipelines with observable output.
 module Main where
+  import data/bytes as bytes
+  import data/nat as nat
+  import data/string as string
+  import effect/process as process
+  import text/path as path
   import Text.Path
   import Effect.Clock
   import Effect.Process
@@ -36,50 +41,50 @@ module Main where
   code name = if name == "clean-component" then 0 else if name == "clean-segments" then 1 else if name == "base" then 2 else if name == "ext" then 3 else if name == "compiled-match" then 4 else if name == "match" then 5 else if name == "join" then 6 else 7
   -- | Fill dynamic ASCII input before the measured loop.
   fill :: Bytes -> Bytes -> U8 -> Nat -> Unit
-  fill out pieces mode at = if at < bytes-len out then
-    let value = if eq-u8 mode 1 && 9 <= bytes-len pieces then bytes-get pieces (nat-rem at 9) else 120 in
-    let written = bytes-set out at value in fill out pieces mode (at + 1)
+  fill out pieces mode at = if at < bytes/len out then
+    let value = if eq-u8 mode 1 && 9 <= bytes/len pieces then bytes/get pieces (nat/rem at 9) else 120 in
+    let written = bytes/set out at value in fill out pieces mode (at + 1)
     else ()
   -- | Convert exact driver ASCII bytes to independent text.
   text :: Bytes -> String
-  text input = case string-from-bytes input of Some result -> result; None -> empty-string
+  text input = case string/from-bytes input of Some result -> result; None -> string/empty
   -- | Observe output bytes and length without timing an additional full output scan.
   fingerprint :: String -> Nat
-  fingerprint result = let bytes = string-to-bytes result in if bytes-len bytes > 0 then bytes-len bytes + bytes-get bytes 0 + bytes-get bytes (bytes-len bytes - 1) else 0
+  fingerprint result = let bytes = string/to-bytes result in if bytes/len bytes > 0 then bytes/len bytes + bytes/get bytes 0 + bytes/get bytes (bytes/len bytes - 1) else 0
   -- | Exercise one public pipeline, with pattern preparation excluded only for the compiled API.
-  operation :: U8 -> Bytes -> String -> PathPattern -> Nat
+  operation :: U8 -> Bytes -> String -> path/Pattern -> Nat
   operation mode input pattern compiled =
     let value = text input in
-    if eq-u8 mode 0 then fingerprint (path-clean (string-concat value "/../z"))
-    else if eq-u8 mode 1 then fingerprint (path-clean value)
-    else if eq-u8 mode 2 then fingerprint (path-base (string-concat "root/" value))
-    else if eq-u8 mode 3 then fingerprint (path-ext value)
-    else if eq-u8 mode 4 then (if path-pattern-match compiled value then 1 else 0)
-    else if eq-u8 mode 5 then (case path-match pattern value of Err error -> 1000000000; Ok matched -> if matched then 1 else 0)
+    if eq-u8 mode 0 then fingerprint (path/clean (string/concat value "/../z"))
+    else if eq-u8 mode 1 then fingerprint (path/clean value)
+    else if eq-u8 mode 2 then fingerprint (path/base (string/concat "root/" value))
+    else if eq-u8 mode 3 then fingerprint (path/ext value)
+    else if eq-u8 mode 4 then (if path/pattern-match compiled value then 1 else 0)
+    else if eq-u8 mode 5 then (case path/match pattern value of Err error -> 1000000000; Ok matched -> if matched then 1 else 0)
     else if eq-u8 mode 6 then fingerprint (path-join [value,"..","z"])
     else if path-is-absolute value then 1 else 0
   -- | Mutate dynamic input and retain an observable rolling checksum through the timed tail loop.
-  repeat :: U8 -> Bytes -> String -> PathPattern -> Nat -> Nat -> Nat -> Nat
+  repeat :: U8 -> Bytes -> String -> path/Pattern -> Nat -> Nat -> Nat -> Nat
   repeat mode input pattern compiled iterations i checksum =
     if i < iterations then
-      let changed = if bytes-len input > 0 then bytes-set input (bytes-len input - 1) (u8-to-nat (wrapping-i64-to-u8 (nat-to-i64 (120 + nat-rem i 2)))) else () in
-      repeat mode input pattern compiled iterations (i + 1) (nat-rem (checksum + operation mode input pattern compiled) 1000000007)
+      let changed = if bytes/len input > 0 then bytes/set input (bytes/len input - 1) (u8-to-nat (wrapping-i64-to-u8 (nat/to-i64 (120 + nat/rem i 2)))) else () in
+      repeat mode input pattern compiled iterations (i + 1) (nat/rem (checksum + operation mode input pattern compiled) 1000000007)
     else checksum
   -- | Time only repeated operations after dynamic input and optional compiled pattern preparation.
   measure :: forall r. using (io :: Io r) => String -> Nat -> Nat ->{IO r} Int
   measure name size iterations =
-    let mode = code name in let input = bytes-new size in
-    let initialized = fill input (string-to-bytes "a/./b/../") mode 0 in
+    let mode = code name in let input = bytes/new size in
+    let initialized = fill input (string/to-bytes "a/./b/../") mode 0 in
     let pattern = text input in
-    case path-pattern pattern of
+    case path/pattern pattern of
       Err error -> 3
       Ok compiled ->
         let start = clock-monotonic-ns () in let checksum = repeat mode input pattern compiled iterations 0 0 in
         let end = clock-monotonic-ns () in
-        let printed = ioWrite (string-to-bytes (string-concat (nat-to-string (saturating-sub end start)) (string-concat " " (string-concat (nat-to-string checksum) "\n")))) in 0
+        let printed = ioWrite (string/to-bytes (string/concat (string/from-u64 (saturating-sub-u64 end start)) (string/concat " " (string/concat (nat-to-string checksum) "\n")))) in 0
   -- | Read the validated host arguments and select one actual pipeline sample.
   main :: Unit ->{IO r} Int
-  main unit = with (io = newIO ()) in case process-args () of
+  main unit = with (io = newIO ()) in case process/args () of
     Err error -> 2
     Ok args -> case args of Cons name (Cons size (Cons iterations Nil)) -> measure name (decimal size) (decimal iterations); other -> 2
 '''
@@ -102,7 +107,7 @@ def prepare(args: argparse.Namespace) -> None:
     """Build matched baseline/final drivers and the independent reference before CPU timing."""
     args.artifacts.mkdir(parents=True, exist_ok=True)
     report = {"compiler_sha256": digest(args.compiler), "driver_sha256": hashlib.sha256(SOURCE.encode()).hexdigest(), "opt_level": 2, "inputs": {}}
-    for label, source in [("before", args.before_source), ("after", ROOT / "seed/prelude/Text/Path.cinch")]:
+    for label, source in [("before", args.before_source), ("after", ROOT / "packages/stdlib/text/path.cinch")]:
         work = (args.artifacts / label).resolve()
         work.mkdir(parents=True, exist_ok=True)
         closure = shared.source_closure(SOURCE, {"Text.Path": source.resolve()})

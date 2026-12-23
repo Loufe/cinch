@@ -19,7 +19,7 @@ fn format_ring_num(v: &Value) -> String {
 }
 
 fn kernel_source() -> String {
-    let ring = include_str!("../prelude/Data/Mutable/Ring.cinch");
+    let ring = include_str!("../../packages/stdlib/data/mutable/ring.cinch");
     let start = ring
         .find("  -- | Offset independent previous/next links")
         .expect("offset-pair doc");
@@ -46,29 +46,22 @@ fn kernel_source() -> String {
             checks.push(format!("(eq-u128 (offset-pair {left} {right} {offset}) {expected})"));
         }
     }
-    format!(
-        "-- | Verify independent packed lane offsets at every scalar boundary.\n\
-         module Main where\n  import Data.Wide\n{}\n\
-         \x20 -- | Require every independently computed full-width lane result.\n\
-         \x20 main :: Int\n  main = if {} then 0 else 1\n",
-        &ring[start..end],
-        checks.join(" && ")
-    )
+    common::cinch_corpus::fill(&common::cinch_corpus::source("lib_ring", "kernel_source"), &[("_p0", &(&ring[start..end]).to_string()), ("_p1", &(checks.join(" && ")).to_string())])
 }
 
 fn window_consumer(mut consumer: String) -> String {
     let replacements = [
         (
-            "  import Data.Result\n",
-            "  import Data.Result\n  import Data.String (unpack)\n  import Effect.Process (process-args)\n",
+            common::cinch_corpus::source("lib_ring", "window_consumer"),
+            common::cinch_corpus::source("lib_ring", "window_consumer_2"),
         ),
         (
             "  -- | Require every exact result, callback observation and post-action state in the original sequence.",
             "  -- | Check every replayed result and callback, and complete post-states only in the selected observation window.",
         ),
         (
-            "steps-match :: forall r. World r -> List Step ->{Mut r} Bool",
-            "steps-match :: forall r. World r -> Nat -> Nat -> List Step ->{Mut r} Bool",
+            common::cinch_corpus::source("lib_ring", "window_consumer_3"),
+            common::cinch_corpus::source("lib_ring", "window_consumer_4"),
         ),
         (
             "steps-match world steps = case steps of\n    Nil -> True",
@@ -79,8 +72,8 @@ fn window_consumer(mut consumer: String) -> String {
             "(if exempt == 0 then eq-u64 (state-hash world) expected-state else True) && steps-match world (if exempt == 0 then 0 else exempt - 1) (remaining - 1) rest",
         ),
         (
-            "trace-case :: forall r. Nat -> List Step ->{Mut r} Bool",
-            "trace-case :: forall r. Nat -> List Step -> Nat -> Nat ->{Mut r} Bool",
+            common::cinch_corpus::source("lib_ring", "window_consumer_5"),
+            common::cinch_corpus::source("lib_ring", "window_consumer_6"),
         ),
         (
             "trace-case count steps =",
@@ -103,19 +96,7 @@ fn window_consumer(mut consumer: String) -> String {
 }
 
 fn window_main(initial: &Value, count: usize, steps: &str) -> String {
-    format!(
-        "\n  -- | Decode bounded decimal fixture arguments before replaying the independent trace.\n\
-         \x20 window-number :: List Char -> Nat -> Nat\n\
-         \x20 window-number chars value = case chars of Nil -> value; Cons first rest -> case digit-value first of None -> 0; Some digit -> window-number rest (value * 10 + digit)\n\
-         \n  -- | Replay the complete prefix and observe only the requested half-open action window.\n\
-         \x20 main :: Unit ->{{IO r, Mut r}} Int\n\
-         \x20 main unit = with (io = newIO ()) in case process-args () of\n\
-         \x20   Ok (Cons first (Cons last Nil)) ->\n\
-         \x20     let start = window-number (unpack first) 0 in\n\
-         \x20     let end = window-number (unpack last) 0 in\n\
-         \x20     if start < end && end <= {count} then (if trace-case {initial} {steps} start end then 0 else 1) else 2\n\
-         \x20   other -> 2\n"
-    )
+    common::cinch_corpus::fill(&common::cinch_corpus::source("lib_ring", "window_main"), &[("_n_count", &(count).to_string()), ("_n_initial", &(initial).to_string()), ("_n_steps", &(steps).to_string())])
 }
 
 /// Render independent offline observations without requiring the reference SDK during tests.
@@ -146,12 +127,7 @@ fn source(index: usize, mode: &str) -> String {
         consumer.push_str(&window_main(&row["initial"], ops.len(), &steps));
         return consumer;
     }
-    consumer.push_str(&format!(
-        "\n  -- | Verify one complete independently recorded mutation trace.\n\
-         \x20 main :: Unit ->{{Mut r}} Int\n\
-         \x20 main unit = if trace-case {} {steps} then 0 else 1\n",
-        row["initial"]
-    ));
+    consumer.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_ring", "source"), &[("_p0", &(row["initial"]).to_string()), ("_n_steps", &(steps).to_string())]));
     consumer
 }
 
@@ -161,17 +137,17 @@ fn run(index: usize, mode: &str) {
     for (name, contents) in [
         (
             "Data.Mutable.Ring",
-            include_str!("../prelude/Data/Mutable/Ring.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/ring.cinch"),
         ),
         (
             "Data.Mutable.Vec",
-            include_str!("../prelude/Data/Mutable/Vec.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/vec.cinch"),
         ),
         (
             "Data.Mutable.Var",
-            include_str!("../prelude/Data/Mutable/Var.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/var.cinch"),
         ),
-        ("Data.Array", include_str!("../prelude/Data/Array.cinch")),
+        ("Data.Array", include_str!("../../packages/stdlib/data/array.cinch")),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), contents).unwrap();
     }

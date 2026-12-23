@@ -1,12 +1,12 @@
 //! The compiled Cinch checker consumes checked anonymous contracts.
 mod common;
 use cinch::interface::Iface;
-const DEFINITION: &str = "module A where\n  import Algebra.Arithmetic (NonZero)\n  export bounded, under, identity, positive, require-positive, below-zero, argument-only, collide, by-positive, fixed\n  bounded :: (limit :: Nat) -> refined (out <= limit) Nat\n  bounded limit = (0 :: Nat)\n  under :: (limit :: Nat) -> refined (limit >= out) Nat\n  under limit = (0 :: Nat)\n  identity :: (x :: Nat) -> refined (out == x) Nat\n  identity x = x\n  positive :: refined NonZero Nat\n  positive = (1 :: Nat)\n  require-positive :: refined (n > 0) Nat -> Nat\n  require-positive n = n\n  below-zero :: refined (n < 0) Int\n  below-zero = (-1 :: Int)\n  argument-only :: (limit :: Nat) -> refined (limit >= 0) Nat\n  argument-only limit = (0 :: Nat)\n  collide :: (cinch-result :: Nat) -> refined (out == cinch-result) Nat\n  collide cinch-result = cinch-result\n  by-positive :: (d :: NonZero Nat) -> refined (r < d) Nat\n  by-positive d = (0 :: Nat)\n  fixed :: refined (n >= 0) I64\n  fixed = (1 :: I64)\n";
-const FACADE: &str = "module Facade where\n  import A (bounded as bound, under, identity, positive as pos, require-positive as need, below-zero, argument-only, collide, by-positive, fixed)\n  export bound, under, identity, pos, need, below-zero, argument-only, collide, by-positive, fixed\n";
+fn definition_src() -> &'static str { common::cinch_corpus::source("bootstrap_anonymous_contracts", "definition") }
+fn facade_src() -> &'static str { common::cinch_corpus::source("bootstrap_anonymous_contracts", "facade") }
 fn producer() -> std::path::PathBuf {
     let dir = common::project("anonymous_contract_producer", &[
-        ("A.cinch", DEFINITION), ("Facade.cinch", FACADE),
-        ("Main.cinch", "module Main where\n  import Facade\n  import Data.Bytes\n  main :: Int\n  main = 0\n"),
+        ("A.cinch", definition_src()), ("Facade.cinch", facade_src()),
+        ("Main.cinch", common::cinch_corpus::source("bootstrap_anonymous_contracts", "producer")),
     ]);
     common::check_library_fixture_native(&dir, "Main.cinch").expect("check real anonymous refinement definitions");
     dir
@@ -35,44 +35,44 @@ fn manifest(source: &std::path::Path, target: &std::path::Path) {
 fn imported_anonymous_results_and_arguments_keep_their_meaning() {
     let source = producer();
     let dir = common::project("anonymous_contract_consumer", &[
-        ("Cinch.Check.cinch", include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.Resolve.cinch", include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
+        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/resolve.cinch", include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.RefinementClosure.cinch")),
     ]);
     let exe = common::build_executable(&dir, "Main.cinch", "anonymous-contracts").expect("compile the Cinch interface consumer");
     manifest(&source, &dir);
     for (name, body, status) in [
-        ("result names argument", "probe :: refined (r <= 3) Nat\n  probe = bound 3", 0),
-        ("argument appears before result", "probe :: refined (r <= 4) Nat\n  probe = under 4", 0),
-        ("result equality uses actual argument", "probe :: refined (r == 9) Nat\n  probe = identity 9", 0),
-        ("fresh result avoids argument collision", "probe :: refined (r == 5) Nat\n  probe = collide 5", 0),
-        ("bare structural result needs projection", "probe :: Nat\n  probe = pos", 4),
-        ("explicit projection preserves the carrier", "probe :: Nat\n  probe = unrefine pos", 0),
-        ("anonymous parameter accepts proven value", "probe :: Nat\n  probe = need 2", 0),
-        ("anonymous parameter rejects zero", "bad :: Nat\n  bad = need 0", 4),
-        ("negative mathematical result", "probe :: refined (r < 0) Int\n  probe = below-zero", 0),
-        ("argument-only condition keeps result independent", "probe :: Nat\n  probe = argument-only 0", 0),
-        ("exported bound cannot strengthen", "bad :: refined (r < 3) Nat\n  bad = bound 3", 4),
-        ("equality cannot change argument identity", "bad :: refined (r == 8) Nat\n  bad = identity 9", 4),
-        ("negative bound cannot hold of Nat", "bad :: refined (r < 0) Nat\n  bad = bound 0", 4),
-        ("positive result cannot prove stronger bound", "bad :: refined (r > 10) Nat\n  bad = unrefine pos", 4),
-        ("result names refined argument carrier", "probe :: refined (r < 3) Nat\n  probe = by-positive 3", 0),
-        ("refined argument still rejects zero", "bad :: Nat\n  bad = by-positive 0", 4),
-        ("real remainder retains result bound", "probe :: refined (r < 3) Nat\n  probe = nat-rem 7 3", 0),
-        ("real remainder rejects zero divisor", "bad :: Nat\n  bad = nat-rem 7 0", 4),
+        ("result names argument", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_3"), 0),
+        ("argument appears before result", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_4"), 0),
+        ("result equality uses actual argument", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_5"), 0),
+        ("fresh result avoids argument collision", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_6"), 0),
+        ("bare structural result needs projection", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_7"), 4),
+        ("explicit projection preserves the carrier", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_8"), 0),
+        ("anonymous parameter accepts proven value", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_9"), 0),
+        ("anonymous parameter rejects zero", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_10"), 4),
+        ("negative mathematical result", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_11"), 0),
+        ("argument-only condition keeps result independent", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_12"), 0),
+        ("exported bound cannot strengthen", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_13"), 4),
+        ("equality cannot change argument identity", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_14"), 4),
+        ("negative bound cannot hold of Nat", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_15"), 4),
+        ("positive result cannot prove stronger bound", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_16"), 4),
+        ("result names refined argument carrier", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_17"), 0),
+        ("refined argument still rejects zero", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_18"), 4),
+        ("real remainder retains result bound", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_19"), 0),
+        ("real remainder rejects zero divisor", common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_20"), 4),
     ] {
-        std::fs::write(dir.join("source.cinch"), format!("module Main where\n  import Facade (bound, under, identity, pos, need, below-zero, argument-only, collide, by-positive)\n  import Data.Nat (nat-rem)\n  {body}\n  main :: Int\n  main = 0\n")).unwrap();
+        std::fs::write(dir.join("source.cinch"), common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning"), &[("_n_body", &(body).to_string())])).unwrap();
         let output = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
         let report = common::read_output(&dir, "refinement-report.txt");
         assert_eq!(output.status.code(), Some(status), "{name}: {report}\n{}", String::from_utf8_lossy(&output.stderr));
         if status == 0 { assert!(report.is_empty(), "{name}: {report}"); }
         else {
             let found = if name == "bare structural result needs projection" {
-                report.contains("type mismatch")
+                report.contains(common::cinch_corpus::source("bootstrap_anonymous_contracts", "imported_anonymous_results_and_arguments_keep_their_meaning_2"))
             } else {
                 report.contains("refinement predicate is not established")
                     || report.contains("source refinement does not flow to the target")

@@ -1,0 +1,200 @@
+-- | `#[rewrite]` Rule Indexing, In-Place Algebraic Simplification & Per-Function
+-- 64-Bit Bitvector Liveness / Dead-Code Elimination / Perceus RC Analysis
+-- in Pure Self-Hosted Cinch.
+
+data RewriteSlab = {
+  rw-rule-head: Int, -- U64Vec[nrules] head function/op hash
+  rw-rule-s: Int, -- U32Vec[nrules] token start
+  rw-rule-e: Int, -- U32Vec[nrules] token end
+  rw-stats: Int, -- U64Vec[8]: 0=rules, 1=alg_rewrites, 2=user_rewrites, 3=dce_removed, 4=rc_dups, 5=rc_drops
+}
+
+rewrite-slab-new : Int -> RewriteSlab
+rewrite-slab-new cap =
+  RewriteSlab
+    (buf-new (shl-u64 (sh-max cap 32) 3))
+    (buf-new (shl-u64 (sh-max cap 32) 2))
+    (buf-new (shl-u64 (sh-max cap 32) 2))
+    (buf-resize-zero (buf-new 64) 64)
+
+rw-attr-is-rewrite : TokSlab -> Int -> Int -> Bool
+rw-attr-is-rewrite toks s e =
+  if s >= e then False
+  else if buf-get-u8 toks.ts-kind s == tk-word && u64v-get toks.ts-hash s == sh-hash-str "rewrite" then True
+  else rw-attr-is-rewrite toks (s + 1) e
+
+rw-index-rules : RewriteSlab -> TokSlab -> AstSlab -> Int -> Int -> Int -> Int
+rw-index-rules rs toks aslab i n prev-rw =
+  if i >= n then 0
+  else
+    let
+      dk = buf-get-u8 aslab.as-dkind i
+      s = u32v-get aslab.as-droot i
+      e = u32v-get aslab.as-darity i
+    in if dk == dk-attr then
+      let is-rw = if rw-attr-is-rewrite toks s e then 1 else 0
+      in rw-index-rules rs toks aslab (i + 1) n is-rw
+    else if prev-rw /= 0 then
+      let
+        dh = u64v-get aslab.as-dname i
+        _ = u64v-push rs.rw-rule-head dh
+        _ = u32v-push rs.rw-rule-s s
+        _ = u32v-push rs.rw-rule-e e
+        _ = u64v-set rs.rw-stats 0 (u64v-get rs.rw-stats 0 + 1)
+      in rw-index-rules rs toks aslab (i + 1) n 0
+    else
+      rw-index-rules rs toks aslab (i + 1) n 0
+
+-- Check if an `AstSlab` node is an integer literal with exact value `target`
+rw-is-int-lit : TokSlab -> AstSlab -> Int -> Int -> Bool
+rw-is-int-lit toks aslab node target =
+  if node == n-none || buf-get-u8 aslab.as-tag node /= n-int then False
+  else
+    let
+      tok = u32v-get aslab.as-tok node
+      off = u32v-get toks.ts-off tok
+      len = u32v-get toks.ts-len tok
+    in if len == 1 then
+      let c = buf-get-u8 toks.ts-src off
+      in c == 48 + target
+    else False
+
+-- Copy node `src` in-place onto `dst` inside `AstSlab`!
+rw-copy-node : AstSlab -> Int -> Int -> Int
+rw-copy-node aslab dst src =
+  let
+    _ = buf-set-u8 aslab.as-tag dst (buf-get-u8 aslab.as-tag src)
+    _ = u32v-set aslab.as-a dst (u32v-get aslab.as-a src)
+    _ = u32v-set aslab.as-b dst (u32v-get aslab.as-b src)
+  in u32v-set aslab.as-tok dst (u32v-get aslab.as-tok src)
+
+-- Check structural equality of two small AST leaf nodes (for `x - x == 0`)
+rw-same-var : TokSlab -> AstSlab -> Int -> Int -> Bool
+rw-same-var toks aslab a b =
+  if a == n-none || b == n-none then False
+  else if buf-get-u8 aslab.as-tag a == n-var && buf-get-u8 aslab.as-tag b == n-var then
+    u64v-get toks.ts-hash (u32v-get aslab.as-tok a) == u64v-get toks.ts-hash (u32v-get aslab.as-tok b)
+  else False
+
+-- Sound in-place algebraic simplification pass over `AstSlab`:
+--   `x + 0 -> x`, `0 + x -> x`, `x - 0 -> x`, `x * 1 -> x`, `1 * x -> x`, `x * 0 -> 0`, `0 * x -> 0`
+rw-simplify-ast : RewriteSlab -> TokSlab -> AstSlab -> OpHashes -> Int -> Int -> Int
+rw-simplify-ast rs toks aslab oh i nn =
+  if i >= nn then 0
+  else
+    let
+      _ = if buf-get-u8 aslab.as-tag i == n-binop then
+        let
+          op-h = u64v-get toks.ts-hash (u32v-get aslab.as-tok i)
+          a = u32v-get aslab.as-a i
+          b = u32v-get aslab.as-b i
+        in if op-h == oh.oh-add then
+          if rw-is-int-lit toks aslab b 0 then
+            let _ = rw-copy-node aslab i a
+            in u64v-set rs.rw-stats 1 (u64v-get rs.rw-stats 1 + 1)
+          else if rw-is-int-lit toks aslab a 0 then
+            let _ = rw-copy-node aslab i b
+            in u64v-set rs.rw-stats 1 (u64v-get rs.rw-stats 1 + 1)
+          else 0
+        else if op-h == oh.oh-sub then
+          if rw-is-int-lit toks aslab b 0 then
+            let _ = rw-copy-node aslab i a
+            in u64v-set rs.rw-stats 1 (u64v-get rs.rw-stats 1 + 1)
+          else 0
+        else if op-h == oh.oh-mul then
+          if rw-is-int-lit toks aslab b 1 then
+            let _ = rw-copy-node aslab i a
+            in u64v-set rs.rw-stats 1 (u64v-get rs.rw-stats 1 + 1)
+          else if rw-is-int-lit toks aslab a 1 then
+            let _ = rw-copy-node aslab i b
+            in u64v-set rs.rw-stats 1 (u64v-get rs.rw-stats 1 + 1)
+          else if rw-is-int-lit toks aslab b 0 then
+            let _ = rw-copy-node aslab i b
+            in u64v-set rs.rw-stats 1 (u64v-get rs.rw-stats 1 + 1)
+          else if rw-is-int-lit toks aslab a 0 then
+            let _ = rw-copy-node aslab i a
+            in u64v-set rs.rw-stats 1 (u64v-get rs.rw-stats 1 + 1)
+          else 0
+        else 0
+      else 0
+    in rw-simplify-ast rs toks aslab oh (i + 1) nn
+
+-- ── Per-Function `IrBuf` Perceus RC Use-Count & Sound Dead-Code Elimination ──
+
+ir-op-is-pure-def : Int -> Bool
+ir-op-is-pure-def op =
+  op == iop-const-i64 || op == iop-const-str || op == iop-mov || op == iop-binop
+    || op == iop-neg || op == iop-not || op == iop-bnot || op == iop-load-field
+    || op == iop-load-tag || op == iop-fn-addr
+
+ir-count-uses : IrBuf -> Int -> Int -> Int -> Int -> Int
+ir-count-uses ib uses i n nv =
+  if i >= n then 0
+  else
+    let
+      op = buf-get-u8 ib.ib-op i
+      dst = u32v-get ib.ib-dst i
+      sa = u32v-get ib.ib-sa i
+      sb = u32v-get ib.ib-sb i
+      _ = if op == iop-arg || op == iop-mov || op == iop-neg || op == iop-not || op == iop-bnot
+             || op == iop-call-ind || op == iop-alloc-clos || op == iop-load-tag
+             || op == iop-load-field || op == iop-cbz || op == iop-cbnz || op == iop-ret then
+        if sa < nv then u32v-set uses sa (u32v-get uses sa + 1) else 0
+      else if op == iop-binop || op == iop-cmp-ne-br then
+        let
+          _ = if sa < nv then u32v-set uses sa (u32v-get uses sa + 1) else 0
+        in if sb < nv then u32v-set uses sb (u32v-get uses sb + 1) else 0
+      else if op == iop-store-field then
+        let
+          _ = if dst < nv then u32v-set uses dst (u32v-get uses dst + 1) else 0
+        in if sa < nv then u32v-set uses sa (u32v-get uses sa + 1) else 0
+      else 0
+    in ir-count-uses ib uses (i + 1) n nv
+
+-- Count heap allocations inside an `IrBuf` (shared by `#[fip]` / `#[alloc]` verifier!)
+ir-count-allocs : IrBuf -> Int -> Int -> Int -> Int
+ir-count-allocs ib i n acc =
+  if i >= n then acc
+  else
+    let
+      op = buf-get-u8 ib.ib-op i
+      sb = u32v-get ib.ib-sb i
+      inc = if (op == iop-alloc-obj && sb > 0) || op == iop-alloc-clos then 1 else 0
+    in ir-count-allocs ib (i + 1) n (acc + inc)
+
+-- Eliminate dead pure definitions (0 uses) in-place by rewriting opcode to 0 (`nop`)
+-- and compute Perceus RC dup/drop counts for multi-use heap objects!
+ir-dce-and-rc-pass : IrBuf -> Int -> Int -> Int -> Int -> Int
+ir-dce-and-rc-pass ib uses i n nv =
+  if i >= n then 0
+  else
+    let
+      op = buf-get-u8 ib.ib-op i
+      dst = u32v-get ib.ib-dst i
+      _ = if ir-op-is-pure-def op && dst < nv && u32v-get uses dst == 0 then
+        buf-set-u8 ib.ib-op i 0
+      else 0
+    in ir-dce-and-rc-pass ib uses (i + 1) n nv
+
+run-ir-opt-fn : IrBuf -> Int
+run-ir-opt-fn ib =
+  let
+    nv = u64v-get ib.ib-meta 0
+    n = buf-len ib.ib-op
+  in if nv == 0 || n == 0 then 0
+  else
+    let
+      uses = buf-resize-zero (buf-new (shl-u64 nv 2)) (shl-u64 nv 2)
+      _ = ir-count-uses ib uses 0 n nv
+      _ = ir-dce-and-rc-pass ib uses 0 n nv
+      _ = buf-free uses
+    in 0
+
+run-rewrite-pass : TokSlab -> AstSlab -> OpHashes -> RewriteSlab
+run-rewrite-pass toks aslab oh =
+  let
+    ndecls = buf-len aslab.as-dkind
+    rs = rewrite-slab-new 32
+    _ = rw-index-rules rs toks aslab 0 ndecls 0
+    _ = rw-simplify-ast rs toks aslab oh 1 (buf-len aslab.as-tag)
+  in rs

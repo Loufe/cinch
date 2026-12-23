@@ -174,7 +174,7 @@ impl Widen {
 }
 
 /// What a frame slot holds.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq)]
 pub enum Shape {
     /// A saturated constructor call of `ctor`.
     Ctor { ctor: GlobalId, arity: u32 },
@@ -229,6 +229,7 @@ impl Plan {
     }
 
     /// Whether the unit reserves no frame slot at all.
+    #[crate::grows_stack]
     pub fn is_empty(&self) -> bool {
         self.slots.is_empty()
     }
@@ -551,6 +552,18 @@ pub fn allocate(program: &mut Program, profile: &crate::core::TargetProfile, opt
     }
     let fns = Facts::of(program, opts.widen);
     if opts.widen.consumes() {
+        #[cfg(not(target_os = "wasi"))]
+        {
+            use rayon::prelude::*;
+            program.fns.par_iter_mut().for_each(|f| {
+                if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
+                    return;
+                }
+                let mut next = crate::core::max_local(&f.body).max(f.arity()) + 1;
+                name_closure_args(&mut f.body, &fns, true, &mut next);
+            });
+        }
+        #[cfg(target_os = "wasi")]
         for f in program.fns.iter_mut() {
             if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
                 continue;
@@ -561,18 +574,54 @@ pub fn allocate(program: &mut Program, profile: &crate::core::TargetProfile, opt
     }
     let mut plans: BTreeMap<String, Plan> = BTreeMap::new();
     let mut report = Report { enabled: true, ..Report::default() };
-    // The analysis only reads the units, so collect the plans and write
-    // them back once.
-    let decided: Vec<(String, Plan, BTreeSet<String>)> = program
+    // The analysis only reads the units, so collect the plans in parallel
+    // and merge the per-unit reports deterministically in unit order.
+    #[cfg(not(target_os = "wasi"))]
+    let decided: Vec<(String, Plan, BTreeSet<String>, Report)> = {
+        use rayon::prelude::*;
+        program
+            .fns
+            .par_iter()
+            .filter(|f| f.prim.is_none() && f.ctor.is_none() && !f.meta.prim_body)
+            .map(|f| {
+                let mut local_report = Report::default();
+                let (plan, receivers) = unit(f, &fns, opts, &mut local_report);
+                (f.id.to_string(), plan, receivers, local_report)
+            })
+            .collect()
+    };
+    #[cfg(target_os = "wasi")]
+    let decided: Vec<(String, Plan, BTreeSet<String>, Report)> = program
         .fns
         .iter()
         .filter(|f| f.prim.is_none() && f.ctor.is_none() && !f.meta.prim_body)
         .map(|f| {
-            let (plan, receivers) = unit(f, &fns, opts, &mut report);
-            (f.id.0.clone(), plan, receivers)
+            let mut local_report = Report::default();
+            let (plan, receivers) = unit(f, &fns, opts, &mut local_report);
+            (f.id.0.to_string(), plan, receivers, local_report)
         })
         .collect();
-    for (unit, plan, receivers) in decided {
+    for (unit, plan, receivers, local_report) in decided {
+        report.candidates += local_report.candidates;
+        for (k, v) in local_report.refused {
+            *report.refused.entry(k).or_insert(0) += v;
+        }
+        for (k, t) in local_report.classes {
+            let e = report.classes.entry(k).or_default();
+            e.count += t.count;
+            e.bytes += t.bytes;
+        }
+        for (k, t) in local_report.positions {
+            let e = report.positions.entry(k).or_default();
+            e.count += t.count;
+            e.bytes += t.bytes;
+        }
+        report.partial.count += local_report.partial.count;
+        report.partial.bytes += local_report.partial.bytes;
+        if local_report.largest > report.largest {
+            report.largest = local_report.largest;
+            report.largest_class = local_report.largest_class;
+        }
         report.receives_frame.extend(receivers);
         if plan.is_empty() {
             continue;
@@ -611,7 +660,9 @@ pub fn allocate(program: &mut Program, profile: &crate::core::TargetProfile, opt
 /// moving it ahead of its sibling arguments changes no observable order.
 /// `tail` follows the same forms `Scan::go` threads it through; a call in
 /// tail position is left alone, since its arguments never take a slot.
+#[crate::grows_stack]
 fn name_closure_args(e: &mut Core, facts: &Facts, tail: bool, next: &mut usize) {
+    #[crate::grows_stack]
     fn simple(e: &Core) -> bool {
         match e {
             Core::Var(_) | Core::Int(_) | Core::Bool(_) | Core::Unit => true,
@@ -624,7 +675,8 @@ fn name_closure_args(e: &mut Core, facts: &Facts, tail: bool, next: &mut usize) 
             name_closure_args(v, facts, false, next);
             name_closure_args(body, facts, tail, next);
         }
-        Core::Dup(_, _, body) | Core::Drop(_, _, body) | Core::Release { body, .. } => name_closure_args(body, facts, tail, next),
+        Core::Dup(_, _, body) | Core::Drop(_, _, body) => name_closure_args(body, facts, tail, next),
+        Core::Release(rel) => { let body = &mut rel.body; name_closure_args(body, facts, tail, next) },
         Core::If(c, t, f) => {
             name_closure_args(c, facts, false, next);
             name_closure_args(&mut t.body, facts, tail, next);
@@ -717,15 +769,22 @@ impl Facts {
         let mut ctors = HashMap::new();
         let mut params = HashMap::new();
         let mut has_val_sig = BTreeSet::new();
+        for (name, u) in &p.imported_units {
+            arity.insert(name.clone(), u.params.len());
+            params.insert(name.clone(), u.params.clone());
+            if u.params.iter().any(|c| c.is_val()) || u.result.is_some_and(|c| c.is_val()) {
+                has_val_sig.insert(name.clone());
+            }
+        }
         for f in &p.fns {
-            arity.insert(f.id.0.clone(), f.arity());
-            params.insert(f.id.0.clone(), f.repr.params.clone());
+            arity.insert(f.id.to_string(), f.arity());
+            params.insert(f.id.to_string(), f.repr.params.clone());
             if f.repr.params.iter().any(|c| c.is_val())
                 || f.repr.result.is_some_and(|c| c.is_val())
                 || f.repr.value_params.iter().any(|v| v.is_some())
                 || f.repr.value_result.is_some()
             {
-                has_val_sig.insert(f.id.0.clone());
+                has_val_sig.insert(f.id.to_string());
             }
             if let Some((_, fields)) = f.ctor {
                 let mut cs = f.repr.fields.clone();
@@ -734,7 +793,7 @@ impl Facts {
                     // counted, exactly as the shape map reads it.
                     cs = vec![Class::Raw; fields];
                 }
-                ctors.insert(f.id.0.clone(), (cs, f.arity(), p.plans.contains_key(&f.id.0)));
+                ctors.insert(f.id.to_string(), (cs, f.arity(), p.plans.contains_key(f.id.as_str())));
             }
         }
         Facts {
@@ -758,7 +817,7 @@ impl Facts {
         let mut primitive_globals = BTreeMap::new();
         for f in &p.fns {
             if let Some(op) = f.prim {
-                primitive_globals.insert(f.id.0.clone(), op);
+                primitive_globals.insert(f.id.to_string(), op);
                 primitives.insert(op.symbol(), op);
             }
             collect_frame_primitives(&f.body, &mut primitives);
@@ -767,11 +826,28 @@ impl Facts {
             .map(|plan| plan.unit.as_str()).collect();
         let units: Vec<&FnDef> = p.fns.iter()
             .filter(|f| frame_body_available(f, &opaque, &p.lent_entries)).collect();
-        let index: HashMap<&str, usize> = units.iter().enumerate().map(|(i, f)| (f.id.0.as_str(), i)).collect();
+        let index: HashMap<&str, usize> = units.iter().enumerate().map(|(i, f)| (f.id.as_str(), i)).collect();
         // A Core::Prim symbol proves only that direct primitive's modes.
         // It cannot authenticate an opaque Global with the same spelling.
         self.borrowed.retain(|name, _| index.contains_key(name.as_str()) || primitive_globals.contains_key(name));
         self.lent.retain(|name, _| primitives.contains_key(name));
+        for (sym, non_esc) in &p.imported_non_escape {
+            if index.contains_key(sym.as_str()) {
+                continue;
+            }
+            if let Some(lent) = p.borrowed.get(sym) {
+                if lent.len() == non_esc.len() {
+                    let imp_b: Vec<bool> = non_esc
+                        .iter()
+                        .zip(lent.iter())
+                        .map(|(&ne, &l)| ne && l)
+                        .collect();
+                    if imp_b.iter().any(|&b| b) {
+                        self.borrowed.insert(sym.clone(), imp_b);
+                    }
+                }
+            }
+        }
         for (modes_by_name, authority) in [(&mut self.borrowed, &primitive_globals), (&mut self.lent, &primitives)] {
           for (name, modes) in modes_by_name {
             if let Some(op) = authority.get(name) {
@@ -792,7 +868,7 @@ impl Facts {
         while let Some(i) = queue.pop() {
             queued[i] = false;
             let f = units[i];
-            let Some(current) = self.borrowed.get(&f.id.0).filter(|modes| modes.iter().any(|mode| *mode)) else { continue };
+            let Some(current) = self.borrowed.get(f.id.as_str()).filter(|modes| modes.iter().any(|mode| *mode)) else { continue };
             let next = {
                 let mut scan = Scan::with_frames(&self, BTreeSet::new(), widen);
                 // These are a caller's objects, not allocations in this
@@ -809,8 +885,8 @@ impl Facts {
                         && uses.duplicated == 0 && uses.applied == 0)).collect::<Vec<_>>()
             };
             if &next == current { continue; }
-            self.borrowed.insert(f.id.0.clone(), next);
-            for &caller in callers.get(&f.id.0).into_iter().flatten() {
+            self.borrowed.insert(f.id.to_string(), next);
+            for &caller in callers.get(f.id.as_str()).into_iter().flatten() {
                 if !queued[caller] { queued[caller] = true; queue.push(caller); }
             }
         }
@@ -831,12 +907,26 @@ impl Facts {
             let mask: Vec<bool> = (0..f.arity())
                 .map(|i| {
                     counted(f.repr.params.get(i).copied().unwrap_or(Class::Raw))
-                        && !self.borrowed.get(&f.id.0).and_then(|m| m.get(i)).copied().unwrap_or(false)
+                        && !self.borrowed.get(f.id.as_str()).and_then(|m| m.get(i)).copied().unwrap_or(false)
                 })
                 .collect();
-            consumed.insert(f.id.0.clone(), mask);
+            consumed.insert(f.id.to_string(), mask);
         }
         self.consumed = consumed;
+        for (sym, non_esc) in &p.imported_non_escape {
+            if self.consumed.contains_key(sym) {
+                continue;
+            }
+            let lent = p.borrowed.get(sym);
+            let imp_c: Vec<bool> = non_esc
+                .iter()
+                .enumerate()
+                .map(|(i, &ne)| ne && !lent.and_then(|l| l.get(i)).copied().unwrap_or(false))
+                .collect();
+            if imp_c.iter().any(|&b| b) {
+                self.consumed.insert(sym.clone(), imp_c);
+            }
+        }
         let mut callers: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, f) in units.iter().enumerate() {
             let mut called = BTreeSet::new();
@@ -851,14 +941,14 @@ impl Facts {
         while let Some(i) = queue.pop() {
             queued[i] = false;
             let f = units[i];
-            let Some(current) = self.consumed.get(&f.id.0) else { continue };
+            let Some(current) = self.consumed.get(f.id.as_str()) else { continue };
             let (next, downstream) = self.summary(f, widen);
-            edges.insert(f.id.0.clone(), downstream);
+            edges.insert(f.id.to_string(), downstream);
             if &next == current {
                 continue;
             }
-            self.consumed.insert(f.id.0.clone(), next);
-            for &caller in callers.get(&f.id.0).into_iter().flatten() {
+            self.consumed.insert(f.id.to_string(), next);
+            for &caller in callers.get(f.id.as_str()).into_iter().flatten() {
                 if !queued[caller] {
                     queued[caller] = true;
                     queue.push(caller);
@@ -873,15 +963,16 @@ impl Facts {
     /// reference a read, a death, or a forward to a consuming callee, no `Dup`,
     /// and at least one consumption. Also returns the downstream callees that
     /// receive any consumed parameter.
+    #[crate::grows_stack]
     fn summary(&self, f: &FnDef, widen: Widen) -> (Vec<bool>, BTreeSet<String>) {
         let mut s = Scan::with_frames(self, BTreeSet::new(), widen);
-        s.summary = Some((&f.id.0, f.arity()));
+        s.summary = Some((f.id.as_str(), f.arity()));
         s.unit(&f.body);
         let mut downstream = BTreeSet::new();
         let mask = (0..f.arity())
             .map(|i| {
                 let ok = counted(f.repr.params.get(i).copied().unwrap_or(Class::Raw))
-                    && !self.borrowed.get(&f.id.0).and_then(|m| m.get(i)).copied().unwrap_or(false)
+                    && !self.borrowed.get(f.id.as_str()).and_then(|m| m.get(i)).copied().unwrap_or(false)
                     && s.uses.get(&i).is_some_and(|u| {
                         u.escapes() == 0 && u.duplicated == 0 && u.death + u.consumed + u.applied > 0
                     });
@@ -897,6 +988,38 @@ impl Facts {
     }
 }
 
+/// Compute per-unit parameter non-escape summaries (`borrowed[i] || consumed[i]`)
+/// for publication in `.cpk` package object ABI metadata (`"non_escape"`).
+pub fn compute_non_escape_summaries(p: &Program) -> BTreeMap<String, Vec<bool>> {
+    let facts = Facts::of(p, Widen::All);
+    let mut out = BTreeMap::new();
+    for f in &p.fns {
+        if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body || f.arity() == 0 {
+            continue;
+        }
+        let mask: Vec<bool> = (0..f.arity())
+            .map(|i| {
+                facts
+                    .borrowed
+                    .get(f.id.as_str())
+                    .and_then(|m| m.get(i))
+                    .copied()
+                    .unwrap_or(false)
+                    || facts
+                        .consumed
+                        .get(f.id.as_str())
+                        .and_then(|m| m.get(i))
+                        .copied()
+                        .unwrap_or(false)
+            })
+            .collect();
+        if mask.iter().any(|&b| b) {
+            out.insert(f.id.to_string(), mask);
+        }
+    }
+    out
+}
+
 /// Whether a function has an actual local Core body that can prove either
 /// borrowed noncapture or owned consumption, rather than an imported cleanup stub.
 fn frame_body_available(
@@ -905,8 +1028,8 @@ fn frame_body_available(
     lent_entries: &BTreeMap<String, crate::core::LentEntry>,
 ) -> bool {
     f.prim.is_none() && f.ctor.is_none() && !f.meta.prim_body
-        && !foreign_imports.contains(f.id.0.as_str())
-        && !matches!(lent_entries.get(&f.id.0), Some(crate::core::LentEntry::Imported { .. }))
+        && !foreign_imports.contains(f.id.as_str())
+        && !matches!(lent_entries.get(f.id.as_str()), Some(crate::core::LentEntry::Imported { .. }))
 }
 
 /// Whether a typed primitive needs a heap owner despite borrowing its argument.
@@ -945,9 +1068,23 @@ fn primitive_requires_heap_argument(op: PrimOp, position: usize) -> bool {
             | crate::stm::StmOp::CellCast | crate::stm::StmOp::CellAddr) && position == 0,
         PrimOp::Slots { op: crate::slots::SlotOp::Write, .. } => position == 2,
         PrimOp::Slots { op: crate::slots::SlotOp::EnsureUnique | crate::slots::SlotOp::RunMut, .. } => position == 0,
+        PrimOp::Managed { op, .. } => match op {
+            crate::managed::ManagedOp::New
+            | crate::managed::ManagedOp::LocalNew
+            | crate::managed::ManagedOp::OwnedNew => position == 0 || position == 1,
+            crate::managed::ManagedOp::WithMut => position == 1,
+            _ => false,
+        },
         PrimOp::Platform(crate::core::PlatformOp::BytesEnsureUnique) => position == 0,
         PrimOp::Delay | PrimOp::Bytes(crate::core::BytesOp::Data) => position == 0,
-        PrimOp::Conc(crate::core::ConcOp::Spawn) => true,
+        PrimOp::Conc(
+            crate::core::ConcOp::Spawn
+            | crate::core::ConcOp::WithBackground
+            | crate::core::ConcOp::Timeout
+            | crate::core::ConcOp::Race
+            | crate::core::ConcOp::RunBlockingWithCancel
+            | crate::core::ConcOp::RunBlockingOrAbandon,
+        ) => true,
         PrimOp::Ev { op, .. } => matches!(
             op,
             crate::core::EvOp::Push
@@ -983,6 +1120,7 @@ fn primitive_requires_heap_argument(op: PrimOp, position: usize) -> bool {
 
 /// Recover primitive authority from actual typed operations, not imported
 /// lending metadata or a function's spelling.
+#[crate::grows_stack]
 fn collect_frame_primitives(body: &Core, out: &mut BTreeMap<String, PrimOp>) {
     if let Core::Prim(op) = body { out.insert(op.symbol(), *op); }
     // The generic child iterator deliberately excludes application heads.
@@ -991,9 +1129,10 @@ fn collect_frame_primitives(body: &Core, out: &mut BTreeMap<String, PrimOp>) {
 }
 
 /// Build the dependency worklist for transitive ordinary-function capture.
+#[crate::grows_stack]
 fn collect_frame_callees(body: &Core, out: &mut BTreeSet<String>) {
     if let Core::App(head, _) = body {
-        if let Core::Global(unit, _) = &**head { out.insert(unit.0.clone()); }
+        if let Core::Global(unit, _) = &**head { out.insert(unit.to_string()); }
         collect_frame_callees(head, out);
     }
     for child in crate::core::child_slots_imm(body) { collect_frame_callees(child, out); }
@@ -1037,6 +1176,7 @@ impl Cand {
 /// One unit's plan, and the units it hands a frame block to: those need
 /// the runtime's frame arms even when they build no frame block
 /// themselves (`codegen::Registry::any_frame`).
+#[crate::grows_stack]
 fn unit(f: &FnDef, facts: &Facts, opts: &Options, report: &mut Report) -> (Plan, BTreeSet<String>) {
     let mut cands: BTreeMap<usize, Cand> = BTreeMap::new();
     candidates(&f.body, facts, &mut cands);
@@ -1104,7 +1244,7 @@ fn unit(f: &FnDef, facts: &Facts, opts: &Options, report: &mut Report) -> (Plan,
         // A frame closure's apply stub releases it when it is called, so
         // the closure's own unit takes the frame arms too.
         if let Shape::Closure { fn_id, .. } = &site.shape {
-            receivers.insert(fn_id.0.clone());
+            receivers.insert(fn_id.to_string());
         }
         if trace {
             eprintln!(
@@ -1140,6 +1280,7 @@ fn unit(f: &FnDef, facts: &Facts, opts: &Options, report: &mut Report) -> (Plan,
 /// shrink of the fixpoint instead, and the fixpoint is re-run under the
 /// shrunk set, which only removes further binders, so that loop terminates
 /// too.
+#[crate::grows_stack]
 fn decide<'f>(f: &FnDef, cands: &BTreeMap<usize, Cand>, facts: &'f Facts, opts: &Options) -> (BTreeSet<usize>, Scan<'f>) {
     let (mut frames, _) = fixpoint(f, cands, facts, opts, None);
     loop {
@@ -1154,6 +1295,7 @@ fn decide<'f>(f: &FnDef, cands: &BTreeMap<usize, Cand>, facts: &'f Facts, opts: 
 
 /// [`decide`]'s structural iteration under an optional set the result may
 /// not leave (`cap`).
+#[crate::grows_stack]
 fn fixpoint<'f>(
     f: &FnDef,
     cands: &BTreeMap<usize, Cand>,
@@ -1255,6 +1397,7 @@ fn eligible(x: usize, cand: &Cand, scan: &Scan<'_>) -> Result<(), Refusal> {
 /// counted at all. A `let` whose value is not an allocation (a `Var`, a
 /// primitive, a string literal) is not a candidate: nothing here allocates
 /// a block.
+#[crate::grows_stack]
 fn candidates(e: &Core, facts: &Facts, out: &mut BTreeMap<usize, Cand>) {
     match e {
         Core::Let(x, c, v, body) => {
@@ -1304,7 +1447,7 @@ fn cand_of(e: &Core, facts: &Facts) -> Option<Cand> {
     match e {
         Core::App(h, args) => {
             let Core::Ctor(g, _) = &**h else { return None };
-            let Some((fields, arity, boundary)) = facts.ctors.get(&g.0) else {
+            let Some((fields, arity, boundary)) = facts.ctors.get(g.as_str()) else {
                 // A constructor the program does not declare as a unit: the
                 // emitter will not lower it as one block.
                 return Some(Cand { site: None, blocked: Some(Refusal::Form), bytes: 0 });
@@ -1330,16 +1473,19 @@ fn cand_of(e: &Core, facts: &Facts) -> Option<Cand> {
             Some(Cand { site: Some(site), blocked: None, bytes })
         }
         Core::Lam { fn_id, env, .. } => {
+            if env.is_empty() {
+                return None;
+            }
             // The closure's size is its three uncounted header words plus
             // the saved ones, which is known even when the unit the closure
             // calls does not exist: the census's `form` column still
             // carries the bytes such a site would have had.
             let words = 3 + env.len() as u32;
             let bytes = u64::from(words) * 8;
-            let Some(params) = facts.params.get(&fn_id.0) else {
+            let Some(params) = facts.params.get(fn_id.as_str()) else {
                 return Some(Cand { site: None, blocked: Some(Refusal::Form), bytes });
             };
-            if env.len() > *facts.arity.get(&fn_id.0).unwrap_or(&0) {
+            if env.len() > *facts.arity.get(fn_id.as_str()).unwrap_or(&0) {
                 return Some(Cand { site: None, blocked: Some(Refusal::Form), bytes });
             }
             // The closure's first three payload words are its code, arity
@@ -1347,7 +1493,7 @@ fn cand_of(e: &Core, facts: &Facts) -> Option<Cand> {
             let words = 3 + env.len() as u32;
             let saved = &params[..env.len().min(params.len())];
             let site = payload(words, 3, saved, Shape::Closure { fn_id: fn_id.clone(), env: env.len() as u32 });
-            if facts.has_val_sig.contains(&fn_id.0) {
+            if facts.has_val_sig.contains(fn_id.as_str()) {
                 return Some(Cand { site: Some(site), blocked: Some(Refusal::Layout), bytes: u64::from(words) * 8 });
             }
             Some(Cand { site: Some(site), blocked: None, bytes: u64::from(words) * 8 })
@@ -1545,11 +1691,13 @@ impl<'a> Scan<'a> {
 
     /// Scan the unit's whole body. The body is the unit's result, so it
     /// sits in tail position and is the value the activation hands back.
+    #[crate::grows_stack]
     fn unit(&mut self, body: &Core) {
         self.go(body, Role::Return, None, true);
     }
 
     /// Scan one branch of a decision point: the path records which side.
+    #[crate::grows_stack]
     fn branch(&mut self, e: &Core, side: u32, role: Role, owner: Option<usize>, tail: bool) {
         self.path.push(side);
         self.go(e, role, owner, tail);
@@ -1568,6 +1716,7 @@ impl<'a> Scan<'a> {
     /// branch, a `case` alternative body and a `Join`'s two bodies:
     /// `CoreEmitter::emit_to` settles all of them into the same
     /// destination).
+    #[crate::grows_stack]
     fn go(&mut self, e: &Core, role: Role, owner: Option<usize>, tail: bool) {
         match e {
             Core::Var(x) => self.note(x.0, role, owner),
@@ -1591,7 +1740,8 @@ impl<'a> Scan<'a> {
                 self.branch(&f.body, 1, role, owner, tail);
                 return;
             }
-            Core::Release { block, moved, rest, body, .. } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, moved, rest, body, ..  } = &**rel;
                 self.death(block.0);
                 // A `Release` field is a pattern binder; if a `let` binder
                 // ever names one, it was stored in a block: not this pass's
@@ -1614,9 +1764,11 @@ impl<'a> Scan<'a> {
             // to it; the block keeps its own. A memo cell or a knot is
             // written rather than read (`Demand`, `BoxGet`, `BoxClear`), and
             // no frame block is one: those stay escapes.
+            Core::ClosureIs { closure: d, .. } => {
+                self.go(d, Role::Scrutinee, None, false);
+            }
             Core::Proj(d, _)
             | Core::DictProj(d, ..)
-            | Core::ClosureIs { closure: d, .. }
             | Core::ClosureEnv { closure: d, .. } => {
                 self.go(d, Role::Project, None, false);
             }
@@ -1627,7 +1779,7 @@ impl<'a> Scan<'a> {
                 self.note(x.0, Role::Write, None);
                 self.go(v, Role::Store, None, false);
             }
-            Core::Let(x, c, v, body) => {
+            Core::Let(x, _c, v, body) => {
                 // A constructor allocation's arguments are its block's
                 // fields, so a reference stored in one is a store into the
                 // binder `x` (`eligible` admits it when `x` is frame-bound).
@@ -1666,9 +1818,19 @@ impl<'a> Scan<'a> {
                     )
                 };
                 self.go(h, if tail { Role::TailHead } else { Role::Head }, None, false);
-                let spawn = matches!(&**h, Core::Prim(crate::core::PrimOp::Conc(crate::core::ConcOp::Spawn)));
+                let spawn = matches!(
+                    &**h,
+                    Core::Prim(crate::core::PrimOp::Conc(
+                        crate::core::ConcOp::Spawn
+                            | crate::core::ConcOp::WithBackground
+                            | crate::core::ConcOp::Timeout
+                            | crate::core::ConcOp::Race
+                            | crate::core::ConcOp::RunBlockingWithCancel
+                            | crate::core::ConcOp::RunBlockingOrAbandon
+                    ))
+                );
                 let self_call = match (&**h, self.summary) {
-                    (Core::Global(g, _), Some((unit, arity))) => g.0 == unit && args.len() == arity,
+                    (Core::Global(g, _), Some((unit, arity))) => g.symbol() == unit && args.len() == arity,
                     _ => false,
                 };
                 for (i, a) in args.iter().enumerate() {
@@ -1693,7 +1855,7 @@ impl<'a> Scan<'a> {
                         self.go(a, Role::Lent, None, false);
                     } else if consumed.is_some_and(|c| c[i]) {
                         if let Core::Global(g, _) = &**h {
-                            self.callee = Some(g.0.clone());
+                            self.callee = Some(g.to_string());
                         }
                         self.go(a, Role::Consumed, None, false);
                         self.callee = None;
@@ -1845,7 +2007,7 @@ fn class_index(why: Refusal) -> usize {
 /// retain checks and transitive noncapture analysis (`true` safe to lend a frame).
 fn callee_modes<'f>(facts: &'f Facts, head: &Core) -> Option<&'f Vec<bool>> {
     match head {
-        Core::Global(g, _) => facts.borrowed.get(&g.0),
+        Core::Global(g, _) => facts.borrowed.get(g.as_str()),
         Core::Prim(op) => facts.lent.get(&op.symbol()),
         _ => None,
     }
@@ -1857,7 +2019,7 @@ fn callee_modes<'f>(facts: &'f Facts, head: &Core) -> Option<&'f Vec<bool>> {
 /// them.
 fn callee_consumes<'f>(facts: &'f Facts, head: &Core) -> Option<&'f Vec<bool>> {
     match head {
-        Core::Global(g, _) => facts.consumed.get(&g.0),
+        Core::Global(g, _) => facts.consumed.get(g.as_str()),
         _ => None,
     }
 }
@@ -1867,7 +2029,7 @@ fn callee_consumes<'f>(facts: &'f Facts, head: &Core) -> Option<&'f Vec<bool>> {
 fn verify(program: &Program, opts: &Options) {
     let facts = Facts::of(program, opts.widen);
     for (unit, plan) in &program.frame {
-        let Some(f) = program.fns.iter().find(|f| f.id.0 == *unit) else { continue };
+        let Some(f) = program.fns.iter().find(|f| f.id.symbol() == *unit) else { continue };
         let mut cands: BTreeMap<usize, Cand> = BTreeMap::new();
         candidates(&f.body, &facts, &mut cands);
         let (frames, scan) = decide(f, &cands, &facts, opts);
@@ -1913,8 +2075,9 @@ mod frame_capture_tests {
     use crate::core::{FnHints, FnMeta, UnitRepr};
 
     /// Construct an analyzed Core function with counted parameters.
+    #[crate::grows_stack]
     fn unit(name: &str, parameters: Vec<Class>, body: Core) -> FnDef {
-        FnDef { id: GlobalId(name.into()), params: (0..parameters.len()).map(|i| format!("p{i}")).collect(),
+        FnDef { id: GlobalId::from_interned(name.into()), params: (0..parameters.len()).map(|i| format!("p{i}")).collect(),
             body, prim: None, ctor: None, hints: FnHints::default(), meta: FnMeta::default(),
             repr: UnitRepr { params: parameters, ..UnitRepr::default() } }
     }
@@ -1926,7 +2089,7 @@ mod frame_capture_tests {
 
     /// Call one ordinary function with the same borrowed parameter.
     fn forward(name: &str) -> Core {
-        Core::App(Box::new(Core::Global(GlobalId(name.into()), vec![])), vec![Core::Var(LocalId(0))])
+        Core::App(Box::new(Core::Global(GlobalId::from_interned(name.into()), vec![])), vec![Core::Var(LocalId(0))])
     }
 
     /// Query a missing or explicitly false frame mode uniformly.
@@ -2076,7 +2239,7 @@ mod frame_capture_tests {
         p.borrowed.insert("ActualDestructor".into(), vec![false]);
         let facts = Facts::of(&p, Widen::All);
         for name in ["ImportedDestroy", "ForeignDestroy"] {
-            let head = Core::Global(GlobalId(name.into()), vec![]);
+            let head = Core::Global(GlobalId::from_interned(name.into()), vec![]);
             assert!(!frame_safe(&facts, name, 0));
             assert!(callee_consumes(&facts, &head).is_none());
         }
@@ -2103,11 +2266,11 @@ mod frame_capture_tests {
         let caller = unit("Caller", vec![], Core::Let(
             LocalId(0),
             Class::Obj,
-            Box::new(Core::App(Box::new(Core::Ctor(GlobalId("Main.Pair".into()), vec![])), vec![Core::Int(1), Core::Int(2)])),
+            Box::new(Core::App(Box::new(Core::Ctor(GlobalId::new("Main.Pair"), vec![])), vec![Core::Int(1), Core::Int(2)])),
             Box::new(Core::Let(
                 LocalId(1),
                 Class::Raw,
-                Box::new(Core::App(Box::new(Core::Global(GlobalId("TopCall".into()), vec![])), vec![Core::Var(LocalId(0))])),
+                Box::new(Core::App(Box::new(Core::Global(GlobalId::new("TopCall"), vec![])), vec![Core::Var(LocalId(0))])),
                 Box::new(Core::Var(LocalId(1))),
             )),
         ));

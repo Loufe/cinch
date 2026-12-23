@@ -9,8 +9,8 @@ runtime gate, an adopted replacement or a performance result.
 
 ## Representation and policy
 
-`MutableMap r k v` owns a captured `MapKeyPolicy k`, a
-`HashTable r Nat (List (ListElement r (k, v)))` digest index, and a
+`map/Map r k v` owns a captured `map/KeyPolicy k`, a
+`HashTable r Nat (List (linked-list/Element r (k, v)))` digest index, and a
 `LinkedList r (k, v)` entry store. A policy holds pure `k -> Nat` hashing
 and `k -> k -> Bool` key comparison. The convenience constructor captures
 the current `Hash` and `Eq` methods once; an explicit constructor accepts
@@ -91,52 +91,52 @@ interface checking remain gates. All declarations and helpers will have
 canonical `-- |` comments independent of the reference SDK.
 
 ```haskell
-map-key-policy :: forall k. (k -> Nat) -> (k -> k -> Bool) -> MapKeyPolicy k
+map/key-policy :: forall k. (k -> Nat) -> (k -> k -> Bool) -> map/KeyPolicy k
 
-mutable-map-new :: forall r k v. using (h :: Hash k, eq :: Eq k)
-  => Unit ->{Mut r} MutableMap r k v
-mutable-map-new-with :: forall r k v. MapKeyPolicy k
-  -> Unit ->{Mut r} MutableMap r k v
-mutable-map-size :: forall r k v. MutableMap r k v ->{Mut r} Nat
-mutable-map-is-empty :: forall r k v. MutableMap r k v ->{Mut r} Bool
-mutable-map-lookup :: forall r k v. MutableMap r k v -> k ->{Mut r} Option v
-mutable-map-set :: forall r k v. MutableMap r k v -> k -> v
-  ->{Mut r} Result MapError Unit
-mutable-map-delete :: forall r k v. MutableMap r k v -> k
-  ->{Mut r} Result MapError (Option v)
-mutable-map-clear :: forall r k v. MutableMap r k v ->{Mut r} Unit
+map/new :: forall r k v. using (h :: Hash k, eq :: Eq k)
+  => Unit ->{Mut r} map/Map r k v
+map/new-with :: forall r k v. map/KeyPolicy k
+  -> Unit ->{Mut r} map/Map r k v
+map/size :: forall r k v. map/Map r k v ->{Mut r} Nat
+map/is-empty :: forall r k v. map/Map r k v ->{Mut r} Bool
+map/lookup :: forall r k v. map/Map r k v -> k ->{Mut r} Option v
+map/set :: forall r k v. map/Map r k v -> k -> v
+  ->{Mut r} Result map/Error Unit
+map/delete :: forall r k v. map/Map r k v -> k
+  ->{Mut r} Result map/Error (Option v)
+map/clear :: forall r k v. map/Map r k v ->{Mut r} Unit
 
-mutable-map-all :: forall r k v ef. MutableMap r k v
+map/all :: forall r k v ef. map/Map r k v
   -> (k -> v ->{ef} Bool) ->{Mut r | ef} Bool
-mutable-map-keys :: forall r k v ef. MutableMap r k v
+map/keys :: forall r k v ef. map/Map r k v
   -> (k ->{ef} Bool) ->{Mut r | ef} Bool
-mutable-map-values :: forall r k v ef. MutableMap r k v
+map/values :: forall r k v ef. map/Map r k v
   -> (v ->{ef} Bool) ->{Mut r | ef} Bool
 
-mutable-map-insert :: forall r k v ef. MutableMap r k v
+map/insert :: forall r k v ef. map/Map r k v
   -> ((k -> v ->{Mut r | ef} Bool) ->{Mut r | ef} Unit)
-  ->{Mut r | ef} Result MapError Unit
-mutable-map-collect :: forall r k v ef. using (h :: Hash k, eq :: Eq k)
+  ->{Mut r | ef} Result map/Error Unit
+map/collect :: forall r k v ef. using (h :: Hash k, eq :: Eq k)
   => ((k -> v ->{Mut r | ef} Bool) ->{Mut r | ef} Unit)
-  ->{Mut r | ef} Result MapError (MutableMap r k v)
-mutable-map-collect-with :: forall r k v ef. MapKeyPolicy k
+  ->{Mut r | ef} Result map/Error (map/Map r k v)
+map/collect-with :: forall r k v ef. map/KeyPolicy k
   -> ((k -> v ->{Mut r | ef} Bool) ->{Mut r | ef} Unit)
-  ->{Mut r | ef} Result MapError (MutableMap r k v)
-mutable-map-clone :: forall r k v. MutableMap r k v
-  ->{Mut r} Result MapError (MutableMap r k v)
-mutable-map-copy :: forall r s k v. MutableMap r k v -> MutableMap s k v
-  ->{Mut r, Mut s} Result MapError Unit
-mutable-map-delete-if :: forall r k v ef. MutableMap r k v
-  -> (k -> v ->{ef} Bool) ->{Mut r | ef} Result MapError Unit
-mutable-map-equal :: forall r s k v. using (values :: Eq v)
-  => MutableMap r k v -> MutableMap s k v ->{Mut r, Mut s} Bool
-mutable-map-equal-by :: forall r s k a b ef.
-  (a -> b ->{ef} Bool) -> MutableMap r k a -> MutableMap s k b
+  ->{Mut r | ef} Result map/Error (map/Map r k v)
+map/clone :: forall r k v. map/Map r k v
+  ->{Mut r} Result map/Error (map/Map r k v)
+map/copy :: forall r s k v. map/Map r k v -> map/Map s k v
+  ->{Mut r, Mut s} Result map/Error Unit
+map/delete-if :: forall r k v ef. map/Map r k v
+  -> (k -> v ->{ef} Bool) ->{Mut r | ef} Result map/Error Unit
+map/equal :: forall r s k v. using (values :: Eq v)
+  => map/Map r k v -> map/Map s k v ->{Mut r, Mut s} Bool
+map/equal-by :: forall r s k a b ef.
+  (a -> b ->{ef} Bool) -> map/Map r k a -> map/Map s k b
   ->{Mut r, Mut s | ef} Bool
 
-map-source-from-list :: forall k v ef. List (k, v)
+map/source-from-list :: forall k v ef. List (k, v)
   -> (k -> v ->{ef} Bool) ->{ef} Unit
-mutable-map-source :: forall r k v ef. MutableMap r k v
+map/source :: forall r k v ef. map/Map r k v
   -> (k -> v ->{Mut r | ef} Bool) ->{Mut r | ef} Unit
 ```
 
@@ -158,7 +158,7 @@ tails without the self-tail equation exposed by the first frozen check.
 The direct All/Keys/Values forms retain their more general callback row;
 the source adaptation does not remove IO or other-region effects.
 
-`MapError` distinguishes capacity refusal, an internal identity invariant
+`map/Error` distinguishes capacity refusal, an internal identity invariant
 failure and an absent optional destination. A list membership error at an
 internal deletion is reported as an invariant failure, never quietly
 converted to successful deletion. A new binding checks a conservative
@@ -198,10 +198,10 @@ unfindable and therefore remains present even when its predicate is True.
 ## Nil and floating policy adapters
 
 The façade has a valid allocated empty map, never a hidden null handle.
-An accompanying optional adapter uses `Option (MutableMap r k v)`:
+An accompanying optional adapter uses `Option (map/Map r k v)`:
 Clone preserves None, equality identifies None and empty, traversal of
 None performs no calls, and assignment to None returns
-`MapMissingDestination` on the first yielded binding. An empty input is
+`map/MissingDestination` on the first yielded binding. An empty input is
 successful. Collect returns an allocated map. These adapters preserve
 observable absence without weakening the core map type.
 

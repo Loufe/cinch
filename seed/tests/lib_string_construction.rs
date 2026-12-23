@@ -1,9 +1,10 @@
 //! Bounded-stack immutable string construction and explicit base-source epochs.
+mod common;
 use cinch::driver::Mode;
 use serde_json::Value;
 
 /// The exact implementation under test is an embedded base module, not an ordinary source-distributed extension.
-const STRING: &str = include_str!("../prelude/Data/String.cinch");
+const STRING: &str = include_str!("../../packages/stdlib/data/string.cinch");
 /// Concrete consumers use independent byte digests and opaque runtime construction counts.
 const HELPERS: &str = include_str!("fixtures/string-construction-consumer.cinchpart");
 
@@ -68,17 +69,19 @@ fn checks(group: &str, rows: &[Value]) -> Vec<String> {
 fn run(checks: &[String], opt_level: u8, override_source: bool) {
     let directory = tempfile::tempdir().unwrap();
     for (name, module) in [
-        ("Text.Hex", include_str!("../prelude/Text/Hex.cinch")),
+        ("text/hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
-            "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            "data/bytes/word",
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
-        std::fs::write(directory.path().join(format!("{name}.cinch")), module).unwrap();
+        let module_path = directory.path().join(format!("{name}.cinch"));
+        std::fs::create_dir_all(module_path.parent().unwrap()).unwrap();
+        std::fs::write(module_path, module).unwrap();
     }
-    let mut source = HELPERS.replace(
-        "module Main where",
-        "module Main where\n  import Effect.Process",
+    let mut source = format!(
+        "{}\n{HELPERS}",
+        common::cinch_corpus::source("lib_string_construction", "run")
     );
     let mut names = Vec::new();
     // Poison quarantine retains freed allocations until process exit. Keep
@@ -87,7 +90,7 @@ fn run(checks: &[String], opt_level: u8, override_source: bool) {
     // together under the smaller live-heap limit.
     let batch_width = 1;
     for (index, batch) in checks.chunks(batch_width).enumerate() {
-        source.push_str(&format!("\n  -- | Observe independent construction fixture batch {index}.\n  checks{index} :: Unit -> Bool\n  checks{index} unit = all [\n"));
+        source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_string_construction", "run_2"), &[("_n_index", &(index).to_string())]));
         source.push_str(
             &batch
                 .iter()
@@ -102,11 +105,13 @@ fn run(checks: &[String], opt_level: u8, override_source: bool) {
     for (index, name) in names.iter().enumerate().rev() {
         dispatch = format!("if batch == \"{index}\" then {name} else {dispatch}");
     }
-    source.push_str(&format!("\n  -- | Select all ordinary observations or one bounded poisoned batch.\n  selected :: String -> Bool\n  selected batch = if batch == \"all\" then {} else {dispatch}\n  -- | Observe every construction with separate live-space and quarantine bounds.\n  main :: Unit ->{{IO r}} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n",names.join(" && ")));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_string_construction", "run_3"), &[("_p0", &(names.join(" && ")).to_string()), ("_n_dispatch", &(dispatch).to_string())]));
     let selected_source = if override_source {
         // A comment discriminator prevents an identical fresh embedded copy from satisfying the override receipt accidentally.
         let selected = format!("-- Explicit constructor source-override receipt v1.\n{STRING}");
-        std::fs::write(directory.path().join("Data.String.cinch"), &selected).unwrap();
+        let module_path = directory.path().join("data/string.cinch");
+        std::fs::create_dir_all(module_path.parent().unwrap()).unwrap();
+        std::fs::write(module_path, &selected).unwrap();
         selected
     } else {
         STRING.to_owned()
@@ -140,8 +145,8 @@ fn run(checks: &[String], opt_level: u8, override_source: bool) {
         .unwrap()
         .unwrap();
     let interface = cinch::interface::read_package(&directory.path().join("build/Main.cpk")).unwrap()
-        .into_iter().map(|(iface, _)| iface).find(|iface| iface.module == "Data.String").unwrap();
-    assert_eq!(interface.module, "Data.String");
+        .into_iter().map(|(iface, _)| iface).find(|iface| iface.module == "data/string").unwrap();
+    assert_eq!(interface.module, "data/string");
     assert_eq!(
         interface.source_hash,
         cinch::interface::content_hash(&selected_source)
@@ -239,15 +244,15 @@ fn rust_string_construction_fresh_embedded_epoch_passes_o0_deep_cases() {
 #[test]
 fn rust_string_construction_changed_declarations_have_canonical_docs() {
     let parsed =
-        cinch::cinchdoc::parse_source(STRING, Some("Data.String"), "Data.String", None, false)
+        common::stage3_cli::doc_extract(STRING, Some("data/string"), "data/string")
             .unwrap();
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for name in [
-        "string-concat-all",
+        "concat-all",
         "concat-size",
         "concat-copy",
-        "string-repeat",
+        "repeat",
         "repeat-double",
     ] {
         let declaration = declarations.iter().find(|d| d.name == name).unwrap();

@@ -1,0 +1,203 @@
+-- | XML Schema declarations used by Wireform's schema-to-type generator.
+
+import algebra/semigroup
+import data/bytes
+import data/char
+import data/list as list
+import data/nat
+import data/result
+import data/string hiding (
+  compare, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, load-le64-at,
+  load-u128-at, sb-len, sb-new
+)
+import text/scan (string-split-on)
+import text/xml (error-message)
+import text/xml/value (
+  ValueEnd, value-attribute, value-children, value-decode, value-local, value-root
+)
+import text/xml/value as value
+
+export XmlSchema, XsdSchema, XmlSchemaType, XsdSimple, XsdComplex
+export Content, XsdSequence, XsdChoice, XsdAll, XsdSimpleContent, XsdEmpty
+export Field, XsdField, Occurrence, XsdOnce, XsdOptional, XsdUnbounded, XsdRange
+export read, types, local-type
+
+data XmlSchema
+  | XsdSchema: list/List XmlSchemaType -> XmlSchema
+
+data XmlSchemaType
+  | XsdSimple: String -> String -> list/List String -> XmlSchemaType
+  | XsdComplex: String -> Content -> list/List Field -> XmlSchemaType
+
+data Content
+  | XsdSequence: list/List Field -> Content
+  | XsdChoice: list/List Field -> Content
+  | XsdAll: list/List Field -> Content
+  | XsdSimpleContent: String -> Content
+  | XsdEmpty: Content
+
+-- | Name, declared type, nillability, occurrence interval, and attribute placement.
+data Field
+  | XsdField: String -> String -> Bool -> Occurrence -> Bool -> Field
+
+data Occurrence
+  | XsdOnce: Occurrence
+  | XsdOptional: Occurrence
+  | XsdUnbounded: Nat -> Occurrence
+  | XsdRange: Nat -> Nat -> Occurrence
+
+types: XmlSchema -> list/List XmlSchemaType
+types schema = case schema of XsdSchema types -> types
+
+-- | Local spelling of an XML Schema type reference.
+local-type: String -> String
+local-type name = final-component (string-split-on ":" name) name
+
+final-component: list/List String -> String -> String
+final-component parts fallback = case parts of
+  list/Nil -> fallback
+  list/Cons part rest -> final-component rest part
+
+-- | Read named types, top-level elements, element groups and attributes from XSD.
+read: Bytes -> Result String XmlSchema
+read source = case value-decode source of
+  Err error -> Err (error-message error)
+  Ok doc ->
+    let root = value-root doc in
+    if value-local root == "schema" then read-types (value-children root) list/Nil
+    else Err "expected an XML Schema root"
+
+read-types: list/List value/Node -> list/List XmlSchemaType -> Result String XmlSchema
+read-types nodes acc = case nodes of
+  list/Nil -> Ok (XsdSchema (reverse-types acc list/Nil))
+  list/Cons node rest ->
+    case value-local node of
+      "simpleType" -> read-type node rest acc
+      "complexType" -> read-type node rest acc
+      "element" -> read-type node rest acc
+      _ -> read-types rest acc
+
+reverse-types: list/List XmlSchemaType -> list/List XmlSchemaType -> list/List XmlSchemaType
+reverse-types types acc = case types of
+  list/Nil -> acc
+  list/Cons entry rest -> reverse-types rest (list/Cons entry acc)
+
+read-type: value/Node -> list/List value/Node -> list/List XmlSchemaType -> Result String XmlSchema
+read-type node rest acc =
+  case value-attribute "name" node of
+    None -> Err "an XML Schema declaration is missing its name"
+    Some name -> case schema-type node name of
+      Err error -> Err error
+      Ok parsed -> read-types rest (list/Cons parsed acc)
+
+schema-type: value/Node -> String -> Result String XmlSchemaType
+schema-type node name =
+  let children = value-children node in
+  if value-local node == "simpleType" then
+    let restriction = first-named "restriction" children in
+    Ok (XsdSimple name (attribute-or restriction "base" "xs:string") (enumerations (value-children restriction)))
+  else
+    case schema-content node children of
+      Err error -> Err error
+      Ok (content, attrs) -> Ok (XsdComplex name content attrs)
+
+schema-content: value/Node -> list/List value/Node -> Result String (Content, list/List Field)
+schema-content node children = case value-attribute "type" node of
+  Some base -> Ok (XsdSimpleContent base, list/Nil)
+  None -> case first-named "complexType" children of
+    ValueEnd -> groups children
+    inline-type -> groups (value-children inline-type)
+
+groups: list/List value/Node -> Result String (Content, list/List Field)
+groups nodes =
+  let simple = first-named "simpleContent" nodes in
+  let extension = first-named "extension" (value-children simple) in
+  case fields (nodes <> value-children extension) True of
+    Err error -> Err error
+    Ok attrs ->
+      case first-group nodes of
+        ValueEnd ->
+          if value-local simple == "" then Ok (XsdEmpty, attrs)
+          else Ok (XsdSimpleContent (attribute-or extension "base" "xs:string"), attrs)
+        group -> case fields (value-children group) False of
+          Err error -> Err error
+          Ok entries -> case value-local group of
+            "choice" -> Ok (XsdChoice entries, attrs)
+            "all" -> Ok (XsdAll entries, attrs)
+            _ -> Ok (XsdSequence entries, attrs)
+
+first-group: list/List value/Node -> value/Node
+first-group children = case children of
+  list/Nil -> ValueEnd
+  list/Cons node rest -> case value-local node of
+    "sequence" -> node
+    "choice" -> node
+    "all" -> node
+    _ -> first-group rest
+
+first-named: String -> list/List value/Node -> value/Node
+first-named key nodes = case nodes of
+  list/Nil -> ValueEnd
+  list/Cons node rest -> if value-local node == key then node else first-named key rest
+
+enumerations: list/List value/Node -> list/List String
+enumerations nodes = case nodes of
+  list/Nil -> list/Nil
+  list/Cons node rest ->
+    if value-local node == "enumeration" then
+      list/Cons (attribute-or node "value" "") (enumerations rest)
+    else enumerations rest
+
+fields: list/List value/Node -> Bool -> Result String (list/List Field)
+fields nodes attr = case nodes of
+  list/Nil -> Ok list/Nil
+  list/Cons node rest ->
+    if value-local node == (if attr then "attribute" else "element") then
+      case read-field node attr of
+        Err error -> Err error
+        Ok field -> case fields rest attr of
+          Err error -> Err error
+          Ok tail -> Ok (list/Cons field tail)
+    else fields rest attr
+
+read-field: value/Node -> Bool -> Result String Field
+read-field node attr =
+  let name = attribute-or node "name" (attribute-or node "ref" "") in
+  let field-type = attribute-or node "type" "xs:string" in
+  let nillable = attribute-or node "nillable" "false" in
+  if name == "" then Err "an XML Schema field is missing its name"
+  else if attr then
+    let interval = if attribute-or node "use" "" == "required" then XsdOnce else XsdOptional in
+    Ok (XsdField name field-type False interval True)
+  else
+    case occurrence (attribute-or node "minOccurs" "1") (attribute-or node "maxOccurs" "1") of
+      Err error -> Err error
+      Ok interval -> Ok (XsdField name field-type (nillable == "true" || nillable == "1") interval False)
+
+occurrence: String -> String -> Result String Occurrence
+occurrence minimum maximum =
+  case decimal minimum of
+    None -> Err "invalid XSD minOccurs"
+    Some low ->
+      if maximum == "unbounded" then Ok (XsdUnbounded low)
+      else case decimal maximum of
+        None -> Err "invalid XSD maxOccurs"
+        Some high ->
+          if high < low then Err "XSD maxOccurs is smaller than minOccurs"
+          else if low == 0 && high == 1 then Ok XsdOptional
+          else if low == 1 && high == 1 then Ok XsdOnce
+          else Ok (XsdRange low high)
+
+decimal: String -> Option Nat
+decimal text = if text == "" then None else decimal-into (unpack text) 0
+
+decimal-into: list/List Char -> Nat -> Option Nat
+decimal-into digits acc = case digits of
+  list/Nil -> Some acc
+  list/Cons c rest ->
+    let d = code c in
+    if d >= 48 && d <= 57 then decimal-into rest (acc * 10 + (d - 48)) else None
+
+attribute-or: value/Node -> String -> String -> String
+attribute-or node key fallback =
+  case value-attribute key node of Some value -> value; None -> fallback

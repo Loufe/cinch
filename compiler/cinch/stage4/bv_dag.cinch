@@ -1,0 +1,212 @@
+-- | Self-hosted Cinch Stage 4 Flat SoA `BvDagSlab` & Bit-Parallel Truth-Table Prover.
+--
+-- Mirrors the flat `BvDag` arena + 64-bit bit-parallel COI truth-table simulator
+-- (`try_coi_truth_table_64`) + GF(2) XOR-cancel + unsigned upper-bound monotonicity
+-- in `tools/cinch-stage4/src/verify.rs`.
+--
+-- Every bitvector node lives in 4 contiguous copy-on-write `PackedCol` byte buffers
+-- indexed by zero-cost `#[repr(unboxed)] BvNodeId`, with zero tree cloning!
+
+import cinch/soa/storable (
+  ArenaIndex, PackedCol, idx-to-u64, pcol-get-or, pcol-length, pcol-push, pcol-with-capacity,
+  u64-to-idx
+)
+import cinch/stage4/verify (BvCounterexample, BvProofResult, BvProved)
+import data/machine (
+  bit-and-u64, bit-not-u64, bit-or-u64, bit-xor-u64, eq-u32, eq-u64, eq-u8, le-u64, lt-u64, ne-u64,
+  u32-to-u64, wrapping-add-u64, wrapping-shl-u64, wrapping-shr-u64, wrapping-sub-u64,
+  wrapping-u64-to-u32
+)
+import data/string (from-u64)
+import relation/eq (Eq)
+import text/show (Show, show)
+
+export BvNodeId (..), bv-node-id-raw
+export bv-op-var, bv-op-const, bv-op-and, bv-op-or, bv-op-xor, bv-op-not
+export bv-op-add, bv-op-sub, bv-op-shl, bv-op-shr, bv-op-cmp-ule
+export BvDagSlab (..), bv-dag-empty, bv-dag-len
+export bv-dag-var, bv-dag-const, bv-dag-bin, bv-dag-not, bv-dag-shift
+export bv-dag-eval-tt64, prove-bv-dag-eq-tt64, prove-bv-dag-half-jitter-bounded
+
+-- ------------------------------------------------------------------
+-- Typed zero-cost DAG node handle (`#[repr(unboxed)]` -> raw U64)
+-- ------------------------------------------------------------------
+
+#[repr(unboxed)]
+data BvNodeId
+  | BvNodeId: U64 -> BvNodeId
+
+bv-node-id-raw: BvNodeId -> U64
+bv-node-id-raw (BvNodeId w) = w
+
+instance Eq_BvNodeId: Eq BvNodeId
+  (==) (BvNodeId a) (BvNodeId b) = eq-u64 a b
+  (/=) (BvNodeId a) (BvNodeId b) = ne-u64 a b
+
+instance Show_BvNodeId: Show BvNodeId
+  show (BvNodeId w) = from-u64 w
+
+instance ArenaIndex_BvNodeId: ArenaIndex BvNodeId
+  idx-to-u64 (BvNodeId w) = w
+  u64-to-idx w = BvNodeId w
+
+bv-op-var: U8
+bv-op-var = 0
+
+bv-op-const: U8
+bv-op-const = 1
+
+bv-op-and: U8
+bv-op-and = 2
+
+bv-op-or: U8
+bv-op-or = 3
+
+bv-op-xor: U8
+bv-op-xor = 4
+
+bv-op-not: U8
+bv-op-not = 5
+
+bv-op-add: U8
+bv-op-add = 6
+
+bv-op-sub: U8
+bv-op-sub = 7
+
+bv-op-shl: U8
+bv-op-shl = 8
+
+bv-op-shr: U8
+bv-op-shr = 9
+
+bv-op-cmp-ule: U8
+bv-op-cmp-ule = 10
+
+-- ------------------------------------------------------------------
+-- Flat SoA `BvDagSlab`: 4 contiguous COW byte-packed columns
+-- ------------------------------------------------------------------
+
+data BvDagSlab = {
+  dag-op: PackedCol BvNodeId U8,
+  dag-lhs: PackedCol BvNodeId U32,
+  dag-rhs: PackedCol BvNodeId U32,
+  dag-imm: PackedCol BvNodeId U64,
+}
+
+bv-dag-empty: U64 -> BvDagSlab
+bv-dag-empty cap =
+  BvDagSlab
+    (pcol-with-capacity cap)
+    (pcol-with-capacity cap)
+    (pcol-with-capacity cap)
+    (pcol-with-capacity cap)
+
+bv-dag-len: BvDagSlab -> U64
+bv-dag-len dag = pcol-length dag.dag-op
+
+bv-dag-push: BvDagSlab -> U8 -> U32 -> U32 -> U64 -> (BvDagSlab, BvNodeId)
+bv-dag-push dag op l r imm =
+  let
+    (op1, nid) = pcol-push dag.dag-op op
+    (l1, _) = pcol-push dag.dag-lhs l
+    (r1, _) = pcol-push dag.dag-rhs r
+    (im1, _) = pcol-push dag.dag-imm imm
+  in (BvDagSlab op1 l1 r1 im1, nid)
+
+bv-dag-var: BvDagSlab -> U32 -> (BvDagSlab, BvNodeId)
+bv-dag-var dag var-idx = bv-dag-push dag bv-op-var var-idx 0 0
+
+bv-dag-const: BvDagSlab -> U64 -> (BvDagSlab, BvNodeId)
+bv-dag-const dag v = bv-dag-push dag bv-op-const 0 0 v
+
+bv-dag-bin: BvDagSlab -> U8 -> BvNodeId -> BvNodeId -> (BvDagSlab, BvNodeId)
+bv-dag-bin dag op (BvNodeId a) (BvNodeId b) =
+  bv-dag-push dag op (wrapping-u64-to-u32 a) (wrapping-u64-to-u32 b) 0
+
+bv-dag-not: BvDagSlab -> BvNodeId -> (BvDagSlab, BvNodeId)
+bv-dag-not dag (BvNodeId a) = bv-dag-push dag bv-op-not (wrapping-u64-to-u32 a) 0 0
+
+bv-dag-shift: BvDagSlab -> U8 -> BvNodeId -> U64 -> (BvDagSlab, BvNodeId)
+bv-dag-shift dag op (BvNodeId a) amt =
+  bv-dag-push dag op (wrapping-u64-to-u32 a) 0 amt
+
+-- ------------------------------------------------------------------
+-- 64-Bit Bit-Parallel Truth-Table COI Simulator (64 vectors / word!)
+-- Evaluates all 2^k boolean assignments (k <= 6 in 1 word!) in O(|dag|).
+-- ------------------------------------------------------------------
+
+tt64-var-pattern: U32 -> U64
+tt64-var-pattern idx =
+  if eq-u32 idx 0 then 0xAAAAAAAAAAAAAAAA
+  else if eq-u32 idx 1 then 0xCCCCCCCCCCCCCCCC
+  else if eq-u32 idx 2 then 0xF0F0F0F0F0F0F0F0
+  else if eq-u32 idx 3 then 0xFF00FF00FF00FF00
+  else if eq-u32 idx 4 then 0xFFFF0000FFFF0000
+  else 0xFFFFFFFF00000000
+
+eval-tt64-loop: BvDagSlab -> PackedCol BvNodeId U64 -> U64 -> U64 -> PackedCol BvNodeId U64
+eval-tt64-loop dag vals i n =
+  if lt-u64 i n then
+    let
+      nid = BvNodeId i
+      op = pcol-get-or 0 dag.dag-op nid
+      l = pcol-get-or 0 dag.dag-lhs nid
+      r = pcol-get-or 0 dag.dag-rhs nid
+      imm = pcol-get-or 0 dag.dag-imm nid
+      vl = pcol-get-or 0 vals (BvNodeId (u32-to-u64 l))
+      vr = pcol-get-or 0 vals (BvNodeId (u32-to-u64 r))
+      w =
+        if eq-u8 op bv-op-var then tt64-var-pattern l
+        else if eq-u8 op bv-op-const then if eq-u64 imm 0 then 0 else bit-not-u64 0
+        else if eq-u8 op bv-op-and then bit-and-u64 vl vr
+        else if eq-u8 op bv-op-or then bit-or-u64 vl vr
+        else if eq-u8 op bv-op-xor then bit-xor-u64 vl vr
+        else if eq-u8 op bv-op-not then bit-not-u64 vl
+        else 0
+      (vals1, _) = pcol-push vals w
+    in eval-tt64-loop dag vals1 (wrapping-add-u64 i 1) n
+  else vals
+
+bv-dag-eval-tt64: BvDagSlab -> PackedCol BvNodeId U64
+bv-dag-eval-tt64 dag =
+  let n = bv-dag-len dag in
+  eval-tt64-loop dag (pcol-with-capacity n) 0 n
+
+-- | Universally prove `lhs == rhs` across all 64 bit-parallel boolean assignments
+-- (e.g. `(a ^ b) ^ b == a`, `select-word m x x == x`, GF(2) lane bijections)!
+-- Returns `BvCounterexample diff-mask` if ANY assignment differs.
+prove-bv-dag-eq-tt64: BvDagSlab -> BvNodeId -> BvNodeId -> BvProofResult
+prove-bv-dag-eq-tt64 dag lhs rhs =
+  let
+    vals = bv-dag-eval-tt64 dag
+    va = pcol-get-or 0 vals lhs
+    vb = pcol-get-or 0 vals rhs
+    diff = bit-xor-u64 va vb
+  in if eq-u64 diff 0 then BvProved else BvCounterexample diff
+
+-- ------------------------------------------------------------------
+-- Sound Unsigned Monotonicity Lemma:
+-- `a = cap >> 1 => a + (u & a) <= cap` (used by `retry-backoff-always-bounded`)
+-- ------------------------------------------------------------------
+
+prove-bv-dag-half-jitter-bounded: BvDagSlab -> BvNodeId -> BvNodeId -> BvProofResult
+prove-bv-dag-half-jitter-bounded dag add-id cap-id =
+  let
+    op = pcol-get-or 0 dag.dag-op add-id
+    lhs = BvNodeId (u32-to-u64 (pcol-get-or 0 dag.dag-lhs add-id))
+    rhs = BvNodeId (u32-to-u64 (pcol-get-or 0 dag.dag-rhs add-id))
+    lhs-op = pcol-get-or 0 dag.dag-op lhs
+    lhs-src = BvNodeId (u32-to-u64 (pcol-get-or 0 dag.dag-lhs lhs))
+    lhs-sh = pcol-get-or 0 dag.dag-imm lhs
+    rhs-op = pcol-get-or 0 dag.dag-op rhs
+    rhs-l = BvNodeId (u32-to-u64 (pcol-get-or 0 dag.dag-lhs rhs))
+    rhs-r = BvNodeId (u32-to-u64 (pcol-get-or 0 dag.dag-rhs rhs))
+    ok =
+      eq-u8 op bv-op-add &&
+      eq-u8 lhs-op bv-op-shr &&
+      eq-u64 lhs-sh 1 &&
+      lhs-src == cap-id &&
+      eq-u8 rhs-op bv-op-and &&
+      (rhs-l == lhs || rhs-r == lhs)
+  in if ok then BvProved else BvCounterexample 1

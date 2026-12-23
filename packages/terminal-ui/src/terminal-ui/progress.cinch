@@ -1,0 +1,275 @@
+-- | TerminalUi.Progress: Charm `bubbles/progress` (solid, gradient, and
+-- Harmonica spring-animated progress bars) unified with Ratatui `Gauge` and
+-- `LineGauge` cell-buffer renderers.
+
+import algebra/arithmetic
+import data/bool
+import data/list
+import data/machine
+import data/nat
+import data/option hiding (map)
+import data/string hiding (Builder, concat, empty, from-i64, from-int, length, sb-is-empty, sb-len)
+import data/string as string
+import relation/eq
+import relation/ord
+import terminal-ui/ansi
+import terminal-ui/buffer
+import terminal-ui/color (Color, ansi256, hex-or, lerp)
+import terminal-ui/layout (Rect, rect-is-empty, rect-new)
+import terminal-ui/spring (Spring, fps-delta, is-settled, update)
+import terminal-ui/spring as spring
+import terminal-ui/style (Style, apply-inline, fg)
+import terminal-ui/style as style
+import text/builder (Builder, add-string, run)
+import text/builder as builder
+import text/show
+
+export Model (..), new, width, solid, gradient
+export chars, show-percentage, percent
+export set-percent, incr-percent, set-target
+export tick, is-animating
+export view, view-as
+export gauge-draw, line-gauge-draw
+
+-- ------------------------------------------------------------------
+-- ProgressModel (bubbles/progress + Harmonica spring animation)
+-- ------------------------------------------------------------------
+
+data Model = {
+  width: Nat,
+  full-char: String,
+  empty-char: String,
+  color-a: Color,
+  color-b: Color,
+  use-gradient: Bool,
+  empty-color: Color,
+  show-pct: Bool,
+  pct-style: Style,
+  spring: Spring,
+  cur-pct: F64,
+  target-pct: F64,
+  velocity: F64,
+}
+f64-zero: F64
+f64-zero = i64-to-f64 0
+
+f64-one: F64
+f64-one = i64-to-f64 1
+
+clamp-pct-f64: F64 -> F64
+clamp-pct-f64 v =
+  if flt-f64 v f64-zero then f64-zero
+  else if fgt-f64 v f64-one then f64-one
+  else v
+
+new: Model
+new = Model
+  { width = 40
+  , full-char = "█"
+  , empty-char = "░"
+  , color-a = hex-or "#5A56E0"
+  , color-b = hex-or "#EE6FF8"
+  , use-gradient = True
+  , empty-color = ansi256 238
+  , show-pct = True
+  , pct-style = style/new |> fg (ansi256 250)
+  , spring = spring/new (fps-delta 60) (i64-to-f64 18) (f64-one)
+  , cur-pct = f64-zero
+  , target-pct = f64-zero
+  , velocity = f64-zero
+  }
+
+width: Nat -> Model -> Model
+width w p = Model
+  { width = w, full-char = p.full-char, empty-char = p.empty-char
+  , color-a = p.color-a, color-b = p.color-b, use-gradient = p.use-gradient
+  , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+  , spring = p.spring, cur-pct = p.cur-pct, target-pct = p.target-pct
+  , velocity = p.velocity
+  }
+
+solid: Color -> Model -> Model
+solid c p = Model
+  { width = p.width, full-char = p.full-char, empty-char = p.empty-char
+  , color-a = c, color-b = c, use-gradient = False
+  , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+  , spring = p.spring, cur-pct = p.cur-pct, target-pct = p.target-pct
+  , velocity = p.velocity
+  }
+
+gradient: Color -> Color -> Model -> Model
+gradient ca cb p = Model
+  { width = p.width, full-char = p.full-char, empty-char = p.empty-char
+  , color-a = ca, color-b = cb, use-gradient = True
+  , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+  , spring = p.spring, cur-pct = p.cur-pct, target-pct = p.target-pct
+  , velocity = p.velocity
+  }
+
+chars: String -> String -> Model -> Model
+chars full empty p = Model
+  { width = p.width, full-char = full, empty-char = empty
+  , color-a = p.color-a, color-b = p.color-b, use-gradient = p.use-gradient
+  , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+  , spring = p.spring, cur-pct = p.cur-pct, target-pct = p.target-pct
+  , velocity = p.velocity
+  }
+
+show-percentage: Bool -> Model -> Model
+show-percentage v p = Model
+  { width = p.width, full-char = p.full-char, empty-char = p.empty-char
+  , color-a = p.color-a, color-b = p.color-b, use-gradient = p.use-gradient
+  , empty-color = p.empty-color, show-pct = v, pct-style = p.pct-style
+  , spring = p.spring, cur-pct = p.cur-pct, target-pct = p.target-pct
+  , velocity = p.velocity
+  }
+
+-- | Current displayed percentage as integer `0..100`.
+percent: Model -> Nat
+percent p =
+  let scaled = round-f64 (mul-f64 p.cur-pct (i64-to-f64 100)) in
+  let i = saturating-f64-to-i64 scaled in
+  if lt-i64 i 0 then 0
+  else if gt-i64 i 100 then 100
+  else case checked-from-i64 i of Some n -> n; None -> 0
+
+-- | Set percentage immediately (`0..1000` permille) without spring animation.
+set-percent: Nat -> Model -> Model
+set-percent permille p =
+  let clamped = if permille > 1000 then 1000 else permille in
+  let fi = case checked-to-i64 clamped of Some v -> v; None -> 1000 in
+  let frac = div-f64 (i64-to-f64 fi) (i64-to-f64 1000) in
+  Model
+    { width = p.width, full-char = p.full-char, empty-char = p.empty-char
+    , color-a = p.color-a, color-b = p.color-b, use-gradient = p.use-gradient
+    , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+    , spring = p.spring, cur-pct = frac, target-pct = frac
+    , velocity = f64-zero
+    }
+
+-- | Set spring animation target (`0..1000` permille); step via `progress-tick`.
+set-target: Nat -> Model -> Model
+set-target permille p =
+  let clamped = if permille > 1000 then 1000 else permille in
+  let fi = case checked-to-i64 clamped of Some v -> v; None -> 1000 in
+  let frac = div-f64 (i64-to-f64 fi) (i64-to-f64 1000) in
+  Model
+    { width = p.width, full-char = p.full-char, empty-char = p.empty-char
+    , color-a = p.color-a, color-b = p.color-b, use-gradient = p.use-gradient
+    , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+    , spring = p.spring, cur-pct = p.cur-pct, target-pct = frac
+    , velocity = p.velocity
+    }
+
+incr-percent: Nat -> Model -> Model
+incr-percent delta-permille p =
+  let cur-pm = saturating-f64-to-i64 (round-f64 (mul-f64 p.target-pct (i64-to-f64 1000))) in
+  let cur-n = case checked-from-i64 cur-pm of Some n -> n; None -> 0 in
+  set-target (cur-n + delta-permille) p
+
+tick: Model -> Model
+tick p =
+  case update p.spring p.cur-pct p.velocity p.target-pct of
+    (np, nv) ->
+      let clamped = clamp-pct-f64 np in
+      Model
+        { width = p.width, full-char = p.full-char, empty-char = p.empty-char
+        , color-a = p.color-a, color-b = p.color-b, use-gradient = p.use-gradient
+        , empty-color = p.empty-color, show-pct = p.show-pct, pct-style = p.pct-style
+        , spring = p.spring, cur-pct = clamped, target-pct = p.target-pct
+        , velocity = nv
+        }
+
+is-animating: Model -> Bool
+is-animating p =
+  let eps = div-f64 f64-one (i64-to-f64 1000) in
+  not (is-settled p.cur-pct p.velocity p.target-pct eps)
+
+render-gradient-cells: Model -> Nat -> Nat -> Builder -> Builder
+render-gradient-cells p i filled acc =
+  if i >= filled then acc
+  else
+    let denom = if p.width <= 1 then 1 else saturating-sub p.width 1 in
+    let t = case checked-div (i * 1000) denom of Some v -> v; None -> 0 in
+    let c = lerp p.color-a p.color-b t in
+    let piece = apply-inline (style/new |> fg c) p.full-char in
+    render-gradient-cells p (i + 1) filled (add-string piece acc)
+
+-- | Render the progress bar at an explicit `permille` (`0..1000`).
+view-as: Nat -> Model -> String
+view-as permille p =
+  let clamped = if permille > 1000 then 1000 else permille in
+  let pct = clamped / 10 in
+  let pct-label =
+        if p.show-pct then
+          let num-s = nat-to-string pct in
+          let padded = pad-left 3 num-s in
+          string/concat " " (apply-inline p.pct-style (string/concat padded "%"))
+        else ""
+  in
+  let label-w = if p.show-pct then 5 else 0 in
+  let bar-w = saturating-sub p.width label-w in
+  let filled = (bar-w * clamped + 500) / 1000 in
+  let empty-n = saturating-sub bar-w filled in
+  let filled-part =
+        if filled == 0 then ""
+        else if p.use-gradient then run (render-gradient-cells p 0 filled builder/new)
+        else apply-inline (style/new |> fg p.color-a) (repeat filled p.full-char)
+  in
+  let empty-part =
+        if empty-n == 0 then ""
+        else apply-inline (style/new |> fg p.empty-color) (repeat empty-n p.empty-char)
+  in
+  concat-all [filled-part, empty-part, pct-label]
+
+view: Model -> String
+view p =
+  let pm-i = saturating-f64-to-i64 (round-f64 (mul-f64 p.cur-pct (i64-to-f64 1000))) in
+  let pm = case checked-from-i64 pm-i of Some n -> n; None -> 0 in
+  view-as pm p
+
+-- ------------------------------------------------------------------
+-- Ratatui Gauge & LineGauge (cell-buffer widgets)
+-- ------------------------------------------------------------------
+
+-- | Draw a Ratatui `Gauge` filling `area` to `permille` (`0..1000`) with centered `label`.
+gauge-draw: Rect -> Nat -> String -> Style -> Style -> Buffer -> Buffer
+gauge-draw area permille label filled-st empty-st b =
+  if rect-is-empty area then b
+  else
+    let clamped = if permille > 1000 then 1000 else permille in
+    let filled-w = (area.width * clamped) / 1000 in
+    let b1 = buf-fill area " " empty-st b in
+    let fill-rect = rect-new area.x area.y filled-w area.height in
+    let b2 = buf-fill fill-rect " " filled-st b1 in
+    let lbl = if byte-length label > 0 then label else string/concat (nat-to-string (clamped / 10)) "%" in
+    let lw = visible-width lbl in
+    let lx = area.x + (saturating-sub area.width lw) / 2 in
+    let ly = area.y + area.height / 2 in
+    draw-gauge-label lx ly area.x filled-w lbl 0 (string/length lbl) filled-st empty-st b2
+
+draw-gauge-label: Nat -> Nat -> Nat -> Nat -> String -> Nat -> Nat -> Style -> Style -> Buffer -> Buffer
+draw-gauge-label lx ly ax filled-w lbl i len filled-st empty-st b =
+  if i >= len then b
+  else case char-at lbl i of
+    None -> b
+    Some c ->
+      let px = lx + i in
+      let st = if px < ax + filled-w then filled-st else empty-st in
+      draw-gauge-label lx ly ax filled-w lbl (i + 1) len filled-st empty-st (buf-set-cell px ly (cell-new (char-string c) st) b)
+
+-- | Draw a single-line Ratatui `LineGauge` (`━━━─── 65%`) into `area`.
+line-gauge-draw: Rect -> Nat -> String -> Style -> Style -> Buffer -> Buffer
+line-gauge-draw area permille label filled-st empty-st b =
+  if rect-is-empty area then b
+  else
+    let clamped = if permille > 1000 then 1000 else permille in
+    let lbl = if byte-length label > 0 then label else string/concat (nat-to-string (clamped / 10)) "%" in
+    let lw = visible-width lbl in
+    let b1 = buf-set-stringn area.x area.y area.width lbl empty-st b in
+    let bar-start = area.x + lw + 1 in
+    let bar-w = saturating-sub area.width (lw + 1) in
+    let filled-w = (bar-w * clamped) / 1000 in
+    let b2 = buf-set-stringn bar-start area.y filled-w (repeat filled-w "━") filled-st b1 in
+    let rem-w = saturating-sub bar-w filled-w in
+    buf-set-stringn (bar-start + filled-w) area.y rem-w (repeat rem-w "─") empty-st b2

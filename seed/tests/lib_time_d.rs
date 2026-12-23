@@ -53,15 +53,15 @@ mod common;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const WEEKDAY: &str = include_str!("../prelude/Data/Time/Weekday.cinch");
-const DATE: &str = include_str!("../prelude/Data/Time/Date.cinch");
-const TIME_OF_DAY: &str = include_str!("../prelude/Data/Time/TimeOfDay.cinch");
-const DATE_TIME: &str = include_str!("../prelude/Data/Time/DateTime.cinch");
-const DURATION: &str = include_str!("../prelude/Data/Time/Duration.cinch");
-const TIMESTAMP: &str = include_str!("../prelude/Data/Time/Timestamp.cinch");
-const UNIT: &str = include_str!("../prelude/Data/Time/Unit.cinch");
-const SPAN: &str = include_str!("../prelude/Data/Time/Span.cinch");
-const ARITHMETIC: &str = include_str!("../prelude/Data/Time/Arithmetic.cinch");
+const WEEKDAY: &str = include_str!("../../packages/stdlib/data/time/weekday.cinch");
+const DATE: &str = include_str!("../../packages/stdlib/data/time/date.cinch");
+const TIME_OF_DAY: &str = include_str!("../../packages/stdlib/data/time/time-of-day.cinch");
+const DATE_TIME: &str = include_str!("../../packages/stdlib/data/time/date-time.cinch");
+const DURATION: &str = include_str!("../../packages/stdlib/data/time/duration.cinch");
+const TIMESTAMP: &str = include_str!("../../packages/stdlib/data/time/timestamp.cinch");
+const UNIT: &str = include_str!("../../packages/stdlib/data/time/unit.cinch");
+const SPAN: &str = include_str!("../../packages/stdlib/data/time/span.cinch");
+const ARITHMETIC: &str = include_str!("../../packages/stdlib/data/time/arithmetic.cinch");
 
 const FIX_UNIT_ROUND: &str = include_str!("fixtures/time/d/unit_round.cinch");
 const FIX_SPAN_CORE: &str = include_str!("fixtures/time/d/span_core.cinch");
@@ -88,15 +88,15 @@ fn run_main(name: &str, main_src: &str) -> i32 {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp project dir");
     for (file, src) in [
-        ("Data.Time.Weekday.cinch", WEEKDAY),
-        ("Data.Time.Date.cinch", DATE),
-        ("Data.Time.TimeOfDay.cinch", TIME_OF_DAY),
-        ("Data.Time.DateTime.cinch", DATE_TIME),
-        ("Data.Time.Duration.cinch", DURATION),
-        ("Data.Time.Timestamp.cinch", TIMESTAMP),
-        ("Data.Time.Unit.cinch", UNIT),
-        ("Data.Time.Span.cinch", SPAN),
-        ("Data.Time.Arithmetic.cinch", ARITHMETIC),
+        ("data/time/weekday.cinch", WEEKDAY),
+        ("data/time/date.cinch", DATE),
+        ("data/time/time-of-day.cinch", TIME_OF_DAY),
+        ("data/time/date-time.cinch", DATE_TIME),
+        ("data/time/duration.cinch", DURATION),
+        ("data/time/timestamp.cinch", TIMESTAMP),
+        ("data/time/unit.cinch", UNIT),
+        ("data/time/span.cinch", SPAN),
+        ("data/time/arithmetic.cinch", ARITHMETIC),
         ("Main.cinch", main_src),
     ] {
         std::fs::write(dir.join(file), src).expect("write module");
@@ -175,22 +175,7 @@ fn a_failed_check_is_named_by_its_bit() {
     // the same length but not the same span.
     expect_exit(
         "bit-names-the-failed-check",
-        r#"
-module Main where
-  import Data.Time.Span
-
-  check-a :: Int
-  check-a = 0
-
-  check-b :: Int
-  check-b = 0
-
-  check-c :: Int
-  check-c = if span-fieldwise-eq (span-of-hours 2) (span-of-minutes 120) then 0 else 4
-
-  main :: Int
-  main = check-a + check-b + check-c
-"#,
+        common::cinch_corpus::source("lib_time_d", "a_failed_check_is_named_by_its_bit"),
         4,
     );
 }

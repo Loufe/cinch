@@ -126,7 +126,7 @@ fn map_float_source(width: u32) -> String {
     let mut template = include_str!("fixtures/mutable-map-float.cinch.in").to_owned();
     for (token, value) in [
         ("@FLOAT@", format!("F{width}")),
-        ("@POLICY@", format!("map-f{width}-ieee-policy")),
+        ("@POLICY@", format!("f{width}-ieee-policy")),
         ("@NAN@", patterns[0].to_string()),
         ("@OTHER_NAN@", patterns[1].to_string()),
         ("@NEGATIVE_NAN@", patterns[2].to_string()),
@@ -198,27 +198,27 @@ fn project(consumer: &str) -> tempfile::TempDir {
     for (name, contents) in [
         (
             "Data.Mutable.Map",
-            include_str!("../prelude/Data/Mutable/Map.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/map.cinch"),
         ),
         (
             "Data.Mutable.Map.Optional",
-            include_str!("../prelude/Data/Mutable/Map/Optional.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/map/optional.cinch"),
         ),
         (
             "Data.Mutable.Map.Float",
-            include_str!("../prelude/Data/Mutable/Map/Float.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/map/float.cinch"),
         ),
         (
             "Data.Mutable.HashTable",
-            include_str!("../prelude/Data/Mutable/HashTable.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/hash-table.cinch"),
         ),
         (
             "Data.Mutable.LinkedList",
-            include_str!("../prelude/Data/Mutable/LinkedList.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/linked-list.cinch"),
         ),
         (
             "Data.Mutable.Var",
-            include_str!("../prelude/Data/Mutable/Var.cinch"),
+            include_str!("../../packages/stdlib/data/mutable/var.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), contents).unwrap();

@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 #: Minimal pure caller; successful checking does not execute this program.
 MAIN = '''-- | Typecheck a complete public derivation without executing it.
 module Main where
+  import data/bytes as bytes
+  import text/digest as digest
   import Crypto.Hkdf
   import Text.Digest
   import Data.Bytes
@@ -32,13 +34,13 @@ module Main where
 
   -- | Fix the provider-error identity for the built-in pure digest adapter.
   derive :: Bytes -> Result (HkdfError Unit) Bytes
-  derive input = hkdf-key DigestSha256 input None (bytes-new 0) 42
+  derive input = hkdf-key digest/Sha256 input None (bytes/new 0) 42
 
   -- | Observe the intended result width only if a later runtime gate executes this caller.
   main :: Int
-  main = case derive (bytes-new 22) of
+  main = case derive (bytes/new 22) of
     Err error -> 1
-    Ok output -> if bytes-len output == 42 then 0 else 2
+    Ok output -> if bytes/len output == 42 then 0 else 2
 '''
 
 
@@ -135,7 +137,7 @@ def main() -> None:
               'consumer': str(args.consumer.resolve()) if args.consumer else 'default pure caller',
               'expected_refusal': args.expect_refusal,
               'embedded_Data_Bytes_override': False,
-              'resolver_builtin_manifest_sha256': digest(ROOT / 'seed/prelude/cinch-base.cinchpkg')}
+              'resolver_builtin_manifest_sha256': digest(ROOT / 'packages/stdlib/package.toml')}
     command = [str(compiler), 'check', str(work / 'Main.cinch')] if args.stage == 'source' else [
         str(compiler), 'doc', 'extract', str(work / 'Crypto.Hkdf.cinch'),
         '--module', 'Crypto.Hkdf', '--out', str(work / 'docs.json')]

@@ -1,0 +1,79 @@
+import cinch/core/ops (CoreClause)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApplyEff, CCase, CIf, CLet, CUse, CoreTerm
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/runtime-ir/plan (arguments, head, term-can-yield, term-uses-ev)
+-- A direct return from a yielding let can enter a saturated self call
+-- with plain operands. The evidence emitter owns both abnormal exits.
+-- A case can expose these edges only after a plain scrutinee.
+import data/bool as bool
+import data/list (all, length-nat)
+import data/list as list
+
+export loop-path, effect-loop-safe, plain, split-lets
+
+plain: CoreTerm -> Bool
+plain term = bool/not (term-uses-ev term || term-can-yield term)
+
+-- A strict let distributes over a branch. Only the plain successor
+-- is eligible for a jump. Keep the whole let on the suspending side
+-- so the evidence emitter captures the original continuation. Require
+-- one plain side to prevent exponential copying of the remaining body.
+can-split: CoreTerm -> Bool
+can-split rhs = case rhs of
+  CIf _ _ test yes no -> plain test && (plain yes /= plain no)
+  _ -> False
+
+split-lets: CoreTerm -> CoreTerm
+split-lets term = case term of
+  CIf sp ty test yes no -> CIf sp ty test (split-lets yes) (split-lets no)
+  CLet sp ty id name sc rhs body ->
+    if plain rhs then CLet sp ty id name sc rhs (split-lets body)
+    else case rhs of
+      CIf loc _ test yes no | can-split rhs ->
+        let next = split-lets body
+            arm = \x -> CLet sp ty id name sc x (if plain x then next else body)
+        in CIf loc ty test (arm yes) (arm no)
+      _ -> term
+  _ -> term
+
+-- Only count edges the self-loop emitter will actually reach. None
+-- rejects the worker, Some False denotes an exit with no back edge.
+path: String -> Nat -> CoreTerm -> Option Bool
+path self arity term = case term of
+  CIf _ _ test yes no ->
+    if bool/not (plain test) then None else case (path self arity yes, path self arity no) of
+      (Some a, Some b) -> Some (a || b)
+      _ -> None
+  CLet _ _ _ _ _ rhs body ->
+    if plain rhs || can-split rhs then path self arity body
+    else if term-can-yield rhs then (case body of
+      CApplyEff _ _ _ _ _ -> path self arity body
+      _ -> None)
+    else None
+  CCase _ _ value arms -> if bool/not (plain value) then Some False else
+    (case path self arity arms of
+      Some True -> Some True
+      _ -> Some False)
+  CAlternativesEnd _ -> Some False
+  CAlternative _ _ body rest -> case (path self arity body, path self arity rest) of
+    (Some a, Some b) -> Some (a || b)
+    _ -> None
+  _ -> case head term of
+    CUse _ _ (GlobalSymbol name) role _ | name == self ->
+      let args = arguments term [] in
+      if role == "value" && length-nat args == arity && all plain args then Some True else None
+    _ -> case term of
+      CApplyEff _ _ _ _ _ -> Some False
+      _ -> if plain term then Some False else None
+
+loop-path: String -> Nat -> CoreTerm -> Bool
+loop-path self arity term = case path self arity term of
+  Some True -> True
+  _ -> False
+
+effect-loop-safe: String -> Nat -> list/List CoreClause -> Bool
+effect-loop-safe self arity clauses = case clauses of
+  [CoreClause _ _ body] -> loop-path self arity body
+  _ -> False

@@ -1,0 +1,39 @@
+
+import data/bool
+import data/machine
+import engine/types
+import net/http/types (method-code-connect)
+import net/http/web-socket/frame
+import net/http/web-socket/hub
+
+#[no-alloc]
+audit-ws-hot-path: Hub -> I64 -> I64 -> I64 -> [MVar] U32
+audit-ws-hot-path hub rx-buf tx-buf key-buf = do
+  _ <- compute-accept-dma key-buf 24 tx-buf
+  _ <- handshake-validate-h1-key-dma key-buf 24
+  n101 <- handshake-write-upgrade-dma tx-buf 0 256 key-buf 24
+  _ <- rfc8441-validate-connect-dma method-code-connect rx-buf 0 9 rx-buf 0 5 4 4 rx-buf 0 2
+  _ <- rfc8441-write-ok-h2-dma tx-buf 0 16
+  _ <- rfc8441-write-ok-h3-dma tx-buf 0 16
+  let _u1 = utf8-validate-step utf8-accept 65
+  _ <- utf8-validate-raw utf8-accept rx-buf 16
+  let ps = parser-init-server default-max-frame-size
+  _ <- parse-header-dma ps rx-buf 0 32
+  fr <- parse-frame-dma ps rx-buf 0 32
+  let _ps2 = parser-apply ps fr
+  _ <- frame-encode-raw tx-buf 256 (eq-u32 0 0) op-text rx-buf 8
+  _ <- frame-encode-headroom-raw (wrapping-add-i64 tx-buf 16) 8 (eq-u32 0 0) op-binary
+  _ <- frame-encode-masked-raw tx-buf 256 (eq-u32 0 0) op-text 305419896 rx-buf 8
+  _ <- encode-pong-dma tx-buf 256 rx-buf 4
+  _ <- encode-close-dma tx-buf 256 close-normal rx-buf 0
+  conn <- connect hub (fd-of 7) 0
+  sub <- subscribe hub conn 0
+  pub-st <- publish hub 0 op-text (wrapping-i64-to-u64 rx-buf) 8 1 100
+  dr-st <- drain-remote hub 16 200
+  _ <- handle-control-dma hub conn fr rx-buf tx-buf 256
+  _ <- unsubscribe hub sub
+  _ <- disconnect hub conn
+  wrapping-add-u32 n101 (wrapping-add-u32 pub-st.local-delivered dr-st.drain-delivered)
+
+main: Int
+main = 0

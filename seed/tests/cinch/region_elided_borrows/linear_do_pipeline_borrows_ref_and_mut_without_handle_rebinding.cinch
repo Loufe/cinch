@@ -1,0 +1,58 @@
+
+import data/machine
+
+data %1 Tx
+  | MkTx: I64 -> Tx
+
+data TagKind
+  | SalesTag
+  | OtherTag
+
+data %1 BoxedTx
+  | MkBoxedTx: I64 -> TagKind -> BoxedTx
+
+#[direct]
+effect Sql
+  begin-tx!: I64 -> [Sql] Tx
+  exec-tx!: Mut Tx -> I64 -> [Sql] Unit
+  commit-tx!: Tx %1 -> [Sql] I64
+
+tx-tag: Ref Tx -> I64
+tx-tag r = case r of
+  MkTx raw -> copyOut raw
+
+boxed-len: Ref BoxedTx -> I64
+boxed-len r = case r of
+  MkBoxedTx base kind -> case kind of
+    SalesTag -> wrapping-add-i64 (copyOut base) 2
+    OtherTag -> copyOut base
+
+touch-boxed!: Mut BoxedTx -> [Sql] Unit
+touch-boxed! _ = pure ()
+
+close-boxed: BoxedTx %1 -> I64
+close-boxed (MkBoxedTx base _) = base
+
+record-sale!: [Sql] I64
+record-sale! = do
+  tx <- begin-tx! 10
+  exec-tx! tx 5
+  let seen = tx-tag tx
+  exec-tx! tx 7
+  committed <- commit-tx! tx
+  let btx = MkBoxedTx 9 SalesTag
+  touch-boxed! btx
+  let bl = boxed-len btx
+  let closed = close-boxed btx
+  pure (wrapping-add-i64 (wrapping-add-i64 seen committed) (wrapping-add-i64 bl closed))
+
+main: Int
+main =
+  handle record-sale! with (handler Sql
+    return x -> if eq-i64 x 40 then 52 else 1
+    begin-tx! n resume k -> k (MkTx n)
+    exec-tx! m _ resume k ->
+      let _ = tx-tag m in
+      k ()
+    commit-tx! tx resume k -> case tx of
+      MkTx n -> k n)

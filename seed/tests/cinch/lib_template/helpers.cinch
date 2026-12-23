@@ -1,0 +1,62 @@
+-- | Reference template consumers.
+import text/template as template
+import data/list as list
+import data/bytes as bytes
+import data/bool as bool
+import text/template (
+  Value, TvNil, TvInt, TvFloat, TvString, TvListEnd, list, from-json, is-true, ExecError,
+  MissingKeyDefault, MissingKeyZero, MissingKeyError, Function, Template, new, delims, missing-key,
+  parse, execute, execute-named, names, html-escape, sprintf)
+import text/hex (decode)
+import text/json (parse-json)
+import text/parse (Parsed, Failed)
+import data/json
+import data/bytes/build (concat)
+-- | A string from hex.
+t: String -> String
+t text = case decode text of Ok b -> (case from-bytes b of Some s -> s; None -> "invalid"); Err e -> "invalid"
+-- | Data from JSON text.
+json-data: String -> Value
+json-data text = case parse-json "data" (to-bytes text) of Parsed v errors -> from-json v; Failed e -> TvNil
+-- | ASCII upper case.
+upper: list/List Value -> Result String Value
+upper args = case args of list/Cons x rest -> (case x of TvString s -> Ok (TvString (upper-ascii s)); other -> Err "upper wants a string"); list/Nil -> Err "upper wants one argument"
+-- | Upper-case ASCII letters.
+upper-ascii: String -> String
+upper-ascii s = case from-bytes (raise-bytes (to-bytes s) 0) of Some r -> r; None -> s
+-- | Upper-case bytes in place in a copy.
+raise-bytes: Bytes -> Nat -> Bytes
+raise-bytes b i = if i >= bytes/len b then b else let c = get b i in let w = (if c >= 97 && c <= 122 then bytes/set b i (c - 32) else ()) in raise-bytes b (i + 1)
+-- | Integer sum of two arguments.
+add: list/List Value -> Result String Value
+add args = case args of list/Cons x rest -> (case rest of list/Cons y more -> (case (x, y) of (TvInt a, TvInt b) -> Ok (TvInt (a + b)); other -> Err "add wants integers"); list/Nil -> Err "add wants two"); list/Nil -> Err "add wants two"
+-- | The set every case starts from.
+base: String -> String -> String -> Template
+base left right mode =
+  let funcs = template/funcs (new "t") [("upper", Function upper), ("add", Function add)] in
+  let delimited = if left == "" then funcs else delims funcs left right in
+  missing-key delimited (if mode == "error" then MissingKeyError else if mode == "zero" then MissingKeyZero else MissingKeyDefault)
+-- | One case: the output, or the stage that fails.
+case-row: String -> String -> String -> String -> String -> String -> String -> Bool
+case-row text data-text left right mode output error = case parse (base left right mode) text of
+  Err e -> error == "parse"
+  Ok tpl -> case execute tpl (json-data data-text) of
+    Err e -> error == "exec"
+    Ok out -> error == "" && (case from-bytes out of Some s -> s == output; None -> False)
+-- | Named execution, definitions across parses, and helpers.
+sets: Unit -> Bool
+sets unit = case parse (new "page") "{{define \"row\"}}<{{.}}>{{end}}{{range .}}{{template \"row\" .}}{{end}}" of
+  Err e -> False
+  Ok page -> case parse page "{{define \"row\"}}[{{.}}]{{end}}" of
+    Err e -> False
+    Ok again ->
+      (case execute again (list [TvInt 1, TvInt 2]) of Ok out -> out == to-bytes "[1][2]"; Err e -> False)
+        && (case execute-named again "row" (TvString "x") of Ok out -> out == to-bytes "[x]"; Err e -> False)
+        && (case execute-named again "nope" TvNil of Err (ExecError m) -> True; other -> False)
+        && length-nat (names again) == 2
+        && sprintf "%08.3f|%x|%U|%c" [TvFloat (f64-from-decimal (to-bytes "-3.14159")), TvString "hi", TvInt 128512, TvInt 9731] == concat [to-bytes "-003.142|6869|U+1F600|", from-u8s [226, 152, 131]]
+        && html-escape (to-bytes "a<b>&\"'") == to-bytes "a&lt;b&gt;&amp;&#34;&#39;"
+        && is-true (template/map [("a", TvNil)]) && bool/not (is-true TvListEnd)
+-- | Index of the first failing row, or 200 when all pass.
+first: list/List Bool -> Int -> Int
+first values i = case values of list/Nil -> 200; list/Cons x rest -> if x then first rest (i + 1) else i

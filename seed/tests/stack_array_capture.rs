@@ -1,4 +1,5 @@
 //! ARC-borrowed retaining primitives must not capture frame-local managed constructors.
+mod common;
 use std::path::Path;
 use std::process::Command;
 
@@ -69,12 +70,12 @@ fn retained_managed_array_values_outlive_default_and_forwarding_call_frames() {
     let directory = tempfile::tempdir().unwrap();
     for (name, source) in [
         (
-            "Data.Array.cinch",
-            include_str!("../prelude/Data/Array.cinch"),
+            "data/array.cinch",
+            include_str!("../../packages/stdlib/data/array.cinch"),
         ),
         (
-            "Data.Tensor.cinch",
-            include_str!("../prelude/Data/Tensor.cinch"),
+            "data/tensor.cinch",
+            include_str!("../../packages/stdlib/data/tensor.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(name), source).unwrap();
@@ -90,7 +91,7 @@ fn retained_managed_array_values_outlive_default_and_forwarding_call_frames() {
         "read-managed",
         "read-raw",
     ];
-    source.push_str("\n  -- | Return a stable first-failure index after every retained-value and read-only control.\n  main :: Int\n  main = ");
+    source.push_str(common::cinch_corpus::source("stack_array_capture", "retained_managed_array_values_outlive_default_and_forwarding_call_frames"));
     for (index, name) in cases.iter().enumerate() {
         source.push_str(&format!("if {name} () then "));
         if index + 1 == cases.len() {

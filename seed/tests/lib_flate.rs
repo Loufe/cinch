@@ -7,21 +7,21 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const TEXT_FLATE: &str = include_str!("../prelude/Text/Flate.cinch");
-const EFFECT_FLATE: &str = include_str!("../prelude/Effect/Flate.cinch");
-const EFFECT_STREAM: &str = include_str!("../prelude/Effect/Stream.cinch");
+const TEXT_FLATE: &str = include_str!("../../packages/stdlib/text/flate.cinch");
+const EFFECT_FLATE: &str = include_str!("../../packages/stdlib/effect/flate.cinch");
+const EFFECT_STREAM: &str = include_str!("../../packages/stdlib/effect/stream.cinch");
 
 fn flate_project(tag: &str, main_src: &str) -> PathBuf {
     common::project(
         tag,
         &[
-            ("Text.Flate.cinch", TEXT_FLATE),
-            ("Effect.Stream.cinch", EFFECT_STREAM),
-            ("Effect.Flate.cinch", EFFECT_FLATE),
-            ("Text.Hex.cinch", include_str!("../prelude/Text/Hex.cinch")),
-            ("Text.Sha256.cinch", include_str!("../prelude/Text/Sha256.cinch")),
-            ("Text.Binary.cinch", include_str!("../prelude/Text/Binary.cinch")),
-            ("Data.Bytes.Build.cinch", include_str!("../prelude/Data/Bytes/Build.cinch")),
+            ("text/flate.cinch", TEXT_FLATE),
+            ("effect/stream.cinch", EFFECT_STREAM),
+            ("effect/flate.cinch", EFFECT_FLATE),
+            ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+            ("text/sha256.cinch", include_str!("../../packages/stdlib/text/sha256.cinch")),
+            ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+            ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
             ("Main.cinch", main_src),
         ],
     )
@@ -155,65 +155,11 @@ fn flate_decodes_all_go_reference_streams() {
         }
     }
 
-    let main_src = format!(
-        r#"-- | Verify all Go compress/flate reference streams.
-module Main where
-  import Data.Bytes
-  import Data.List
-  import Data.Nat
-  import Data.Option
-  import Data.Path
-  import Data.Result
-  import Data.String
-  import Effect.Fs
-  import Text.Flate
-  import Text.Hex
-  import Text.Sha256
-
-  -- | Read a fixture file from disk.
-  load :: forall r. using (io :: Io r) => String ->{{IO r}} Bytes
-  load p = case fs-read (path-from-string p) of
-    Ok b -> b
-    Err _ -> bytes-new 0
-
-  -- | Verify exact byte-for-byte decode and consumed length.
-  check-exact :: forall r. using (io :: Io r) => String -> String -> String -> Nat ->{{IO r}} Bool
-  check-exact packed-p dict-p plain-p want-consumed =
-    let packed = load packed-p in
-    let dict = load dict-p in
-    let plain = load plain-p in
-    let res = if bytes-len dict == 0 then flate-decompress packed else flate-decompress-dict dict packed in
-    case res of
-      Err _ -> False
-      Ok (got, consumed) -> got == plain && consumed == want-consumed
-
-  -- | Verify decoded output by exact length, SHA-256 digest, and consumed length.
-  check-sha :: forall r. using (io :: Io r) => String -> String -> Nat -> String -> Nat ->{{IO r}} Bool
-  check-sha packed-p dict-p want-size want-sha want-consumed =
-    let packed = load packed-p in
-    let dict = load dict-p in
-    let res = if bytes-len dict == 0 then flate-decompress packed else flate-decompress-dict dict packed in
-    case res of
-      Err _ -> False
-      Ok (got, consumed) -> bytes-len got == want-size && consumed == want-consumed && hex-encode (sha256-sum got) == want-sha
-
-  -- | Return the index of the first failing check, or 200 if every check passed.
-  run-all :: forall r. using (io :: Io r) => List (Unit ->{{IO r}} Bool) -> Int ->{{IO r}} Int
-  run-all xs i = case xs of
-    Nil -> 200
-    Cons f rest -> if f () then run-all rest (i + 1) else i
-
-  -- | Execute all reference stream checks.
-  main :: Unit ->{{IO r}} Int
-  main u = with (io = newIO ()) in
-    run-all [{}] 0
-"#,
-        checks
+    let main_src = common::cinch_corpus::fill(&common::cinch_corpus::source("lib_flate", "flate_decodes_all_go_reference_streams"), &[("_p0", &(checks
             .iter()
             .map(|c| format!("(\\x -> {c})"))
             .collect::<Vec<_>>()
-            .join(",\n      ")
-    );
+            .join(",\n      ")).to_string())]);
 
     let dir = flate_project("flate_decode_go", &main_src);
     let code = common::run(&dir, "Main.cinch");
@@ -249,79 +195,7 @@ fn flate_rejects_malformed_streams_and_limits() {
     rows.push("check-output-limit ()".to_string());
     rows.push("check-messages ()".to_string());
 
-    let main_src = format!(
-        r#"-- | Verify error paths, bad levels, output limits, and error diagnostics.
-module Main where
-  import Data.Bytes
-  import Data.Int
-  import Data.List
-  import Data.Nat
-  import Data.Result
-  import Data.String
-  import Text.Flate
-  import Text.Hex
-
-  -- | Decode a hex string into Bytes.
-  unhex :: String -> Bytes
-  unhex s = case hex-decode s of
-    Ok b -> b
-    Err _ -> bytes-new 0
-
-  -- | Verify that malformed input yields its expected FlateError variant.
-  check-malformed :: String -> String -> Bool
-  check-malformed packed-hex expected = case flate-decompress (unhex packed-hex) of
-    Ok _ -> False
-    Err e -> case e of
-      FlateUnexpectedEof -> expected == "eof"
-      FlateUnsupportedBlock -> expected == "unsupported"
-      FlateCorruptInput _ -> expected == "corrupt"
-      _ -> False
-
-  -- | Verify invalid compression levels are rejected with FlateBadLevel.
-  check-bad-levels :: Unit -> Bool
-  check-bad-levels u =
-    let payload = string-to-bytes "abc" in
-    let r0 = (case flate-compress (FlateLevel 0) payload of Err FlateBadLevel -> True; _ -> False) in
-    let r10 = (case flate-compress (FlateLevel 10) payload of Err FlateBadLevel -> True; _ -> False) in
-    let rm3 = (case flate-level-from-int (-3) of Err FlateBadLevel -> True; _ -> False) in
-    let rp10 = (case flate-level-from-int 10 of Err FlateBadLevel -> True; _ -> False) in
-    let rm2 = (case flate-level-from-int (-2) of Ok FlateHuffmanOnly -> True; _ -> False) in
-    let rm1 = (case flate-level-from-int (-1) of Ok FlateDefaultCompression -> True; _ -> False) in
-    let rz = (case flate-level-from-int 0 of Ok FlateNoCompression -> True; _ -> False) in
-    r0 && r10 && rm3 && rp10 && rm2 && rm1 && rz
-
-  -- | Verify flate-decompress-limit rejects over-limit output and accepts exact-limit output.
-  check-output-limit :: Unit -> Bool
-  check-output-limit u =
-    let raw = string-to-bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" in
-    case flate-compress FlateDefaultCompression raw of
-      Err _ -> False
-      Ok packed ->
-        let over = (case flate-decompress-limit 49 packed of Err FlateOutputLimitExceeded -> True; _ -> False) in
-        let exact = (case flate-decompress-limit 50 packed of Ok (out, _) -> out == raw; _ -> False) in
-        over && exact
-
-  -- | Verify every FlateError constructor renders a descriptive message.
-  check-messages :: Unit -> Bool
-  check-messages u =
-    flate-error-message (FlateCorruptInput 42) == "flate: corrupt input before offset 42"
-      && flate-error-message FlateUnexpectedEof == "flate: unexpected end of input"
-      && flate-error-message FlateBadLevel == "flate: invalid compression level"
-      && flate-error-message FlateOutputLimitExceeded == "flate: decompressed output exceeds limit"
-      && flate-error-message FlateUnsupportedBlock == "flate: unsupported reserved block type"
-
-  -- | Index of first failure, or 200 when every check passes.
-  first :: List Bool -> Int -> Int
-  first xs i = case xs of
-    Nil -> 200
-    Cons x rest -> if x then first rest (i + 1) else i
-
-  -- | Run all error-handling checks.
-  main :: Int
-  main = first [{}] 0
-"#,
-        rows.join(",\n    ")
-    );
+    let main_src = common::cinch_corpus::fill(&common::cinch_corpus::source("lib_flate", "flate_rejects_malformed_streams_and_limits"), &[("_p0", &(rows.join(",\n    ")).to_string())]);
 
     let dir = flate_project("flate_errors", &main_src);
     let code = common::run(&dir, "Main.cinch");
@@ -368,12 +242,12 @@ fn flate_encoder_compresses_and_interops_with_go() {
     ];
 
     let levels: Vec<(&str, &str)> = vec![
-        ("l0", "FlateNoCompression"),
-        ("l1", "FlateBestSpeed"),
-        ("l3", "(FlateLevel 3)"),
-        ("l6", "FlateDefaultCompression"),
-        ("l9", "FlateBestCompression"),
-        ("huff", "FlateHuffmanOnly"),
+        ("l0", "NoCompression"),
+        ("l1", "BestSpeed"),
+        ("l3", "(Level 3)"),
+        ("l6", "DefaultCompression"),
+        ("l9", "BestCompression"),
+        ("huff", "HuffmanOnly"),
     ];
 
     struct Job {
@@ -395,9 +269,9 @@ fn flate_encoder_compresses_and_interops_with_go() {
         std::fs::write(&dict_path, dict).unwrap();
 
         let lv_list: Vec<(&str, &str)> = if *in_name == "dict_short_nodict" {
-            vec![("l6", "FlateDefaultCompression")]
+            vec![("l6", "DefaultCompression")]
         } else if *in_name == "prng_70k" {
-            vec![("l0", "FlateNoCompression"), ("l1", "FlateBestSpeed"), ("l6", "FlateDefaultCompression")]
+            vec![("l0", "NoCompression"), ("l1", "BestSpeed"), ("l6", "DefaultCompression")]
         } else {
             levels.clone()
         };
@@ -422,56 +296,11 @@ fn flate_encoder_compresses_and_interops_with_go() {
         }
     }
 
-    let main_src = format!(
-        r#"-- | Compress every corpus across levels and preset dictionaries, verify Cinch roundtrip, and write outputs.
-module Main where
-  import Data.Bytes
-  import Data.List
-  import Data.Nat
-  import Data.Path
-  import Data.Result
-  import Effect.Fs
-  import Text.Flate
-
-  -- | Load a file from disk.
-  load :: forall r. using (io :: Io r) => String ->{{IO r}} Bytes
-  load p = case fs-read (path-from-string p) of
-    Ok b -> b
-    Err _ -> bytes-new 0
-
-  -- | Compress plain with optional dict, write compressed stream to out-p, and verify self-roundtrip.
-  compress-and-verify :: forall r. using (io :: Io r) => FlateCompression -> String -> String -> String ->{{IO r}} Bool
-  compress-and-verify lv plain-p dict-p out-p =
-    let plain = load plain-p in
-    let dict = load dict-p in
-    let comp = if bytes-len dict == 0 then flate-compress lv plain else flate-compress-dict lv dict plain in
-    case comp of
-      Err _ -> False
-      Ok packed -> case fs-write (path-from-string out-p) packed of
-        Err _ -> False
-        Ok _ ->
-          let dec = if bytes-len dict == 0 then flate-decompress packed else flate-decompress-dict dict packed in
-          case dec of
-            Err _ -> False
-            Ok (got, consumed) -> got == plain && consumed == bytes-len packed
-
-  -- | Return the index of the first failing job, or 200 when all pass.
-  run-all :: forall r. using (io :: Io r) => List (Unit ->{{IO r}} Bool) -> Int ->{{IO r}} Int
-  run-all xs i = case xs of
-    Nil -> 200
-    Cons f rest -> if f () then run-all rest (i + 1) else i
-
-  -- | Run all compression jobs.
-  main :: Unit ->{{IO r}} Int
-  main u = with (io = newIO ()) in
-    run-all [{}] 0
-"#,
-        checks
+    let main_src = common::cinch_corpus::fill(&common::cinch_corpus::source("lib_flate", "flate_encoder_compresses_and_interops_with_go"), &[("_p0", &(checks
             .iter()
             .map(|c| format!("(\\x -> {c})"))
             .collect::<Vec<_>>()
-            .join(",\n      ")
-    );
+            .join(",\n      ")).to_string())]);
 
     let dir = flate_project("flate_encode", &main_src);
     let code = common::run(&dir, "Main.cinch");
@@ -667,163 +496,7 @@ fn effect_flate_streaming_roundtrip_and_go_interop() {
     let big_out_path = scratch.path().join("big_stream.flate");
     std::fs::write(&big_path, &big_input).unwrap();
 
-    let main_src = format!(
-        r#"-- | Exercise Effect.Flate streaming writer and reader adapters and offset/dict-limit helpers.
-module Main where
-  import Data.Bytes
-  import Data.Bytes.Build
-  import Data.List
-  import Data.Nat
-  import Data.Option
-  import Data.Path
-  import Data.Result
-  import Data.String
-  import Effect.Flate
-  import Effect.Fs
-  import Effect.Stream
-  import Text.Flate
-
-  -- | Load a file from disk.
-  load :: forall r. using (io :: Io r) => String ->{{IO r}} Bytes
-  load p = case fs-read (path-from-string p) of
-    Ok b -> b
-    Err _ -> bytes-new 0
-
-  -- | A fragmented source yielding at most 7 bytes per stream-read call.
-  trickle-reader :: forall r. using (io :: Io r) => Bytes -> Nat -> ByteReader r
-  trickle-reader buf pos = stream-reader (\n ->
-    if pos >= bytes-len buf then (Ok (bytes-new 0), trickle-reader buf pos)
-    else
-      let rem = bytes-len buf - pos in
-      let cap = if n < 7 then n else 7 in
-      let take = if cap < rem then cap else rem in
-      let out = bytes-new take in
-      let u = if pos + take <= bytes-len buf then bytes-copy-range out buf 0 pos take else () in
-      (Ok out, trickle-reader buf (pos + take)))
-
-  -- | Test chunked streaming write + sync flush + finish + incremental small-chunk read + reset.
-  test-sync-stream :: forall r. using (io :: Io r) => String ->{{IO r}} Bool
-  test-sync-stream out-p =
-    let c1 = string-to-bytes "First streaming chunk with repeated words words words!\n" in
-    let c2 = string-to-bytes "Second streaming chunk referencing repeated words after sync flush!\n" in
-    let c3 = string-to-bytes "Third final chunk completing the raw DEFLATE stream." in
-    let full = string-to-bytes "First streaming chunk with repeated words words words!\nSecond streaming chunk referencing repeated words after sync flush!\nThird final chunk completing the raw DEFLATE stream." in
-    case flate-writer FlateDefaultCompression writer-buffer of
-      Err _ -> False
-      Ok w0 -> case flate-write w0 c1 of
-        (Err _, _) -> False
-        (Ok n1, w1) -> case flate-flush w1 of
-          (Err _, _) -> False
-          (Ok _, w2) -> case flate-write w2 c2 of
-            (Err _, _) -> False
-            (Ok n2, w3) -> case flate-flush w3 of
-              (Err _, _) -> False
-              (Ok _, w4) -> case flate-write w4 c3 of
-                (Err _, _) -> False
-                (Ok n3, w5) -> case flate-finish w5 of
-                  (Err _, _) -> False
-                  (Ok _, w6) ->
-                    -- Idempotent second finish, and write after finish yields StreamClosed.
-                    case flate-finish w6 of
-                      (Err _, _) -> False
-                      (Ok _, w7) -> case flate-write w7 c1 of
-                        (Err (StreamClosed _), _) ->
-                          case writer-bytes (flate-writer-sink w7) of
-                            None -> False
-                            Some packed -> case fs-write (path-from-string out-p) packed of
-                              Err _ -> False
-                              Ok _ ->
-                                -- Read back incrementally in tiny 13-byte chunks from a 7-byte fragmented source with trailing bytes!
-                                let with-trail = bytes-concat [packed, string-to-bytes "TRAILING"] in
-                                case stream-read-all 13 (flate-reader (trickle-reader with-trail 0)) of
-                                  (Err _, _) -> False
-                                  (Ok got, _) ->
-                                    -- Also verify flate-decompress-at with leading prefix + trailing bytes!
-                                    let framed = bytes-concat [string-to-bytes "HDR:", packed, string-to-bytes ":END"] in
-                                    let at-ok = (case flate-decompress-at framed 4 of
-                                      Ok (dec, next) -> dec == full && next == 4 + bytes-len packed
-                                      Err _ -> False) in
-                                    -- Also verify flate-writer-reset on a fresh sink!
-                                    let w-reset = flate-writer-reset w7 writer-buffer in
-                                    case flate-write w-reset c1 of
-                                      (Err _, _) -> False
-                                      (Ok _, wr1) -> case flate-finish wr1 of
-                                        (Err _, _) -> False
-                                        (Ok _, wr2) -> case writer-bytes (flate-writer-sink wr2) of
-                                          None -> False
-                                          Some p2 -> case stream-read-all 7 (flate-reader (reader-from-bytes p2)) of
-                                            (Ok g2, _) -> got == full && at-ok && g2 == c1 && n1 == bytes-len c1 && n2 == bytes-len c2 && n3 == bytes-len c3
-                                            _ -> False
-                        _ -> False
-
-  -- | Test preset dictionary streaming writer + reader and bounded dict decompression.
-  test-dict-stream :: forall r. using (io :: Io r) => Unit ->{{IO r}} Bool
-  test-dict-stream u =
-    let dict = string-to-bytes "PRESET-DICTIONARY-CONTENT-FOR-STREAMING-DEFLATE-ADAPTERS-1234567890" in
-    let msg = string-to-bytes "prefix PRESET-DICTIONARY-CONTENT-FOR-STREAMING-DEFLATE-ADAPTERS-1234567890 suffix" in
-    case flate-writer-dict FlateBestCompression dict writer-buffer of
-      Err _ -> False
-      Ok w0 -> case flate-write w0 msg of
-        (Err _, _) -> False
-        (Ok _, w1) -> case flate-finish w1 of
-          (Err _, _) -> False
-          (Ok _, w2) -> case writer-bytes (flate-writer-sink w2) of
-            None -> False
-            Some packed ->
-              let lim-over = (case flate-decompress-dict-limit 10 dict packed of Err FlateOutputLimitExceeded -> True; _ -> False) in
-              let lim-ok = (case flate-decompress-dict-limit (bytes-len msg) dict packed of Ok (d, _) -> d == msg; _ -> False) in
-              case stream-read-all 11 (flate-reader-dict dict (trickle-reader packed 0)) of
-                (Ok got, _) -> got == msg && lim-over && lim-ok
-                _ -> False
-
-  -- | Test multi-block >64 KiB streaming roundtrip, output limit, and corrupt/truncated stream errors.
-  test-large-and-errors :: forall r. using (io :: Io r) => String -> String ->{{IO r}} Bool
-  test-large-and-errors in-p out-p =
-    let big = load in-p in
-    case flate-writer FlateDefaultCompression writer-buffer of
-      Err _ -> False
-      Ok w0 -> case flate-write w0 big of
-        (Err _, _) -> False
-        (Ok _, w1) -> case flate-finish w1 of
-          (Err _, _) -> False
-          (Ok _, w2) -> case writer-bytes (flate-writer-sink w2) of
-            None -> False
-            Some packed -> case fs-write (path-from-string out-p) packed of
-              Err _ -> False
-              Ok _ ->
-                let full-ok = (case stream-read-all 4096 (flate-reader (reader-from-bytes packed)) of
-                  (Ok got, _) -> got == big
-                  _ -> False) in
-                let limit-err = (case stream-read-all 4096 (flate-reader-limit 1000 (bytes-new 0) (reader-from-bytes packed)) of
-                  (Err (StreamEncodingError _ _ _), _) -> True
-                  _ -> False) in
-                let trunc-err = (case stream-read-all 64 (flate-reader (reader-from-bytes (bytes-from-u8s [1, 4]))) of
-                  (Err (StreamEncodingError _ _ _), _) -> True
-                  _ -> False) in
-                let corrupt-err = (case stream-read-all 64 (flate-reader (reader-from-bytes (bytes-from-u8s [7, 0]))) of
-                  (Err (StreamEncodingError _ _ _), _) -> True
-                  _ -> False) in
-                full-ok && limit-err && trunc-err && corrupt-err
-
-  -- | Return first failing index, or 200 when all pass.
-  run-all :: forall r. using (io :: Io r) => List (Unit ->{{IO r}} Bool) -> Int ->{{IO r}} Int
-  run-all xs i = case xs of
-    Nil -> 200
-    Cons f rest -> if f () then run-all rest (i + 1) else i
-
-  -- | Run all streaming checks.
-  main :: Unit ->{{IO r}} Int
-  main u = with (io = newIO ()) in
-    run-all [
-      (\x -> test-sync-stream {sync_out}),
-      (\x -> test-dict-stream ()),
-      (\x -> test-large-and-errors {big_in} {big_out})
-    ] 0
-"#,
-        sync_out = cinch_str(&stream_out_path),
-        big_in = cinch_str(&big_path),
-        big_out = cinch_str(&big_out_path),
-    );
+    let main_src = common::cinch_corpus::fill(&common::cinch_corpus::source("lib_flate", "effect_flate_streaming_roundtrip_and_go_interop"), &[("sync_out", &(cinch_str(&stream_out_path)).to_string()), ("big_in", &(cinch_str(&big_path)).to_string()), ("big_out", &(cinch_str(&big_out_path)).to_string())]);
 
     let dir = flate_project("flate_effect_stream", &main_src);
     let code = common::run(&dir, "Main.cinch");

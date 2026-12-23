@@ -1,0 +1,269 @@
+-- | Immutable 128-bit identifiers with RFC 9562 text, ordering and explicit version 7 state.
+-- Every bit pattern is a valid value. Parsing validates only the accepted text
+-- forms; version and variant bits are set only by generation functions. Values
+-- contain two network-order words and never retain a mutable byte-buffer alias.
+import data/bool as bool
+import data/core
+import data/nat
+import data/machine
+import data/wide (div-u128, rem-u128, lt-u128, wrapping-mul-u128, wrapping-u128-to-u64)
+import data/bytes
+import data/bytes/word
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, length)
+import data/ordering
+import data/hash
+import relation/eq
+import relation/ord
+import text/hex (encode-bytes, decode-prefix)
+
+export Uuid, Error, InvalidLength, InvalidText, OutputTooLarge, ClockOutOfRange, ClockExhausted
+export ParsedUuid, validate-text, required
+export nil, max, from-words, from-bytes, to-bytes
+export parse, parse-bytes, unmarshal-text, format, marshal-text, append-text
+export compare, equal, v4-from-random
+export V7State, v7-initial, v7-advance, v7-from-tick, v7-step
+
+-- | Two unsigned words in network significance order, with no mutable backing store.
+data Uuid
+  -- | Keep the most significant eight bytes before the least significant eight.
+  | UuidBits: U64 -> U64 -> Uuid
+
+-- | A checked text, buffer, time or logical-clock refusal.
+data Error
+  -- | The supplied byte count is not the exact size required by this operation.
+  | InvalidLength: U64 -> Error
+  -- | Text has an invalid wrapper, dash position or hexadecimal byte.
+  | InvalidText: Error
+  -- | Appending canonical text would exceed the conservative target allocation bound.
+  | OutputTooLarge: Error
+  -- | The timestamp cannot be represented by the 48-bit millisecond field.
+  | ClockOutOfRange: Error
+  -- | Preserving order would overflow the 60-bit logical timestamp.
+  | ClockExhausted: Error
+
+-- | A successfully checked text value, retaining the decoded identifier rather than its input buffer.
+data ParsedUuid
+  -- | Construct a trusted extraction witness only after total parsing succeeds.
+  | CheckedUuid: Uuid -> ParsedUuid
+
+-- | Explicit version 7 ordering history for one independent generation sequence.
+data V7State
+  -- | Remember whole Unix seconds separately from the full logical timestamp.
+  | V7Clock: U64 -> U64 -> V7State
+
+-- | Construct any identifier value directly from its two network-order words.
+from-words: U64 -> U64 -> Uuid
+from-words high low = UuidBits high low
+
+-- | The all-zero identifier, independent of any optional or absent carrier.
+nil: Uuid
+nil = UuidBits 0 0
+
+-- | The all-one identifier; no version restriction excludes this sentinel value.
+max: Uuid
+max = UuidBits 18446744073709551615 18446744073709551615
+
+-- | Reverse one complete word when moving between network and little-endian buffer access.
+network-word: U64 -> U64
+network-word value = swap-bytes-u64 value
+
+-- | Compare two complete packed identifiers without signed casts or per-byte allocation.
+compare-packed: U64 -> U64 -> U64 -> U64 -> I64
+compare-packed high low other-high other-low =
+  if lt-u64 high other-high then -1
+  else if gt-u64 high other-high then 1
+  else if lt-u64 low other-low then -1
+  else if gt-u64 low other-low then 1
+  else 0
+
+-- | Compare the full 128-bit network order, including reserved and unfamiliar version bits.
+compare: Uuid -> Uuid -> Ordering
+compare first second =
+  case first of
+    UuidBits high low -> case second of
+      UuidBits other-high other-low ->
+        let order = compare-packed high low other-high other-low in
+        if lt-i64 order 0 then LT else if gt-i64 order 0 then GT else EQ
+
+-- | Test complete identifier equality without pointer identity shortcuts.
+equal: Uuid -> Uuid -> Bool
+equal first second = case compare first second of EQ -> True; other -> False
+
+-- | Read exactly 16 bytes and copy their bits into an immutable value.
+from-bytes: Bytes -> Result Error Uuid
+from-bytes input =
+  let len = len-i64 input in
+  if len == 16 then
+    Ok (UuidBits (network-word (load-le64-at input 0)) (network-word (load-le64-at input 8)))
+  else Err (InvalidLength (wrapping-i64-to-u64 len))
+
+-- | Return a fresh 16-byte network-order buffer; mutating it cannot change the identifier.
+to-bytes: Uuid -> Bytes
+to-bytes value = case value of
+  UuidBits high low ->
+    let out = new 16 in
+    let first = write-le64 out 0 (network-word high) in
+    let second = write-le64 out 8 (network-word low) in out
+
+-- | Decode exactly 32 packed hexadecimal bytes with the qualified SIMD hexadecimal worker.
+decode-compact: Bytes -> Result Error Uuid
+decode-compact input = case decode-prefix input of
+  (out, None) -> from-bytes out
+  (out, Some error) -> Err InvalidText
+
+-- | Check fixed punctuation before copying the 32 hexadecimal bytes into one SIMD-friendly payload.
+decode-dashed: (start + 36 <= len input) => (input: Bytes) -> (start: Nat) -> Result Error Uuid
+decode-dashed input start =
+  if get input (start + 8) == 45 && get input (start + 13) == 45 && get input (start + 18) == 45 && get input (start + 23) == 45 then
+    let compact = new 32 in
+    let a = copy-range compact input 0 start 8 in
+    let b = copy-range compact input 8 (start + 9) 4 in
+    let c = copy-range compact input 12 (start + 14) 4 in
+    let d = copy-range compact input 16 (start + 19) 4 in
+    let e = copy-range compact input 20 (start + 24) 12 in decode-compact compact
+  else Err InvalidText
+
+-- | Parse canonical, brace-wrapped, exact lowercase URN or compact ASCII forms without trimming.
+parse-bytes: Bytes -> Result Error Uuid
+parse-bytes input =
+  let length = len input in
+  if length == 32 then decode-compact input
+  else if length == 36 then decode-dashed input 0
+  else if length == 38 then
+    if get input 0 == 123 && get input 37 == 125 then decode-dashed input 1 else Err InvalidText
+  else if length == 45 then
+    if eq-u64 (read-le64 input 0) 7235443422699352693 && get input 8 == 58 then decode-dashed input 9 else Err InvalidText
+  else Err (InvalidLength (wrapping-i64-to-u64 (len-i64 input)))
+
+-- | Parse text atomically; hexadecimal letter case is accepted without validating version or variant bits.
+parse: String -> Result Error Uuid
+parse text = parse-bytes (string/to-bytes text)
+
+-- | Replace an immutable receiver on success and preserve every original bit on malformed text.
+unmarshal-text: Uuid -> Bytes -> (Uuid, Option Error)
+unmarshal-text previous text = case parse-bytes text of
+  Ok value -> (value, None)
+  Err error -> (previous, Some error)
+
+-- | Check a trusted-text witness explicitly, retaining ordinary parse errors for invalid input.
+validate-text: String -> Result Error ParsedUuid
+validate-text text = case parse text of Ok value -> Ok (CheckedUuid value); Err error -> Err error
+
+-- | Extract a previously checked identifier without a partial parser or runtime panic.
+required: ParsedUuid -> Uuid
+required checked = case checked of CheckedUuid value -> value
+
+-- | Write a compact hexadecimal payload into a proved 36-byte canonical destination range.
+write-canonical: (start + 36 <= len out, len hex == 32) => (out: Bytes) -> (start: Nat) -> (hex: Bytes) -> Unit
+write-canonical out start hex =
+  let a = copy-range out hex start 0 8 in
+  let da = set out (start + 8) 45 in
+  let b = copy-range out hex (start + 9) 8 4 in
+  let db = set out (start + 13) 45 in
+  let c = copy-range out hex (start + 14) 12 4 in
+  let dc = set out (start + 18) 45 in
+  let d = copy-range out hex (start + 19) 16 4 in
+  let dd = set out (start + 23) 45 in
+  copy-range out hex (start + 24) 20 12
+
+-- | Encode all bits with existing SIMD hex lanes and fixed lowercase canonical punctuation.
+marshal-text: Uuid -> Bytes
+marshal-text value =
+  let hex = encode-bytes (to-bytes value) in
+  let out = new 36 in
+  if len hex == 32 then let written = write-canonical out 0 hex in out else out
+
+-- | Return the canonical 36-byte lowercase string; all generated bytes are valid ASCII.
+format: Uuid -> String
+format value = case string/from-bytes (marshal-text value) of Some text -> text; None -> empty
+
+-- | Reserve output bytes and conservative object overhead within the target's signed allocation range.
+maximum-prefix: U64
+maximum-prefix = wrapping-sub-u64 (wrapping-shr-u64 (wrapping-usize-to-u64 max-bound-usize) 1) 100
+
+-- | Copy an arbitrary prefix and append canonical text without exposing mutable aliases or partial output.
+append-text: Bytes -> Uuid -> Result Error Bytes
+append-text prefix value =
+  let start-u64 = wrapping-i64-to-u64 (len-i64 prefix) in
+  let start = len prefix in
+  if le-u64 start-u64 maximum-prefix then
+    let out = new (start + 36) in
+    let copied = copy-range out prefix 0 0 start in
+    let hex = encode-bytes (to-bytes value) in
+    if len hex == 32 then let written = write-canonical out start hex in Ok out else Err InvalidText
+  else Err OutputTooLarge
+
+-- | Set version 4 and RFC variant10 while preserving the other 122 supplied entropy bits.
+v4-from-random: Bytes -> Result Error Uuid
+v4-from-random entropy = case from-bytes entropy of
+  Err error -> Err error
+  Ok value -> case value of
+    UuidBits high low -> Ok (UuidBits (bit-or-u64 (bit-and-u64 high 18446744073709490175) 16384) (bit-or-u64 (bit-and-u64 low 4611686018427387903) 9223372036854775808))
+
+-- | Begin one independent version 7 sequence without a hidden shared process-global counter.
+v7-initial: V7State
+v7-initial = V7Clock 0 0
+
+-- | Advance the 60-bit timestamp, retaining same-second rollback ordering and resetting only on whole-second rollback.
+v7-advance: V7State -> U128 -> Result Error (V7State, U64)
+v7-advance state unix-nanos = case state of
+  V7Clock previous-seconds previous-tick ->
+    let milliseconds = div-u128 unix-nanos 1000000 in
+    if lt-u128 milliseconds 281474976710656 then
+      let seconds = wrapping-u128-to-u64 (div-u128 unix-nanos 1000000000) in
+      let ms-u64 = wrapping-u128-to-u64 milliseconds in
+      let fraction = wrapping-u128-to-u64 (div-u128 (wrapping-mul-u128 (rem-u128 unix-nanos 1000000) 4096) 1000000) in
+      let sampled = wrapping-add-u64 (wrapping-mul-u64 ms-u64 4096) fraction in
+      let tick = if gt-u64 previous-seconds seconds then sampled else if le-u64 sampled previous-tick then wrapping-add-u64 previous-tick 1 else sampled in
+      if le-u64 tick 1152921504606846975 then
+        Ok (V7Clock seconds tick, tick)
+      else Err ClockExhausted
+    else Err ClockOutOfRange
+
+-- | Combine a checked logical timestamp with eight supplied random bytes, retaining 62 random bits.
+v7-from-tick: U64 -> Bytes -> Result Error Uuid
+v7-from-tick tick entropy =
+  if le-u64 tick 1152921504606846975 then
+    let elen = len-i64 entropy in
+    if elen == 8 then
+      let high = bit-or-u64 (bit-or-u64 (bit-and-u64 (wrapping-shl-u64 tick 4) 18446744073709486080) (bit-and-u64 tick 4095)) 28672 in
+      let low = bit-or-u64 (bit-and-u64 (network-word (load-le64-at entropy 0)) 4611686018427387903) 9223372036854775808 in
+      Ok (UuidBits high low)
+    else Err (InvalidLength (wrapping-i64-to-u64 elen))
+  else Err ClockOutOfRange
+
+-- | Run a pure version 7 transition with explicit time and entropy; refusal returns no replacement state.
+v7-step: V7State -> U128 -> Bytes -> Result Error (V7State, Uuid)
+v7-step state unix-nanos entropy =
+  let elen = len-i64 entropy in
+  if elen == 8 then case v7-advance state unix-nanos of
+    Err error -> Err error
+    Ok pair -> case pair of (next, tick) -> case v7-from-tick tick entropy of Err error -> Err error; Ok value -> Ok (next, value)
+  else Err (InvalidLength (wrapping-i64-to-u64 elen))
+
+-- | Complete-bit equality for identifier values.
+instance Eq_Uuid: Eq Uuid
+  -- Equal identifiers have the same 128 payload bits.
+  (==) first second = equal first second
+  -- Inequality is the complement of complete-bit equality.
+  (/=) first second = bool/not (equal first second)
+
+-- | Unsigned network-order comparison, consistent with complete-bit equality.
+instance Ord_Uuid: Ord Uuid
+  -- Test strict network-order precedence.
+  (<) first second = case compare first second of LT -> True; other -> False
+  -- Test network order allowing equality.
+  (<=) first second = case compare first second of GT -> False; other -> True
+  -- Test strict network-order succession.
+  (>) first second = case compare first second of GT -> True; other -> False
+  -- Test reverse network order allowing equality.
+  (>=) first second = case compare first second of LT -> False; other -> True
+
+-- | Hash both complete words; hash collisions never replace identifier equality.
+instance Hash_Uuid: Hash Uuid
+  -- Mix both network words into a deterministic nonnegative machine-sized digest.
+  hash value = case value of
+    UuidBits high low ->
+      let combined = bit-xor-u64 high (rotate-left-u64 low 29) in
+      let mixed = wrapping-mul-u64 (bit-xor-u64 combined (wrapping-shr-u64 combined 33)) 11400714819323198485 in
+      from-i64 (mask-i64 (wrapping-u64-to-i64 mixed) 9223372036854775807)

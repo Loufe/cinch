@@ -1,0 +1,62 @@
+//! Guarded observation fusion through the selected frontend.
+mod common;
+
+use common::cinch_corpus::{project_files, source};
+
+#[test]
+fn demanded_prefix() {
+    for case in ["scan", "pair", "escape"] {
+        let files = project_files("observe_prefix", source("observe_prefix", case));
+        for renamed in [false, true] {
+            let code: Vec<_> = files
+                .iter()
+                .map(|(path, src)| {
+                    let text = if renamed {
+                        src.replace("Pulse", "Tape")
+                            .replace("scan", "produce")
+                            .replace("drive", "reduce")
+                            .replace("advance", "increment")
+                            .replace("keep", "accept")
+                            .replace("out", "value-now")
+                            .replace("rest", "future")
+                    } else {
+                        src.to_string()
+                    };
+                    (*path, text)
+                })
+                .collect();
+            let refs: Vec<_> = code.iter().map(|(p, s)| (*p, s.as_str())).collect();
+            let (exit, output, ir) =
+                common::source_frontend::run_project_files_with_ir(&refs).unwrap();
+            assert_eq!(exit, 0, "{case}");
+            assert_eq!(output, if case == "scan" { "!137" } else { "" });
+            if common::external_frontend::configured().unwrap().is_none() {
+                continue;
+            }
+            if case != "escape" {
+                let key = if renamed { ".reduce" } else { ".drive" };
+                let worker = ir
+                    .split("\ndefine ")
+                    .filter_map(|s| s.split_once("\n}").map(|p| p.0))
+                    .find(|body| {
+                        body.lines().next().unwrap().contains(key) && body.contains("self.loop:")
+                    })
+                    .expect("residual loop");
+                assert!(!worker.contains("@__apply"), "{worker}");
+                assert!(!worker.contains("cinch_alloc_shaped"), "{worker}");
+                assert!(!worker.contains("alloc.ctor"), "{worker}");
+                assert!(!worker.contains("@cinch_alloc_ctor"), "{worker}");
+            }
+        }
+    }
+}
+
+#[test]
+fn forcing_inside_a_delay_is_not_a_productive_back_edge() {
+    let bad = source("observe_prefix", "unguarded");
+    let error = common::source_frontend::check_sources(bad, "<test>").unwrap_err();
+    assert!(
+        error.contains("unguarded recursive call") && error.contains("spin"),
+        "{error}"
+    );
+}

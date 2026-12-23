@@ -1,0 +1,80 @@
+
+import data/det/promise as promise
+import data/det/memo-map as memo-map
+import data/det/grow-counter as grow-counter
+import data/det/lattice-cell as lattice-cell
+import algebra/monoid
+import algebra/semilattice
+import data/det/promise (fulfill, await)
+import data/det/memo-map (get-or-compute)
+import data/det/grow-map as grow-map
+import data/det/grow-set as grow-set
+import data/det/grow-counter (add, await-at-least)
+import data/det/lattice-cell (put)
+import data/option
+import data/result hiding (from, map)
+import effect/det
+
+#[diverges]
+main: [Async r, Cancel r, MVar] Int
+main = do
+  -- 1. Promise: fulfill + await + idempotent fulfill + DetConflict refusal
+  p <- promise/new
+  case par-both
+    (\() ->
+      case fulfill p 77 of
+        Err e -> Err e
+        Ok _ -> fulfill p 77)
+    (\() -> Ok (await p)) of
+    Err _ -> 1
+    Ok (_, got) ->
+      if got /= 77 then 2
+      else case fulfill p 99 of
+        Ok _ -> 3
+        Err (Conflict _) -> do
+          -- 2. MemoMap: concurrent deduplicated compute
+          mm <- memo-map/new
+          case par-both
+            (\() -> Ok (get-or-compute mm "k" (\() -> 123)))
+            (\() -> Ok (get-or-compute mm "k" (\() -> 123))) of
+            Err _ -> 4
+            Ok (v1, v2) ->
+              if v1 /= 123 || v2 /= 123 || memo-map/size mm /= 1 then 5
+              else do
+                -- 3. GrowMap + GrowSet + GrowCounter + FreezeConflict refusal
+                gm <- grow-map/new
+                gs <- grow-set/new
+                gc <- grow-counter/new
+                case par-both
+                  (\() ->
+                    case grow-map/insert gm "a" 1 of
+                      Err e -> Err e
+                      Ok _ -> case grow-set/insert gs "x" of
+                        Err e -> Err e
+                        Ok _ -> add gc (10: U64))
+                  (\() ->
+                    case grow-map/insert gm "b" 2 of
+                      Err e -> Err e
+                      Ok _ -> case grow-set/insert gs "y" of
+                        Err e -> Err e
+                        Ok _ -> add gc (15: U64)) of
+                  Err _ -> 6
+                  Ok _ -> do
+                    await-at-least gc (25: U64)
+                    total <- grow-counter/freeze gc
+                    _ <- grow-map/freeze gm
+                    _ <- grow-set/freeze gs
+                    case add gc (1: U64) of
+                      Ok _ -> 7
+                      Err (FreezeConflict _) -> do
+                        -- 4. LatticeCell over Any semilattice
+                        lc <- lattice-cell/new
+                        case par-both
+                          (\() -> put lc (Any False))
+                          (\() -> put lc (Any True)) of
+                          Err _ -> 8
+                          Ok _ -> do
+                            res <- lattice-cell/freeze lc
+                            if total == (25: U64) && grow-map/size gm == 2 && grow-set/size gs == 2 && res == Any True then 0 else 9
+                      Err _ -> 10
+        Err _ -> 11

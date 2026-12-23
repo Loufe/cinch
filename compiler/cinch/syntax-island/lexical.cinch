@@ -1,0 +1,1330 @@
+import algebra/semigroup
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
+import data/bytes as w-bytes
+import data/char as char
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
+import data/list (reverse)
+import data/nat (saturating-sub)
+import data/nat as nat
+import data/option (Option, Some, None)
+import data/result (Result, Ok, Err)
+import data/string (pack)
+import data/string as w-string
+import prim/machine (lt-i64)
+import text/lex (LToken, lt-virtual, lt-token, lt-span, TPunct, span-start, bytes-slice)
+import text/lex as lex
+import text/show (nat-to-string)
+
+export Regex (..), SyntaxExpandError (..), advance-one-scalar, check-ident-cont, cinch-quote-string
+export compile-regex, count-nl-range, decode-html-entities, decode-utf8-at, find-duplicate-str
+export flatten-single-line, format-syntax-error, insert-host-layout, is-ascii-ws-byte
+export is-decl-expansion, is-horiz-ws-byte, is-ident-cont-byte, is-ident-start-byte
+export is-valid-alias-str, is-word-byte, join-nonempty-str-list, join-str-list, max-ancestor-walk
+export max-island-expansions, max-match-steps, max-rule-depth, max-template-steps
+export regex-matches-from, repeat-newlines, scan-ident-invocation, scan-word-end
+export skip-host-token-bytes, skip-line-comment-bytes, slice-bytes-safe, slice-to-str, split-dots
+export starts-ascii-at, str-eq, str-list-mem, strip-ascii, strip-outer-delims
+export unescape-source-label
+
+-- ---------------------------------------------------------------------------
+-- Budgets (mirroring tools/cinch-malleable/src/engine.rs)
+-- ---------------------------------------------------------------------------
+
+max-regex-steps: Nat
+max-regex-steps = 100000
+
+max-rule-depth: Nat
+max-rule-depth = 96
+
+max-match-steps: Nat
+max-match-steps = 100000
+
+max-template-steps: Nat
+max-template-steps = 100000
+
+max-island-expansions: Nat
+max-island-expansions = 256
+
+max-ancestor-walk: Nat
+max-ancestor-walk = 24
+
+-- ---------------------------------------------------------------------------
+-- Error model
+-- ---------------------------------------------------------------------------
+
+data SyntaxExpandError
+  | MkSyntaxExpandError: String -> Nat -> Nat -> String -> SyntaxExpandError
+
+syntax-error-file: SyntaxExpandError -> String
+syntax-error-file err = case err of
+  MkSyntaxExpandError file ln cl msg -> file
+
+syntax-error-line: SyntaxExpandError -> Nat
+syntax-error-line err = case err of
+  MkSyntaxExpandError file ln cl msg -> ln
+
+syntax-error-col: SyntaxExpandError -> Nat
+syntax-error-col err = case err of
+  MkSyntaxExpandError file ln cl msg -> cl
+
+syntax-error-message: SyntaxExpandError -> String
+syntax-error-message err = case err of
+  MkSyntaxExpandError file ln cl msg -> msg
+
+format-syntax-error: SyntaxExpandError -> String
+format-syntax-error err = case err of
+  MkSyntaxExpandError file ln cl msg ->
+    w-string/concat-all [file, ":", nat-to-string ln, ":", nat-to-string cl, ": ", msg]
+
+-- ---------------------------------------------------------------------------
+-- Byte / String / UTF-8 / List helpers
+-- ---------------------------------------------------------------------------
+
+str-eq: String -> String -> Bool
+str-eq a b = w-string/compare a b == 0
+
+slice-bytes-safe: Bytes -> Nat -> Nat -> Bytes
+slice-bytes-safe bs start end =
+  let len = w-bytes/len bs in
+  if end <= len && start <= end then bytes-slice bs (nat-to-u64-clamped start) (nat-to-u64-clamped end)
+  else w-bytes/new 0
+
+slice-to-str: Bytes -> Nat -> Nat -> String
+slice-to-str bs start end =
+  case w-string/from-bytes (slice-bytes-safe bs start end) of
+    Some s -> s
+    None -> ""
+
+is-horiz-ws-byte: Nat -> Bool
+is-horiz-ws-byte b = b == 32 || b == 9
+
+is-ascii-ws-byte: Nat -> Bool
+is-ascii-ws-byte b = b == 32 || b == 9 || b == 10 || b == 13 || b == 11 || b == 12
+
+is-word-byte: Nat -> Bool
+is-word-byte b =
+  (b >= 65 && b <= 90)
+    || (b >= 97 && b <= 122)
+    || (b >= 48 && b <= 57)
+    || b == 95
+
+is-word-char: Char -> Bool
+is-word-char ch = is-word-byte (char/code ch)
+
+is-ident-start-byte: Nat -> Bool
+is-ident-start-byte b =
+  (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+
+is-lower-ident-start-byte: Nat -> Bool
+is-lower-ident-start-byte b = b >= 97 && b <= 122
+
+is-ident-cont-byte: Nat -> Bool
+is-ident-cont-byte b = is-word-byte b || b == 45
+
+is-valid-alias-str: String -> Bool
+is-valid-alias-str s =
+  let bs = w-string/to-bytes s in
+  let len = w-bytes/len bs in
+  if len == 0 then False
+  else if not (is-lower-ident-start-byte (w-bytes/get bs 0)) then False
+  else check-ident-cont bs 1 len
+
+check-ident-cont: Bytes -> Nat -> Nat -> Bool
+check-ident-cont bs idx len =
+  if idx < len && idx < w-bytes/len bs then
+    if is-ident-cont-byte (w-bytes/get bs idx) then check-ident-cont bs (idx + 1) len
+    else False
+  else True
+
+starts-bytes-at: Bytes -> Nat -> Nat -> Bytes -> Bool
+starts-bytes-at bs pos limit needle =
+  let nlen = w-bytes/len needle in
+  if pos + nlen <= limit && pos + nlen <= w-bytes/len bs then
+    w-bytes/compare (slice-bytes-safe bs pos (pos + nlen)) needle == 0
+  else False
+
+starts-ascii-at: Bytes -> Nat -> Nat -> String -> Bool
+starts-ascii-at bs pos limit lit =
+  starts-bytes-at bs pos limit (w-string/to-bytes lit)
+
+decode-utf8-at: Bytes -> Nat -> Nat -> Option (Char, Nat)
+decode-utf8-at bs pos limit =
+  if pos < limit && pos < w-bytes/len bs then
+    let b0 = w-bytes/get bs pos in
+    if b0 < 128 then
+      case char/from-code b0 of
+        Some ch -> Some (ch, pos + 1)
+        None -> None
+    else if b0 >= 192 && b0 < 224 then
+      if pos + 1 < limit && pos + 1 < w-bytes/len bs then
+        let b1 = w-bytes/get bs (pos + 1) in
+        if b1 >= 128 && b1 < 192 then
+          let cp = (saturating-sub b0 192) * 64 + (saturating-sub b1 128) in
+          if cp >= 128 then
+            case char/from-code cp of
+              Some ch -> Some (ch, pos + 2)
+              None -> None
+          else None
+        else None
+      else None
+    else if b0 >= 224 && b0 < 240 then
+      if pos + 2 < limit && pos + 2 < w-bytes/len bs then
+        let b1 = w-bytes/get bs (pos + 1) in
+        let b2 = w-bytes/get bs (pos + 2) in
+        if b1 >= 128 && b1 < 192 && b2 >= 128 && b2 < 192 then
+          let cp = (saturating-sub b0 224) * 4096
+                   + (saturating-sub b1 128) * 64
+                   + (saturating-sub b2 128) in
+          if cp >= 2048 then
+            case char/from-code cp of
+              Some ch -> Some (ch, pos + 3)
+              None -> None
+          else None
+        else None
+      else None
+    else if b0 >= 240 && b0 < 248 then
+      if pos + 3 < limit && pos + 3 < w-bytes/len bs then
+        let b1 = w-bytes/get bs (pos + 1) in
+        let b2 = w-bytes/get bs (pos + 2) in
+        let b3 = w-bytes/get bs (pos + 3) in
+        if b1 >= 128 && b1 < 192 && b2 >= 128 && b2 < 192 && b3 >= 128 && b3 < 192 then
+          let cp = (saturating-sub b0 240) * 262144
+                   + (saturating-sub b1 128) * 4096
+                   + (saturating-sub b2 128) * 64
+                   + (saturating-sub b3 128) in
+          if cp >= 65536 && cp <= 1114111 then
+            case char/from-code cp of
+              Some ch -> Some (ch, pos + 4)
+              None -> None
+          else None
+        else None
+      else None
+    else None
+  else None
+
+char-to-str: Char -> String
+char-to-str ch = pack (Cons ch Nil)
+
+codepoint-to-str: Nat -> String
+codepoint-to-str cp = case char/from-code cp of
+  Some ch -> char-to-str ch
+  None -> ""
+
+strip-ascii: String -> String
+strip-ascii s =
+  let bs = w-string/to-bytes s in
+  let len = w-bytes/len bs in
+  let start = skip-ws-start bs 0 len in
+  let end = skip-ws-end bs start len in
+  slice-to-str bs start end
+
+prev-utf8-start: Bytes -> Nat -> Nat
+prev-utf8-start bs pos =
+  if pos == 0 then 0
+  else if pos < w-bytes/len bs then
+    let b = w-bytes/get bs pos in
+    if b >= 128 && b < 192 then prev-utf8-start bs (saturating-sub pos 1)
+    else pos
+  else 0
+
+strip-outer-delims: String -> String
+strip-outer-delims s =
+  let bs = w-string/to-bytes s in
+  let len = w-bytes/len bs in
+  if len < 2 then ""
+  else
+    let start-after = case decode-utf8-at bs 0 len of
+          Some (_, next) -> next
+          None -> 1 in
+    let end-before = prev-utf8-start bs (saturating-sub len 1) in
+    if end-before <= start-after then ""
+    else slice-to-str bs start-after end-before
+
+skip-ws-start: Bytes -> Nat -> Nat -> Nat
+skip-ws-start bs pos len =
+  if pos < len && pos < w-bytes/len bs then
+    if is-ascii-ws-byte (w-bytes/get bs pos) then skip-ws-start bs (pos + 1) len
+    else pos
+  else pos
+
+skip-ws-end: Bytes -> Nat -> Nat -> Nat
+skip-ws-end bs start end =
+  if start < end then
+    let prev = saturating-sub end 1 in
+    if prev < w-bytes/len bs && is-ascii-ws-byte (w-bytes/get bs prev) then
+      skip-ws-end bs start prev
+    else end
+  else start
+
+count-nl-range: Bytes -> Nat -> Nat -> Nat -> Nat
+count-nl-range bs pos end acc =
+  if pos < end && pos < w-bytes/len bs then
+    let next-acc = if w-bytes/get bs pos == 10 then acc + 1 else acc in
+    count-nl-range bs (pos + 1) end next-acc
+  else acc
+
+repeat-newlines: Nat -> List String -> String
+repeat-newlines n acc =
+  if n == 0 then w-string/concat-all acc
+  else repeat-newlines (n - 1) (Cons "\n" acc)
+
+hex-digit-lower: Nat -> String
+hex-digit-lower n =
+  if n < 10 then nat-to-string n
+  else if n == 10 then "a"
+  else if n == 11 then "b"
+  else if n == 12 then "c"
+  else if n == 13 then "d"
+  else if n == 14 then "e"
+  else "f"
+
+nat-to-hex-lower: Nat -> List String -> String
+nat-to-hex-lower n acc =
+  let digit = hex-digit-lower (nat/rem n 16) in
+  let q = nat/div n 16 in
+  if q == 0 then w-string/concat-all (Cons digit acc)
+  else nat-to-hex-lower q (Cons digit acc)
+
+-- Emit a Cinch string literal matching Text.Lex.lex-escape (`\"`, `\\`, `\n`,
+-- `\r`, `\t`, `\u{HEX}`).
+cinch-quote-string: String -> String
+cinch-quote-string s =
+  let bs = w-string/to-bytes s in
+  let len = w-bytes/len bs in
+  cinch-quote-loop bs 0 len (Cons "\"" Nil)
+
+#[decreases(len - pos)]
+cinch-quote-loop: Bytes -> Nat -> Nat -> List String -> String
+cinch-quote-loop bs pos len acc =
+  if pos < len && pos < w-bytes/len bs then
+    let b = w-bytes/get bs pos in
+    if b == 34 then cinch-quote-loop bs (pos + 1) len (Cons "\\\"" acc)
+    else if b == 92 then cinch-quote-loop bs (pos + 1) len (Cons "\\\\" acc)
+    else if b == 10 then cinch-quote-loop bs (pos + 1) len (Cons "\\n" acc)
+    else if b == 13 then cinch-quote-loop bs (pos + 1) len (Cons "\\r" acc)
+    else if b == 9 then cinch-quote-loop bs (pos + 1) len (Cons "\\t" acc)
+    else if b < 32 || b == 127 then
+      let esc = w-string/concat-all ["\\u{", nat-to-hex-lower b Nil, "}"] in
+      cinch-quote-loop bs (pos + 1) len (Cons esc acc)
+    else
+      case decode-utf8-at bs pos len of
+        Some (ch, next) | next > pos ->
+          cinch-quote-loop bs next len (Cons (slice-to-str bs pos next) acc)
+        _ ->
+          let esc = w-string/concat-all ["\\u{", nat-to-hex-lower b Nil, "}"] in
+          cinch-quote-loop bs (pos + 1) len (Cons esc acc)
+  else w-string/concat-all (reverse (Cons "\"" acc))
+
+join-str-list: String -> List String -> String
+join-str-list sep items = case items of
+  Nil -> ""
+  Cons x Nil -> x
+  Cons x xs -> w-string/concat-all (join-str-acc sep xs (Cons x Nil))
+
+join-str-acc: String -> List String -> List String -> List String
+join-str-acc sep items acc = case items of
+  Nil -> reverse acc
+  Cons x xs -> join-str-acc sep xs (Cons x (Cons sep acc))
+
+join-nonempty-str-list: String -> List String -> String
+join-nonempty-str-list sep items = join-str-list sep (filter-nonempty-strs items Nil)
+
+filter-nonempty-strs: List String -> List String -> List String
+filter-nonempty-strs items acc = case items of
+  Nil -> reverse acc
+  Cons x xs ->
+    if w-string/byte-length x == 0 then filter-nonempty-strs xs acc
+    else filter-nonempty-strs xs (Cons x acc)
+
+split-dots: String -> List String
+split-dots s =
+  let bs = w-string/to-bytes s in
+  let len = w-bytes/len bs in
+  split-dots-loop bs 0 0 len Nil
+
+split-dots-loop: Bytes -> Nat -> Nat -> Nat -> List String -> List String
+split-dots-loop bs start pos len acc =
+  if pos < len && pos < w-bytes/len bs then
+    if w-bytes/get bs pos == 46 then
+      let seg = slice-to-str bs start pos in
+      split-dots-loop bs (pos + 1) (pos + 1) len (Cons seg acc)
+    else split-dots-loop bs start (pos + 1) len acc
+  else reverse (Cons (slice-to-str bs start len) acc)
+
+str-list-mem: String -> List String -> Bool
+str-list-mem needle xs = case xs of
+  Nil -> False
+  Cons x rest -> if str-eq needle x then True else str-list-mem needle rest
+
+find-duplicate-str: List String -> HashMap String Unit -> Option String
+find-duplicate-str xs seen = case xs of
+  Nil -> None
+  Cons x rest -> case hash-map/lookup x seen of
+    Some () -> Some x
+    None -> find-duplicate-str rest (hash-map/insert x () seen)
+
+-- Unescape Rust `str::escape_default()` sequences inside `-- source: <label>`.
+unescape-source-label: String -> String
+unescape-source-label raw =
+  let bs = w-string/to-bytes raw in
+  let len = w-bytes/len bs in
+  unescape-label-loop bs 0 len Nil
+
+#[decreases(len - pos)]
+unescape-label-loop: Bytes -> Nat -> Nat -> List String -> String
+unescape-label-loop bs pos len acc =
+  if pos < len && pos < w-bytes/len bs then
+    let b = w-bytes/get bs pos in
+    if b /= 92 then
+      case decode-utf8-at bs pos len of
+        Some (_, next) | next > pos -> unescape-label-loop bs next len (Cons (slice-to-str bs pos next) acc)
+        _ -> unescape-label-loop bs (pos + 1) len (Cons (slice-to-str bs pos (pos + 1)) acc)
+    else if pos + 1 >= len || pos + 1 >= w-bytes/len bs then
+      w-string/concat-all (reverse (Cons "\\" acc))
+    else
+      let esc = w-bytes/get bs (pos + 1) in
+      if esc == 92 then unescape-label-loop bs (pos + 2) len (Cons "\\" acc)
+      else if esc == 110 then unescape-label-loop bs (pos + 2) len (Cons "\n" acc)
+      else if esc == 114 then unescape-label-loop bs (pos + 2) len (Cons "\r" acc)
+      else if esc == 116 then unescape-label-loop bs (pos + 2) len (Cons "\t" acc)
+      else if esc == 39 then unescape-label-loop bs (pos + 2) len (Cons "'" acc)
+      else if esc == 34 then unescape-label-loop bs (pos + 2) len (Cons "\"" acc)
+      else if esc == 120 then
+        if pos + 3 < len && pos + 3 < w-bytes/len bs then
+          case (hex-nibble (w-bytes/get bs (pos + 2)), hex-nibble (w-bytes/get bs (pos + 3))) of
+            (Some hi, Some lo) ->
+              let cp = hi * 16 + lo in
+              unescape-label-loop bs (pos + 4) len (Cons (codepoint-to-str cp) acc)
+            _ -> unescape-label-loop bs (pos + 2) len (Cons "\\x" acc)
+        else unescape-label-loop bs (pos + 2) len (Cons "\\x" acc)
+      else if esc == 117 && pos + 2 < len && pos + 2 < w-bytes/len bs && w-bytes/get bs (pos + 2) == 123 then
+        case parse-u-brace-hex bs (pos + 3) len 0 False of
+          Some (cp, next) | next > pos ->
+            unescape-label-loop bs next len (Cons (codepoint-to-str cp) acc)
+          _ -> unescape-label-loop bs (pos + 2) len (Cons "\\u" acc)
+      else unescape-label-loop bs (pos + 2) len (Cons (slice-to-str bs pos (pos + 2)) acc)
+  else w-string/concat-all (reverse acc)
+
+hex-nibble: Nat -> Option Nat
+hex-nibble b =
+  if b >= 48 && b <= 57 then Some (saturating-sub b 48)
+  else if b >= 65 && b <= 70 then Some (saturating-sub b 55)
+  else if b >= 97 && b <= 102 then Some (saturating-sub b 87)
+  else None
+
+parse-u-brace-hex: Bytes -> Nat -> Nat -> Nat -> Bool -> Option (Nat, Nat)
+parse-u-brace-hex bs pos len acc seen =
+  if pos < len && pos < w-bytes/len bs then
+    let b = w-bytes/get bs pos in
+    if b == 125 then
+      if seen then Some (acc, pos + 1) else None
+    else case hex-nibble b of
+      Some n ->
+        if acc <= 1048575 then parse-u-brace-hex bs (pos + 1) len (acc * 16 + n) True
+        else None
+      None -> None
+  else None
+
+-- ---------------------------------------------------------------------------
+-- Self-contained HTML5 entity decoder (numeric decimal/hex + CP1252 + named)
+-- ---------------------------------------------------------------------------
+
+html5-cp1252-map: Nat -> Nat
+html5-cp1252-map cp =
+  if cp == 0 then 65533
+  else if cp == 128 then 8364
+  else if cp == 130 then 8218
+  else if cp == 131 then 402
+  else if cp == 132 then 8222
+  else if cp == 133 then 8230
+  else if cp == 134 then 8224
+  else if cp == 135 then 8225
+  else if cp == 136 then 710
+  else if cp == 137 then 8240
+  else if cp == 138 then 352
+  else if cp == 139 then 8249
+  else if cp == 140 then 338
+  else if cp == 142 then 381
+  else if cp == 145 then 8216
+  else if cp == 146 then 8217
+  else if cp == 147 then 8220
+  else if cp == 148 then 8221
+  else if cp == 149 then 8226
+  else if cp == 150 then 8211
+  else if cp == 151 then 8212
+  else if cp == 152 then 732
+  else if cp == 153 then 8482
+  else if cp == 154 then 353
+  else if cp == 155 then 8250
+  else if cp == 156 then 339
+  else if cp == 158 then 382
+  else if cp == 159 then 376
+  else if (cp >= 55296 && cp <= 57343) || cp > 1114111 then 65533
+  else cp
+
+named-html-entity: String -> Option String
+named-html-entity name =
+  if str-eq name "amp" || str-eq name "AMP" then Some "&"
+  else if str-eq name "lt" || str-eq name "LT" then Some "<"
+  else if str-eq name "gt" || str-eq name "GT" then Some ">"
+  else if str-eq name "quot" || str-eq name "QUOT" then Some "\""
+  else if str-eq name "apos" then Some "'"
+  else if str-eq name "nbsp" then Some (codepoint-to-str 160)
+  else if str-eq name "iexcl" then Some (codepoint-to-str 161)
+  else if str-eq name "cent" then Some (codepoint-to-str 162)
+  else if str-eq name "pound" then Some (codepoint-to-str 163)
+  else if str-eq name "curren" then Some (codepoint-to-str 164)
+  else if str-eq name "yen" then Some (codepoint-to-str 165)
+  else if str-eq name "brvbar" then Some (codepoint-to-str 166)
+  else if str-eq name "sect" then Some (codepoint-to-str 167)
+  else if str-eq name "copy" || str-eq name "COPY" then Some (codepoint-to-str 169)
+  else if str-eq name "laquo" then Some (codepoint-to-str 171)
+  else if str-eq name "shy" then Some (codepoint-to-str 173)
+  else if str-eq name "reg" || str-eq name "REG" then Some (codepoint-to-str 174)
+  else if str-eq name "deg" then Some (codepoint-to-str 176)
+  else if str-eq name "plusmn" then Some (codepoint-to-str 177)
+  else if str-eq name "para" then Some (codepoint-to-str 182)
+  else if str-eq name "middot" then Some (codepoint-to-str 183)
+  else if str-eq name "raquo" then Some (codepoint-to-str 187)
+  else if str-eq name "iquest" then Some (codepoint-to-str 191)
+  else if str-eq name "times" then Some (codepoint-to-str 215)
+  else if str-eq name "divide" then Some (codepoint-to-str 247)
+  else if str-eq name "ensp" then Some (codepoint-to-str 8194)
+  else if str-eq name "emsp" then Some (codepoint-to-str 8195)
+  else if str-eq name "thinsp" then Some (codepoint-to-str 8201)
+  else if str-eq name "zwnj" then Some (codepoint-to-str 8204)
+  else if str-eq name "zwj" then Some (codepoint-to-str 8205)
+  else if str-eq name "ndash" then Some (codepoint-to-str 8211)
+  else if str-eq name "mdash" then Some (codepoint-to-str 8212)
+  else if str-eq name "lsquo" then Some (codepoint-to-str 8216)
+  else if str-eq name "rsquo" then Some (codepoint-to-str 8217)
+  else if str-eq name "sbquo" then Some (codepoint-to-str 8218)
+  else if str-eq name "ldquo" then Some (codepoint-to-str 8220)
+  else if str-eq name "rdquo" then Some (codepoint-to-str 8221)
+  else if str-eq name "bdquo" then Some (codepoint-to-str 8222)
+  else if str-eq name "dagger" then Some (codepoint-to-str 8224)
+  else if str-eq name "Dagger" then Some (codepoint-to-str 8225)
+  else if str-eq name "bull" then Some (codepoint-to-str 8226)
+  else if str-eq name "hellip" then Some (codepoint-to-str 8230)
+  else if str-eq name "permil" then Some (codepoint-to-str 8240)
+  else if str-eq name "prime" then Some (codepoint-to-str 8242)
+  else if str-eq name "Prime" then Some (codepoint-to-str 8243)
+  else if str-eq name "lsaquo" then Some (codepoint-to-str 8249)
+  else if str-eq name "rsaquo" then Some (codepoint-to-str 8250)
+  else if str-eq name "euro" then Some (codepoint-to-str 8364)
+  else if str-eq name "trade" then Some (codepoint-to-str 8482)
+  else if str-eq name "larr" then Some (codepoint-to-str 8592)
+  else if str-eq name "uarr" then Some (codepoint-to-str 8593)
+  else if str-eq name "rarr" then Some (codepoint-to-str 8594)
+  else if str-eq name "darr" then Some (codepoint-to-str 8595)
+  else if str-eq name "harr" then Some (codepoint-to-str 8596)
+  else if str-eq name "minus" then Some (codepoint-to-str 8722)
+  else if str-eq name "infin" then Some (codepoint-to-str 8734)
+  else if str-eq name "ne" then Some (codepoint-to-str 8800)
+  else if str-eq name "equiv" then Some (codepoint-to-str 8801)
+  else if str-eq name "le" then Some (codepoint-to-str 8804)
+  else if str-eq name "ge" then Some (codepoint-to-str 8805)
+  else if str-eq name "approx" then Some (codepoint-to-str 8776)
+  else if str-eq name "sdot" then Some (codepoint-to-str 8901)
+  else if str-eq name "check" then Some (codepoint-to-str 10003)
+  else if str-eq name "cross" then Some (codepoint-to-str 10007)
+  else if str-eq name "micro" then Some (codepoint-to-str 181)
+  else if str-eq name "alpha" then Some (codepoint-to-str 945)
+  else if str-eq name "beta" then Some (codepoint-to-str 946)
+  else if str-eq name "gamma" then Some (codepoint-to-str 947)
+  else if str-eq name "delta" then Some (codepoint-to-str 948)
+  else if str-eq name "epsilon" then Some (codepoint-to-str 949)
+  else if str-eq name "lambda" then Some (codepoint-to-str 955)
+  else if str-eq name "mu" then Some (codepoint-to-str 956)
+  else if str-eq name "pi" then Some (codepoint-to-str 960)
+  else if str-eq name "sigma" then Some (codepoint-to-str 963)
+  else if str-eq name "tau" then Some (codepoint-to-str 964)
+  else if str-eq name "phi" then Some (codepoint-to-str 966)
+  else if str-eq name "omega" then Some (codepoint-to-str 969)
+  else if str-eq name "Delta" then Some (codepoint-to-str 916)
+  else if str-eq name "Lambda" then Some (codepoint-to-str 923)
+  else if str-eq name "Sigma" then Some (codepoint-to-str 931)
+  else if str-eq name "Omega" then Some (codepoint-to-str 937)
+  else None
+
+parse-dec-entity: Bytes -> Nat -> Nat -> Nat -> Bool -> Option (Nat, Nat)
+parse-dec-entity bs pos len acc seen =
+  if pos < len && pos < w-bytes/len bs then
+    let b = w-bytes/get bs pos in
+    if b == 59 then
+      if seen then Some (acc, pos + 1) else None
+    else if b >= 48 && b <= 57 then
+      let capped = if acc > 1114111 then acc else acc * 10 + (saturating-sub b 48) in
+      parse-dec-entity bs (pos + 1) len capped True
+    else if seen then Some (acc, pos) else None
+  else if seen then Some (acc, pos) else None
+
+parse-hex-entity: Bytes -> Nat -> Nat -> Nat -> Bool -> Option (Nat, Nat)
+parse-hex-entity bs pos len acc seen =
+  if pos < len && pos < w-bytes/len bs then
+    let b = w-bytes/get bs pos in
+    if b == 59 then
+      if seen then Some (acc, pos + 1) else None
+    else case hex-nibble b of
+      Some n ->
+        let capped = if acc > 1114111 then acc else acc * 16 + n in
+        parse-hex-entity bs (pos + 1) len capped True
+      None -> if seen then Some (acc, pos) else None
+  else if seen then Some (acc, pos) else None
+
+scan-alnum-semicolon: Bytes -> Nat -> Nat -> Nat
+scan-alnum-semicolon bs pos len =
+  if pos < len && pos < w-bytes/len bs then
+    let b = w-bytes/get bs pos in
+    if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) then
+      scan-alnum-semicolon bs (pos + 1) len
+    else pos
+  else pos
+
+decode-html-entities: String -> String
+decode-html-entities text =
+  let bs = w-string/to-bytes text in
+  let len = w-bytes/len bs in
+  decode-html-loop bs 0 len Nil
+
+#[decreases(len - pos)]
+decode-html-loop: Bytes -> Nat -> Nat -> List String -> String
+decode-html-loop bs pos len acc =
+  if pos < len && pos < w-bytes/len bs then
+    let b = w-bytes/get bs pos in
+    if b /= 38 then
+      case decode-utf8-at bs pos len of
+        Some (_, next) | next > pos -> decode-html-loop bs next len (Cons (slice-to-str bs pos next) acc)
+        _ -> decode-html-loop bs (pos + 1) len (Cons (slice-to-str bs pos (pos + 1)) acc)
+    else if pos + 1 < len && pos + 1 < w-bytes/len bs && w-bytes/get bs (pos + 1) == 35 then
+      let is-hex =
+            pos + 2 < len && pos + 2 < w-bytes/len bs
+              && (w-bytes/get bs (pos + 2) == 120 || w-bytes/get bs (pos + 2) == 88) in
+      let parsed =
+            if is-hex then parse-hex-entity bs (pos + 3) len 0 False
+            else parse-dec-entity bs (pos + 2) len 0 False in
+      case parsed of
+        Some (cp, next) | next > pos ->
+          let mapped = html5-cp1252-map cp in
+          decode-html-loop bs next len (Cons (codepoint-to-str mapped) acc)
+        _ ->
+          decode-html-loop bs (pos + 1) len (Cons "&" acc)
+    else
+      let name-start = pos + 1 in
+      let name-end = scan-alnum-semicolon bs name-start len in
+      if name-end > name-start && name-end < len && name-end < w-bytes/len bs && w-bytes/get bs name-end == 59 then
+        let ent-name = slice-to-str bs name-start name-end in
+        case named-html-entity ent-name of
+          Some rep -> decode-html-loop bs (name-end + 1) len (Cons rep acc)
+          _ -> decode-html-loop bs (pos + 1) len (Cons "&" acc)
+      else
+        decode-html-loop bs (pos + 1) len (Cons "&" acc)
+  else w-string/concat-all (reverse acc)
+
+-- ---------------------------------------------------------------------------
+-- Bounded lexical regex engine (mirrors tools/cinch-malleable/src/lexer.rs)
+-- ---------------------------------------------------------------------------
+
+data ClassItem
+  | CIExact: Char -> ClassItem
+  | CIRange: Char -> Char -> ClassItem
+  | CIDigit: ClassItem
+  | CINonDigit: ClassItem
+  | CIWord: ClassItem
+  | CINonWord: ClassItem
+  | CISpace: ClassItem
+  | CINonSpace: ClassItem
+
+data ClassSpine
+  | CSEnd: ClassSpine
+  | CSCons: ClassItem -> ClassSpine -> ClassSpine
+
+data RegexAtom
+  | RALit: Char -> RegexAtom
+  | RAAny: RegexAtom
+  | RADigit: RegexAtom
+  | RANonDigit: RegexAtom
+  | RAWord: RegexAtom
+  | RANonWord: RegexAtom
+  | RASpace: RegexAtom
+  | RANonSpace: RegexAtom
+  | RAClass: Bool -> ClassSpine -> RegexAtom
+  | RABos: RegexAtom
+  | RAEos: RegexAtom
+  | RAWB: RegexAtom
+  | RANonWB: RegexAtom
+
+data RepeatKind
+  | RepOne: RepeatKind
+  | RepStar: RepeatKind
+  | RepPlus: RepeatKind
+
+data RegexPiece
+  | MkRegexPiece: RegexAtom -> RepeatKind -> RegexPiece
+
+data PieceSpine
+  | PSEnd: PieceSpine
+  | PSCons: RegexPiece -> PieceSpine -> PieceSpine
+
+data RegexBranch
+  | RBSeq: PieceSpine -> RegexBranch
+
+data BranchSpine
+  | BSEnd: BranchSpine
+  | BSCons: RegexBranch -> BranchSpine -> BranchSpine
+
+data Regex
+  | MkRegex: BranchSpine -> Regex
+
+atom-is-assertion: RegexAtom -> Bool
+atom-is-assertion atom = case atom of
+  RABos -> True
+  RAEos -> True
+  RAWB -> True
+  RANonWB -> True
+  other -> False
+
+is-regex-punct-escape: Nat -> Bool
+is-regex-punct-escape code =
+  code == 92 || code == 124 || code == 91 || code == 93 || code == 40
+    || code == 41 || code == 123 || code == 125 || code == 46 || code == 94
+    || code == 36 || code == 42 || code == 43 || code == 63 || code == 45
+    || code == 47 || code == 58 || code == 59 || code == 60 || code == 62
+    || code == 33 || code == 34 || code == 39 || code == 38 || code == 64
+    || code == 35 || code == 37 || code == 61 || code == 126
+
+compile-regex-escape: Bytes -> Nat -> Nat -> Result String (RegexAtom, Option Char, Nat)
+compile-regex-escape bs pos len =
+  if pos >= len || pos >= w-bytes/len bs then
+    Err "lexical regex uses an unsupported escape"
+  else
+    let b = w-bytes/get bs pos in
+    if b == 110 then Ok (RALit '\n', Some '\n', pos + 1)
+    else if b == 114 then Ok (RALit '\r', Some '\r', pos + 1)
+    else if b == 116 then Ok (RALit '\t', Some '\t', pos + 1)
+    else if b == 100 then Ok (RADigit, None, pos + 1)
+    else if b == 68 then Ok (RANonDigit, None, pos + 1)
+    else if b == 119 then Ok (RAWord, None, pos + 1)
+    else if b == 87 then Ok (RANonWord, None, pos + 1)
+    else if b == 115 then Ok (RASpace, None, pos + 1)
+    else if b == 83 then Ok (RANonSpace, None, pos + 1)
+    else if b == 65 then Ok (RABos, None, pos + 1)
+    else if b == 90 then Ok (RAEos, None, pos + 1)
+    else if b == 98 then Ok (RAWB, None, pos + 1)
+    else if b == 66 then Ok (RANonWB, None, pos + 1)
+    else case decode-utf8-at bs pos len of
+      Some (ch, next) ->
+        if is-regex-punct-escape (char/code ch) then Ok (RALit ch, Some ch, next)
+        else Err "lexical regex uses an unsupported escape"
+      None -> Err "lexical regex uses an unsupported escape"
+
+data ClassToken
+  | CTChar: Char -> ClassToken
+  | CTClass: ClassItem -> ClassToken
+
+compile-class-token: Bytes -> Nat -> Nat -> Result String (ClassToken, Nat)
+compile-class-token bs pos len =
+  if pos >= len || pos >= w-bytes/len bs then
+    Err "unfinished lexical character class"
+  else
+    let b = w-bytes/get bs pos in
+    if b == 92 then
+      case compile-regex-escape bs (pos + 1) len of
+        Err msg -> Err msg
+        Ok (atom, ch-opt, next) -> case ch-opt of
+          Some ch -> Ok (CTChar ch, next)
+          None -> case atom of
+            RADigit -> Ok (CTClass CIDigit, next)
+            RANonDigit -> Ok (CTClass CINonDigit, next)
+            RAWord -> Ok (CTClass CIWord, next)
+            RANonWord -> Ok (CTClass CINonWord, next)
+            RASpace -> Ok (CTClass CISpace, next)
+            RANonSpace -> Ok (CTClass CINonSpace, next)
+            other -> Err "lexical regex uses an unsupported escape"
+    else case decode-utf8-at bs pos len of
+      Some (ch, next) -> Ok (CTChar ch, next)
+      None -> Err "invalid UTF-8 in lexical regex"
+
+reverse-class-spine: ClassSpine -> ClassSpine -> ClassSpine
+reverse-class-spine sp acc = case sp of
+  CSEnd -> acc
+  CSCons x rest -> reverse-class-spine rest (CSCons x acc)
+
+#[decreases(len - pos)]
+compile-class-body: Bytes -> Nat -> Nat -> Bool -> ClassSpine -> Result String (ClassSpine, Nat)
+compile-class-body bs pos len first acc =
+  if pos >= len || pos >= w-bytes/len bs then
+    Err "unfinished lexical character class"
+  else if not first && w-bytes/get bs pos == 93 then
+    Ok (reverse-class-spine acc CSEnd, pos + 1)
+  else case compile-class-token bs pos len of
+    Err msg -> Err msg
+    Ok (tok1, after1) ->
+      if after1 < len && after1 < w-bytes/len bs
+        && w-bytes/get bs after1 == 45
+        && after1 + 1 < len && after1 + 1 < w-bytes/len bs
+        && w-bytes/get bs (after1 + 1) /= 93 then
+        case tok1 of
+          CTChar lo ->
+            case compile-class-token bs (after1 + 1) len of
+              Err msg -> Err msg
+              Ok (tok2, after2) -> case tok2 of
+                CTChar hi ->
+                  if char/code lo > char/code hi then Err "invalid lexical range"
+                  else if pos < after2 then compile-class-body bs after2 len False (CSCons (CIRange lo hi) acc) else Err "empty lexical range"
+                CTClass _ -> Err "invalid lexical class"
+          CTClass _ -> Err "invalid lexical class"
+      else
+        let item = case tok1 of
+              CTChar ch -> CIExact ch
+              CTClass ci -> ci in
+        if pos < after1 then compile-class-body bs after1 len False (CSCons item acc) else Err "empty lexical item"
+
+reverse-piece-spine: PieceSpine -> PieceSpine -> PieceSpine
+reverse-piece-spine sp acc = case sp of
+  PSEnd -> acc
+  PSCons x rest -> reverse-piece-spine rest (PSCons x acc)
+
+reverse-branch-spine: BranchSpine -> BranchSpine -> BranchSpine
+reverse-branch-spine sp acc = case sp of
+  BSEnd -> acc
+  BSCons x rest -> reverse-branch-spine rest (BSCons x acc)
+
+-- The scanner advances by the width of the parsed atom, including escapes.
+#[diverges]
+compile-regex-loop: Bytes -> Nat -> Nat -> Nat -> PieceSpine -> BranchSpine -> Result String Regex
+compile-regex-loop bs pos len unbounded cur-pieces branches =
+  if pos >= len || pos >= w-bytes/len bs then
+    let final-branches = reverse-branch-spine (BSCons (RBSeq (reverse-piece-spine cur-pieces PSEnd)) branches) BSEnd in
+    let compiled = MkRegex final-branches in
+    if regex-can-match-empty compiled then Err "lexical patterns must consume input"
+    else Ok compiled
+  else
+    let b = w-bytes/get bs pos in
+    if b == 124 then
+      let br = RBSeq (reverse-piece-spine cur-pieces PSEnd) in
+      compile-regex-loop bs (pos + 1) len 0 PSEnd (BSCons br branches)
+    else if b == 40 || b == 41 || b == 123 || b == 125 || b == 63 then
+      Err "lexical regex uses an unsupported operation"
+    else if b == 42 || b == 43 then
+      Err "lexical regex uses an unsupported operation"
+    else
+      case compile-regex-atom bs pos len of
+        Err msg -> Err msg
+        Ok (atom, after-atom) ->
+          let (rep, after-rep, next-unbounded) =
+                if after-atom < len && after-atom < w-bytes/len bs && w-bytes/get bs after-atom == 42 then
+                  (RepStar, after-atom + 1, unbounded + 1)
+                else if after-atom < len && after-atom < w-bytes/len bs && w-bytes/get bs after-atom == 43 then
+                  (RepPlus, after-atom + 1, unbounded + 1)
+                else (RepOne, after-atom, unbounded) in
+          let is-rep = case rep of RepOne -> False; other -> True in
+          if is-rep && atom-is-assertion atom then
+            Err "cannot repeat lexical assertion"
+          else if next-unbounded > 1 then
+            Err "lexical regex has multiple unbounded repeats"
+          else
+            let piece = MkRegexPiece atom rep in
+            compile-regex-loop bs after-rep len next-unbounded (PSCons piece cur-pieces) branches
+
+compile-regex-atom: Bytes -> Nat -> Nat -> Result String (RegexAtom, Nat)
+compile-regex-atom bs pos len =
+  if pos >= len || pos >= w-bytes/len bs then Err "unexpected end of lexical regex"
+  else
+    let b = w-bytes/get bs pos in
+    if b == 92 then
+      case compile-regex-escape bs (pos + 1) len of
+        Err msg -> Err msg
+        Ok (atom, _, next) -> Ok (atom, next)
+    else if b == 46 then Ok (RAAny, pos + 1)
+    else if b == 94 then Ok (RABos, pos + 1)
+    else if b == 36 then Ok (RAEos, pos + 1)
+    else if b == 91 then
+      let after-open = pos + 1 in
+      let (neg, body-start) =
+            if after-open < len && after-open < w-bytes/len bs && w-bytes/get bs after-open == 94 then
+              (True, after-open + 1)
+            else (False, after-open) in
+      case compile-class-body bs body-start len True CSEnd of
+        Err msg -> Err msg
+        Ok (items, after-close) -> Ok (RAClass neg items, after-close)
+    else case decode-utf8-at bs pos len of
+      Some (ch, next) -> Ok (RALit ch, next)
+      None -> Err "invalid UTF-8 in lexical regex"
+
+compile-regex: String -> Result String Regex
+compile-regex pat =
+  let bs = w-string/to-bytes pat in
+  let len = w-bytes/len bs in
+  if len == 0 then Err "lexical patterns must consume input"
+  else compile-regex-loop bs 0 len 0 PSEnd BSEnd
+
+regex-can-match-empty: Regex -> Bool
+regex-can-match-empty rx = case rx of
+  MkRegex branches -> branches-can-match-empty branches
+
+branches-can-match-empty: BranchSpine -> Bool
+branches-can-match-empty bs = case bs of
+  BSEnd -> False
+  BSCons (RBSeq pieces) rest ->
+    pieces-can-match-empty pieces || branches-can-match-empty rest
+
+pieces-can-match-empty: PieceSpine -> Bool
+pieces-can-match-empty ps = case ps of
+  PSEnd -> True
+  PSCons (MkRegexPiece atom rep) rest ->
+    let head-nullable = case rep of
+          RepStar -> True
+          RepOne -> atom-is-assertion atom
+          RepPlus -> atom-is-assertion atom in
+    head-nullable && pieces-can-match-empty rest
+
+class-item-matches: ClassItem -> Char -> Bool
+class-item-matches item ch =
+  let code = char/code ch in
+  case item of
+    CIExact target-ch -> code == char/code target-ch
+    CIRange lo hi -> code >= char/code lo && code <= char/code hi
+    CIDigit -> code >= 48 && code <= 57
+    CINonDigit -> not (code >= 48 && code <= 57)
+    CIWord -> is-word-byte code
+    CINonWord -> not (is-word-byte code)
+    CISpace -> is-ascii-ws-byte code
+    CINonSpace -> not (is-ascii-ws-byte code)
+
+class-spine-matches: ClassSpine -> Char -> Bool
+class-spine-matches sp ch = case sp of
+  CSEnd -> False
+  CSCons item rest -> class-item-matches item ch || class-spine-matches rest ch
+
+atom-matches-char: RegexAtom -> Char -> Bool
+atom-matches-char atom ch =
+  let code = char/code ch in
+  case atom of
+    RALit target-ch -> code == char/code target-ch
+    RAAny -> code /= 10
+    RADigit -> code >= 48 && code <= 57
+    RANonDigit -> not (code >= 48 && code <= 57)
+    RAWord -> is-word-byte code
+    RANonWord -> not (is-word-byte code)
+    RASpace -> is-ascii-ws-byte code
+    RANonSpace -> not (is-ascii-ws-byte code)
+    RAClass neg items ->
+      let hit = class-spine-matches items ch in
+      if neg then not hit else hit
+    other -> False
+
+assertion-holds: RegexAtom -> Bytes -> Nat -> Nat -> Nat -> Option Char -> Bool
+assertion-holds atom bs base pos end prev-ch =
+  let at-start = pos == base in
+  let at-end = pos == end in
+  let prev-word = case prev-ch of
+        Some pch -> is-word-char pch
+        None -> False in
+  let next-word = case decode-utf8-at bs pos end of
+        Some (nch, _) -> is-word-char nch
+        None -> False in
+  case atom of
+    RABos -> at-start
+    RAEos -> at-end
+    RAWB -> prev-word /= next-word
+    RANonWB -> prev-word == next-word
+    other -> False
+
+data MatchStep
+  | StepFail: MatchStep
+  | StepBudget: MatchStep
+  | StepOk: Nat -> Option Char -> MatchStep
+
+data StateList
+  | SLEnd: StateList
+  | SLCons: Nat -> Option Char -> StateList -> StateList
+
+collect-atom-runs: RegexAtom -> Bytes -> Nat -> Nat -> Option Char -> Nat -> StateList -> StateList
+collect-atom-runs atom bs pos end prev-ch fuel acc =
+  if fuel == 0 then acc
+  else case decode-utf8-at bs pos end of
+    None -> acc
+    Some (ch, next) ->
+      if atom-matches-char atom ch then
+        collect-atom-runs atom bs next end (Some ch) (fuel - 1) (SLCons next (Some ch) acc)
+      else acc
+
+match-piece-list: PieceSpine -> Bytes -> Nat -> Nat -> Nat -> Option Char -> Nat -> (MatchStep, Nat)
+match-piece-list pieces bs base pos end prev-ch fuel =
+  if fuel == 0 then (StepBudget, 0)
+  else case pieces of
+    PSEnd -> (StepOk pos prev-ch, fuel - 1)
+    PSCons (MkRegexPiece atom rep) rest ->
+      if atom-is-assertion atom then
+        if assertion-holds atom bs base pos end prev-ch then
+          match-piece-list rest bs base pos end prev-ch (fuel - 1)
+        else (StepFail, fuel - 1)
+      else case rep of
+        RepOne ->
+          case decode-utf8-at bs pos end of
+            None -> (StepFail, fuel - 1)
+            Some (ch, next) ->
+              if atom-matches-char atom ch then
+                match-piece-list rest bs base next end (Some ch) (fuel - 1)
+              else (StepFail, fuel - 1)
+        RepStar ->
+          let greedy = collect-atom-runs atom bs pos end prev-ch (fuel - 1) (SLCons pos prev-ch SLEnd) in
+          try-greedy-states greedy rest bs base end (fuel - 1)
+        RepPlus ->
+          case decode-utf8-at bs pos end of
+            None -> (StepFail, fuel - 1)
+            Some (ch1, next1) ->
+              if atom-matches-char atom ch1 then
+                let greedy = collect-atom-runs atom bs next1 end (Some ch1) (fuel - 1) (SLCons next1 (Some ch1) SLEnd) in
+                try-greedy-states greedy rest bs base end (fuel - 1)
+              else (StepFail, fuel - 1)
+
+try-greedy-states: StateList -> PieceSpine -> Bytes -> Nat -> Nat -> Nat -> (MatchStep, Nat)
+try-greedy-states states rest bs base end fuel =
+  if fuel == 0 then (StepBudget, 0)
+  else case states of
+    SLEnd -> (StepFail, fuel - 1)
+    SLCons pos prev-ch tail ->
+      case match-piece-list rest bs base pos end prev-ch (fuel - 1) of
+        (StepOk end-pos end-prev, rem-fuel) -> (StepOk end-pos end-prev, rem-fuel)
+        (StepBudget, rem-fuel) -> (StepBudget, rem-fuel)
+        (StepFail, rem-fuel) -> try-greedy-states tail rest bs base end rem-fuel
+
+match-branches: BranchSpine -> Bytes -> Nat -> Nat -> Nat -> Option Char -> Nat -> Option (Nat, Option Char)
+match-branches branches bs base pos end prev-ch fuel =
+  case branches of
+    BSEnd -> None
+    BSCons (RBSeq pieces) rest ->
+      case match-piece-list pieces bs base pos end prev-ch fuel of
+        (StepOk end-pos end-prev, _) -> Some (end-pos, end-prev)
+        (StepBudget, _) -> None
+        (StepFail, rem-fuel) -> match-branches rest bs base pos end prev-ch rem-fuel
+
+regex-matches-from: Regex -> Bytes -> Nat -> Nat -> Nat -> Option Char -> Option (Nat, Option Char)
+regex-matches-from rx bs base pos end prev-ch = case rx of
+  MkRegex branches -> match-branches branches bs base pos end prev-ch max-regex-steps
+-- ---------------------------------------------------------------------------
+-- Cinch lexical token skipping, brace balancing, and layout preservation
+-- ---------------------------------------------------------------------------
+
+skip-block-comment-bytes: Bytes -> Nat -> Nat -> Nat -> Option Nat
+skip-block-comment-bytes bs pos end depth =
+  if depth == 0 then Some pos
+  else if pos >= end || pos >= w-bytes/len bs then None
+  else if starts-ascii-at bs pos end "{-" then
+    skip-block-comment-bytes bs (pos + 2) end (depth + 1)
+  else if starts-ascii-at bs pos end "-}" then
+    skip-block-comment-bytes bs (pos + 2) end (depth - 1)
+  else skip-block-comment-bytes bs (pos + 1) end depth
+
+skip-line-comment-bytes: Bytes -> Nat -> Nat -> Nat
+skip-line-comment-bytes bs pos end =
+  if pos < end && pos < w-bytes/len bs then
+    if w-bytes/get bs pos == 10 then pos
+    else skip-line-comment-bytes bs (pos + 1) end
+  else pos
+
+skip-string-bytes: Bytes -> Nat -> Nat -> Option Nat
+skip-string-bytes bs pos end =
+  if pos >= end || pos >= w-bytes/len bs then None
+  else
+    let b = w-bytes/get bs pos in
+    if b == 92 then
+      if pos + 1 < end && pos + 1 < w-bytes/len bs then skip-string-bytes bs (pos + 2) end
+      else None
+    else if b == 34 then Some (pos + 1)
+    else skip-string-bytes bs (pos + 1) end
+
+skip-char-or-tick-bytes: Bytes -> Nat -> Nat -> Nat
+skip-char-or-tick-bytes bs pos end =
+  let q = pos + 1 in
+  if q >= end || q >= w-bytes/len bs then q
+  else if w-bytes/get bs q == 92 then
+    let q2 = skip-char-escape bs (q + 1) end in
+    if q2 < end && q2 < w-bytes/len bs && w-bytes/get bs q2 == 39 then q2 + 1
+    else q
+  else case decode-utf8-at bs q end of
+    Some (ch, after-ch) ->
+      if char/code ch /= 10 && char/code ch /= 39
+        && after-ch < end && after-ch < w-bytes/len bs
+        && w-bytes/get bs after-ch == 39 then
+        after-ch + 1
+      else q
+    None -> q
+
+skip-char-escape: Bytes -> Nat -> Nat -> Nat
+skip-char-escape bs pos end =
+  if pos >= end || pos >= w-bytes/len bs then pos
+  else
+    let b = w-bytes/get bs pos in
+    if b == 117 && pos + 1 < end && pos + 1 < w-bytes/len bs && w-bytes/get bs (pos + 1) == 123 then
+      skip-until-rbrace bs (pos + 2) end
+    else pos + 1
+
+skip-until-rbrace: Bytes -> Nat -> Nat -> Nat
+skip-until-rbrace bs pos end =
+  if pos >= end || pos >= w-bytes/len bs then pos
+  else if w-bytes/get bs pos == 125 then pos + 1
+  else skip-until-rbrace bs (pos + 1) end
+
+-- Returns `Ok (Some next)` when a Cinch lexical comment/string/char was
+-- skipped, `Ok None` when `pos` does not start such a token, or `Err msg` on
+-- an unterminated block comment or string.
+skip-host-token-bytes: Bytes -> Nat -> Nat -> Result String (Option Nat)
+skip-host-token-bytes bs pos end =
+  if starts-ascii-at bs pos end "--" then
+    Ok (Some (skip-line-comment-bytes bs (pos + 2) end))
+  else if starts-ascii-at bs pos end "{-" then
+    case skip-block-comment-bytes bs (pos + 2) end 1 of
+      Some next -> Ok (Some next)
+      None -> Err "unterminated Cinch block comment"
+  else if pos < end && pos < w-bytes/len bs && w-bytes/get bs pos == 34 then
+    case skip-string-bytes bs (pos + 1) end of
+      Some next -> Ok (Some next)
+      None -> Err "unterminated Cinch string literal"
+  else if pos < end && pos < w-bytes/len bs && w-bytes/get bs pos == 39 then
+    Ok (Some (skip-char-or-tick-bytes bs pos end))
+  else Ok None
+
+#[decreases(end - pos)]
+find-island-end: Bytes -> Nat -> Nat -> Nat -> Result String Nat
+find-island-end bs pos end depth =
+  if depth == 0 then Ok (saturating-sub pos 1)
+  else if pos >= end || pos >= w-bytes/len bs then
+    Err "unterminated syntax island (missing closing '}')"
+  else case skip-host-token-bytes bs pos end of
+    Err msg -> Err msg
+    Ok (Some next) -> if next > pos then find-island-end bs next end depth else Err "empty host token"
+    Ok None ->
+      let b = w-bytes/get bs pos in
+      if b == 123 then find-island-end bs (pos + 1) end (depth + 1)
+      else if b == 125 then find-island-end bs (pos + 1) end (depth - 1)
+      else find-island-end bs (pos + 1) end depth
+
+#[decreases(end - pos)]
+find-host-end: Bytes -> Nat -> Nat -> List Nat -> Result String Nat
+find-host-end bs pos end stack =
+  if pos >= end || pos >= w-bytes/len bs then
+    Err "unterminated embedded Cinch brace block"
+  else case skip-host-token-bytes bs pos end of
+    Err msg -> Err msg
+    Ok (Some next) -> if next > pos then find-host-end bs next end stack else Err "empty host token"
+    Ok None ->
+      let b = w-bytes/get bs pos in
+      if b == 40 then find-host-end bs (pos + 1) end (Cons 41 stack)
+      else if b == 91 then find-host-end bs (pos + 1) end (Cons 93 stack)
+      else if b == 123 then find-host-end bs (pos + 1) end (Cons 125 stack)
+      else if b == 41 || b == 93 || b == 125 then
+        case stack of
+          Cons expected rest ->
+            if b == expected then
+              case rest of
+                Nil -> Ok pos
+                _ -> find-host-end bs (pos + 1) end rest
+            else Err "mismatched delimiter inside embedded Cinch block"
+          Nil -> Err "mismatched delimiter inside embedded Cinch block"
+      else find-host-end bs (pos + 1) end stack
+
+-- Insert Cinch virtual layout tokens (`{`, `;`, `}`) into multi-line `host`
+-- fragments before collapsing newlines to spaces.
+extract-layout-inserts: List LToken -> Nat -> Nat -> List (Nat, String) -> List (Nat, String)
+extract-layout-inserts toks min-off max-off acc = case toks of
+  Nil -> reverse acc
+  Cons tok rest ->
+    if lt-virtual tok then
+      let off = u64-to-nat-clamped (span-start (lt-span tok)) in
+      case lt-token tok of
+        TPunct s ->
+          if str-eq s "{" || str-eq s ";" then
+            if off >= min-off && off <= max-off then
+              let rel = saturating-sub off min-off in
+              extract-layout-inserts rest min-off max-off (Cons (rel, " " <> s <> " ") acc)
+            else extract-layout-inserts rest min-off max-off acc
+          else if str-eq s "}" then
+            if off >= min-off && off <= max-off + 1 then
+              let clamped = if off > max-off then max-off else off in
+              let rel = saturating-sub clamped min-off in
+              extract-layout-inserts rest min-off max-off (Cons (rel, " } ") acc)
+            else extract-layout-inserts rest min-off max-off acc
+          else extract-layout-inserts rest min-off max-off acc
+        other -> extract-layout-inserts rest min-off max-off acc
+    else extract-layout-inserts rest min-off max-off acc
+
+apply-layout-inserts: Bytes -> Nat -> Nat -> List (Nat, String) -> List String -> String
+apply-layout-inserts bs pos len inserts acc = case inserts of
+  Nil ->
+    let tail = if pos < len then slice-to-str bs pos len else "" in
+    w-string/concat-all (reverse (Cons tail acc))
+  Cons (off, txt) rest ->
+    if off >= pos && off <= len then
+      let chunk = slice-to-str bs pos off in
+      apply-layout-inserts bs off len rest (Cons txt (Cons chunk acc))
+    else apply-layout-inserts bs pos len rest acc
+
+insert-host-layout: String -> String
+insert-host-layout text =
+  let bs = w-string/to-bytes text in
+  let len = w-bytes/len bs in
+  if lt-i64 (w-bytes/find-substring-from bs 0 (w-string/to-bytes "\n")) 0
+    && lt-i64 (w-bytes/find-substring-from bs 0 (w-string/to-bytes "\r")) 0 then
+    text
+  else
+    let prefix = "_cinch_host_expr = (\n" in
+    let wrapped = w-string/concat-all [prefix, text, "\n)"] in
+    let min-off = w-string/byte-length prefix in
+    let max-off = min-off + len in
+    case lex/source (w-string/to-bytes wrapped) of
+      lex/Fail _ _ -> text
+      lex/Tokens toks ->
+        let inserts = extract-layout-inserts toks min-off max-off Nil in
+        case inserts of
+          Nil -> text
+          _ -> apply-layout-inserts bs 0 len inserts Nil
+
+-- Collapse an expanded string to a single line while preserving Cinch strings,
+-- chars, tick names, and stripping `--` line comments cleanly.
+flatten-single-line: String -> String
+flatten-single-line text =
+  let bs = w-string/to-bytes text in
+  let len = w-bytes/len bs in
+  flatten-loop bs 0 len Nil
+
+#[diverges]
+flatten-loop: Bytes -> Nat -> Nat -> List String -> String
+flatten-loop bs pos len acc =
+  if pos < len && pos < w-bytes/len bs then
+    if starts-ascii-at bs pos len "--" then
+      let end-comment = skip-line-comment-bytes bs (pos + 2) len in
+      flatten-loop bs end-comment len (Cons " " acc)
+    else if starts-ascii-at bs pos len "{-" then
+      flatten-block-comment bs (pos + 2) len 1 (Cons "{-" acc)
+    else
+      let b = w-bytes/get bs pos in
+      if b == 34 then flatten-string-lit bs (pos + 1) len (Cons "\"" acc)
+      else if b == 39 then
+        let end-tick = skip-char-or-tick-bytes bs pos len in
+        flatten-loop bs end-tick len (Cons (slice-to-str bs pos end-tick) acc)
+      else if b == 10 || b == 13 then
+        flatten-loop bs (pos + 1) len (Cons " " acc)
+      else case decode-utf8-at bs pos len of
+        Some (_, next) -> flatten-loop bs next len (Cons (slice-to-str bs pos next) acc)
+        None -> flatten-loop bs (pos + 1) len (Cons " " acc)
+  else w-string/concat-all (reverse acc)
+
+#[diverges]
+flatten-block-comment: Bytes -> Nat -> Nat -> Nat -> List String -> String
+flatten-block-comment bs pos len depth acc =
+  if depth == 0 then flatten-loop bs pos len acc
+  else if pos >= len || pos >= w-bytes/len bs then flatten-loop bs len len (Cons "-}" acc)
+  else if starts-ascii-at bs pos len "{-" then
+    flatten-block-comment bs (pos + 2) len (depth + 1) (Cons "{-" acc)
+  else if starts-ascii-at bs pos len "-}" then
+    flatten-block-comment bs (pos + 2) len (depth - 1) (Cons "-}" acc)
+  else
+    let b = w-bytes/get bs pos in
+    if b == 10 || b == 13 then flatten-block-comment bs (pos + 1) len depth (Cons " " acc)
+    else case decode-utf8-at bs pos len of
+      Some (_, next) -> flatten-block-comment bs next len depth (Cons (slice-to-str bs pos next) acc)
+      None -> flatten-block-comment bs (pos + 1) len depth (Cons " " acc)
+
+#[diverges]
+flatten-string-lit: Bytes -> Nat -> Nat -> List String -> String
+flatten-string-lit bs pos len acc =
+  if pos >= len || pos >= w-bytes/len bs then w-string/concat-all (reverse (Cons "\"" acc))
+  else
+    let b = w-bytes/get bs pos in
+    if b == 92 then
+      if pos + 1 < len && pos + 1 < w-bytes/len bs then
+        flatten-string-lit bs (pos + 2) len (Cons (slice-to-str bs pos (pos + 2)) acc)
+      else w-string/concat-all (reverse (Cons "\\\"" acc))
+    else if b == 34 then
+      flatten-loop bs (pos + 1) len (Cons "\"" acc)
+    else if b == 10 then
+      flatten-string-lit bs (pos + 1) len (Cons "\\n" acc)
+    else if b == 13 then
+      flatten-string-lit bs (pos + 1) len (Cons "\\r" acc)
+    else case decode-utf8-at bs pos len of
+      Some (_, next) -> flatten-string-lit bs next len (Cons (slice-to-str bs pos next) acc)
+      None -> flatten-string-lit bs (pos + 1) len (Cons " " acc)
+
+-- Classify whether a top-level island expansion emits declarations (must NOT
+-- be wrapped in outer `(...)`) vs an expression (MUST be wrapped in `(...)`).
+is-decl-keyword: String -> Bool
+is-decl-keyword w =
+  str-eq w "data" || str-eq w "record" || str-eq w "codata"
+    || str-eq w "export" || str-eq w "import" || str-eq w "signature"
+    || str-eq w "instance" || str-eq w "implicit" || str-eq w "type"
+    || str-eq w "opaque" || str-eq w "effect" || str-eq w "foreign"
+    || str-eq w "prim" || str-eq w "infix" || str-eq w "infixl"
+    || str-eq w "infixr" || str-eq w "rewrite" || str-eq w "target"
+    || str-eq w "stage" || str-eq w "macro" || str-eq w "proof"
+    || str-eq w "spec" || str-eq w "corec" || str-eq w "generate"
+    || str-eq w "contract" || str-eq w "upgrade" || str-eq w "machine"
+    || str-eq w "refines" || str-eq w "when"
+
+#[decreases(len - pos)]
+has-top-level-semicolon: Bytes -> Nat -> Nat -> Nat -> Bool
+has-top-level-semicolon bs pos len depth =
+  if pos >= len || pos >= w-bytes/len bs then False
+  else case skip-host-token-bytes bs pos len of
+    Err _ -> False
+    Ok (Some next) -> if next > pos then has-top-level-semicolon bs next len depth else False
+    Ok None ->
+      let b = w-bytes/get bs pos in
+      if b == 40 || b == 91 || b == 123 then
+        has-top-level-semicolon bs (pos + 1) len (depth + 1)
+      else if b == 41 || b == 93 || b == 125 then
+        has-top-level-semicolon bs (pos + 1) len (saturating-sub depth 1)
+      else if b == 59 && depth == 0 then True
+      else has-top-level-semicolon bs (pos + 1) len depth
+
+is-decl-expansion: String -> Bool
+is-decl-expansion text =
+  let bs = w-string/to-bytes text in
+  let len = w-bytes/len bs in
+  let p = skip-ws-start bs 0 len in
+  if p >= len || p >= w-bytes/len bs then False
+  else if starts-ascii-at bs p len "#[" then True
+  else if has-top-level-semicolon bs p len 0 then True
+  else
+    let w-end = scan-word-end bs p len in
+    if w-end > p then
+      let first-word = slice-to-str bs p w-end in
+      is-decl-keyword first-word
+    else False
+
+scan-word-end: Bytes -> Nat -> Nat -> Nat
+scan-word-end bs pos len =
+  if pos < len && pos < w-bytes/len bs && is-ident-cont-byte (w-bytes/get bs pos) then
+    scan-word-end bs (pos + 1) len
+  else pos
+scan-ident-invocation: Bytes -> Nat -> Nat -> Option (String, Nat)
+scan-ident-invocation bs pos end =
+  if pos >= end || pos >= w-bytes/len bs then None
+  else if not (is-lower-ident-start-byte (w-bytes/get bs pos)) then None
+  else
+    let prev-ok =
+          if pos == 0 then True
+          else
+            let prev-idx = saturating-sub pos 1 in
+            if prev-idx < w-bytes/len bs then
+              let pb = w-bytes/get bs prev-idx in
+              not (is-word-byte pb || pb == 46 || pb == 45)
+            else True in
+    if not prev-ok then None
+    else
+      let id-end = scan-word-end bs (pos + 1) end in
+      if starts-ascii-at bs id-end end "!{" then
+        Some (slice-to-str bs pos id-end, id-end + 2)
+      else None
+advance-one-scalar: Bytes -> Nat -> Nat -> Nat -> Nat -> (Nat, Nat, Nat)
+advance-one-scalar bs pos limit ln cl =
+  if pos >= limit || pos >= w-bytes/len bs then (pos, ln, cl)
+  else
+    let b = w-bytes/get bs pos in
+    if b == 10 then (pos + 1, ln + 1, 1)
+    else case decode-utf8-at bs pos limit of
+      Some (_, next) -> (next, ln, cl + 1)
+      None -> (pos + 1, ln, cl + 1)

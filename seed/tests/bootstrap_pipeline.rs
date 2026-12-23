@@ -17,35 +17,34 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-const AST: &str = include_str!("../../compiler/Cinch.Ast.cinch");
-const REPORT: &str = include_str!("../../compiler/Cinch.Report.cinch");
-const PARSE: &str = include_str!("../../compiler/Cinch.Parse.cinch");
-const RESOLVE: &str = include_str!("../../compiler/Cinch.Resolve.cinch");
-const CHECK: &str = include_str!("../../compiler/Cinch.Check.cinch");
-const IR: &str = include_str!("../../compiler/Cinch.Ir.cinch");
-const DRIVER: &str = include_str!("../../compiler/Cinch.Driver.cinch");
-const PIPELINE: &str = include_str!("../../compiler/Cinch.Pipeline.cinch");
+const AST: &str = include_str!("../../compiler/cinch/ast.cinch");
+const REPORT: &str = include_str!("../../compiler/cinch/report.cinch");
+const PARSE: &str = include_str!("../../compiler/cinch/parse.cinch");
+const RESOLVE: &str = include_str!("../../compiler/cinch/resolve.cinch");
+const CHECK: &str = include_str!("../../compiler/cinch/check.cinch");
+const IR: &str = include_str!("../../compiler/cinch/ir.cinch");
+const DRIVER: &str = include_str!("../../compiler/cinch/driver.cinch");
+const PIPELINE: &str = include_str!("../../compiler/cinch/pipeline.cinch");
 const RUN: &str = include_str!("../../compiler/programs/Run.Pipeline.cinch");
 const FIB: &str = include_str!("../../examples/compiler/fib.cinch");
 
 /// The ladder as one project's sources.
 fn ladder() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("Cinch.Ast.cinch", AST),
-        ("Cinch.Builtin.cinch", include_str!("../../compiler/Cinch.Builtin.cinch")),
-        ("Cinch.Report.cinch", REPORT),
-        ("Cinch.Parse.cinch", PARSE),
-        ("Cinch.Expand.cinch", include_str!("../../compiler/Cinch.Expand.cinch")),
-        ("Cinch.SyntaxIsland.cinch", include_str!("../../compiler/Cinch.SyntaxIsland.cinch")),
-        ("Cinch.Resolve.cinch", RESOLVE),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
-        ("Cinch.Check.cinch", CHECK),
-        ("Cinch.Ir.cinch", IR),
-        ("Cinch.Driver.cinch", DRIVER),
-        ("Cinch.Pipeline.cinch", PIPELINE),
+        ("cinch/ast.cinch", AST),
+        ("cinch/builtin.cinch", include_str!("../../compiler/cinch/builtin.cinch")),
+        ("cinch/report.cinch", REPORT),
+        ("cinch/parse.cinch", PARSE),
+        ("cinch/expand.cinch", include_str!("../../compiler/cinch/expand.cinch")),
+        ("cinch/resolve.cinch", RESOLVE),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
+        ("cinch/check.cinch", CHECK),
+        ("cinch/ir.cinch", IR),
+        ("cinch/driver.cinch", DRIVER),
+        ("cinch/pipeline.cinch", PIPELINE),
         ("Main.cinch", RUN),
     ]
 }
@@ -134,7 +133,7 @@ fn the_ladder_compiles_the_fib_example_with_itself() {
 
     // Reuse the compiled pipeline: rebuilding the Cinch frontend for each
     // input adds substantial CPU work without testing another build path.
-    let source = "module A where\n  export answer, truth, (<+>)\n  answer :: Int\n  answer = 42\n  truth :: Bool\n  truth = True\n  infixr 6 <+>\n  (<+>) :: Int -> Int -> Int\n  (<+>) a b = a - b\nmodule Facade where\n  import A (answer, truth, (<+>) as (<*>))\n  export answer, truth, (<*>)\nmodule Main where\n  import Facade\n  main :: Int\n  main = if truth then answer + (10 <*> 3 <*> 2) - 51 else 1\n";
+    let source = common::cinch_corpus::source("bootstrap_pipeline", "the_ladder_compiles_the_fib_example_with_itself");
     std::fs::write(dir.join("modules.cinch"), source).expect("write scoped module source");
     let words: Vec<String> = ["modules.cinch", "modules.ll", "modules.bin", "modules-report.txt"]
         .iter().map(|s| dir.join(s).display().to_string()).collect();
@@ -157,15 +156,13 @@ fn erased_reflexivity(dir: &Path, exe: &Path) {
     let input = dir.join("refl.cinch");
     let ir = dir.join("refl.ll");
     let args = |mode: &str| vec![mode.into(), input.display().to_string(), ir.display().to_string()];
-    let source = |goal: &str, body: &str| format!(
-        "module Main where\n  consume :: {goal} -> Int\n  consume evidence = 0\n  main :: Int\n  main = {body}\n"
-    );
+    let source = |goal: &str, body: &str| common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_pipeline", "erased_reflexivity"), &[("_n_goal", &(goal).to_string()), ("_n_body", &(body).to_string())]);
     std::fs::write(&input, source("Eq (2 + 3) 5", "consume refl")).unwrap();
     let (code, stderr) = run_built(exe, dir, &args("--emit-ir"));
     assert_eq!(code, Some(0), "{stderr}\n{}", common::read_output(dir, "refl.ll.diagnostics"));
     assert!(!std::fs::read_to_string(&ir).unwrap().is_empty());
 
-    let compare = "module Main where\n  consume :: (5 == 5) -> Int\n  consume evidence = 0\n  forward :: (5 == 5) -> Int\n  forward evidence = consume evidence\n  main :: Int\n  main = 0\n";
+    let compare = common::cinch_corpus::source("bootstrap_pipeline", "erased_reflexivity_2");
     std::fs::write(&input, compare).unwrap();
     let (code, stderr) = run_built(exe, dir, &args("--check"));
     assert_eq!(code, Some(0), "{stderr}\n{}", common::read_output(dir, "refl.ll.diagnostics"));
@@ -181,7 +178,7 @@ fn erased_reflexivity(dir: &Path, exe: &Path) {
         assert!(diagnostic.contains(reason), "{diagnostic}");
     }
 
-    let named = "module Main where\n  proof arithmetic :: Eq (2 + 3) 5\n  proof arithmetic = (refl)\n  consume :: Eq (2 + 3) 5 -> Int\n  consume evidence = 42\n  main :: Int\n  main = if consume arithmetic == 42 then 0 else 1\n";
+    let named = common::cinch_corpus::source("bootstrap_pipeline", "erased_reflexivity_3");
     std::fs::write(&input, named).unwrap();
     let (code, stderr) = run_built(exe, dir, &args("--emit-ir"));
     assert_eq!(code, Some(0), "{stderr}\n{}", common::read_output(dir, "refl.ll.diagnostics"));
@@ -200,8 +197,8 @@ fn erased_reflexivity(dir: &Path, exe: &Path) {
     for (invalid, reason) in [
         (named.replacen("Eq (2 + 3) 5", "Eq (2 + 3) 6", 1), "obligation disproved"),
         (named.replace("proof arithmetic = (refl)", "proof arithmetic = arithmetic"), "must terminate"),
-        (named.replace("  proof arithmetic :: Eq (2 + 3) 5\n", ""), "no proof signature"),
-        (named.replace("proof arithmetic = (refl)", "proof arithmetic = refl\n  proof arithmetic = refl"), "exactly one argument-free proof equation"),
+        (named.replace("  proof arithmetic: Eq (2 + 3) 5\\n", ""), "no proof signature"),
+        (named.replace("proof arithmetic = (refl)", common::cinch_corpus::source("bootstrap_pipeline", "erased_reflexivity_4")), "exactly one argument-free proof equation"),
     ] {
         std::fs::write(&input, invalid).unwrap();
         assert_eq!(run_built(exe, dir, &args("--check")).0, Some(4));
@@ -220,7 +217,7 @@ fn staged_sources(dir: &Path, exe: &Path) {
         let diagnostic = std::fs::read_to_string(dir.join("staged.ll.diagnostics")).unwrap_or_default();
         (exit, format!("{diagnostic}{stderr}"))
     };
-    let generated = "module Main where\n  stage bump :: Nat -> Nat\n  stage bump n = n + 2\n  stage count :: Nat\n  stage count = bump 40\n  generate do\n    emit (quoteDecls where\n      result :: Nat\n      result = $(quoteNat count))\n  main :: Int\n  main = if result == 42 && result / 2 == 21 then 0 else 1\n";
+    let generated = common::cinch_corpus::source("bootstrap_pipeline", "staged_sources");
     let (exit, diagnostic) = run("--check", generated);
     assert_eq!(exit, Some(0), "stage-checked generation: {diagnostic}");
     let (exit, diagnostic) = run("--emit-ir", generated);
@@ -238,7 +235,7 @@ fn staged_sources(dir: &Path, exe: &Path) {
     assert_eq!(ran.status.code(), Some(0), "execute the checked generated declaration: {report}");
     assert!(report.contains("live=0 immortal=0 leaked=0"), "{report}");
 
-    let guarded = "module Main where\n  divide :: Nat -> Nat -> Nat\n  divide value divisor = if divisor == 0 then 0 else value / divisor\n  main :: Int\n  main = 0\n";
+    let guarded = common::cinch_corpus::source("bootstrap_pipeline", "staged_sources_2");
     let (exit, diagnostic) = run("--check", guarded);
     assert_eq!(exit, Some(0), "nonzero divisor from the actual branch: {diagnostic}");
     let unchecked = guarded.replace("if divisor == 0 then 0 else ", "");
@@ -246,22 +243,22 @@ fn staged_sources(dir: &Path, exe: &Path) {
     assert_eq!(exit, Some(4), "unguarded divisor: {diagnostic}");
     assert!(diagnostic.contains("division needs checked NonZero evidence"), "{diagnostic}");
 
-    let shadowed = generated.replacen("  stage bump ::", "  stage quoteNat :: Nat -> Nat\n  stage quoteNat n = n\n  stage bump ::", 1);
+    let shadowed = generated.replacen("  stage bump ::", "  stage quoteNat: Nat -> Nat\\n  stage quoteNat n = n\\n  stage bump:", 1);
     let (exit, diagnostic) = run("--check", &shadowed);
     assert_eq!(exit, Some(4), "a stage function returned a number in a code splice: {diagnostic}");
-    assert!(diagnostic.contains("type mismatch"), "{diagnostic}");
+    assert!(diagnostic.contains(common::cinch_corpus::source("bootstrap_pipeline", "staged_sources_3")), "{diagnostic}");
 
-    let leaked = "module Main where\n  stage count :: Int\n  stage count = 42\n  main :: Int\n  main = count\n";
+    let leaked = common::cinch_corpus::source("bootstrap_pipeline", "staged_sources_4");
     let (exit, diagnostic) = run("--check", leaked);
     assert_eq!(exit, Some(4), "stage-only binding escaped: {diagnostic}");
     assert!(diagnostic.contains("name is not in scope: count"), "{diagnostic}");
 
-    let runtime_capture = "module Main where\n  runtime-value :: Nat\n  runtime-value = 42\n  stage count :: Nat\n  stage count = runtime-value\n  main :: Int\n  main = 0\n";
+    let runtime_capture = common::cinch_corpus::source("bootstrap_pipeline", "staged_sources_5");
     let (exit, diagnostic) = run("--check", runtime_capture);
     assert_eq!(exit, Some(4), "runtime-only binding used by stage code: {diagnostic}");
     assert!(diagnostic.contains("name is not in scope: runtime-value"), "{diagnostic}");
 
-    let unavailable = "module Main where\n  foreign import ccall \"cinch.runtime.arrayReplicate\" copies :: forall a. Nat -> a -> Array a\n  foreign import ccall \"cinch.runtime.arrayLen\" size :: forall a. Array a -> Nat\n  stage count :: Nat\n  stage count = size (copies 2 (1 :: Int))\n  generate do\n    emit (quoteDecls where\n      result :: Nat\n      result = $(quoteNat count))\n  main :: Int\n  main = 0\n";
+    let unavailable = common::cinch_corpus::source("bootstrap_pipeline", "staged_sources_6");
     let (exit, diagnostic) = run("--check", unavailable);
     assert_eq!(exit, Some(4), "compile-time array use: {diagnostic}");
     assert!(diagnostic.contains("arrayReplicate") && diagnostic.contains("not available at compile time"), "{diagnostic}");
@@ -269,7 +266,7 @@ fn staged_sources(dir: &Path, exe: &Path) {
 
 fn interface_output(dir: &Path, exe: &Path) {
     let source = dir.join("interface-source.cinch");
-    std::fs::write(&source, "module A where\n  export Token, wrap\n  data Token where\n    Hidden :: Nat -> Token\n  wrap :: Nat -> Token\n  wrap n = Hidden n\nmodule Main where\n  import A\n  main :: Int\n  main = 0\n").unwrap();
+    std::fs::write(&source, common::cinch_corpus::source("bootstrap_pipeline", "interface_output")).unwrap();
     let prefix = dir.join("interfaces-only");
     let args = vec!["--emit-interfaces".into(), source.display().to_string(), prefix.display().to_string()];
     let (code, stderr) = run_built(exe, dir, &args);
@@ -289,7 +286,7 @@ fn interface_output(dir: &Path, exe: &Path) {
 
     // Refinement definitions are supported now: require the actual checked
     // template and private closure instead of the former blanket refusal.
-    std::fs::write(&source, "module Main where\n  export Positive, one\n  type Positive = refine (n :: Nat) with n > 0\n  one :: Positive\n  one = 1\n  main :: Int\n  main = 0\n").unwrap();
+    std::fs::write(&source, common::cinch_corpus::source("bootstrap_pipeline", "interface_output_2")).unwrap();
     let prefix = dir.join("refinement-interface");
     let args = vec!["--emit-interfaces".into(), source.display().to_string(), prefix.display().to_string()];
     let (code, stderr) = run_built(exe, dir, &args);
@@ -308,15 +305,15 @@ fn interface_output(dir: &Path, exe: &Path) {
 
     // Unmodeled external assumptions still require an explicit refusal and
     // must never leave a checked interface behind.
-    std::fs::write(&source, "module Main where\n  foreign import ccall \"external_identity\" external-identity :: Nat -> Nat\n  main :: Int\n  main = 0\n").unwrap();
+    std::fs::write(&source, common::cinch_corpus::source("bootstrap_pipeline", "interface_output_3")).unwrap();
     let args = vec!["--emit-interfaces".into(), source.display().to_string(), dir.join("unsupported-interface").display().to_string()];
     assert_eq!(run_built(exe, dir, &args).0, Some(4));
-    assert!(common::read_output(dir, "unsupported-interface.diagnostics").contains("foreign import needs a function type, closed explicit rows and accounted result effects"));
+    assert!(common::read_output(dir, "unsupported-interface.diagnostics").contains(common::cinch_corpus::source("bootstrap_pipeline", "interface_output_4")));
     assert!(!dir.join("unsupported-interface.cpk").exists(), "unsupported contract silently produced an interface");
     // Typed FFI is supported, with explicit effects and a representable ABI.
     // The pure unaccounted declaration above must still refuse and leave no
     // interface; a valid foreign declaration must retain its actual contract.
-    std::fs::write(&source, "module Main where\n  foreign import ccall \"external_identity\" external-identity :: I64 ->{Foreign Test} I64\n  main :: Int\n  main = 0\n").unwrap();
+    std::fs::write(&source, common::cinch_corpus::source("bootstrap_pipeline", "interface_output_5")).unwrap();
     let checked = dir.join("checked-foreign-interface");
     let args = vec!["--emit-interfaces".into(), source.display().to_string(), checked.display().to_string()];
     let (code, stderr) = run_built(exe, dir, &args);
@@ -333,7 +330,7 @@ fn interface_output(dir: &Path, exe: &Path) {
     assert_eq!(iface.assumptions.foreign, vec!["external_identity"]);
     assert_eq!(common::read_output(dir, "checked-foreign-interface.diagnostics"), "");
     assert!(!checked.exists(), "interface-only FFI output emitted IR");
-    std::fs::write(&source, "module Main where\n  foreign import ccall \"external_identity\" external-identity :: Nat -> Nat\n  main :: Int\n  main = 0\n").unwrap();
+    std::fs::write(&source, common::cinch_corpus::source("bootstrap_pipeline", "interface_output_6")).unwrap();
 
     let args = vec!["--emit-ir-with-interfaces".into(), source.display().to_string(), dir.join("missing-object").display().to_string()];
     assert_eq!(run_built(exe, dir, &args).0, Some(1), "combined IR/interface output requires the checked object configuration");
@@ -341,13 +338,13 @@ fn interface_output(dir: &Path, exe: &Path) {
 
 fn frontend_modes(dir: &Path, exe: &Path) {
     let source = dir.join("mode-source.cinch");
-    let valid = "module Main where\n  identity :: forall a. a -> a\n  identity x = x\n  main :: Int\n  main = 0\n";
+    let valid = common::cinch_corpus::source("bootstrap_pipeline", "frontend_modes");
     std::fs::write(&source, valid).unwrap();
     let args = vec!["--check".into(), source.display().to_string(), dir.join("checked").display().to_string()];
     assert_eq!(run_built(exe, dir, &args).0, Some(0), "check accepts typed code before lowering");
     assert_eq!(common::read_output(dir, "checked.diagnostics"), "");
     assert!(!dir.join("checked").exists(), "check emitted an IR module");
-    std::fs::write(&source, "module Main where\n  main :: Int\n  main = missing\n").unwrap();
+    std::fs::write(&source, common::cinch_corpus::source("bootstrap_pipeline", "frontend_modes_2")).unwrap();
     assert_eq!(run_built(exe, dir, &args).0, Some(4));
     assert!(common::read_output(dir, "checked.diagnostics").contains("missing"));
     std::fs::write(&source, valid).unwrap();
@@ -359,7 +356,7 @@ fn frontend_modes(dir: &Path, exe: &Path) {
     for bad in [vec!["--check", "--compile-only", "source", "output"], vec!["--check", "source", "output", "extra"], vec!["--interfaces", "a", "--interfaces", "b", "source", "ir", "exe", "report"]] {
         assert_eq!(run_built(exe, dir, &bad.into_iter().map(String::from).collect::<Vec<_>>()).0, Some(1), "invalid mode arguments");
     }
-    std::fs::write(&source, "module Main where\n  main :: Int\n  main = 37\n").unwrap();
+    std::fs::write(&source, common::cinch_corpus::source("bootstrap_pipeline", "frontend_modes_3")).unwrap();
     assert_eq!(run_built(exe, dir, &build_args).0, Some(0));
     assert_eq!(common::read_output(dir, "only.report"), "clang-exit: 0\n");
     assert_eq!(std::process::Command::new(dir.join("only.bin")).status().unwrap().code(), Some(37), "compile-only produced a wrong artifact");
@@ -417,9 +414,9 @@ chmod +x "$output"
 fn checked_interfaces(dir: &Path, exe: &Path) {
     use cinch::interface::Iface;
     let source = common::project("pipeline_contracts", &[
-        ("Lib.cinch", "module Lib where\n  export answer, increment, (<+>)\n  answer :: Int\n  answer = 42\n  increment :: Int -> Int\n  increment x = x + 1\n  private-value :: Int\n  private-value = 9\n  infixr 6 <+>\n  (<+>) :: Int -> Int -> Int\n  (<+>) x y = x - y\n"),
-        ("Facade.cinch", "module Facade where\n  import Lib (answer as result, increment, (<+>) as (<*>))\n  export result, increment, (<*>)\n"),
-        ("Main.cinch", "module Main where\n  import Facade\n  main :: Int\n  main = result\n"),
+        ("Lib.cinch", common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces")),
+        ("Facade.cinch", "import Lib (answer as result, increment, (<+>) as (<*>))\nexport result, increment, (<*>)\n"),
+        ("Main.cinch", common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_2")),
     ]);
     common::check_library_fixture_native(&source, "Main.cinch").expect("produce real checked contracts");
     let mut rows = Vec::new();
@@ -437,17 +434,17 @@ fn checked_interfaces(dir: &Path, exe: &Path) {
     let manifest = dir.join("interfaces.json");
     std::fs::write(&manifest, format!("{{\"schema\":1,\"interfaces\":[{}]}}", rows.join(","))).unwrap();
     for (name, input, expected, message) in [
-        ("unused-contracts", "module Main where\n  main :: Int\n  main = 0\n", 0, ""),
-        ("imported-value", "module Main where\n  import Facade (result)\n  main :: Int\n  main = result\n", 5, "shared uniform-word ABI"),
-        ("imported-call", "module Main where\n  import Facade (increment)\n  main :: Int\n  main = increment 1\n", 5, "shared uniform-word ABI"),
-        ("imported-type", "module Main where\n  import Facade (increment)\n  main :: Bool\n  main = increment 1\n", 4, "type mismatch"),
-        ("imported-private", "module Main where\n  import Lib (private-value)\n  main :: Int\n  main = private-value\n", 4, "private-value"),
-        ("imported-owner", "module Main where\n  import Facade\n  infixr 6 <*>\n  main :: Int\n  main = 0\n", 3, "only the module declaring operator"),
-        ("imported-operator", "module Main where\n  import Facade\n  main :: Int\n  main = 10 <*> 3 <*> 2\n", 5, "shared uniform-word ABI"),
-        ("instance-contract", "module Main where\n  import Text.Codec (JsonCodec)\n  data Wrapped where\n    Wrapped :: Json -> Wrapped\n  implicit instance JsonCodec_Wrapped :: JsonCodec Wrapped where\n    encode-json (Wrapped j) = j\n    decode-json j = Ok (Wrapped j)\n  main :: Int\n  main = 0\n", 5, "an instance declaration is not in the fragment"),
-        ("instance-dictionary-selection", "module Main where\n  import Text.Codec (JsonCodec)\n  data Wrapped where\n    Wrapped :: Json -> Wrapped\n  implicit instance JsonCodec_Wrapped :: JsonCodec Wrapped where\n    encode-json (Wrapped j) = j\n    decode-json j = Ok (Wrapped j)\n  main :: Int\n  main = with (codec = JsonCodec_Wrapped) in 0\n", 5, "an instance declaration is not in the fragment"),
-        ("instance-dictionary-not-int", "module Main where\n  import Text.Codec (JsonCodec)\n  data Wrapped where\n    Wrapped :: Json -> Wrapped\n  implicit instance JsonCodec_Wrapped :: JsonCodec Wrapped where\n    encode-json (Wrapped j) = j\n    decode-json j = Ok (Wrapped j)\n  main :: Int\n  main = JsonCodec_Wrapped\n", 4, "type mismatch: expected Int"),
-        ("instance-method-hidden", "module Main where\n  import Text.Codec (JsonCodec)\n  data Wrapped where\n    Wrapped :: Json -> Wrapped\n  implicit instance JsonCodec_Wrapped :: JsonCodec Wrapped where\n    encode-json (Wrapped j) = j\n    decode-json j = Ok (Wrapped j)\n  main :: Int\n  main = encode-json (Wrapped JNull)\n", 4, "name is not in scope: encode-json"),
+        ("unused-contracts", common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_3"), 0, ""),
+        ("imported-value", common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_4"), 5, "shared uniform-word ABI"),
+        ("imported-call", common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_5"), 5, "shared uniform-word ABI"),
+        ("imported-type", common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_6"), 4, common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_7")),
+        ("imported-private", common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_8"), 4, "private-value"),
+        ("imported-owner", common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_9"), 3, "only the module declaring operator"),
+        ("imported-operator", common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_10"), 5, "shared uniform-word ABI"),
+        ("instance-contract", common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_11"), 5, "an instance declaration is not in the fragment"),
+        ("instance-dictionary-selection", common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_12"), 5, "an instance declaration is not in the fragment"),
+        ("instance-dictionary-not-int", common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_13"), 4, common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_14")),
+        ("instance-method-hidden", common::cinch_corpus::source("bootstrap_pipeline", "checked_interfaces_15"), 4, "name is not in scope: encode-json"),
     ] {
         std::fs::write(dir.join(format!("{name}.cinch")), input).unwrap();
         let mut args = vec!["--interfaces".into(), manifest.display().to_string()];
@@ -480,9 +477,9 @@ fn checked_interfaces(dir: &Path, exe: &Path) {
 
 fn checked_source_library_replacement(dir: &Path, exe: &Path, manifest: &Path, library: &Path) {
     use cinch::interface::Iface;
-    let original = include_str!("../prelude/Data/Core.cinch");
-    let main = "module Main where\n  import Data.Core\n  main :: Int\n  main = case Some (42 :: Int) of Some value -> value; None -> 1\n";
-    let edited = original.replace("  data List a where", "  -- Checked from source during replacement.\n  data List a where");
+    let original = include_str!("../../packages/stdlib/data/core.cinch");
+    let main = common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_4");
+    let edited = original.replace(common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_5"), common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_6"));
     let invoke = |mode: &str, input: &str, name: &str| {
         let path = dir.join(format!("{name}.cinch"));
         std::fs::write(&path, input).unwrap();
@@ -513,8 +510,8 @@ fn checked_source_library_replacement(dir: &Path, exe: &Path, manifest: &Path, l
     }
     // No retained module consumes Data.Set, so a changed public interface can
     // be emitted and compared without invalidating an unrelated consumer.
-    let implicit_core = "module Data.Set where\n  sentinel :: List Int -> Option Int\n  sentinel xs = case xs of Nil -> None; Cons x rest -> Some x\n";
-    let explicit_core = implicit_core.replace("module Data.Set where", "module Data.Set where\n  import Data.Core");
+    let implicit_core = common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_7");
+    let explicit_core = implicit_core.replace("", common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_8"));
     let (status, diagnostics) = invoke("--emit-interfaces", &explicit_core, "early-explicit-core");
     assert_eq!(status, Some(0), "{diagnostics}");
     let (status, diagnostics) = invoke("--emit-interfaces", implicit_core, "early-implicit-core");
@@ -532,10 +529,7 @@ fn checked_source_library_replacement(dir: &Path, exe: &Path, manifest: &Path, l
     assert_eq!(status, Some(4), "{diagnostics}");
     assert!(diagnostics.contains("unknown type constructor or unbound type variable: Data.Core.List"), "{diagnostics}");
 
-    let copy_array = r#"module CopyExample where
-  from-shared :: forall r. Ref r (Array Int) -> Array Int
-  from-shared value = copyOut value
-"#;
+    let copy_array = common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement");
     let (status, diagnostics) = invoke("--check", copy_array, "copy-immutable-array");
     assert_eq!(status, Some(0), "{diagnostics}");
     let affine_elements = copy_array.replace("Array Int", "Array (Thunk {} Int)");
@@ -543,38 +537,29 @@ fn checked_source_library_replacement(dir: &Path, exe: &Path, manifest: &Path, l
     assert_eq!(status, Some(4), "{diagnostics}");
     assert!(diagnostics.contains("copyOut requires structural Copy evidence"), "{diagnostics}");
 
-    let class_law = "module LawExample where\n  signature Restore a where\n    restore :: a -> a\n    law identity :: (x :: a) -> Eq (restore x) x\n";
+    let class_law = common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_9");
     let (status, diagnostics) = invoke("--emit-interfaces", class_law, "unchecked-class-law");
     assert_eq!(status, Some(0), "{diagnostics}");
     assert!(load_packed("unchecked-class-law", "LawExample").laws.is_empty());
     let different = class_law.replace("Eq (restore x) x", "Eq (restore x) True");
     let (status, diagnostics) = invoke("--emit-interfaces", &different, "wrong-law-carrier");
     assert_eq!(status, Some(4), "{diagnostics}");
-    assert!(diagnostics.contains("type mismatch"), "{diagnostics}");
+    assert!(diagnostics.contains(common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_10")), "{diagnostics}");
     assert!(!dir.join("wrong-law-carrier.cpk").exists());
     let unresolved = class_law.replace("restore x", "not-in-law-scope x");
     let (status, diagnostics) = invoke("--check", &unresolved, "unresolved-class-law");
     assert_eq!(status, Some(4), "{diagnostics}");
     assert!(diagnostics.contains("name is not in scope: not-in-law-scope"), "{diagnostics}");
 
-    let function_former = r#"module ArrowExample where
-  signature Mapping (f :: Type -> Type) where
-    project :: forall a b. (a -> b) -> f a -> f b
-  implicit instance Mapping_Function r :: Mapping ((->) r) where
-    project f g x = f (g x)
-  direct :: ((->) Int) Int
-  direct x = x
-  use-project :: Int -> Int
-  use-project = project (\n -> n + 1) direct
-"#;
+    let function_former = common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_2");
     let (status, diagnostics) = invoke("--check", function_former, "structural-function-instance");
     assert_eq!(status, Some(0), "{diagnostics}");
     let too_many = function_former.replace("((->) Int) Int", "(->) Int Int Int");
     let (status, diagnostics) = invoke("--check", &too_many, "overapplied-function-constructor");
     assert_eq!(status, Some(4), "{diagnostics}");
-    assert!(diagnostics.contains("type constructor is applied to too many arguments"), "{diagnostics}");
+    assert!(diagnostics.contains(common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_11")), "{diagnostics}");
 
-    let boolean_law = "module LawExample where\n  signature Restore a where\n    restore :: a -> a\n    law involution :: (x :: a) -> Eq (restore (restore x)) x\n  implicit instance Restore_Bool :: Restore Bool where\n    restore x = if x then False else True\n";
+    let boolean_law = common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_12");
     let (status, diagnostics) = invoke("--emit-interfaces", boolean_law, "sampled-boolean-law");
     assert_eq!(status, Some(0), "{diagnostics}");
     let sampled = load_packed("sampled-boolean-law", "LawExample");
@@ -586,22 +571,7 @@ fn checked_source_library_replacement(dir: &Path, exe: &Path, manifest: &Path, l
     assert_eq!(status, Some(4), "{diagnostics}");
     assert!(diagnostics.contains("instance `Restore_Bool` breaks class law `LawExample.Restore.involution` on a Boolean sample"), "{diagnostics}");
     assert!(!dir.join("refused-boolean-law.cpk").exists());
-    let finite_law = r#"module EnumLaw where
-  data Comparison where
-    Less :: Comparison
-    Same :: Comparison
-    Greater :: Comparison
-  signature Combine a where
-    combine :: a -> a -> a
-    law associate :: (x :: a) -> (y :: a) -> (z :: a) -> Eq (combine (combine x y) z) (combine x (combine y z))
-  signature UnitOf a where
-    unit-of :: a
-    law left-unit :: (x :: a) -> Eq (combine unit-of x) x
-  implicit instance CombineComparison :: Combine Comparison where
-    combine x y = case x of Less -> Less; Same -> y; Greater -> Greater
-  implicit instance UnitComparison :: UnitOf Comparison where
-    unit-of = Same
-"#;
+    let finite_law = common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_3");
     let (status, diagnostics) = invoke("--emit-interfaces", finite_law, "sampled-finite-law");
     assert_eq!(status, Some(0), "{diagnostics}");
     let sampled = load_packed("sampled-finite-law", "EnumLaw");
@@ -622,12 +592,12 @@ fn checked_source_library_replacement(dir: &Path, exe: &Path, manifest: &Path, l
     assert_eq!(unsampled.laws[0].status, "not checked (no samples for the law binder `x :: (Int -> Int)`)");
 
     let incompatible = edited.replace("Option, None, Some", "Option, None, Some, Missing")
-        .replace("    None :: Option a", "    None :: Option a\n    Missing :: Option a");
+        .replace("    None :: Option a", "    None: Option a\\n    Missing: Option a");
     let (status, diagnostics) = invoke("--emit-interfaces", &format!("{incompatible}\n{main}"), "stale-core-source");
     assert_eq!(status, Some(4), "{diagnostics}");
     assert!(diagnostics.contains("stale interface dependency: Data.Core"), "{diagnostics}");
     assert!(!dir.join("stale-core-source.cpk").exists());
-    let (status, diagnostics) = invoke("--check", "module Lib where\n  answer :: Int\n  answer = 42\n", "ordinary-collision");
+    let (status, diagnostics) = invoke("--check", common::cinch_corpus::source("bootstrap_pipeline", "checked_source_library_replacement_13"), "ordinary-collision");
     assert_eq!(status, Some(4), "{diagnostics}");
     assert!(diagnostics.contains("source module conflicts with a loaded interface"), "{diagnostics}");
 }
@@ -651,7 +621,7 @@ fn refused_source(dir: &Path, exe: &Path) {
     // or the emitter must refuse it by name rather than emit nonsense.
     std::fs::write(
         dir.join("broken.cinch"),
-        "module Main where\n  main :: Int\n  main = missing-name\n",
+        common::cinch_corpus::source("bootstrap_pipeline", "refused_source"),
     )
     .expect("write the refused source");
     let words: Vec<String> = [
@@ -687,30 +657,30 @@ fn refused_source(dir: &Path, exe: &Path) {
     );
 
     let cases = [
-        ("fixity-owner", "module A where\n  infixr 6 <+>\n  (<+>) :: Int -> Int -> Int\n  (<+>) a b = a - b\nmodule Main where\n  import A\n  infixr 6 <+>\n  main :: Int\n  main = 0\n", 3, "only the module declaring operator"),
-        ("function-value", "module Main where\n  identity :: Int -> Int\n  identity x = x\n  main :: Int\n  main = let f = identity in f 3\n", 5, "closure lowering"),
-        ("builtin-capability", "module Main where\n  main :: Unit ->{IO r} Int\n  main unit = with (io = Runtime.newIO ()) in let writer = ioWrite in 0\n", 5, "shared uniform-word ABI"),
-        ("capability-scope", "module Main where\n  main :: Int\n  main = with (io = io) in 0\n", 4, "name is not in scope: io"),
-        ("foreign-contract", "module Main where\n  foreign import ccall \"external_identity\" ffi-id :: Int -> Int\n  main :: Int\n  main = ffi-id 1\n", 4, "foreign import needs a function type, closed explicit rows and accounted result effects"),
-        ("intrinsic-lowering", "module Main where\n  foreign import ccall \"cinch.runtime.textSha256\" digest :: Bytes -> Bytes\n  main :: Int\n  main = 0\n", 5, "foreign import"),
-        ("intrinsic-module-alias", "module Hash where\n  export hash\n  foreign import ccall \"cinch.runtime.textSha256\" hash :: Bytes -> Bytes\nmodule Main where\n  import Hash (hash as digest)\n  probe :: Bytes -> Bytes\n  probe input = digest input\n  main :: Int\n  main = 0\n", 5, "foreign import"),
-        ("effect-declaration-lowering", "module Main where\n  effect Event where\n    poke :: Int ->{Event} Int\n  main :: Int\n  main = 0\n", 5, "is not in the fragment"),
-        ("effect-call-lowering", "module Main where\n  effect Event where\n    poke :: Int ->{Event} Int\n  invoke :: Int ->{Event} Int\n  invoke x = poke x\n  main :: Int\n  main = 0\n", 5, "is not in the fragment"),
-        ("handler-lowering", "module Main where\n  effect Event where\n    poke :: Int ->{Event} Int\n  main :: Int\n  main = handle poke 1 with (handler Event where\n    return x -> x\n    poke n resume k -> k n)\n", 5, "the emitter cannot lower this handle"),
-        ("handler-effect-erasure", "module Main where\n  effect Event where\n    poke :: Int ->{Event} Int\n  effect Other where\n    outside :: Unit ->{Other} Int\n  main :: Int\n  main = handle poke 1 with (handler Event where\n    return x -> x\n    poke n resume k -> outside ())\n", 4, "performed effects exceed the declared row"),
-        ("decision-contract", "module Main where\n  main :: Int\n  main = case decide (1 > 0) of\n    Yes evidence -> 0\n    No contrary -> 1\n", 5, "the emitter cannot lower this case"),
-        ("polymorphic-lowering", "module Main where\n  identity :: forall a. a -> a\n  identity x = x\n  main :: Int\n  main = if identity True then identity 0 else 1\n", 5, "a forall the fragment does not lower"),
-        ("polymorphic-body", "module Main where\n  wrong :: forall a. a -> a\n  wrong x = 1\n  main :: Int\n  main = 0\n", 4, "type mismatch"),
-        ("named-pi-lowering", "module Main where\n  keep :: (n :: Int) -> Int\n  keep actual = actual\n  main :: Int\n  main = keep 0\n", 5, "a type without a fragment representation"),
-        ("guarded-nat-lowering", "module Main where\n  pred :: Nat -> Nat\n  pred n = if n > 0 then n - 1 else 0\n  main :: Int\n  main = 0\n", 5, "a type without a fragment representation"),
-        ("refinement-result-lowering", "module Main where\n  one :: refined (r > 0) Nat\n  one = 1\n  main :: Int\n  main = 0\n", 5, "a refined result the fragment does not lower"),
-        ("refinement-ignored-invalid", "module Main where\n  main :: Int\n  main = let ignored = (0 :: refined (r > 0) Int) in 0\n", 4, "refinement predicate is not established"),
-        ("conditional-call-lowering", "module Main where\n  pred :: using (n > 0) => (n :: Nat) -> Nat\n  pred actual = actual - 1\n  answer :: Nat\n  answer = pred 1\n  main :: Int\n  main = 0\n", 5, "a using constraint the fragment does not lower"),
-        ("conditional-call-ignored", "module Main where\n  pred :: using (n > 0) => (n :: Nat) -> Nat\n  pred actual = actual - 1\n  main :: Int\n  main = let ignored = pred 0 in 0\n", 4, "function precondition is not established"),
-        ("indexed-pi-lowering", "module Main where\n  data At (n :: Nat) where\n    Mark :: At n\n  make :: (n :: Nat) -> At n\n  make actual = Mark\n  main :: Int\n  main = 0\n", 5, "typed constructor lowering"),
-        ("missing-record-field", "module Main where\n  record Person where\n    age :: Int\n  salary :: Person -> Int\n  salary p = p.salary\n  main :: Int\n  main = 0\n", 4, "unknown record field salary"),
-        ("fixed-index-mismatch", "module Main where\n  data At (n :: Nat) where\n    One :: At 1\n  wrong :: At 2\n  wrong = One\n  main :: Int\n  main = 0\n", 4, "type mismatch: expected 2, found 1 (index mismatch)"),
-        ("constructor-lowering", "module Main where\n  data Box a where\n    Box :: a -> Box a\n  unwrap :: forall a. Box a -> a\n  unwrap (Box x) = x\n  main :: Int\n  main = unwrap (Box 0)\n", 5, "typed constructor lowering"),
+        ("fixity-owner", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_2"), 3, "only the module declaring operator"),
+        ("function-value", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_3"), 5, "closure lowering"),
+        ("builtin-capability", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_4"), 5, "shared uniform-word ABI"),
+        ("capability-scope", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_5"), 4, "name is not in scope: io"),
+        ("foreign-contract", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_6"), 4, common::cinch_corpus::source("bootstrap_pipeline", "refused_source_7")),
+        ("intrinsic-lowering", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_8"), 5, common::cinch_corpus::source("bootstrap_pipeline", "refused_source_9")),
+        ("intrinsic-module-alias", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_10"), 5, common::cinch_corpus::source("bootstrap_pipeline", "refused_source_11")),
+        ("effect-declaration-lowering", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_12"), 5, "is not in the fragment"),
+        ("effect-call-lowering", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_13"), 5, "is not in the fragment"),
+        ("handler-lowering", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_14"), 5, "the emitter cannot lower this handle"),
+        ("handler-effect-erasure", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_15"), 4, "performed effects exceed the declared row"),
+        ("decision-contract", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_16"), 5, "the emitter cannot lower this case"),
+        ("polymorphic-lowering", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_17"), 5, "a forall the fragment does not lower"),
+        ("polymorphic-body", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_18"), 4, common::cinch_corpus::source("bootstrap_pipeline", "refused_source_19")),
+        ("named-pi-lowering", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_20"), 5, "a type without a fragment representation"),
+        ("guarded-nat-lowering", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_21"), 5, "a type without a fragment representation"),
+        ("refinement-result-lowering", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_22"), 5, "a refined result the fragment does not lower"),
+        ("refinement-ignored-invalid", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_23"), 4, "refinement predicate is not established"),
+        ("conditional-call-lowering", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_24"), 5, "a using constraint the fragment does not lower"),
+        ("conditional-call-ignored", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_25"), 4, "function precondition is not established"),
+        ("indexed-pi-lowering", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_26"), 5, "typed constructor lowering"),
+        ("missing-record-field", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_27"), 4, "unknown record field salary"),
+        ("fixed-index-mismatch", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_28"), 4, common::cinch_corpus::source("bootstrap_pipeline", "refused_source_29")),
+        ("constructor-lowering", common::cinch_corpus::source("bootstrap_pipeline", "refused_source_30"), 5, "typed constructor lowering"),
     ];
     for (name, source, expected, message) in cases {
         std::fs::write(dir.join(format!("{name}.cinch")), source).unwrap();
@@ -728,17 +698,31 @@ fn refused_source(dir: &Path, exe: &Path) {
 #[test]
 fn diagnostic_origins_retain_actual_bundle_labels_and_local_lines() {
     let dir = common::project("diagnostic_origins", &[
-        ("Cinch.Ast.cinch", include_str!("../../compiler/Cinch.Ast.cinch")),
-        ("Cinch.Report.cinch", include_str!("../../compiler/Cinch.Report.cinch")),
+        ("cinch/ast.cinch", include_str!("../../compiler/cinch/ast.cinch")),
+        ("cinch/report.cinch", include_str!("../../compiler/cinch/report.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.DiagnosticOrigins.cinch")),
     ]);
     let exe = common::build(&dir, "Main.cinch", "diagnostic-origins").expect("build actual Cinch diagnostic renderer");
-    let mut bundle = String::from("-- source: Earlier.cinch\nmodule Earlier where\n");
+    let mut bundle = String::from("-- source: Earlier.cinch\n");
     bundle.push_str(&format!("-- {}\n", "é".repeat(50)).repeat(20_000));
     bundle.push_str("-- source: Étape.cinch\nmodule Étape where\n  broken = x");
     std::fs::write(dir.join("large-bundle"), bundle).unwrap();
     std::fs::write(dir.join("invalid-utf8"), b"-- source: NoLabel.cinch\nmodule Main where\n\xff").unwrap();
     let output = std::process::Command::new(exe).current_dir(&dir).output().unwrap();
     assert_eq!(output.status.code(), Some(0), "diagnostic origin bitmask; project {}\n{}", dir.display(), String::from_utf8_lossy(&output.stderr));
+    common::cleanup(&dir);
+}
+
+#[test]
+fn meta_rows_preserve_order_and_distinguish_bucket_collisions() {
+    let dir = common::project("meta_rows", &[
+        ("cinch/ast.cinch", AST),
+        ("cinch/report.cinch", REPORT),
+        ("cinch/meta/types.cinch", include_str!("../../compiler/cinch/meta/types.cinch")),
+        ("Main.cinch", include_str!("../../compiler/programs/Run.MetaRows.cinch")),
+    ]);
+    let exe = common::build(&dir, "Main.cinch", "meta-rows").expect("build meta table probe");
+    let output = std::process::Command::new(exe).current_dir(&dir).output().unwrap();
+    assert_eq!(output.status.code(), Some(0), "meta rows at {}\n{}", dir.display(), String::from_utf8_lossy(&output.stderr));
     common::cleanup(&dir);
 }

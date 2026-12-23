@@ -7,12 +7,12 @@ mod common;
 use std::process::Command;
 
 const SOURCES: &[(&str, &str)] = &[
-    ("Data.Array.cinch", include_str!("../prelude/Data/Array.cinch")),
-    ("Data.Array.Packed.cinch", include_str!("../prelude/Data/Array/Packed.cinch")),
-    ("Data.Tensor.cinch", include_str!("../prelude/Data/Tensor.cinch")),
-    ("Data.Columnar.cinch", include_str!("../prelude/Data/Columnar.cinch")),
-    ("Data.Array.Compute.cinch", include_str!("../prelude/Data/Array/Compute.cinch")),
-    ("Data.Device.cinch", include_str!("../prelude/Data/Device.cinch")),
+    ("data/array.cinch", include_str!("../../packages/stdlib/data/array.cinch")),
+    ("data/array/packed.cinch", include_str!("../../packages/stdlib/data/array/packed.cinch")),
+    ("data/tensor.cinch", include_str!("../../packages/stdlib/data/tensor.cinch")),
+    ("data/columnar.cinch", include_str!("../../packages/stdlib/data/columnar.cinch")),
+    ("data/array/compute.cinch", include_str!("../../packages/stdlib/data/array/compute.cinch")),
+    ("data/device.cinch", include_str!("../../packages/stdlib/data/device.cinch")),
 ];
 
 fn run_cinch(tag: &str, extra_modules: &[(&str, &str)], main_src: &str) {
@@ -42,65 +42,13 @@ fn shape_indexed_views_zero_copy_transpose_fin_and_sigma_filter() {
     run_cinch(
         "dpa_views",
         &[],
-        r#"module Main where
-  import Data.Array
-  import Data.Array.Packed
-  import Data.Tensor
-  import Data.Array.Compute
-  import Data.Machine
-
-  main :: Int
-  main =
-    let xs = array-from-f32s [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]
-        dims = array-from-list [2, 3]
-    in case tensor-reshape dims xs of
-      None -> 1
-      Some t -> case view2-from-tensor 2 3 t of
-        None -> 2
-        Some v2 ->
-          let tr = view2-transpose v2
-              contig-before = view2-is-contiguous v2
-              contig-after = view2-is-contiguous tr
-              bad-reshape = is-none (view2-reshape-shared tr 3 2)
-              good-reshape = is-some (view2-reshape-shared v2 3 2)
-          in if not contig-before || contig-after || not bad-reshape || not good-reshape
-             then 3
-             else case row-reduce-view2-f32 tr FloatExactTree of
-               None -> 4
-               Some row-sums ->
-                 -- Transposed [[1,4],[2,5],[3,6]] -> row sums [5.0, 7.0, 9.0]
-                 case decide (1 < 3) of
-                   No _ -> 5
-                   Yes bnd -> case view1-get-fin row-sums (Fin 1 bnd) of
-                     None -> 6
-                     Some v ->
-                       if saturating-f32-to-i64 v /= 7 then 7
-                       else
-                         let iv = array-from-i32s [-3, 10, 2, 25, 1]
-                         in case view1-of 5 iv of
-                           None -> 8
-                           Some v1 -> case filter-view1-i32-gt v1 3 of
-                             None -> 9
-                             Some (k, bv) ->
-                               if k == 2 && view1-len (bounded-view1 bv) == 2 then 0 else 10
-"#,
+        common::cinch_corpus::source("data_parallel_arrays", "shape_indexed_views_zero_copy_transpose_fin_and_sigma_filter"),
     );
 }
 
 #[test]
 fn shape_mismatch_in_dot_product_is_rejected_at_compile_time() {
-    let main_src = r#"module Main where
-  import Data.Array
-  import Data.Array.Packed
-  import Data.Array.Compute
-  import Data.Machine
-
-  bad :: View1 3 F32 -> View1 4 F32 -> F32
-  bad a b = dot-view1-f32 a b FloatExactTree
-
-  main :: Int
-  main = 0
-"#;
+    let main_src = common::cinch_corpus::source("data_parallel_arrays", "shape_mismatch_in_dot_product_is_rejected_at_compile_time");
     let mut sources = SOURCES.to_vec();
     sources.push(("Main.cinch", main_src));
     let dir = common::project("dpa_shape_mismatch", &sources);
@@ -114,34 +62,8 @@ fn shape_mismatch_in_dot_product_is_rejected_at_compile_time() {
 
 #[test]
 fn producer_consumer_fusion_through_imported_helper_eliminates_allocation() {
-    let helper_src = r#"module VecOps where
-  import Data.Core
-  import Data.Array
-  import Data.Array.Compute
-  export mul-vecs
-
-  mul-vecs :: Array F32 -> Array F32 -> Option (Array F32)
-  mul-vecs a b = array-zip-binop-f32 a b 2
-"#;
-    let main_src = r#"module Main where
-  import Data.Array
-  import Data.Array.Packed
-  import Data.Array.Compute
-  import Data.Machine
-  import VecOps
-
-  dot-via-helper :: Array F32 -> Array F32 -> F32
-  dot-via-helper xs ys = case mul-vecs xs ys of
-    None -> 0.0
-    Some prod -> array-reduce-f32 prod 10
-
-  main :: Int
-  main =
-    let xs = array-from-f32s [2.0, 3.0, 4.0]
-        ys = array-from-f32s [5.0, 6.0, 7.0]
-        ans = dot-via-helper xs ys
-    in if saturating-f32-to-i64 ans == 56 then 0 else 1
-"#;
+    let helper_src = common::cinch_corpus::source("data_parallel_arrays", "producer_consumer_fusion_through_imported_helper_eliminates_allocation");
+    let main_src = common::cinch_corpus::source("data_parallel_arrays", "producer_consumer_fusion_through_imported_helper_eliminates_allocation_2");
     let mut sources = SOURCES.to_vec();
     sources.push(("VecOps.cinch", helper_src));
     sources.push(("Main.cinch", main_src));
@@ -194,77 +116,14 @@ fn radix_sort_spmv_scan_scatter_and_reference_agreement() {
     run_cinch(
         "dpa_algorithms",
         &[],
-        r#"module Main where
-  import Data.Array
-  import Data.Array.Packed
-  import Data.Array.Compute
-  import Data.Machine
-
-  main :: Int
-  main =
-    -- 1. Radix sort built from map + histogram + exclusive scan + scatter-unique
-    let unsorted = array-from-u32s [300, 5, 1024, 5, 0, 65537]
-        sorted = radix-sort-u32 unsorted
-        s0 = case array-get sorted 0 of Some x -> u32-to-i64 x; None -> -1
-        s1 = case array-get sorted 1 of Some x -> u32-to-i64 x; None -> -1
-        s2 = case array-get sorted 2 of Some x -> u32-to-i64 x; None -> -1
-        s5 = case array-get sorted 5 of Some x -> u32-to-i64 x; None -> -1
-    in if s0 /= 0 || s1 /= 5 || s2 /= 5 || s5 /= 65537 then 1
-    else
-      -- 2. Direct packed tabulate (no List!) + exact-tree vs reference agreement
-      let xs = array-tabulate-f32 256 (\i -> if i <= 1000000 then i64-to-f32 (nat-to-i64 i) else 0.0)
-          ys = array-tabulate-f32 256 (\i -> 1.0)
-          _ = array-set-exec-mode 1
-          ref-dot = array-dot-f32 xs ys 10
-          _ = array-set-exec-mode 0
-          cpu-dot = array-dot-f32 xs ys 10
-      in if saturating-f32-to-i64 ref-dot /= saturating-f32-to-i64 cpu-dot || saturating-f32-to-i64 cpu-dot /= 32640 then 2
-      else
-        -- 3. CSR SpMV with empty rows (composed gather + zip-mul + segmented-reduce, fused!)
-        let vals = array-from-f32s [2.0, 3.0, 4.0, 5.0]
-            cols = array-from-i32s [0, 2, 1, 2]
-            rptr = array-from-u32s [0, 2, 2, 4, 4]
-            xv = array-from-f32s [10.0, 20.0, 30.0]
-            yv = spmv-csr-composed-f32 vals cols rptr xv FloatExactTree
-            y0 = case array-get yv 0 of Some v -> saturating-f32-to-i64 v; None -> -1
-            y1 = case array-get yv 1 of Some v -> saturating-f32-to-i64 v; None -> -1
-            y2 = case array-get yv 2 of Some v -> saturating-f32-to-i64 v; None -> -1
-            y3 = case array-get yv 3 of Some v -> saturating-f32-to-i64 v; None -> -1
-        in if y0 == 110 && y1 == 0 && y2 == 230 && y3 == 0 then 0 else 3
-"#,
+        common::cinch_corpus::source("data_parallel_arrays", "radix_sort_spmv_scan_scatter_and_reference_agreement"),
     );
 }
 
 #[test]
 fn callback_forwarding_with_kernel_evidence_and_cinchif_metadata() {
-    let lib_src = r#"module ParLib where
-  import Data.Array
-  export par-tabulate-with, pure-scale
-
-  par-tabulate-with :: using (k :: Kernel (Nat -> Nat)) => (Nat -> Nat) -> Nat -> Array Nat
-  par-tabulate-with f n = parTabulate n f
-
-  pure-scale :: Array F32 -> F32 -> Array F32
-  pure-scale xs c = xs
-"#;
-    let main_src = r#"module Main where
-  import Data.Array
-  import ParLib
-
-  double-idx :: Nat -> Nat
-  double-idx i = i + i
-
-  main :: Int
-  main =
-    let k = (7 :: Nat)
-        a = par-tabulate-with double-idx 5
-        b = par-tabulate-with (\i -> i + k) 4
-    in case array-get a 4 of
-      None -> 1
-      Some v1 -> case array-get b 3 of
-        None -> 2
-        Some v2 -> if v1 == 8 && v2 == 10 then 0 else 3
-"#;
+    let lib_src = common::cinch_corpus::source("data_parallel_arrays", "callback_forwarding_with_kernel_evidence_and_cinchif_metadata");
+    let main_src = common::cinch_corpus::source("data_parallel_arrays", "callback_forwarding_with_kernel_evidence_and_cinchif_metadata_2");
     let mut sources = SOURCES.to_vec();
     sources.push(("ParLib.cinch", lib_src));
     sources.push(("Main.cinch", main_src));
@@ -293,21 +152,7 @@ fn callback_forwarding_with_kernel_evidence_and_cinchif_metadata() {
 
 #[test]
 fn required_metal_target_diagnoses_unsupported_ops_at_compile_time() {
-    let main_src = r#"module Main where
-  import Data.Array
-  import Data.Array.Packed
-  import Data.Array.Compute
-  import Data.Machine
-
-  bad-gpu :: Array F32 -> F32
-  bad-gpu xs = array-foldl-f32 (\a b -> add-f32 a b) 0.0 xs
-
-  main :: Int
-  main =
-    let xs = array-from-f32s [1.0, 2.0]
-        s = bad-gpu xs
-    in if saturating-f32-to-i64 s == 3 then 0 else 1
-"#;
+    let main_src = common::cinch_corpus::source("data_parallel_arrays", "required_metal_target_diagnoses_unsupported_ops_at_compile_time");
     let mut sources = SOURCES.to_vec();
     sources.push(("Main.cinch", main_src));
     let dir = common::project("dpa_gpu_refusal", &sources);
@@ -334,106 +179,30 @@ fn metal_gpu_resident_stencil_histogram_pipeline_in_idiomatic_cinch() {
     run_cinch(
         "dpa_metal_pipeline",
         &[],
-        r#"module Main where
-  import Data.Array
-  import Data.Array.Packed
-  import Data.Array.Compute
-  import Data.Device
-  import Data.Machine
-  import Data.Bytes
-  import Data.String
-  import Data.Result
-
-  bytes-match-at :: Bytes -> Bytes -> Nat -> Nat -> Bool
-  bytes-match-at hay needle pos k =
-    if k >= bytes-len needle then True
-    else if pos + k >= bytes-len hay then False
-    else if bytes-get hay (pos + k) == bytes-get needle k then bytes-match-at hay needle pos (k + 1)
-    else False
-
-  bytes-has-from :: Bytes -> Bytes -> Nat -> Bool
-  bytes-has-from hay needle pos =
-    if pos + bytes-len needle > bytes-len hay then False
-    else if bytes-match-at hay needle pos 0 then True
-    else bytes-has-from hay needle (pos + 1)
-
-  bytes-has :: Bytes -> String -> Bool
-  bytes-has hay s = bytes-has-from hay (string-to-bytes s) 0
-
-  main :: Int
-  main =
-    let frames = 32
-        h = 32
-        w = 32
-        total = frames * h * w
-        imgs = array-tabulate-u8 total (\i -> if i <= 10000000 then wrapping-i64-to-u8 (wrapping-mul-i64 (nat-to-i64 i) 17) else 0)
-        weights = array-from-i32s [1, 1, 1, 1, 1, 1, 1, 1, 1]
-    in case device-open-metal-required () of
-      Err _ -> 1
-      Ok dev -> case device-upload dev imgs of
-        Err _ -> 2
-        Ok d-in -> case device-stencil-histogram-u8 dev d-in frames h w weights 9 EdgeClamp 2 256 of
-          Err _ -> 3
-          Ok d-hist -> case device-download-u32 dev d-hist of
-            Err _ -> 4
-            Ok gpu-hist ->
-              let rep = device-report-bytes dev
-                  _ = ignore (device-buffer-free d-in)
-                  _ = ignore (device-buffer-free d-hist)
-                  -- Also verify few-large-frames launch plan on the same GPU context
-                  _ = ignore (device-reset-telemetry dev)
-                  f2 = 2
-                  h2 = 256
-                  w2 = 256
-                  imgs2 = array-tabulate-u8 (f2 * h2 * w2) (\i -> if i <= 10000000 then wrapping-i64-to-u8 (wrapping-mul-i64 (nat-to-i64 i) 13) else 0)
-                  ok2 = case device-upload dev imgs2 of
-                    Err _ -> False
-                    Ok d2-in -> case device-stencil-histogram-u8 dev d2-in f2 h2 w2 weights 9 EdgeClamp 2 256 of
-                      Err _ -> False
-                      Ok d2-hist -> case device-download-u32 dev d2-hist of
-                        Err _ -> False
-                        Ok gpu-hist2 ->
-                          let rep2 = device-report-bytes dev
-                              _ = ignore (device-buffer-free d2-in)
-                              _ = ignore (device-buffer-free d2-hist)
-                          in array-length gpu-hist2 == f2 * 256 && bytes-has rep2 "few-large-frames" && bytes-has rep2 "\"uploads\":1" && bytes-has rep2 "\"downloads\":1"
-                  _ = ignore (device-close dev)
-              in if not ok2 || not (bytes-has rep "many-small-frames") || not (bytes-has rep "\"uploads\":1") || not (bytes-has rep "\"downloads\":1") then 8
-              else case view3-of frames h w imgs of
-                None -> 5
-                Some v3 -> case stencil-histogram-batch-u8 v3 weights 9 EdgeClamp 2 256 of
-                  None -> 6
-                  Some cpu-v2 ->
-                    let cpu-hist = view2-data cpu-v2
-                        g0 = case array-get gpu-hist 0 of Some x -> u32-to-i64 x; None -> (-1)
-                        c0 = case array-get cpu-hist 0 of Some x -> u32-to-i64 x; None -> (-2)
-                        g120 = case array-get gpu-hist 120 of Some x -> u32-to-i64 x; None -> (-1)
-                        c120 = case array-get cpu-hist 120 of Some x -> u32-to-i64 x; None -> (-2)
-                    in if array-length gpu-hist == frames * 256 && g0 == c0 && g120 == c120 then 0 else 7
-"#,
+        common::cinch_corpus::source("data_parallel_arrays", "metal_gpu_resident_stencil_histogram_pipeline_in_idiomatic_cinch"),
     );
 }
 
 #[test]
 fn self_hosted_compiler_packed_execution_and_cross_module_fusion() {
     let dir = common::project("dpa_self_hosted_fusion", &[
-        ("Cinch.Check.cinch", include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.RuntimeIr.cinch", include_str!("../../compiler/Cinch.RuntimeIr.cinch")),
-        ("Cinch.Resolve.cinch", include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
+        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/runtime-ir.cinch", include_str!("../../compiler/cinch/runtime-ir.cinch")),
+        ("cinch/resolve.cinch", include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.RuntimeIr.cinch")),
     ]);
     // Produce Data.Core.cinchif and interfaces.json for the self-hosted compiler.
     let fixities = cinch::parser::FixityTable::new();
     let tables = std::collections::HashMap::new();
-    let prelude_source = "module Prelude where\n";
-    let core_source = include_str!("../prelude/Data/Core.cinch");
-    let dummy_main = "module Main where\n  main :: Int\n  main = 0\n";
+    let prelude_source = "\n";
+    let core_source = include_str!("../../packages/stdlib/data/core.cinch");
+    let dummy_main = common::cinch_corpus::source("data_parallel_arrays", "self_hosted_compiler_packed_execution_and_cross_module_fusion_2");
     let prelude = cinch::driver::parse_source(prelude_source, "Prelude.cinch", &fixities, &tables).unwrap();
-    let core = cinch::driver::parse_source(core_source, "Data.Core.cinch", &fixities, &tables).unwrap();
+    let core = cinch::driver::parse_source(core_source, "data/core.cinch", &fixities, &tables).unwrap();
     let entry = cinch::driver::parse_source(dummy_main, "Main.cinch", &fixities, &tables).unwrap();
     let hashes = [
         ("Prelude".into(), cinch::interface::content_hash(prelude_source)),
@@ -468,31 +237,7 @@ fn self_hosted_compiler_packed_execution_and_cross_module_fusion() {
     let compiler = common::build(&dir, "Main.cinch", "self-hosted-array-compiler")
         .expect("build self-hosted Cinch array compiler");
 
-    let input_src = r#"module Helper where
-  import Data.Core
-  export mul-pair
-  foreign import ccall "cinch.runtime.arrayZipBinopI32" zip-i32 :: Array I32 -> Array I32 -> I64 -> Option (Array I32)
-  mul-pair :: Array I32 -> Array I32 -> Option (Array I32)
-  mul-pair a b = zip-i32 a b 2
-
-module Main where
-  import Data.Core
-  import Helper
-  foreign import ccall "cinch.runtime.arrayFromListI32" from-i32s :: List I32 -> Array I32
-  foreign import ccall "cinch.runtime.arrayReduceI32" reduce-i32 :: Array I32 -> I64 -> I32
-  foreign import ccall "cinch.runtime.arrayTabulateI32" tab-i32 :: Nat -> (Nat -> I32) -> Array I32
-  foreign import ccall "cinch.runtime.arrayLen" arr-len :: forall a. Array a -> Nat
-  main :: Int
-  main =
-    let xs = from-i32s (Cons (2 :: I32) (Cons (3 :: I32) (Cons (4 :: I32) Nil))) in
-    let ys = from-i32s (Cons (5 :: I32) (Cons (6 :: I32) (Cons (7 :: I32) Nil))) in
-    let zs = tab-i32 4 (\i -> (3 :: I32)) in
-    let dot = case mul-pair xs ys of
-          Some prods -> reduce-i32 prods 0
-          None -> (0 :: I32) in
-    let zsum = reduce-i32 zs 0 in
-    if dot == (56 :: I32) && zsum == (12 :: I32) && arr-len zs == 4 then 0 else 1
-"#;
+    let input_src = common::cinch_corpus::source("data_parallel_arrays", "self_hosted_compiler_packed_execution_and_cross_module_fusion");
     std::fs::write(dir.join("input.source"), input_src).unwrap();
     let run = Command::new(&compiler).current_dir(&dir).output().unwrap();
     let status = common::read_output(&dir, "output.status");
@@ -506,7 +251,7 @@ module Main where
         "expected direct packed tabulate call in self-hosted LLVM IR"
     );
     assert!(
-        ir.contains("cinch-array-fusion: fused arrayZipBinopI32(MUL) -> arrayReduceI32(ADD_WRAP) into @cinch_array_dot_i32"),
+        ir.contains(common::cinch_corpus::source("data_parallel_arrays", "self_hosted_compiler_packed_execution_and_cross_module_fusion_3")),
         "expected cross-module fusion comment in self-hosted LLVM IR"
     );
     assert!(
@@ -545,21 +290,7 @@ module Main where
 
 #[test]
 fn all_futhark_equivalent_targets_emit_kernels_and_diagnose_gpu_blockers() {
-    let ok_src = r#"module Main where
-  import Data.Array
-  import Data.Array.Packed
-  import Data.Array.Compute
-  import Data.Machine
-
-  main :: Int
-  main =
-    let xs = array-from-f32s [1.0, 2.0, 3.0, 4.0]
-        ys = array-from-f32s [5.0, 6.0, 7.0, 8.0]
-        d = case array-zip-binop-f32 xs ys 2 of
-              Some prod -> array-reduce-f32 prod 10
-              None -> 0.0
-    in if saturating-f32-to-i64 d == 70 then 0 else 1
-"#;
+    let ok_src = common::cinch_corpus::source("data_parallel_arrays", "all_futhark_equivalent_targets_emit_kernels_and_diagnose_gpu_blockers");
     let mut sources = SOURCES.to_vec();
     sources.push(("Main.cinch", ok_src));
     let dir = common::project("dp_futhark_targets", &sources);
@@ -568,7 +299,7 @@ fn all_futhark_equivalent_targets_emit_kernels_and_diagnose_gpu_blockers() {
         ("opencl-required", "OpenCL C", "__kernel void"),
         ("cuda-required", "CUDA C++", "__global__ void"),
         ("hip-required", "HIP C++", "hipBlockIdx_x"),
-        ("ispc", "ISPC", "export uniform float"),
+        ("ispc", "ISPC", common::cinch_corpus::source("data_parallel_arrays", "all_futhark_equivalent_targets_emit_kernels_and_diagnose_gpu_blockers_3")),
         ("python", "Python", "def cinch_py_"),
         ("pyopencl", "OpenCL C", "__kernel void"),
         ("wasm", "WebAssembly", "wasm-seq-coop"),
@@ -595,21 +326,7 @@ fn all_futhark_equivalent_targets_emit_kernels_and_diagnose_gpu_blockers() {
     common::cleanup(&dir);
 
     // Required GPU targets (opencl-required, cuda-required, hip-required) MUST reject sequential foldl!
-    let bad_src = r#"module Main where
-  import Data.Array
-  import Data.Array.Packed
-  import Data.Array.Compute
-  import Data.Machine
-
-  bad-gpu :: Array F32 -> F32
-  bad-gpu xs = array-foldl-f32 (\a b -> add-f32 a b) 0.0 xs
-
-  main :: Int
-  main =
-    let xs = array-from-f32s [1.0, 2.0]
-        s = bad-gpu xs
-    in if saturating-f32-to-i64 s == 3 then 0 else 1
-"#;
+    let bad_src = common::cinch_corpus::source("data_parallel_arrays", "all_futhark_equivalent_targets_emit_kernels_and_diagnose_gpu_blockers_2");
     let mut bad_sources = SOURCES.to_vec();
     bad_sources.push(("Main.cinch", bad_src));
     let bad_dir = common::project("dp_futhark_bad_gpu", &bad_sources);
@@ -622,7 +339,7 @@ fn all_futhark_equivalent_targets_emit_kernels_and_diagnose_gpu_blockers() {
             Some(&bad_dir.join("bad.ll")),
             &opts,
         )
-        .expect_err(&format!("{req_target} should reject array-foldl-f32"));
+        .expect_err(&format!("{req_target} should reject compute/foldl-f32"));
         let msg = format!("{err}");
         assert!(
             msg.contains("rejected unsupported kernel operations") && msg.contains("ordered sequential fold"),
@@ -638,101 +355,13 @@ fn cinch_program_runs_live_on_opencl_ispc_seq_and_handles_missing_cuda_hip() {
     run_cinch(
         "dp_live_multi_backends",
         &[],
-        r#"module Main where
-  import Data.Core
-  import Data.Array
-  import Data.Array.Packed
-  import Data.Array.Compute
-  import Data.Device
-  import Data.Machine
-  import Data.Result
-  import Data.Nat
-
-  ignore :: forall a. a -> Unit
-  ignore _ = ()
-
-  run-dot :: DeviceBackend -> Result DeviceError F32
-  run-dot backend =
-    let xs = array-from-f32s [1, 2, 3, 4, 5, 6, 7, 8]
-        ys = array-from-f32s [2, 2, 2, 2, 2, 2, 2, 2]
-    in case device-open backend of
-      Err e -> Err e
-      Ok dev ->
-        case device-upload dev xs of
-          Err e ->
-            let _ = ignore (device-close dev)
-            in Err e
-          Ok ba ->
-            case device-upload dev ys of
-              Err e ->
-                let _ = ignore (device-buffer-free ba)
-                    _ = ignore (device-close dev)
-                in Err e
-              Ok bb ->
-                let res = device-dot-f32 dev ba bb 8 FloatExactTree
-                    _ = ignore (device-buffer-free ba)
-                    _ = ignore (device-buffer-free bb)
-                    _ = ignore (device-close dev)
-                in res
-
-  expect72 :: Result DeviceError F32 -> Bool
-  expect72 r = case r of
-    Ok v -> saturating-f32-to-i64 v == 72
-    Err _ -> False
-
-  expect-no-hw :: Result DeviceError Device -> Bool
-  expect-no-hw r = case r of
-    Err DeviceNoHardware -> True
-    Err _ -> False
-    Ok d -> let _ = ignore (device-close d) in False
-
-  main :: Int
-  main =
-    let ok-seq = expect72 (run-dot BackendSeq)
-        ok-cpu = expect72 (run-dot BackendCpu)
-        ok-ispc = expect72 (run-dot BackendIspc)
-        ok-ocl = expect72 (run-dot BackendOpenClRequired)
-        ok-mtl = expect72 (run-dot BackendMetalRequired)
-        no-cuda = expect-no-hw (device-open-cuda-required ())
-        no-hip = expect-no-hw (device-open-hip-required ())
-        ok-wgpu-fb = expect72 (run-dot BackendWebGpu)
-        no-wgpu = expect-no-hw (device-open-webgpu-required ())
-    in if ok-seq && ok-cpu && ok-ispc && ok-ocl && ok-mtl && no-cuda && no-hip && ok-wgpu-fb && no-wgpu then 0 else 1
-"#,
+        common::cinch_corpus::source("data_parallel_arrays", "cinch_program_runs_live_on_opencl_ispc_seq_and_handles_missing_cuda_hip"),
     );
 }
 
 #[test]
 fn webgpu_wasm_backend_wgsl_codegen_diagnostics_and_bridge() {
-    let src = r#"module Main where
-  import Data.Core
-  import Data.Array
-  import Data.Array.Packed
-  import Data.Array.Compute
-  import Data.Device
-  import Data.Machine
-  import Data.Result
-
-  ignore :: forall a. a -> Unit
-  ignore _ = ()
-
-  fused-dot :: Array F32 -> Array F32 -> F32
-  fused-dot xs ys =
-    case array-zip-binop-f32 xs ys 2 of
-      None -> 0.0
-      Some prod -> array-reduce-f32 prod (float-mode-code FloatRelaxed)
-
-  main :: Int
-  main =
-    let xs = array-from-f32s [1, 2, 3, 4]
-        ys = array-from-f32s [5, 6, 7, 8]
-        d = fused-dot xs ys
-    in case device-open-webgpu () of
-      Err _ -> 1
-      Ok dev ->
-        let _ = ignore (device-close dev)
-        in if saturating-f32-to-i64 d == 70 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("data_parallel_arrays", "webgpu_wasm_backend_wgsl_codegen_diagnostics_and_bridge");
     let mut sources = SOURCES.to_vec();
     sources.push(("Main.cinch", src));
     let dir = common::project("dp_webgpu_wasm", &sources);
@@ -790,9 +419,9 @@ fn webgpu_wasm_backend_wgsl_codegen_diagnostics_and_bridge() {
     );
 
     let mjs = std::fs::read_to_string(&mjs_path).unwrap();
-    assert!(mjs.contains("export class CinchWebGpuHost"), "{mjs}");
-    assert!(mjs.contains("export function createCinchWebGpuImports"), "{mjs}");
-    assert!(mjs.contains("export async function loadCinchWebGpuWasm"), "{mjs}");
+    assert!(mjs.contains(common::cinch_corpus::source("data_parallel_arrays", "webgpu_wasm_backend_wgsl_codegen_diagnostics_and_bridge_2")), "{mjs}");
+    assert!(mjs.contains(common::cinch_corpus::source("data_parallel_arrays", "webgpu_wasm_backend_wgsl_codegen_diagnostics_and_bridge_3")), "{mjs}");
+    assert!(mjs.contains(common::cinch_corpus::source("data_parallel_arrays", "webgpu_wasm_backend_wgsl_codegen_diagnostics_and_bridge_4")), "{mjs}");
     assert!(mjs.contains("navigator?.gpu"), "{mjs}");
     assert!(mjs.contains("cinch_webgpu_dot_f32"), "{mjs}");
     assert!(mjs.contains("cinch_webgpu_stencil_hist_u8"), "{mjs}");
@@ -885,22 +514,7 @@ if (dispatches[3][0] !== "hist_u8_many_small_frames") throw new Error("unexpecte
     common::cleanup(&dir);
 
     // 3. `webgpu-required` / `wasm-webgpu-required` MUST reject F64 arrays (core WGSL lacks f64)
-    let f64_src = r#"module Main where
-  import Data.Array
-  import Data.Array.Packed
-  import Data.Array.Compute
-  import Data.Machine
-
-  bad-f64 :: Array F64 -> Array F64 -> F64
-  bad-f64 xs ys = array-dot-f64 xs ys 0
-
-  main :: Int
-  main =
-    let xs = array-from-f64s [1.0, 2.0]
-        ys = array-from-f64s [3.0, 4.0]
-        d = bad-f64 xs ys
-    in if saturating-f64-to-i64 d == 11 then 0 else 1
-"#;
+    let f64_src = common::cinch_corpus::source("data_parallel_arrays", "dot_f32_relaxed");
     let mut f64_sources = SOURCES.to_vec();
     f64_sources.push(("Main.cinch", f64_src));
     let f64_dir = common::project("dp_webgpu_reject_f64", &f64_sources);
@@ -922,22 +536,8 @@ if (dispatches[3][0] !== "hist_u8_many_small_frames") throw new Error("unexpecte
     }
     common::cleanup(&f64_dir);
 
-    // 4. `webgpu-required` MUST also reject sequential `array-foldl-f32`
-    let fold_src = r#"module Main where
-  import Data.Array
-  import Data.Array.Packed
-  import Data.Array.Compute
-  import Data.Machine
-
-  bad-fold :: Array F32 -> F32
-  bad-fold xs = array-foldl-f32 (\a b -> add-f32 a b) 0.0 xs
-
-  main :: Int
-  main =
-    let xs = array-from-f32s [1.0, 2.0]
-        s = bad-fold xs
-    in if saturating-f32-to-i64 s == 3 then 0 else 1
-"#;
+    // 4. `webgpu-required` MUST also reject sequential `compute/foldl-f32`
+    let fold_src = common::cinch_corpus::source("data_parallel_arrays", "dot_f32_relaxed_2");
     let mut fold_sources = SOURCES.to_vec();
     fold_sources.push(("Main.cinch", fold_src));
     let fold_dir = common::project("dp_webgpu_reject_fold", &fold_sources);
@@ -949,7 +549,7 @@ if (dispatches[3][0] !== "hist_u8_many_small_frames") throw new Error("unexpecte
         Some(&fold_dir.join("bad_fold.ll")),
         &fopts,
     )
-    .expect_err("webgpu-required should reject array-foldl-f32");
+    .expect_err("webgpu-required should reject compute/foldl-f32");
     let msg = format!("{err}");
     assert!(
         msg.contains("WebGPU WGSL") && msg.contains("ordered sequential fold"),

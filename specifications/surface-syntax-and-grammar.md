@@ -227,7 +227,7 @@ section 1.
   symbol identity and unchanged; dotted method parts follow the dash
   spelling (`U32.wrapping-add`).
 - **`range_literal` (D262-D267), 2026-10-28.** `[e1..e2]` and
-  `[e1, e2 .. e3]` desugar to `from-list (enum-from-to ...)` at the
+  `[e1, e2 .. e3]` desugar to `from-list (enum/from-to ...)` at the
   expected `FromList` instance of the `Data.Enum` classes. Endpoints are
   inclusive; the step is `e2 - e1` in code space; a zero or runaway step
   yields the empty list where Haskell would diverge; `Enum` codes are
@@ -261,7 +261,7 @@ section 1.
   falls back and the compiler report says so.
 - **Collection and map literals (D105, D110, D142, D147), 2026-10-28.**
   `[a, b, c]` desugars to `from-list` at the expected `FromList c e`
-  instance (default `List`), `{k => v}` to `from-map` at `FromMap m k v`
+  instance (default `List`), `{k => v}` to `from-map/map` at `FromMap m k v`
   (default `Map`); stage-known constructions fold to emitted constants
   and the fold boundary is reported, with a semantics-transparent
   runtime fallback.

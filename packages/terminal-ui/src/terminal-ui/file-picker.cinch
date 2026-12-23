@@ -1,0 +1,261 @@
+-- | TerminalUi.FilePicker: Charm `bubbles/filepicker` interactive directory
+-- browser backed by `Effect.Fs` (plus pure entry injection for headless tests).
+
+import algebra/arithmetic
+import data/bool
+import data/char
+import data/list
+import data/machine (checked-u64-to-i64, u32-to-nat, wrapping-shr-u64, wrapping-u64-to-u32)
+import data/nat
+import data/option hiding (map)
+import data/path (from-string)
+import data/result hiding (from, map)
+import data/string hiding (concat, from-i64, from-int, length, sb-is-empty)
+import data/string as string
+import effect/fs
+import relation/eq
+import relation/ord
+import terminal-ui/ansi
+import terminal-ui/color (ansi256, hex-or)
+import terminal-ui/event
+import terminal-ui/style (Style, apply-inline, bold, fg, new)
+import text/show
+
+export Entry (..), entry, format-file-size
+export Model (..), filepicker-new, filepicker-with-entries, filepicker-load-dir
+export filepicker-allowed-exts, filepicker-show-hidden, filepicker-height
+export filepicker-current-dir, filepicker-selected, filepicker-picked-path
+export filepicker-update, filepicker-view
+
+data Entry = {
+  fe-name: String,
+  is-dir: Bool,
+  size: Nat,
+}
+entry: String -> Bool -> Nat -> Entry
+entry name is-dir sz = Entry { fe-name = name, is-dir = is-dir, size = sz }
+
+-- | Format byte count in compact human-readable units (`"512 B"`, `"4.2 KB"`, `"1.5 MB"`).
+format-file-size: Nat -> String
+format-file-size n =
+  if n < 1024 then string/concat (nat-to-string n) " B"
+  else if n < 1048576 then
+    let kb = n / 1024 in
+    let tenth = ((n % 1024) * 10) / 1024 in
+    concat-all [nat-to-string kb, ".", nat-to-string tenth, " KB"]
+  else
+    let mb = n / 1048576 in
+    let tenth = ((n % 1048576) * 10) / 1048576 in
+    concat-all [nat-to-string mb, ".", nat-to-string tenth, " MB"]
+
+data Model = {
+  fp-dir: String,
+  fp-entries: List Entry,
+  fp-cursor: Nat,
+  fp-offset: Nat,
+  fp-height: Nat,
+  fp-show-hidden: Bool,
+  fp-allowed-exts: List String,
+  fp-picked: Option String,
+  fp-dir-style: Style,
+  fp-file-style: Style,
+  fp-selected-style: Style,
+  fp-size-style: Style,
+}
+filepicker-new: String -> Model
+filepicker-new dir = Model
+  { fp-dir = dir
+  , fp-entries = Nil
+  , fp-cursor = 0
+  , fp-offset = 0
+  , fp-height = 12
+  , fp-show-hidden = False
+  , fp-allowed-exts = Nil
+  , fp-picked = None
+  , fp-dir-style = new |> fg (ansi256 99) |> bold True
+  , fp-file-style = new
+  , fp-selected-style = new |> fg (hex-or "#FF79C6") |> bold True
+  , fp-size-style = new |> fg (ansi256 241)
+  }
+
+filepicker-with-entries: List Entry -> Model -> Model
+filepicker-with-entries es fp = Model
+  { fp-dir = fp.fp-dir, fp-entries = es, fp-cursor = 0, fp-offset = 0
+  , fp-height = fp.fp-height, fp-show-hidden = fp.fp-show-hidden
+  , fp-allowed-exts = fp.fp-allowed-exts, fp-picked = None
+  , fp-dir-style = fp.fp-dir-style, fp-file-style = fp.fp-file-style
+  , fp-selected-style = fp.fp-selected-style, fp-size-style = fp.fp-size-style
+  }
+
+filepicker-allowed-exts: List String -> Model -> Model
+filepicker-allowed-exts exts fp = Model
+  { fp-dir = fp.fp-dir, fp-entries = fp.fp-entries, fp-cursor = 0, fp-offset = 0
+  , fp-height = fp.fp-height, fp-show-hidden = fp.fp-show-hidden
+  , fp-allowed-exts = exts, fp-picked = fp.fp-picked
+  , fp-dir-style = fp.fp-dir-style, fp-file-style = fp.fp-file-style
+  , fp-selected-style = fp.fp-selected-style, fp-size-style = fp.fp-size-style
+  }
+
+filepicker-show-hidden: Bool -> Model -> Model
+filepicker-show-hidden v fp = Model
+  { fp-dir = fp.fp-dir, fp-entries = fp.fp-entries, fp-cursor = 0, fp-offset = 0
+  , fp-height = fp.fp-height, fp-show-hidden = v
+  , fp-allowed-exts = fp.fp-allowed-exts, fp-picked = fp.fp-picked
+  , fp-dir-style = fp.fp-dir-style, fp-file-style = fp.fp-file-style
+  , fp-selected-style = fp.fp-selected-style, fp-size-style = fp.fp-size-style
+  }
+
+filepicker-height: Nat -> Model -> Model
+filepicker-height h fp = Model
+  { fp-dir = fp.fp-dir, fp-entries = fp.fp-entries, fp-cursor = fp.fp-cursor, fp-offset = fp.fp-offset
+  , fp-height = if h == 0 then 1 else h, fp-show-hidden = fp.fp-show-hidden
+  , fp-allowed-exts = fp.fp-allowed-exts, fp-picked = fp.fp-picked
+  , fp-dir-style = fp.fp-dir-style, fp-file-style = fp.fp-file-style
+  , fp-selected-style = fp.fp-selected-style, fp-size-style = fp.fp-size-style
+  }
+
+is-hidden-name: String -> Bool
+is-hidden-name name = case char-at name 0 of
+  Some c -> eq c '.'
+  None -> False
+
+ends-with: String -> String -> Bool
+ends-with suffix s =
+  let sl = string/length s in
+  let sufl = string/length suffix in
+  if sufl > sl then False
+  else slice s (sl - sufl) sl == suffix
+
+matches-any-ext: List String -> String -> Bool
+matches-any-ext exts name = case exts of
+  Nil -> False
+  Cons e rest -> if ends-with e name then True else matches-any-ext rest name
+
+visible-entries: Model -> List Entry
+visible-entries fp = filter-fe fp fp.fp-entries
+
+filter-fe: Model -> List Entry -> List Entry
+filter-fe fp es = case es of
+  Nil -> Nil
+  Cons e rest ->
+    let ok-hid = fp.fp-show-hidden || not (is-hidden-name e.fe-name) in
+    let ok-ext = e.is-dir || is-empty fp.fp-allowed-exts || matches-any-ext fp.fp-allowed-exts e.fe-name in
+    if ok-hid && ok-ext then Cons e (filter-fe fp rest)
+    else filter-fe fp rest
+
+join-dir-path: String -> String -> String
+join-dir-path dir name =
+  if byte-length dir == 0 || dir == "." then name
+  else if ends-with "/" dir then string/concat dir name
+  else concat-all [dir, "/", name]
+
+-- | Populate the file picker by listing `dir` using `Effect.Fs`.
+filepicker-load-dir: String -> Model -> [IO] Model
+filepicker-load-dir dir fp =
+  case list (from-string dir) of
+    Err _ -> fp
+    Ok names -> do
+      entries <- stat-names dir names
+      Model
+        { fp-dir = dir, fp-entries = entries, fp-cursor = 0, fp-offset = 0
+        , fp-height = fp.fp-height, fp-show-hidden = fp.fp-show-hidden
+        , fp-allowed-exts = fp.fp-allowed-exts, fp-picked = None
+        , fp-dir-style = fp.fp-dir-style, fp-file-style = fp.fp-file-style
+        , fp-selected-style = fp.fp-selected-style, fp-size-style = fp.fp-size-style
+        }
+
+u64-to-nat: U64 -> Nat
+u64-to-nat w = case checked-u64-to-i64 w of
+  Some i -> if 0 <= i then from-i64 i else 0
+  None ->
+    let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
+    let lo = u32-to-nat (wrapping-u64-to-u32 w) in
+    add (mul hi 4294967296) lo
+
+stat-names: String -> List String -> [IO] List Entry
+stat-names dir names = case names of
+  Nil -> Nil
+  Cons name rest -> do
+    let full = join-dir-path dir name
+    meta-res <- metadata (from-string full)
+    let item = case meta-res of
+          Err _ -> entry name False 0
+          Ok msg-meta ->
+            let is-d = case file-meta-kind msg-meta of IsDirectory -> True; _ -> False in
+            entry name is-d (u64-to-nat (file-meta-size msg-meta))
+    rest-entries <- stat-names dir rest
+    Cons item rest-entries
+
+filepicker-current-dir: Model -> String
+filepicker-current-dir fp = fp.fp-dir
+
+filepicker-selected: Model -> Option Entry
+filepicker-selected fp = nth fp.fp-cursor (visible-entries fp)
+
+filepicker-picked-path: Model -> Option String
+filepicker-picked-path fp = fp.fp-picked
+
+set-fp-cursor: Nat -> Model -> Model
+set-fp-cursor idx fp =
+  let n = length-nat (visible-entries fp) in
+  let c = if n == 0 then 0 else if idx >= n then saturating-sub n 1 else idx in
+  let h = if fp.fp-height == 0 then 1 else fp.fp-height in
+  let off =
+        if c < fp.fp-offset then c
+        else if c >= fp.fp-offset + h then saturating-sub (c + 1) h
+        else fp.fp-offset
+  in
+  Model
+    { fp-dir = fp.fp-dir, fp-entries = fp.fp-entries, fp-cursor = c, fp-offset = off
+    , fp-height = fp.fp-height, fp-show-hidden = fp.fp-show-hidden
+    , fp-allowed-exts = fp.fp-allowed-exts, fp-picked = fp.fp-picked
+    , fp-dir-style = fp.fp-dir-style, fp-file-style = fp.fp-file-style
+    , fp-selected-style = fp.fp-selected-style, fp-size-style = fp.fp-size-style
+    }
+
+filepicker-update: Event -> Model -> Model
+filepicker-update ev fp = case ev of
+  Key ke -> case ke.code of
+    KeyUp -> set-fp-cursor (saturating-sub fp.fp-cursor 1) fp
+    KeyDown -> set-fp-cursor (fp.fp-cursor + 1) fp
+    KeyHome -> set-fp-cursor 0 fp
+    KeyEnd -> set-fp-cursor (length-nat (visible-entries fp)) fp
+    KeyEnter -> case filepicker-selected fp of
+      None -> fp
+      Some e ->
+        if e.is-dir then fp
+        else Model
+          { fp-dir = fp.fp-dir, fp-entries = fp.fp-entries, fp-cursor = fp.fp-cursor, fp-offset = fp.fp-offset
+          , fp-height = fp.fp-height, fp-show-hidden = fp.fp-show-hidden
+          , fp-allowed-exts = fp.fp-allowed-exts, fp-picked = Some (join-dir-path fp.fp-dir e.fe-name)
+          , fp-dir-style = fp.fp-dir-style, fp-file-style = fp.fp-file-style
+          , fp-selected-style = fp.fp-selected-style, fp-size-style = fp.fp-size-style
+          }
+    KeyChar ch ->
+      if eq ch 'k' then set-fp-cursor (saturating-sub fp.fp-cursor 1) fp
+      else if eq ch 'j' then set-fp-cursor (fp.fp-cursor + 1) fp
+      else if eq ch '.' then filepicker-show-hidden (not fp.fp-show-hidden) fp
+      else fp
+    _ -> fp
+  _ -> fp
+
+render-fp-rows: Model -> Nat -> List Entry -> List String
+render-fp-rows fp idx es = case es of
+  Nil -> Nil
+  Cons e rest ->
+    let is-sel = idx == fp.fp-cursor in
+    let pointer = if is-sel then apply-inline fp.fp-selected-style "> " else "  " in
+    let display-name = if e.is-dir then string/concat e.fe-name "/" else e.fe-name in
+    let name-st = if is-sel then fp.fp-selected-style else if e.is-dir then fp.fp-dir-style else fp.fp-file-style in
+    let size-s = if e.is-dir then "" else string/concat "  " (apply-inline fp.fp-size-style (format-file-size e.size)) in
+    let line = concat-all [pointer, apply-inline name-st (pad-right 24 display-name), size-s] in
+    Cons line (render-fp-rows fp (idx + 1) rest)
+
+filepicker-view: Model -> String
+filepicker-view fp =
+  let vis = visible-entries fp in
+  let page = take fp.fp-height (drop fp.fp-offset vis) in
+  let head-s = apply-inline fp.fp-dir-style (string/concat "Dir: " fp.fp-dir) in
+  case page of
+    Nil -> join-lines [head-s, apply-inline fp.fp-size-style "  (empty)"]
+    _ -> join-lines (Cons head-s (render-fp-rows fp fp.fp-offset page))

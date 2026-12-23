@@ -1,0 +1,216 @@
+-- | cinch/cxx/codegen: pure validation and Cinch/C++17 shim generator
+-- matching `seed/src/cxx.rs`.
+
+import algebra/semigroup ((<>))
+import cinch/cxx/exports (ExportGenerated, generate-exports)
+import cinch/cxx/schema (
+  Bindings, CxxClass, CxxFunction, DirectImport, cpp-scalar, fn-type-str, has-bad-header-char,
+  heap-name, is-reserved-opaque, is-valid-cpp-name, is-valid-ident, is-valid-module-path,
+  symbol-stem-of, validate-direct-declaration
+)
+import data/bool (not)
+import data/list (List, elem, map, nub, reverse, sort-by)
+import data/machine (eq-i64, lt-i64)
+import data/option (None, Some)
+import data/ordering (EQ, GT, LT, Ordering)
+import data/string (compare)
+import text/scan (join, string-contains)
+import text/show (nat-to-string)
+
+export generate-bindings-from-spec
+
+native-call-effs: List String
+native-call-effs = ["Foreign Cxx", "IO"]
+
+register-name: String -> Bool -> List String -> Result String (List String)
+register-name name upper seen =
+  if not (is-valid-ident upper name) || elem name seen then
+    Err ("C++ bindings: invalid or duplicate Cinch name `" <> name <> "`")
+  else Ok (name : seen)
+
+register-pairs: List (String, Bool) -> List String -> Result String (List String)
+register-pairs ps seen = case ps of
+  [] -> Ok seen
+  (name, upper) : rest -> case register-name name upper seen of
+    Err e -> Err e
+    Ok s1 -> register-pairs rest s1
+
+register-imports: List DirectImport -> List String -> Result String (List String)
+register-imports xs seen = case xs of
+  [] -> Ok seen
+  x : rest -> case register-name x.di-name False seen of
+    Err e -> Err e
+    Ok s1 -> register-imports rest s1
+
+register-opaques: List String -> List String -> Result String (List String)
+register-opaques xs seen = case xs of
+  [] -> Ok seen
+  x : rest ->
+    if is-reserved-opaque x then Err ("C++ bindings: opaque name `" <> x <> "` shadows a boundary type")
+    else case register-name x True seen of
+      Err e -> Err e
+      Ok s1 -> register-opaques rest s1
+
+register-fns: List CxxFunction -> List String -> Result String (List String)
+register-fns xs seen = case xs of
+  [] -> Ok seen
+  x : rest -> case register-name x.cf-name False seen of
+    Err e -> Err e
+    Ok s1 -> register-fns rest s1
+
+register-classes: List CxxClass -> List String -> Result String (List String)
+register-classes xs seen = case xs of
+  [] -> Ok seen
+  c : rest ->
+    if is-reserved-opaque c.cc-name then Err ("C++ bindings: opaque name `" <> c.cc-name <> "` shadows a boundary type")
+    else case register-name c.cc-name True seen of
+      Err e -> Err e
+      Ok s1 -> case register-name c.cc-ctor False s1 of
+        Err e -> Err e
+        Ok s2 -> case register-name c.cc-dtor False s2 of
+          Err e -> Err e
+          Ok s3 -> case register-fns c.cc-methods s3 of
+            Err e -> Err e
+            Ok s4 -> register-classes rest s4
+
+build-arg-lists: List String -> Nat -> List String -> List String -> Result String (List String, List String)
+build-arg-lists params idx decls vals = case params of
+  [] -> Ok (reverse decls, reverse vals)
+  p : rest ->
+    if p == "Unit" then Err "C++ bindings: Unit parameters must be elided"
+    else case cpp-scalar p of
+      Err e -> Err e
+      Ok cty ->
+        let nm = "a" <> nat-to-string idx
+        in build-arg-lists rest (idx + 1) ((cty <> " " <> nm) : decls) (nm : vals)
+
+cpp-wrapper: String -> String -> List String -> String -> String
+cpp-wrapper sym ret params expr =
+  "extern \"C\" " <> ret <> " " <> sym <> "(" <> join ", " params <> ") noexcept {\n  try { " <> expr <> "; } catch (...) { std::terminate(); }\n}\n"
+
+gen-direct-imports: List DirectImport -> Result String (List String)
+gen-direct-imports imps = case imps of
+  [] -> Ok []
+  imp : rest -> case (validate-direct-declaration imp.di-name imp.di-symbol imp.di-signature, gen-direct-imports rest) of
+    (Ok d, Ok rs) -> Ok (d : rs)
+    (Err e, _) -> Err e
+    (_, Err e) -> Err e
+
+gen-function: String -> CxxFunction -> Result String (String, String)
+gen-function prefix f =
+  if not (is-valid-cpp-name f.cf-cpp) then Err "C++ bindings: invalid qualified C++ function name"
+  else case (cpp-scalar f.cf-result, build-arg-lists f.cf-params 0 [] []) of
+    (Err e, _) -> Err e
+    (_, Err e) -> Err e
+    (Ok ret, Ok (decls, vals)) ->
+      let sym = prefix <> "_" <> f.cf-name
+          cinch-line = "foreign import ccall \"" <> sym <> "\" " <> f.cf-name <> ": " <> fn-type-str f.cf-params f.cf-result native-call-effs <> "\n"
+          cpp-line = cpp-wrapper sym ret decls ("return " <> f.cf-cpp <> "(" <> join ", " vals <> ")")
+      in Ok (cinch-line, cpp-line)
+
+gen-functions: String -> List CxxFunction -> Result String (List String, List String)
+gen-functions prefix fns = case fns of
+  [] -> Ok ([], [])
+  f : rest -> case (gen-function prefix f, gen-functions prefix rest) of
+    (Ok (cl, cp), Ok (cls, cps)) -> Ok (cl : cls, cp : cps)
+    (Err e, _) -> Err e
+    (_, Err e) -> Err e
+
+gen-method: String -> String -> String -> CxxFunction -> Result String (String, String)
+gen-method prefix cls-name cls-cpp m =
+  if not (is-valid-cpp-name m.cf-cpp) || string-contains "::" m.cf-cpp then Err "C++ bindings: invalid C++ member name"
+  else case (cpp-scalar m.cf-result, build-arg-lists m.cf-params 0 [] []) of
+    (Err e, _) -> Err e
+    (_, Err e) -> Err e
+    (Ok ret, Ok (decls, vals)) ->
+      let sym = prefix <> "_" <> m.cf-name
+          c-params = "Borrowed " <> cls-name : m.cf-params
+          cinch-line = "foreign import ccall \"" <> sym <> "\" " <> m.cf-name <> ": " <> fn-type-str c-params m.cf-result native-call-effs <> "\n"
+          cpp-line = cpp-wrapper sym ret ("void* self" : decls) ("return static_cast<" <> cls-cpp <> "*>(self)->" <> m.cf-cpp <> "(" <> join ", " vals <> ")")
+      in Ok (cinch-line, cpp-line)
+
+gen-methods: String -> String -> String -> List CxxFunction -> Result String (List String, List String)
+gen-methods prefix cls-name cls-cpp ms = case ms of
+  [] -> Ok ([], [])
+  m : rest -> case (gen-method prefix cls-name cls-cpp m, gen-methods prefix cls-name cls-cpp rest) of
+    (Ok (cl, cp), Ok (cls, cps)) -> Ok (cl : cls, cp : cps)
+    (Err e, _) -> Err e
+    (_, Err e) -> Err e
+
+gen-class: String -> String -> CxxClass -> Result String (List String, List String)
+gen-class mod-path prefix c =
+  if not (is-valid-cpp-name c.cc-cpp) then Err "C++ bindings: invalid qualified C++ class name"
+  else if c.cc-ctor == c.cc-dtor then Err "C++ bindings: constructor and destructor must differ"
+  else case build-arg-lists c.cc-params 0 [] [] of
+    Err e -> Err e
+    Ok (decls, vals) ->
+      let owned = "Owned " <> heap-name mod-path c.cc-name <> " " <> c.cc-name
+          ctor-sym = prefix <> "_" <> c.cc-ctor
+          dtor-sym = prefix <> "_" <> c.cc-dtor
+          op-decl = "opaque type " <> c.cc-name <> ": Type\n"
+          ctor-decl = "foreign import ccall \"" <> ctor-sym <> "\" " <> c.cc-ctor <> ": " <> fn-type-str c.cc-params owned native-call-effs <> "\n"
+          dtor-decl = "foreign import ccall \"" <> dtor-sym <> "\" " <> c.cc-dtor <> ": " <> fn-type-str [owned] "Unit" native-call-effs <> "\n"
+          ctor-cpp = cpp-wrapper ctor-sym "void*" decls ("return new " <> c.cc-cpp <> "(" <> join ", " vals <> ")")
+          dtor-cpp = cpp-wrapper dtor-sym "void" ["void* self"] ("delete static_cast<" <> c.cc-cpp <> "*>(self)")
+      in case gen-methods prefix c.cc-name c.cc-cpp c.cc-methods of
+        Err e -> Err e
+        Ok (m-cinch, m-cpp) -> Ok (op-decl : ctor-decl : dtor-decl : m-cinch, ctor-cpp : dtor-cpp : m-cpp)
+
+gen-classes: String -> String -> List CxxClass -> Result String (List String, List String)
+gen-classes mod-path prefix cls = case cls of
+  [] -> Ok ([], [])
+  c : rest -> case (gen-class mod-path prefix c, gen-classes mod-path prefix rest) of
+    (Ok (cl, cp), Ok (cls1, cps1)) -> Ok (cl <> cls1, cp <> cps1)
+    (Err e, _) -> Err e
+    (_, Err e) -> Err e
+
+sort-names: List String -> List String
+sort-names xs = nub (sort-by (\a b -> let c = compare a b in if lt-i64 c 0 then LT else if eq-i64 c 0 then EQ else GT) xs)
+
+-- | Validate and generate `(cinch_module_source, cpp_shim_source)` from a `Bindings` spec.
+generate-bindings-from-spec: Bindings -> Result String (String, String)
+generate-bindings-from-spec bd =
+  let has-fns = case bd.b-functions of [] -> False; _ -> True
+      has-cls = case bd.b-classes of [] -> False; _ -> True
+      has-imps = case bd.b-imports of [] -> False; _ -> True
+      has-exps = case bd.b-exports of [] -> False; _ -> True
+      has-ecls = case bd.b-export-classes of [] -> False; _ -> True
+      needs-cpp = has-fns || has-cls
+      prefix = "cinch_cxx_" <> symbol-stem-of bd.b-module
+  in if not (is-valid-module-path bd.b-module) then
+       Err "C++ bindings: module must be a lowercase slash-separated Cinch module path"
+     else if (needs-cpp && bd.b-header == "") || has-bad-header-char bd.b-header then
+       Err "C++ bindings: invalid header path"
+     else if not needs-cpp && not has-imps && not has-exps && not has-ecls then
+       Err "C++ bindings: at least one import, function or class is required"
+     else case generate-exports bd of
+       Err e -> Err e
+       Ok exported ->
+         let r-seen = case register-imports bd.b-imports [] of
+               Err e -> Err e
+               Ok s1 -> case register-opaques bd.b-opaque-types s1 of
+                 Err e -> Err e
+                 Ok s2 -> case register-fns bd.b-functions s2 of
+                   Err e -> Err e
+                   Ok s3 -> case register-classes bd.b-classes s3 of
+                     Err e -> Err e
+                     Ok s4 -> register-pairs exported.eg-names s4
+         in case r-seen of
+           Err e -> Err e
+           Ok all-names ->
+             let sorted = sort-names all-names
+                 godot-imp = case bd.b-godot of Some _ -> "import data/string as godot-string\n"; None -> ""
+                 exp-line = case sorted of [] -> ""; _ -> "export " <> join ", " sorted <> "\n"
+                 op-lines = map (\n -> "opaque type " <> n <> ": Type\n") bd.b-opaque-types
+             in case (gen-direct-imports bd.b-imports, gen-functions prefix bd.b-functions, gen-classes bd.b-module prefix bd.b-classes) of
+               (Err e, _, _) -> Err e
+               (_, Err e, _) -> Err e
+               (_, _, Err e) -> Err e
+               (Ok imp-lines, Ok (fn-lines, fn-cpp), Ok (cls-lines, cls-cpp)) ->
+                 let cinch-src = "-- Generated native bindings; direct imports use the declared ABI contract.\n"
+                                 <> godot-imp <> exp-line <> exported.eg-api
+                                 <> join "" (op-lines <> imp-lines <> fn-lines <> cls-lines)
+                     cpp-head = if not needs-cpp then ""
+                                else "// Generated by cinch cxx. Do not let exceptions cross the C ABI.\n#include <cstdint>\n#include <exception>\n#include \"" <> bd.b-header <> "\"\n"
+                     cpp-src = cpp-head <> join "" (fn-cpp <> cls-cpp) <> exported.eg-cpp
+                 in Ok (cinch-src, cpp-src)

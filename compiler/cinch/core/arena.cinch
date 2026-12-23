@@ -1,0 +1,422 @@
+-- | Zig-style Structure-of-Arrays `CoreArena` for flat, post-order Core IR
+-- storage and single-pass bitvector dataflow analyses.
+--
+-- Parallel columns (aligned with a future GPU `IrSlab`):
+--   * `headers: PackedCol NodeId NodeHeader`  (8B/node: core-tag | flags | arity | local-id)
+--   * `spans:   PackedCol NodeId CompactSpan` (16B/node)
+--   * `lhs:     PackedCol NodeId U64`         (8B/node: child NodeId / SymId / local-id)
+--   * `rhs:     PackedCol NodeId U64`         (8B/node: child NodeId / ExtraRange len)
+--   * `types:   DenseCol NodeId UType`        (per-node Core type)
+--   * `extra:   ExtraPool`                    (contiguous U64 operand lists)
+--   * `strings: InternPool`                   (interned symbol/op/ctor names)
+--
+-- Post-order invariant: every child `NodeId` is strictly smaller than its
+-- parent `NodeId`, enabling bottom-up analyses via flat linear loops with
+-- zero recursion and zero heap-pointer chasing.
+
+import cinch/core/syntax (
+  CAlternative, CApply, CApplyEff, CArgument, CCase, CCast, CDecision, CDischarge, CErasedApply,
+  CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CJoin, CLambda, CLet, CLocal,
+  CMemoScope, CMethod, CPAs, CPConstructor, CPField, CPTuple, CPVar, CPolyElim, CPolyIntro,
+  CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions,
+  CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith,
+  CorePattern, CoreTerm, core-type
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/soa/index (
+  ExtraPool, ExtraRange, MkNodeHeader, NodeHeader, NodeId, SymId, extra-empty, extra-push-all,
+  nat-to-u64-clamped, node-id-raw, sym-id-raw, u64-to-nat-clamped
+)
+import cinch/soa/intern (InternPool, intern, intern-empty)
+import cinch/soa/storable (
+  CompactSpan, DenseCol, PackedCol, compact-span-from, dcol-empty, dcol-get-or, dcol-push,
+  pcol-empty, pcol-get-or, pcol-push
+)
+import cinch/soa/table (DenseBitSet, bitset-empty, bitset-set, bitset-test)
+import cinch/type/syntax (UError, UType)
+import data/bool
+import data/hash-map (HashMap, empty, insert-nat, lookup-nat)
+import data/list (reverse)
+import data/list as list
+import data/machine (
+  eq-u64, eq-u8, lt-u64, u32-to-u64, wrapping-add-u64, wrapping-u64-to-u16, wrapping-u64-to-u32
+)
+import data/option (None, Option, Some)
+import text/lex/token (Span)
+
+export core-tag-other, core-tag-local, core-tag-use, core-tag-let, core-tag-lambda
+export core-tag-case, core-tag-alt, core-tag-if, core-tag-apply, core-tag-tuple
+export core-tag-prim, core-tag-rec, core-tag-wrapper, core-tag-handle, core-tag-spawn
+export CoreArena (..), core-arena-empty, core-arena-node-count, core-arena-header
+export core-arena-lhs, core-arena-rhs, core-arena-type
+export core-arena-flatten, core-arena-referenced-locals, core-arena-local-use-counts
+export core-arena-mentions-local
+
+-- ------------------------------------------------------------------
+-- Dense 1-byte Core node tags
+-- ------------------------------------------------------------------
+
+core-tag-other: U8
+core-tag-other = 0
+core-tag-local: U8
+core-tag-local = 1
+core-tag-use: U8
+core-tag-use = 2
+core-tag-let: U8
+core-tag-let = 3
+core-tag-lambda: U8
+core-tag-lambda = 4
+core-tag-case: U8
+core-tag-case = 5
+core-tag-alt: U8
+core-tag-alt = 6
+core-tag-if: U8
+core-tag-if = 7
+core-tag-apply: U8
+core-tag-apply = 8
+core-tag-tuple: U8
+core-tag-tuple = 9
+core-tag-prim: U8
+core-tag-prim = 10
+core-tag-rec: U8
+core-tag-rec = 11
+core-tag-wrapper: U8
+core-tag-wrapper = 12
+core-tag-handle: U8
+core-tag-handle = 13
+core-tag-spawn: U8
+core-tag-spawn = 14
+
+zero-span: Span
+zero-span = Span 0 0 1 1
+
+zero-header: NodeHeader
+zero-header = MkNodeHeader 0 0 0 0
+
+-- ------------------------------------------------------------------
+-- CoreArena: parallel byte-packed columns + ExtraPool + InternPool
+-- ------------------------------------------------------------------
+
+data CoreArena = {
+  headers: PackedCol NodeId NodeHeader,
+  spans: PackedCol NodeId CompactSpan,
+  lhs: PackedCol NodeId U64,
+  rhs: PackedCol NodeId U64,
+  types: DenseCol NodeId UType,
+  extra: ExtraPool,
+  strings: InternPool,
+  count: U64,
+}
+
+core-arena-empty: CoreArena
+core-arena-empty = CoreArena {
+  headers = pcol-empty,
+  spans = pcol-empty,
+  lhs = pcol-empty,
+  rhs = pcol-empty,
+  types = dcol-empty,
+  extra = extra-empty,
+  strings = intern-empty,
+  count = 0,
+}
+
+core-arena-node-count: CoreArena -> U64
+core-arena-node-count a = a.count
+
+core-arena-header: CoreArena -> NodeId -> NodeHeader
+core-arena-header a nid = pcol-get-or zero-header a.headers nid
+
+core-arena-lhs: CoreArena -> NodeId -> U64
+core-arena-lhs a nid = pcol-get-or 0 a.lhs nid
+
+core-arena-rhs: CoreArena -> NodeId -> U64
+core-arena-rhs a nid = pcol-get-or 0 a.rhs nid
+
+core-arena-type: CoreArena -> NodeId -> UType
+core-arena-type a nid = dcol-get-or UError a.types nid
+
+core-intern: CoreArena -> String -> (CoreArena, SymId)
+core-intern a s =
+  let (pool1, sid) = intern a.strings s
+  in (CoreArena { ..a, strings = pool1 }, sid)
+
+core-push-extra: CoreArena -> list/List U64 -> (CoreArena, ExtraRange)
+core-push-extra a ws =
+  let (ex1, rng) = extra-push-all a.extra ws
+  in (CoreArena { ..a, extra = ex1 }, rng)
+
+core-push-node: CoreArena -> U8 -> U8 -> U16 -> U32 -> Span -> UType -> U64 -> U64 -> (CoreArena, NodeId)
+core-push-node a tag flg arity aux sp ty l r =
+  let
+    (h1, nid) = pcol-push a.headers (MkNodeHeader tag flg arity aux)
+    (s1, _) = pcol-push a.spans (compact-span-from sp)
+    (l1, _) = pcol-push a.lhs l
+    (r1, _) = pcol-push a.rhs r
+    (t1, _) = dcol-push a.types ty
+    a1 = CoreArena {
+      ..a,
+      headers = h1,
+      spans = s1,
+      lhs = l1,
+      rhs = r1,
+      types = t1,
+      count = wrapping-add-u64 a.count 1,
+    }
+  in (a1, nid)
+
+-- ------------------------------------------------------------------
+-- Post-order CoreTerm flattening
+-- ------------------------------------------------------------------
+
+collect-pat-bound-ids: CorePattern -> list/List U64 -> list/List U64
+collect-pat-bound-ids pat acc = case pat of
+  CPVar _ _ id _ -> nat-to-u64-clamped id : acc
+  CPAs _ _ id _ inner -> collect-pat-bound-ids inner (nat-to-u64-clamped id : acc)
+  CPConstructor _ _ _ _ _ fields -> collect-pat-bound-ids fields acc
+  CPTuple _ _ fields -> collect-pat-bound-ids fields acc
+  CPField _ first rest -> collect-pat-bound-ids rest (collect-pat-bound-ids first acc)
+  _ -> acc
+
+#[diverges]
+flatten-arg-chain: CoreArena -> CoreTerm -> list/List U64 -> (CoreArena, list/List U64)
+flatten-arg-chain a chain acc = case chain of
+  CArgument _ item rest ->
+    let (a1, cid) = flatten-term a item
+    in flatten-arg-chain a1 rest (node-id-raw cid : acc)
+  _ -> (a, reverse acc)
+
+#[diverges]
+flatten-alts: CoreArena -> CoreTerm -> list/List U64 -> (CoreArena, list/List U64)
+flatten-alts a chain acc = case chain of
+  CAlternative sp pat body rest ->
+    let
+      bound = collect-pat-bound-ids pat []
+      (a1, rng) = core-push-extra a bound
+      (a2, bid) = flatten-term a1 body
+      (a3, aid) = core-push-node a2 core-tag-alt 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp (core-type body) (node-id-raw bid) (u32-to-u64 rng.len)
+    in flatten-alts a3 rest (node-id-raw aid : acc)
+  _ -> (a, reverse acc)
+
+#[diverges]
+flatten-rec-members: CoreArena -> CoreTerm -> list/List U64 -> list/List U64 -> (CoreArena, list/List U64, list/List U64)
+flatten-rec-members a chain ids vals = case chain of
+  CRecursiveBinding id _ val rest ->
+    let (a1, vid) = flatten-term a val
+    in flatten-rec-members a1 rest (nat-to-u64-clamped id : ids) (node-id-raw vid : vals)
+  _ -> (a, reverse ids, reverse vals)
+
+#[diverges]
+flatten-handler-ops: CoreArena -> CoreTerm -> list/List U64 -> (CoreArena, list/List U64)
+flatten-handler-ops a chain acc = case chain of
+  CHandlerOperation _ _ _ _ body rest ->
+    let (a1, bid) = flatten-term a body
+    in flatten-handler-ops a1 rest (node-id-raw bid : acc)
+  _ -> (a, reverse acc)
+
+#[diverges]
+flatten-term: CoreArena -> CoreTerm -> (CoreArena, NodeId)
+flatten-term a term = case term of
+  CLocal sp ty id _ _ ->
+    let raw = nat-to-u64-clamped id
+    in core-push-node a core-tag-local 0 0 (wrapping-u64-to-u32 raw) sp ty raw 0
+  CUse sp ty (GlobalSymbol name) role _ ->
+    let
+      (a1, sid) = core-intern a name
+      flg = if role == "constructor" then (1: U8) else if role == "foreign" then (2: U8) else (0: U8)
+    in core-push-node a1 core-tag-use flg 0 0 sp ty (sym-id-raw sid) 0
+  CQualifiedUse sp ty (GlobalSymbol name) role _ _ ->
+    let
+      (a1, sid) = core-intern a name
+      flg = if role == "constructor" then (1: U8) else if role == "foreign" then (2: U8) else (3: U8)
+    in core-push-node a1 core-tag-use flg 0 0 sp ty (sym-id-raw sid) 0
+  CMethod sp ty name _ slot _ _ ->
+    let (a1, sid) = core-intern a name
+    in core-push-node a1 core-tag-use 4 0 (wrapping-u64-to-u32 (nat-to-u64-clamped slot)) sp ty (sym-id-raw sid) 0
+  CLet sp ty id _ _ rhs body ->
+    let
+      (a1, rid) = flatten-term a rhs
+      (a2, bid) = flatten-term a1 body
+      raw = nat-to-u64-clamped id
+    in core-push-node a2 core-tag-let 0 2 (wrapping-u64-to-u32 raw) sp ty (node-id-raw rid) (node-id-raw bid)
+  CLambda sp ty pat body ->
+    let
+      bound = collect-pat-bound-ids pat []
+      (a1, rng) = core-push-extra a bound
+      (a2, bid) = flatten-term a1 body
+    in core-push-node a2 core-tag-lambda 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp ty (node-id-raw bid) (u32-to-u64 rng.len)
+  CCase sp ty scrut alts ->
+    let
+      (a1, sid) = flatten-term a scrut
+      (a2, aids) = flatten-alts a1 alts []
+      (a3, rng) = core-push-extra a2 aids
+    in core-push-node a3 core-tag-case 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp ty (node-id-raw sid) (u32-to-u64 rng.len)
+  CIf sp ty cond yes no ->
+    let
+      (a1, cid) = flatten-term a cond
+      (a2, yid) = flatten-term a1 yes
+      (a3, nid) = flatten-term a2 no
+      (a4, rng) = core-push-extra a3 [node-id-raw cid, node-id-raw yid, node-id-raw nid]
+    in core-push-node a4 core-tag-if 0 3 rng.start sp ty (u32-to-u64 rng.start) (u32-to-u64 rng.len)
+  CApply sp ty f x ->
+    let
+      (a1, fid) = flatten-term a f
+      (a2, xid) = flatten-term a1 x
+    in core-push-node a2 core-tag-apply 0 2 0 sp ty (node-id-raw fid) (node-id-raw xid)
+  CApplyEff sp ty _ f x ->
+    let
+      (a1, fid) = flatten-term a f
+      (a2, xid) = flatten-term a1 x
+    in core-push-node a2 core-tag-apply 1 2 0 sp ty (node-id-raw fid) (node-id-raw xid)
+  CErasedApply sp ty _ f x ->
+    let
+      (a1, fid) = flatten-term a f
+      (a2, xid) = flatten-term a1 x
+    in core-push-node a2 core-tag-apply 2 2 0 sp ty (node-id-raw fid) (node-id-raw xid)
+  CTuple sp ty fields ->
+    let
+      (a1, fids) = flatten-arg-chain a fields []
+      (a2, rng) = core-push-extra a1 fids
+    in core-push-node a2 core-tag-tuple 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp ty (u32-to-u64 rng.start) (u32-to-u64 rng.len)
+  CPrimitive sp ty op args ->
+    let
+      (a1, sid) = core-intern a op
+      (a2, aids) = flatten-arg-chain a1 args []
+      (a3, rng) = core-push-extra a2 aids
+    in core-push-node a3 core-tag-prim 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp ty (sym-id-raw sid) (u32-to-u64 rng.len)
+  CRecursiveFunctions sp ty members body ->
+    let
+      (a1, _, vids) = flatten-rec-members a members [] []
+      (a2, rng) = core-push-extra a1 vids
+      (a3, bid) = flatten-term a2 body
+    in core-push-node a3 core-tag-rec 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp ty (node-id-raw bid) (u32-to-u64 rng.len)
+  CRecursiveValues sp ty _ members body ->
+    let
+      (a1, _, vids) = flatten-rec-members a members [] []
+      (a2, rng) = core-push-extra a1 vids
+      (a3, bid) = flatten-term a2 body
+    in core-push-node a3 core-tag-rec 1 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp ty (node-id-raw bid) (u32-to-u64 rng.len)
+  CWith sp ty _ val body ->
+    let
+      (a1, vid) = flatten-term a val
+      (a2, bid) = flatten-term a1 body
+    in core-push-node a2 core-tag-handle 0 2 0 sp ty (node-id-raw vid) (node-id-raw bid)
+  CHandler sp ty ret ops ->
+    let
+      (a1, rid) = flatten-term a ret
+      (a2, oids) = flatten-handler-ops a1 ops []
+      (a3, rng) = core-push-extra a2 oids
+    in core-push-node a3 core-tag-handle 1 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp ty (node-id-raw rid) (u32-to-u64 rng.len)
+  CHandle sp ty _ _ body h ->
+    let
+      (a1, bid) = flatten-term a body
+      (a2, hid) = flatten-term a1 h
+    in core-push-node a2 core-tag-handle 2 2 0 sp ty (node-id-raw bid) (node-id-raw hid)
+  CScope sp ty _ _ cb ->
+    let (a1, cid) = flatten-term a cb
+    in core-push-node a1 core-tag-wrapper 1 1 0 sp ty (node-id-raw cid) 0
+  CMemoScope sp ty _ body ->
+    let (a1, bid) = flatten-term a body
+    in core-push-node a1 core-tag-wrapper 2 1 0 sp ty (node-id-raw bid) 0
+  CSpawn sp ty tok body ->
+    let
+      (a1, tid) = flatten-term a tok
+      (a2, bid) = flatten-term a1 body
+    in core-push-node a2 core-tag-spawn 0 2 0 sp ty (node-id-raw tid) (node-id-raw bid)
+  CJoin sp ty tok handles ->
+    let
+      (a1, tid) = flatten-term a tok
+      (a2, hids) = flatten-arg-chain a1 handles []
+      (a3, rng) = core-push-extra a2 hids
+    in core-push-node a3 core-tag-spawn 1 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp ty (node-id-raw tid) (u32-to-u64 rng.len)
+  CDecision sp ty _ cond ->
+    let (a1, cid) = flatten-term a cond
+    in core-push-node a1 core-tag-wrapper 3 1 0 sp ty (node-id-raw cid) 0
+  CPolyIntro sp ty _ body ->
+    let (a1, bid) = flatten-term a body
+    in core-push-node a1 core-tag-wrapper 4 1 0 sp ty (node-id-raw bid) 0
+  CPolyElim sp ty val _ ->
+    let (a1, vid) = flatten-term a val
+    in core-push-node a1 core-tag-wrapper 5 1 0 sp ty (node-id-raw vid) 0
+  CQualIntro sp ty _ body ->
+    let (a1, bid) = flatten-term a body
+    in core-push-node a1 core-tag-wrapper 6 1 0 sp ty (node-id-raw bid) 0
+  CQualElim sp ty val _ ->
+    let (a1, vid) = flatten-term a val
+    in core-push-node a1 core-tag-wrapper 7 1 0 sp ty (node-id-raw vid) 0
+  CGuard sp ty cond body ->
+    let
+      (a1, cid) = flatten-term a cond
+      (a2, bid) = flatten-term a1 body
+    in core-push-node a2 core-tag-wrapper 8 2 0 sp ty (node-id-raw cid) (node-id-raw bid)
+  CProved sp ty _ body ->
+    let (a1, bid) = flatten-term a body
+    in core-push-node a1 core-tag-wrapper 9 1 0 sp ty (node-id-raw bid) 0
+  CRefine sp ty _ body ->
+    let (a1, bid) = flatten-term a body
+    in core-push-node a1 core-tag-wrapper 10 1 0 sp ty (node-id-raw bid) 0
+  CRefineProof sp ty _ body ->
+    let (a1, bid) = flatten-term a body
+    in core-push-node a1 core-tag-wrapper 11 1 0 sp ty (node-id-raw bid) 0
+  CForget sp ty body ->
+    let (a1, bid) = flatten-term a body
+    in core-push-node a1 core-tag-wrapper 12 1 0 sp ty (node-id-raw bid) 0
+  CCast sp ty body ->
+    let (a1, bid) = flatten-term a body
+    in core-push-node a1 core-tag-wrapper 13 1 0 sp ty (node-id-raw bid) 0
+  CRequire sp ty body ->
+    let (a1, bid) = flatten-term a body
+    in core-push-node a1 core-tag-wrapper 14 1 0 sp ty (node-id-raw bid) 0
+  CDischarge sp ty _ _ body ->
+    let (a1, bid) = flatten-term a body
+    in core-push-node a1 core-tag-wrapper 15 1 0 sp ty (node-id-raw bid) 0
+  other ->
+    core-push-node a core-tag-other 0 0 0 zero-span (core-type other) 0 0
+
+core-arena-flatten: CoreTerm -> (CoreArena, NodeId)
+core-arena-flatten term = flatten-term core-arena-empty term
+
+-- ------------------------------------------------------------------
+-- Single-pass flat column analyses (zero heap pointer chasing!)
+-- ------------------------------------------------------------------
+
+#[diverges]
+scan-referenced-locals: CoreArena -> U64 -> U64 -> DenseBitSet -> DenseBitSet
+scan-referenced-locals a i n bs =
+  if lt-u64 i n then
+    let
+      nid = NodeId i
+      next-bs = case core-arena-header a nid of
+        MkNodeHeader tag _ _ _ | eq-u8 tag core-tag-local ->
+          bitset-set bs (core-arena-lhs a nid)
+        _ -> bs
+    in scan-referenced-locals a (wrapping-add-u64 i 1) n next-bs
+  else bs
+
+-- | Compute the dense bitset of all local variable IDs referenced in the arena
+-- in a single linear scan over the 8-byte `headers` column.
+core-arena-referenced-locals: CoreArena -> DenseBitSet
+core-arena-referenced-locals a = scan-referenced-locals a 0 a.count bitset-empty
+
+#[diverges]
+scan-local-use-counts: CoreArena -> U64 -> U64 -> HashMap Nat Nat -> HashMap Nat Nat
+scan-local-use-counts a i n counts =
+  if lt-u64 i n then
+    let
+      nid = NodeId i
+      next-counts = case core-arena-header a nid of
+        MkNodeHeader tag _ _ _ | eq-u8 tag core-tag-local ->
+          let
+            k = u64-to-nat-clamped (core-arena-lhs a nid)
+            prev = case lookup-nat k counts of Some c -> c; None -> 0
+          in insert-nat k (prev + 1) counts
+        _ -> counts
+    in scan-local-use-counts a (wrapping-add-u64 i 1) n next-counts
+  else counts
+
+-- | Count occurrences of every local variable ID in one flat linear pass.
+core-arena-local-use-counts: CoreArena -> HashMap Nat Nat
+core-arena-local-use-counts a = scan-local-use-counts a 0 a.count empty
+
+core-arena-mentions-local: CoreArena -> Nat -> Bool
+core-arena-mentions-local a local-id =
+  bitset-test (core-arena-referenced-locals a) (nat-to-u64-clamped local-id)

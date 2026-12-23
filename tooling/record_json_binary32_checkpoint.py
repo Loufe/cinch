@@ -33,7 +33,7 @@ def main() -> None:
             assert receipt["provider_object_sha256"] == "46a7e57f467dd36135238903910feee82998526cbb3edaa94580a2a40ba47e64"
             assert "-O2" in receipt["raw_link_command"]
         for module, identity in receipt["sources"].items():
-            source = ROOT / "seed/prelude" / (module.replace(".", "/") + ".cinch")
+            source = ROOT / "packages/stdlib" / (module.replace(".", "/") + ".cinch")
             assert digest(source) == identity, (path, module)
         for suite in receipt["suites"]:
             fixture = ROOT / f"seed/tests/fixtures/json-codec-{suite['suite']}.cinch"
@@ -63,7 +63,7 @@ def main() -> None:
     for module in ["Binary32", "Value", "Codec"]:
         path = ROOT / f"build/json-binary32-docs/{module}.json"
         parsed = json.loads(path.read_text())
-        assert parsed["sourceSha256"] == digest(ROOT / f"seed/prelude/Text/Json/{module}.cinch")
+        assert parsed["sourceSha256"] == digest(ROOT / f"packages/stdlib/Text/Json/{module}.cinch")
         assert not parsed["diagnostics"] and not parsed["orphans"]
         declarations = list(parsed["declarations"])
         count = 0
@@ -78,7 +78,7 @@ def main() -> None:
                         "extract_sha256": digest(path)}
     foreign_path = ROOT / "compiler/evidence/stdlib/stdlib-json-binary32-foreign-results.json"
     foreign = json.loads(foreign_path.read_text())
-    assert foreign["production_source_sha256"] == digest(ROOT / "seed/prelude/Text/Json/Binary32.cinch")
+    assert foreign["production_source_sha256"] == digest(ROOT / "packages/stdlib/text/json/binary32.cinch")
     assert len(foreign["targets"]) == 2 and not foreign["foreign_execution_claimed"]
     assert {target["triple"] for target in foreign["targets"]} == {"wasm32-unknown-unknown", "aarch64-unknown-linux-gnu"}
     reference_path = ROOT / "seed/tests/fixtures/json-codec-float32-vectors.json"
@@ -87,14 +87,14 @@ def main() -> None:
     assert observations == {"float32_encoding": 425, "float32_conversion": 85, "typed": 90}
     report = {
         "status": "Exact binary32 increment; full 92-record JSON package remains partial",
-        "sources": {module: digest(ROOT / f"seed/prelude/Text/Json/{module}.cinch") for module in docs},
+        "sources": {module: digest(ROOT / f"packages/stdlib/Text/Json/{module}.cinch") for module in docs},
         "documentation": docs, "independent_observations_per_frontend": observations,
         "ownership_control_groups_per_frontend": 5, "retained_pipeline_iterations_per_control_run": 512,
         "same_selected_source_memory_processes": len(matrix) * 2, "matrices": matrix,
         "reference_fixture_sha256": digest(reference_path),
         "reference_generator_sha256": digest(ROOT / "tooling/go_json_codec_vectors.go"),
         "foreign_receipt": str(foreign_path.relative_to(ROOT)), "foreign_receipt_sha256": digest(foreign_path),
-        "rounding_review": "Compare exact normalized decimal coefficients against adjacent binary32 rational midpoints. Bound parsed exponent by input length plus 1000. Preserve all significant input digits and signed zero; refuse finite-range overflow through checked/typed APIs.",
+        "rounding_review": "Compare exact normalized decimal coefficients against adjacent binary32 rational midpoints. Bound parsed exponent by input length plus 1000. Preserve all significant input digits and signed zero; refuse finite/range overflow through checked/typed APIs.",
         "shortest_review": "Construct exact coefficient from significand times powers of 2 or 5. At each precision from 1 to 9, test the nearest ties-even coefficient then its neighbor; asymmetric power-of-two intervals require that second candidate. Choose the first exact parseback and apply JSON notation thresholds.",
         "historical_failures": "Rust v1/v2 stopped at new case layouts and v3 at inferred conditional refinement before selected v4 passed. Their durable logs/artifacts are separate epochs; no failure is relabeled as a successful observation.",
         "performance_status": "No JSON speedup claim; paired public pipeline benchmarks remain open.",

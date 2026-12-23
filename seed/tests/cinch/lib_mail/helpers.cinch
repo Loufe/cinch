@@ -1,0 +1,126 @@
+-- | Reference mail vector consumers.
+import text/mail as mail
+import data/bytes as bytes
+import data/string as string
+import data/list as list
+import text/mail (
+  NoAddress, ExpectedComma, ExpectedSingleAddress, EmptyGroup, GroupWithMultipleAddresses,
+  MissingAtOrAngleAddress, NoAngleAddress, UnclosedAngleAddress, BadComment, NoAddrSpec,
+  EmptyQuotedLocalPart, MissingAtInAddrSpec, NoDomain, InvalidAtom, LeadingDot, DoubleDot, TrailingDot,
+  InvalidUtf8, UnclosedQuotedString, BadQuotedCharacter, UnclosedDomainLiteral,
+  BadDomainLiteralCharacter, InvalidDomainLiteral, MissingWordInPhrase, UnknownCharset,
+  HeaderNotPresent, MalformedInitialLine, MalformedHeaderLine, EmptyMessage, BareCarriageReturn,
+  DateSyntax, Address, mail-address, address-name, mail-address-spec, address-to-string, parse-address,
+  parse-address-list, parse-address-bytes, parse-address-list-bytes, parse-date, Message, read-message,
+  message-header, message-body, header-date, header-address-list)
+import text/hex (decode)
+import text/text-proto (header-values, header-keys)
+import data/time/timestamp (to-unix-seconds)
+import data/time/offset (to-seconds)
+-- | Bytes from hex.
+b: String -> Bytes
+b hex = case decode hex of Ok v -> v; Err e -> bytes/new 0
+-- | A string from hex.
+t: String -> String
+t hex = case from-bytes (b hex) of Some s -> s; None -> "invalid"
+-- | The fixture's kind name for an error.
+kind: mail/Error -> String
+kind e = case e of
+  NoAddress -> "no-address"
+  ExpectedComma -> "expected-comma"
+  ExpectedSingleAddress -> "expected-single"
+  EmptyGroup -> "empty-group"
+  GroupWithMultipleAddresses -> "group-multiple"
+  MissingAtOrAngleAddress -> "missing-at-or-angle"
+  NoAngleAddress -> "no-angle"
+  UnclosedAngleAddress -> "unclosed-angle"
+  BadComment -> "bad-comment"
+  NoAddrSpec -> "no-addr-spec"
+  EmptyQuotedLocalPart -> "empty-quoted-local"
+  MissingAtInAddrSpec -> "missing-at-in-spec"
+  NoDomain -> "no-domain"
+  InvalidAtom -> "invalid-atom"
+  LeadingDot -> "leading-dot"
+  DoubleDot -> "double-dot"
+  TrailingDot -> "trailing-dot"
+  InvalidUtf8 at -> "invalid-utf8"
+  UnclosedQuotedString -> "unclosed-quoted"
+  BadQuotedCharacter at -> "bad-quoted-char"
+  UnclosedDomainLiteral -> "unclosed-literal"
+  BadDomainLiteralCharacter at -> "bad-literal-char"
+  InvalidDomainLiteral -> "invalid-literal"
+  MissingWordInPhrase inner -> string/concat "phrase:" (kind inner)
+  UnknownCharset name -> "charset"
+  HeaderNotPresent -> "not-present"
+  MalformedInitialLine -> "malformed-initial"
+  MalformedHeaderLine at -> "malformed-line"
+  EmptyMessage -> "empty-message"
+  BareCarriageReturn -> "bare-cr"
+  DateSyntax cause -> "date"
+-- | Addresses equal the expected (name, addr-spec) pairs in order.
+same: list/List Address -> list/List (String, String) -> Bool
+same got want = case got of
+  list/Nil -> (case want of list/Nil -> True; list/Cons w rest -> False)
+  list/Cons a more -> case want of
+    list/Nil -> False
+    list/Cons w rest -> case w of (name, addr) -> address-name a == name && mail-address-spec a == addr && same more rest
+-- | An address list row.
+many: Bytes -> String -> list/List (String, String) -> Bool
+many input error want = case parse-address-list-bytes input of
+  Ok got -> error == "" && same got want
+  Err e -> kind e == error
+-- | A single-address row.
+one: Bytes -> String -> list/List (String, String) -> Bool
+one input error want = case parse-address-bytes input of
+  Ok got -> error == "" && same (list/Cons got list/Nil) want
+  Err e -> kind e == error
+-- | A formatting row.
+shows: String -> String -> String -> Bool
+shows name addr expected = address-to-string (mail-address name addr) == expected
+-- | A message row: the same field names with the same values, and the same body.
+reads: Bytes -> String -> list/List (String, list/List String) -> String -> Bool
+reads input error fields body = case read-message input of
+  Err e -> kind e == error
+  Ok m -> error == "" && length-nat (header-keys (message-header m)) == length-nat fields && fields-match m fields
+    && text-is (message-body m) body
+-- | Every expected field has exactly the expected values.
+fields-match: Message -> list/List (String, list/List String) -> Bool
+fields-match m fields = case fields of
+  list/Nil -> True
+  list/Cons f rest -> case f of (key, values) -> values-match (header-values (message-header m) (to-bytes key)) values && fields-match m rest
+-- | Values equal in order.
+values-match: list/List Bytes -> list/List String -> Bool
+values-match got want = case got of
+  list/Nil -> (case want of list/Nil -> True; list/Cons w rest -> False)
+  list/Cons g more -> case want of list/Nil -> False; list/Cons w rest -> text-is g w && values-match more rest
+-- | Whether bytes spell a string.
+text-is: Bytes -> String -> Bool
+text-is got want = case from-bytes got of Some s -> s == want; None -> False
+-- | A date row: the instant and the offset in seconds.
+dated: String -> String -> I64 -> I64 -> Bool
+dated input error unix offset = case parse-date input of
+  Err e -> kind e == error
+  Ok found -> case found of (stamp, off) -> error == "" && to-unix-seconds stamp == unix && to-seconds off == offset
+-- | The obsolete North American zone names carry their RFC 5322 offsets.
+named-zones: Unit -> Bool
+named-zones unit =
+  dated "Fri, 21 Nov 1997 09:55:06 CST" "" 880127706 (-21600)
+    && dated "Fri, 21 Nov 1997 09:55:06 EDT" "" 880120506 (-14400)
+    && dated "Fri, 21 Nov 97 09:55:06 PST" "" 880134906 (-28800)
+    && dated "Fri, 21 Nov 1997 09:55:06 XYZ" "date" 0 0
+-- | Header accessors and error messages.
+accessors: Unit -> Bool
+accessors unit = (case parse-address-list "Ann <a@b>, c@d" of Ok l -> length-nat l == 2; Err e -> False)
+  && (case parse-address "Ann <a@b>" of Ok a -> address-name a == "Ann"; Err e -> False)
+  && (case read-message (to-bytes "From: Ann <a@b>, c@d\r\nDate: Tue, 1 Jul 2003 10:52:37 +0200\r\n\r\nhi") of
+  Err e -> False
+  Ok m ->
+    mail/header-get m "from" == "Ann <a@b>, c@d" && mail/header-get m "Cc" == ""
+      && (case header-address-list m "From" of Ok l -> length-nat l == 2; Err e -> False)
+      && (case header-address-list m "To" of Err HeaderNotPresent -> True; other -> False)
+      && (case header-date m of Ok (stamp, off) -> to-unix-seconds stamp == 1057049557; Err e -> False)
+      && mail/error-message (MissingWordInPhrase UnclosedQuotedString) == "mail: missing word in phrase: mail: unclosed quoted-string"
+      && mail/error-message (InvalidUtf8 3) == "mail: invalid utf-8 at byte 3")
+-- | Index of the first failing row, or 200 when all pass.
+first: list/List Bool -> Int -> Int
+first values i = case values of list/Nil -> 200; list/Cons x rest -> if x then first rest (i + 1) else i

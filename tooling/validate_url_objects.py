@@ -13,12 +13,12 @@ def source() -> str:
     """Extract the maintained primitive declarations and retain every kernel in one reachable entry."""
     result = "-- | Actual URL foreign-object kernels.\nmodule Main where\n  import Data.Bytes\n  import Data.Machine\n"
     for module, names in [("Codec", ["load-eight", "load-one", "classify-one", "classify-eight", "decode-flags-eight", "hex-pair"]), ("Scan", ["mask-eight", "population"])]:
-        text = (ROOT / f"seed/prelude/Text/Url/{module}.cinch").read_text()
+        text = (ROOT / f"packages/stdlib/Text/Url/{module}.cinch").read_text()
         for name in names:
             start = text.index(f"  prim {name} ::")
             end = text.find("\n  -- |", start)
             result += "\n  -- | Actual retained URL primitive.\n" + text[start:end if end != -1 else None]
-    return result + "\n  -- | Retain backing storage throughout one exact private load.\n  keep :: forall a. Bytes -> a -> a\n  keep bytes value = case bytes-len bytes of _ -> value\n  -- | Retain every actual primitive without foreign execution.\n  main :: Int\n  main = let bytes = bytes-new 8 in let address = bytes-data bytes in let word = keep bytes (load-eight address) in let byte = keep bytes (load-one address) in let single = classify-one byte byte in let encoded = classify-eight word byte in let decoded = decode-flags-eight word byte in let mask = mask-eight word single decoded in let count = population mask in let pair = hex-pair byte single in let folded = bit-xor-u64 count (u16-to-u64 pair) in if eq-u64 folded encoded then 0 else 1\n"
+    return result + "\n  -- | Retain backing storage throughout one exact private load.\n  keep :: forall a. Bytes -> a -> a\n  keep bytes value = case bytes/len bytes of _ -> value\n  -- | Retain every actual primitive without foreign execution.\n  main :: Int\n  main = let bytes = bytes/new 8 in let address = bytes-data bytes in let word = keep bytes (load-eight address) in let byte = keep bytes (load-one address) in let single = classify-one byte byte in let encoded = classify-eight word byte in let decoded = decode-flags-eight word byte in let mask = mask-eight word single decoded in let count = population mask in let pair = hex-pair byte single in let folded = bit-xor-u64 count (u16-to-u64 pair) in if eq-u64 folded encoded then 0 else 1\n"
 
 
 def main() -> None:

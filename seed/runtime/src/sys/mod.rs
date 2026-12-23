@@ -174,6 +174,7 @@ pub(crate) fn getrandom(buf: &mut [u8]) -> (i64, i64) {
 }
 
 /// Close `fd`: 0, or `-1` and the error number.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn close(fd: i64) -> (i64, i64) {
     back::close(fd)
 }
@@ -288,13 +289,6 @@ pub(crate) fn tcp_buffer(fd: i64, send: bool, size: i32) -> (i64, i64) {
 /// NUL of its own is `EINVAL`.
 pub(crate) fn open(path: &[u8], flags: i32) -> (i64, i64) {
     with_name(path, |name| back::open(name, flags)).unwrap_or_else(|e| (-1, e))
-}
-
-/// Open `path` read only, close on exec: a descriptor, or `-1` and the
-/// error number. The one open every file read starts with, so the flags
-/// stay on this side of the seam.
-pub(crate) fn open_read(path: &[u8]) -> (i64, i64) {
-    with_name(path, back::open_read).unwrap_or_else(|e| (-1, e))
 }
 
 /// The environment entry `name` names (bytes without a NUL), or `None`
@@ -610,35 +604,8 @@ pub(crate) fn ppoll_fds(fds: &mut [PollFd], timeout_ms: Option<u64>) -> (i64, i6
     back::ppoll_fds(fds, timeout_ms)
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) use back::Kevent;
-
-#[cfg(target_os = "macos")]
-pub(crate) fn kqueue_create() -> (i64, i64) {
-    back::kqueue_create()
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn kevent_wait(
-    kq: i64,
-    changes: &[Kevent],
-    events: &mut [Kevent],
-    timeout_ms: Option<u64>,
-) -> (i64, i64) {
-    back::kevent_wait(kq, changes, events, timeout_ms)
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn open_evtonly(path: &[u8]) -> (i64, i64) {
-    match with_name(path, back::open_evtonly) {
-        Ok(res) => res,
-        Err(e) => (-1, e),
-    }
-}
-
 #[cfg(any(
     target_os = "linux",
-    target_os = "macos",
     target_os = "freebsd",
     target_os = "openbsd",
     target_os = "netbsd",

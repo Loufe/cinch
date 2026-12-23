@@ -35,6 +35,8 @@
 , repository ? "https://github.com/iand675/cinch.git"
 , fetchPinned ? (rev: builtins.fetchGit { url = repository; inherit rev; allRefs = true; })
 , llvmPackages ? pkgs.llvmPackages_20
+  # Optional, explicit input to a full incremental build. No ambient host cache.
+, previous ? null
 , jobs ? 4
 }:
 
@@ -63,12 +65,17 @@ let
     (lib.fileset.maybeMissing (src + "/seed/runtime/build.rs"))
     (lib.fileset.maybeMissing (src + "/seed/runtime/abi_source_manifest.rs"))
   ];
-  bootstrapSourceFiles = [ (crateSources "cinch-bootstrap") ] ++ runtimeSourceFiles;
+  # Integration tests do not participate in cargo build, the pins or the ladder.
+  bootstrapSourceFiles = [
+    (src + "/tools/cinch-bootstrap/Cargo.toml")
+    (src + "/tools/cinch-bootstrap/Cargo.lock")
+    (src + "/tools/cinch-bootstrap/src")
+  ] ++ runtimeSourceFiles;
   # Runtime admission captures this same native input closure, even when only
   # the selfhosted compiler is being built. Never admit a partial input set.
   nativeSeedSourceFiles = [
     (src + "/seed/src")
-    (src + "/seed/prelude")
+    (src + "/packages/stdlib")
     (src + "/seed/Cargo.toml")
     (src + "/seed/Cargo.lock")
     (src + "/seed/.cargo/config.toml")
@@ -77,6 +84,10 @@ let
     (path: src + "/tooling/tree-sitter-cinch/${path}")
     [ "grammar.js" "tree-sitter.json" "src/scanner.c"
       "Cargo.toml" "bindings/rust/build.rs" "bindings/rust/lib.rs" ];
+  # The base library is `packages/stdlib`; a revision from before it moved
+  # there keeps it inside the seed directory.
+  hasSharedBase = tree: builtins.pathExists (tree + "/packages/stdlib/package.toml");
+
   seedUsesBootstrapLibrary = tree: seedDir:
     ((builtins.fromTOML (builtins.readFile (tree + "/${seedDir}/Cargo.toml"))).dependencies or {})
       ? cinch-bootstrap;
@@ -150,6 +161,59 @@ let
   cinch-unicode-tools = stdTool "cinch-unicode-tools" [];
   cinch-base32-bench = stdTool "cinch-base32-bench" [];
 
+  # Pure-std Rust `cinch-llvm-daemon` frontend/socket orchestrator (zero external crates).
+  cinch-llvm-daemon = pkgs.stdenv.mkDerivation {
+    pname = "cinch-llvm-daemon";
+    version = "0.1.0";
+    src = select [ (crateSources "cinch-llvm-daemon") ];
+    nativeBuildInputs = [ pkgs.cargo pkgs.rustc ];
+    dontConfigure = true;
+    buildPhase = ''
+      export HOME=$TMPDIR/home; mkdir -p "$HOME"
+      cargo build --release --offline \
+        --manifest-path tools/cinch-llvm-daemon/Cargo.toml \
+        --target-dir "$TMPDIR/target" -j "$NIX_BUILD_CORES"
+    '';
+    installPhase = ''
+      mkdir -p $out/bin
+      cp "$TMPDIR/target/release/cinch-llvm-daemon" "$out/bin/"
+    '';
+  };
+
+  # Native C++ `libLLVM` (`IRSLAB1` -> `llvm::IRBuilder` -> `PassBuilder` -> `TargetMachine`)
+  # resident daemon & one-shot `.o` emitter built strictly against Nix `llvmPackages.libllvm` + `lld`.
+  cinch-llvm-daemon-native = pkgs.stdenv.mkDerivation {
+    pname = "cinch-llvm-daemon-native";
+    version = "0.1.0";
+    src = select [ (src + "/tools/cinch-llvm-daemon/cpp") ];
+    nativeBuildInputs = [ llvmPackages.clang llvmPackages.libllvm.dev ];
+    buildInputs = [
+      llvmPackages.libllvm.lib
+      llvmPackages.lld
+      pkgs.zlib
+      pkgs.zstd
+      pkgs.libxml2
+    ] ++ lib.optionals pkgs.stdenv.isLinux [
+      pkgs.ncurses
+    ];
+    dontConfigure = true;
+    buildPhase = ''
+      LLVM_CFG="${llvmPackages.libllvm.dev}/bin/llvm-config"
+      LLVM_LIBS="$("$LLVM_CFG" --link-shared --libs 2>/dev/null || "$LLVM_CFG" --libs core passes native target)"
+      ${llvmPackages.clang}/bin/clang++ -std=c++17 -O2 \
+        tools/cinch-llvm-daemon/cpp/llvm_daemon.cpp \
+        $("$LLVM_CFG" --cxxflags --ldflags) \
+        $LLVM_LIBS \
+        $("$LLVM_CFG" --system-libs) \
+        -Wl,-rpath,${llvmPackages.libllvm.lib}/lib \
+        -o cinch-llvm-daemon-native
+    '';
+    installPhase = ''
+      mkdir -p $out/bin
+      cp cinch-llvm-daemon-native $out/bin/cinch-llvm-daemon-native
+    '';
+  };
+
   # One release build of a pinned revision's compiler. Nothing from the
   # current tree enters it.
   #
@@ -166,6 +230,7 @@ let
       tree = fetchPinned lock.revision;
       seedDir = if builtins.pathExists (tree + "/seed/Cargo.toml") then "seed" else "compiler";
       usesBootstrap = seedUsesBootstrapLibrary tree seedDir;
+      sharedBase = hasSharedBase tree;
     in
     pkgs.rustPlatform.buildRustPackage {
       pname = "cinch-${name}";
@@ -173,12 +238,9 @@ let
       src = tree;
       sourceRoot = "source/${seedDir}";
       cargoLock.lockFile = tree + "/${seedDir}/Cargo.lock";
-      nativeBuildInputs = [ pkgs.tree-sitter pkgs.nodejs pkgs.patch ];
+      nativeBuildInputs = [ pkgs.tree-sitter pkgs.nodejs ];
       postUnpack = ''
         chmod -R u+w source
-        ${lib.optionalString (lock ? patch) ''
-          patch --batch -p1 -d source -i ${src + "/${lock.patch}"}
-        ''}
       '';
       buildPhase = ''
         runHook preBuild
@@ -188,6 +250,10 @@ let
         ${lib.optionalString usesBootstrap ''
           mkdir -p $out/src/tools
           cp -r ../tools/cinch-bootstrap $out/src/tools/cinch-bootstrap
+        ''}
+        ${lib.optionalString sharedBase ''
+          mkdir -p $out/src/packages
+          cp -r ../packages/stdlib $out/src/packages/stdlib
         ''}
         # The vendoring configuration was written for the unpacked tree, and
         # Cargo looks for it upward from the directory it runs in.
@@ -224,6 +290,7 @@ let
     # files and directories, so archive each one whole.
     tar --hard-dereference --sort=name --mtime=@1 --owner=0 --group=0 --numeric-owner -cf $out \
       ${seedDir} ${lib.optionalString (seedUsesBootstrapLibrary tree seedDir) "tools/cinch-bootstrap"} \
+      ${lib.optionalString (hasSharedBase tree) "packages/stdlib"} \
       $(for f in grammar.js tree-sitter.json src/scanner.c Cargo.toml bindings/rust/build.rs bindings/rust/lib.rs; do
         [ -e tooling/tree-sitter-cinch/$f ] && echo tooling/tree-sitter-cinch/$f; done)
   '';
@@ -240,7 +307,7 @@ let
   );
 
   tools = [
-    cinch-bootstrap-tools pkgs.cargo pkgs.rustc pkgs.patch pkgs.gnutar
+    cinch-bootstrap-tools pkgs.cargo pkgs.rustc pkgs.gnutar
     llvmPackages.clang llvmPackages.llvm llvmPackages.bintools
   ];
 
@@ -257,8 +324,8 @@ let
   # Only what the pins and their driver read.
   pinSourceFiles = bootstrapSourceFiles ++ [
     (src + "/compiler/pins/stage0.lock.json") (src + "/compiler/pins/library-provider.lock.json")
-    (src + "/compiler/pins/library-object-roots.json") (src + "/compiler/seed")
-    (src + "/compiler/Cinch.RuntimeAbi.cinch")
+    (src + "/compiler/pins/library-object-roots.json")
+    (src + "/compiler/cinch/runtime-abi.cinch")
   ];
   pinSources = select pinSourceFiles;
 
@@ -283,9 +350,10 @@ let
   # travel together; omitting native inputs disables selected-runtime admission.
   ladderSources = select (pinSourceFiles ++ nativeSeedSourceFiles ++ [
     (lib.fileset.maybeMissing (src + "/compiler/pins/module-object-roots.json"))
+    (src + "/packages/terminal-ui")
     (lib.fileset.fileFilter
-      (file: lib.hasPrefix "Cinch." file.name && file.hasExt "cinch")
-      (src + "/compiler"))
+      (file: lib.hasSuffix ".cinch" file.name)
+      (src + "/compiler/cinch"))
     (src + "/compiler/programs/Run.Pipeline.cinch")
     (src + "/examples/compiler/fib.cinch")
   ]);
@@ -300,9 +368,30 @@ let
     buildPhase = ''
       ${environment}
       export CINCH_BOOTSTRAP_BUILD=$out
-      mkdir -p $out
+      # Keep the content-addressed native objects and the matching profile.
+      # Never carry forward stage receipts, binaries or frontend results.
+      export CINCH_SHARED_CACHE="$TMPDIR/cache"
+      mkdir -p "$out" "$CINCH_SHARED_CACHE"
+      ${lib.optionalString (previous != null) ''
+        cp -R ${previous}/reuse/. "$CINCH_SHARED_CACHE/"
+        # Advisory roots avoid a second frontend walk to rediscover the
+        # same specializations. The driver prunes obsolete requests.
+        if test -f ${previous}/stage2/discovered-roots.json; then
+          cp ${previous}/stage2/discovered-roots.json "$CINCH_SHARED_CACHE/module-roots.json"
+        fi
+        chmod -R u+w "$CINCH_SHARED_CACHE"
+        # Hits are touched by ObjectCache. Omit unused inherited objects.
+        touch "$TMPDIR/before"
+        touch -t 200001010000 "$CINCH_SHARED_CACHE"/shard-cache/*.o
+      ''}
       cinch-bootstrap hydrate --from ${pins}
       cinch-bootstrap check -j ${toString jobs}
+      ${lib.optionalString (previous != null) ''
+        find "$CINCH_SHARED_CACHE/shard-cache" -name '*.o' ! -newer "$TMPDIR/before" -delete
+      ''}
+      mkdir -p "$out/reuse/pgo"
+      cp "$CINCH_SHARED_CACHE"/pgo/*-cinch.{json,profdata} "$out/reuse/pgo/"
+      mv "$CINCH_SHARED_CACHE/shard-cache" "$out/reuse/"
     '';
     installPhase = ''
       rm -rf $out/cargo $out/library-cargo $out/library-runtime $out/.lock \
@@ -312,6 +401,8 @@ let
   };
 in
 {
+  cinch-clang = llvmPackages.clang;
   inherit cinch-bootstrap-tools cinch-gates-bench cinch-tooling cinch-stdlib-bench cinch-malleable
-    cinch-unicode-tools cinch-base32-bench stdTool seed-compiler provider-compiler pins ladder;
+    cinch-unicode-tools cinch-base32-bench cinch-llvm-daemon cinch-llvm-daemon-native
+    stdTool seed-compiler provider-compiler pins ladder;
 }

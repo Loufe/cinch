@@ -1,0 +1,191 @@
+-- | Self-hosted Cinch Stage 4 `#[rewrite]` Rule Engine & Algebraic Simplifier.
+--
+-- Mirrors `tools/cinch-stage4/src/rewrite.rs`:
+--   * Flat SoA `RewriteSlab` indexing `#[rewrite]` proof rules by head hash
+--     (`f (f x) == f x` idempotence & `f x == const` constant rules)
+--   * Algebraic simplification pass over flat SoA `IrSlab` (`x + 0 -> x`,
+--     `x - 0 -> x`, `x - x -> 0`, `x * 1 -> x`, `x * 0 -> 0`) before codegen.
+
+import cinch/soa/storable (
+  ArenaIndex, PackedCol, idx-to-u64, pcol-get-or, pcol-length, pcol-push, pcol-with-capacity,
+  u64-to-idx
+)
+import cinch/stage4/slab (
+  IrInstId, IrSlab, ir-op-add, ir-op-const-i64, ir-op-mov, ir-op-mul, ir-op-sub, ir-slab-dst,
+  ir-slab-emit, ir-slab-empty, ir-slab-len, ir-slab-op, ir-slab-rep, ir-slab-src-a, ir-slab-src-b
+)
+import data/machine (
+  eq-u32, eq-u64, eq-u8, lt-u64, ne-u64, u32-to-u64, wrapping-add-u64
+)
+import data/option (None, Option, Some)
+import data/string (from-u64)
+import relation/eq (Eq)
+import text/show (Show, show)
+
+export RewriteRuleId (..), rw-rule-id-raw
+export rw-kind-idempotent, rw-kind-const
+export RewriteSlab (..), rewrite-slab-empty, rewrite-slab-rule-count
+export rewrite-slab-add-idempotent, rewrite-slab-add-const
+export rewrite-slab-lookup-idempotent, rewrite-slab-lookup-const
+export RewriteIrResult (..), simplify-ir-slab
+
+-- ------------------------------------------------------------------
+-- Typed unboxed rule handle (`#[repr(unboxed)]` -> raw U64 word)
+-- ------------------------------------------------------------------
+
+#[repr(unboxed)]
+data RewriteRuleId
+  | RewriteRuleId: U64 -> RewriteRuleId
+
+rw-rule-id-raw: RewriteRuleId -> U64
+rw-rule-id-raw (RewriteRuleId w) = w
+
+instance Eq_RewriteRuleId: Eq RewriteRuleId
+  (==) (RewriteRuleId a) (RewriteRuleId b) = eq-u64 a b
+  (/=) (RewriteRuleId a) (RewriteRuleId b) = ne-u64 a b
+
+instance Show_RewriteRuleId: Show RewriteRuleId
+  show (RewriteRuleId w) = from-u64 w
+
+instance ArenaIndex_RewriteRuleId: ArenaIndex RewriteRuleId
+  idx-to-u64 (RewriteRuleId w) = w
+  u64-to-idx w = RewriteRuleId w
+
+rw-kind-idempotent: U8
+rw-kind-idempotent = 0
+
+rw-kind-const: U8
+rw-kind-const = 1
+
+-- ------------------------------------------------------------------
+-- Flat SoA `RewriteSlab` storing indexed `#[rewrite]` proof rules
+-- ------------------------------------------------------------------
+
+data RewriteSlab = {
+  rw-head-hash: PackedCol RewriteRuleId U64,
+  rw-kind: PackedCol RewriteRuleId U8,
+  rw-const-val: PackedCol RewriteRuleId U64,
+}
+
+rewrite-slab-empty: RewriteSlab
+rewrite-slab-empty =
+  RewriteSlab (pcol-with-capacity 16) (pcol-with-capacity 16) (pcol-with-capacity 16)
+
+rewrite-slab-rule-count: RewriteSlab -> U64
+rewrite-slab-rule-count slab = pcol-length slab.rw-head-hash
+
+rewrite-slab-add-rule: RewriteSlab -> U64 -> U8 -> U64 -> (RewriteSlab, RewriteRuleId)
+rewrite-slab-add-rule slab head-h kind cval =
+  let
+    (hs1, rid) = pcol-push slab.rw-head-hash head-h
+    (ks1, _) = pcol-push slab.rw-kind kind
+    (cs1, _) = pcol-push slab.rw-const-val cval
+  in (RewriteSlab hs1 ks1 cs1, rid)
+
+rewrite-slab-add-idempotent: RewriteSlab -> U64 -> (RewriteSlab, RewriteRuleId)
+rewrite-slab-add-idempotent slab head-h =
+  rewrite-slab-add-rule slab head-h rw-kind-idempotent 0
+
+rewrite-slab-add-const: RewriteSlab -> U64 -> U64 -> (RewriteSlab, RewriteRuleId)
+rewrite-slab-add-const slab head-h cval =
+  rewrite-slab-add-rule slab head-h rw-kind-const cval
+
+scan-idempotent: RewriteSlab -> U64 -> U64 -> U64 -> Bool
+scan-idempotent slab head-h i n =
+  if lt-u64 i n then
+    let
+      rid = RewriteRuleId i
+      h = pcol-get-or 0 slab.rw-head-hash rid
+      k = pcol-get-or 255 slab.rw-kind rid
+    in if eq-u64 h head-h && eq-u8 k rw-kind-idempotent then True
+       else scan-idempotent slab head-h (wrapping-add-u64 i 1) n
+  else False
+
+rewrite-slab-lookup-idempotent: RewriteSlab -> U64 -> Bool
+rewrite-slab-lookup-idempotent slab head-h =
+  scan-idempotent slab head-h 0 (rewrite-slab-rule-count slab)
+
+scan-const: RewriteSlab -> U64 -> U64 -> U64 -> Option U64
+scan-const slab head-h i n =
+  if lt-u64 i n then
+    let
+      rid = RewriteRuleId i
+      h = pcol-get-or 0 slab.rw-head-hash rid
+      k = pcol-get-or 255 slab.rw-kind rid
+    in if eq-u64 h head-h && eq-u8 k rw-kind-const then
+         Some (pcol-get-or 0 slab.rw-const-val rid)
+       else scan-const slab head-h (wrapping-add-u64 i 1) n
+  else None
+
+rewrite-slab-lookup-const: RewriteSlab -> U64 -> Option U64
+rewrite-slab-lookup-const slab head-h =
+  scan-const slab head-h 0 (rewrite-slab-rule-count slab)
+
+-- ------------------------------------------------------------------
+-- Algebraic Simplification Pass over Flat SoA `IrSlab`
+-- ------------------------------------------------------------------
+
+data RewriteIrResult = {
+  rw-ir: IrSlab,
+  rw-applied: U64,
+}
+
+-- Find whether SSA value `vreg` was defined by a prior `IR_CONST_I64` in `[0..limit)`.
+find-const-def: IrSlab -> U32 -> U64 -> U64 -> Option U32
+find-const-def ir target i limit =
+  if lt-u64 i limit then
+    let
+      iid = IrInstId i
+      op = ir-slab-op ir iid
+      d = ir-slab-dst ir iid
+    in if eq-u8 op ir-op-const-i64 && eq-u32 d target then
+         Some (ir-slab-src-a ir iid)
+       else find-const-def ir target (wrapping-add-u64 i 1) limit
+  else None
+
+is-const-val: IrSlab -> U32 -> U32 -> U64 -> Bool
+is-const-val ir vreg expected limit = case find-const-def ir vreg 0 limit of
+  Some c -> eq-u32 c expected
+  None -> False
+
+simplify-ir-loop: IrSlab -> IrSlab -> U64 -> U64 -> U64 -> RewriteIrResult
+simplify-ir-loop src out i n applied =
+  if lt-u64 i n then
+    let
+      iid = IrInstId i
+      op = ir-slab-op src iid
+      rep = ir-slab-rep src iid
+      d = ir-slab-dst src iid
+      a = ir-slab-src-a src iid
+      b = ir-slab-src-b src iid
+      next-i = wrapping-add-u64 i 1
+    in
+      if eq-u8 op ir-op-add && is-const-val src b 0 i then
+        -- `x + 0 -> mov x`
+        simplify-ir-loop src (ir-slab-emit out ir-op-mov rep d a 0) next-i n (wrapping-add-u64 applied 1)
+      else if eq-u8 op ir-op-add && is-const-val src a 0 i then
+        -- `0 + x -> mov x`
+        simplify-ir-loop src (ir-slab-emit out ir-op-mov rep d b 0) next-i n (wrapping-add-u64 applied 1)
+      else if eq-u8 op ir-op-sub && is-const-val src b 0 i then
+        -- `x - 0 -> mov x`
+        simplify-ir-loop src (ir-slab-emit out ir-op-mov rep d a 0) next-i n (wrapping-add-u64 applied 1)
+      else if eq-u8 op ir-op-sub && eq-u32 a b then
+        -- `x - x -> const 0`
+        simplify-ir-loop src (ir-slab-emit out ir-op-const-i64 rep d 0 0) next-i n (wrapping-add-u64 applied 1)
+      else if eq-u8 op ir-op-mul && is-const-val src b 1 i then
+        -- `x * 1 -> mov x`
+        simplify-ir-loop src (ir-slab-emit out ir-op-mov rep d a 0) next-i n (wrapping-add-u64 applied 1)
+      else if eq-u8 op ir-op-mul && is-const-val src a 1 i then
+        -- `1 * x -> mov x`
+        simplify-ir-loop src (ir-slab-emit out ir-op-mov rep d b 0) next-i n (wrapping-add-u64 applied 1)
+      else if eq-u8 op ir-op-mul && (is-const-val src b 0 i || is-const-val src a 0 i) then
+        -- `x * 0 -> const 0`
+        simplify-ir-loop src (ir-slab-emit out ir-op-const-i64 rep d 0 0) next-i n (wrapping-add-u64 applied 1)
+      else
+        simplify-ir-loop src (ir-slab-emit out op rep d a b) next-i n applied
+  else RewriteIrResult out applied
+
+simplify-ir-slab: IrSlab -> RewriteIrResult
+simplify-ir-slab ir =
+  let n = ir-slab-len ir in
+  simplify-ir-loop ir (ir-slab-empty n) 0 n 0

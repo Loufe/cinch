@@ -32,45 +32,94 @@ known! {
     TYPES:
     /// The type of a list literal and of every builtin that takes or
     /// returns a list.
-    LIST = "Data.Core.List";
-    OPTION = "Data.Core.Option";
-    RESULT = "Data.Core.Result";
+    LIST = "data/core.List";
+    OPTION = "data/core.Option";
+    RESULT = "data/core.Result";
     /// The type of a string literal.
-    STRING = "Data.String.String";
-    ORDERING = "Data.Ordering.Ordering";
+    STRING = "data/string.String";
+    ORDERING = "data/ordering.Ordering";
     /// The type of a `json` data import.
-    JSON = "Data.Json.Json";
+    JSON = "data/json.Json";
     /// The step form the `vecStreamStep` builtin produces.
-    STEP = "Data.Producer.Step";
+    STEP = "data/producer.Step";
     /// The type a map literal defaults to.
-    MAP = "Data.Map.Map";
+    MAP = "data/map.Map";
+    /// The ordered set a `Set` table column converts to.
+    SET = "data/set.Set";
+    /// The relational metaprogramming reflection handles (relational
+    /// metaprogramming specification section 3.1). Each one's private
+    /// constructor shares its type's name, so the constructor's
+    /// identity is the same string.
+    MODULE_PATH = "data/reflect.ModulePath";
+    TYPE_ID = "data/reflect.TypeId";
+    TYPE_EXPR = "data/reflect.TypeExpr";
+    SCHEME = "data/reflect.Scheme";
+    SPAN = "data/reflect.Span";
+    EXP_ID = "data/reflect.ExpId";
+    CORE_EXPR_ID = "data/reflect.CoreExprId";
+    CORE_VAR_ID = "data/reflect.CoreVarId";
+    CORE_BLOCK_ID = "data/reflect.CoreBlockId";
+    EXPR_PATTERN = "data/reflect.ExprPattern";
+    EXPR_TEMPLATE = "data/reflect.ExprTemplate";
+    META_DYN = "data/reflect.MetaDyn";
+    /// An attribute as relational data: `Attr` is its name and arguments,
+    /// and each argument is an `AttrArg` (relational metaprogramming
+    /// specification section 3, `attrs: List Attr`).
+    ATTR = "data/reflect.Attr";
+    ATTR_ARG = "data/reflect.AttrArg";
+    /// The capability a rule's closure code runs under: the rule's module
+    /// and the span of the code being evaluated.
+    RULE_SITE = "data/reflect.RuleSite";
+    /// One constraint of a derived instance's context, as
+    /// `derived-constraints` returns it; a `$(#constraints ...)` splice
+    /// takes a list of them.
+    DERIVED_CONSTRAINT = "meta/derive.DerivedConstraint";
 }
 
 known! {
     /// Every known class, for the declaration test.
     CLASSES:
-    EQ = "Relation.Eq.Eq";
-    ORD = "Relation.Ord.Ord";
+    EQ = "relation/eq.Eq";
+    ORD = "relation/ord.Ord";
     /// The class a list literal resolves through.
-    FROM_LIST = "Data.FromList.FromList";
+    FROM_LIST = "data/from-list.FromList";
     /// The class a map literal resolves through.
-    FROM_MAP = "Data.FromMap.FromMap";
+    FROM_MAP = "data/from-map.FromMap";
     /// The sequencing providers a `do` block selects between.
-    DIRECT_SEQUENCING = "Effect.Sequencing.DirectSequencing";
-    RESULT_SEQUENCING = "Effect.Sequencing.ResultSequencing";
-    OPTION_SEQUENCING = "Effect.Sequencing.OptionSequencing";
+    DIRECT_SEQUENCING = "effect/sequencing.DirectSequencing";
+    RESULT_SEQUENCING = "effect/sequencing.ResultSequencing";
+    OPTION_SEQUENCING = "effect/sequencing.OptionSequencing";
+    STM_SEQUENCING = "effect/stm.Sequencing";
 }
 
 known! {
     /// Every known constructor, for the declaration test.
     CONSTRUCTORS:
     /// The representation constructor of a string constant.
-    STRING_BUFFER = "Data.String.StrBuf";
-    STEP_DONE = "Data.Producer.Done";
-    STEP_YIELD = "Data.Producer.Yield";
-    ORDERING_LT = "Data.Ordering.LT";
-    ORDERING_EQ = "Data.Ordering.EQ";
-    ORDERING_GT = "Data.Ordering.GT";
+    STRING_BUFFER = "data/string.StrBuf";
+    STEP_DONE = "data/producer.Done";
+    STEP_YIELD = "data/producer.Yield";
+    ORDERING_LT = "data/ordering.LT";
+    ORDERING_EQ = "data/ordering.EQ";
+    ORDERING_GT = "data/ordering.GT";
+    /// The constructors a relational value builds when it crosses into
+    /// compile-time Cinch code, and reads back on the way out.
+    LIST_NIL = "data/core.Nil";
+    LIST_CONS = "data/core.Cons";
+    OPTION_NONE = "data/core.None";
+    OPTION_SOME = "data/core.Some";
+    SET_TIP = "data/set.Tip";
+    SET_BIN = "data/set.Bin";
+    MAP_TIP = "data/map.Tip";
+    MAP_BIN = "data/map.Bin";
+    /// The constructors of an attribute argument (`data/reflect.AttrArg`).
+    ATTR_FLAG = "data/reflect.AttrFlag";
+    ATTR_KEYED = "data/reflect.AttrKeyed";
+    ATTR_STRING = "data/reflect.AttrString";
+    ATTR_INT = "data/reflect.AttrInt";
+    ATTR_BOOL = "data/reflect.AttrBool";
+    ATTR_CALL = "data/reflect.AttrCall";
+    ATTR_TEXT = "data/reflect.AttrText";
 }
 
 known! {
@@ -78,7 +127,7 @@ known! {
     VALUES:
     /// The keyed three-way comparison whose checked body licenses a
     /// keyed ordering contract.
-    COMPARING = "Relation.Ord.comparing";
+    COMPARING = "relation/ord.comparing";
 }
 
 /// The declaring module and the name of a qualified identity.
@@ -100,35 +149,28 @@ mod tests {
         values: HashSet<String>,
     }
 
+    #[crate::grows_stack]
     fn collect(decl: &Decl, owner: &str, out: &mut Declared) {
         let qualify = |name: &str| format!("{owner}.{name}");
         match decl {
-            Decl::Attributed { inner, .. } | Decl::Conditional { inner, .. } => collect(inner, owner, out),
+            Decl::Attributed { inner, .. } => collect(inner, owner, out),
             Decl::Data(data) => {
                 out.types.insert(qualify(&data.name.text));
-                for constructor in &data.ctors {
+                for constructor in data.ctors() {
                     out.constructors.insert(qualify(&constructor.name.text));
                 }
             }
-            Decl::Record(record) | Decl::Codata(record) => {
+            Decl::Codata(record) => {
                 out.types.insert(qualify(&record.name.text));
             }
-            Decl::Refine(refine) => {
-                out.types.insert(qualify(&refine.name.text));
+            Decl::TypeAlias(alias) => {
+                out.types.insert(qualify(&alias.name.text));
             }
             Decl::OpaqueType(opaque) => {
                 out.types.insert(qualify(&opaque.name.text));
             }
             Decl::TypeFamily(tf) => {
                 out.types.insert(qualify(&tf.name.text));
-            }
-            Decl::DataFamily(df) => {
-                out.types.insert(qualify(&df.name.text));
-            }
-            Decl::DataInstance(di) => {
-                for constructor in &di.ctors {
-                    out.constructors.insert(qualify(&constructor.name.text));
-                }
             }
             Decl::Signature(signature) => {
                 out.classes.insert(qualify(&signature.name.text));
@@ -145,11 +187,50 @@ mod tests {
 
     #[test]
     fn every_known_name_is_declared_by_the_embedded_family() {
-        let family = crate::driver::parse_prelude(&[]).expect("the embedded family parses");
+        let family = crate::driver::parse_prelude(&[]).expect("the base prelude parses");
         let mut declared = Declared::default();
+        let mut seen_modules: HashSet<String> = HashSet::new();
         for module in &family.modules {
+            seen_modules.insert(module.name.text.clone());
             for decl in &module.decls {
                 collect(decl, &module.name.text, &mut declared);
+            }
+        }
+        let extra_owners: HashSet<&str> = TYPES
+            .iter()
+            .chain(CLASSES.iter())
+            .chain(CONSTRUCTORS.iter())
+            .chain(VALUES.iter())
+            .map(|id| split(id).0)
+            .filter(|owner| !seen_modules.contains(*owner))
+            .collect();
+        if !extra_owners.is_empty() {
+            let facts = crate::driver::TargetFacts::of(&crate::core::TargetProfile::native());
+            let stdlib_map =
+                crate::driver::stdlib_module_map(&facts).expect("stdlib module map loads");
+            for owner in extra_owners {
+                if let Some(path) = stdlib_map.get(owner) {
+                    let src = std::fs::read_to_string(path).unwrap_or_else(|e| {
+                        panic!("failed to read stdlib module `{owner}` at {}: {e}", path.display())
+                    });
+                    let toks = crate::layout::layout(
+                        crate::lexer::lex(&src).expect("stdlib module lexes"),
+                    )
+                    .expect("stdlib module lays out");
+                    let parsed = crate::parser::parse_modules_with_root_opts(
+                        &toks,
+                        owner,
+                        false,
+                        &family.base,
+                        &family.exported_fixities,
+                    )
+                    .unwrap_or_else(|e| panic!("stdlib module `{owner}` failed to parse: {e}"));
+                    for module in &parsed.modules {
+                        for decl in &module.decls {
+                            collect(decl, &module.name.text, &mut declared);
+                        }
+                    }
+                }
             }
         }
         let mut missing = Vec::new();
@@ -167,14 +248,26 @@ mod tests {
         }
         assert!(
             missing.is_empty(),
-            "seed/src/known.rs names declarations the embedded family does not declare: {}",
+            "seed/src/known.rs names declarations the stdlib does not declare: {}",
             missing.join(", ")
         );
     }
 
     #[test]
     fn a_known_identity_splits_at_its_declaring_module() {
-        assert_eq!(split(LIST), ("Data.Core", "List"));
-        assert_eq!(split(DIRECT_SEQUENCING), ("Effect.Sequencing", "DirectSequencing"));
+        assert_eq!(split(LIST), ("data/core", "List"));
+        assert_eq!(split(DIRECT_SEQUENCING), ("effect/sequencing", "DirectSequencing"));
     }
+}
+
+/// A library definition is named in the compiler's tables by its whole
+/// identity, `home.member`. The home is a slash path, so the first dot ends it
+/// even when the member is an operator.
+pub fn split_identity(identity: &str) -> (&str, &str) {
+    identity.split_once('.').expect("a library identity is `home.member`")
+}
+
+/// Whether the definition `name` of `module` is the one `identity` names.
+pub fn is_definition(identity: &str, module: &str, name: &str) -> bool {
+    split_identity(identity) == (module, name)
 }

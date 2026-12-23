@@ -1,0 +1,52 @@
+
+import effect/http as http
+import data/bool
+import data/bytes
+import data/list
+import data/nat
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/http (BadStatusLine, BadHeaderLine, TruncatedBody, InvalidRequest, MkHttpRequest, request)
+
+expect-invalid: forall r. http/Request -> [IO r] Int
+expect-invalid q = case request q of
+  Err InvalidRequest -> 0
+  _ -> 1
+
+expect-bad-hdr: forall r. Nat -> [IO r] Int
+expect-bad-hdr port = case request (MkHttpRequest "GET" "127.0.0.1" port "/" Nil None) of
+  Err BadHeaderLine -> 0
+  _ -> 1
+
+expect-bad-status: forall r. Nat -> [IO r] Int
+expect-bad-status port = case request (MkHttpRequest "GET" "127.0.0.1" port "/" Nil None) of
+  Err BadStatusLine -> 0
+  _ -> 1
+
+expect-trunc: forall r. Nat -> [IO r] Int
+expect-trunc port = case request (MkHttpRequest "GET" "127.0.0.1" port "/" Nil None) of
+  Err TruncatedBody -> 0
+  _ -> 1
+
+main: [IO r] Int
+main = -- 1. Injection defenses (method, target, host, header name, header value)
+  let i1 = expect-invalid (MkHttpRequest "GET\r\nX: 1" "127.0.0.1" __PINJ__ "/" Nil None) in
+  let i2 = expect-invalid (MkHttpRequest "GET" "127.0.0.1" __PINJ__ "/a HTTP/1.1\r\nEvil: 1" Nil None) in
+  let i3 = expect-invalid (MkHttpRequest "GET" "127.0.0.1\r\nX: 1" __PINJ__ "/" Nil None) in
+  let i4 = expect-invalid (MkHttpRequest "GET" "127.0.0.1" __PINJ__ "/" [("Bad Name", "v")] None) in
+  let i5 = expect-invalid (MkHttpRequest "GET" "127.0.0.1" __PINJ__ "/" [("X-Test", "ok\r\nInjected: yes")] None) in
+  let nul-val = case from-bytes (from-u8s [97, 0, 98]) of Some s -> s; None -> "" in
+  let i6 = expect-invalid (MkHttpRequest "GET" "127.0.0.1" __PINJ__ "/" [("X-Nul", nul-val)] None) in
+  let i7 = expect-invalid (MkHttpRequest "GET" "127.0.0.1" __PINJ__ "/has space" Nil None) in
+  -- 2. Anti-smuggling response rejections
+  let s1 = expect-bad-hdr __PTECL__ in
+  let s2 = expect-bad-hdr __PDUPCL__ in
+  let s3 = expect-bad-hdr __PDUPCL2__ in
+  let s4 = expect-bad-hdr __POBS__ in
+  let s5 = expect-bad-hdr __PSPC__ in
+  let s6 = expect-bad-status __PBLF__ in
+  let s7 = expect-bad-status __PBADCODE__ in
+  let s8 = expect-bad-hdr __PCHUNKCRLF__ in
+  let s9 = expect-trunc __PTRUNC__ in
+  i1 + i2 + i3 + i4 + i5 + i6 + i7 + s1 + s2 + s3 + s4 + s5 + s6 + s7 + s8 + s9

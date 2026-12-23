@@ -1,0 +1,90 @@
+-- Consume a stream one item at a time. The same step can run over a
+-- list, a Producer, or a state machine with a separate initial state.
+-- More carries the next accumulator. Halt returns its value immediately,
+-- without asking the source for another item.
+import category/foldable (FoldStep, Halt, More)
+import data/list (Cons, List, Nil, reverse)
+import data/nat
+import data/producer
+
+export FoldStep, More, Halt, steps, pull, list-step, map-step, filter-step, take-step
+export Buffer, buffer, buffered
+
+-- Use fold-steps next visit initial state for a pure source. For a
+-- Producer next state, unpack it at the call site so both functions
+-- are visible to the optimizer. A source may skip forever. Only Yield
+-- runs the consumer, and Done returns the current accumulator.
+#[diverges]
+steps: forall s a b ef. (ne: Nonempty b) => (s -> Step s a) -> (b -> a -> [..ef] FoldStep b) -> b -> s -> [..ef] b
+steps next f acc s = case next s of
+  Done -> acc
+  Skip rest -> steps next f acc rest
+  Yield x rest -> case f acc x of
+    Halt r -> r
+    More r -> steps next f r rest
+
+-- Here the pull and consumer share an effect row. A pull runs exactly
+-- once per step, including Skip and Done. Keep the two loops direct
+-- because an effect variable cannot stand in for the pure source row.
+#[diverges]
+pull: forall s a b ef. (ne: Nonempty b) => (s -> [..ef] Step s a) -> (b -> a -> [..ef] FoldStep b) -> b -> s -> [..ef] b
+pull next f acc s = case next s of
+  Done -> acc
+  Skip rest -> pull next f acc rest
+  Yield x rest -> case f acc x of
+    Halt r -> r
+    More r -> pull next f r rest
+
+-- Pass a list itself as the initial state. The tail is the next state.
+list-step: forall a. List a -> Step (List a) a
+list-step xs = case xs of
+  Nil -> Done
+  Cons x rest -> Yield x rest
+
+-- Apply adapters inside out. A rejected item becomes Skip, so take-step
+-- outside filter-step counts accepted items. With take-step inside, the
+-- filter sees at most the first n source items. Neither counts source
+-- skips. Pass TakeSt n initial as the state for each take-step.
+-- All callbacks share the pull's effect row and run in pipeline order.
+map-step: forall s a b ef. (a -> [..ef] b) -> (s -> [..ef] Step s a) -> s -> [..ef] Step s b
+map-step f next s = case next s of
+  Done -> Done
+  Skip rest -> Skip rest
+  Yield x rest -> Yield (f x) rest
+
+filter-step: forall s a ef. (a -> [..ef] Bool) -> (s -> [..ef] Step s a) -> s -> [..ef] Step s a
+filter-step p next s = case next s of
+  Done -> Done
+  Skip rest -> Skip rest
+  Yield x rest -> if p x then Yield x rest else Skip rest
+
+-- Check the limit before pulling, even when the source has effects.
+take-step: forall s a ef. (s -> [..ef] Step s a) -> TakeSt s -> [..ef] Step (TakeSt s) a
+take-step next state = case state of
+  TakeSt n s -> if n == 0 then Done else case next s of
+    Done -> Done
+    Skip rest -> Skip (TakeSt n rest)
+    Yield x rest -> Yield x (TakeSt (n - 1) rest)
+
+-- Pass (buffer width initial) to a fold over (buffered next). A width
+-- of zero stops before the first pull. Only Yield fills a slot.
+data Buffer s a
+  | Filling: Nat -> Nat -> List a -> s -> Buffer s a
+  | Flushed: Buffer s a
+
+buffer: forall s a. Nat -> s -> Buffer s a
+buffer width initial = Filling width 0 Nil initial
+
+-- Store a reversed prefix, reversing once per emitted batch. Flushed is
+-- terminal even for a source whose Done performs an observable action.
+buffered: forall s a ef. (s -> [..ef] Step s a) -> Buffer s a -> [..ef] Step (Buffer s a) (List a)
+buffered next state = case state of
+  Flushed -> Done
+  Filling width used pending s -> if width == 0 then Done else case next s of
+    Done -> if used == 0 then Done else Yield (reverse pending) Flushed
+    Skip rest -> Skip (Filling width used pending rest)
+    Yield x rest ->
+      let count = used + 1 in
+      let items = Cons x pending in
+      if count == width then Yield (reverse items) (Filling width 0 Nil rest)
+      else Skip (Filling width count items rest)

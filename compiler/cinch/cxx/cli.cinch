@@ -1,0 +1,81 @@
+-- | cinch/cxx/cli: self-hosted `cinch cxx` and `cinch cxx build` CLI.
+
+import algebra/semigroup ((<>))
+import cinch/cxx/build (run-cxx-build, write-file-with-dirs)
+import cinch/cxx/codegen (generate-bindings-from-spec)
+import cinch/cxx/exports (extra-export-files)
+import cinch/cxx/schema (Bindings, file-stem-of, load-bindings-file)
+import data/list (List)
+import data/path (from-string, to-string)
+import data/path as path
+import data/string (to-bytes)
+
+export run-cxx-cli, run-cxx-cli-with-runner
+
+cxx-usage: String
+cxx-usage =
+  "usage:\n"
+  <> "  cinch cxx bindings.json --out-dir DIR\n"
+  <> "  cinch cxx build bindings.json --out-dir DIR [--godot-cpp DIR]\n"
+
+write-str: String -> [IO] Unit
+write-str s = case ioWrite (to-bytes s) of _ -> ()
+
+write-extra-files: String -> List (String, String) -> [IO] Result String Unit
+write-extra-files out-dir files = case files of
+  [] -> Ok ()
+  (rel, text) : rest ->
+    let full = to-string (path/join (from-string out-dir) (from-string rel))
+    in do
+      r <- write-file-with-dirs full text
+      case r of
+        Err e -> Err e
+        Ok () -> write-extra-files out-dir rest
+
+run-generate: String -> String -> [IO] Int
+run-generate spec-path out-dir = do
+  loaded <- load-bindings-file spec-path
+  case loaded of
+    Err msg -> do
+      _ <- write-str (msg <> "\n")
+      2
+    Ok (_, bd) -> case (generate-bindings-from-spec bd, extra-export-files bd) of
+      (Err msg, _) -> do
+        _ <- write-str (msg <> "\n")
+        2
+      (_, Err msg) -> do
+        _ <- write-str (msg <> "\n")
+        2
+      (Ok (cinch-src, cpp-src), Ok extras) ->
+        let mod-file = to-string (path/join (from-string out-dir) (from-string (bd.b-module <> ".cinch")))
+            cpp-files = if cpp-src == "" then [] else [(file-stem-of bd.b-module <> ".cpp", cpp-src)]
+            all-files = (mod-file, cinch-src) : []
+        in do
+          r1 <- write-file-with-dirs mod-file cinch-src
+          case r1 of
+            Err msg -> do
+              _ <- write-str (msg <> "\n")
+              2
+            Ok () -> do
+              r2 <- write-extra-files out-dir (extras <> cpp-files)
+              case r2 of
+                Err msg -> do
+                  _ <- write-str (msg <> "\n")
+                  2
+                Ok () -> 0
+
+default-emit-ir: String -> String -> String -> [IO] Int
+default-emit-ir _ _ _ = 2
+
+-- | Entry point with a Stage 3 IR-emitter callback for `cinch cxx build`.
+run-cxx-cli-with-runner: (String -> String -> String -> [IO] Int) -> List String -> [IO] Int
+run-cxx-cli-with-runner emit-ir args = case args of
+  "build" : rest -> run-cxx-build emit-ir rest
+  [spec-path, "--out-dir", out-dir] -> run-generate spec-path out-dir
+  _ -> do
+    _ <- write-str cxx-usage
+    2
+
+-- | Standalone entry point for `cinch cxx ...`.
+run-cxx-cli: List String -> [IO] Int
+run-cxx-cli args = run-cxx-cli-with-runner default-emit-ir args

@@ -10,7 +10,6 @@ Current engineering priorities and unsettled design questions across the Cinch c
 Stages 1–3 reach a verified byte-for-byte fixed point on schema 10 / ABI 10, but full frontend parity with `seed/` across the entire test suite remains in progress:
 - Close remaining self-hosted frontend gaps: foreign/intrinsic elaboration edge cases, refinement/precondition discharge in nested contexts, staging/quotations, and remaining unmodeled declarations (`upgrade`, attribute annotations, module parameters).
 - Eliminate memory leaks in the Stage 3 compiler process so `tooling/run_stage_targets.py` passes with `CINCH_LEAK_CHECK=1`.
-- Resolve the Darwin `tailcc` codegen bug blocking Stage 0 seed pin advancement past `cd04d7a2`.
 - Complete the `Bootstrap.*` -> `Cinch.*` compiler module modernization.
 
 ### Reclamation, layouts, and runtime
@@ -32,7 +31,7 @@ Stages 1–3 reach a verified byte-for-byte fixed point on schema 10 / ABI 10, b
 
 ### Compiler performance and ecosystem
 - Finish native multi-core parallel and incremental checking in the self-hosted compiler (`Bootstrap.Parallel`, `Bootstrap.Incremental`).
-- Split non-core `seed/prelude/` modules into versioned official packages and add automated interface-compatibility checking to `cinch pkg`.
+- Split non-core `packages/stdlib/` modules into versioned official packages and add automated interface-compatibility checking to `cinch pkg`.
 
 ---
 

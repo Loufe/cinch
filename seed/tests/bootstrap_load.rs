@@ -34,18 +34,18 @@ fn strings(row: &[String]) -> String { array(row.iter().map(|s| quote(s))) }
 #[test]
 fn the_loader_checks_emitted_interfaces_and_dependency_identities() {
     let source = common::project("load_source", &[
-        ("Dep.cinch", "module Dep where\n  twice :: Int -> Int\n  twice x = x + x\n"),
-        ("Lib.cinch", "module Lib where\n  import Dep\n  export answer, identity, bounded, Positive, (<+>), Mapper, reveal, secret-api, kernel-write\n  kernel-write :: forall r. using (io :: Io r) => Bytes ->{IO r} Unit\n  kernel-write bytes = ioWrite bytes\n  answer :: Int\n  answer = Dep.twice 21\n  identity :: forall a. a -> a\n  identity x = x\n  bounded :: using (0 <= x, x < y) => (x :: I64) -> (y :: I64) -> I64\n  bounded x y = x\n  type Positive = refine (x :: I64) with 0 < x\n  infixr 6 <+>\n  (<+>) :: Int -> Int -> Int\n  (<+>) a b = a - b\n  signature Mapper (f :: Type -> Type) where\n    map-item :: forall a b. (a -> b) -> f a -> f b\n  signature Hidden a where\n    reveal :: a -> a\n    private-method :: a -> a\n  signature Secret a where\n    locked :: a -> a\n  secret-api :: forall a. using (secret :: Secret a) => a -> a\n  secret-api x = x\n  instance Secret_Int :: Secret Int where\n    locked x = x\n"),
-        ("Facade.cinch", "module Facade where\n  import Lib (secret-api as use, reveal as show-one)\n  export use, show-one\n"),
-        ("Main.cinch", "module Main where\n  import Lib\n  import Facade\n  main :: Int\n  main = answer\n"),
+        ("Dep.cinch", common::cinch_corpus::source("bootstrap_load", "the_loader_checks_emitted_interfaces_and_dependency_identities")),
+        ("Lib.cinch", common::cinch_corpus::source("bootstrap_load", "the_loader_checks_emitted_interfaces_and_dependency_identities_2")),
+        ("Facade.cinch", common::cinch_corpus::source("bootstrap_load", "the_loader_checks_emitted_interfaces_and_dependency_identities_4")),
+        ("Main.cinch", common::cinch_corpus::source("bootstrap_load", "the_loader_checks_emitted_interfaces_and_dependency_identities_3")),
     ]);
     common::check_library_fixture_native(&source, "Main.cinch").expect("compile the contract fixture");
     let dir = common::project("load", &[
-        ("Cinch.Ast.cinch", include_str!("../../compiler/Cinch.Ast.cinch")),
-        ("Cinch.Report.cinch", include_str!("../../compiler/Cinch.Report.cinch")),
-        ("Cinch.Parse.cinch", include_str!("../../compiler/Cinch.Parse.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
+        ("cinch/ast.cinch", include_str!("../../compiler/cinch/ast.cinch")),
+        ("cinch/report.cinch", include_str!("../../compiler/cinch/report.cinch")),
+        ("cinch/parse.cinch", include_str!("../../compiler/cinch/parse.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.Load.cinch")),
     ]);
     let mut ifaces = Vec::new();
@@ -162,14 +162,14 @@ fn the_loader_checks_emitted_interfaces_and_dependency_identities() {
     duplicate.push(original.clone());
     let mut cycle_a = Iface::new("CycleA", "");
     let mut cycle_b = Iface::new("CycleB", "");
-    cycle_a.imports.push(IfaceRef { module: "CycleB".into(), iface_hash: "0".into() });
-    cycle_b.imports.push(IfaceRef { module: "CycleA".into(), iface_hash: "0".into() });
+    cycle_a.imports.push(IfaceRef { module: "CycleB".into(), in_scc: false, iface_hash: "0".into() });
+    cycle_b.imports.push(IfaceRef { module: "CycleA".into(), in_scc: false, iface_hash: "0".into() });
     let cycle = vec![row(&dir, "cycle-a.cinchif", &cycle_a), row(&dir, "cycle-b.cinchif", &cycle_b)];
     let nominal_value = |symbol: &str, identity: &str, constructors: Vec<String>| ValueExport { total_body: None, keyed_ordering: None, kernel: None,
         name: symbol.into(), symbol: format!("Origin.{symbol}"), scheme: "Hidden".into(), arity: 0,
         resolved: Some(ResolvedScheme { measures: vec![], scheme: identity.into(), nominals: vec![NominalContract { usage: None, refinement: None,
             identity: identity.into(), kind: "data".into(), parameters: vec![], constructors: Some(constructors),
-        }] }),
+        }], quantifiers: vec![] }),
     };
     let mut outside = Iface::new("Outside", "");
     outside.exports.values.push(nominal_value("value", "Missing.Token", vec![]));
@@ -180,16 +180,16 @@ fn the_loader_checks_emitted_interfaces_and_dependency_identities() {
     let left_type = Iface::new("LeftType", "");
     let right_type = Iface::new("RightType", "");
     let mut left = Iface::new("Left", "");
-    left.imports.push(IfaceRef { module: left_type.module.clone(), iface_hash: left_type.iface_hash() });
+    left.imports.push(IfaceRef { module: left_type.module.clone(), in_scc: false, iface_hash: left_type.iface_hash() });
     let mut right = Iface::new("Right", "");
     right.imports = vec![
-        IfaceRef { module: left_type.module.clone(), iface_hash: left_type.iface_hash() },
-        IfaceRef { module: right_type.module.clone(), iface_hash: right_type.iface_hash() },
+        IfaceRef { module: left_type.module.clone(), in_scc: false, iface_hash: left_type.iface_hash() },
+        IfaceRef { module: right_type.module.clone(), in_scc: false, iface_hash: right_type.iface_hash() },
     ];
     let mut root = Iface::new("Origin", "");
     root.imports = vec![
-        IfaceRef { module: left.module.clone(), iface_hash: left.iface_hash() },
-        IfaceRef { module: right.module.clone(), iface_hash: right.iface_hash() },
+        IfaceRef { module: left.module.clone(), in_scc: false, iface_hash: left.iface_hash() },
+        IfaceRef { module: right.module.clone(), in_scc: false, iface_hash: right.iface_hash() },
     ];
     root.exports.values = vec![
         nominal_value("first", "LeftType.Token", vec![]),
@@ -249,11 +249,11 @@ fn the_loader_checks_emitted_interfaces_and_dependency_identities() {
     let reader = |module: &str, dependency: Option<&Iface>, literal: &str| {
         let mut iface = Iface::new(module, "");
         if let Some(dependency) = dependency {
-            iface.imports.push(IfaceRef { module: dependency.module.clone(), iface_hash: dependency.iface_hash() });
+            iface.imports.push(IfaceRef { module: dependency.module.clone(), in_scc: false, iface_hash: dependency.iface_hash() });
         }
         iface.exports.values.push(ValueExport {
             name: "read".into(), symbol: format!("{module}.read"), scheme: "Int".into(), arity: 0,
-            resolved: Some(ResolvedScheme { scheme: "Int".into(), nominals: Vec::new(), measures: Vec::new() }),
+            resolved: Some(ResolvedScheme { scheme: "Int".into(), nominals: Vec::new(), measures: Vec::new(), quantifiers: Vec::new() }),
             total_body: Some(CheckedGraph::check(definitions(module, literal)).unwrap()),
             keyed_ordering: None,
             kernel: None,
@@ -314,7 +314,7 @@ fn body_owners_keep_longest_dot_boundary_prefixes_for_utf8_identities() {
     let names = ["A", "A.B", "A.B.C", "AB", "A.BC", "Unicode.λ", "Unicode.λ.Nested", "Unicode.λNested", "Ö", "Ö.深", "Ö.深.Nested"];
     let interfaces = names.iter().map(|name| {
         let iface = Iface::new(*name, "owner-prefix-fixture");
-        format!("({}, {}, string-to-bytes {})", quote(name), quote(&iface.iface_hash()), quote(&iface.to_json()))
+        format!("({}, {}, string/to-bytes {})", quote(name), quote(&iface.iface_hash()), quote(&iface.to_json()))
     }).collect::<Vec<_>>().join(", ");
     let cases = [
         ("A.B.C.value", "A.B.C"), ("A.B.value", "A.B"), ("AB.value", "AB"),
@@ -326,39 +326,24 @@ fn body_owners_keep_longest_dot_boundary_prefixes_for_utf8_identities() {
         ("Ö.深.Nested.value", "Ö.深.Nested"), ("Ö.深x.value", "Ö"),
     ];
     let checks = cases.iter().map(|(identity, owner)| format!(
-        "same (body-node-owner index (string-concat {} suffix)) {} && same (body-node-owner reversed (string-concat {} suffix)) {}",
+        "same (body-node-owner index (string/concat {} suffix)) {} && same (body-node-owner reversed (string/concat {} suffix)) {}",
         quote(identity), quote(owner), quote(identity), quote(owner),
     )).collect::<Vec<_>>().join(" &&\n          ");
-    let program = format!(r#"module Main where
-  import Cinch.Load
-  import Data.Path (path-from-string)
-  import Effect.Fs (fs-read)
-  same :: String -> String -> Bool
-  same a b = string-compare a b == 0
-  main :: Unit ->{{IO r}} Int
-  main unit = with (io = newIO ()) in case fs-read (path-from-string "nonce.txt") of
-    Err error -> 90
-    Ok input -> case load-interface-set [{interfaces}] of
-      Err error -> 91
-      Ok loaded -> let index = index-interfaces loaded in
-        let reversed = index-interfaces (reverse loaded) in
-        let suffix = string-repeat (bytes-len input) "λ" in
-        if {checks} then 0 else 1
-"#);
+    let program = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_load", "body_owners_keep_longest_dot_boundary_prefixes_for_utf8_identities"), &[("interfaces", &(interfaces).to_string()), ("checks", &(checks).to_string())]);
     // Expose the private lookup and the index that feeds it only in this
     // test's owned module copy. Production exports and admission paths
     // retain their existing boundary.
-    let loader = include_str!("../../compiler/Cinch.Load.cinch").replacen(
-        "  export ImportedValue",
+    let loader = include_str!("../../compiler/cinch/load.cinch").replacen(
+        common::cinch_corpus::source("bootstrap_load", "body_owners_keep_longest_dot_boundary_prefixes_for_utf8_identities_2"),
         "  export body-node-owner\n  export index-interfaces\n  export ImportedValue",
         1,
     );
     let dir = common::project("owner_prefixes", &[
-        ("Cinch.Ast.cinch", include_str!("../../compiler/Cinch.Ast.cinch")),
-        ("Cinch.Report.cinch", include_str!("../../compiler/Cinch.Report.cinch")),
-        ("Cinch.Parse.cinch", include_str!("../../compiler/Cinch.Parse.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
-        ("Cinch.Load.cinch", &loader), ("Main.cinch", &program),
+        ("cinch/ast.cinch", include_str!("../../compiler/cinch/ast.cinch")),
+        ("cinch/report.cinch", include_str!("../../compiler/cinch/report.cinch")),
+        ("cinch/parse.cinch", include_str!("../../compiler/cinch/parse.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
+        ("cinch/load.cinch", &loader), ("Main.cinch", &program),
     ]);
     let exe = common::build(&dir, "Main.cinch", "owner-prefixes").expect("build owner-prefix checks");
     for size in [0, 1, 17, 129, 257] {
@@ -373,14 +358,14 @@ fn body_owners_keep_longest_dot_boundary_prefixes_for_utf8_identities() {
 fn the_body_loader_prunes_stale_importers_and_keeps_dependency_order() {
     let root = Iface::new("Root", "");
     let mut stale = Iface::new("Stale", "");
-    stale.imports.push(IfaceRef { module: root.module.clone(), iface_hash: "0000000000000000".into() });
+    stale.imports.push(IfaceRef { module: root.module.clone(), in_scc: false, iface_hash: "0000000000000000".into() });
     let mut middle = Iface::new("Middle", "");
-    middle.imports.push(IfaceRef { module: stale.module.clone(), iface_hash: stale.iface_hash() });
+    middle.imports.push(IfaceRef { module: stale.module.clone(), in_scc: false, iface_hash: stale.iface_hash() });
     let mut leaf = Iface::new("Leaf", "");
-    leaf.imports.push(IfaceRef { module: middle.module.clone(), iface_hash: middle.iface_hash() });
+    leaf.imports.push(IfaceRef { module: middle.module.clone(), in_scc: false, iface_hash: middle.iface_hash() });
     let independent = Iface::new("Independent", "");
     let mut child = Iface::new("Child", "");
-    child.imports.push(IfaceRef { module: root.module.clone(), iface_hash: root.iface_hash() });
+    child.imports.push(IfaceRef { module: root.module.clone(), in_scc: false, iface_hash: root.iface_hash() });
     let documents = |rows: &[&Iface]| -> String {
         rows.iter().map(|iface|
             format!("({}, {}, {})", quote(&iface.module), quote(&iface.iface_hash()), quote(&iface.to_json()))
@@ -388,40 +373,32 @@ fn the_body_loader_prunes_stale_importers_and_keeps_dependency_order() {
     };
     let stale = documents(&[&leaf, &middle, &independent, &root, &stale]);
     let ordered = documents(&[&child, &root, &independent]);
-    let main = format!(r#"module Main where
-  import Cinch.Interface (iface-parse)
-  import Cinch.Load (LoadedInterface, InterfaceSet, load-checked-body-interface-set-from-documents)
-  import Cinch.Document (Json)
-  documents :: List (String, String, String) -> Option (List (String, String, Json))
-  documents rows = case rows of
-    Nil -> Some Nil
-    Cons (name, hash, source) rest -> case (iface-parse (string-to-bytes source), documents rest) of
-      (Some doc, Some more) -> Some (Cons (name, hash, doc) more)
-      other -> None
-  same-modules :: List String -> List String -> Bool
-  same-modules actual expected = case (actual, expected) of
-    (Nil, Nil) -> True
-    (Cons a rest, Cons b more) -> string-compare a b == 0 && same-modules rest more
-    other -> False
-  admits :: List (String, String, String) -> List String -> Bool
-  admits rows expected = case documents rows of
-    None -> False
-    Some docs -> case load-checked-body-interface-set-from-documents docs of
-      Err error -> False
-      Ok checked -> same-modules (map (\i -> (i :: LoadedInterface).name) checked.set-members) expected
-  main :: Int
-  main = if admits [{stale}] ["Independent", "Root"] && admits [{ordered}] ["Root", "Child", "Independent"] then 0 else 1
-"#);
+    let main = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_load", "the_body_loader_prunes_stale_importers_and_keeps_dependency_order"), &[("stale", &(stale).to_string()), ("ordered", &(ordered).to_string())]);
     let dir = common::project("stale_body_closure", &[
-        ("Cinch.Ast.cinch", include_str!("../../compiler/Cinch.Ast.cinch")),
-        ("Cinch.Report.cinch", include_str!("../../compiler/Cinch.Report.cinch")),
-        ("Cinch.Parse.cinch", include_str!("../../compiler/Cinch.Parse.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
+        ("cinch/ast.cinch", include_str!("../../compiler/cinch/ast.cinch")),
+        ("cinch/report.cinch", include_str!("../../compiler/cinch/report.cinch")),
+        ("cinch/parse.cinch", include_str!("../../compiler/cinch/parse.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
         ("Main.cinch", &main),
     ]);
     let exe = common::build(&dir, "Main.cinch", "stale-body-closure").expect("build body closure checks");
     let output = std::process::Command::new(exe).current_dir(&dir).output().unwrap();
     assert_eq!(output.status.code(), Some(0), "body closure check failed in {}", dir.display());
+    common::cleanup(&dir);
+}
+
+#[test]
+fn closure_slots_survive_extension() {
+    let mut loader = include_str!("../../compiler/cinch/load.cinch").to_owned();
+    loader.push_str(common::cinch_corpus::source("bootstrap_load", "closure_slots_survive_extension_2"));
+    let dir = common::project("closure_slots", &[
+        ("cinch/load.cinch", &loader),
+        ("Main.cinch", common::cinch_corpus::source("bootstrap_load", "closure_slots_survive_extension")),
+    ]);
+    let exe = common::build_executable(&dir, "Main.cinch", "closure-slots")
+        .expect("compile dependency closure checks");
+    let status = std::process::Command::new(exe).current_dir(&dir).status().unwrap();
+    assert!(status.success(), "dependency closure failure ({status}) in {}", dir.display());
     common::cleanup(&dir);
 }

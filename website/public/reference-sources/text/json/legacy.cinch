@@ -1,0 +1,203 @@
+-- | Explicit bridges between dynamic JSON and the established Json-shaped codec family.
+-- Integer spellings become arbitrary-precision integers; fractional or exponent
+-- spellings become finite binary64 values. Exact-number spelling and typed null
+-- collection identity are intentionally projected by this explicit conversion.
+-- Malformed application text, invalid numbers and malformed legacy spines are
+-- refused instead of being silently repaired. Existing legacy APIs are unchanged.
+-- Opaque typed application payloads are projected through their encoding capability
+-- once, then decoded with exact number spellings before the established projection.
+import text/json/codec as json-codec
+import data/string as string
+import data/json as Legacy
+import text/codec (JsonCodec, encode-json, decode-json, JsonDecodeError, TypeMismatch, OutOfRange)
+import text/json/value (
+  Error, TypeError, ValueError, TargetError, number-from-text, number-bytes, number-check,
+  EncodingError, TypeCause, Number, number-text, number-float64, NullKind, BooleanKind, NumberKind,
+  StringKind, ArrayKind, ObjectKind, InvalidKind, Value, value-kind, value-end, value-number)
+import text/json/codec (
+  string-key, json-map-empty, map-set, map-entries, default-policies, WriteOptions, ReadOptions,
+  read-options, read-reject-unknown, read-policies, JsonType, structural-type, Decoded, decoded-result,
+  decoded-ok, decoded-with-error, marshal, unmarshal-with, update-value, marshal-value)
+import text/json/dynamic
+import text/show (int-to-string)
+import data/bool
+import data/bytes
+import data/int
+import data/list
+import data/machine
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, empty)
+
+export to-json-any, from-json-any, legacy-type
+
+-- | Explicit continuations convert the established direct recursive spines without native recursion.
+data FromFrame
+  -- | The unvisited legacy array tail and reversed completed dynamic items.
+  | FromArray: Legacy/Json -> List Any -> FromFrame
+  -- | The unvisited object tail, completed last-value map and current member name.
+  | FromObject: Legacy/Json -> json-codec/Map String Any -> String -> FromFrame
+
+-- | Resume conversion into a private well-formed dynamic container.
+from-finish: Any -> List FromFrame -> Result Error Any
+from-finish value frames = case frames of
+  Nil -> Ok value
+  Cons frame rest -> case frame of
+    FromArray pending completed -> case pending of
+      Legacy/JArrEnd -> from-finish (any-array (reverse (Cons value completed))) rest
+      Legacy/JArr first tail -> from-node first (Cons (FromArray tail (Cons value completed)) rest)
+      other -> Err (TargetError "legacy array tail is not an array spine")
+    FromObject pending completed name -> let next = map-set name value completed in
+      case pending of
+        Legacy/JObjEnd -> from-finish (any-object (map (\entry -> case entry of (key, child) -> (to-bytes key, child)) (map-entries next))) rest
+        Legacy/JObj key first tail -> from-node first (Cons (FromObject tail next key) rest)
+        other -> Err (TargetError "legacy object tail is not an object spine")
+
+-- | Convert one legacy node, preserving integer precision and every binary64 payload bit.
+#[diverges]
+from-node: Legacy/Json -> List FromFrame -> Result Error Any
+from-node value frames = case value of
+  Legacy/JNull -> from-finish any-null frames
+  Legacy/JBool present -> from-finish (any-bool present) frames
+  Legacy/JNum present -> from-finish (any-number (number-from-text (int-to-string present))) frames
+  Legacy/JFloat present -> from-finish (any-float64 present) frames
+  Legacy/JStr present -> from-finish (any-string present) frames
+  Legacy/JArrEnd -> from-finish (any-array Nil) frames
+  Legacy/JArr first rest -> from-node first (Cons (FromArray rest Nil) frames)
+  Legacy/JObjEnd -> from-finish (any-object Nil) frames
+  Legacy/JObj name first rest -> from-node first (Cons (FromObject rest (json-map-empty string-key) name) frames)
+
+-- | Convert established Json-shaped values to owned dynamic values; later duplicate object names replace earlier values.
+-- Nonfinite floating payloads remain present and are refused only if subsequently
+-- marshaled by the strict dynamic descriptor. Malformed container tails are errors.
+to-json-any: Legacy/Json -> Result Error Any
+to-json-any value = from-node value Nil
+
+-- | Explicit continuations retain completed established-family values during dynamic conversion.
+data ToFrame
+  -- | Remaining dynamic array elements and reversed completed legacy elements.
+  | ToArray: List Any -> List Legacy/Json -> ToFrame
+  -- | Remaining exact-name entries, reversed completed entries and current scalar name.
+  | ToObject: List (Bytes, Any) -> List (String, Legacy/Json) -> String -> ToFrame
+
+-- | Construct an established array spine from reversed fully converted children.
+legacy-array: List Legacy/Json -> Legacy/Json -> Legacy/Json
+legacy-array reversed tail = case reversed of Nil -> tail; Cons first rest -> legacy-array rest (Legacy/JArr first tail)
+
+-- | Construct an established object spine from reversed fully converted members.
+legacy-object: List (String, Legacy/Json) -> Legacy/Json -> Legacy/Json
+legacy-object reversed tail = case reversed of
+  Nil -> tail
+  Cons first rest -> case first of (name, value) -> legacy-object rest (Legacy/JObj name value tail)
+
+-- | Resume conversion only after the current complete child has become representable.
+to-finish: Legacy/Json -> List ToFrame -> Result Error Legacy/Json
+to-finish value frames = case frames of
+  Nil -> Ok value
+  Cons frame rest -> case frame of
+    ToArray pending completed -> case pending of
+      Nil -> to-finish (legacy-array (Cons value completed) Legacy/JArrEnd) rest
+      Cons first more -> to-node first (Cons (ToArray more (Cons value completed)) rest)
+    ToObject pending completed name -> let next = Cons (name, value) completed in
+      case pending of
+        Nil -> to-finish (legacy-object next Legacy/JObjEnd) rest
+        Cons first more -> case first of
+          (key, child) -> case from-bytes key of
+            None -> Err (EncodingError 0 "legacy object names require valid UTF-8")
+            Some scalar -> to-node child (Cons (ToObject more next scalar) rest)
+
+-- | Detect fractional/exponent spelling before selecting the established integer or floating variant.
+number-is-integer: Bytes -> Nat -> Bool
+number-is-integer input at = if at < len input then let byte = get input at in
+  if byte == 46 || byte == 101 || byte == 69 then False else number-is-integer input (at + 1)
+  else True
+
+-- | Accumulate grammar-validated integer digits with arbitrary precision and a constant native stack.
+number-digits: Bytes -> Nat -> Int -> Int
+number-digits input at total = if at < len input then let byte = get input at in
+  if 48 <= byte && byte <= 57 then number-digits input (at + 1) (add (mul total 10) (to-int (byte - 48))) else total
+  else total
+
+-- | Project a valid exact number into the established integer/finite-floating distinction.
+number-to-legacy: Number -> Result Error Legacy/Json
+number-to-legacy number = case number-check number of
+  Err error -> Err error
+  Ok checked -> let input = number-bytes checked in
+    if number-is-integer input 0 then
+      let negative = len input > 0 && get input 0 == 45 in
+      let value = number-digits input (if negative then 1 else 0) 0 in
+      Ok (Legacy/JNum (if negative then neg value else value))
+    else case number-float64 checked of Err error -> Err error; Ok value -> Ok (Legacy/JFloat value)
+
+-- | Convert one dynamic node while checking every projection that the established representation cannot retain.
+#[diverges]
+to-node: Any -> List ToFrame -> Result Error Legacy/Json
+to-node value frames =
+  if any-container-is-null value then to-finish Legacy/JNull frames
+  else case any-kind value of
+    NullKind -> to-finish Legacy/JNull frames
+    BooleanKind -> case any-as-bool value of Some present -> to-finish (Legacy/JBool present) frames; None -> Err (TargetError "dynamic boolean has no payload")
+    NumberKind -> case any-as-number value of
+      Some present -> case number-to-legacy present of Err error -> Err error; Ok converted -> to-finish converted frames
+      None -> case any-as-float64 value of Some present -> to-finish (Legacy/JFloat present) frames; None -> Err (TargetError "dynamic number has no payload")
+    StringKind -> case any-as-bytes value of
+      None -> Err (TargetError "dynamic string has no payload")
+      Some present -> case from-bytes present of None -> Err (EncodingError 0 "legacy strings require valid UTF-8"); Some scalar -> to-finish (Legacy/JStr scalar) frames
+    ArrayKind -> case any-array-values value of
+      None -> Err (TargetError "dynamic array has no elements")
+      Some values -> case values of Nil -> to-finish Legacy/JArrEnd frames; Cons first rest -> to-node first (Cons (ToArray rest Nil) frames)
+    ObjectKind -> case any-object-members value of
+      None -> Err (TargetError "dynamic object has no members")
+      Some members -> case members of
+        Nil -> to-finish Legacy/JObjEnd frames
+        Cons first rest -> case first of
+          (name, child) -> case from-bytes name of None -> Err (EncodingError 0 "legacy object names require valid UTF-8"); Some scalar -> to-node child (Cons (ToObject rest Nil scalar) frames)
+    other -> case any-typed-label value of
+      None -> Err (TargetError "dynamic payload has no JSON representation")
+      Some label -> case marshal json-any-type value of
+        Err error -> Err error
+        Ok output -> case unmarshal-with json-any-type (read-options True False default-policies) output of
+          Err error -> Err error
+          Ok converted -> to-node converted frames
+
+-- | Explicitly project dynamic values into the established Json shape with named representability refusals.
+-- Integer precision and floating payload bits are retained. Exact fractional
+-- spelling becomes a finite binary64 value; typed null collections become JNull.
+from-json-any: Any -> Result Error Legacy/Json
+from-json-any value = to-node value Nil
+
+-- | Encode an existing JsonCodec capability through its explicit Json-shaped output.
+legacy-encode: forall a. (codec: JsonCodec a) => WriteOptions -> a -> Result Error Bytes
+legacy-encode options value = case to-json-any (encode-json value) of Err error -> Err error; Ok converted -> marshal-value json-any-type options converted
+
+-- | Describe the actual source independently of an established codec's expected shape label.
+legacy-source-description: Value -> String
+legacy-source-description source = case value-kind source of
+  NullKind -> "null"
+  BooleanKind -> "boolean"
+  NumberKind -> case value-number source of None -> "number"; Some number -> string/concat "number " (number-text number)
+  StringKind -> "string"
+  ArrayKind -> "array"
+  ObjectKind -> "object"
+  other -> "invalid value"
+
+-- | Decode an existing JsonCodec capability without discarding its mismatch/range distinction.
+legacy-update: forall a. (codec: JsonCodec a) => String -> ReadOptions -> Value -> a -> Decoded a
+legacy-update label options source prior =
+  let exact-options = read-options True (read-reject-unknown options) (read-policies options) in
+  case decoded-result (update-value json-any-type exact-options source any-null) of
+    Err error -> decoded-with-error prior error
+    Ok value -> case from-json-any value of
+      Err error -> decoded-with-error prior error
+      Ok converted -> case decode-json converted of
+        Ok decoded -> decoded-ok decoded
+        Err cause -> case cause of
+          TypeMismatch expected -> decoded-with-error prior (TypeCause label (legacy-source-description source) (value-end source) "" (TypeError expected (legacy-source-description source) (value-end source) ""))
+          OutOfRange description -> decoded-with-error prior (TypeCause label (legacy-source-description source) (value-end source) "" (ValueError label description))
+
+-- | Adapt an existing Json-shaped codec using explicit labels, defaults and application omission classifiers.
+-- This is an explicit capability adapter rather than a global change to either
+-- codec family. Refused decoding retains the supplied prior application value.
+legacy-type: forall a. (codec: JsonCodec a) => String -> (Unit -> a) -> (a -> Bool) -> (a -> Bool) -> JsonType a
+legacy-type label initial zero empty = structural-type label InvalidKind initial zero empty legacy-encode (legacy-update label)

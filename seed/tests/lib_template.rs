@@ -16,19 +16,19 @@ fn hex(s: &str) -> String {
 /// Compile and run one batch of fixture rows; the exit status is the first failing row, 200 if none.
 fn run_batch(rows: &[String]) {
     let dir = common::project("template", &[
-        ("Data.Bytes.Build.cinch", include_str!("../prelude/Data/Bytes/Build.cinch")),
-        ("Data.Bytes.Word.cinch", include_str!("../prelude/Data/Bytes/Word.cinch")),
-        ("Data.Unicode.Kernel.cinch", include_str!("../prelude/Data/Unicode/Kernel.cinch")),
-        ("Data.Unicode.Tables.cinch", include_str!("../prelude/Data/Unicode/Tables.cinch")),
-        ("Text.Builder.cinch", include_str!("../prelude/Text/Builder.cinch")),
-        ("Text.Json.cinch", include_str!("../prelude/Text/Json.cinch")),
-        ("Text.Lex.cinch", include_str!("../prelude/Text/Lex.cinch")),
-        ("Text.Parse.cinch", include_str!("../prelude/Text/Parse.cinch")),
-        ("Text.Scan.cinch", include_str!("../prelude/Text/Scan.cinch")),
-        ("Text.Template.cinch", include_str!("../prelude/Text/Template.cinch")),
-        ("Text.Hex.cinch", include_str!("../prelude/Text/Hex.cinch")),
-        ("Text.Binary.cinch", include_str!("../prelude/Text/Binary.cinch")),
-        ("Main.cinch", &format!("{HELPERS}\n  -- | Every row in this batch.\n  main :: Int\n  main = first [{}] 0\n", rows.join(",\n    "))),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("data/unicode/kernel.cinch", include_str!("../../packages/stdlib/data/unicode/kernel.cinch")),
+        ("data/unicode/tables.cinch", include_str!("../../packages/stdlib/data/unicode/tables.cinch")),
+        ("text/builder.cinch", include_str!("../../packages/stdlib/text/builder.cinch")),
+        ("text/json.cinch", include_str!("../../packages/stdlib/text/json.cinch")),
+        ("text/lex.cinch", include_str!("../../packages/stdlib/text/lex.cinch")),
+        ("text/parse.cinch", include_str!("../../packages/stdlib/text/parse.cinch")),
+        ("text/scan.cinch", include_str!("../../packages/stdlib/text/scan.cinch")),
+        ("text/template.cinch", include_str!("../../packages/stdlib/text/template.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_template", "run_batch"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(rows.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing row index in the batch; 200 means every row passed");
     common::cleanup(&dir);
@@ -73,22 +73,22 @@ fn template_kernels_compile_for_arm_wasm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         for (name, text) in [
-            ("Data.Bytes.Build", include_str!("../prelude/Data/Bytes/Build.cinch")),
-            ("Data.Bytes.Word", include_str!("../prelude/Data/Bytes/Word.cinch")),
-            ("Data.Unicode.Kernel", include_str!("../prelude/Data/Unicode/Kernel.cinch")),
-            ("Data.Unicode.Tables", include_str!("../prelude/Data/Unicode/Tables.cinch")),
-            ("Text.Builder", include_str!("../prelude/Text/Builder.cinch")),
-            ("Text.Json", include_str!("../prelude/Text/Json.cinch")),
-            ("Text.Lex", include_str!("../prelude/Text/Lex.cinch")),
-            ("Text.Parse", include_str!("../prelude/Text/Parse.cinch")),
-            ("Text.Scan", include_str!("../prelude/Text/Scan.cinch")),
-            ("Text.Template", include_str!("../prelude/Text/Template.cinch")),
-            ("Text.Hex", include_str!("../prelude/Text/Hex.cinch")),
-            ("Text.Binary", include_str!("../prelude/Text/Binary.cinch")),
+            ("Data.Bytes.Build", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+            ("Data.Bytes.Word", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+            ("Data.Unicode.Kernel", include_str!("../../packages/stdlib/data/unicode/kernel.cinch")),
+            ("Data.Unicode.Tables", include_str!("../../packages/stdlib/data/unicode/tables.cinch")),
+            ("Text.Builder", include_str!("../../packages/stdlib/text/builder.cinch")),
+            ("Text.Json", include_str!("../../packages/stdlib/text/json.cinch")),
+            ("Text.Lex", include_str!("../../packages/stdlib/text/lex.cinch")),
+            ("Text.Parse", include_str!("../../packages/stdlib/text/parse.cinch")),
+            ("Text.Scan", include_str!("../../packages/stdlib/text/scan.cinch")),
+            ("Text.Template", include_str!("../../packages/stdlib/text/template.cinch")),
+            ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
+            ("Text.Binary", include_str!("../../packages/stdlib/text/binary.cinch")),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), text).unwrap();
         }
-        std::fs::write(project.join("Main.cinch"), "module Main where\n  import Text.Template\n  -- | Reach the kernels.\n  main :: Int\n  main = case template-parse (template-new \"t\") \"a long run of text before the action {{html .}}\" of\n    Ok t -> (case template-execute t (TvString \"<b>\") of Ok out -> 0; Err e -> 1)\n    Err e -> 2\n").unwrap();
+        std::fs::write(project.join("Main.cinch"), common::cinch_corpus::source("lib_template", "template_kernels_compile_for_arm_wasm_and_big_endian_targets")).unwrap();
         let ir_path = project.join("program.ll");
         let entry = project.join("Main.cinch");
         let ir = std::thread::Builder::new()
@@ -119,64 +119,10 @@ fn template_kernels_compile_for_arm_wasm_and_big_endian_targets() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn template_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.Template", include_str!("../prelude/Text/Template.cinch"));
+    common::assert_documented("Text.Template", include_str!("../../packages/stdlib/text/template.cinch"));
 }
 
 /// Checked consumer helpers.
-const HELPERS: &str = r#"-- | Reference template consumers.
-module Main where
-  import Text.Template
-  import Text.Hex
-  import Text.Json
-  import Text.Parse (Parsed, Failed)
-  import Data.Json
-  import Data.Bytes.Build
-  -- | A string from hex.
-  t :: String -> String
-  t text = case hex-decode text of Ok b -> (case string-from-bytes b of Some s -> s; None -> "invalid"); Err e -> "invalid"
-  -- | Data from JSON text.
-  json-data :: String -> TemplateValue
-  json-data text = case parse-json "data" (string-to-bytes text) of Parsed v errors -> template-from-json v; Failed e -> TvNil
-  -- | ASCII upper case.
-  upper :: List TemplateValue -> Result String TemplateValue
-  upper args = case args of Cons x rest -> (case x of TvString s -> Ok (TvString (upper-ascii s)); other -> Err "upper wants a string"); Nil -> Err "upper wants one argument"
-  -- | Upper-case ASCII letters.
-  upper-ascii :: String -> String
-  upper-ascii s = case string-from-bytes (raise-bytes (string-to-bytes s) 0) of Some r -> r; None -> s
-  -- | Upper-case bytes in place in a copy.
-  raise-bytes :: Bytes -> Nat -> Bytes
-  raise-bytes b i = if i >= bytes-len b then b else let c = bytes-get b i in let w = (if c >= 97 && c <= 122 then bytes-set b i (c - 32) else ()) in raise-bytes b (i + 1)
-  -- | Integer sum of two arguments.
-  add :: List TemplateValue -> Result String TemplateValue
-  add args = case args of Cons x rest -> (case rest of Cons y more -> (case (x, y) of (TvInt a, TvInt b) -> Ok (TvInt (a + b)); other -> Err "add wants integers"); Nil -> Err "add wants two"); Nil -> Err "add wants two"
-  -- | The set every case starts from.
-  base :: String -> String -> String -> Template
-  base left right mode =
-    let funcs = template-funcs (template-new "t") [("upper", TemplateFunction upper), ("add", TemplateFunction add)] in
-    let delimited = if left == "" then funcs else template-delims funcs left right in
-    template-missing-key delimited (if mode == "error" then MissingKeyError else if mode == "zero" then MissingKeyZero else MissingKeyDefault)
-  -- | One case: the output, or the stage that fails.
-  case-row :: String -> String -> String -> String -> String -> String -> String -> Bool
-  case-row text data-text left right mode output error = case template-parse (base left right mode) text of
-    Err e -> error == "parse"
-    Ok tpl -> case template-execute tpl (json-data data-text) of
-      Err e -> error == "exec"
-      Ok out -> error == "" && (case string-from-bytes out of Some s -> s == output; None -> False)
-  -- | Named execution, definitions across parses, and helpers.
-  sets :: Unit -> Bool
-  sets unit = case template-parse (template-new "page") "{{define \"row\"}}<{{.}}>{{end}}{{range .}}{{template \"row\" .}}{{end}}" of
-    Err e -> False
-    Ok page -> case template-parse page "{{define \"row\"}}[{{.}}]{{end}}" of
-      Err e -> False
-      Ok again ->
-        (case template-execute again (template-list [TvInt 1, TvInt 2]) of Ok out -> out == string-to-bytes "[1][2]"; Err e -> False)
-          && (case template-execute-named again "row" (TvString "x") of Ok out -> out == string-to-bytes "[x]"; Err e -> False)
-          && (case template-execute-named again "nope" TvNil of Err (TemplateExecError m) -> True; other -> False)
-          && list-length (template-names again) == 2
-          && template-sprintf "%08.3f|%x|%U|%c" [TvFloat (f64-from-decimal (string-to-bytes "-3.14159")), TvString "hi", TvInt 128512, TvInt 9731] == bytes-concat [string-to-bytes "-003.142|6869|U+1F600|", bytes-from-u8s [226, 152, 131]]
-          && template-html-escape (string-to-bytes "a<b>&\"'") == string-to-bytes "a&lt;b&gt;&amp;&#34;&#39;"
-          && template-is-true (template-map [("a", TvNil)]) && not (template-is-true TvListEnd)
-  -- | Index of the first failing row, or 200 when all pass.
-  first :: List Bool -> Int -> Int
-  first values i = case values of Nil -> 200; Cons x rest -> if x then first rest (i + 1) else i
-"#;
+fn helpers_src() -> &'static str {
+    common::cinch_corpus::source("lib_template", "helpers")
+}

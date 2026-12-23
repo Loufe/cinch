@@ -1,8 +1,6 @@
-//! Declarative syntax islands (`import syntax "<path>" as <alias>` and `<alias>!{...}`).
-//!
-//! Expands user-imported `.syntax.json` (version 1) DSL islands into ordinary
-//! Cinch expressions or declarations before surface lexing and layout, while
-//! preserving exact line numbers and enforcing module scope and `#[no-macros]`.
+//! Expand module-local or imported declarative grammars before lexing.
+//! Ordinary raw islands remain available to the core lexer.
+//! Vendored entity data travels with the isolated bootstrap seed.
 
 use crate::{Error, Result};
 use serde_json::Value;
@@ -24,8 +22,7 @@ const MAX_EXPANSIONS_PER_MODULE: usize = 4_096;
 const MAX_OUTPUT_CHARS: usize = 2_000_000;
 
 static HTML_ENTITIES: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
-    serde_json::from_str(include_str!("../../tools/cinch-malleable/src/html-entities.json"))
-        .expect("vendored HTML entity data")
+    serde_json::from_str(include_str!("html-entities.json")).expect("vendored HTML entity data")
 });
 
 /// Expand all declarative syntax islands in `src` for source path `file`.
@@ -33,7 +30,10 @@ static HTML_ENTITIES: LazyLock<HashMap<String, String>> = LazyLock::new(|| {
 /// Fast path: when `src` contains neither `"import syntax"` nor `"syntax "`,
 /// returns `Cow::Borrowed(src)` immediately with zero heap allocation and zero file I/O.
 pub fn expand_source<'a>(src: &'a str, file: &str) -> Result<Cow<'a, str>> {
-    if !src.contains("import syntax") && !src.contains("syntax ") {
+    if !src.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("import syntax ") || line.starts_with("syntax ")
+    }) {
         return Ok(Cow::Borrowed(src));
     }
     let expanded = Expander::new(src, file).expand()?;
@@ -231,7 +231,11 @@ fn regex_assert_holds(a: char, t: &[char], p: usize) -> bool {
     }
 }
 
-fn parse_regex_hex(chars: &[char], p: &mut usize, count: usize) -> std::result::Result<char, String> {
+fn parse_regex_hex(
+    chars: &[char],
+    p: &mut usize,
+    count: usize,
+) -> std::result::Result<char, String> {
     let end = *p + count;
     let slice = chars
         .get(*p..end)
@@ -323,10 +327,8 @@ fn parse_regex_class(chars: &[char], p: &mut usize) -> std::result::Result<AstAt
                 *p += 1;
                 AstAtom::Pred(CharPred::Literal(c))
             };
-            let (
-                AstAtom::Pred(CharPred::Literal(ca)),
-                AstAtom::Pred(CharPred::Literal(cb)),
-            ) = (a, b)
+            let (AstAtom::Pred(CharPred::Literal(ca)), AstAtom::Pred(CharPred::Literal(cb))) =
+                (a, b)
             else {
                 return Err("invalid lexical range".to_string());
             };
@@ -349,7 +351,10 @@ fn parse_regex_class(chars: &[char], p: &mut usize) -> std::result::Result<AstAt
     Ok(AstAtom::Pred(CharPred::Class(neg, items)))
 }
 
-fn parse_regex_quantifier(chars: &[char], p: &mut usize) -> std::result::Result<Quantifier, String> {
+fn parse_regex_quantifier(
+    chars: &[char],
+    p: &mut usize,
+) -> std::result::Result<Quantifier, String> {
     let (min, max) = match chars.get(*p).copied() {
         Some('*') => {
             *p += 1;
@@ -403,7 +408,13 @@ fn parse_regex_quantifier(chars: &[char], p: &mut usize) -> std::result::Result<
             *p += 1;
             (min, max)
         }
-        _ => return Ok(Quantifier { min: 1, max: Some(1), lazy: false }),
+        _ => {
+            return Ok(Quantifier {
+                min: 1,
+                max: Some(1),
+                lazy: false,
+            })
+        }
     };
     let lazy = if chars.get(*p) == Some(&'?') {
         *p += 1;
@@ -569,10 +580,7 @@ fn emit_regex_seq(seq: &[Piece], insts: &mut Vec<Inst>) -> std::result::Result<(
     Ok(())
 }
 
-fn emit_regex_alts(
-    alts: &[Vec<Piece>],
-    insts: &mut Vec<Inst>,
-) -> std::result::Result<(), String> {
+fn emit_regex_alts(alts: &[Vec<Piece>], insts: &mut Vec<Inst>) -> std::result::Result<(), String> {
     if alts.len() == 1 {
         return emit_regex_seq(&alts[0], insts);
     }
@@ -610,9 +618,11 @@ struct Grammar {
 
 impl Grammar {
     fn load(path: &Path) -> std::result::Result<Self, String> {
-        let canonical = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
-        let raw = fs::read_to_string(&canonical)
-            .map_err(|e| format!("{}: {e}", canonical.display()))?;
+        let canonical = path
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let raw =
+            fs::read_to_string(&canonical).map_err(|e| format!("{}: {e}", canonical.display()))?;
         let data: Value = serde_json::from_str(&raw)
             .map_err(|e| format!("{}: invalid syntax JSON: {e}", canonical.display()))?;
         Self::from_value(canonical, &data)
@@ -718,9 +728,9 @@ impl Grammar {
         }
         let mut helpers = BTreeMap::new();
         if let Some(h_val) = obj.get("helpers") {
-            let h_obj = h_val.as_object().ok_or_else(|| {
-                format!("{}: invalid `helpers` object", canonical.display())
-            })?;
+            let h_obj = h_val
+                .as_object()
+                .ok_or_else(|| format!("{}: invalid `helpers` object", canonical.display()))?;
             for (k, v) in h_obj {
                 let qualified = v.as_str().ok_or_else(|| {
                     format!(
@@ -728,9 +738,12 @@ impl Grammar {
                         canonical.display()
                     )
                 })?;
-                let parts: Vec<_> = qualified.split('.').collect();
+                let parts: Vec<_> = qualified.split('/').collect();
                 if parts.len() < 2
-                    || !parts[0].chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                    || !parts[0]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
                     || parts.iter().any(|part| {
                         part.is_empty()
                             || !part
@@ -821,7 +834,11 @@ impl<'a, 't> IslandParser<'a, 't> {
         }
     }
 
-    fn error<T>(&mut self, p: usize, message: impl Into<String>) -> std::result::Result<T, Failure> {
+    fn error<T>(
+        &mut self,
+        p: usize,
+        message: impl Into<String>,
+    ) -> std::result::Result<T, Failure> {
         let abs = self.base + p;
         let e = Failure::syntax(abs, message);
         if abs >= self.farthest.position {
@@ -988,10 +1005,8 @@ impl<'a, 't> IslandParser<'a, 't> {
                     for n in self.nodes(&m, selected)? {
                         let v = n.output("code", self.base)?;
                         if !values.contains(&v) {
-                            return self.error(
-                                n.start,
-                                format!("`{v}` is not declared in `{allowed}`"),
-                            );
+                            return self
+                                .error(n.start, format!("`{v}` is not declared in `{allowed}`"));
                         }
                     }
                 }
@@ -1089,10 +1104,7 @@ impl<'a, 't> IslandParser<'a, 't> {
             Value::Object(obj) => {
                 if let Some(trim) = obj.get("trim") {
                     out = self.template(trim, m)?;
-                    let chars = obj
-                        .get("characters")
-                        .and_then(Value::as_str)
-                        .unwrap_or(" ");
+                    let chars = obj.get("characters").and_then(Value::as_str).unwrap_or(" ");
                     let trimmed = out.trim_end_matches(|c| chars.contains(c));
                     out.truncate(trimmed.len());
                 } else if let Some(path) = obj.get("each").and_then(Value::as_str) {
@@ -1309,9 +1321,9 @@ impl<'a, 't> IslandParser<'a, 't> {
                     });
                 }
                 if let Some(a) = obj.get("choice") {
-                    let arr = a.as_array().ok_or_else(|| {
-                        Failure::new(self.base + p, "expected array in `choice`")
-                    })?;
+                    let arr = a
+                        .as_array()
+                        .ok_or_else(|| Failure::new(self.base + p, "expected array in `choice`"))?;
                     for c in arr {
                         let saved_counter = self.expander.counter;
                         let saved_fresh = self.fresh.clone();
@@ -1402,7 +1414,10 @@ impl<'a, 't> IslandParser<'a, 't> {
         }
     }
 
-    fn scan_and_expand_host(&mut self, open_brace: usize) -> std::result::Result<(usize, String), Failure> {
+    fn scan_and_expand_host(
+        &mut self,
+        open_brace: usize,
+    ) -> std::result::Result<(usize, String), Failure> {
         let mut stack = vec!['}'];
         let mut q = open_brace + 1;
         let mut copied_start = open_brace + 1;
@@ -1575,12 +1590,8 @@ impl Expander {
         }
         let entry = grammar.entry.clone();
         let mut parser = IslandParser::new(self, active_aliases, grammar, text, base, host_depth);
-        let m = parser
-            .rule(&entry, 0)
-            .map_err(|e| e.with_alias(alias))?;
-        let code = m
-            .output("code", base)
-            .map_err(|e| e.with_alias(alias))?;
+        let m = parser.rule(&entry, 0).map_err(|e| e.with_alias(alias))?;
+        let code = m.output("code", base).map_err(|e| e.with_alias(alias))?;
         Ok((code, m.end))
     }
 
@@ -1591,9 +1602,7 @@ impl Expander {
         if let Some(cached) = self.grammar_cache.get(&canonical) {
             return Ok(Rc::clone(cached));
         }
-        let grammar = Rc::new(
-            Grammar::load(&canonical).map_err(|msg| self.make_error(pos, msg))?,
-        );
+        let grammar = Rc::new(Grammar::load(&canonical).map_err(|msg| self.make_error(pos, msg))?);
         self.grammar_cache.insert(canonical, Rc::clone(&grammar));
         Ok(grammar)
     }
@@ -1610,13 +1619,22 @@ impl Expander {
                 resolve_module_cinch_path(&self.file, self.current_label(), module)
             {
                 let raw = fs::read_to_string(&mod_path).map_err(|e| {
-                    self.make_error(pos, format!("cannot read module `{module}` ({}): {e}", mod_path.display()))
+                    self.make_error(
+                        pos,
+                        format!(
+                            "cannot read module `{module}` ({}): {e}",
+                            mod_path.display()
+                        ),
+                    )
                 })?;
                 let mod_chars: Vec<char> = raw.chars().collect();
-                let extracted = extract_module_syntaxes_from_chars(&mod_chars, &mod_path)
+                let extracted = extract_module_syntaxes_from_chars(&mod_chars, &mod_path, module)
                     .map_err(|(_, msg)| self.make_error(pos, msg))?;
                 for (mname, entries) in extracted {
-                    self.module_grammars.entry(mname).or_default().extend(entries);
+                    self.module_grammars
+                        .entry(mname)
+                        .or_default()
+                        .extend(entries);
                 }
             }
         }
@@ -1653,15 +1671,19 @@ impl Expander {
 
     fn expand(mut self) -> Result<String> {
         // Pre-scan any `syntax <name> where` blocks defined in modules within this buffer.
-        let prescanned = extract_module_syntaxes_from_chars(&self.chars, Path::new(&self.file))
-            .map_err(|(err_pos, msg)| self.make_error(err_pos, msg))?;
+        let prescanned =
+            extract_module_syntaxes_from_chars(&self.chars, Path::new(&self.file), "<local>")
+                .map_err(|(err_pos, msg)| self.make_error(err_pos, msg))?;
         for (mname, entries) in prescanned {
-            self.module_grammars.entry(mname).or_default().extend(entries);
+            self.module_grammars
+                .entry(mname)
+                .or_default()
+                .extend(entries);
         }
 
         let len = self.chars.len();
         let mut active_aliases: BTreeMap<String, Rc<Grammar>> = BTreeMap::new();
-        let mut current_module: Option<String> = None;
+        let mut current_module = Some("<local>".to_owned());
         let mut module_no_macros = false;
         let mut pending_module_no_macros = false;
         let mut prev_word: Option<String> = None;
@@ -1770,7 +1792,11 @@ impl Expander {
                 if self.chars.get(p) == Some(&'\'') {
                     p += 1;
                 }
-                if self.chars.get(p).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+                if self
+                    .chars
+                    .get(p)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+                {
                     let (_, end) = scan_cinch_word(&self.chars, p);
                     p = end;
                 }
@@ -1863,7 +1889,9 @@ impl Expander {
                     if let Some(ref mname) = current_module {
                         if let Some(entries) = self.module_grammars.get(mname) {
                             if let Some((_, g)) = entries.iter().find(|(n, _)| n == &syn_name) {
-                                active_aliases.entry(syn_name.clone()).or_insert_with(|| Rc::clone(g));
+                                active_aliases
+                                    .entry(syn_name.clone())
+                                    .or_insert_with(|| Rc::clone(g));
                             }
                         }
                     }
@@ -1939,13 +1967,14 @@ impl Expander {
 
             let c = self.chars[p];
             if c.is_ascii_alphabetic() || c == '_' {
-                let prev_char = p.checked_sub(1).and_then(|idx| self.chars.get(idx)).copied();
-                let is_word_start = prev_char.map_or(true, |ch| !is_cinch_ident_char(ch) && ch != '.');
+                let prev_char = p
+                    .checked_sub(1)
+                    .and_then(|idx| self.chars.get(idx))
+                    .copied();
+                let is_word_start =
+                    prev_char.map_or(true, |ch| !is_cinch_ident_char(ch) && ch != '.');
                 let (word, word_end) = scan_cinch_word(&self.chars, p);
-                if is_word_start
-                    && word == "module"
-                    && prev_word.as_deref() != Some("export")
-                {
+                if is_word_start && word == "module" && prev_word.as_deref() != Some("export") {
                     if let Some(mod_name) = module_name_before_where(&self.chars, word_end) {
                         active_aliases.clear();
                         current_module = Some(mod_name);
@@ -2025,7 +2054,10 @@ impl Expander {
                 }
             }
             if !closed {
-                return Err((start, "unterminated path string in `import syntax`".to_string()));
+                return Err((
+                    start,
+                    "unterminated path string in `import syntax`".to_string(),
+                ));
             }
             if rel.is_empty() {
                 return Err((start, "empty path in `import syntax`".to_string()));
@@ -2094,8 +2126,12 @@ impl Expander {
                 while p < self.chars.len() && matches!(self.chars[p], ' ' | '\t') {
                     p += 1;
                 }
-                let alias = if p > before_as && starts(&self.chars, p, "as")
-                    && self.chars.get(p + 2).is_some_and(|c| matches!(c, ' ' | '\t'))
+                let alias = if p > before_as
+                    && starts(&self.chars, p, "as")
+                    && self
+                        .chars
+                        .get(p + 2)
+                        .is_some_and(|c| matches!(c, ' ' | '\t'))
                 {
                     p += 2;
                     while p < self.chars.len() && matches!(self.chars[p], ' ' | '\t') {
@@ -2132,8 +2168,12 @@ impl Expander {
             p = skip_import_line_tail(&self.chars, p)?;
             return Ok((ImportSyntaxSpec::ModuleList { module, items }, p));
         }
-        if p > ws_start && starts(&self.chars, p, "as")
-            && self.chars.get(p + 2).is_some_and(|c| matches!(c, ' ' | '\t'))
+        if p > ws_start
+            && starts(&self.chars, p, "as")
+            && self
+                .chars
+                .get(p + 2)
+                .is_some_and(|c| matches!(c, ' ' | '\t'))
         {
             p += 2;
             while p < self.chars.len() && matches!(self.chars[p], ' ' | '\t') {
@@ -2156,9 +2196,18 @@ impl Expander {
 }
 
 enum ImportSyntaxSpec {
-    Path { rel: String, alias: String },
-    ModuleAs { module: String, alias: String },
-    ModuleList { module: String, items: Vec<(String, String)> },
+    Path {
+        rel: String,
+        alias: String,
+    },
+    ModuleAs {
+        module: String,
+        alias: String,
+    },
+    ModuleList {
+        module: String,
+        items: Vec<(String, String)>,
+    },
 }
 
 fn skip_import_line_tail(t: &[char], mut p: usize) -> std::result::Result<usize, (usize, String)> {
@@ -2181,22 +2230,22 @@ fn skip_import_line_tail(t: &[char], mut p: usize) -> std::result::Result<usize,
 }
 
 fn scan_module_path(t: &[char], mut p: usize) -> Option<(String, usize)> {
-    if !t.get(p).is_some_and(|c| c.is_ascii_uppercase()) {
+    if !t.get(p).is_some_and(|c| c.is_ascii_lowercase()) {
         return None;
     }
     let start = p;
     loop {
-        if !t.get(p).is_some_and(|c| c.is_ascii_uppercase()) {
+        if !t.get(p).is_some_and(|c| c.is_ascii_lowercase()) {
             return None;
         }
         p += 1;
         while t
             .get(p)
-            .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(*c, '_' | '-'))
         {
             p += 1;
         }
-        if t.get(p) == Some(&'.') && t.get(p + 1).is_some_and(|c| c.is_ascii_uppercase()) {
+        if t.get(p) == Some(&'/') && t.get(p + 1).is_some_and(|c| c.is_ascii_lowercase()) {
             p += 1;
             continue;
         }
@@ -2237,7 +2286,9 @@ fn collect_identifiers(chars: &[char]) -> BTreeSet<String> {
         if chars[i].is_ascii_alphabetic() || chars[i] == '_' {
             let start = i;
             i += 1;
-            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-') {
+            while i < chars.len()
+                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '-')
+            {
                 i += 1;
             }
             out.insert(chars[start..i].iter().collect());
@@ -2259,7 +2310,22 @@ fn is_cinch_dash_glue(c: char) -> bool {
 fn is_cinch_symbol_char(c: char) -> bool {
     matches!(
         c,
-        '!' | '#' | '%' | '&' | '*' | '+' | '/' | '<' | '=' | '>' | '?' | '@' | '^' | '|' | '~' | ':' | '-'
+        '!' | '#'
+            | '%'
+            | '&'
+            | '*'
+            | '+'
+            | '/'
+            | '<'
+            | '='
+            | '>'
+            | '?'
+            | '@'
+            | '^'
+            | '|'
+            | '~'
+            | ':'
+            | '-'
     )
 }
 
@@ -2269,7 +2335,10 @@ fn scan_cinch_word(t: &[char], start: usize) -> (String, usize) {
     while p < t.len() {
         let c = t[p];
         if is_cinch_ident_char(c) {
-            if !w.is_empty() && c == '!' && matches!(t.get(p + 1), Some('(') | Some('[') | Some('{')) {
+            if !w.is_empty()
+                && c == '!'
+                && matches!(t.get(p + 1), Some('(') | Some('[') | Some('{'))
+            {
                 break;
             }
             w.push(c);
@@ -2289,7 +2358,10 @@ fn scan_syntax_alias(t: &[char], p: usize) -> Option<(String, usize)> {
         return None;
     }
     let mut q = p + 1;
-    while t.get(q).is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == '-') {
+    while t
+        .get(q)
+        .is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+    {
         q += 1;
     }
     let s: String = t[p..q].iter().collect();
@@ -2310,7 +2382,10 @@ fn invocation(t: &[char], p: usize) -> Option<(String, usize)> {
         return None;
     }
     let mut q = p + 1;
-    while t.get(q).is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == '-') {
+    while t
+        .get(q)
+        .is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+    {
         q += 1;
     }
     if starts(t, q, "!{") {
@@ -2361,7 +2436,10 @@ fn skip_char_literal_end(t: &[char], p: usize) -> Option<usize> {
         } else {
             return None;
         }
-    } else if t.get(q).is_some_and(|c| !matches!(c, '\'' | '\\' | '\n' | '\r')) {
+    } else if t
+        .get(q)
+        .is_some_and(|c| !matches!(c, '\'' | '\\' | '\n' | '\r'))
+    {
         q += 1;
     } else {
         return None;
@@ -2517,7 +2595,10 @@ fn peek_next_is_module_decl(t: &[char], mut p: usize) -> bool {
         }
         break;
     }
-    if !t.get(p).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+    if !t
+        .get(p)
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+    {
         return false;
     }
     let (word, end) = scan_cinch_word(t, p);
@@ -2558,7 +2639,10 @@ fn followed_by_conpath_and_where(t: &[char], mut p: usize) -> bool {
         }
         p = skip_ws_and_comments(t, p);
     }
-    if !t.get(p).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+    if !t
+        .get(p)
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+    {
         return false;
     }
     let (word, _) = scan_cinch_word(t, p);
@@ -2637,9 +2721,8 @@ fn unescape_source_label(raw: &str) -> String {
                         }
                     }
                     if chars.peek() == Some(&'}') && !hex.is_empty() {
-                        if let Some(ch) = u32::from_str_radix(&hex, 16)
-                            .ok()
-                            .and_then(char::from_u32)
+                        if let Some(ch) =
+                            u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
                         {
                             chars.next();
                             out.push(ch);
@@ -2878,7 +2961,10 @@ fn is_declaration_expansion(s: &str) -> bool {
         }
         if first_word == "unsafe" {
             let next = skip_ws_and_comments(&cs, after_first);
-            if cs.get(next).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+            if cs
+                .get(next)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+            {
                 let (w2, _) = scan_cinch_word(&cs, next);
                 if w2 == "prim" {
                     return true;
@@ -2918,9 +3004,7 @@ fn is_declaration_expansion(s: &str) -> bool {
                     .checked_sub(1)
                     .and_then(|idx| cs.get(idx))
                     .is_some_and(|c| is_cinch_symbol_char(*c));
-                let next_sym = cs
-                    .get(i + 1)
-                    .is_some_and(|c| is_cinch_symbol_char(*c));
+                let next_sym = cs.get(i + 1).is_some_and(|c| is_cinch_symbol_char(*c));
                 if !prev_sym && !next_sym {
                     return true;
                 }
@@ -2930,7 +3014,10 @@ fn is_declaration_expansion(s: &str) -> bool {
                 if cs.get(i) == Some(&'\'') {
                     i += 1;
                 }
-                if cs.get(i).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+                if cs
+                    .get(i)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+                {
                     let (_, end) = scan_cinch_word(&cs, i);
                     i = end;
                 }
@@ -3012,12 +3099,11 @@ fn decode_html(s: &str) -> String {
                 continue;
             }
         }
-        let end = 1
-            + rest[1..]
-                .bytes()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == b';')
-                .take(32)
-                .count();
+        let end = 1 + rest[1..]
+            .bytes()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == b';')
+            .take(32)
+            .count();
         let mut found = false;
         for n in (2..=end).rev() {
             if let Some(value) = HTML_ENTITIES.get(&rest[..n]) {
@@ -3075,7 +3161,10 @@ fn module_name_before_where(t: &[char], mut p: usize) -> Option<String> {
         }
         p = skip_ws_and_comments(t, p);
     }
-    if !t.get(p).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+    if !t
+        .get(p)
+        .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+    {
         return None;
     }
     let (word, _) = scan_cinch_word(t, p);
@@ -3153,14 +3242,14 @@ fn scan_syntax_decl_block(t: &[char], line_start: usize, q: usize) -> Option<(St
         while line_end < len && !matches!(t[line_end], '\n' | '\r') {
             line_end += 1;
         }
-        let next_pos = if line_end < len && t[line_end] == '\r' && t.get(line_end + 1) == Some(&'\n')
-        {
-            line_end + 2
-        } else if line_end < len {
-            line_end + 1
-        } else {
-            len
-        };
+        let next_pos =
+            if line_end < len && t[line_end] == '\r' && t.get(line_end + 1) == Some(&'\n') {
+                line_end + 2
+            } else if line_end < len {
+                line_end + 1
+            } else {
+                len
+            };
         let is_blank_or_comment = cur_q == line_end || starts(t, cur_q, "--");
         if !is_blank_or_comment {
             let cur_indent = cur_q - cur_line_start;
@@ -3177,10 +3266,11 @@ fn scan_syntax_decl_block(t: &[char], line_start: usize, q: usize) -> Option<(St
 fn extract_module_syntaxes_from_chars(
     t: &[char],
     origin_path: &Path,
+    default_module: &str,
 ) -> std::result::Result<HashMap<String, Vec<(String, Rc<Grammar>)>>, (usize, String)> {
     let mut result: HashMap<String, Vec<(String, Rc<Grammar>)>> = HashMap::new();
     let len = t.len();
-    let mut current_module: Option<String> = None;
+    let mut current_module = Some(default_module.to_owned());
     let mut prev_word: Option<String> = None;
     let mut p = 0usize;
 
@@ -3233,7 +3323,9 @@ fn extract_module_syntaxes_from_chars(
             if t.get(p) == Some(&'\'') {
                 p += 1;
             }
-            if t.get(p).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+            if t.get(p)
+                .is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+            {
                 let (_, end) = scan_cinch_word(t, p);
                 p = end;
             }
@@ -3251,7 +3343,10 @@ fn extract_module_syntaxes_from_chars(
                 while hdr_end < block_end && !matches!(t[hdr_end], '\n' | '\r') {
                     hdr_end += 1;
                 }
-                let body_start = if hdr_end < block_end && t[hdr_end] == '\r' && t.get(hdr_end + 1) == Some(&'\n') {
+                let body_start = if hdr_end < block_end
+                    && t[hdr_end] == '\r'
+                    && t.get(hdr_end + 1) == Some(&'\n')
+                {
                     hdr_end + 2
                 } else if hdr_end < block_end {
                     hdr_end + 1
@@ -3262,16 +3357,15 @@ fn extract_module_syntaxes_from_chars(
                 let val = parse_cinch_syntax_block(&syn_name, &body_text)
                     .map_err(|msg| (q, format!("syntax `{syn_name}`: {msg}")))?;
                 let origin = PathBuf::from(format!("{}::syntax:{syn_name}", origin_path.display()));
-                let grammar = Rc::new(
-                    Grammar::from_value(origin, &val)
-                        .map_err(|msg| (q, msg))?,
-                );
+                let grammar = Rc::new(Grammar::from_value(origin, &val).map_err(|msg| (q, msg))?);
                 if let Some(ref mname) = current_module {
                     let entries = result.entry(mname.clone()).or_default();
                     if entries.iter().any(|(n, _)| n == &syn_name) {
                         return Err((
                             q,
-                            format!("duplicate `syntax {syn_name}` declaration in module `{mname}`"),
+                            format!(
+                                "duplicate `syntax {syn_name}` declaration in module `{mname}`"
+                            ),
                         ));
                     }
                     entries.push((syn_name, grammar));
@@ -3353,7 +3447,11 @@ fn resolve_module_cinch_path(
         if fp.is_absolute() {
             roots.push(fp.to_path_buf());
         } else if let Ok(cwd) = std::env::current_dir() {
-            roots.push(if fp.as_os_str().is_empty() { cwd } else { cwd.join(fp) });
+            roots.push(if fp.as_os_str().is_empty() {
+                cwd
+            } else {
+                cwd.join(fp)
+            });
         } else {
             roots.push(fp.to_path_buf());
         }
@@ -3784,7 +3882,9 @@ impl<'a> SynParser<'a> {
                                                 Value::String(mode.clone()),
                                             );
                                         }
-                                        _ => return Err("expected codec after `decode`".to_string()),
+                                        _ => {
+                                            return Err("expected codec after `decode`".to_string())
+                                        }
                                     }
                                 }
                                 other => {
@@ -3808,7 +3908,9 @@ impl<'a> SynParser<'a> {
                 m.insert("ref".to_string(), Value::String(r.clone()));
                 Ok(Value::Object(m))
             }
-            other => Err(format!("unexpected token `{other:?}` in `syntax` rule pattern")),
+            other => Err(format!(
+                "unexpected token `{other:?}` in `syntax` rule pattern"
+            )),
         }
     }
 }
@@ -3846,7 +3948,9 @@ fn parse_cinch_syntax_block(name: &str, body: &str) -> std::result::Result<Value
             while idx < lines.len() && lines[idx].0 > indent {
                 let hline = lines[idx].1;
                 let Some((lhs, rhs)) = hline.split_once('=') else {
-                    return Err(format!("expected `<alias> = <Module.fn>` in `helpers`, got `{hline}`"));
+                    return Err(format!(
+                        "expected `<alias> = <Module.fn>` in `helpers`, got `{hline}`"
+                    ));
                 };
                 let k = lhs.trim();
                 let v = rhs.trim();
@@ -3926,7 +4030,10 @@ fn parse_cinch_syntax_block(name: &str, body: &str) -> std::result::Result<Value
             }
 
             let toks = tokenize_syn_expr(&expr_buf)?;
-            let mut parser = SynParser { toks: &toks, pos: 0 };
+            let mut parser = SynParser {
+                toks: &toks,
+                pos: 0,
+            };
             let pattern = parser.parse_choice()?;
             if parser.peek() == Some(&SynTok::FatArrow) {
                 parser.next();
@@ -3963,7 +4070,9 @@ fn parse_cinch_syntax_block(name: &str, body: &str) -> std::result::Result<Value
             rules.insert(rname.to_string(), Value::Object(rule_obj));
             continue;
         }
-        return Err(format!("unexpected directive `{line}` in `syntax {name} where`"));
+        return Err(format!(
+            "unexpected directive `{line}` in `syntax {name} where`"
+        ));
     }
 
     let entry = entry.ok_or_else(|| format!("`syntax {name} where` missing `entry <rule>`"))?;
@@ -3977,4 +4086,3 @@ fn parse_cinch_syntax_block(name: &str, body: &str) -> std::result::Result<Value
     top.insert("rules".to_string(), Value::Object(rules));
     Ok(Value::Object(top))
 }
-

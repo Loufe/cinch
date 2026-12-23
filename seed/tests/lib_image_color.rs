@@ -1,4 +1,5 @@
 //! Canonical color documentation and selected public compiler runtime regression.
+mod common;
 #[path = "common/corpus_frontend.rs"]
 mod corpus_frontend;
 #[path = "common/corpus_runner.rs"]
@@ -246,15 +247,15 @@ impl Drop for ColorProject {
 /// Every public/private color, model, palette, constructor and kernel has canonical prose.
 #[test]
 fn image_color_declarations_have_canonical_documentation() {
-    let source = include_str!("../prelude/Image/Color.cinch");
+    let source = include_str!("../../packages/stdlib/image/color.cinch");
     let parsed =
-        cinch::cinchdoc::parse_source(source, Some("Image.Color"), "Image.Color", None, false)
+        common::stage3_cli::doc_extract(source, Some("Image.Color"), "Image.Color")
             .unwrap();
     assert!(parsed.doc.is_some());
     assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
     assert!(parsed.orphans.is_empty(), "{:?}", parsed.orphans);
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc
@@ -280,12 +281,12 @@ fn rust_cli_executes_image_color_with_normal_and_poison_profiles() {
 
     let functional_dir = work.path().join("functional");
     std::fs::create_dir_all(&functional_dir).unwrap();
-    let color_src = include_str!("../prelude/Image/Color.cinch");
+    let color_src = include_str!("../../packages/stdlib/image/color.cinch");
     let consumer_src =
         std::fs::read_to_string(repository.join("experiments/image-color-v1/consumer.cinch"))
             .unwrap();
     let vectors_path = repository.join("experiments/image-color-v1/vectors.json");
-    std::fs::write(functional_dir.join("Image.Color.cinch"), color_src).unwrap();
+    std::fs::write(functional_dir.join("image/color.cinch"), color_src).unwrap();
     std::fs::write(functional_dir.join("Main.cinch"), &consumer_src).unwrap();
     std::fs::write(
         functional_dir.join("bundle.source"),

@@ -1,0 +1,166 @@
+-- expect: run 0
+-- A token identifies a closure including its environment. Keep the
+-- entire application tree so no commutativity or purity law is needed.
+data Trace
+  | Reply: Nat -> Trace
+  | Invoke: Nat -> Trace -> Trace
+
+data Frames
+  | Done: Frames
+  | Push: Nat -> Frames -> Frames
+  | Prompt: Nat -> Frames -> Frames
+
+data Count
+  | ZeroFrames: Count
+  | More: Count -> Count
+
+expand: Count -> Nat -> Frames -> Frames
+expand n f rest = case n of
+  ZeroFrames -> rest
+  More m -> Push f (expand m f rest)
+
+replay: Frames -> Trace -> Trace
+replay stack x = case stack of
+  Done -> x
+  Push f rest -> replay rest (Invoke f x)
+  Prompt p rest -> replay rest (Invoke p x)
+
+-- Reify the pending suffix at an outer capture. For every prefix and
+-- suffix, resuming their concatenation has the same ordered trace as
+-- running the prefix to completion and passing its answer to the suffix.
+attach: Frames -> Frames -> Frames
+attach prefix suffix = case prefix of
+  Done -> suffix
+  Push f rest -> Push f (attach rest suffix)
+  Prompt p rest -> Prompt p (attach rest suffix)
+
+-- A bare frame applies before the rest, just like a singleton chain
+-- spliced into the caller. No assumption about the frame's behaviour.
+proof bare-frame: (f: Nat) -> (rest: Frames) -> (x: Trace) ->
+  Eq (replay (attach (Push f Done) rest) x) (replay rest (Invoke f x))
+bare-frame f rest x = by grind
+
+proof attach-empty: (suffix: Frames) -> (x: Trace) ->
+  Eq (replay (attach Done suffix) x) (replay suffix (replay Done x))
+attach-empty suffix x = by grind
+
+proof attach-push: (rest: Frames) -> (suffix: Frames) -> (x: Trace) -> (f: Nat) ->
+  (ih: Eq (replay (attach rest suffix) (Invoke f x)) (replay suffix (replay rest (Invoke f x)))) ->
+  Eq (replay (attach (Push f rest) suffix) x) (replay suffix (replay (Push f rest) x))
+attach-push rest suffix x f ih = by grind
+
+proof attach-prompt: (rest: Frames) -> (suffix: Frames) -> (x: Trace) -> (p: Nat) ->
+  (ih: Eq (replay (attach rest suffix) (Invoke p x)) (replay suffix (replay rest (Invoke p x)))) ->
+  Eq (replay (attach (Prompt p rest) suffix) x) (replay suffix (replay (Prompt p rest) x))
+attach-prompt rest suffix x p ih = by grind
+
+proof extend-run: (n: Count) -> (f: Nat) -> (rest: Frames) ->
+  Eq (Push f (expand n f rest)) (expand (More n) f rest)
+extend-run n f rest = by grind
+
+proof resume-once: (n: Count) -> (f: Nat) -> (rest: Frames) -> (x: Trace) ->
+  Eq (replay (expand (More n) f rest) x) (replay (expand n f rest) (Invoke f x))
+resume-once n f rest x = by grind
+
+-- Each pop executes one invocation. The counter need not inspect f.
+drain: Count -> Nat -> Trace -> Trace
+drain n f x = case n of
+  ZeroFrames -> x
+  More m -> drain m f (Invoke f x)
+
+proof drain-empty: (f: Nat) -> (x: Trace) ->
+  Eq (drain ZeroFrames f x) (replay (expand ZeroFrames f Done) x)
+drain-empty f x = by grind
+
+proof drain-step: (n: Count) -> (f: Nat) -> (x: Trace) ->
+  (ih: Eq (drain n f (Invoke f x)) (replay (expand n f Done) (Invoke f x))) ->
+  Eq (drain (More n) f x) (replay (expand (More n) f Done) x)
+drain-step n f x ih = by grind
+
+proof finish-prompt: (p: Nat) -> (f: Nat) -> (rest: Frames) -> (x: Trace) ->
+  Eq (replay (Prompt p (Push f rest)) x) (replay rest (Invoke f (Invoke p x)))
+finish-prompt p f rest x = by grind
+
+-- Each payload identifies the closure of the same suffix over that
+-- payload. Preserve the full invocation tree even when tokens differ.
+data Saved
+  | Empty: Saved
+  | Save: Nat -> Saved -> Saved
+
+restore: Saved -> Frames
+restore xs = case xs of
+  Empty -> Done
+  Save a rest -> Push a (restore rest)
+
+unwind: Saved -> Trace -> Trace
+unwind xs x = case xs of
+  Empty -> x
+  Save a rest -> unwind rest (Invoke a x)
+
+proof unwind-empty: (x: Trace) -> Eq (unwind Empty x) (replay (restore Empty) x)
+unwind-empty x = by grind
+
+proof unwind-step: (a: Nat) -> (rest: Saved) -> (x: Trace) ->
+  (ih: Eq (unwind rest (Invoke a x)) (replay (restore rest) (Invoke a x))) ->
+  Eq (unwind (Save a rest) x) (replay (restore (Save a rest)) x)
+unwind-step a rest x ih = by grind
+
+proof unwind-order: (a: Nat) -> (b: Nat) -> (rest: Saved) -> (x: Trace) ->
+  Eq (unwind (Save a (Save b rest)) x) (unwind rest (Invoke b (Invoke a x)))
+unwind-order a b rest x = by grind
+
+-- A finite handler selection chooses the whole replay path. The
+-- branches can have unrelated stack representations after lowering.
+data Choice
+  | First: Choice
+  | Second: Choice
+
+select-frames: Choice -> Frames -> Frames -> Frames
+select-frames b l r = case b of
+  First -> l
+  Second -> r
+
+select-trace: Choice -> Trace -> Trace -> Trace
+select-trace b l r = case b of
+  First -> l
+  Second -> r
+
+proof select-left: (l: Frames) -> (r: Frames) -> (x: Trace) ->
+  Eq (replay (select-frames First l r) x) (select-trace First (replay l x) (replay r x))
+select-left l r x = by grind
+
+proof select-right: (l: Frames) -> (r: Frames) -> (x: Trace) ->
+  Eq (replay (select-frames Second l r) x) (select-trace Second (replay l x) (replay r x))
+select-right l r x = by grind
+
+-- Count the incoming edges of one live captured field. The shell
+-- owns one edge regardless of the number of aliases to the shell.
+-- After installing the prompt, its edge is released on completion.
+data Owners
+  | LastOwner: Owners
+  | OtherOwners: Owners
+
+data Edges
+  | NoEdges: Edges
+  | Edge: Edges -> Edges
+
+install-field: Owners -> Edges -> Edges
+install-field owners before = case owners of
+  LastOwner -> before
+  OtherOwners -> Edge before
+
+release-field: Edges -> Edges
+release-field edges = case edges of
+  NoEdges -> NoEdges
+  Edge rest -> rest
+
+proof move-field: (external: Edges) ->
+  Eq (release-field (install-field LastOwner (Edge external))) external
+move-field external = by grind
+
+proof retain-field: (external: Edges) ->
+  Eq (release-field (install-field OtherOwners (Edge external))) (Edge external)
+retain-field external = by grind
+
+main: Int
+main = 0

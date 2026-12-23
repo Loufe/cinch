@@ -1,0 +1,263 @@
+-- | Pure Linux x86_64 (SysV AMD64 ABI) machine-code byte encoder and flat
+-- `IrSlab -> X86CodeSlab` leaf emitter in self-hosted Cinch.
+--
+-- Uses `ArenaIndex` + copy-on-write `PackedCol CodeByteId U8` from
+-- `cinch/soa/storable`, matching `tools/cinch-stage4/src/x86_64.rs`
+-- bit-for-bit.
+
+import cinch/soa/index (u64-to-nat-clamped)
+import cinch/soa/storable (
+  ArenaIndex, PackedCol, idx-to-u64, pcol-get-or, pcol-length, pcol-push, pcol-raw-bytes,
+  pcol-with-capacity, u64-to-idx
+)
+import cinch/stage4/slab (
+  IrInstId, IrSlab, ir-op-add, ir-op-const-i64, ir-op-mov, ir-op-mul, ir-op-neg, ir-op-nop,
+  ir-op-param, ir-op-ret, ir-op-sub, ir-slab-dst, ir-slab-len, ir-slab-op, ir-slab-src-a,
+  ir-slab-src-b
+)
+import data/bytes (copy-range, len, new)
+import data/machine (
+  bit-and-u8, bit-or-u8, eq-u32, eq-u64, eq-u8, lt-u64, ne-u64, wrapping-add-u64, wrapping-add-u8,
+  wrapping-shl-u8, wrapping-shr-u32, wrapping-shr-u8, wrapping-u32-to-u8
+)
+import data/string (from-u64)
+import relation/eq (Eq)
+import text/show (Show, show)
+
+export CodeByteId (..), code-byte-id-raw, X86CodeSlab (..)
+export x86-slab-empty, x86-slab-len, x86-slab-push, x86-slab-byte-at, x86-slab-bytes
+export reg-rax, reg-rcx, reg-rdx, reg-rbx, reg-rsp, reg-rbp, reg-rsi, reg-rdi
+export reg-r8, reg-r9, reg-r10, reg-r11
+export x86-emit-nop, x86-emit-ret, x86-emit-syscall
+export x86-emit-mov-rr, x86-emit-mov-ri32, x86-emit-add-rr, x86-emit-sub-rr
+export x86-emit-imul-rr, x86-emit-neg-r, x86-emit-call-rel32
+export emit-leaf-ir-slab-x86
+
+-- ------------------------------------------------------------------
+-- Typed zero-cost byte offset handle & flat COW x86_64 code slab
+-- ------------------------------------------------------------------
+
+#[repr(unboxed)]
+data CodeByteId
+  | CodeByteId: U64 -> CodeByteId
+
+code-byte-id-raw: CodeByteId -> U64
+code-byte-id-raw (CodeByteId w) = w
+
+instance Eq_CodeByteId: Eq CodeByteId
+  (==) (CodeByteId a) (CodeByteId b) = eq-u64 a b
+  (/=) (CodeByteId a) (CodeByteId b) = ne-u64 a b
+
+instance Show_CodeByteId: Show CodeByteId
+  show (CodeByteId w) = from-u64 w
+
+instance ArenaIndex_CodeByteId: ArenaIndex CodeByteId
+  idx-to-u64 (CodeByteId w) = w
+  u64-to-idx w = CodeByteId w
+
+data X86CodeSlab = {
+  bytes: PackedCol CodeByteId U8,
+}
+
+x86-slab-empty: U64 -> X86CodeSlab
+x86-slab-empty cap = X86CodeSlab (pcol-with-capacity cap)
+
+x86-slab-len: X86CodeSlab -> U64
+x86-slab-len s = pcol-length s.bytes
+
+x86-slab-push: X86CodeSlab -> U8 -> X86CodeSlab
+x86-slab-push s b =
+  let (bs, _) = pcol-push s.bytes b in
+  X86CodeSlab bs
+
+x86-slab-push-u32-le: X86CodeSlab -> U32 -> X86CodeSlab
+x86-slab-push-u32-le s v =
+  let
+    b0 = wrapping-u32-to-u8 v
+    b1 = wrapping-u32-to-u8 (wrapping-shr-u32 v 8)
+    b2 = wrapping-u32-to-u8 (wrapping-shr-u32 v 16)
+    b3 = wrapping-u32-to-u8 (wrapping-shr-u32 v 24)
+    s1 = x86-slab-push s b0
+    s2 = x86-slab-push s1 b1
+    s3 = x86-slab-push s2 b2
+  in x86-slab-push s3 b3
+
+x86-slab-byte-at: X86CodeSlab -> CodeByteId -> U8
+x86-slab-byte-at s i = pcol-get-or 0 s.bytes i
+
+x86-slab-bytes: X86CodeSlab -> Bytes
+x86-slab-bytes s =
+  let
+    n = u64-to-nat-clamped (pcol-length s.bytes)
+    raw = pcol-raw-bytes s.bytes
+    out = new n
+    _ = if n <= len raw && n <= len out then
+          copy-range out raw 0 0 n
+        else ()
+  in out
+
+-- ------------------------------------------------------------------
+-- x86_64 register encodings
+-- ------------------------------------------------------------------
+
+reg-rax: U8
+reg-rax = 0
+
+reg-rcx: U8
+reg-rcx = 1
+
+reg-rdx: U8
+reg-rdx = 2
+
+reg-rbx: U8
+reg-rbx = 3
+
+reg-rsp: U8
+reg-rsp = 4
+
+reg-rbp: U8
+reg-rbp = 5
+
+reg-rsi: U8
+reg-rsi = 6
+
+reg-rdi: U8
+reg-rdi = 7
+
+reg-r8: U8
+reg-r8 = 8
+
+reg-r9: U8
+reg-r9 = 9
+
+reg-r10: U8
+reg-r10 = 10
+
+reg-r11: U8
+reg-r11 = 11
+
+-- ------------------------------------------------------------------
+-- Bit-exact x86_64 instruction encoders
+-- ------------------------------------------------------------------
+
+rex-w: U8 -> U8 -> U8
+rex-w r b =
+  let
+    rbit = wrapping-shl-u8 (bit-and-u8 (wrapping-shr-u8 r 3) 1) 2
+    bbit = bit-and-u8 (wrapping-shr-u8 b 3) 1
+  in bit-or-u8 (bit-or-u8 72 rbit) bbit -- 0x48 | (r>>3)<<2 | (b>>3)
+
+modrm-reg: U8 -> U8 -> U8
+modrm-reg reg rm =
+  let
+    rb = wrapping-shl-u8 (bit-and-u8 reg 7) 3
+    mb = bit-and-u8 rm 7
+  in bit-or-u8 (bit-or-u8 192 rb) mb -- 0xc0 | (reg&7)<<3 | (rm&7)
+
+x86-emit-nop: X86CodeSlab -> X86CodeSlab
+x86-emit-nop s = x86-slab-push s 144 -- 0x90
+
+x86-emit-ret: X86CodeSlab -> X86CodeSlab
+x86-emit-ret s = x86-slab-push s 195 -- 0xc3
+
+x86-emit-syscall: X86CodeSlab -> X86CodeSlab
+x86-emit-syscall s = x86-slab-push (x86-slab-push s 15) 5 -- 0x0f 0x05
+
+x86-emit-mov-rr: X86CodeSlab -> U8 -> U8 -> X86CodeSlab
+x86-emit-mov-rr s dst src =
+  if eq-u8 dst src then s
+  else
+    let
+      s1 = x86-slab-push s (rex-w src dst)
+      s2 = x86-slab-push s1 137 -- 0x89
+    in x86-slab-push s2 (modrm-reg src dst)
+
+x86-emit-mov-ri32: X86CodeSlab -> U8 -> U32 -> X86CodeSlab
+x86-emit-mov-ri32 s dst val =
+  let
+    s0 = if eq-u8 (bit-and-u8 (wrapping-shr-u8 dst 3) 1) 1 then x86-slab-push s 65 else s -- 0x41 if r8..r15
+    s1 = x86-slab-push s0 (wrapping-add-u8 184 (bit-and-u8 dst 7)) -- 0xb8 + (dst & 7)
+  in x86-slab-push-u32-le s1 val
+
+x86-emit-add-rr: X86CodeSlab -> U8 -> U8 -> X86CodeSlab
+x86-emit-add-rr s dst src =
+  let
+    s1 = x86-slab-push s (rex-w src dst)
+    s2 = x86-slab-push s1 1 -- 0x01
+  in x86-slab-push s2 (modrm-reg src dst)
+
+x86-emit-sub-rr: X86CodeSlab -> U8 -> U8 -> X86CodeSlab
+x86-emit-sub-rr s dst src =
+  let
+    s1 = x86-slab-push s (rex-w src dst)
+    s2 = x86-slab-push s1 41 -- 0x29
+  in x86-slab-push s2 (modrm-reg src dst)
+
+x86-emit-imul-rr: X86CodeSlab -> U8 -> U8 -> X86CodeSlab
+x86-emit-imul-rr s dst src =
+  let
+    s1 = x86-slab-push s (rex-w dst src)
+    s2 = x86-slab-push s1 15 -- 0x0f
+    s3 = x86-slab-push s2 175 -- 0xaf
+  in x86-slab-push s3 (modrm-reg dst src)
+
+x86-emit-neg-r: X86CodeSlab -> U8 -> X86CodeSlab
+x86-emit-neg-r s dst =
+  let
+    s1 = x86-slab-push s (rex-w 0 dst)
+    s2 = x86-slab-push s1 247 -- 0xf7
+  in x86-slab-push s2 (modrm-reg 3 dst)
+
+x86-emit-call-rel32: X86CodeSlab -> U32 -> X86CodeSlab
+x86-emit-call-rel32 s rel32 =
+  x86-slab-push-u32-le (x86-slab-push s 232) rel32 -- 0xe8 rel32
+
+-- ------------------------------------------------------------------
+-- Leaf `IrSlab -> X86CodeSlab` lowering (SysV AMD64 ABI)
+-- ------------------------------------------------------------------
+
+sysv-arg-reg: U32 -> U8
+sysv-arg-reg idx =
+  if eq-u32 idx 0 then reg-rdi
+  else if eq-u32 idx 1 then reg-rsi
+  else if eq-u32 idx 2 then reg-rdx
+  else if eq-u32 idx 3 then reg-rcx
+  else if eq-u32 idx 4 then reg-r8
+  else reg-r9
+
+x86-vreg: U32 -> U8
+x86-vreg v = wrapping-add-u8 reg-r8 (bit-and-u8 (wrapping-u32-to-u8 v) 3)
+
+emit-x86-inst: IrSlab -> U64 -> X86CodeSlab -> X86CodeSlab
+emit-x86-inst ir idx acc =
+  let
+    iid = IrInstId idx
+    op = ir-slab-op ir iid
+    d = ir-slab-dst ir iid
+    a = ir-slab-src-a ir iid
+    b = ir-slab-src-b ir iid
+    rd = x86-vreg d
+    ra = x86-vreg a
+    rb = x86-vreg b
+  in
+    if eq-u8 op ir-op-nop then acc
+    else if eq-u8 op ir-op-const-i64 then x86-emit-mov-ri32 acc rd a
+    else if eq-u8 op ir-op-param then x86-emit-mov-rr acc rd (sysv-arg-reg a)
+    else if eq-u8 op ir-op-mov then x86-emit-mov-rr acc rd ra
+    else if eq-u8 op ir-op-add then x86-emit-add-rr (x86-emit-mov-rr acc rd ra) rd rb
+    else if eq-u8 op ir-op-sub then x86-emit-sub-rr (x86-emit-mov-rr acc rd ra) rd rb
+    else if eq-u8 op ir-op-mul then x86-emit-imul-rr (x86-emit-mov-rr acc rd ra) rd rb
+    else if eq-u8 op ir-op-neg then x86-emit-neg-r (x86-emit-mov-rr acc rd ra) rd
+    else if eq-u8 op ir-op-ret then x86-emit-ret (x86-emit-mov-rr acc reg-rax ra)
+    else acc
+
+emit-x86-loop: IrSlab -> U64 -> U64 -> X86CodeSlab -> X86CodeSlab
+emit-x86-loop ir i n acc =
+  if lt-u64 i n then
+    emit-x86-loop ir (wrapping-add-u64 i 1) n (emit-x86-inst ir i acc)
+  else acc
+
+emit-leaf-ir-slab-x86: IrSlab -> X86CodeSlab
+emit-leaf-ir-slab-x86 ir =
+  let n = ir-slab-len ir in
+  emit-x86-loop ir 0 n (x86-slab-empty (wrapping-add-u64 n 32))

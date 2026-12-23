@@ -30,15 +30,15 @@ def consumer(checks: list[str], width: int) -> str:
         text += f'\n  -- | Observe complete independent splitting group {number}.\n  group{number} :: Unit -> Bool\n  group{number} unit = all [\n'
         text += ',\n'.join(f'    ({value})' for value in checks[first:first + width]) + '\n    ]\n'
         dispatch = f'if index == "{number}" then group{number} () else ' + dispatch
-    return text + '\n  -- | Select a bounded complete observation.\n  selected :: String -> Bool\n  selected index = ' + dispatch + '\n  -- | Run the selected complete output and lifecycle group with runtime deep-input sizes.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons index (Cons size Nil)) -> if index == "deep" then (if deep-case (decimal size) then 0 else 1) else 2\n    Ok (Cons index Nil) -> if selected index then 0 else 1\n    other -> 2\n'
+    return text + '\n  -- | Select a bounded complete observation.\n  selected :: String -> Bool\n  selected index = ' + dispatch + '\n  -- | Run the selected complete output and lifecycle group with runtime deep-input sizes.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process/args () of\n    Ok (Cons index (Cons size Nil)) -> if index == "deep" then (if deep-case (decimal size) then 0 else 1) else 2\n    Ok (Cons index Nil) -> if selected index then 0 else 1\n    other -> 2\n'
 
 
 def main() -> None:
     """Identify exact seed/provider/runtime epochs and retain every failed command's diagnostics."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
-    parser.add_argument('--module-source', type=Path, default=ROOT / 'seed/prelude/Data/Bytes/Split.cinch')
-    parser.add_argument('--view-source', type=Path, default=ROOT / 'seed/prelude/Data/Bytes/View.cinch')
+    parser.add_argument('--module-source', type=Path, default=ROOT / 'packages/stdlib/data/bytes/split.cinch')
+    parser.add_argument('--view-source', type=Path, default=ROOT / 'packages/stdlib/data/bytes/view.cinch')
     parser.add_argument('--runtime-archive', type=Path, required=True)
     parser.add_argument('--native-interfaces', type=Path)
     parser.add_argument('--native-objects', type=Path)

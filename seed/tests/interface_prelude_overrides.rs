@@ -7,37 +7,37 @@ fn source_family_homes_precede_embedded_consumers_with_checked_hashes() {
     let cases: &[(&str, &[(&str, &str)], &str, &str, &str)] = &[
         (
             "core",
-            &[("Data.Core.cinch", include_str!("../prelude/Data/Core.cinch"))],
+            &[("data/core.cinch", include_str!("../../packages/stdlib/data/core.cinch"))],
             "Data.Core",
             "Data.Nat",
-            "module Main where\n  import Data.Core\n  main :: Int\n  main = case Some (42 :: Int) of Some value -> value; None -> 1\n",
+            common::cinch_corpus::source("interface_prelude_overrides", "source_family_homes_precede_embedded_consumers_with_checked_hashes"),
         ),
         (
             "ordering",
-            &[("Data.Ordering.cinch", include_str!("../prelude/Data/Ordering.cinch"))],
+            &[("data/ordering.cinch", include_str!("../../packages/stdlib/data/ordering.cinch"))],
             "Data.Ordering",
             "Relation.Ord",
-            "module Main where\n  import Data.Ordering\n  main :: Int\n  main = case LT of LT -> 42; _ -> 1\n",
+            common::cinch_corpus::source("interface_prelude_overrides", "source_family_homes_precede_embedded_consumers_with_checked_hashes_2"),
         ),
         (
             "category",
             &[
-                ("Functor.cinch", include_str!("../prelude/Category/Functor.cinch")),
-                ("Applicative.cinch", include_str!("../prelude/Category/Applicative.cinch")),
+                ("Functor.cinch", include_str!("../../packages/stdlib/category/functor.cinch")),
+                ("Applicative.cinch", include_str!("../../packages/stdlib/category/applicative.cinch")),
             ],
             "Category.Applicative",
             "Category.Traversable",
-            "module Main where\n  import Category.Functor\n  import Category.Applicative\n  main :: Int\n  main = 0\n",
+            common::cinch_corpus::source("interface_prelude_overrides", "source_family_homes_precede_embedded_consumers_with_checked_hashes_3"),
         ),
         (
             "algebra",
             &[
-                ("Semigroup.cinch", include_str!("../prelude/Algebra/Semigroup.cinch")),
-                ("Monoid.cinch", include_str!("../prelude/Algebra/Monoid.cinch")),
+                ("Semigroup.cinch", include_str!("../../packages/stdlib/algebra/semigroup.cinch")),
+                ("Monoid.cinch", include_str!("../../packages/stdlib/algebra/monoid.cinch")),
             ],
             "Algebra.Monoid",
             "Category.Foldable",
-            "module Main where\n  import Algebra.Semigroup\n  import Algebra.Monoid\n  main :: Int\n  main = 0\n",
+            common::cinch_corpus::source("interface_prelude_overrides", "source_family_homes_precede_embedded_consumers_with_checked_hashes_4"),
         ),
     ];
     for &(tag, sources, provider, consumer, main) in cases {

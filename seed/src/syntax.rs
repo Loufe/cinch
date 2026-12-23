@@ -11,11 +11,8 @@ use std::sync::Arc;
 pub(crate) mod declarations;
 pub(crate) mod tokens;
 
-/// The descriptive source module and explicitly available lexical binders.
-/// A module spelling grants no global or private-name authority. Token
-/// captures receive the caller's fixities separately from the template's.
 #[derive(Clone, Debug)]
-pub struct SyntaxScope {
+struct SyntaxScopeInner {
     module: String,
     values: Vec<ast::Name>,
     globals: Option<Arc<ast::GlobalScope>>,
@@ -23,32 +20,40 @@ pub struct SyntaxScope {
     declarations: Vec<(ast::RefKind, ast::Name)>,
 }
 
+/// The descriptive source module and explicitly available lexical binders.
+/// A module spelling grants no global or private-name authority. Token
+/// captures receive the caller's fixities separately from the template's.
+#[derive(Clone, Debug)]
+pub struct SyntaxScope(Arc<SyntaxScopeInner>);
+
 impl SyntaxScope {
     pub(crate) fn from_names(module: impl Into<String>, values: Vec<ast::Name>) -> Self {
-        Self {
+        Self(Arc::new(SyntaxScopeInner {
             module: module.into(),
             values,
             globals: None,
             dictionaries: None,
             declarations: Vec::new(),
-        }
+        }))
     }
+    #[crate::grows_stack]
     pub fn new(module: impl Into<String>) -> Self {
-        Self {
+        Self(Arc::new(SyntaxScopeInner {
             module: module.into(),
             values: Vec::new(),
             globals: None,
             dictionaries: None,
             declarations: Vec::new(),
-        }
+        }))
     }
     pub fn module(&self) -> &str {
-        &self.module
+        &self.0.module
     }
 
     pub(crate) fn with_globals(mut self, globals: Arc<ast::GlobalScope>) -> Self {
-        self.module = globals.module().into();
-        self.globals = Some(match &self.dictionaries {
+        let inner = Arc::make_mut(&mut self.0);
+        inner.module = globals.module().into();
+        inner.globals = Some(match &inner.dictionaries {
             Some(dictionaries) if !globals.has_dictionary_bindings() => Arc::new((*globals).clone().with_dictionary_bindings(dictionaries.clone())),
             _ => globals,
         });
@@ -56,11 +61,12 @@ impl SyntaxScope {
     }
 
     pub(crate) fn with_dictionary_bindings(mut self, dictionaries: Vec<ast::LocalBinding>) -> Self {
-        self.dictionaries = Some(dictionaries); self
+        Arc::make_mut(&mut self.0).dictionaries = Some(dictionaries);
+        self
     }
 
     pub(crate) fn with_declarations(mut self, declarations: Vec<(ast::RefKind, ast::Name)>) -> Self {
-        self.declarations = declarations;
+        Arc::make_mut(&mut self.0).declarations = declarations;
         self
     }
 
@@ -68,7 +74,7 @@ impl SyntaxScope {
     /// invocation is elaborated. Retain those names while attaching the actual
     /// invocation's dictionary capabilities, which exist only at elaboration.
     pub(crate) fn with_lexical_names(mut self, values: Vec<ast::Name>) -> Self {
-        self.values = values;
+        Arc::make_mut(&mut self.0).values = values;
         self
     }
 
@@ -77,7 +83,7 @@ impl SyntaxScope {
     pub fn bind_value(&self, spelling: impl Into<String>, span: ast::Span) -> (Self, ScopedValue) {
         let name = ast::Name::bound(spelling, span, ast::LocalBinding::fresh());
         let mut scope = self.clone();
-        scope.values.push(name.clone());
+        Arc::make_mut(&mut scope.0).values.push(name.clone());
         (
             scope,
             ScopedValue {
@@ -91,13 +97,14 @@ impl SyntaxScope {
     /// lexical scope. The source's global authority and fixities stay its own.
     pub(crate) fn under_binding(&self, binding: &ScopedValue) -> Self {
         let mut scope = self.clone();
-        scope.values.push(binding.name.clone());
+        Arc::make_mut(&mut scope.0).values.push(binding.name.clone());
         scope
     }
 
     /// Capture a reference now, before moving it beneath other binders.
     pub fn reference(&self, spelling: &str, span: ast::Span) -> Result<CapturedTerm> {
         let mut name = self
+            .0
             .values
             .iter()
             .rev()
@@ -122,25 +129,27 @@ impl SyntaxScope {
 
 impl PartialEq for SyntaxScope {
     fn eq(&self, other: &Self) -> bool {
-        self.module == other.module
-            && self.globals == other.globals
-            && self.dictionaries == other.dictionaries
-            && self.declarations.len() == other.declarations.len()
-            && self.declarations.iter().zip(&other.declarations).all(|((ak, a), (bk, b))|
-                ak == bk && a.text == b.text && a.declaration_binding() == b.declaration_binding())
-            && self.values.len() == other.values.len()
-            && self
-                .values
-                .iter()
-                .zip(&other.values)
-                .all(|(a, b)| a.text == b.text && a.local_binding() == b.local_binding())
+        Arc::ptr_eq(&self.0, &other.0)
+            || (self.0.module == other.0.module
+                && self.0.globals == other.0.globals
+                && self.0.dictionaries == other.0.dictionaries
+                && self.0.declarations.len() == other.0.declarations.len()
+                && self.0.declarations.iter().zip(&other.0.declarations).all(|((ak, a), (bk, b))|
+                    ak == bk && a.text == b.text && a.declaration_binding() == b.declaration_binding())
+                && self.0.values.len() == other.0.values.len()
+                && self
+                    .0
+                    .values
+                    .iter()
+                    .zip(&other.0.values)
+                    .all(|(a, b)| a.text == b.text && a.local_binding() == b.local_binding()))
     }
 }
 impl Eq for SyntaxScope {}
 
 /// A newly introduced binder and its structural introduction operation.
 /// Wrapping existing syntax never retargets references inside that syntax.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub struct ScopedValue {
     name: ast::Name,
     outer: SyntaxScope,
@@ -208,7 +217,7 @@ impl CapturedTerm {
     }
 
     pub fn capture(datum: &Term, scope: SyntaxScope) -> Result<Self> {
-        let datum = ast::capture_term_in_declarations(datum, &scope.values, scope.globals.clone(), &scope.declarations)?;
+        let datum = ast::capture_term_in_declarations(datum, &scope.0.values, scope.0.globals.clone(), &scope.0.declarations)?;
         Ok(Self::new(datum, scope))
     }
     pub fn datum(&self) -> &Term {
@@ -246,7 +255,7 @@ impl CapturedType {
     pub(crate) fn in_declaration(
         datum: &ast::Type, scope: SyntaxScope, own_types: &[String], preceding_fields: &[String],
     ) -> Result<Self> {
-        let datum = ast::capture_type_in_declaration_scope(datum, &scope.values, scope.globals.clone(), own_types, preceding_fields, &scope.declarations)?;
+        let datum = ast::capture_type_in_declaration_scope(datum, &scope.0.values, scope.0.globals.clone(), own_types, preceding_fields, &scope.0.declarations)?;
         Ok(Self { datum, scope })
     }
     pub fn datum(&self) -> &ast::Type { &self.datum }
@@ -321,7 +330,7 @@ impl PreparedTerm {
 
 fn validate_slots(term: &Term, count: usize) -> Result<()> {
     walk_term(term, &mut |node| {
-        if let Term::SpliceHole { idx, span } = node {
+        if let Term::SpliceHole { idx, span, .. } = node {
             if *idx >= count {
                 return Err(Error::at(
                     *span,
@@ -333,8 +342,62 @@ fn validate_slots(term: &Term, count: usize) -> Result<()> {
     })
 }
 
+#[crate::grows_stack]
+fn walk_optic_segs(segs: &[ast::OpticSeg], visit: &mut impl FnMut(&Term) -> Result<()>) -> Result<()> {
+    for seg in segs {
+        if let ast::OpticSeg::Ix(idx, _) = seg {
+            walk_term(idx, visit)?;
+        }
+    }
+    Ok(())
+}
+
+#[crate::grows_stack]
+fn walk_field_inits(fields: &[ast::RecordFieldInit], visit: &mut impl FnMut(&Term) -> Result<()>) -> Result<()> {
+    for field in fields {
+        match field {
+            ast::RecordFieldInit::Field { path, value, .. } => {
+                walk_optic_segs(path, visit)?;
+                if let Some(value) = value {
+                    walk_term(value, visit)?;
+                }
+            }
+            ast::RecordFieldInit::Splice(tm, _) => walk_term(tm, visit)?,
+        }
+    }
+    Ok(())
+}
+
+#[crate::grows_stack]
+fn walk_pat(pat: &ast::Pat, visit: &mut impl FnMut(&Term) -> Result<()>) -> Result<()> {
+    match pat {
+        ast::Pat::Con(_, ps, _) | ast::Pat::Tuple(ps, _) | ast::Pat::List(ps, _) => {
+            for p in ps {
+                walk_pat(p, visit)?;
+            }
+        }
+        ast::Pat::As(_, inner, _) => walk_pat(inner, visit)?,
+        ast::Pat::Cons(h, t, _) => {
+            walk_pat(h, visit)?;
+            walk_pat(t, visit)?;
+        }
+        ast::Pat::Record { fields, .. } => {
+            for f in fields {
+                match f {
+                    ast::PatRecordField::Field(_, Some(p)) => walk_pat(p, visit)?,
+                    ast::PatRecordField::Field(_, None) => {}
+                    ast::PatRecordField::Splice(tm, _) => walk_term(tm, visit)?,
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 /// Complete read-only traversal of expression positions, including nested
 /// declaration quotations. It also supports later syntax provenance queries.
+#[crate::grows_stack]
 pub fn walk_term(term: &Term, visit: &mut impl FnMut(&Term) -> Result<()>) -> Result<()> {
     visit(term)?;
     match term {
@@ -356,14 +419,25 @@ pub fn walk_term(term: &Term, visit: &mut impl FnMut(&Term) -> Result<()>) -> Re
                 walk_term(arg, visit)?;
             }
         }
-        Term::Lam(_, body, _)
-        | Term::Ann(body, _, _)
+        Term::Lam(pats, body, _) => {
+            for pat in pats {
+                walk_pat(pat, visit)?;
+            }
+            walk_term(body, visit)?;
+        }
+        Term::Ann(body, _, _)
         | Term::Neg(body, _)
         | Term::Proj(body, _, _)
         | Term::CpsWrap(body, _)
         | Term::Quote { body, .. }
         | Term::Splice { body, .. }
+        | Term::TypeApp(body, _, _)
         | Term::Forget { value: body, .. } => walk_term(body, visit)?,
+        Term::ProjSplice { base, field_expr, .. } => {
+            walk_term(base, visit)?;
+            walk_term(field_expr, visit)?;
+        }
+        Term::Optic(segs, _) => walk_optic_segs(segs, visit)?,
         Term::Let(decls, body, _) | Term::Letrec(decls, body, _) => {
             for decl in decls {
                 walk_local(decl, visit)?;
@@ -380,10 +454,16 @@ pub fn walk_term(term: &Term, visit: &mut impl FnMut(&Term) -> Result<()>) -> Re
         Term::Case(scrutinee, alts, _) => {
             walk_term(scrutinee, visit)?;
             for alt in alts {
-                if let Some(guard) = &alt.guard {
-                    walk_term(guard, visit)?;
+                match alt {
+                    ast::Alt::Arm(arm) => {
+                        walk_pat(&arm.pat, visit)?;
+                        if let Some(guard) = &arm.guard {
+                            walk_term(guard, visit)?;
+                        }
+                        walk_term(&arm.body, visit)?;
+                    }
+                    ast::Alt::Splice(tm, _) => walk_term(tm, visit)?,
                 }
-                walk_term(&alt.body, visit)?;
             }
         }
         Term::Narrow { value, witness, .. } => {
@@ -408,22 +488,31 @@ pub fn walk_term(term: &Term, visit: &mut impl FnMut(&Term) -> Result<()>) -> Re
             }
             walk_term(end, visit)?;
         }
-        Term::Record(_, fields, _) => {
-            for (_, value) in fields {
-                walk_term(value, visit)?;
+        Term::Record { spread, fields, .. } => {
+            if let Some(sp) = spread {
+                walk_term(sp, visit)?;
             }
+            walk_field_inits(fields, visit)?;
         }
-        Term::Do(statements, _) => {
-            for statement in statements {
+        Term::Do { stmts, .. } => {
+            for statement in stmts {
                 match statement {
-                    ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => {
-                        walk_term(term, visit)?
+                    ast::DoStmt::Bind { pat, term, .. } => {
+                        walk_pat(pat, visit)?;
+                        walk_term(term, visit)?;
                     }
+                    ast::DoStmt::Using { pat, term, close, .. } => {
+                        walk_pat(pat, visit)?;
+                        walk_term(term, visit)?;
+                        if let Some(close) = close { walk_term(close, visit)?; }
+                    }
+                    ast::DoStmt::Expr { term, .. } => walk_term(term, visit)?,
                     ast::DoStmt::Let { decls, .. } => {
                         for decl in decls {
                             walk_local(decl, visit)?;
                         }
                     }
+                    ast::DoStmt::Splice { body, .. } => walk_term(body, visit)?,
                 }
             }
         }
@@ -431,9 +520,25 @@ pub fn walk_term(term: &Term, visit: &mut impl FnMut(&Term) -> Result<()>) -> Re
             walk_term(body, visit)?;
             walk_term(handler, visit)?;
         }
+        Term::TryCatch { body, arms, .. } => {
+            walk_term(body, visit)?;
+            for arm in arms {
+                walk_pat(&arm.pat, visit)?;
+                if let Some(guard) = &arm.guard {
+                    walk_term(guard, visit)?;
+                }
+                walk_term(&arm.body, visit)?;
+            }
+        }
         Term::Handler(handler) => {
-            walk_term(&handler.ret_body, visit)?;
+            if let Some((ret_pat, ret_body)) = &handler.ret_clause {
+                walk_pat(ret_pat, visit)?;
+                walk_term(ret_body, visit)?;
+            }
             for clause in &handler.clauses {
+                for pat in &clause.pats {
+                    walk_pat(pat, visit)?;
+                }
                 walk_term(&clause.body, visit)?;
             }
         }
@@ -447,28 +552,60 @@ pub fn walk_term(term: &Term, visit: &mut impl FnMut(&Term) -> Result<()>) -> Re
         Term::CapApply { head, supplies, .. } => {
             walk_term(head, visit)?;
             for (_, value) in supplies {
-                walk_term(value, visit)?;
+                if let Some(t) = value.as_term() {
+                    walk_term(t, visit)?;
+                }
             }
         }
-        Term::QuoteDecls { decls, .. } => {
-            for decl in decls {
-                walk_decl(decl, visit)?;
+        Term::QuoteBlock { body, .. } => match body {
+            ast::QuoteBody::Decls(decls) => {
+                for decl in decls {
+                    walk_decl(decl, visit)?;
+                }
             }
-        }
+            ast::QuoteBody::Type(_) => {}
+            ast::QuoteBody::Instance(inst) => {
+                for eq in &inst.methods {
+                    walk_equation(eq, visit)?;
+                }
+            }
+            ast::QuoteBody::Value(tm) => walk_term(tm, visit)?,
+        },
+        Term::TableQuery { kind, .. } => match kind {
+            ast::TableQueryKind::Keyed(fields) => walk_field_inits(fields, visit)?,
+            ast::TableQueryKind::LatticeIndex(keys) => {
+                for k in keys {
+                    walk_term(k, visit)?;
+                }
+            }
+        },
     }
     Ok(())
 }
 
+#[crate::grows_stack]
 fn walk_local(decl: &LocalDecl, visit: &mut impl FnMut(&Term) -> Result<()>) -> Result<()> {
     match decl {
         LocalDecl::Sig { .. } => Ok(()),
-        LocalDecl::Eq { body, .. }
-        | LocalDecl::Bind { body, .. }
-        | LocalDecl::Lazy { body, .. } => walk_term(body, visit),
+        LocalDecl::Eq { pats, body, .. } => {
+            for p in pats {
+                walk_pat(p, visit)?;
+            }
+            walk_term(body, visit)
+        }
+        LocalDecl::Bind { pat, body, .. }
+        | LocalDecl::Lazy { pat, body, .. } => {
+            walk_pat(pat, visit)?;
+            walk_term(body, visit)
+        }
     }
 }
 
+#[crate::grows_stack]
 fn walk_equation(eq: &ast::Equation, visit: &mut impl FnMut(&Term) -> Result<()>) -> Result<()> {
+    for p in &eq.pats {
+        walk_pat(p, visit)?;
+    }
     for term in eq.terms() { walk_term(term, visit)?; }
     for local in &eq.locals {
         walk_local(local, visit)?;
@@ -476,14 +613,25 @@ fn walk_equation(eq: &ast::Equation, visit: &mut impl FnMut(&Term) -> Result<()>
     Ok(())
 }
 
+#[crate::grows_stack]
+fn walk_field_decls(fields: &[ast::FieldDecl], visit: &mut impl FnMut(&Term) -> Result<()>) -> Result<()> {
+    for f in fields {
+        if let ast::FieldDecl::Splice(tm, _) = f {
+            walk_term(tm, visit)?;
+        }
+    }
+    Ok(())
+}
+
+#[crate::grows_stack]
 fn walk_decl(decl: &Decl, visit: &mut impl FnMut(&Term) -> Result<()>) -> Result<()> {
     match decl {
-        Decl::Attributed { inner, .. } => walk_decl(inner, visit)?,
-        Decl::Conditional { inner, .. } => walk_decl(inner, visit)?,
-        Decl::NameSpliced { name_tm, inner } => {
-            walk_term(name_tm, visit)?;
-            walk_decl(inner, visit)?;
+        Decl::Module(m) => {
+            for d in &m.decls {
+                walk_decl(d, visit)?;
+            }
         }
+        Decl::Attributed { inner, .. } => walk_decl(inner, visit)?,
         Decl::Equation { eq, .. } => walk_equation(eq, visit)?,
         Decl::Signature(signature) => {
             for eq in &signature.defaults {
@@ -495,47 +643,53 @@ fn walk_decl(decl: &Decl, visit: &mut impl FnMut(&Term) -> Result<()>) -> Result
                 walk_equation(eq, visit)?;
             }
         }
-        Decl::Rewrite(rewrite) => {
-            walk_term(&rewrite.match_tm, visit)?;
-            walk_term(&rewrite.replace_tm, visit)?;
-            if let Some(require) = &rewrite.require {
-                walk_term(require, visit)?;
-            }
-            walk_term(&rewrite.justify, visit)?;
-        }
-        Decl::Upgrade(upgrade) => {
-            if let Some(migrate) = &upgrade.migrate {
-                walk_term(migrate, visit)?;
-            }
-            if let Some(related) = &upgrade.related {
-                walk_term(related, visit)?;
+        Decl::Resolve(resolve) => {
+            for clause in &resolve.clauses {
+                for eq in &clause.methods { walk_equation(eq, visit)?; }
             }
         }
+        Decl::Data(data) => {
+            if let ast::DataBody::Record { fields, .. } = &data.body {
+                walk_field_decls(fields, visit)?;
+            }
+        }
+        Decl::Codata(codata) => walk_field_decls(&codata.fields, visit)?,
+        Decl::Meta(meta) => match meta {
+            ast::MetaDecl::Table { fields, .. } => walk_field_decls(fields, visit)?,
+            ast::MetaDecl::Rule { body, .. }
+            | ast::MetaDecl::Lint { body, .. }
+            | ast::MetaDecl::Test { body, .. } => walk_term(body, visit)?,
+            ast::MetaDecl::FnEq { eq } => walk_equation(eq, visit)?,
+            ast::MetaDecl::Fact { payload, .. } => match payload {
+                ast::FactPayload::Row(fields) => walk_field_inits(fields, visit)?,
+                ast::FactPayload::LatticeCell { keys, value } => {
+                    for k in keys {
+                        walk_term(k, visit)?;
+                    }
+                    walk_term(value, visit)?;
+                }
+            },
+            ast::MetaDecl::UseMeta { args, .. } => {
+                for a in args {
+                    walk_term(a, visit)?;
+                }
+            }
+            ast::MetaDecl::Snapshot { options, source, .. } => {
+                for (_, v) in options {
+                    walk_term(v, visit)?;
+                }
+                if let Some(s) = source {
+                    walk_term(s, visit)?;
+                }
+            }
+            ast::MetaDecl::Lattice { .. }
+            | ast::MetaDecl::Attr { .. }
+            | ast::MetaDecl::FnSig { .. } => {}
+        },
         Decl::Machine(machine) => {
             walk_term(&machine.init, visit)?;
             if let Some(obs) = &machine.observe {
                 walk_term(obs, visit)?;
-            }
-        }
-        Decl::Refines(refines) => {
-            walk_term(&refines.view, visit)?;
-            if let Some(m) = &refines.measure {
-                walk_term(m, visit)?;
-            }
-        }
-        Decl::Contract(contract) => {
-            for clause in &contract.clauses {
-                match clause {
-                    ast::ContractClause::Formula { body, .. }
-                    | ast::ContractClause::AssumeProp { body } => walk_term(body, visit)?,
-                    ast::ContractClause::LeadsTo { from, to, .. } => {
-                        walk_term(from, visit)?;
-                        walk_term(to, visit)?;
-                    }
-                    ast::ContractClause::DeadlockFree { .. }
-                    | ast::ContractClause::AssumeNamed { .. }
-                    | ast::ContractClause::AssumeFair { .. } => {}
-                }
             }
         }
         Decl::Prim(prim) => {
@@ -548,29 +702,71 @@ fn walk_decl(decl: &Decl, visit: &mut impl FnMut(&Term) -> Result<()>) -> Result
                 }
             }
         }
-        Decl::Generate { .. } => {
-            return Err(Error::plain(
-                "a syntax template cannot contain a generate declaration",
-            ))
-        }
         Decl::Import(_)
-        | Decl::ImportData(_)
         | Decl::Export(_)
         | Decl::Fixity(_)
         | Decl::OpaqueType(_)
         | Decl::Foreign(_)
         | Decl::Static(_)
-        | Decl::Data(_)
-        | Decl::Refine(_)
+        | Decl::TypeAlias(_)
+        | Decl::OpenData(_)
+        | Decl::Extend(_)
         | Decl::Prop(_)
         | Decl::TypeFamily(_)
         | Decl::TypeInstance(_)
-        | Decl::DataFamily(_)
-        | Decl::DataInstance(_)
-        | Decl::Record(_)
-        | Decl::Codata(_)
         | Decl::Effect(_)
         | Decl::ValueSig { .. } => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer::Span;
+
+    #[test]
+    fn template_validates_multislot_and_quote_block_holes() {
+        let s = Span::new(0, 0);
+        let template = Term::QuoteBlock {
+            kind: ast::QuoteKind::Value,
+            body: ast::QuoteBody::Value(Box::new(Term::Do {
+                provider: None,
+                stmts: vec![
+                    ast::DoStmt::Splice {
+                        body: Term::SpliceHole { kind: ast::SpliceKind::Stmts, idx: 0, span: s },
+                        span: s,
+                    },
+                    ast::DoStmt::Expr {
+                        term: Term::SpliceHole { kind: ast::SpliceKind::Term, idx: 1, span: s },
+                        span: s,
+                    },
+                ],
+                span: s,
+            })),
+            span: s,
+        };
+        let compiled = TermTemplate::new(template, 2, SyntaxScope::new("test")).expect("valid template");
+        let mut counter = 0usize;
+        let mut fresh = |base: &str| {
+            counter += 1;
+            format!("{base}_{counter}")
+        };
+        let resolve = |_site: &ast::RefSite| None;
+        let mut cx = HygCx {
+            resolve: &resolve,
+            fresh: &mut fresh,
+            own_values: vec![],
+            own_types: vec![],
+            owned_declarations: vec![],
+        };
+        let prepared = compiled.prepare(&mut cx).expect("prepare succeeds");
+        let scope = SyntaxScope::new("test");
+        let c0 = CapturedTerm::new(Term::Int("1".into(), s), scope.clone());
+        let c1 = CapturedTerm::new(Term::Int("2".into(), s), scope.clone());
+        let out = prepared.clone().substitute(&[c0, c1]).expect("valid 2-slot fill");
+        assert!(matches!(out.datum, Term::QuoteBlock { .. }));
+        let err = prepared.substitute(&[CapturedTerm::new(Term::Int("1".into(), s), scope)]).unwrap_err();
+        assert!(err.message.contains("expects 2 captures, received 1"));
+    }
 }

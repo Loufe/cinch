@@ -1,0 +1,734 @@
+-- | cinch/cxx/godot: Godot 4 value-type bridge and AOT script metadata
+-- matching `seed/src/cxx/godot.rs` and `seed/src/cxx/script.rs`.
+
+import algebra/semigroup ((<>))
+import cinch/cxx/schema (
+  Bindings, ExportClass, ExportField, ExportMethod, ExportSignal, GodotSpec, capitalize-word,
+  cpp-scalar, fn-type-str, symbol-stem-of, validate-direct-declaration
+)
+import cinch/document (JArr, JBool, JFloat, JNull, JNum, JObj, JObjEnd, JStr, Json)
+import data/bool (not)
+import data/bytes (get, len)
+import data/char (code)
+import data/list (List, any, elem, filter, indexed, length-nat, map, reverse)
+import data/machine (f64-to-decimal, f64-to-f32, feq-f64)
+import data/option (None, Option, Some)
+import data/string (from-bytes, pack, to-bytes, unpack)
+import text/scan (
+  join, string-contains, string-ends-with, string-lines, string-split-on, string-starts-with,
+  string-strip
+)
+import text/show (int-to-string, nat-to-string)
+
+export GodotType (..), GodotBridge (..)
+export godot-ty, godot-rich, godot-low, godot-logical, godot-read, godot-write, godot-needs-copy
+export godot-variant-kind, godot-components, godot-byte-literal, godot-initial, godot-base-header
+export godot-c-type, godot-field-scalar-initial, godot-bridge, godot-scripts-cpp
+
+data GodotType = {
+  gt-name: String,
+  gt-cpp: String,
+  gt-handle: String,
+  gt-record: Bool,
+  gt-kind: String,
+}
+
+data GodotBridge = {
+  gb-api: String,
+  gb-cpp: String,
+  gb-names: List (String, Bool),
+}
+
+godot-types: List GodotType
+godot-types =
+  [GodotType "String" "godot::String" "GDString" False "STRING"
+  , GodotType "StringName" "godot::StringName" "GDStringName" False "STRING_NAME"
+  , GodotType "Vector2" "godot::Vector2" "GDVector2Handle" True "VECTOR2"
+  , GodotType "Vector3" "godot::Vector3" "GDVector3Handle" True "VECTOR3"
+  , GodotType "Vector4" "godot::Vector4" "GDVector4Handle" True "VECTOR4"
+  , GodotType "Vector2i" "godot::Vector2i" "GDVector2iHandle" True "VECTOR2I"
+  , GodotType "Vector3i" "godot::Vector3i" "GDVector3iHandle" True "VECTOR3I"
+  , GodotType "Vector4i" "godot::Vector4i" "GDVector4iHandle" True "VECTOR4I"
+  , GodotType "Color" "godot::Color" "GDColorHandle" True "COLOR"
+  , GodotType "Variant" "godot::Variant" "GDVariant" False "NIL"
+  , GodotType "Array" "godot::Array" "GDArray" False "ARRAY"
+  , GodotType "Dictionary" "godot::Dictionary" "GDDictionary" False "DICTIONARY"
+  ]
+
+godot-ty: String -> Option GodotType
+godot-ty s = find-gt godot-types s
+
+find-gt: List GodotType -> String -> Option GodotType
+find-gt ts s = case ts of
+  [] -> None
+  t : rest -> if t.gt-name == s then Some t else find-gt rest s
+
+godot-rich: String -> Bool
+godot-rich s = case godot-ty s of
+  Some _ -> True
+  None -> s == "Bool" || s == "Object"
+
+godot-low: String -> Bool -> String
+godot-low s is-res = case godot-ty s of
+  Some t -> if is-res then "Owned GDHeap " <> t.gt-handle else "Borrowed " <> t.gt-handle
+  None ->
+    if s == "Bool" then "I32"
+    else if s == "Object" then "MaybeNull (RawPtr GDObject)"
+    else s
+
+godot-logical: String -> Bool -> String
+godot-logical s is-res = case godot-ty s of
+  Some t ->
+    if t.gt-record then "GD" <> t.gt-name
+    else if s == "String" || s == "StringName" then "String"
+    else godot-low s is-res
+  None -> if s == "Object" then godot-low s is-res else s
+
+godot-needs-copy: String -> Bool
+godot-needs-copy s = case godot-ty s of
+  Some t -> t.gt-record || s == "String" || s == "StringName"
+  None -> False
+
+godot-read: String -> String -> String
+godot-read s val = case godot-ty s of
+  Some t ->
+    if t.gt-record || s == "String" || s == "StringName" then "gdRead" <> t.gt-name <> " " <> val
+    else val
+  None -> if s == "Bool" then "gdWordBool " <> val else val
+
+godot-write: String -> String -> String
+godot-write s val = case godot-ty s of
+  Some t ->
+    if t.gt-record || s == "String" || s == "StringName" then "gdWrite" <> t.gt-name <> " " <> val
+    else val
+  None -> if s == "Bool" then "gdBoolWord " <> val else val
+
+godot-variant-kind: String -> Result String String
+godot-variant-kind s = case godot-ty s of
+  Some t -> Ok t.gt-kind
+  None -> case s of
+    "Bool" -> Ok "BOOL"
+    "Object" -> Ok "OBJECT"
+    "F32" -> Ok "FLOAT"
+    "F64" -> Ok "FLOAT"
+    "Unit" -> Ok "NIL"
+    "I8" -> Ok "INT"
+    "I16" -> Ok "INT"
+    "I32" -> Ok "INT"
+    "I64" -> Ok "INT"
+    "U8" -> Ok "INT"
+    "U16" -> Ok "INT"
+    "U32" -> Ok "INT"
+    "U64" -> Ok "INT"
+    _ -> Err ("C++ bindings: " <> s <> " has no Godot Variant conversion")
+
+godot-base-header: String -> Result String String
+godot-base-header base = case base of
+  "godot::Node" -> Ok "node"
+  "godot::Node2D" -> Ok "node2d"
+  "godot::Node3D" -> Ok "node3d"
+  "godot::RefCounted" -> Ok "ref_counted"
+  "godot::Resource" -> Ok "resource"
+  "godot::Control" -> Ok "control"
+  _ -> Err "C++ bindings: supported Godot bases: Node, Node2D, Node3D, RefCounted, Resource, Control (qualified godot::)"
+
+godot-c-type: String -> Result String String
+godot-c-type ty = case godot-ty ty of
+  Some t -> Ok t.gt-cpp
+  None ->
+    if ty == "Bool" then Ok "bool"
+    else if ty == "Object" then Ok "godot::Object*"
+    else if string-starts-with "RawPtr " ty || string-starts-with "Borrowed " ty
+            || string-starts-with "Retained " ty || string-starts-with "Owned " ty
+            || string-starts-with "Out " ty || string-starts-with "MaybeNull " ty
+    then Ok "void*"
+    else cpp-scalar ty
+
+godot-components: GodotType -> List String
+godot-components t =
+  if t.gt-name == "Color" then ["r", "g", "b", "a"]
+  else if string-contains "2" t.gt-name then ["x", "y"]
+  else if string-contains "3" t.gt-name then ["x", "y", "z"]
+  else ["x", "y", "z", "w"]
+
+hex-digit: Nat -> Char
+hex-digit n = case n of
+  0 -> '0'; 1 -> '1'; 2 -> '2'; 3 -> '3'; 4 -> '4'; 5 -> '5'; 6 -> '6'; 7 -> '7'
+  8 -> '8'; 9 -> '9'; 10 -> 'a'; 11 -> 'b'; 12 -> 'c'; 13 -> 'd'; 14 -> 'e'; _ -> 'f'
+
+#[diverges]
+encode-bytes-hex: Bytes -> Nat -> List Char -> String
+encode-bytes-hex bs idx acc =
+  if idx < len bs then
+    let b = get bs idx
+        hi = hex-digit (b / 16)
+        lo = hex-digit (b % 16)
+    in encode-bytes-hex bs (idx + 1) (lo : hi : 'x' : '\\' : acc)
+  else "\"" <> pack (reverse acc) <> "\""
+
+godot-byte-literal: String -> String
+godot-byte-literal s =
+  encode-bytes-hex (to-bytes s) 0 []
+
+-- ---------------------------------------------------------- initializers
+
+format-f64: F64 -> Result String String
+format-f64 f =
+  if not (feq-f64 f f) then Err "C++ bindings: float initializer must be finite"
+  else case from-bytes (f64-to-decimal f) of
+    None -> Err "C++ bindings: invalid float initializer"
+    Some s ->
+      if string-contains "Inf" s || string-contains "inf" s || string-contains "NaN" s || string-contains "nan" s
+      then Err "C++ bindings: float initializer must be finite"
+      else Ok s
+
+-- | Validate scalar field initializer bounds matching `exports::field_initial`.
+godot-field-scalar-initial: ExportField -> Result String String
+godot-field-scalar-initial field =
+  let ty = field.efd-ty
+      val = case field.efd-initial of
+        JNull -> JNum 0
+        other -> other
+      bad = Err ("C++ bindings: initializer for " <> field.efd-name <> " must fit " <> ty)
+  in if ty == "F64" || ty == "F32" then
+    case val of
+      JFloat f -> format-f64 f
+      JNum n -> Ok (int-to-string n <> ".0")
+      _ -> bad
+  else if ty == "I8" then check-signed-init (-128) 127 val bad
+  else if ty == "I16" then check-signed-init (-32768) 32767 val bad
+  else if ty == "I32" then check-signed-init (-2147483648) 2147483647 val bad
+  else if ty == "I64" then check-i64-init val bad
+  else if ty == "U8" then check-unsigned-init 255 val bad
+  else if ty == "U16" then check-unsigned-init 65535 val bad
+  else if ty == "U32" then check-unsigned-init 4294967295 val bad
+  else if ty == "U64" then check-unsigned-init 18446744073709551615 val bad
+  else bad
+
+check-signed-init: Int -> Int -> Json -> Result String String -> Result String String
+check-signed-init lo hi val bad = case val of
+  JNum n -> if n < lo || n > hi then bad else Ok (int-to-string n <> "LL")
+  _ -> bad
+
+check-i64-init: Json -> Result String String -> Result String String
+check-i64-init val bad = case val of
+  JNum n ->
+    if n < (-9223372036854775808) || n > 9223372036854775807 then bad
+    else if n == (-9223372036854775808) then Ok "(-9223372036854775807LL - 1)"
+    else Ok (int-to-string n <> "LL")
+  _ -> bad
+
+check-unsigned-init: Int -> Json -> Result String String -> Result String String
+check-unsigned-init hi val bad = case val of
+  JNum n -> if n < 0 || n > hi then bad else Ok (int-to-string n <> "ULL")
+  _ -> bad
+
+json-arr-to-list: Json -> Option (List Json)
+json-arr-to-list v = case v of
+  JArr x rest -> case json-arr-to-list rest of
+    None -> None
+    Some xs -> Some (x : xs)
+  _ -> case v of
+    JObj _ _ _ -> None
+    JObjEnd -> None
+    JNull -> None
+    JBool _ -> None
+    JNum _ -> None
+    JFloat _ -> None
+    JStr _ -> None
+    _ -> Some []
+
+json-obj-to-list: Json -> Option (List (String, Json))
+json-obj-to-list v = case v of
+  JObj k x rest -> case json-obj-to-list rest of
+    None -> None
+    Some xs -> Some ((k, x) : xs)
+  JObjEnd -> Some []
+  _ -> None
+
+godot-initial: String -> Json -> Result String String
+godot-initial ty-name val =
+  if ty-name == "Bool" then case val of
+    JNull -> Ok "false"
+    JBool True -> Ok "true"
+    JBool False -> Ok "false"
+    _ -> Err "C++ bindings: Bool initializer must be boolean"
+  else if ty-name == "Object" then case val of
+    JNull -> Ok "nullptr"
+    _ -> Err "C++ bindings: Object initializers must be null"
+  else case godot-ty ty-name of
+    None -> Err "C++ bindings: unknown Godot field type"
+    Some t ->
+      if t.gt-record then
+        let comps = godot-components t
+            is-int = string-ends-with "i" ty-name
+            vals-opt = case val of
+              JNull -> Some (map (\_ -> JNum 0) comps)
+              _ -> json-arr-to-list val
+        in case vals-opt of
+          None -> Err "C++ bindings: vector initializer must have exactly its component count"
+          Some vs ->
+            if length-nat vs /= length-nat comps then
+              Err "C++ bindings: vector initializer must have exactly its component count"
+            else case map-record-components is-int vs of
+              Err e -> Err e
+              Ok args -> Ok (t.gt-cpp <> "(" <> join ", " args <> ")")
+      else if ty-name == "String" || ty-name == "StringName" then
+        case val of
+          JNull -> Ok (if ty-name == "StringName" then "godot::StringName(godot::String::utf8(\"\", 0))" else "godot::String::utf8(\"\", 0)")
+          JStr s ->
+            let expr = "godot::String::utf8(" <> godot-byte-literal s <> ", " <> nat-to-string (len (to-bytes s)) <> ")"
+            in Ok (if ty-name == "StringName" then "godot::StringName(" <> expr <> ")" else expr)
+          _ -> Err "C++ bindings: string initializer must be text"
+      else case (ty-name, val) of
+        ("Array", JNull) -> Ok "godot::Array()"
+        ("Dictionary", JNull) -> Ok "godot::Dictionary()"
+        ("Variant", _) -> godot-json-variant val
+        ("Array", JArr _ _) -> case godot-json-variant val of
+          Err e -> Err e
+          Ok expr -> Ok ("godot::Array(" <> expr <> ")")
+        ("Dictionary", JObj _ _ _) -> case godot-json-variant val of
+          Err e -> Err e
+          Ok expr -> Ok ("godot::Dictionary(" <> expr <> ")")
+        ("Dictionary", JObjEnd) -> Ok "godot::Dictionary()"
+        _ -> Err "C++ bindings: collection initializer has the wrong JSON shape"
+
+map-record-components: Bool -> List Json -> Result String (List String)
+map-record-components is-int vs = case vs of
+  [] -> Ok []
+  v : rest ->
+    let one =
+          if is-int then
+            (case v of
+              JNum n -> if n < (-2147483648) || n > 2147483647 then Err "C++ bindings: integer vector components must fit I32" else Ok (int-to-string n)
+              _ -> Err "C++ bindings: integer vector components must fit I32")
+          else
+            (case v of
+              JFloat f -> format-f64 f
+              JNum n -> Ok (int-to-string n <> ".0")
+              _ -> Err "C++ bindings: vector components must be finite real_t values")
+    in case one of
+      Err e -> Err e
+      Ok s -> case map-record-components is-int rest of
+        Err e -> Err e
+        Ok rs -> Ok (s : rs)
+
+#[diverges]
+godot-json-variant: Json -> Result String String
+godot-json-variant v = case v of
+  JNull -> Ok "godot::Variant()"
+  JBool True -> Ok "godot::Variant(true)"
+  JBool False -> Ok "godot::Variant(false)"
+  JNum n ->
+    if n < (-9223372036854775808) || n > 9223372036854775807 then
+      Err "C++ bindings: Godot integer initializers must fit signed I64"
+    else if n == (-9223372036854775808) then Ok "godot::Variant(INT64_MIN)"
+    else Ok ("godot::Variant(int64_t(" <> int-to-string n <> "LL))")
+  JFloat f -> case format-f64 f of
+    Err e -> Err e
+    Ok s -> Ok ("godot::Variant(double(" <> s <> "))")
+  JStr s ->
+    Ok ("godot::Variant(godot::String::utf8(" <> godot-byte-literal s <> ", " <> nat-to-string (len (to-bytes s)) <> "))")
+  JArr _ _ -> case json-arr-to-list v of
+    None -> Err "C++ bindings: invalid Variant array"
+    Some items -> case encode-variant-items items [] of
+      Err e -> Err e
+      Ok body -> Ok ("([](){ godot::Array a;" <> body <> "return godot::Variant(a); }())")
+  JObj _ _ _ -> case json-obj-to-list v of
+    None -> Err "C++ bindings: invalid Variant dictionary"
+    Some pairs -> case encode-variant-pairs pairs [] of
+      Err e -> Err e
+      Ok body -> Ok ("([](){ godot::Dictionary d;" <> body <> "return godot::Variant(d); }())")
+  JObjEnd -> Ok "godot::Variant(godot::Dictionary())"
+  _ -> Ok "godot::Variant(godot::Array())"
+
+#[diverges]
+encode-variant-items: List Json -> List String -> Result String String
+encode-variant-items items acc = case items of
+  [] -> Ok (join "" (reverse acc))
+  x : rest -> case godot-json-variant x of
+    Err e -> Err e
+    Ok s -> encode-variant-items rest (("a.append(" <> s <> ");") : acc)
+
+#[diverges]
+encode-variant-pairs: List (String, Json) -> List String -> Result String String
+encode-variant-pairs pairs acc = case pairs of
+  [] -> Ok (join "" (reverse acc))
+  (k, v) : rest -> case (godot-json-variant (JStr k), godot-json-variant v) of
+    (Ok ks, Ok vs) -> encode-variant-pairs rest (("d[" <> ks <> "] = " <> vs <> ";") : acc)
+    (Err e, _) -> Err e
+    (_, Err e) -> Err e
+
+-- ------------------------------------------------------------ bridge codegen
+
+native-call-effs: List String
+native-call-effs = ["Foreign Cxx", "IO"]
+
+add-foreign: String -> String -> List String -> String -> String -> String -> String -> GodotBridge -> Result String GodotBridge
+add-foreign prefix name params res body cparams cret b =
+  case validate-direct-declaration name (prefix <> "_" <> name) (fn-type-str params res native-call-effs) of
+    Err e -> Err e
+    Ok decl ->
+      let cpp-line = "extern \"C\" " <> cret <> " " <> prefix <> "_" <> name <> "(" <> cparams <> ") noexcept { " <> body <> " }\n"
+      in Ok (GodotBridge (b.gb-api <> decl) (b.gb-cpp <> cpp-line) (b.gb-names <> [(name, False)]))
+
+add-fn: String -> List String -> String -> String -> GodotBridge -> GodotBridge
+add-fn name params res body b =
+  GodotBridge (b.gb-api <> name <> ": " <> fn-type-str params res native-call-effs <> "\n" <> body <> "\n") b.gb-cpp (b.gb-names <> [(name, False)])
+
+bridge-type-record-comps: String -> GodotType -> List String -> GodotBridge -> Result String GodotBridge
+bridge-type-record-comps prefix t comps b =
+  let scalar = if string-ends-with "i" t.gt-name then "I32" else "F64"
+      cscalar = if string-ends-with "i" t.gt-name then "int32_t" else "double"
+      owned = "Owned GDHeap " <> t.gt-handle
+      borrowed = "Borrowed " <> t.gt-handle
+      stem = "gd" <> t.gt-name
+      record = "GD" <> t.gt-name
+      fields = join ", " (map (\c -> c <> ": " <> scalar) comps)
+      b1 = GodotBridge (b.gb-api <> "data " <> record <> " = { " <> fields <> " }\n") b.gb-cpp (b.gb-names <> [(record, True)])
+      params = map (\_ -> scalar) comps
+      cparams = join ", " (map (\c -> cscalar <> " " <> c) comps)
+  in case add-foreign prefix (stem <> "New") params owned ("return new " <> t.gt-cpp <> "(" <> join ", " comps <> ");") cparams "void*" b1 of
+    Err e -> Err e
+    Ok b2 -> case add-record-getters prefix t stem borrowed scalar cscalar comps b2 of
+      Err e -> Err e
+      Ok b3 ->
+        let read-stmts = map (\c -> "  " <> c <> " <- " <> stem <> capitalize-word c <> " p") comps
+            inits = join ", " (map (\c -> c <> " = " <> c) comps)
+            read-body = "gdRead" <> t.gt-name <> " p = do\n" <> join "\n" (read-stmts <> ["  " <> record <> " { " <> inits <> " }"])
+            write-body = "gdWrite" <> t.gt-name <> " p = " <> stem <> "New " <> join " " (map (\c -> "p." <> c) comps)
+            b4 = add-fn ("gdRead" <> t.gt-name) [borrowed] record read-body b3
+        in Ok (add-fn ("gdWrite" <> t.gt-name) [record] owned write-body b4)
+
+add-record-getters: String -> GodotType -> String -> String -> String -> String -> List String -> GodotBridge -> Result String GodotBridge
+add-record-getters prefix t stem borrowed scalar cscalar comps b = case comps of
+  [] -> Ok b
+  c : rest -> case add-foreign prefix (stem <> capitalize-word c) [borrowed] scalar ("return cinch_gd_bridge::ref<" <> t.gt-cpp <> ">(p)." <> c <> ";") "void* p" cscalar b of
+    Err e -> Err e
+    Ok b1 -> add-record-getters prefix t stem borrowed scalar cscalar rest b1
+
+bridge-one-type: String -> GodotType -> GodotBridge -> Result String GodotBridge
+bridge-one-type prefix t b =
+  let owned = "Owned GDHeap " <> t.gt-handle
+      borrowed = "Borrowed " <> t.gt-handle
+      stem = "gd" <> t.gt-name
+      b0 = GodotBridge (b.gb-api <> "opaque type " <> t.gt-handle <> ": Type\n") b.gb-cpp (b.gb-names <> [(t.gt-handle, True)])
+  in case add-foreign prefix (stem <> "Delete") [owned] "Unit" ("delete static_cast<" <> t.gt-cpp <> "*>(p);") "void* p" "void" b0 of
+    Err e -> Err e
+    Ok b1 -> case add-foreign prefix (stem <> "Copy") [borrowed] owned ("return new " <> t.gt-cpp <> "(cinch_gd_bridge::ref<" <> t.gt-cpp <> ">(p));") "void* p" "void*" b1 of
+      Err e -> Err e
+      Ok b2 -> if t.gt-record then bridge-type-record-comps prefix t (godot-components t) b2 else Ok b2
+
+bridge-all-types: String -> List GodotType -> GodotBridge -> Result String GodotBridge
+bridge-all-types prefix ts b = case ts of
+  [] -> Ok b
+  t : rest -> case bridge-one-type prefix t b of
+    Err e -> Err e
+    Ok b1 -> bridge-all-types prefix rest b1
+
+bridge-variants: String -> List GodotType -> GodotBridge -> Result String GodotBridge
+bridge-variants prefix ts b = case ts of
+  [] -> Ok b
+  t : rest ->
+    if t.gt-name == "Variant" then bridge-variants prefix rest b
+    else
+      let borrowed = "Borrowed " <> t.gt-handle
+          owned = "Owned GDHeap " <> t.gt-handle
+      in case add-foreign prefix ("gdVariant" <> t.gt-name) [borrowed] "Owned GDHeap GDVariant" ("return new godot::Variant(cinch_gd_bridge::ref<" <> t.gt-cpp <> ">(p));") "void* p" "void*" b of
+        Err e -> Err e
+        Ok b1 -> case add-foreign prefix ("gdVariantAs" <> t.gt-name) ["Borrowed GDVariant"] owned ("return new " <> t.gt-cpp <> "(static_cast<" <> t.gt-cpp <> ">(cinch_gd_bridge::variant(p,godot::Variant::" <> t.gt-kind <> ")));") "void* p" "void*" b1 of
+          Err e -> Err e
+          Ok b2 -> bridge-variants prefix rest b2
+
+bridge-collection: String -> String -> String -> String -> GodotBridge -> Result String GodotBridge
+bridge-collection prefix name cpp hdl b =
+  let borrowed = "Borrowed " <> hdl
+      owned = "Owned GDHeap " <> hdl
+      r1 = add-foreign prefix ("gd" <> name <> "New") [] owned ("return new " <> cpp <> ";") "" "void*" b
+  in case r1 of
+    Err e -> Err e
+    Ok b1 -> case add-foreign prefix ("gd" <> name <> "Size") [borrowed] "I64" ("return cinch_gd_bridge::ref<" <> cpp <> ">(p).size();") "void* p" "int64_t" b1 of
+      Err e -> Err e
+      Ok b2 -> case add-foreign prefix ("gd" <> name <> "Clear") [borrowed] "Unit" ("cinch_gd_bridge::ref<" <> cpp <> ">(p).clear();") "void* p" "void" b2 of
+        Err e -> Err e
+        Ok b3 -> add-foreign prefix ("gd" <> name <> "Duplicate") [borrowed] owned ("return new " <> cpp <> "(cinch_gd_bridge::ref<" <> cpp <> ">(p).duplicate(true));") "void* p" "void*" b3
+
+bridge-preamble-cpp: String
+bridge-preamble-cpp =
+  "\n#include <godot_cpp/variant/variant.hpp>\n#include <godot_cpp/variant/string.hpp>\n"
+  <> "#include <godot_cpp/variant/string_name.hpp>\n#include <godot_cpp/variant/array.hpp>\n"
+  <> "#include <godot_cpp/variant/dictionary.hpp>\n#include <godot_cpp/variant/utility_functions.hpp>\n"
+  <> "#include <godot_cpp/core/object.hpp>\n#include <godot_cpp/classes/object.hpp>\n"
+  <> "#include <godot_cpp/variant/callable.hpp>\n#include <cstdint>\n#include <vector>\n#include <limits>\n"
+  <> "extern \"C\" [[noreturn]] void cinch_panic(const unsigned char*, int64_t);\n"
+  <> "namespace cinch_gd_bridge {\n"
+  <> "[[noreturn]] inline void fault() { static const unsigned char msg[]=\"Godot bridge: invalid type, index, or object\"; cinch_panic(msg,sizeof(msg)-1); }\n"
+  <> "template<class T> T& ref(void* p) { if(!p) fault(); return *static_cast<T*>(p); }\n"
+  <> "inline void index(int64_t i,int64_t n) { if(i<0||i>=n) fault(); }\n"
+  <> "inline godot::Variant& variant(void* p, godot::Variant::Type t) { auto& v=ref<godot::Variant>(p); if(v.get_type()!=t) fault(); return v; }\n}\n"
+
+-- | Generate the Godot value-type bridge matching `seed/src/cxx/godot.rs`.
+godot-bridge: Bindings -> Result String GodotBridge
+godot-bridge bd = case bd.b-godot of
+  None -> Ok (GodotBridge "" "" [])
+  Some _ -> godot-bridge-impl bd
+
+godot-bridge-impl: Bindings -> Result String GodotBridge
+godot-bridge-impl bd =
+  let prefix = "cinch_gd_" <> symbol-stem-of bd.b-module
+      init = GodotBridge "opaque type GDObject: Type\n" bridge-preamble-cpp [("GDObject", True)]
+      obj = "MaybeNull (RawPtr GDObject)"
+      r1 = bridge-all-types prefix godot-types init
+  in case r1 of
+    Err e -> Err e
+    Ok b1 -> case godot-bridge-strings prefix b1 of
+      Err e -> Err e
+      Ok b2 -> case godot-bridge-variants prefix b2 of
+        Err e -> Err e
+        Ok b3 -> godot-bridge-objects prefix obj b3
+
+godot-bridge-strings: String -> GodotBridge -> Result String GodotBridge
+godot-bridge-strings prefix b0 =
+  case add-foreign prefix "gdStringNew" [] "Owned GDHeap GDString" "return new godot::String;" "" "void*" b0 of
+    Err e -> Err e
+    Ok b1 -> case add-foreign prefix "gdStringLength" ["Borrowed GDString"] "I64" "return cinch_gd_bridge::ref<godot::String>(p).length();" "void* p" "int64_t" b1 of
+      Err e -> Err e
+      Ok b2 -> case add-foreign prefix "gdStringChar" ["Borrowed GDString", "I64"] "Char" "auto& s=cinch_gd_bridge::ref<godot::String>(p); cinch_gd_bridge::index(i,s.length()); uint32_t c=s.unicode_at(i); return c>0x10ffff||(c>=0xd800&&c<=0xdfff)?0xfffd:c;" "void* p,int64_t i" "uint32_t" b2 of
+        Err e -> Err e
+        Ok b3 -> case add-foreign prefix "gdStringAppend" ["Borrowed GDString", "Char"] "Unit" "auto& s=cinch_gd_bridge::ref<godot::String>(p); if(c>0x10ffff||(c>=0xd800&&c<=0xdfff)) cinch_gd_bridge::fault(); int64_t n=s.length(); if(s.resize(n+2)!=godot::OK)cinch_gd_bridge::fault(); auto* data=s.ptrw(); data[n]=c; data[n+1]=0;" "void* p,uint32_t c" "void" b3 of
+          Err e -> Err e
+          Ok b4 ->
+            let b5 = add-fn "gdReadString" ["Borrowed GDString"] "String" "gdReadString p = do\n  n <- gdStringLength p\n  cs <- gdReadChars p n Nil\n  godot-string/pack cs" b4
+                b6 = add-fn "gdReadChars" ["Borrowed GDString", "I64", "List Char"] "List Char" "gdReadChars p i acc = case i <= 0 of\n  True -> acc\n  False -> do\n    let j = wrapping-sub-i64 i 1\n    c <- gdStringChar p j\n    gdReadChars p j (Cons c acc)" b5
+                b7 = add-fn "gdWriteString" ["String"] "Owned GDHeap GDString" "gdWriteString text = do\n  p <- gdStringNew\n  _ <- gdWriteChars p (godot-string/unpack text)\n  p" b6
+                b8 = add-fn "gdWriteChars" ["Borrowed GDString", "List Char"] "Unit" "gdWriteChars p cs = case cs of\n  Nil -> ()\n  Cons c rest -> do\n    _ <- gdStringAppend p c\n    gdWriteChars p rest" b7
+            in case add-foreign prefix "gdStringNameFromString" ["Borrowed GDString"] "Owned GDHeap GDStringName" "return new godot::StringName(cinch_gd_bridge::ref<godot::String>(p));" "void* p" "void*" b8 of
+              Err e -> Err e
+              Ok b9 -> case add-foreign prefix "gdStringNameToString" ["Borrowed GDStringName"] "Owned GDHeap GDString" "return new godot::String(cinch_gd_bridge::ref<godot::StringName>(p));" "void* p" "void*" b9 of
+                Err e -> Err e
+                Ok b10 ->
+                  let b11 = add-fn "gdReadStringName" ["Borrowed GDStringName"] "String" "gdReadStringName p = do\n  text <- gdStringNameToString p\n  s <- gdReadString text\n  _ <- gdStringDelete text\n  s" b10
+                      b12 = add-fn "gdWriteStringName" ["String"] "Owned GDHeap GDStringName" "gdWriteStringName s = do\n  text <- gdWriteString s\n  p <- gdStringNameFromString text\n  _ <- gdStringDelete text\n  p" b11
+                      b13 = GodotBridge (b12.gb-api <> "gdBoolWord: Bool -> I32\ngdBoolWord b = if b then 1 else 0\ngdWordBool: I32 -> Bool\ngdWordBool n = if n == 0 then False else True\n") b12.gb-cpp (b12.gb-names <> [("gdBoolWord", False), ("gdWordBool", False)])
+                  in Ok b13
+
+godot-bridge-variants: String -> GodotBridge -> Result String GodotBridge
+godot-bridge-variants prefix b0 =
+  case add-foreign prefix "gdVariantType" ["Borrowed GDVariant"] "I32" "return cinch_gd_bridge::ref<godot::Variant>(p).get_type();" "void* p" "int32_t" b0 of
+    Err e -> Err e
+    Ok b1 -> case add-foreign prefix "gdVariantNil" [] "Owned GDHeap GDVariant" "return new godot::Variant;" "" "void*" b1 of
+      Err e -> Err e
+      Ok b2 -> case add-foreign prefix "gdVariantInt" ["I64"] "Owned GDHeap GDVariant" "return new godot::Variant(v);" "int64_t v" "void*" b2 of
+        Err e -> Err e
+        Ok b3 -> case add-foreign prefix "gdVariantAsInt" ["Borrowed GDVariant"] "I64" "return static_cast<int64_t>(cinch_gd_bridge::variant(p,godot::Variant::INT));" "void* p" "int64_t" b3 of
+          Err e -> Err e
+          Ok b4 -> case add-foreign prefix "gdVariantFloat" ["F64"] "Owned GDHeap GDVariant" "return new godot::Variant(v);" "double v" "void*" b4 of
+            Err e -> Err e
+            Ok b5 -> case add-foreign prefix "gdVariantAsFloat" ["Borrowed GDVariant"] "F64" "return static_cast<double>(cinch_gd_bridge::variant(p,godot::Variant::FLOAT));" "void* p" "double" b5 of
+              Err e -> Err e
+              Ok b6 -> case add-foreign prefix "gdVariantBoolWord" ["I32"] "Owned GDHeap GDVariant" "return new godot::Variant(v!=0);" "int32_t v" "void*" b6 of
+                Err e -> Err e
+                Ok b7 -> case add-foreign prefix "gdVariantAsBoolWord" ["Borrowed GDVariant"] "I32" "return static_cast<bool>(cinch_gd_bridge::variant(p,godot::Variant::BOOL));" "void* p" "int32_t" b7 of
+                  Err e -> Err e
+                  Ok b8 -> case bridge-variants prefix godot-types b8 of
+                    Err e -> Err e
+                    Ok b9 -> case bridge-collection prefix "Array" "godot::Array" "GDArray" b9 of
+                      Err e -> Err e
+                      Ok b10 -> bridge-collection prefix "Dictionary" "godot::Dictionary" "GDDictionary" b10
+
+godot-bridge-objects: String -> String -> GodotBridge -> Result String GodotBridge
+godot-bridge-objects prefix obj b0 =
+  case add-foreign prefix "gdArrayGet" ["Borrowed GDArray", "I64"] "Owned GDHeap GDVariant" "auto& a=cinch_gd_bridge::ref<godot::Array>(p);cinch_gd_bridge::index(i,a.size());return new godot::Variant(a[i]);" "void* p,int64_t i" "void*" b0 of
+    Err e -> Err e
+    Ok b1 -> case add-foreign prefix "gdArraySet" ["Borrowed GDArray", "I64", "Borrowed GDVariant"] "Unit" "auto& a=cinch_gd_bridge::ref<godot::Array>(p);cinch_gd_bridge::index(i,a.size());a[i]=cinch_gd_bridge::ref<godot::Variant>(v);" "void* p,int64_t i,void* v" "void" b1 of
+      Err e -> Err e
+      Ok b2 -> case add-foreign prefix "gdArrayAppend" ["Borrowed GDArray", "Borrowed GDVariant"] "Unit" "cinch_gd_bridge::ref<godot::Array>(p).append(cinch_gd_bridge::ref<godot::Variant>(v));" "void* p,void* v" "void" b2 of
+        Err e -> Err e
+        Ok b3 -> case add-foreign prefix "gdArrayRemove" ["Borrowed GDArray", "I64"] "Unit" "auto& a=cinch_gd_bridge::ref<godot::Array>(p);cinch_gd_bridge::index(i,a.size());a.remove_at(i);" "void* p,int64_t i" "void" b3 of
+          Err e -> Err e
+          Ok b4 -> case add-foreign prefix "gdDictionaryHas" ["Borrowed GDDictionary", "Borrowed GDVariant"] "I32" "return cinch_gd_bridge::ref<godot::Dictionary>(p).has(cinch_gd_bridge::ref<godot::Variant>(k));" "void* p,void* k" "int32_t" b4 of
+            Err e -> Err e
+            Ok b5 -> case add-foreign prefix "gdDictionaryGet" ["Borrowed GDDictionary", "Borrowed GDVariant"] "Owned GDHeap GDVariant" "auto& d=cinch_gd_bridge::ref<godot::Dictionary>(p);auto& key=cinch_gd_bridge::ref<godot::Variant>(k);if(!d.has(key))cinch_gd_bridge::fault();return new godot::Variant(d[key]);" "void* p,void* k" "void*" b5 of
+              Err e -> Err e
+              Ok b6 -> case add-foreign prefix "gdDictionarySet" ["Borrowed GDDictionary", "Borrowed GDVariant", "Borrowed GDVariant"] "Unit" "cinch_gd_bridge::ref<godot::Dictionary>(p)[cinch_gd_bridge::ref<godot::Variant>(k)]=cinch_gd_bridge::ref<godot::Variant>(v);" "void* p,void* k,void* v" "void" b6 of
+                Err e -> Err e
+                Ok b7 -> case add-foreign prefix "gdDictionaryRemove" ["Borrowed GDDictionary", "Borrowed GDVariant"] "I32" "return cinch_gd_bridge::ref<godot::Dictionary>(p).erase(cinch_gd_bridge::ref<godot::Variant>(k));" "void* p,void* k" "int32_t" b7 of
+                  Err e -> Err e
+                  Ok b8 -> case add-foreign prefix "gdDictionaryKeys" ["Borrowed GDDictionary"] "Owned GDHeap GDArray" "return new godot::Array(cinch_gd_bridge::ref<godot::Dictionary>(p).keys());" "void* p" "void*" b8 of
+                    Err e -> Err e
+                    Ok b9 -> godot-bridge-obj-calls prefix obj b9
+
+godot-bridge-obj-calls: String -> String -> GodotBridge -> Result String GodotBridge
+godot-bridge-obj-calls prefix obj b0 =
+  let b1 = add-fn "gdValueString" ["String"] "Owned GDHeap GDVariant" "gdValueString text = do\n  s <- gdWriteString text\n  v <- gdVariantString s\n  _ <- gdStringDelete s\n  v" b0
+      b2 = add-fn "gdReadValueString" ["Borrowed GDVariant"] "String" "gdReadValueString value = do\n  s <- gdVariantAsString value\n  text <- gdReadString s\n  _ <- gdStringDelete s\n  text" b1
+      b3 = add-fn "gdVariantBool" ["Bool"] "Owned GDHeap GDVariant" "gdVariantBool b = gdVariantBoolWord (gdBoolWord b)" b2
+      b4 = add-fn "gdVariantAsBool" ["Borrowed GDVariant"] "Bool" "gdVariantAsBool v = gdWordBool (gdVariantAsBoolWord v)" b3
+  in case add-foreign prefix "gdObjectId" [obj] "U64" "if(!p)return 0;return static_cast<godot::Object*>(p)->get_instance_id();" "void* p" "uint64_t" b4 of
+    Err e -> Err e
+    Ok b5 -> case add-foreign prefix "gdObjectFromId" ["U64"] obj "return godot::ObjectDB::get_instance(id);" "uint64_t id" "void*" b5 of
+      Err e -> Err e
+      Ok b6 -> case add-foreign prefix "gdVariantObject" [obj] "Owned GDHeap GDVariant" "return new godot::Variant(static_cast<godot::Object*>(p));" "void* p" "void*" b6 of
+        Err e -> Err e
+        Ok b7 -> case add-foreign prefix "gdVariantAsObject" ["Borrowed GDVariant"] obj "auto& v=cinch_gd_bridge::ref<godot::Variant>(p);if(v.get_type()==godot::Variant::NIL)return nullptr;return static_cast<godot::Object*>(cinch_gd_bridge::variant(p,godot::Variant::OBJECT));" "void* p" "void*" b7 of
+          Err e -> Err e
+          Ok b8 -> case add-foreign prefix "gdObjectCallRaw" [obj, "Borrowed GDString", "Borrowed GDArray"] "Owned GDHeap GDVariant" "auto* o=static_cast<godot::Object*>(p);if(!o)cinch_gd_bridge::fault();auto& a=cinch_gd_bridge::ref<godot::Array>(args);std::vector<godot::Variant> values;std::vector<const godot::Variant*> pointers;for(int64_t i=0;i<a.size();++i)values.push_back(a[i]);for(auto& v:values)pointers.push_back(&v);godot::Variant object(o);GDExtensionCallError e{};godot::Variant out;object.callp(godot::StringName(cinch_gd_bridge::ref<godot::String>(method)),pointers.data(),pointers.size(),out,e);if(e.error!=GDEXTENSION_CALL_OK)cinch_gd_bridge::fault();return new godot::Variant(out);" "void* p,void* method,void* args" "void*" b8 of
+            Err e -> Err e
+            Ok b9 -> case add-foreign prefix "gdObjectGetRaw" [obj, "Borrowed GDString"] "Owned GDHeap GDVariant" "auto* o=static_cast<godot::Object*>(p);if(!o)cinch_gd_bridge::fault();bool valid=false;auto v=godot::Variant(o).get_named(godot::StringName(cinch_gd_bridge::ref<godot::String>(key)),valid);if(!valid)cinch_gd_bridge::fault();return new godot::Variant(v);" "void* p,void* key" "void*" b9 of
+              Err e -> Err e
+              Ok b10 -> case add-foreign prefix "gdObjectSetRaw" [obj, "Borrowed GDString", "Borrowed GDVariant"] "Unit" "auto* o=static_cast<godot::Object*>(p);if(!o)cinch_gd_bridge::fault();bool valid=false;godot::Variant object(o);object.set_named(godot::StringName(cinch_gd_bridge::ref<godot::String>(key)),cinch_gd_bridge::ref<godot::Variant>(value),valid);if(!valid)cinch_gd_bridge::fault();" "void* p,void* key,void* value" "void" b10 of
+                Err e -> Err e
+                Ok b11 ->
+                  let b12 = add-fn "gdObjectCall" [obj, "String", "Borrowed GDArray"] "Owned GDHeap GDVariant" "gdObjectCall object key value = do\n  text <- gdWriteString key\n  out <- gdObjectCallRaw object text value\n  _ <- gdStringDelete text\n  out" b11
+                      b13 = add-fn "gdObjectGet" [obj, "String"] "Owned GDHeap GDVariant" "gdObjectGet object key = do\n  text <- gdWriteString key\n  out <- gdObjectGetRaw object text\n  _ <- gdStringDelete text\n  out" b12
+                      b14 = add-fn "gdObjectSet" [obj, "String", "Borrowed GDVariant"] "Unit" "gdObjectSet object key value = do\n  text <- gdWriteString key\n  _ <- gdObjectSetRaw object text value\n  gdStringDelete text" b13
+                  in godot-bridge-signals prefix obj b14
+
+godot-bridge-signals: String -> String -> GodotBridge -> Result String GodotBridge
+godot-bridge-signals prefix obj b0 =
+  let base = "auto* s=static_cast<godot::Object*>(source);auto* t=static_cast<godot::Object*>(target);if(!s||!t)cinch_gd_bridge::fault();godot::StringName sn(cinch_gd_bridge::ref<godot::String>(signal));godot::StringName mn(cinch_gd_bridge::ref<godot::String>(method));"
+      ps = [obj, "Borrowed GDString", obj, "Borrowed GDString", "I64"]
+      lps = [obj, "String", obj, "String", "I64"]
+      cps = "void* source,void* signal,void* target,void* method,int64_t flags"
+  in case add-foreign prefix "gdSignalConnectRaw" ps "I64" (base <> "return s->connect(sn,godot::Callable(t,mn),flags);") cps "int64_t" b0 of
+    Err e -> Err e
+    Ok b1 -> case add-foreign prefix "gdSignalDisconnectRaw" ps "I64" (base <> "s->disconnect(sn,godot::Callable(t,mn)); return 0;") cps "int64_t" b1 of
+      Err e -> Err e
+      Ok b2 -> case add-foreign prefix "gdSignalConnectedRaw" ps "I64" (base <> "return s->is_connected(sn,godot::Callable(t,mn));") cps "int64_t" b2 of
+        Err e -> Err e
+        Ok b3 ->
+          let b4 = add-fn "gdSignalConnect" lps "I64" "gdSignalConnect source signal receiver method flags = do\n  sn <- gdWriteString signal\n  mn <- gdWriteString method\n  code <- gdSignalConnectRaw source sn receiver mn flags\n  _ <- gdStringDelete sn\n  _ <- gdStringDelete mn\n  code" b3
+              b5 = add-fn "gdSignalDisconnect" lps "I64" "gdSignalDisconnect source signal receiver method flags = do\n  sn <- gdWriteString signal\n  mn <- gdWriteString method\n  code <- gdSignalDisconnectRaw source sn receiver mn flags\n  _ <- gdStringDelete sn\n  _ <- gdStringDelete mn\n  code" b4
+              b6 = add-fn "gdSignalConnected" lps "I64" "gdSignalConnected source signal receiver method flags = do\n  sn <- gdWriteString signal\n  mn <- gdWriteString method\n  code <- gdSignalConnectedRaw source sn receiver mn flags\n  _ <- gdStringDelete sn\n  _ <- gdStringDelete mn\n  code" b5
+          in Ok b6
+
+-- ------------------------------------------------------- script table codegen
+
+gd-str-expr: String -> String
+gd-str-expr s =
+  "String::utf8(" <> godot-byte-literal s <> ", " <> nat-to-string (len (to-bytes s)) <> ")"
+
+last-segment: String -> String -> String
+last-segment sep s = case reverse (string-split-on sep s) of
+  x : _ -> x
+  [] -> s
+
+gd-check-expr: String -> String -> Result String String
+gd-check-expr s expr = case godot-variant-kind s of
+  Err e -> Err e
+  Ok kind ->
+    if string-starts-with "I" s || string-starts-with "U" s then
+      case godot-c-type s of
+        Err e -> Err e
+        Ok ct ->
+          let u = if string-starts-with "U" s then " && static_cast<int64_t>(" <> expr <> ")>=0" else ""
+              rng = if s == "I64" || s == "U64" then ""
+                    else " && static_cast<int64_t>(" <> expr <> ")>=std::numeric_limits<" <> ct <> ">::min() && static_cast<int64_t>(" <> expr <> ")<=std::numeric_limits<" <> ct <> ">::max()"
+          in Ok ("(" <> expr <> ").get_type()==Variant::INT" <> u <> rng)
+    else if s == "F32" then
+      Ok ("compatible(" <> expr <> ",Variant::" <> kind <> ") && (!std::isfinite(static_cast<double>(" <> expr <> ")) || std::abs(static_cast<double>(" <> expr <> "))<=std::numeric_limits<float>::max())")
+    else Ok ("compatible(" <> expr <> ",Variant::" <> kind <> ")")
+
+gd-convert-expr: String -> String -> Result String String
+gd-convert-expr s expr =
+  if s == "Variant" then Ok expr
+  else if s == "Object" then Ok ("static_cast<Object*>(" <> expr <> ")")
+  else case godot-c-type s of
+    Err e -> Err e
+    Ok ct ->
+      if string-starts-with "I" s || string-starts-with "U" s then
+        Ok ("static_cast<" <> ct <> ">(static_cast<int64_t>(" <> expr <> "))")
+      else if string-starts-with "F" s then
+        Ok ("static_cast<" <> ct <> ">(static_cast<double>(" <> expr <> "))")
+      else Ok ("static_cast<" <> ct <> ">(" <> expr <> ")")
+
+lookup-script: String -> List (String, String) -> Option String
+lookup-script k xs = case xs of
+  [] -> None
+  (k1, v) : rest -> if k1 == k then Some v else lookup-script k rest
+
+gen-script-sources: List (String, String) -> List String -> String
+gen-script-sources srcs acc = case srcs of
+  [] -> join "" (reverse acc)
+  (rel, src) : rest ->
+    let line = "compiled_sources.emplace_back(" <> gd-str-expr ("res://" <> rel) <> ", " <> gd-str-expr src <> ");\n"
+    in gen-script-sources rest (line : acc)
+
+gen-script-getters: List ExportField -> String
+gen-script-getters fs = case fs of
+  [] -> ""
+  f : rest -> "if(n==" <> gd-str-expr f.efd-name <> "){out=s->get_" <> f.efd-name <> "();return true;}\n" <> gen-script-getters rest
+
+gen-script-setters: List ExportField -> Result String String
+gen-script-setters fs = case fs of
+  [] -> Ok ""
+  f : rest -> case (gd-check-expr f.efd-ty "v", gd-convert-expr f.efd-ty "v", gen-script-setters rest) of
+    (Ok ck, Ok cv, Ok rs) ->
+      Ok ("if(n==" <> gd-str-expr f.efd-name <> "){if(!(" <> ck <> "))return false;s->set_" <> f.efd-name <> "(" <> cv <> ");return true;}\n" <> rs)
+    (Err e, _, _) -> Err e
+    (_, Err e, _) -> Err e
+    (_, _, Err e) -> Err e
+
+gen-method-arg-checks: List (Nat, String) -> Result String (String, List String)
+gen-method-arg-checks ps = case ps of
+  [] -> Ok ("", [])
+  (j, p) : rest ->
+    let ae = "*args[" <> nat-to-string j <> "]"
+    in case (gd-check-expr p ae, godot-variant-kind p, gd-convert-expr p ae, gen-method-arg-checks rest) of
+      (Ok ck, Ok kd, Ok cv, Ok (rs-ck, rs-cv)) ->
+        Ok ("if(!(" <> ck <> ")){error(e,GDEXTENSION_CALL_ERROR_INVALID_ARGUMENT," <> nat-to-string j <> ",Variant::" <> kd <> ");return Variant();}\n" <> rs-ck, cv : rs-cv)
+      (Err e, _, _, _) -> Err e
+      (_, Err e, _, _) -> Err e
+      (_, _, Err e, _) -> Err e
+      (_, _, _, Err e) -> Err e
+
+gen-script-calls: List ExportMethod -> Result String String
+gen-script-calls ms = case ms of
+  [] -> Ok ""
+  m : rest ->
+    let arity = nat-to-string (length-nat m.em-params)
+    in case (gen-method-arg-checks (indexed m.em-params), gen-script-calls rest) of
+      (Ok (acks, cvs), Ok rs) ->
+        let call = "s->" <> m.em-name <> "(" <> join ", " cvs <> ")"
+            ret = if m.em-result == "Unit" then call <> ";return Variant();" else "return Variant(" <> call <> ");"
+        in Ok ("if(n==" <> gd-str-expr m.em-name <> "){if(count!=" <> arity <> "){error(e,count<" <> arity <> "?GDEXTENSION_CALL_ERROR_TOO_FEW_ARGUMENTS:GDEXTENSION_CALL_ERROR_TOO_MANY_ARGUMENTS,0," <> arity <> ");return Variant();}\n" <> acks <> ret <> "}\n" <> rs)
+      (Err e, _) -> Err e
+      (_, Err e) -> Err e
+
+gen-script-template-one: Nat -> ExportClass -> String -> (String, String) -> Result String (String, String)
+gen-script-template-one idx c src (r-disp, r-tabs) =
+  let rel = case c.ec-script of Some r -> r; None -> ""
+      si = nat-to-string idx
+      base-short = case c.ec-base of
+        Some b -> last-segment "::" b
+        None -> "Object"
+      gfn = "static bool get_" <> si <> "(void* p,const StringName& n,Variant& out){auto* s=static_cast<" <> c.ec-cpp <> "*>(p);\n" <> gen-script-getters c.ec-fields <> "return false;}\n"
+  in case (gen-script-setters c.ec-fields, gen-script-calls c.ec-methods) of
+    (Ok sets, Ok calls) ->
+      let sfn = "static bool set_" <> si <> "(void* p,const StringName& n,const Variant& v){auto* s=static_cast<" <> c.ec-cpp <> "*>(p);\n" <> sets <> "return false;}\n"
+          cfn = "static Variant call_" <> si <> "(void* p,const StringName& n,const Variant** args,int64_t count,GDExtensionCallError& e){auto* s=static_cast<" <> c.ec-cpp <> "*>(p);\n" <> calls <> "error(e,GDEXTENSION_CALL_ERROR_INVALID_METHOD);return Variant();}\n"
+          t-hdr = "{auto t=std::make_shared<Template>();t->path=" <> gd-str-expr ("res://" <> rel)
+                  <> ";t->name=" <> gd-str-expr c.ec-name <> ";t->base=" <> gd-str-expr base-short
+                  <> ";t->source=" <> gd-str-expr src <> ";t->tool=" <> (if c.ec-tool then "true" else "false") <> ";\n"
+          t-ftr = "t->create=[](Object* o)->void*{return new " <> c.ec-cpp <> "(o);};t->destroy=[](void* p){delete static_cast<" <> c.ec-cpp <> "*>(p);};t->get=get_" <> si <> ";t->set=set_" <> si <> ";t->call=call_" <> si <> ";templates.push_back(t);}\n"
+      in Ok (gfn <> sfn <> cfn <> r-disp, t-hdr <> t-ftr <> r-tabs)
+    (Err e, _) -> Err e
+    (_, Err e) -> Err e
+
+gen-script-templates-for: Nat -> Bindings -> List ExportClass -> Result String (String, String)
+gen-script-templates-for idx bd cls = case cls of
+  [] -> Ok ("", "")
+  c : rest -> case c.ec-script of
+    None -> gen-script-templates-for idx bd rest
+    Some rel -> case lookup-script rel bd.b-script-sources of
+      None -> Err "C++ bindings: script source snapshots must be loaded before generating Godot scripts"
+      Some src -> case gen-script-templates-for (idx + 1) bd rest of
+        Err e -> Err e
+        Ok tail -> gen-script-template-one idx c src tail
+
+-- | Emit Godot AOT script dispatch tables for `cinch_scripts`.
+godot-scripts-cpp: Bindings -> Result String String
+godot-scripts-cpp bd = case gen-script-templates-for 0 bd bd.b-export-classes of
+  Err e -> Err e
+  Ok (disp, tabs) ->
+    Ok ("\nnamespace cinch_scripts {\n" <> disp <> "static void make_templates(){\n" <> gen-script-sources bd.b-script-sources [] <> tabs <> "}\n}\n")

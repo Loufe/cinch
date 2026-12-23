@@ -1,5 +1,7 @@
 //! Canonical documentation and real public-CLI quoted-printable runtime regressions.
 
+mod common;
+
 #[path = "common/corpus_frontend.rs"]
 mod corpus_frontend;
 #[path = "common/corpus_runner.rs"]
@@ -102,9 +104,11 @@ fn qp_generated_cases(repo: &std::path::Path) -> std::collections::BTreeMap<Stri
             for (i, expr) in expressions.iter().enumerate() {
                 let name = corpus_runner::fixture_name(i);
                 source.push_str(&format!(
-                    "\n  -- | Validate independent {family} fixture {}.\n\
-                     \x20 {name} :: forall r. using (io :: Io r) => Unit ->{{IO r}} Bool\n\
-                     \x20 {name} unit = {expr}\n",
+                    "\n\
+                     \x20 -- | Validate independent {family} fixture {}.\n\
+                     \x20 {name}: forall r. [IO r] Bool\n\
+                     \x20 {name} unit = {expr}\n\
+                     ",
                     offset + i
                 ));
             }
@@ -113,12 +117,7 @@ fn qp_generated_cases(repo: &std::path::Path) -> std::collections::BTreeMap<Stri
                 let name = corpus_runner::fixture_name(i);
                 res = format!("if {name} () then {res} else {}", i + 1);
             }
-            source.push_str(&format!(
-                "\n  -- | Run this bounded fixture group and the linked independent kernel oracle.\n\
-                 \x20 main :: Unit ->{{IO r}} Int\n\
-                 \x20 main unit = with (io = newIO ()) in\n\
-                 \x20   if eq-i32 (raw-kernel-check 0) 0 then {res} else 250\n"
-            ));
+            source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_quoted_printable", "qp_generated_cases"), &[("_n_res", &(res).to_string())]));
             cases.insert(key, source);
         }
     }
@@ -145,9 +144,9 @@ fn build_qp_fixture_objects(
             std::fs::copy(&p, probe.join(p.file_name().unwrap())).unwrap();
         }
     }
-    let qp_path = probe.join("Text.QuotedPrintable.cinch");
+    let qp_path = probe.join("text/quoted-printable.cinch");
     let qp_src = std::fs::read_to_string(&qp_path).unwrap();
-    assert!(qp_src.contains("classify-sixteen-mask ::"));
+    assert!(qp_src.contains("classify-sixteen-mask:"));
     let export_re = regex::Regex::new(r"(?m)^(\s*export\s+)").unwrap();
     let qp_src = export_re
         .replace(&qp_src, "${1}classify-sixteen-mask, ")
@@ -155,22 +154,7 @@ fn build_qp_fixture_objects(
     std::fs::write(&qp_path, qp_src).unwrap();
     std::fs::write(
         probe.join("Main.cinch"),
-        r#"-- | Root pure-Cinch Text.QuotedPrintable SIMD kernel for foreign-object oracle verification.
-module Main where
-  import Data.Bytes
-  import Data.Machine
-  import Data.Wide
-  import Text.QuotedPrintable
-  -- | Non-inlinable wrapper around Text.QuotedPrintable.classify-sixteen-mask.
-  #[noinline]
-  probe-classify :: U128 -> U8 -> I64 -> U32
-  probe-classify v m k = if lt-i64 k 0 then probe-classify v m (wrapping-add-i64 k 1) else classify-sixteen-mask v m
-  -- | Keep pure-Cinch classify-sixteen-mask reachable in emitted LLVM IR with dynamic inputs.
-  main :: Int
-  main =
-    let b = bytes-new 16 in
-    int-from-i64 (u32-to-i64 (probe-classify (bytes-load-u128-at b 0) (bytes-get-u8-at b 0) 0))
-"#,
+        common::cinch_corpus::source("lib_quoted_printable", "build_qp_fixture_objects"),
     )
     .unwrap();
     let raw_ir = probe.join("probe.ll");
@@ -268,20 +252,20 @@ fn quoted_printable_declarations_have_canonical_documentation() {
     for (module, source) in [
         (
             "Text.QuotedPrintable",
-            include_str!("../prelude/Text/QuotedPrintable.cinch"),
+            include_str!("../../packages/stdlib/text/quoted-printable.cinch"),
         ),
         (
             "Effect.QuotedPrintable",
-            include_str!("../prelude/Effect/QuotedPrintable.cinch"),
+            include_str!("../../packages/stdlib/effect/quoted-printable.cinch"),
         ),
     ] {
         let parsed =
-            cinch::cinchdoc::parse_source(source, Some(module), module, None, false).unwrap();
+            common::stage3_cli::doc_extract(source, Some(module), module).unwrap();
         assert!(parsed.doc.is_some(), "{module}");
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         assert!(parsed.orphans.is_empty(), "{:?}", parsed.orphans);
         let mut declarations = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
         for declaration in declarations {
             let doc = declaration
                 .doc

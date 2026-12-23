@@ -27,9 +27,9 @@ def main() -> None:
         'func Encode(io.Writer, *Block) error': ['Effect.Pem.pem-write','Result PemError Unit + advanced ByteWriter','validate all keys before output; bounded payload chunks; positive short writes drained; failures retain continuation'],
         'func EncodeToMemory(*Block) []uint8': ['Text.Pem.pem-encode-bytes','Result PemError Bytes','fresh full encoding; colon-bearing key refusal returns no partial bytes'],
         'type Block struct': ['PemBlock / pem-block','opaque immutable owned byte metadata/payload; persistent updates preserve previous values'],
-        'type Block struct, Bytes []uint8': ['pem-block-bytes','pem-with-bytes','fresh mutable observations and replacement snapshots; arbitrary payload bytes'],
+        'type Block struct, Bytes []uint8': ['block-bytes','with-bytes','fresh mutable observations and replacement snapshots; arbitrary payload bytes'],
         'type Block struct, Headers map[string]string': ['PemHeader / pem-header','pem-block-headers / pem-find-header','pem-with-header / pem-without-header / pem-with-headers','exact byte-key lookup, sorted unique observations, last-key-wins construction and persistent edits'],
-        'type Block struct, Type string': ['pem-block-type','pem-with-type','owned arbitrary Bytes label; invalid UTF8 is preserved rather than silently discarded'],
+        'type Block struct, Type string': ['pem-block-type','with-type','owned arbitrary Bytes label; invalid UTF8 is preserved rather than silently discarded'],
     }
     actual = json.loads(subprocess.check_output([str(ROOT/'tooling/cinch-tooling.sh'),'stdlib-declarations','--sdk',str(args.sdk)],text=True))['encoding/pem']
     if set(actual) != set(mapping): raise ValueError('pinned PEM declarations changed: '+repr(set(actual)^set(mapping)))

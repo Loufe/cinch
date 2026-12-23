@@ -93,7 +93,7 @@ def main() -> int:
     assert actual['status'] == 'passed' and actual['compiler_sha256'] == COMPILER_SHA
     assert actual['sources']['Data.Mutable.Map'] == review['proposals'][0]['proposal_sha256']
     headers = []
-    for module, name in [('Data.Mutable.Map', 'MutableMap'), ('Data.Mutable.HashTable', 'HashTable'), ('Data.Mutable.Var', 'Var')]:
+    for module, name in [('Data.Mutable.Map', 'Map'), ('Data.Mutable.HashTable', 'HashTable'), ('Data.Mutable.Var', 'Var')]:
         path = args.artifacts / 'source/build' / (module + '.cinchif')
         data = json.loads(path.read_text())
         header = next(row for row in data['exports']['types'] if row['name'] == name)

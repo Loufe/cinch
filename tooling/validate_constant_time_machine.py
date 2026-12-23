@@ -115,7 +115,7 @@ def main():
         report['optimized_assembly_sha256'] = digest(assembly)
         # Both comparison loops are retained exported definitions in this artifact.
         assert 'movdqu' in assembly.read_text() and 'pxor' in assembly.read_text()
-        scalar_names = ['constant-byte-equal', 'constant-i32-equal', 'constant-select',
+        scalar_names = ['byte-equal', 'i32-equal', 'select',
                         'less-or-equal-word', 'select-word', 'select-byte', 'zero-word']
         report['scalar_audit'] = {}
         for name in scalar_names:

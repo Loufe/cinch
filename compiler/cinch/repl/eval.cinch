@@ -1,0 +1,816 @@
+-- | cinch/repl/eval: stateful self-hosted REPL evaluator and commands.
+--
+-- Supports:
+--   * persistent declaration blocks (`noted x`, `defined x: Int`, pending
+--     signatures, bare-equation type synthesis, transactional rollback)
+--   * expression evaluation via `cinch/eval` with native runtime IO fallback
+--   * multi-line continuation via `cinch/repl/continuation`
+--   * `:type`, `:kind`, `:browse`, `:load`, `:reload`, `:history`, `:help`,
+--     `:quit`, and temporal machine commands (`:machines`, `:machine`,
+--     `:explore`, `:trace`, `:dot`)
+--   * completion over `:commands`, session bindings, loaded modules, and
+--     prelude names
+
+import algebra/semigroup ((<>))
+import cinch/ast (
+  DClass, DCodata, DData, DEffect, DExtend, DForeign, DFun, DImport, DInstance, DOpaque, DOpenData,
+  DPrim, DRecord, DSig, DStatic, DTypeFamily, DUnmodeled, Decl, Module, Program, module-decls
+)
+import cinch/parse (parse-program-with-index)
+import cinch/repl/check (
+  ProbeResult, SessionCheck, check-and-eval-probe, check-session-program, lookup-binding-scheme,
+  render-block-error, render-session-diag
+)
+import cinch/repl/continuation (has-unclosed-delims, is-incomplete, should-flush-before)
+import cinch/repl/env (
+  LoadedFile, LoadedProject, ReplEnv, empty-project, empty-repl-env, init-repl-env,
+  inspect-repl-machines, load-project-tx, reload-project-tx
+)
+import cinch/repl/machines (
+  repl-cmd-dot, repl-cmd-explore, repl-cmd-machine, repl-cmd-machines, repl-cmd-trace
+)
+import cinch/repl/runtime (RuntimePrint, classify-runtime-print, run-runtime-probe)
+import cinch/soa/index (nat-to-u64-clamped, u64-to-nat-clamped)
+import cinch/temporal-mc/types (McMachineReport)
+import data/bool (not)
+import data/hash-map as hash-map
+import data/list (List, append, elem, filter, map, nub, reverse)
+import data/nat (saturating-sub)
+import data/option (None, Option, Some)
+import data/string (join, length, pack, to-bytes, unpack)
+import text/lex/token (Span, span-col)
+import text/lex/token as token
+import text/parse (Failed, Parsed, render-bundle)
+import text/scan (string-drop, string-lines, string-starts-with, string-strip)
+import text/show (nat-to-string)
+
+export ReplStatus, StatusReady, StatusError
+export ReplOutcome, OutText, OutIncomplete, OutQuit
+export ReplAction, ActDone, ActLoad, ActReload, ActRuntimeProbe
+export ReplState (..)
+export init-repl-state, empty-repl-state, repl-has-pending, repl-should-flush-before
+export repl-eval-pure, repl-eval-line, repl-flush-pending, repl-apply-loaded-text
+export repl-complete, repl-history
+export repl-session-source, repl-loaded-file, repl-bindings-list, repl-machines-list, repl-help-text
+
+data ReplStatus
+  | StatusReady: ReplStatus
+  | StatusError: ReplStatus
+
+data ReplOutcome
+  | OutText: String -> ReplOutcome
+  | OutIncomplete: ReplOutcome
+  | OutQuit: ReplOutcome
+
+data ReplAction
+  | ActDone: ReplState -> ReplOutcome -> ReplAction
+  | ActLoad: ReplState -> String -> ReplAction
+  | ActReload: ReplState -> ReplAction
+  | ActRuntimeProbe: ReplState -> String -> String -> RuntimePrint -> Option String -> ReplAction
+
+data ReplState = {
+  rs-env: ReplEnv,
+  rs-root: String,
+  rs-compiler: String,
+  rs-runtime-store: String,
+  rs-project: LoadedProject,
+  rs-entries: List String,
+  rs-entry-skips: List Nat,
+  rs-pending-sigs: List (String, String),
+  rs-pending: List String,
+  rs-pending-outputs: List String,
+  rs-history: List String,
+  rs-bindings: List (String, String),
+  rs-machines: List McMachineReport,
+  rs-status: ReplStatus,
+  rs-probe-seq: Nat,
+}
+
+empty-repl-state: String -> String -> String -> ReplState
+empty-repl-state root compiler store =
+  ReplState empty-repl-env root compiler store (empty-project root) [] [] [] [] [] [] [] [] StatusReady 0
+
+init-repl-state: String -> String -> String -> [IO] ReplState
+init-repl-state root compiler store = do
+  env <- init-repl-env
+  ReplState env root compiler store (empty-project root) [] [] [] [] [] [] [] [] StatusReady 0
+
+repl-has-pending: ReplState -> Bool
+repl-has-pending st = case st.rs-pending of
+  [] -> False
+  _ -> True
+
+repl-should-flush-before: ReplState -> String -> Bool
+repl-should-flush-before st input = should-flush-before st.rs-pending input
+
+repl-history: ReplState -> List String
+repl-history st = reverse st.rs-history
+
+repl-loaded-file: ReplState -> Option String
+repl-loaded-file st = st.rs-project.lp-entry-rel
+
+repl-bindings-list: ReplState -> List (String, String)
+repl-bindings-list st = st.rs-bindings
+
+repl-machines-list: ReplState -> List McMachineReport
+repl-machines-list st = st.rs-machines
+
+repl-help-text: String
+repl-help-text =
+  ":type <expr>, :kind <type>, :browse [module], :machines, :machine <Name>, "
+  <> ":explore <Name> [id], :trace <Name> <id|deadlock>, :dot <Name>, "
+  <> ":load <file>, :reload, :history, :quit"
+
+repl-commands: List String
+repl-commands =
+  [":type"
+  , ":kind"
+  , ":browse"
+  , ":machines"
+  , ":machine"
+  , ":explore"
+  , ":trace"
+  , ":dot"
+  , ":load"
+  , ":reload"
+  , ":history"
+  , ":help"
+  , ":quit"
+  ]
+
+repl-complete: ReplState -> String -> List String
+repl-complete st partial =
+  if string-starts-with ":" partial then
+    filter (\c -> string-starts-with partial c || c == partial) repl-commands
+  else
+    let bnames = map (\pair -> case pair of (n, _) -> n) st.rs-bindings
+        all-names = nub (append bnames st.rs-env.re-prelude-names)
+    in filter (\n -> string-starts-with partial n) all-names
+
+-- ------------------------------------------------------- source assembly
+
+indent-lines: String -> String
+indent-lines block =
+  let ls = string-lines block in
+  case ls of
+    [] -> "\n"
+    _ -> join (map (\l -> "  " <> l) ls) "\n" <> "\n"
+
+repl-session-source: ReplState -> String
+repl-session-source st =
+  let ordered = reverse st.rs-entries
+      body = join (map indent-lines ordered) ""
+  in "module repl-session\n" <> body
+
+collect-import-lines: List String -> List String
+collect-import-lines entries =
+  collect-imports-from (reverse entries) []
+
+collect-imports-from: List String -> List String -> List String
+collect-imports-from entries acc = case entries of
+  [] -> reverse acc
+  e : rest ->
+    let ls = filter (\l -> string-starts-with "import " (string-strip l)) (string-lines e)
+        added = map (\l -> "  " <> string-strip l) ls
+    in collect-imports-from rest (append (reverse added) acc)
+
+parse-module-bytes: ReplEnv -> String -> String -> Result String (List Module)
+parse-module-bytes env file src =
+  case parse-program-with-index file (to-bytes src) env.re-fix-headers of
+    Failed bundle -> Err (render-bundle bundle)
+    Parsed _ (_ : _) -> Err ("parse error in `" <> file <> "`")
+    Parsed prog [] -> Ok prog.modules
+
+build-session-program: ReplState -> Result String Program
+build-session-program st =
+  let ssrc = repl-session-source st in
+  case parse-module-bytes st.rs-env "<session>" ssrc of
+    Err e -> Err e
+    Ok smods -> Ok (Program (Span 0 0 1 1) (st.rs-project.lp-modules <> smods))
+
+build-probe-program: ReplState -> String -> Result (String, Nat, Nat) Program
+build-probe-program st expr =
+  let ssrc = repl-session-source st in
+  case parse-module-bytes st.rs-env "<session>" ssrc of
+    Err e -> Err (e, 1, 1)
+    Ok smods ->
+      let imps = collect-import-lines st.rs-entries
+          imp-text = case imps of
+            [] -> ""
+            xs -> join xs "\n" <> "\n"
+          ind = join (map (\l -> "    " <> l) (string-lines expr)) "\n"
+          psrc = "module repl-probe\n"
+                 <> imp-text
+                 <> "  import repl-session\n"
+                 <> "  __cinch_repl_probe__ =\n"
+                 <> ind <> "\n"
+      in case parse-program-with-index "<probe>" (to-bytes psrc) st.rs-env.re-fix-headers of
+        Failed bundle -> Err (render-bundle bundle, 1, 1)
+        Parsed _ (_ : _) -> Err ("syntax error", 1, 1)
+        Parsed pprog [] ->
+          Ok (Program (Span 0 0 1 1) (st.rs-project.lp-modules <> smods <> pprog.modules))
+
+has-newline: String -> Bool
+has-newline s = case string-lines s of
+  _ : _ : _ -> True
+  _ -> False
+
+set-status: ReplStatus -> ReplState -> ReplState
+set-status s st = ReplState
+  st.rs-env st.rs-root st.rs-compiler st.rs-runtime-store st.rs-project
+  st.rs-entries st.rs-entry-skips st.rs-pending-sigs st.rs-pending
+  st.rs-pending-outputs st.rs-history st.rs-bindings st.rs-machines s st.rs-probe-seq
+
+with-pending-outputs: ReplState -> ReplOutcome -> (ReplState, ReplOutcome)
+with-pending-outputs st out = case (reverse st.rs-pending-outputs, out) of
+  ([], _) -> (st, out)
+  (parts, OutText txt) ->
+    let st1 = ReplState
+          st.rs-env st.rs-root st.rs-compiler st.rs-runtime-store st.rs-project
+          st.rs-entries st.rs-entry-skips st.rs-pending-sigs st.rs-pending
+          [] st.rs-history st.rs-bindings st.rs-machines st.rs-status st.rs-probe-seq
+        joined = if txt == "" then join parts "\n"
+                 else join (parts <> [txt]) "\n"
+    in (st1, OutText joined)
+  (_, other) -> (st, other)
+
+-- --------------------------------------------------------- decl analysis
+
+decl-span-line: Decl -> Nat
+decl-span-line d = case d of
+  DSig sp _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DFun sp _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DData sp _ _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DRecord sp _ _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DCodata sp _ _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DEffect sp _ _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DClass sp _ _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DInstance sp _ _ _ _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DForeign sp _ _ _ _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DStatic sp _ _ _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DPrim sp _ _ _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DOpaque sp _ _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DImport sp _ _ _ _ _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DTypeFamily sp _ _ _ _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DOpenData sp _ _ _ _ -> u64-to-nat-clamped (token/span-line sp)
+  DExtend sp _ _ -> u64-to-nat-clamped (token/span-line sp)
+  _ -> 1
+
+collect-decl-names: List Decl -> (List String, List String, List String)
+collect-decl-names ds = collect-decl-names-acc ds [] [] []
+
+collect-decl-names-acc:
+  List Decl -> List String -> List String -> List String ->
+  (List String, List String, List String)
+collect-decl-names-acc ds sigs eqs others = case ds of
+  [] -> (reverse sigs, reverse eqs, reverse others)
+  d : rest -> case d of
+    DSig _ nm _ -> collect-decl-names-acc rest (nm : sigs) eqs others
+    DFun _ nm _ -> collect-decl-names-acc rest sigs (nm : eqs) others
+    DData _ nm _ ctors ->
+      let cnames = map (\p -> case p of (cn, _) -> cn) ctors in
+      collect-decl-names-acc rest sigs eqs (append cnames (nm : others))
+    DRecord _ nm _ _ -> collect-decl-names-acc rest sigs eqs (nm : others)
+    DCodata _ nm _ _ -> collect-decl-names-acc rest sigs eqs (nm : others)
+    DOpenData _ _ nm _ _ -> collect-decl-names-acc rest sigs eqs (nm : others)
+    DClass _ nm _ _ -> collect-decl-names-acc rest sigs eqs (nm : others)
+    DInstance _ _ nm _ _ _ -> collect-decl-names-acc rest sigs eqs (if nm == "" then others else nm : others)
+    DForeign _ _ _ _ nm _ -> collect-decl-names-acc rest sigs eqs (nm : others)
+    DStatic _ nm _ _ _ -> collect-decl-names-acc rest sigs eqs (nm : others)
+    DPrim _ nm _ _ _ -> collect-decl-names-acc rest sigs eqs (nm : others)
+    DOpaque _ nm _ _ -> collect-decl-names-acc rest sigs eqs (nm : others)
+    DEffect _ nm _ ops ->
+      let onames = map (\p -> case p of (on, _) -> on) ops in
+      collect-decl-names-acc rest sigs eqs (append onames (nm : others))
+    _ -> collect-decl-names-acc rest sigs eqs others
+
+has-unmodeled-decl: List Decl -> Bool
+has-unmodeled-decl ds = case ds of
+  [] -> False
+  DUnmodeled _ _ : _ -> True
+  _ : rest -> has-unmodeled-decl rest
+
+parse-block-decls: ReplState -> String -> Option (List Decl)
+parse-block-decls st block =
+  let wrapped = "module repl-session\n" <> indent-lines block in
+  case parse-program-with-index "<decl>" (to-bytes wrapped) st.rs-env.re-fix-headers of
+    Failed _ -> None
+    Parsed _ (_ : _) -> None
+    Parsed prog [] -> case prog.modules of
+      m : _ ->
+        let ds = module-decls m in
+        case ds of
+          [] -> None
+          _ -> if has-unmodeled-decl ds then None else Some ds
+      [] -> None
+
+slice-lines: List String -> Nat -> Nat -> String
+slice-lines lines start end =
+  join (take-slice lines 1 start end []) "\n"
+
+take-slice: List String -> Nat -> Nat -> Nat -> List String -> List String
+take-slice lines cur start end acc = case lines of
+  [] -> reverse acc
+  l : rest ->
+    if cur >= end then reverse acc
+    else if cur >= start then take-slice rest (cur + 1) start end (l : acc)
+    else take-slice rest (cur + 1) start end acc
+
+min-greater: Nat -> List Nat -> Nat
+min-greater start xs = min-greater-acc start xs 999999
+
+min-greater-acc: Nat -> List Nat -> Nat -> Nat
+min-greater-acc start xs best = case xs of
+  [] -> best
+  n : rest ->
+    if n > start && n < best then min-greater-acc start rest n
+    else min-greater-acc start rest best
+
+decl-texts: String -> List Decl -> List (Decl, String)
+decl-texts block decls =
+  let starts = map decl-span-line decls
+      lines = string-lines block
+  in map (\d ->
+       let s = saturating-sub (decl-span-line d) 1
+           st1 = if s == 0 then 1 else s
+           en = min-greater (decl-span-line d) starts
+           en1 = if en == 999999 then 999999 else saturating-sub en 1
+       in (d, slice-lines lines st1 en1)) decls
+
+has-pending-sig: String -> List (String, String) -> Bool
+has-pending-sig nm xs = case xs of
+  [] -> False
+  (n, _) : rest -> n == nm || has-pending-sig nm rest
+
+session-has-sig: ReplState -> String -> Bool
+session-has-sig st nm = case parse-module-bytes st.rs-env "<session>" (repl-session-source st) of
+  Err _ -> False
+  Ok mods -> case mods of
+    m : _ -> has-sig-in (module-decls m) nm
+    [] -> False
+
+has-sig-in: List Decl -> String -> Bool
+has-sig-in ds nm = case ds of
+  [] -> False
+  DSig _ n _ : rest -> n == nm || has-sig-in rest nm
+  _ : rest -> has-sig-in rest nm
+
+session-has-fun: ReplState -> String -> Bool
+session-has-fun st nm = case parse-module-bytes st.rs-env "<session>" (repl-session-source st) of
+  Err _ -> False
+  Ok mods -> case mods of
+    m : _ -> has-fun-in (module-decls m) nm
+    [] -> False
+
+has-fun-in: List Decl -> String -> Bool
+has-fun-in ds nm = case ds of
+  [] -> False
+  DFun _ n _ : rest -> n == nm || has-fun-in rest nm
+  _ : rest -> has-fun-in rest nm
+
+synthesize-bare-sig: ReplState -> String -> String -> Result String String
+synthesize-bare-sig st nm rhs-text =
+  case build-probe-program st rhs-text of
+    Err (msg, _, _) -> Err msg
+    Ok pprog ->
+      case check-and-eval-probe st.rs-env rhs-text False pprog of
+        Err (diag, _, _) -> Err ("cannot infer the type of `" <> nm <> "`: " <> diag.message)
+        Ok pr -> Ok (nm <> ": " <> pr.pr-scheme)
+
+extract-eq-rhs: String -> Option String
+extract-eq-rhs text =
+  case find-eq-pos (unpack text) 0 of
+    None -> None
+    Some idx -> Some (string-strip (string-drop (nat-to-u64-clamped (idx + 1)) text))
+
+find-eq-pos: List Char -> Nat -> Option Nat
+find-eq-pos cs i = case cs of
+  [] -> None
+  c : rest ->
+    if c == '=' then case rest of
+      c2 : more ->
+        if c2 == '=' || c2 == '>' then find-eq-pos more (i + 2)
+        else Some i
+      [] -> Some i
+    else find-eq-pos rest (i + 1)
+
+synthesize-missing:
+  ReplState -> List String -> List String -> List (Decl, String) ->
+  Result String (List String)
+synthesize-missing st sig-names eq-names pairs =
+  synth-loop st sig-names eq-names pairs []
+
+synth-loop:
+  ReplState -> List String -> List String -> List (Decl, String) -> List String ->
+  Result String (List String)
+synth-loop st sig-names eq-names pairs acc = case pairs of
+  [] -> Ok (reverse acc)
+  (d, txt) : rest -> case d of
+    DFun _ nm _ ->
+      let has-sig = elem nm sig-names || has-pending-sig nm st.rs-pending-sigs || session-has-sig st nm in
+      if has-sig then synth-loop st sig-names eq-names rest acc
+      else case extract-eq-rhs txt of
+        None -> Err ("cannot infer the type of `" <> nm <> "`; state its signature (`" <> nm <> ": ...`)")
+        Some rhs -> case synthesize-bare-sig st nm rhs of
+          Err e -> Err e
+          Ok sig -> synth-loop st sig-names eq-names rest (sig : acc)
+    _ -> synth-loop st sig-names eq-names rest acc
+
+partition-sigs:
+  ReplState -> List String -> List (Decl, String) ->
+  List (String, String) -> List String ->
+  (List (String, String), List String)
+partition-sigs st eq-names pairs held kept = case pairs of
+  [] -> (reverse held, reverse kept)
+  (d, txt) : rest -> case d of
+    DSig _ nm _ ->
+      let defined = elem nm eq-names || has-pending-sig nm st.rs-pending-sigs || session-has-fun st nm in
+      if not defined then partition-sigs st eq-names rest ((nm, txt) : held) kept
+      else partition-sigs st eq-names rest held (txt : kept)
+    _ -> partition-sigs st eq-names rest held (txt : kept)
+
+collect-joined-pending:
+  List (String, String) -> List String -> List (String, String) ->
+  List String -> List (String, String) -> (List String, List (String, String))
+collect-joined-pending pending eq-names held joined remaining = case pending of
+  [] -> (reverse joined, reverse remaining)
+  (n, txt) : rest ->
+    if elem n eq-names then
+      collect-joined-pending rest eq-names held (txt : joined) remaining
+    else if has-pending-sig n held then
+      collect-joined-pending rest eq-names held joined remaining
+    else
+      collect-joined-pending rest eq-names held joined ((n, txt) : remaining)
+
+format-defined-names: List (String, String) -> List String -> List String
+format-defined-names bindings names =
+  map (\n -> case lookup-binding-scheme n bindings of
+               Some sch -> "defined " <> n <> ": " <> sch
+               None -> "defined " <> n) (nub names)
+
+eval-decls-block: ReplState -> String -> List Decl -> (ReplState, ReplOutcome)
+eval-decls-block st block decls =
+  let (sig-names, eq-names, other-names) = collect-decl-names decls
+      pairs = decl-texts block decls
+  in case synthesize-missing st sig-names eq-names pairs of
+    Err e -> (set-status StatusError st, OutText (render-block-error e block 1 1))
+    Ok synth ->
+      let (held, kept) = partition-sigs st eq-names pairs [] []
+          (joined-pend, rem-pend) = collect-joined-pending st.rs-pending-sigs eq-names held [] []
+          next-pending-sigs = append held rem-pend
+          entry-lines = append (append joined-pend synth) kept
+          skip-lines = count-strs synth + count-strs joined-pend
+          joined = join entry-lines "\n"
+      in if string-strip joined == "" then
+           let st1 = ReplState
+                 st.rs-env st.rs-root st.rs-compiler st.rs-runtime-store st.rs-project
+                 st.rs-entries st.rs-entry-skips next-pending-sigs st.rs-pending
+                 st.rs-pending-outputs st.rs-history st.rs-bindings st.rs-machines StatusReady st.rs-probe-seq
+               noted = join (map (\p -> case p of (n, _) -> "noted " <> n <> " (add its definition)") held) "\n"
+           in (st1, OutText noted)
+         else
+           let next-entries = joined : st.rs-entries
+               next-skips = skip-lines : st.rs-entry-skips
+               cand = ReplState
+                 st.rs-env st.rs-root st.rs-compiler st.rs-runtime-store st.rs-project
+                 next-entries next-skips next-pending-sigs st.rs-pending
+                 st.rs-pending-outputs st.rs-history st.rs-bindings st.rs-machines StatusReady st.rs-probe-seq
+           in case build-session-program cand of
+             Err e -> (set-status StatusError st, OutText (render-block-error e block 1 1))
+             Ok prog ->
+               let chk = check-session-program cand.rs-env prog in
+               case chk.sc-error of
+                 Some (diag, _, _) ->
+                   let rendered = render-session-diag diag (reverse next-entries) (reverse next-skips) in
+                   (set-status StatusError st, OutText rendered)
+                 None ->
+                   let st-ok = ReplState
+                         st.rs-env st.rs-root st.rs-compiler st.rs-runtime-store st.rs-project
+                         next-entries next-skips next-pending-sigs st.rs-pending
+                         st.rs-pending-outputs st.rs-history chk.sc-bindings chk.sc-machines StatusReady st.rs-probe-seq
+                       noted-lines = map (\p -> case p of (n, _) -> "noted " <> n <> " (add its definition)") held
+                       def-lines = format-defined-names chk.sc-bindings (append other-names eq-names)
+                       all-out = append noted-lines def-lines
+                   in case all-out of
+                     [] -> (st-ok, OutText "ok")
+                     xs -> (st-ok, OutText (join xs "\n"))
+
+count-strs: List String -> Nat
+count-strs xs = case xs of
+  [] -> 0
+  _ : rest -> 1 + count-strs rest
+
+-- ------------------------------------------------------------ expr eval
+
+probe-header-lines: ReplState -> Nat
+probe-header-lines st = 3 + count-strs (collect-import-lines st.rs-entries)
+
+eval-expr-pure: ReplState -> String -> ReplAction
+eval-expr-pure st block =
+  case build-probe-program st block of
+    Err (msg, l, c) -> ActDone (set-status StatusError st) (OutText (render-block-error msg block l c))
+    Ok pprog ->
+      case check-and-eval-probe st.rs-env block True pprog of
+        Err (diag, l, c) ->
+          let hdr = probe-header-lines st
+              adj-l = if l > hdr then saturating-sub l hdr else 1
+              adj-c = if c >= 4 then saturating-sub c 4 else 1
+          in ActDone (set-status StatusError st) (OutText (render-block-error diag.message block adj-l adj-c))
+        Ok pr -> case pr.pr-value of
+          Some v -> ActDone (set-status StatusReady st) (OutText (v <> ": " <> pr.pr-scheme))
+          None ->
+            case classify-runtime-print pr.pr-type of
+              None ->
+                let err-line = case pr.pr-eval-error of Some e -> "\nerror: " <> e; None -> "" in
+                ActDone (set-status StatusReady st) (OutText ("it: " <> pr.pr-scheme <> err-line))
+              Some mode ->
+                let seq = st.rs-probe-seq
+                    st-seq = ReplState
+                      st.rs-env st.rs-root st.rs-compiler st.rs-runtime-store st.rs-project
+                      st.rs-entries st.rs-entry-skips st.rs-pending-sigs st.rs-pending
+                      st.rs-pending-outputs st.rs-history st.rs-bindings st.rs-machines StatusReady (seq + 1)
+                in ActRuntimeProbe st-seq block pr.pr-scheme mode pr.pr-eval-error
+
+eval-block-pure: ReplState -> String -> ReplAction
+eval-block-pure st block = case parse-block-decls st block of
+  Some decls -> case eval-decls-block st block decls of
+    (st1, out) -> ActDone st1 out
+  None -> eval-expr-pure st block
+
+run-action: ReplAction -> [IO] (ReplState, ReplOutcome)
+run-action act = case act of
+  ActDone st out -> (st, out)
+  ActLoad st arg -> handle-load st arg
+  ActReload st -> handle-reload st
+  ActRuntimeProbe st-seq block scheme mode eval-err -> do
+    let extras = map (\lf -> let f = (lf: LoadedFile) in (f.lf-mod-name <> ".cinch", f.lf-source)) st-seq.rs-project.lp-files
+    rt <- run-runtime-probe st-seq.rs-compiler st-seq.rs-root st-seq.rs-runtime-store (saturating-sub st-seq.rs-probe-seq 1) (repl-session-source st-seq) st-seq.rs-entries extras block scheme mode
+    case rt of
+      Some rendered -> (st-seq, OutText rendered)
+      None ->
+        let err-line = case eval-err of Some e -> "\nerror: " <> e; None -> "" in
+        (set-status StatusError st-seq, OutText ("it: " <> scheme <> err-line))
+
+-- | Apply loaded file text purely into `ReplState` (used by `cinch/repl/tui`).
+repl-apply-loaded-text: ReplState -> String -> String -> (ReplState, ReplOutcome)
+repl-apply-loaded-text st file content =
+  case parse-module-bytes st.rs-env file content of
+    Err e -> (set-status StatusError st, OutText ("error: " <> e <> "; kept the previous checked session"))
+    Ok mods ->
+      let names = map (\m -> (m: Module).name) mods
+          proj = LoadedProject st.rs-root (Some file) [LoadedFile file file file content] mods
+          next-entries = add-project-imports st.rs-entries names
+          cand = ReplState
+            st.rs-env st.rs-root st.rs-compiler st.rs-runtime-store proj
+            next-entries st.rs-entry-skips st.rs-pending-sigs st.rs-pending
+            st.rs-pending-outputs st.rs-history st.rs-bindings st.rs-machines StatusReady st.rs-probe-seq
+      in case build-session-program cand of
+        Err e -> (set-status StatusError st, OutText ("error: load failed; kept the previous checked session\n" <> e))
+        Ok prog ->
+          let chk = check-session-program cand.rs-env prog in
+          case chk.sc-error of
+            Some (diag, _, _) ->
+              (set-status StatusError st, OutText ("error: load failed; kept the previous checked session\n" <> diag.message))
+            None ->
+              let ok-st = ReplState
+                    st.rs-env st.rs-root st.rs-compiler st.rs-runtime-store proj
+                    next-entries st.rs-entry-skips st.rs-pending-sigs st.rs-pending
+                    st.rs-pending-outputs st.rs-history chk.sc-bindings chk.sc-machines StatusReady st.rs-probe-seq
+                  lines = ("loaded " <> file) : map (\m -> "rechecked " <> m) names
+              in (ok-st, OutText (join lines "\n"))
+
+eval-block: ReplState -> String -> [IO] (ReplState, ReplOutcome)
+eval-block st block = run-action (eval-block-pure st block)
+
+-- ---------------------------------------------------------- commands
+
+split-cmd: String -> (String, String)
+split-cmd cmd =
+  let t = string-strip cmd in
+  case find-space (unpack t) 0 of
+    None -> (t, "")
+    Some idx -> (string-strip (take-n idx t), string-strip (string-drop (nat-to-u64-clamped (idx + 1)) t))
+
+find-space: List Char -> Nat -> Option Nat
+find-space cs i = case cs of
+  [] -> None
+  c : rest ->
+    if c == ' ' || c == '\t' then Some i
+    else find-space rest (i + 1)
+
+take-n: Nat -> String -> String
+take-n n s = pack (take-chars n (unpack s))
+
+take-chars: Nat -> List Char -> List Char
+take-chars n cs = case (n, cs) of
+  (0, _) -> []
+  (_, []) -> []
+  (k, c : rest) -> c : take-chars (saturating-sub k 1) rest
+
+add-project-imports: List String -> List String -> List String
+add-project-imports entries mod-names = case mod-names of
+  [] -> entries
+  m : rest ->
+    let imp = "import " <> m in
+    if elem imp entries then add-project-imports entries rest
+    else add-project-imports (imp : entries) rest
+
+handle-load: ReplState -> String -> [IO] (ReplState, ReplOutcome)
+handle-load st arg =
+  if arg == "" then (st, OutText "usage: :load <file>")
+  else do
+    res <- load-project-tx st.rs-env st.rs-root arg
+    case res of
+      Err e ->
+        (set-status StatusError st, OutText ("error: " <> e <> "; kept the previous checked session"))
+      Ok (proj, names, machines) ->
+        let next-entries = add-project-imports st.rs-entries names
+            next-st = ReplState
+              st.rs-env proj.lp-root st.rs-compiler st.rs-runtime-store proj
+              next-entries st.rs-entry-skips st.rs-pending-sigs st.rs-pending
+              st.rs-pending-outputs st.rs-history st.rs-bindings machines StatusReady st.rs-probe-seq
+            rel = case proj.lp-entry-rel of Some r -> r; None -> arg
+            header = "loaded " <> rel
+            lines = header : map (\m -> "rechecked " <> m) names
+        in case build-session-program next-st of
+          Err e -> (set-status StatusError st, OutText ("error: load failed; kept the previous checked session\n" <> e))
+          Ok prog ->
+            let chk = check-session-program next-st.rs-env prog in
+            case chk.sc-error of
+              Some (diag, _, _) ->
+                (set-status StatusError st, OutText ("error: load failed; kept the previous checked session\n" <> diag.message))
+              None ->
+                let ok-st = ReplState
+                      st.rs-env proj.lp-root st.rs-compiler st.rs-runtime-store proj
+                      next-entries st.rs-entry-skips st.rs-pending-sigs st.rs-pending
+                      st.rs-pending-outputs st.rs-history chk.sc-bindings machines StatusReady st.rs-probe-seq
+                in (ok-st, OutText (join lines "\n"))
+
+handle-reload: ReplState -> [IO] (ReplState, ReplOutcome)
+handle-reload st = do
+  res <- reload-project-tx st.rs-env st.rs-project
+  case res of
+    Err e ->
+      (set-status StatusError st, OutText ("error: reload failed; kept the previous checked session\n" <> e))
+    Ok (proj, names, machines) ->
+      let next-st = ReplState
+            st.rs-env proj.lp-root st.rs-compiler st.rs-runtime-store proj
+            st.rs-entries st.rs-entry-skips st.rs-pending-sigs st.rs-pending
+            st.rs-pending-outputs st.rs-history st.rs-bindings machines StatusReady st.rs-probe-seq
+      in case build-session-program next-st of
+        Err e -> (set-status StatusError st, OutText ("error: reload failed; kept the previous checked session\n" <> e))
+        Ok prog ->
+          let chk = check-session-program next-st.rs-env prog in
+          case chk.sc-error of
+            Some (diag, _, _) ->
+              (set-status StatusError st, OutText ("error: reload failed; kept the previous checked session\n" <> diag.message))
+            None ->
+              let ok-st = ReplState
+                    st.rs-env proj.lp-root st.rs-compiler st.rs-runtime-store proj
+                    st.rs-entries st.rs-entry-skips st.rs-pending-sigs st.rs-pending
+                    st.rs-pending-outputs st.rs-history chk.sc-bindings machines StatusReady st.rs-probe-seq
+                  lines = map (\m -> "rechecked " <> m) names
+              in (ok-st, OutText (case lines of [] -> "ok"; xs -> join xs "\n"))
+
+handle-type: ReplState -> String -> (ReplState, ReplOutcome)
+handle-type st arg =
+  if arg == "" then (st, OutText "usage: :type <expression>")
+  else case build-probe-program st arg of
+    Err (msg, l, c) -> (set-status StatusError st, OutText (render-block-error msg arg l c))
+    Ok pprog -> case check-and-eval-probe st.rs-env arg False pprog of
+      Err (diag, l, c) ->
+        let hdr = probe-header-lines st
+            adj-l = if l > hdr then saturating-sub l hdr else 1
+            adj-c = if c >= 4 then saturating-sub c 4 else 1
+        in (set-status StatusError st, OutText (render-block-error diag.message arg adj-l adj-c))
+      Ok pr -> (set-status StatusReady st, OutText pr.pr-scheme)
+
+handle-kind: ReplState -> String -> (ReplState, ReplOutcome)
+handle-kind st arg =
+  if arg == "" then (st, OutText "usage: :kind <type>")
+  else case hash-map/lookup arg st.rs-env.re-kind-table of
+    Some k -> (set-status StatusReady st, OutText (arg <> ": " <> k))
+    None -> (set-status StatusError st, OutText ("error: no type or class named " <> arg))
+
+handle-browse: ReplState -> String -> (ReplState, ReplOutcome)
+handle-browse st _arg =
+  let lines = map (\p -> case p of (n, t) -> n <> ": " <> t) st.rs-bindings in
+  (set-status StatusReady st, OutText (join lines "\n"))
+
+format-history: List String -> Nat -> List String
+format-history xs idx = case xs of
+  [] -> []
+  h : rest -> (nat-to-string idx <> ": " <> h) : format-history rest (idx + 1)
+
+handle-command-pure: ReplState -> String -> ReplAction
+handle-command-pure st cmd =
+  let (name, arg) = split-cmd cmd in
+  if name == ":type" || name == ":t" then case handle-type st arg of (s, o) -> ActDone s o
+  else if name == ":kind" || name == ":k" then case handle-kind st arg of (s, o) -> ActDone s o
+  else if name == ":browse" || name == ":b" then case handle-browse st arg of (s, o) -> ActDone s o
+  else if name == ":machines" || name == ":m" then ActDone st (OutText (repl-cmd-machines st.rs-machines))
+  else if name == ":machine" then ActDone st (OutText (repl-cmd-machine st.rs-machines arg))
+  else if name == ":explore" then ActDone st (OutText (repl-cmd-explore st.rs-machines arg))
+  else if name == ":trace" then ActDone st (OutText (repl-cmd-trace st.rs-machines arg))
+  else if name == ":dot" then ActDone st (OutText (repl-cmd-dot st.rs-machines arg))
+  else if name == ":load" || name == ":l" then
+    if arg == "" then ActDone st (OutText "usage: :load <file>") else ActLoad st arg
+  else if name == ":reload" || name == ":r" then ActReload st
+  else if name == ":history" || name == ":hist" then
+    ActDone st (OutText (join (format-history (repl-history st) 1) "\n"))
+  else if name == ":help" || name == ":h" || name == "?" then
+    ActDone st (OutText repl-help-text)
+  else if name == ":quit" || name == ":q" then ActDone st OutQuit
+  else ActDone (set-status StatusError st) (OutText ("error: unknown command " <> name))
+
+handle-command: ReplState -> String -> [IO] (ReplState, ReplOutcome)
+handle-command st cmd = run-action (handle-command-pure st cmd)
+
+-- ------------------------------------------------------- public step API
+
+wrap-action: ReplAction -> ReplAction
+wrap-action act = case act of
+  ActDone st out ->
+    case with-pending-outputs st out of
+      (st1, out1) -> ActDone st1 out1
+  other -> other
+
+eval-line-step2-pure: ReplState -> String -> ReplAction
+eval-line-step2-pure st1 input = case st1.rs-pending of
+  _ : _ | string-strip input == "" && not (has-unclosed-delims (join (reverse st1.rs-pending) "\n")) ->
+    let block = join (reverse st1.rs-pending) "\n"
+        st2 = ReplState
+          st1.rs-env st1.rs-root st1.rs-compiler st1.rs-runtime-store st1.rs-project
+          st1.rs-entries st1.rs-entry-skips st1.rs-pending-sigs []
+          st1.rs-pending-outputs st1.rs-history st1.rs-bindings st1.rs-machines st1.rs-status st1.rs-probe-seq
+    in wrap-action (eval-block-pure st2 block)
+  [] | string-strip input == "" ->
+    wrap-action (ActDone st1 (OutText ""))
+  [] | string-starts-with ":" (string-strip input) ->
+    wrap-action (handle-command-pure st1 (string-strip input))
+  _ ->
+    let single-shot = (case st1.rs-pending of [] -> True; _ -> False) && has-newline input
+        next-pending = input : st1.rs-pending
+        block = join (reverse next-pending) "\n"
+    in if is-incomplete block single-shot then
+         let st2 = ReplState
+               st1.rs-env st1.rs-root st1.rs-compiler st1.rs-runtime-store st1.rs-project
+               st1.rs-entries st1.rs-entry-skips st1.rs-pending-sigs next-pending
+               st1.rs-pending-outputs st1.rs-history st1.rs-bindings st1.rs-machines st1.rs-status st1.rs-probe-seq
+         in ActDone st2 OutIncomplete
+       else
+         let st2 = ReplState
+               st1.rs-env st1.rs-root st1.rs-compiler st1.rs-runtime-store st1.rs-project
+               st1.rs-entries st1.rs-entry-skips st1.rs-pending-sigs []
+               st1.rs-pending-outputs st1.rs-history st1.rs-bindings st1.rs-machines st1.rs-status st1.rs-probe-seq
+         in wrap-action (eval-block-pure st2 block)
+
+-- | Pure REPL line evaluation for `cinch/terminal-ui`'s pure `update` function.
+repl-eval-pure: ReplState -> String -> ReplAction
+repl-eval-pure st input =
+  let st-hist = ReplState
+        st.rs-env st.rs-root st.rs-compiler st.rs-runtime-store st.rs-project
+        st.rs-entries st.rs-entry-skips st.rs-pending-sigs st.rs-pending
+        st.rs-pending-outputs (input : st.rs-history) st.rs-bindings st.rs-machines st.rs-status st.rs-probe-seq
+  in case st-hist.rs-pending of
+    [] -> eval-line-step2-pure st-hist input
+    p ->
+      let block = join (reverse p) "\n" in
+      if string-strip input == "" && not (has-unclosed-delims block) then
+        eval-line-step2-pure st-hist input
+      else if should-flush-before p input then
+        let st-clr = ReplState
+              st-hist.rs-env st-hist.rs-root st-hist.rs-compiler st-hist.rs-runtime-store st-hist.rs-project
+              st-hist.rs-entries st-hist.rs-entry-skips st-hist.rs-pending-sigs []
+              st-hist.rs-pending-outputs st-hist.rs-history st-hist.rs-bindings st-hist.rs-machines st-hist.rs-status st-hist.rs-probe-seq
+        in case eval-block-pure st-clr block of
+          ActDone st-f prev ->
+            let t = string-strip input in
+            if t == ":quit" || t == ":q" then ActDone st-f OutQuit
+            else
+              let next-po = case prev of
+                    OutText txt | txt /= "" -> txt : st-f.rs-pending-outputs
+                    _ -> st-f.rs-pending-outputs
+                  st-p = ReplState
+                    st-f.rs-env st-f.rs-root st-f.rs-compiler st-f.rs-runtime-store st-f.rs-project
+                    st-f.rs-entries st-f.rs-entry-skips st-f.rs-pending-sigs []
+                    next-po st-f.rs-history st-f.rs-bindings st-f.rs-machines st-f.rs-status st-f.rs-probe-seq
+              in eval-line-step2-pure st-p input
+          other -> other
+      else eval-line-step2-pure st-hist input
+
+repl-flush-pending: ReplState -> [IO] (ReplState, Option ReplOutcome)
+repl-flush-pending st = case st.rs-pending of
+  [] -> (st, None)
+  p -> do
+    let block = join (reverse p) "\n"
+        st1 = ReplState
+          st.rs-env st.rs-root st.rs-compiler st.rs-runtime-store st.rs-project
+          st.rs-entries st.rs-entry-skips st.rs-pending-sigs []
+          st.rs-pending-outputs st.rs-history st.rs-bindings st.rs-machines st.rs-status st.rs-probe-seq
+    (st2, out) <- eval-block st1 block
+    let (st3, final-out) = with-pending-outputs st2 out
+    (st3, Some final-out)
+
+repl-eval-line: ReplState -> String -> [IO] (ReplState, ReplOutcome)
+repl-eval-line st input = run-action (repl-eval-pure st input)

@@ -1,0 +1,100 @@
+-- expect: run 0
+-- modules: relay.cinch
+import data/nat
+import data/int hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import relay
+
+foreign import ccall "putchar" mark: I32 -> [IO] I32
+
+effect Pick
+  #[multishot]
+  pick: Nat -> [Pick] Nat
+
+step: Nat -> [Pick, IO] Nat
+step x = do
+  _ <- mark 65
+  y <- pick x
+  _ <- mark 66
+  y + 3
+
+#[inline(never)]
+direct: Nat -> [IO] Nat
+direct x = do
+  _ <- mark 65
+  _ <- mark 66
+  _ <- mark 67
+  x + 14
+
+once: Nat -> [IO] Nat
+once x = do
+  y <- handle (relay step x) with (handler Pick
+    return r -> r
+    pick a resume k -> k (a + 1))
+  _ <- mark 67
+  y + 10
+
+zero: Nat -> [IO] Nat
+zero x = do
+  y <- handle (relay step x) with (handler Pick
+    return r -> r
+    pick a resume k -> a)
+  _ <- mark 67
+  y + 10
+
+twice: Nat -> [IO] Nat
+twice x = do
+  y <- handle (relay step x) with (handler Pick
+    return r -> r
+    pick a resume k -> 10 * k (a + 1) + k (a + 2))
+  _ <- mark 67
+  y + 10
+
+#[inline(never)]
+opencall: forall e. (Nat -> [Pick, ..e] Nat) -> Nat -> [..e] Nat
+opencall f x = do
+  y <- handle (relay f x) with (handler Pick
+    return r -> r
+    pick a resume k -> k (a + 1))
+  y + 10
+
+effect Other
+  ask: Nat -> [Other] Nat
+
+outward: Nat -> [Other] Nat
+outward x = do
+  y <- handle (relay pick x) with (handler Pick
+    return r -> ask r
+    pick a resume k -> k (a + 1))
+  y + 10
+
+outside: Nat -> Nat
+outside x = handle (outward x) with (handler Other
+    return r -> r
+    ask a resume k -> let after = k (a + 100) in after + 7)
+
+shadow: Nat -> [IO] Nat
+shadow x = handle (do
+    y <- once x
+    pick y) with (handler Pick
+      return r -> r
+      pick a resume k -> k (a + 100))
+
+#[decreases(n)]
+repeatstep: Nat -> Nat -> [IO] Nat
+repeatstep n x = if n == 0 then x else do
+  y <- handle (relay step x) with (handler Pick
+    return r -> r
+    pick a resume k -> k (a + 1))
+  repeatstep (n - 1) y
+
+main: [IO] Int
+main = do
+  a <- direct 2
+  b <- once 2
+  c <- zero 2
+  d <- twice 2
+  e <- opencall step 2
+  z <- shadow 2
+  let q = outside 2
+  t <- repeatstep 3 2
+  if a == 16 && b == a && c == 12 && d == 77 && e == 16 && z == 116 && q == 120 && t == 14 then 0 else 1

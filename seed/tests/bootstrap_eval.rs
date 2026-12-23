@@ -32,10 +32,10 @@
 
 mod common;
 
-const AST_SRC: &str = include_str!("../../compiler/Cinch.Ast.cinch");
-const REPORT_SRC: &str = include_str!("../../compiler/Cinch.Report.cinch");
-const EVAL_SRC: &str = include_str!("../../compiler/Cinch.Eval.cinch");
-const PARSE_SRC: &str = include_str!("../../compiler/Cinch.Parse.cinch");
+const AST_SRC: &str = include_str!("../../compiler/cinch/ast.cinch");
+const REPORT_SRC: &str = include_str!("../../compiler/cinch/report.cinch");
+const EVAL_SRC: &str = include_str!("../../compiler/cinch/eval.cinch");
+const PARSE_SRC: &str = include_str!("../../compiler/cinch/parse.cinch");
 const RUN_EVAL: &str = include_str!("../../compiler/programs/Run.Eval.cinch");
 
 /// The report file the program writes into its project.
@@ -65,10 +65,10 @@ fn run_program(tag: &str) -> (i32, String) {
     let dir = common::project(
         tag,
         &[
-            ("Cinch.Ast.cinch", AST_SRC),
-            ("Cinch.Report.cinch", REPORT_SRC),
-            ("Cinch.Eval.cinch", EVAL_SRC),
-            ("Cinch.Parse.cinch", PARSE_SRC),
+            ("cinch/ast.cinch", AST_SRC),
+            ("cinch/report.cinch", REPORT_SRC),
+            ("cinch/eval.cinch", EVAL_SRC),
+            ("cinch/parse.cinch", PARSE_SRC),
             ("Main.cinch", RUN_EVAL),
         ],
     );

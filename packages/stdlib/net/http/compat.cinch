@@ -1,0 +1,282 @@
+-- | Tier-2 Compatibility Adapter (`Net.Http.Compat`) bridging ergonomic
+-- `Effect.Http.Server` / `Text.Http` (`HttpWireRequest` -> `HttpWireResponse`)
+-- handler functions onto the zero-copy `Net.Http.Server` engine.
+--
+-- Existing Cinch web applications written against `Text.Http` and
+-- `Effect.Http.Server` can mount their handlers directly on `Net.Http.Server`
+-- while performance-critical hot routes stay on the Tier-1 `#[no-alloc]` path.
+
+import data/bool
+import data/bytes hiding (len)
+import data/bytes as bytes
+import data/core
+import data/list hiding (Cons, List, Nil)
+import data/list as list
+import data/machine
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import effect/http/server (Handler, run-handler)
+import effect/io
+import engine/timer
+import engine/types
+import net/http/server (
+  Server, Tier1Request, Tier1Response, clock, ct-kind-custom, ct-kind-plain, t1w-flag-none
+)
+import net/http/server as http-server
+import net/http/types (HeaderPair, hdr-host, method-from-u8, method-name, status-of)
+import net/http/v1/conn
+import net/http/v1/parser
+import net/http/v3/frame
+import prim/atomic
+import text/http (
+  WireRequest, WireResponse, header-to-pairs, new-request, req-add-header, req-with-host, resp-body,
+  resp-header, resp-headers, resp-status
+)
+
+-- DMA <-> Text.Http request/response conversion
+export request-from-dma, request-from-tier1
+export write-response-dma, response-to-tier1
+
+-- Handler adapters bridging Text.Http & Effect.Http.Server onto Net.Http.Server
+export adapt-handler, adapt-http-handler
+export serve-h1-dma
+
+-- =========================================================================
+-- 0. Internal DMA <-> Bytes / String bridge helpers
+-- =========================================================================
+
+copy-dma-to-bytes: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
+copy-dma-to-bytes src dst i n =
+  if i >= n then ()
+  else if i < bytes/len dst then do
+    set-u8 dst i (raw-load-u8 (wrapping-add-i64 src (to-i64 i)))
+    copy-dma-to-bytes src dst (i + 1) n
+  else ()
+
+copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
+copy-bytes-to-dma src i dst n =
+  if i >= n then ()
+  else if i < bytes/len src then do
+    raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 src i)
+    copy-bytes-to-dma src (i + 1) dst n
+  else ()
+
+dma-to-bytes: I64 -> U32 -> [MVar] Bytes
+dma-to-bytes addr len =
+  if eq-i64 addr 0 || eq-u32 len 0 then new 0
+  else do
+    let
+      n = u32-to-nat len
+      out = new n
+    copy-dma-to-bytes addr out 0 n
+    out
+
+dma-to-string: I64 -> U32 -> [MVar] String
+dma-to-string addr len =
+  case from-bytes (dma-to-bytes addr len) of
+    Some s -> s
+    None -> ""
+
+-- =========================================================================
+-- 1. Zero-Copy DMA -> `Text.Http.HttpWireRequest` Materialization
+-- =========================================================================
+
+#[diverges]
+copy-rv-headers-loop: RequestView -> I64 -> U16 -> WireRequest -> [MVar] WireRequest
+copy-rv-headers-loop rv rx-base idx req =
+  if ge-u16 idx rv.header-count then req
+  else do
+    hp <- request-view-header-at rv idx
+    name <- dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 hp.name-off)) hp.name-len
+    val <- dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 hp.val-off)) hp.val-len
+    let
+      req1 = req-add-header req name val
+      req2 = if eq-u8 hp.known hdr-host then req-with-host req1 val else req1
+    copy-rv-headers-loop rv rx-base (wrapping-add-u16 idx 1) req2
+
+-- | Materialize a `Text.Http.HttpWireRequest` from a parsed `RequestView`,
+-- its RX DMA buffer base address `rx-base`, and optional request body slice
+-- `[body-addr, body-addr + body-len)`.
+request-from-dma: RequestView -> I64 -> I64 -> U32 -> [MVar] WireRequest
+request-from-dma rv rx-base body-addr body-len = do
+  let method-str = method-name (method-from-u8 rv.method)
+  path-str <- dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 rv.path-off)) rv.path-len
+  full-uri <- (
+    if gt-u32 rv.query-len 0 then do
+      qstr <- dma-to-string (wrapping-add-i64 rx-base (u32-to-i64 rv.query-off)) rv.query-len
+      concat-all [path-str, "?", qstr]
+    else path-str)
+  body-bytes <- dma-to-bytes body-addr body-len
+  let base-req = new-request method-str full-uri body-bytes
+  copy-rv-headers-loop rv rx-base 0 base-req
+
+-- | Materialize a `Text.Http.HttpWireRequest` from a protocol-agnostic
+-- `Net.Http.Server.Tier1Request` (works uniformly for HTTP/1.1, HTTP/2, HTTP/3).
+request-from-tier1: Tier1Request -> [MVar] WireRequest
+request-from-tier1 req = do
+  let method-str = method-name (method-from-u8 req.t1r-method)
+  path-str <- dma-to-string req.t1r-path-addr req.t1r-path-len
+  body-bytes <- dma-to-bytes req.t1r-body-addr req.t1r-body-len
+  new-request method-str path-str body-bytes
+
+-- =========================================================================
+-- 2. `Text.Http.HttpWireResponse` -> DMA TX Buffer / `Tier1Response`
+-- =========================================================================
+
+is-managed-header: String -> Bool
+is-managed-header k =
+  k == "Date" || k == "date"
+  || k == "Content-Length" || k == "content-length"
+  || k == "Connection" || k == "connection"
+  || k == "Alt-Svc" || k == "alt-svc"
+
+write-header-pairs-dma: list/List (String, String) -> I64 -> U32 -> U32 -> [MVar] U32
+write-header-pairs-dma ps tx-base pos cap =
+  if gt-u32 pos cap then wrapping-add-u32 cap 1
+  else case ps of
+    list/Nil -> pos
+    list/Cons pair rest -> case pair of
+      (k, v) ->
+        if is-managed-header k then write-header-pairs-dma rest tx-base pos cap
+        else do
+          let
+            kb = to-bytes k
+            vb = to-bytes v
+            klen = wrapping-i64-to-u32 (len-i64 kb)
+            vlen = wrapping-i64-to-u32 (len-i64 vb)
+          next-pos <- write-header-raw-dma tx-base pos cap (bytes-data kb) klen (bytes-data vb) vlen
+          let
+            _keep-k = bytes/len kb
+            _keep-v = bytes/len vb
+          write-header-pairs-dma rest tx-base next-pos cap
+
+write-compat-alt-svc: I64 -> U32 -> U32 -> U16 -> U32 -> [MVar] U32
+write-compat-alt-svc tx-base pos cap alt-port max-age =
+  if eq-u16 alt-port 0 then pos
+  else
+    let rem = saturating-sub-u32 cap pos in
+    if lt-u32 rem 40 then wrapping-add-u32 cap 1
+    else do
+      let p = wrapping-add-i64 tx-base (u32-to-i64 pos)
+      raw-store-u8 p 65 -- 'A'
+      raw-store-u8 (wrapping-add-i64 p 1) 108 -- 'l'
+      raw-store-u8 (wrapping-add-i64 p 2) 116 -- 't'
+      raw-store-u8 (wrapping-add-i64 p 3) 45 -- '-'
+      raw-store-u8 (wrapping-add-i64 p 4) 83 -- 'S'
+      raw-store-u8 (wrapping-add-i64 p 5) 118 -- 'v'
+      raw-store-u8 (wrapping-add-i64 p 6) 99 -- 'c'
+      raw-store-u8 (wrapping-add-i64 p 7) 58 -- ':'
+      raw-store-u8 (wrapping-add-i64 p 8) 32 -- ' '
+      let
+        voff = wrapping-add-u32 pos 9
+        ma = if eq-u32 max-age 0 then (86400: U32) else max-age
+      vlen <- format-alt-svc-raw tx-base voff cap alt-port (u32-to-u64 ma)
+      if eq-u32 vlen 0 then wrapping-add-u32 cap 1
+        else write-crlf-dma tx-base (wrapping-add-u32 voff vlen) cap
+
+-- | Serialize a `Text.Http.HttpWireResponse` directly into an HTTP/1.1 DMA
+-- output buffer `[tx-base + pos, tx-base + cap)` with cached `Date:`,
+-- custom headers, `Content-Length:`, optional `Alt-Svc:` (when `alt-port > 0`),
+-- `Connection:`, and body bytes. Returns updated cursor (or `cap + 1` on overflow).
+write-response-dma: WireResponse -> CoarseClockCache -> Bool -> U16 -> U32 -> I64 -> U32 -> U32 -> [MVar] U32
+write-response-dma resp clk keep-alive alt-port alt-max-age tx-base pos cap = do
+  let
+    st-n = resp-status resp
+    st-u16 = if st-n <= 999 then wrapping-i64-to-u16 (to-i64 st-n) else 500
+    body = resp-body resp
+    blen = wrapping-i64-to-u32 (len-i64 body)
+  p1 <- write-status-line-dma tx-base pos cap (status-of st-u16)
+  if gt-u32 p1 cap then wrapping-add-u32 cap 1
+    else do
+      p2 <- write-date-header-dma tx-base p1 cap clk
+      if gt-u32 p2 cap then wrapping-add-u32 cap 1
+        else do
+          p3 <- write-header-pairs-dma (header-to-pairs (resp-headers resp)) tx-base p2 cap
+          if gt-u32 p3 cap then wrapping-add-u32 cap 1
+            else do
+              p4 <- write-content-length-dma tx-base p3 cap (u32-to-u64 blen)
+              if gt-u32 p4 cap then wrapping-add-u32 cap 1
+                else do
+                  p5 <- write-compat-alt-svc tx-base p4 cap alt-port alt-max-age
+                  if gt-u32 p5 cap then wrapping-add-u32 cap 1
+                    else do
+                      p6 <- write-connection-header-dma tx-base p5 cap keep-alive
+                      if gt-u32 p6 cap then wrapping-add-u32 cap 1
+                        else do
+                          p7 <- write-crlf-dma tx-base p6 cap
+                          if gt-u32 p7 cap then wrapping-add-u32 cap 1
+                            else if eq-u32 blen 0 then p7
+                            else do
+                              p8 <- write-bytes-dma tx-base p7 cap (bytes-data body) blen
+                              let _keep = bytes/len body
+                              p8
+
+-- | Stage a `Text.Http.HttpWireResponse` (optional `Content-Type` + body)
+-- into caller's scratch DMA buffer `[scratch, scratch + scratch-cap)` and
+-- return a `Tier1Response` ready for unified HTTP/1.1, HTTP/2, or HTTP/3 emission.
+response-to-tier1: WireResponse -> I64 -> U32 -> [MVar] Tier1Response
+response-to-tier1 resp scratch scratch-cap =
+  let st-n = resp-status resp in
+  let st-u16 = if st-n <= 999 then wrapping-i64-to-u16 (to-i64 st-n) else 500 in
+  let ct-str = (case resp-header resp "Content-Type" of Some v -> v; None -> "text/plain; charset=utf-8") in
+  let ctb = to-bytes ct-str in
+  let ctn = bytes/len ctb in
+  let ct32 = wrapping-i64-to-u32 (len-i64 ctb) in
+  let body = resp-body resp in
+  let bn = bytes/len body in
+  let b32 = wrapping-i64-to-u32 (len-i64 body) in
+  let need = wrapping-add-u32 ct32 b32 in
+  if eq-i64 scratch 0 || gt-u32 need scratch-cap then
+    Tier1Response 500 ct-kind-plain t1w-flag-none 0 0 0 0 0 0 0
+  else do
+    copy-bytes-to-dma ctb 0 scratch ctn
+    let b-addr = wrapping-add-i64 scratch (u32-to-i64 ct32)
+    copy-bytes-to-dma body 0 b-addr bn
+    Tier1Response st-u16 ct-kind-custom t1w-flag-none b32 b-addr scratch ct32 0 0 0
+
+-- =========================================================================
+-- 3. Handler Adapters (`compat-adapt-handler`, `compat-adapt-http-handler`)
+-- =========================================================================
+
+-- | Adapt a pure `Text.Http` handler `(HttpWireRequest -> HttpWireResponse)`
+-- into a `Net.Http.Server` Tier-2 compat callback compatible with
+-- `http-server-worker-tick-with-compat`, preserving all custom response
+-- headers, cached `Date:`, and `Alt-Svc:`.
+adapt-handler: (WireRequest -> WireResponse)
+  -> (Server -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [MVar] U32)
+adapt-handler hdl =
+  (\srv rv-addr rx-base tx-base tx-pos tx-cap ka-u8 -> do
+    rv <- load-request-view-dma rv-addr
+    let ka = ne-u8 ka-u8 0
+    port <- http-server/port srv
+    serve-h1-dma hdl rv rx-base 0 0 (clock srv) ka port 86400 tx-base tx-pos tx-cap)
+
+-- | Adapt an effectful `Effect.Http.Server.HttpHandler` into a
+-- `Net.Http.Server` Tier-2 callback under `{IO, MVar}`.
+adapt-http-handler: Handler
+  -> (Server -> I64 -> I64 -> I64 -> U32 -> U32 -> U8 -> [IO, MVar] U32)
+adapt-http-handler hdl =
+  (\srv rv-addr rx-base tx-base tx-pos tx-cap ka-u8 -> do
+    rv <- load-request-view-dma rv-addr
+    req <- request-from-dma rv rx-base 0 0
+    resp <- run-handler hdl req
+    let ka = ne-u8 ka-u8 0
+    port <- http-server/port srv
+    write-response-dma resp (clock srv) ka port 86400 tx-base tx-pos tx-cap)
+
+-- | Direct HTTP/1.1 zero-copy DMA bridge: materializes `RequestView` into
+-- `HttpWireRequest`, invokes `hdl`, and writes the complete HTTP/1.1
+-- response (including cached `Date:` and optional `Alt-Svc:`) into `tx-base`.
+serve-h1-dma: (WireRequest -> WireResponse)
+  -> RequestView -> I64 -> I64 -> U32
+  -> CoarseClockCache -> Bool -> U16 -> U32
+  -> I64 -> U32 -> U32
+  -> [MVar] U32
+serve-h1-dma hdl rv rx-base body-addr body-len clk keep-alive alt-port alt-max-age tx-base pos cap = do
+  req <- request-from-dma rv rx-base body-addr body-len
+  let resp = hdl req
+  write-response-dma resp clk keep-alive alt-port alt-max-age tx-base pos cap

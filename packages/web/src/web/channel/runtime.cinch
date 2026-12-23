@@ -1,0 +1,470 @@
+import algebra/semigroup
+import data/json
+import data/machine
+import data/ordering
+import engine/mem/slab
+import engine/types
+import text/json (parse-json)
+import text/parse (Failed, Parsed, render-bundle)
+import web/channel/kernel as CK
+import web/channel/pub-sub
+import net/http/web-socket/hub as hub
+import text/json as json
+import data/nat as nat
+import engine/mem/slab as slab
+import data/bytes as w-bytes
+import data/string as w-string
+
+export actor-slot-bytes
+export ChannelShard, ChannelActorSnapshot (..), PhoenixFrame (..)
+export channel-shard-new, channel-shard-destroy
+export channel-shard-open, channel-shard-close
+export channel-shard-state, channel-shard-live-count, channel-shard-snapshot
+export channel-shard-enqueue-check, channel-shard-dispatch-frame
+export channel-shard-broadcast-dma
+export phoenix-encode-frame, phoenix-decode-frame
+export phoenix-reply-ok, phoenix-reply-error, phoenix-push-frame
+
+-- ===========================================================================
+-- 128-Byte Stackless POD Actor Slab Layout
+-- ===========================================================================
+--
+-- Each live channel actor occupies one 128-byte slot in `RawSlab`:
+--   +0   : U32 packed status (`byte0 = phase`, `byte1 = authed`, `byte2 = bp`, `byte3 = flags`)
+--   +4   : U32 `sub-count`
+--   +8   : U32 `queue-len`
+--   +12  : U32 `high-wm`
+--   +16  : U64 `ws-hub GenHandle` (`gen-handle-raw`)
+--   +24  : U32 `max-cap`
+--   +28  : U32 `topic-id`
+--   +32  : U64 `dot-clock`
+--   +40  : U64 `bytes-sent`
+--   +48  : U64 `frames-sent`
+--   +56  : U64 `sub-handle` (`GenHandle.gen-handle-raw`)
+--   +64..+127 : 64B reserved / zero-initialized slot extension
+
+#[inline(always)]
+#[no-alloc]
+actor-slot-bytes: U32
+actor-slot-bytes = 128
+
+#[inline(always)]
+#[no-alloc]
+off-status: U32
+off-status = 0
+
+#[inline(always)]
+#[no-alloc]
+off-sub-count: U32
+off-sub-count = 4
+
+#[inline(always)]
+#[no-alloc]
+off-queue-len: U32
+off-queue-len = 8
+
+#[inline(always)]
+#[no-alloc]
+off-high-wm: U32
+off-high-wm = 12
+
+#[inline(always)]
+#[no-alloc]
+off-ws-handle: U32
+off-ws-handle = 16
+
+#[inline(always)]
+#[no-alloc]
+off-max-cap: U32
+off-max-cap = 24
+
+#[inline(always)]
+#[no-alloc]
+off-topic-id: U32
+off-topic-id = 28
+
+#[inline(always)]
+#[no-alloc]
+off-dot-clock: U32
+off-dot-clock = 32
+
+#[inline(always)]
+#[no-alloc]
+off-bytes-sent: U32
+off-bytes-sent = 40
+
+#[inline(always)]
+#[no-alloc]
+off-frames-sent: U32
+off-frames-sent = 48
+
+#[inline(always)]
+#[no-alloc]
+off-sub-handle: U32
+off-sub-handle = 56
+
+#[inline(always)]
+#[no-alloc]
+b-false: Bool
+b-false = eq-u32 0 1
+
+#[inline(always)]
+#[no-alloc]
+both: Bool -> Bool -> Bool
+both a b = if a then b else b-false
+
+#[inline(always)]
+#[no-alloc]
+pack-actor-status: U8 -> U8 -> U8 -> U8 -> U32
+pack-actor-status phase authed bp flags =
+  let b0 = u8-to-u32 phase in
+  let b1 = wrapping-shl-u32 (u8-to-u32 authed) 8 in
+  let b2 = wrapping-shl-u32 (u8-to-u32 bp) 16 in
+  let b3 = wrapping-shl-u32 (u8-to-u32 flags) 24 in
+  bit-or-u32 (bit-or-u32 b0 b1) (bit-or-u32 b2 b3)
+
+#[inline(always)]
+#[no-alloc]
+unpack-status-byte: U32 -> U32 -> U8
+unpack-status-byte w shift =
+  wrapping-u32-to-u8 (bit-and-u32 (wrapping-shr-u32 w shift) 255)
+
+-- ===========================================================================
+-- Shard, Snapshot & Phoenix v2 Wire Types
+-- ===========================================================================
+
+data ChannelShard = {
+  cs-slab: RawSlab,
+  cs-pubsub: PubSubHub,
+  cs-high-wm: U32,
+  cs-max-cap: U32,
+
+}
+#[repr(C, value)]
+data ChannelActorSnapshot = {
+  cas-phase: U8,
+  cas-authed: U8,
+  cas-bp-state: U8,
+  cas-flags: U8,
+  cas-sub-count: U32,
+  cas-queue-len: U32,
+  cas-high-wm: U32,
+  cas-max-cap: U32,
+  cas-topic-id: U32,
+  cas-ws-handle: U64,
+  cas-dot-clock: U64,
+  cas-bytes-sent: U64,
+  cas-frames-sent: U64,
+
+}
+data PhoenixFrame = {
+  pf-join-ref: Option String,
+  pf-ref: Option String,
+  pf-topic: String,
+  pf-event: String,
+  pf-payload: Json,
+
+}
+-- ===========================================================================
+-- Phoenix v2 5-Tuple JSON Wire Codec: [join_ref, ref, topic, event, payload]
+-- ===========================================================================
+
+str-eq: String -> String -> Bool
+str-eq a b = eq-i64 (w-string/compare a b) 0
+
+opt-str-to-json: Option String -> Json
+opt-str-to-json m = case m of
+  None -> JNull
+  Some s -> JStr s
+
+decode-opt-str: String -> Json -> Result String (Option String)
+decode-opt-str field j = case j of
+  JNull -> Ok None
+  JStr s -> Ok (Some s)
+  _ -> Err (field <> " must be string or null")
+
+decode-req-str: String -> Json -> Result String String
+decode-req-str field j = case j of
+  JStr s -> Ok s
+  _ -> Err (field <> " must be string")
+
+phoenix-encode-frame: PhoenixFrame -> Bytes
+phoenix-encode-frame f =
+  json/ordered-bytes
+    (JArr (opt-str-to-json f.pf-join-ref)
+      (JArr (opt-str-to-json f.pf-ref)
+        (JArr (JStr f.pf-topic)
+          (JArr (JStr f.pf-event)
+            (JArr f.pf-payload JArrEnd)))))
+
+phoenix-decode-frame: Bytes -> Result String PhoenixFrame
+phoenix-decode-frame raw =
+  case parse-json "phoenix" raw of
+    Failed bundle -> Err (render-bundle bundle)
+    Parsed val _ -> case val of
+      JArr j0 (JArr j1 (JArr j2 (JArr j3 (JArr j4 JArrEnd)))) -> (
+        case decode-opt-str "join_ref" j0 of
+          Err e -> Err e
+          Ok jref -> case decode-opt-str "ref" j1 of
+            Err e -> Err e
+            Ok ref -> case decode-req-str "topic" j2 of
+              Err e -> Err e
+              Ok topic -> case decode-req-str "event" j3 of
+                Err e -> Err e
+                Ok evt -> Ok (PhoenixFrame jref ref topic evt j4)
+      )
+      JArr _ _ -> Err "phoenix frame must be a 5-element JSON array"
+      JArrEnd -> Err "phoenix frame must be a 5-element JSON array"
+      _ -> Err "phoenix frame must be a JSON array"
+
+phoenix-reply-ok: Option String -> Option String -> String -> Json -> PhoenixFrame
+phoenix-reply-ok jref ref topic resp =
+  PhoenixFrame jref ref topic "phx_reply"
+    (JObj "status" (JStr "ok") (JObj "response" resp JObjEnd))
+
+phoenix-reply-error: Option String -> Option String -> String -> Json -> PhoenixFrame
+phoenix-reply-error jref ref topic reason =
+  PhoenixFrame jref ref topic "phx_reply"
+    (JObj "status" (JStr "error") (JObj "response" reason JObjEnd))
+
+phoenix-push-frame: Option String -> String -> String -> Json -> PhoenixFrame
+phoenix-push-frame jref topic evt payload =
+  PhoenixFrame jref None topic evt payload
+
+-- ===========================================================================
+-- Channel Shard Lifecycle & 128B POD Slab Actor Operations
+-- ===========================================================================
+
+channel-shard-new: PubSubHub -> U32 -> U32 -> U32 -> [IO, MVar] Option ChannelShard
+channel-shard-new pubsub max-actors high-wm max-cap =
+  if eq-u32 max-actors 0 then None
+  else do
+    slab <- slab/raw-new max-actors actor-slot-bytes
+    if raw-slab-is-valid slab then
+      Some (ChannelShard slab pubsub high-wm max-cap)
+      else None
+
+channel-shard-destroy: ChannelShard -> [IO, MVar] Unit
+channel-shard-destroy shard = do
+  _ <- raw-slab-destroy shard.cs-slab
+  ()
+
+clear-reserved-slot: RawSlab -> GenHandle -> U32 -> Nat -> [MVar] Unit
+clear-reserved-slot slab h off remaining =
+  if remaining == 0 then ()
+  else do
+    _ <- raw-slab-write-u64 slab h off 0
+    clear-reserved-slot slab h (wrapping-add-u32 off 8) (remaining - 1)
+
+channel-shard-open: ChannelShard -> I32 -> U8 -> U64 -> [MVar] GenHandle
+channel-shard-open shard raw-fd authed ctx-tag = do
+  h <- slab/raw-alloc shard.cs-slab
+  if gen-handle-is-null h then h
+    else do
+    packed <- CK/chan-kernel-step CK/chan-state-connecting authed CK/chan-evt-handshake
+    init-phase <- CK/chan-next-state packed
+    ws-h <- pubsub-connect shard.cs-pubsub raw-fd ctx-tag
+    _0 <- raw-slab-write-u32 shard.cs-slab h off-status (pack-actor-status init-phase authed CK/bp-ok 0)
+    _1 <- raw-slab-write-u32 shard.cs-slab h off-sub-count 0
+    _2 <- raw-slab-write-u32 shard.cs-slab h off-queue-len 0
+    _3 <- raw-slab-write-u32 shard.cs-slab h off-high-wm shard.cs-high-wm
+    _4 <- raw-slab-write-u64 shard.cs-slab h off-ws-handle ws-h.gen-handle-raw
+    _5 <- raw-slab-write-u32 shard.cs-slab h off-max-cap shard.cs-max-cap
+    _6 <- raw-slab-write-u32 shard.cs-slab h off-topic-id 0
+    _7 <- raw-slab-write-u64 shard.cs-slab h off-dot-clock 0
+    _8 <- raw-slab-write-u64 shard.cs-slab h off-bytes-sent 0
+    _9 <- raw-slab-write-u64 shard.cs-slab h off-frames-sent 0
+    _a <- raw-slab-write-u64 shard.cs-slab h off-sub-handle 0
+    _b <- clear-reserved-slot shard.cs-slab h 64 8
+    h
+
+channel-shard-close: ChannelShard -> GenHandle -> [MVar] Bool
+channel-shard-close shard h =
+  if not (slab/raw-is-live shard.cs-slab h) then False
+  else do
+    sub-raw <- raw-slab-read-u64 shard.cs-slab h off-sub-handle
+    _u <-
+          if ne-u64 sub-raw 0 then pubsub-unsubscribe shard.cs-pubsub (GenHandle sub-raw)
+          else False
+    ws-raw <- raw-slab-read-u64 shard.cs-slab h off-ws-handle
+    _d <-
+          if ne-u64 ws-raw 0 then pubsub-disconnect shard.cs-pubsub (GenHandle ws-raw)
+          else False
+    st-w <- raw-slab-read-u32 shard.cs-slab h off-status
+    authed <- unpack-status-byte st-w 8
+    bp <- unpack-status-byte st-w 16
+    _s <- raw-slab-write-u32 shard.cs-slab h off-status (pack-actor-status CK/chan-state-closed authed bp 0)
+    _c <- raw-slab-write-u64 shard.cs-slab h off-sub-handle 0
+    _w <- raw-slab-write-u64 shard.cs-slab h off-ws-handle 0
+    slab/raw-free shard.cs-slab h
+
+channel-shard-state: ChannelShard -> GenHandle -> [MVar] U8
+channel-shard-state shard h =
+  if not (slab/raw-is-live shard.cs-slab h) then CK/chan-state-closed
+  else do
+    st-w <- raw-slab-read-u32 shard.cs-slab h off-status
+    unpack-status-byte st-w 0
+
+channel-shard-live-count: ChannelShard -> [MVar] U32
+channel-shard-live-count shard = slab/raw-live-count shard.cs-slab
+
+channel-shard-snapshot: ChannelShard -> GenHandle -> [MVar] Option ChannelActorSnapshot
+channel-shard-snapshot shard h =
+  if not (slab/raw-is-live shard.cs-slab h) then None
+  else do
+    st-w <- raw-slab-read-u32 shard.cs-slab h off-status
+    sub-c <- raw-slab-read-u32 shard.cs-slab h off-sub-count
+    qlen <- raw-slab-read-u32 shard.cs-slab h off-queue-len
+    hwm <- raw-slab-read-u32 shard.cs-slab h off-high-wm
+    cap <- raw-slab-read-u32 shard.cs-slab h off-max-cap
+    tid <- raw-slab-read-u32 shard.cs-slab h off-topic-id
+    wsh <- raw-slab-read-u64 shard.cs-slab h off-ws-handle
+    dclk <- raw-slab-read-u64 shard.cs-slab h off-dot-clock
+    bsent <- raw-slab-read-u64 shard.cs-slab h off-bytes-sent
+    fsent <- raw-slab-read-u64 shard.cs-slab h off-frames-sent
+    Some
+      (ChannelActorSnapshot
+        (unpack-status-byte st-w 0)
+        (unpack-status-byte st-w 8)
+        (unpack-status-byte st-w 16)
+        (unpack-status-byte st-w 24)
+        sub-c
+        qlen
+        hwm
+        cap
+        tid
+        wsh
+        dclk
+        bsent
+        fsent)
+
+channel-shard-enqueue-check: ChannelShard -> GenHandle -> U32 -> [MVar] U8
+channel-shard-enqueue-check shard h incoming =
+  if not (slab/raw-is-live shard.cs-slab h) then CK/bp-disconnect
+  else do
+    st-w <- raw-slab-read-u32 shard.cs-slab h off-status
+    phase <- unpack-status-byte st-w 0
+    authed <- unpack-status-byte st-w 8
+    flags <- unpack-status-byte st-w 24
+    qlen <- raw-slab-read-u32 shard.cs-slab h off-queue-len
+    hwm <- raw-slab-read-u32 shard.cs-slab h off-high-wm
+    cap <- raw-slab-read-u32 shard.cs-slab h off-max-cap
+    decision <- CK/chan-backpressure-decision qlen incoming hwm cap
+    if eq-u8 decision CK/bp-disconnect then do
+        _w <- raw-slab-write-u32 shard.cs-slab h off-status (pack-actor-status phase authed decision flags)
+        _c <- channel-shard-close shard h
+        CK/bp-disconnect
+      else if eq-u8 decision CK/bp-shed then do
+        _w <- raw-slab-write-u32 shard.cs-slab h off-status (pack-actor-status phase authed decision flags)
+        CK/bp-shed
+      else do
+        _q <- raw-slab-write-u32 shard.cs-slab h off-queue-len (wrapping-add-u32 qlen incoming)
+        _w <- raw-slab-write-u32 shard.cs-slab h off-status (pack-actor-status phase authed decision flags)
+        CK/bp-ok
+
+max-channel-payload: U32
+max-channel-payload = 1048576
+
+classify-phoenix-event: String -> U8
+classify-phoenix-event evt =
+  if str-eq evt "phx_handshake" then CK/chan-evt-handshake
+  else if str-eq evt "phx_join" then CK/chan-evt-join
+  else if str-eq evt "phx_leave" then CK/chan-evt-leave
+  else if str-eq evt "heartbeat" then CK/chan-evt-heartbeat
+  else if str-eq evt "phx_close" then CK/chan-evt-close
+  else CK/chan-evt-push
+
+channel-shard-dispatch-frame: ChannelShard -> GenHandle -> PhoenixFrame -> [MVar] PhoenixFrame
+channel-shard-dispatch-frame shard h frame =
+  if not (slab/raw-is-live shard.cs-slab h) then
+    phoenix-reply-error frame.pf-join-ref frame.pf-ref frame.pf-topic (JObj "reason" (JStr "closed") JObjEnd)
+  else do
+    st-w <- raw-slab-read-u32 shard.cs-slab h off-status
+    phase <- unpack-status-byte st-w 0
+    authed <- unpack-status-byte st-w 8
+    bp <- unpack-status-byte st-w 16
+    flags <- unpack-status-byte st-w 24
+    payload-bs <- json/ordered-bytes frame.pf-payload
+    plen-i64 <- w-bytes/len-i64 payload-bs
+    plen32 <-
+          if le-i64 plen-i64 0 then 0
+          else if gt-i64 plen-i64 4294967295 then 4294967295
+          else wrapping-i64-to-u32 plen-i64
+    has-topic <- if w-string/byte-length frame.pf-topic == 0 then 0 else 1
+    fvalid <- CK/chan-frame-valid has-topic plen32 max-channel-payload
+    evt <- if eq-u8 fvalid 0 then CK/chan-evt-bad-frame else classify-phoenix-event frame.pf-event
+    packed <- CK/chan-kernel-step phase authed evt
+    next-phase <- CK/chan-next-state packed
+    ok <- CK/chan-ok packed
+    if eq-u8 ok 0 then do
+        _w <- raw-slab-write-u32 shard.cs-slab h off-status (pack-actor-status next-phase authed bp flags)
+        reason <-
+              if eq-u8 evt CK/chan-evt-join && eq-u8 authed 0 then "unauthorized"
+              else "invalid_state"
+        phoenix-reply-error frame.pf-join-ref frame.pf-ref frame.pf-topic (JObj "reason" (JStr reason) JObjEnd)
+      else if eq-u8 evt CK/chan-evt-join then do
+        tid <- pubsub-topic-id shard.cs-pubsub frame.pf-topic
+        ws-raw <- raw-slab-read-u64 shard.cs-slab h off-ws-handle
+        sub-h <- pubsub-subscribe shard.cs-pubsub (GenHandle ws-raw) tid
+        old-sc <- raw-slab-read-u32 shard.cs-slab h off-sub-count
+        dclk <- raw-slab-read-u64 shard.cs-slab h off-dot-clock
+        _0 <- raw-slab-write-u32 shard.cs-slab h off-status (pack-actor-status next-phase authed bp 1)
+        _1 <- raw-slab-write-u32 shard.cs-slab h off-sub-count (wrapping-add-u32 old-sc 1)
+        _2 <- raw-slab-write-u32 shard.cs-slab h off-topic-id tid
+        _3 <- raw-slab-write-u64 shard.cs-slab h off-sub-handle sub-h.gen-handle-raw
+        _4 <- raw-slab-write-u64 shard.cs-slab h off-dot-clock (CK/chan-presence-dot-advance dclk 0)
+        phoenix-reply-ok frame.pf-join-ref frame.pf-ref frame.pf-topic
+          (JObj "topic_id" (JNum (nat/to-int (u32-to-nat tid))) JObjEnd)
+      else if eq-u8 evt CK/chan-evt-leave then do
+        sub-raw <- raw-slab-read-u64 shard.cs-slab h off-sub-handle
+        _u <-
+              if ne-u64 sub-raw 0 then pubsub-unsubscribe shard.cs-pubsub (GenHandle sub-raw)
+              else False
+        _0 <- raw-slab-write-u32 shard.cs-slab h off-status (pack-actor-status next-phase authed bp 0)
+        _1 <- raw-slab-write-u32 shard.cs-slab h off-sub-count 0
+        _2 <- raw-slab-write-u32 shard.cs-slab h off-topic-id 0
+        _3 <- raw-slab-write-u64 shard.cs-slab h off-sub-handle 0
+        phoenix-reply-ok frame.pf-join-ref frame.pf-ref frame.pf-topic JObjEnd
+      else if eq-u8 evt CK/chan-evt-push then do
+        tid <- raw-slab-read-u32 shard.cs-slab h off-topic-id
+        ws-raw <- raw-slab-read-u64 shard.cs-slab h off-ws-handle
+        wire <- phoenix-encode-frame frame
+        wlen-i64 <- w-bytes/len-i64 wire
+        wlen64 <- if le-i64 wlen-i64 0 then 0 else wrapping-i64-to-u64 wlen-i64
+        _pub <- pubsub-broadcast-bytes shard.cs-pubsub tid wire ws-raw
+        dclk <- raw-slab-read-u64 shard.cs-slab h off-dot-clock
+        bsent <- raw-slab-read-u64 shard.cs-slab h off-bytes-sent
+        fsent <- raw-slab-read-u64 shard.cs-slab h off-frames-sent
+        _0 <- raw-slab-write-u32 shard.cs-slab h off-status (pack-actor-status next-phase authed bp flags)
+        _1 <- raw-slab-write-u64 shard.cs-slab h off-dot-clock (CK/chan-presence-dot-advance dclk 0)
+        _2 <- raw-slab-write-u64 shard.cs-slab h off-bytes-sent (wrapping-add-u64 bsent wlen64)
+        _3 <- raw-slab-write-u64 shard.cs-slab h off-frames-sent (wrapping-add-u64 fsent 1)
+        phoenix-reply-ok frame.pf-join-ref frame.pf-ref frame.pf-topic JObjEnd
+      else if eq-u8 evt CK/chan-evt-bad-frame then do
+        _0 <- raw-slab-write-u32 shard.cs-slab h off-status (pack-actor-status next-phase authed bp 0)
+        _c <- if eq-u8 next-phase CK/chan-state-closed then channel-shard-close shard h else False
+        phoenix-reply-error frame.pf-join-ref frame.pf-ref frame.pf-topic (JObj "reason" (JStr "bad_frame") JObjEnd)
+      else if eq-u8 evt CK/chan-evt-close then do
+        _0 <- raw-slab-write-u32 shard.cs-slab h off-status (pack-actor-status next-phase authed bp flags)
+        _c <- if eq-u8 next-phase CK/chan-state-closed then channel-shard-close shard h else False
+        phoenix-reply-ok frame.pf-join-ref frame.pf-ref frame.pf-topic JObjEnd
+      else do
+        _0 <- raw-slab-write-u32 shard.cs-slab h off-status (pack-actor-status next-phase authed bp flags)
+        phoenix-reply-ok frame.pf-join-ref frame.pf-ref frame.pf-topic JObjEnd
+
+#[no-alloc]
+channel-shard-broadcast-dma: ChannelShard -> GenHandle -> U32 -> U8 -> U64 -> U32 -> [MVar] hub/PublishStats
+channel-shard-broadcast-dma shard h topic-id opcode payload-addr payload-len = do
+  live <- slab/raw-is-live shard.cs-slab h
+  st-w <- raw-slab-read-u32 shard.cs-slab h off-status
+  phase <- unpack-status-byte st-w 0
+  if both live (eq-u8 phase CK/chan-state-joined) then do
+      ws-raw <- raw-slab-read-u64 shard.cs-slab h off-ws-handle
+      bsent <- raw-slab-read-u64 shard.cs-slab h off-bytes-sent
+      fsent <- raw-slab-read-u64 shard.cs-slab h off-frames-sent
+      _b <- raw-slab-write-u64 shard.cs-slab h off-bytes-sent (wrapping-add-u64 bsent (u32-to-u64 payload-len))
+      _f <- raw-slab-write-u64 shard.cs-slab h off-frames-sent (wrapping-add-u64 fsent 1)
+      pubsub-broadcast-dma shard.cs-pubsub topic-id opcode payload-addr payload-len ws-raw 0
+    else do
+      ps <- shard.cs-pubsub
+      pubsub-broadcast-dma ps (pubsub-max-topics ps) opcode 0 0 0 0

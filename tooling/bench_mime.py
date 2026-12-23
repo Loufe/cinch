@@ -98,14 +98,14 @@ def main() -> None:
             end = contents.index('\n  -- | Lower one byte', begin)
             contents = contents[:begin] + """  scan-end kind input at limit =
     if at < limit then
-      if class-byte kind (bytes-get input at) then scan-end kind input (at + 1) limit else at
+      if class-byte kind (bytes/get input at) then scan-end kind input (at + 1) limit else at
     else at
 """ + contents[end:]
             begin = contents.index('  lower-ascii-copy input start count out at =')
             end = contents.index('\n  -- | ', begin)
             contents = contents[:begin] + """  lower-ascii-copy input start count out at =
-    if at < count && start + at < bytes-len input && at < bytes-len out then
-      let stored = bytes-set out at (lower-ascii-byte (bytes-get input (start + at))) in
+    if at < count && start + at < bytes/len input && at < bytes/len out then
+      let stored = bytes/set out at (lower-ascii-byte (bytes/get input (start + at))) in
       lower-ascii-copy input start count out (at + 1)
     else ()
 """ + contents[end:]
