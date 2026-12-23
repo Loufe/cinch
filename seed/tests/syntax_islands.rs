@@ -49,3 +49,13 @@ fn isolated_seed_has_the_same_entity_table_as_the_standalone_expander() {
         include_bytes!("../../tools/cinch-malleable/src/html-entities.json").as_slice(),
     );
 }
+
+#[test]
+fn bundle_resolves_syntax_declared_in_a_later_section_without_disk_sources() {
+    let bundle = format!(
+        "-- source: Main.cinch\n{}\n-- source: src/widgets.cinch\n{}",
+        source("syntax_islands", "selective").replace("syntax tags", "syntax widgets"),
+        source("syntax_islands", "tags"),
+    );
+    cinch::driver::scan_file(&bundle, "bundle.cinch").unwrap();
+}

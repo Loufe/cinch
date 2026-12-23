@@ -45,24 +45,24 @@ fn fresh_web_project(prefix: &str, main_src: &str) -> (PathBuf, PathBuf) {
     let _ = std::fs::remove_dir_all(&dir);
 
     let files: &[(&str, &str)] = &[
-        ("app/web/types.cinch", WEB_TYPES_SRC),
-        ("app/web/codec.cinch", WEB_CODEC_SRC),
-        ("app/web/html.cinch", WEB_HTML_SRC),
-        ("app/web/live/template.cinch", WEB_LIVE_TEMPLATE_SRC),
-        ("app/web/directive.cinch", WEB_DIRECTIVE_SRC),
-        ("app/web/api.cinch", WEB_API_SRC),
-        ("app/web/resource/kernel.cinch", WEB_RESOURCE_KERNEL_SRC),
-        ("app/web/resource/machine.cinch", WEB_RESOURCE_MACHINE_SRC),
-        ("app/web/channel/kernel.cinch", WEB_CHANNEL_KERNEL_SRC),
-        ("app/web/channel/pub-sub.cinch", WEB_CHANNEL_PUBSUB_SRC),
-        ("app/web/channel/presence.cinch", WEB_CHANNEL_PRESENCE_SRC),
-        ("app/web/channel/runtime.cinch", WEB_CHANNEL_RUNTIME_SRC),
-        ("app/web/live/view.cinch", WEB_LIVE_VIEW_SRC),
-        ("app/web/server.cinch", WEB_SERVER_SRC),
-        ("app/web/scale.cinch", WEB_SCALE_SRC),
-        ("app/web/sim.cinch", WEB_SIM_SRC),
-        ("app/web.cinch", WEB_FACADE_SRC),
-        ("app/Main.cinch", main_src),
+        ("web/types.cinch", WEB_TYPES_SRC),
+        ("web/codec.cinch", WEB_CODEC_SRC),
+        ("web/html.cinch", WEB_HTML_SRC),
+        ("web/live/template.cinch", WEB_LIVE_TEMPLATE_SRC),
+        ("web/directive.cinch", WEB_DIRECTIVE_SRC),
+        ("web/api.cinch", WEB_API_SRC),
+        ("web/resource/kernel.cinch", WEB_RESOURCE_KERNEL_SRC),
+        ("web/resource/machine.cinch", WEB_RESOURCE_MACHINE_SRC),
+        ("web/channel/kernel.cinch", WEB_CHANNEL_KERNEL_SRC),
+        ("web/channel/pub-sub.cinch", WEB_CHANNEL_PUBSUB_SRC),
+        ("web/channel/presence.cinch", WEB_CHANNEL_PRESENCE_SRC),
+        ("web/channel/runtime.cinch", WEB_CHANNEL_RUNTIME_SRC),
+        ("web/live/view.cinch", WEB_LIVE_VIEW_SRC),
+        ("web/server.cinch", WEB_SERVER_SRC),
+        ("web/scale.cinch", WEB_SCALE_SRC),
+        ("web/sim.cinch", WEB_SIM_SRC),
+        ("web.cinch", WEB_FACADE_SRC),
+        ("Main.cinch", main_src),
     ];
 
     for (rel, content) in files {
@@ -75,7 +75,7 @@ fn fresh_web_project(prefix: &str, main_src: &str) -> (PathBuf, PathBuf) {
             .unwrap_or_else(|e| panic!("failed to write {}: {e}", path.display()));
     }
 
-    let entry = dir.join("app").join("Main.cinch");
+    let entry = dir.join("Main.cinch");
     (dir, entry)
 }
 
@@ -91,7 +91,7 @@ fn build_and_run_leaks_clean(prefix: &str, main_src: &str) {
         Mode::Build,
         StageMode::Refresh,
         &dir,
-        "app/Main.cinch",
+        "Main.cinch",
         Some(exe.clone()),
         &TargetProfile::native(),
     );

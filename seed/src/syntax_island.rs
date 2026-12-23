@@ -1716,9 +1716,9 @@ impl Expander {
                     } else {
                         Some(unescaped)
                     };
+                    current_module = label.as_deref().map(section_module);
                     self.source_labels.push((p, line, label));
                     active_aliases.clear();
-                    current_module = None;
                     module_no_macros = false;
                     pending_module_no_macros = false;
                     self.module_expansions = 0;
@@ -2649,6 +2649,25 @@ fn followed_by_conpath_and_where(t: &[char], mut p: usize) -> bool {
     word == "where"
 }
 
+fn section_module(label: &str) -> String {
+    let path = label.trim().trim_start_matches("./");
+    let path = path
+        .strip_prefix("vendor/")
+        .and_then(|s| s.split_once('/'))
+        .map_or(path, |(_, file)| file);
+    let path = [
+        "packages/stdlib/",
+        "seed/prelude/",
+        "prelude/",
+        "src/",
+        "compiler/",
+    ]
+    .into_iter()
+    .find_map(|prefix| path.strip_prefix(prefix))
+    .unwrap_or(path);
+    path.strip_suffix(".cinch").unwrap_or(path).to_owned()
+}
+
 fn unescape_source_label(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -3277,8 +3296,14 @@ fn extract_module_syntaxes_from_chars(
     while p < len {
         let at_col1 = p == 0 || t[p - 1] == '\n';
         if starts(t, p, "--") {
+            let start = p;
             while p < len && t[p] != '\n' {
                 p += 1;
+            }
+            if at_col1 && starts(t, start, "-- source: ") {
+                let raw: String = t[start + "-- source: ".len()..p].iter().collect();
+                current_module = Some(section_module(&unescape_source_label(&raw)));
+                prev_word = None;
             }
             continue;
         }

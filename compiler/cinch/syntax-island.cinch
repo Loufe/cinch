@@ -1,5 +1,6 @@
 -- Expand declared grammars before ordinary parsing, preserving source lines.
 import algebra/semigroup
+import cinch/source-label (source-section-module-name)
 import cinch/syntax-island/declaration (
   ImpErr, ImpNone, ImpOkModAs, ImpOkModList, ImpOkPath, MSEmpty, ModSyntaxTable,
   attr-has-no-macros, bind-module-import-list, collect-identifiers-bytes, find-line-start-back,
@@ -23,7 +24,8 @@ import data/bytes as w-bytes
 import data/hash-map (HashMap)
 import data/hash-map as hash-map
 import data/list (reverse)
-import data/nat (saturating-sub)
+import data/machine (wrapping-add-i64)
+import data/nat (from-i64, saturating-sub)
 import data/option (Option, Some, None)
 import data/result (Result, Ok, Err)
 import data/string as w-string
@@ -144,7 +146,7 @@ scan-file-bytes ss bs len pos copied ln cl at-line-head acc =
             else line-end in
       let raw-lbl = slice-to-str bs (pos + 11) clean-end in
       let lbl = unescape-source-label raw-lbl in
-      let next-ss = ScanState (ss.ss-source-file) (Some lbl) None SAEmpty (ss.ss-mod-syntaxes) False False (ss.ss-used-idents) (ss.ss-cache) (ss.ss-fresh-next) (ss.ss-expansions) in
+      let next-ss = ScanState (ss.ss-source-file) (Some lbl) (Some (source-section-module-name "" lbl)) SAEmpty (ss.ss-mod-syntaxes) False False (ss.ss-used-idents) (ss.ss-cache) (ss.ss-fresh-next) (ss.ss-expansions) in
       let (_, ln2, cl2) = advance-line-col bs pos line-end ln cl in
       scan-file-bytes next-ss bs len line-end copied ln2 cl2 False acc
     else case skip-host-token-bytes bs pos len of
@@ -298,10 +300,22 @@ import-syntax-needle = w-string/to-bytes "import syntax"
 syntax-decl-needle: Bytes
 syntax-decl-needle = w-string/to-bytes "syntax "
 
+-- Ordinary imports such as cinch/type/syntax occur throughout the
+-- compiler. Only a declaration or import at line head needs a full scan.
+#[diverges]
+has-line-directive: Bytes -> Bytes -> I64 -> Bool
+has-line-directive bs needle start =
+  let offset = w-bytes/find-substring-from bs start needle in
+  if offset < 0 then False
+  else
+    let pos = from-i64 offset in
+    let line = find-line-start-back bs pos in
+    if skip-horiz-ws-bytes bs line pos == pos then True
+    else has-line-directive bs needle (wrapping-add-i64 offset 1)
+
 has-import-syntax-bytes: Bytes -> Bool
 has-import-syntax-bytes bs =
-  not (lt-i64 (w-bytes/find-substring-from bs 0 import-syntax-needle) 0)
-    || not (lt-i64 (w-bytes/find-substring-from bs 0 syntax-decl-needle) 0)
+  has-line-directive bs import-syntax-needle 0 || has-line-directive bs syntax-decl-needle 0
 
 -- Public entry points
 expand-syntax-islands-detailed: SyntaxCache -> String -> Bytes -> [IO] Result SyntaxExpandError (Bytes, SyntaxCache)
@@ -325,12 +339,9 @@ expand-syntax-islands-with-cache cache source-file input =
 
 expand-syntax-islands: String -> Bytes -> [IO] Result String Bytes
 expand-syntax-islands source-file input =
-  if not (has-import-syntax-bytes input) then
-    Ok input
-  else
-    case expand-syntax-islands-detailed empty-syntax-cache source-file input of
-      Ok (out, _) -> Ok out
-      Err err -> Err (format-syntax-error err)
+  case expand-syntax-islands-detailed empty-syntax-cache source-file input of
+    Ok (out, _) -> Ok out
+    Err err -> Err (format-syntax-error err)
 
 -- Pure helper expanding registered syntax islands with an explicit alias map
 -- (no filesystem access).
