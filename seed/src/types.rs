@@ -2451,8 +2451,9 @@ fn ne_atom(a: &PTerm) -> Option<(ITerm, i128)> {
 //   but its arithmetic is opaque: the prelude gives machine types no
 //   `Add`/`Sub`/`Mul` (primitive types specification section 4), so a
 //   `+` there is a user instance of an overflow family the solver cannot
-//   see (`i + 1` over `I64` may wrap to the minimum). `i + 1` is then
-//   one more value of the type, bounded by the range like any other.
+//   see (`i + 1` over `I64` may wrap to the minimum). Index arithmetic
+//   in a proposition can exceed the carrier. Only an independently
+//   bounded step supports the additional goal reading below.
 // - A term with no known integer sort (a float, an unknown function's
 //   result) gives no constraint: an atom over it is skipped as a
 //   hypothesis and refused as a goal.
@@ -2889,17 +2890,62 @@ fn read_atom(a: &PTerm, sorts: &Sorts) -> DiffReading {
     }
 }
 
-/// The negation of goal disjunct `g`.
-fn read_negated(g: &PTerm, sorts: &Sorts) -> DiffReading {
-    match diff_lit(g) {
-        Some((op, l, r)) => read_cmp(neg_cmp(op), &l, &r, sorts),
-        None => DiffReading::Les(Vec::new()),
+/// A necessary condition for a literal-step bound to fail. For k >= 0,
+/// x <= b - k implies lo <= x <= x + k <= b <= hi. Thus if x + k <= b
+/// fails, x > b - k. Dually, failure of b <= x - k implies x < b + k.
+/// This implication holds for exact and wrapping steps alike. Never use
+/// its converse to extract an operand bound from a runtime guard.
+fn failed_step_bound(op: IdxCmp, l: &ITerm, r: &ITerm, sorts: &Sorts) -> Option<DiffLe> {
+    let (left, right) = match op {
+        IdxCmp::Le => (l, r),
+        IdxCmp::Ge => (r, l),
+        _ => return None,
+    };
+    let (expr, bound, upper) = match (left, right) {
+        (expr, ITerm::Num(b)) => (expr, b, true),
+        (ITerm::Num(b), expr) => (expr, b, false),
+        _ => return None,
+    };
+    let ITerm::Bin(operation, x, literal) = expr else { return None };
+    let ITerm::Num(k) = &**literal else { return None };
+    if !matches!(&**x, ITerm::Var(_) | ITerm::LocalValue(_)) { return None; }
+    let IntSort::Bounded(lo, hi) = sorts.term(x)? else { return None };
+    let b = bound.parse::<i128>().ok()?;
+    let k = k.parse::<i128>().ok()?;
+    let step = match operation {
+        IdxOp::Add => k,
+        IdxOp::Sub => k.checked_neg()?,
+        IdxOp::Mul => return None,
+    };
+    if !(lo..=hi).contains(&b) || (upper && step < 0) || (!upper && step > 0) {
+        return None;
     }
+    let limit = b.checked_sub(step)?;
+    if !(lo..=hi).contains(&limit) { return None; }
+    let x = Some((**x).clone());
+    Some(if upper {
+        DiffLe { x: None, y: x, c: limit.checked_neg()?.checked_sub(1)? }
+    } else {
+        DiffLe { x, y: None, c: limit.checked_sub(1)? }
+    })
+}
+
+/// Read the negation of a goal disjunct. Search and certificate replay
+/// both reconstruct the extra edge here, never as a sort axiom.
+fn read_negated(g: &PTerm, sorts: &Sorts) -> DiffReading {
+    let Some((op, l, r)) = diff_lit(g) else { return DiffReading::Les(Vec::new()) };
+    let mut reading = read_cmp(neg_cmp(op), &l, &r, sorts);
+    if let DiffReading::Les(edges) = &mut reading {
+        edges.extend(failed_step_bound(op, &l, &r, sorts));
+    }
+    reading
 }
 
 /// A term's sort axioms: a `Nat` value is non-negative (unless it is a
 /// difference, whose exact value may be negative), a machine integer or
-/// `Char` lies in its range.
+/// `Char` lies in its range. Arithmetic over machine integers is exact in
+/// a fact (`i + 4` may exceed `I64`), so it has no range axiom; the
+/// operands keep theirs.
 fn sort_domain(t: &ITerm, sorts: &Sorts) -> Vec<DiffLe> {
     #[crate::grows_stack]
     fn has_sub(t: &ITerm) -> bool {
@@ -2911,7 +2957,7 @@ fn sort_domain(t: &ITerm, sorts: &Sorts) -> Vec<DiffLe> {
     }
     match sorts.term(t) {
         Some(IntSort::Nat | IntSort::WideUnsigned) if !has_sub(t) => vec![DiffLe { x: None, y: Some(t.clone()), c: 0 }],
-        Some(IntSort::Bounded(lo, hi)) => vec![
+        Some(IntSort::Bounded(lo, hi)) if !matches!(t, ITerm::Bin(..)) => vec![
             DiffLe { x: Some(t.clone()), y: None, c: hi },
             DiffLe { x: None, y: Some(t.clone()), c: -lo },
         ],

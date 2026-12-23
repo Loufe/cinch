@@ -375,7 +375,9 @@ fn sort_domain_rows(t: &ITerm, sorts: &Sorts) -> Vec<OmegaRow> {
         Some(IntSort::Nat | IntSort::WideUnsigned) if !has_sub(t) => {
             vec![OmegaRow { terms: vec![(t.clone(), -1)], c: 0 }]
         }
-        Some(IntSort::Bounded(lo, hi)) => {
+        // Arithmetic over machine integers is exact in a fact, so only a
+        // term that is not arithmetic lies in its carrier's range.
+        Some(IntSort::Bounded(lo, hi)) if !matches!(t, ITerm::Bin(..)) => {
             let mut out = vec![OmegaRow { terms: vec![(t.clone(), 1)], c: hi }];
             if let Some(neg_lo) = lo.checked_neg() {
                 out.push(OmegaRow { terms: vec![(t.clone(), -1)], c: neg_lo });
