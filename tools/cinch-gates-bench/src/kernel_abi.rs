@@ -255,6 +255,13 @@ pub fn normalize_name(name: &str) -> String {
             return rest.to_string();
         }
     }
+    // `prim/sys/io/linux` names its ring structs without the `io` its module
+    // path already says; the kernel's names keep it.
+    for ring in ["uring_", "sqring_", "cqring_"] {
+        if snake.starts_with(ring) {
+            return format!("io_{snake}");
+        }
+    }
     snake
 }
 

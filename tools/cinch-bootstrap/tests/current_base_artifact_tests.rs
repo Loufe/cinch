@@ -5,6 +5,8 @@ use cinch_bootstrap::{bootstrap::{self, BootstrapContext, ProviderInfo}, bootstr
 fn doc(text: &str) -> Json { json::parse(text).unwrap() }
 fn set(value: &mut Json, key: &str, v: Json) { value.as_object_mut().unwrap().insert(key.into(), v); }
 fn text(s: impl Into<String>) -> Json { Json::Str(s.into()) }
+/// The artifact root the builder writes when the base has `data/string`.
+fn entry_source() -> Vec<u8> { [b"import data/string as BaseM0\n\n", ARTIFACT_ENTRY].concat() }
 struct Fixture { _temp: TempDir, ctx: BootstrapContext, directory: PathBuf, metadata: Json, receipt: Json }
 impl Fixture {
     fn new() -> Self {
@@ -17,19 +19,20 @@ impl Fixture {
         fs::create_dir_all(&directory).unwrap();
         fs::write(
             root.join("packages/stdlib/package.toml"),
-            "modules = [{ name = \"Data.String\", path = \"data/string.cinch\" }]\n",
+            "modules = [{ name = \"data/string\", path = \"data/string.cinch\" }]\n",
         )
         .unwrap();
-        let source = b"-- | Retain the exact construction source identity.\nmodule Data.String where\n";
+        let source = b"-- | Retain the exact construction source identity.\nmodule data/string\n";
         fs::write(root.join("packages/stdlib/data/string.cinch"), source).unwrap();
         let lock = json::obj([("schema", Json::Int(1)), ("runtime_abi", Json::Int(10)), ("revision", text("a".repeat(40))), ("source_sha256", text("b".repeat(64)))]);
         bootstrap::write_json(&root.join("compiler/pins/library-provider.lock.json"), &lock).unwrap();
         fs::create_dir_all(root.join("compiler/cinch")).unwrap();
         fs::write(root.join("compiler/cinch/runtime-abi.cinch"), bootstrap::runtime_abi_source(10).unwrap()).unwrap();
         bootstrap::write_json(&root.join("compiler/pins/library-object-roots.json"), &doc(r#"{"schema":1,"units":[]}"#)).unwrap();
+        let entry = entry_source();
         let template = doc(include_str!("fixtures/checked-interface.json"));
         let mut interfaces = Vec::new();
-        for (module, raw) in [("Data.String", source.as_slice()), ("CinchBaseObject", ARTIFACT_ENTRY)] {
+        for (module, raw) in [("data/string", source.as_slice()), ("CinchBaseObject", entry.as_slice())] {
             let mut interface = template.clone();
             set(&mut interface, "module", text(module));
             set(&mut interface, "runtime_abi", Json::Int(10));
@@ -43,10 +46,10 @@ impl Fixture {
         set(&mut metadata, "interfaces", Json::Array(interfaces));
         set(&mut metadata, "object_content_hash", text(content_hash(b"object")));
         set(&mut metadata, "ir_content_hash", text(content_hash(b"LLVM")));
-        let files: Vec<(&str, Vec<u8>)> = vec![("cinch", b"producer".to_vec()), ("library.o", b"object".to_vec()), ("library.ll", b"LLVM".to_vec()), ("libcinchruntime.a", b"matching runtime".to_vec()), ("base/data/string.cinch", source.to_vec()), ("base/package.toml", fs::read(root.join("packages/stdlib/package.toml")).unwrap()), ("roots.json", fs::read(root.join("compiler/pins/library-object-roots.json")).unwrap()), ("library/CinchBaseObject.cinch", ARTIFACT_ENTRY.to_vec())];
+        let files: Vec<(&str, Vec<u8>)> = vec![("cinch", b"producer".to_vec()), ("library.o", b"object".to_vec()), ("library.ll", b"LLVM".to_vec()), ("libcinchruntime.a", b"matching runtime".to_vec()), ("base/data/string.cinch", source.to_vec()), ("base/package.toml", fs::read(root.join("packages/stdlib/package.toml")).unwrap()), ("roots.json", fs::read(root.join("compiler/pins/library-object-roots.json")).unwrap()), ("library/CinchBaseObject.cinch", entry.clone())];
         for (name, raw) in files { let path = directory.join(name); fs::create_dir_all(path.parent().unwrap()).unwrap(); fs::write(path, raw).unwrap(); }
         sys::set_mode(&directory.join("cinch"), 0o755).unwrap();
-        let mut receipt = doc(r#"{"schema":1,"kind":"current-base-artifact","host":{"machine":"x86_64","system":"Linux"},"target":"x86_64-unknown-linux-gnu","runtime_abi":10,"producer":{"mode":"fresh-embedded"},"runtime":{"runtime_abi":10},"sources":{"Data.String":{"path":"base/data/string.cinch"}}}"#);
+        let mut receipt = doc(r#"{"schema":1,"kind":"current-base-artifact","host":{"machine":"x86_64","system":"Linux"},"target":"x86_64-unknown-linux-gnu","runtime_abi":10,"producer":{"mode":"fresh-embedded"},"runtime":{"runtime_abi":10},"sources":{"data/string":{"path":"base/data/string.cinch"}}}"#);
         set(receipt.as_object_mut().unwrap().get_mut("producer").unwrap(), "source_sha256", text("a".repeat(64)));
         set(receipt.as_object_mut().unwrap().get_mut("runtime").unwrap(), "source_sha256", text("b".repeat(64)));
         let mut ctx = BootstrapContext::from_env();
@@ -56,7 +59,7 @@ impl Fixture {
     }
     fn package(&self) -> Vec<(String, String, Json)> {
         let row = &self.metadata.get("interfaces").unwrap().as_array().unwrap()[0];
-        vec![("Data.String".into(), row.get_str("iface_hash").unwrap().into(), row.get("interface").unwrap().clone())]
+        vec![("data/string".into(), row.get_str("iface_hash").unwrap().into(), row.get("interface").unwrap().clone())]
     }
     fn seal(&mut self, repack: bool) {
         if repack { fs::write(self.directory.join("library.cpk"), pack(&self.package(), Some(&self.metadata)).unwrap()).unwrap(); }
@@ -66,7 +69,7 @@ impl Fixture {
         let mut artifacts = BTreeMap::new(); collect(&self.directory, &self.directory, &mut artifacts);
         set(self.receipt.as_object_mut().unwrap().get_mut("producer").unwrap(), "compiler_sha256", artifacts["cinch"].clone());
         set(self.receipt.as_object_mut().unwrap().get_mut("runtime").unwrap(), "sha256", artifacts["libcinchruntime.a"].clone());
-        let source = self.receipt.as_object_mut().unwrap().get_mut("sources").unwrap().as_object_mut().unwrap().get_mut("Data.String").unwrap();
+        let source = self.receipt.as_object_mut().unwrap().get_mut("sources").unwrap().as_object_mut().unwrap().get_mut("data/string").unwrap();
         set(source, "sha256", artifacts["base/data/string.cinch"].clone());
         set(&mut self.receipt, "artifacts", Json::Object(artifacts)); self.write_receipt();
     }
@@ -204,7 +207,7 @@ fn test_builder_uses_fresh_embedded_producer_without_source_shadow() {
         } else {
             assert_eq!(command[1], "emit-object");
             let entry = PathBuf::from(&command[2]);
-            assert_eq!(fs::read(&entry).unwrap(), ARTIFACT_ENTRY);
+            assert_eq!(fs::read(&entry).unwrap(), entry_source());
             assert!(!entry.parent().unwrap().join("data/string.cinch").exists());
             assert!(command.iter().any(|a| a == "--interface-package-only"));
             assert_eq!(command[command.iter().position(|a| a == "--interface-package-private").unwrap() + 1], "CinchBaseObject");

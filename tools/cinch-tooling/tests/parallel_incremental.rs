@@ -103,8 +103,9 @@ impl Stage {
         Process::spawn(self.command(arguments, directory)).wait(COMPILE_TIMEOUT)
     }
 
-    fn emit(&self, source: &Path, output: &Path, directory: &Path) {
-        let mut arguments = vec!["--emit-ir-only".into()];
+    /// A cold build with the strategy of the session it is compared with.
+    fn emit(&self, strategy: &str, source: &Path, output: &Path, directory: &Path) {
+        let mut arguments = vec![strategy.into(), "--emit-ir-only".into()];
         arguments.extend(self.provider());
         arguments.extend([display(source), display(output)]);
         let result = self.run(&arguments, directory);
@@ -353,7 +354,16 @@ fn parallel_worker_counts_produce_byte_identical_ir() {
         result.expect_code(0, &format!("worker count {workers}, strategy {strategy}"));
         digests.insert((workers, strategy), sha256::file_hash(&output).unwrap());
     }
-    assert_eq!(digests.values().collect::<BTreeSet<_>>().len(), 1, "parallel/profile settings changed IR: {digests:?}");
+    // Throughput lowering may borrow and specialize between the definitions of
+    // a module and latency lowering may not, so each strategy has its own IR.
+    // Neither the worker count nor the spelling of the strategy changes it.
+    for throughput in [true, false] {
+        let same: BTreeSet<_> = digests.iter()
+            .filter(|((_, strategy), _)| (*strategy == "--throughput") == throughput)
+            .map(|(_, digest)| digest)
+            .collect();
+        assert_eq!(same.len(), 1, "parallel/profile settings changed IR: {digests:?}");
+    }
     stage.unchanged();
 }
 
@@ -423,7 +433,7 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
     at_least(&done, "reused_units", 1);
     let incremental_ir = fs::read(&ir).unwrap();
     let fresh = root.join("fresh_body_edit.ll");
-    stage.emit(&source, &fresh, root);
+    stage.emit("--latency", &source, &fresh, root);
     let fresh_ir = fs::read(&fresh).unwrap();
     assert_eq!(incremental_ir, fresh_ir, "body-only incremental IR differs from cold emission");
 
@@ -456,7 +466,9 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
     let (plan, done) = stream.rebuild();
     string(&plan, "kind", "full");
     integer(&done, "status", 0);
-    assert_eq!(fs::read(&ir).unwrap(), fresh_ir);
+    let fresh_throughput = root.join("fresh_throughput.ll");
+    stage.emit("--throughput", &source, &fresh_throughput, root);
+    assert!(fs::read(&ir).unwrap() == fs::read(&fresh_throughput).unwrap(), "throughput session IR differs from cold emission");
     stream.send("quit\n");
     stream.wait(RUN_TIMEOUT).expect_code(0, "serve-stream shutdown");
 
@@ -472,7 +484,8 @@ fn serve_stream_and_serve_ir_match_cold_ir_and_native_results() {
     fs::write(&source, edited_body()).unwrap();
     server.send("\n");
     assert_eq!(server.line(), "0\n");
-    assert_eq!(fs::read(&serve_ir).unwrap(), fresh_ir);
+    // `--serve-ir` defaults to throughput; only `--serve-stream` picks latency.
+    assert!(fs::read(&serve_ir).unwrap() == fs::read(&fresh_throughput).unwrap(), "serve-ir output differs from cold emission");
     server.wait(RUN_TIMEOUT).expect_code(0, "serve-ir EOF shutdown");
 
     let clang = clang();
