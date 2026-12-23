@@ -71,7 +71,7 @@ Commands are grouped into everyday single-word verbs (`check`, `build`, `run`, `
 | `cinch iface dump <file.cpk> --json` | Inspect a packed `.cpk` module interface as JSON. | JSON on stdout |
 | `cinch jit ...` | Execute in memory via LLVM ORC LLJIT (when built with `--features jit`). | None on disk |
 
-Running `cinch` with no arguments or an unknown subcommand prints usage to stderr and exits `2` (`--help`/`-h` and `cinch help <topic>` print help and exit `0`). Older single-word aliases (`emit-ir`, `emit-object`, `core emit`, `model`, `proof-state`, `watch`, `cxx`) remain accepted for existing scripts.
+With no arguments or an unknown flag, the native compiler writes a usage hint to stderr and exits `1`. The Rust seed uses exit code `2` for argument errors. Use `--help`, `-h`, or `cinch help <topic>` to print help to stdout and exit `0`. Older single-word aliases (`emit-ir`, `emit-object`, `core emit`, `model`, `proof-state`, `watch`, `cxx`) remain accepted for existing scripts.
 
 The native output prefix is required. The source filename supplies the module name.
 
