@@ -149,6 +149,7 @@ fn run_fast_tests_on_slab(
     }
     let tests = discover_tests(slab.bytes.as_slice(), &tok, &ast, filter);
     let (hdr, core) = check_for_codegen(slab, &tok, &ast);
+    core.validate_byte_literals(slab, &tok)?;
     let ir = lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
 
     let mut results = Vec::with_capacity(tests.len());

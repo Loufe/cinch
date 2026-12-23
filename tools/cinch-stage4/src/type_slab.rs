@@ -49,7 +49,9 @@ pub const TID_WIDE: u32 = 8;
 // Integer literals can unify with either word type. Retain the
 // unsigned carrier on resolved words to select comparisons and division.
 pub const TID_UINT: u32 = 9;
-pub const PRIMITIVE_COUNT: u32 = TID_UINT + 1;
+pub const TID_BYTES: u32 = 10;
+pub const TID_U8: u32 = 11;
+pub const PRIMITIVE_COUNT: u32 = TID_U8 + 1;
 
 /// Compact 1-byte machine representation tag lowered from `TypeId` for CoreSlab / IrSlab / AArch64.
 pub const CT_UNIT: u8 = 0;
@@ -99,6 +101,8 @@ impl TypeSlab {
             (TY_ANY, TID_ANY),
             (TY_PRIM_WIDE, TID_WIDE),
             (TY_PRIM_INT, TID_UINT),
+            (TY_PRIM_PTR, TID_BYTES),
+            (TY_PRIM_INT, TID_U8),
         ] {
             let id = s.push(t, 0, 0, 0);
             debug_assert_eq!(id, id_expected);
@@ -133,6 +137,15 @@ impl TypeSlab {
     }
 }
 
+// Inferred list literals joined by control flow share a representation.
+// Union by size; finalize each producer once after checking the body.
+struct LiteralGroup {
+    parent: u32,
+    size: u32,
+    core: Option<u32>,
+    bytes_at: Option<u32>,
+}
+
 /// Thread-local union-find cell store (mirrors `compiler/cinch/type/syntax.cinch` SoA `CellStore`!).
 /// Cleared in O(1) (`Vec::clear`) between function bodies — ZERO heap churn!
 pub struct LocalCellStore {
@@ -142,6 +155,7 @@ pub struct LocalCellStore {
     pub local_tag: Vec<u8>,
     pub local_a: Vec<u32>,
     pub local_b: Vec<u32>,
+    literals: Vec<LiteralGroup>,
 }
 
 pub const LINK_RESOLVED_BIT: u32 = 1u32 << 31;
@@ -154,6 +168,7 @@ impl LocalCellStore {
             local_tag: Vec::with_capacity(256),
             local_a: Vec::with_capacity(256),
             local_b: Vec::with_capacity(256),
+            literals: Vec::new(),
         }
     }
 
@@ -163,6 +178,7 @@ impl LocalCellStore {
         self.local_tag.clear();
         self.local_a.clear();
         self.local_b.clear();
+        self.literals.clear();
     }
 
     #[inline(always)]
@@ -192,8 +208,51 @@ impl LocalCellStore {
     }
 
     #[inline(always)]
-    pub fn mk_list(&mut self, elem: u32) -> u32 {
-        LOCAL_TYPE_BIT | self.push_local(TY_LIST, elem, 0)
+    pub(crate) fn literal_list(&mut self, elem: u32, core: Option<u32>) -> u32 {
+        // Until a use fixes the representation, retain the defining literal.
+        // Global list types have a zero payload and are never reinterpreted.
+        let id = self.literals.len() as u32;
+        self.literals.push(LiteralGroup { parent: id, size: 1, core, bytes_at: None });
+        LOCAL_TYPE_BIT | self.push_local(TY_LIST, elem, id + 1)
+    }
+
+    fn literal_root(&self, origin: u32) -> usize {
+        let mut id = origin - 1;
+        while self.literals[id as usize].parent != id {
+            id = self.literals[id as usize].parent;
+        }
+        id as usize
+    }
+
+    pub(crate) fn join_literals(&mut self, left: u32, right: u32) {
+        let mut a = self.literal_root(left);
+        if right == 0 {
+            self.literals[a].core = None;
+            return;
+        }
+        let mut b = self.literal_root(right);
+        if a == b { return; }
+        let groups = &mut self.literals;
+        if groups[a].size < groups[b].size { std::mem::swap(&mut a, &mut b); }
+        groups[b].parent = a as u32;
+        groups[a].size += groups[b].size;
+        groups[a].bytes_at = groups[a].bytes_at.or(groups[b].bytes_at);
+    }
+
+    pub(crate) fn require_bytes(&mut self, origin: u32, token: u32) {
+        let root = self.literal_root(origin);
+        self.literals[root].bytes_at = Some(token);
+    }
+
+    pub(crate) fn finish_literals(&self, tags: &mut [u8]) -> Result<(), u32> {
+        for (i, group) in self.literals.iter().enumerate() {
+            let root = self.literal_root(i as u32 + 1);
+            if let Some(tok) = self.literals[root].bytes_at {
+                let node = group.core.ok_or(tok)?;
+                tags[node as usize] = crate::core_slab::CORE_BYTES;
+            }
+        }
+        Ok(())
     }
 
     #[inline]
@@ -268,6 +327,15 @@ impl LocalCellStore {
         let (tb, b1, b2) = self.inspect(global, rb);
         if ta == TY_RIGID || tb == TY_RIGID || ta == TY_ANY || tb == TY_ANY {
             return true;
+        }
+        // A declared list consumer fixes the representation of every alias.
+        // List a lowers to TY_APP, while [a] lowers to TY_LIST. Do this before
+        // the permissive mismatch path, which otherwise only raises a warning.
+        if ta == TY_LIST && a2 != 0 && (tb == TY_APP || (tb == TY_LIST && b2 == 0)) {
+            self.join_literals(a2, 0);
+        }
+        if tb == TY_LIST && b2 != 0 && (ta == TY_APP || (ta == TY_LIST && a2 == 0)) {
+            self.join_literals(b2, 0);
         }
         if ta != tb {
             // Allow polymorphic `TForall` / `TCon` instantiation tolerance during Phase 3 fast-path
