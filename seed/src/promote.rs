@@ -74,6 +74,7 @@ pub enum NativeBuiltin {
     Not,
     Fst,
     Snd,
+    ListAppend,
     ListReverse,
     ListLength,
     ListMap,
@@ -490,6 +491,14 @@ impl PromotedEnv {
         add("function/combinators.fst", vec!["a", "b"], vec![Ty::Tuple(vec![a.clone(), b.clone()])], a.clone(), false, NativeBuiltin::Fst);
         add("function/combinators.snd", vec!["a", "b"], vec![Ty::Tuple(vec![a.clone(), b.clone()])], b.clone(), false, NativeBuiltin::Snd);
 
+        add(
+            "data/list.append",
+            vec!["a"],
+            vec![list_ty(a.clone()), list_ty(a.clone())],
+            list_ty(a.clone()),
+            false,
+            NativeBuiltin::ListAppend,
+        );
         add(
             "data/list.reverse",
             vec!["a"],
@@ -969,6 +978,22 @@ impl PromotedEnv {
                 PVal::Tuple(mut items) if items.len() == 2 => Some(items.swap_remove(1)),
                 _ => None,
             },
+            NativeBuiltin::ListAppend => {
+                let [xs, ys]: [PVal; 2] = args.try_into().ok()?;
+                let (items, tail) = xs.as_list()?;
+                match tail {
+                    None => Some(PVal::from_list(items, Some(ys))),
+                    Some(_) if items.is_empty() => None,
+                    Some(t) => {
+                        // Partially reduce known prefix: `[a, b | t] ++ ys -> [a, b | append t ys]`
+                        let stuck = PVal::Neutral(Ty::Adt(
+                            format!("{PROMOTED_FN_PREFIX}data/list.append").into(),
+                            vec![t.to_ty()?, ys.to_ty()?],
+                        ));
+                        Some(PVal::from_list(items, Some(stuck)))
+                    }
+                }
+            }
             NativeBuiltin::ListReverse => {
                 let [xs]: [PVal; 1] = args.try_into().ok()?;
                 let (mut items, tail) = xs.as_list()?;
@@ -1148,6 +1173,7 @@ fn native_arity(b: NativeBuiltin) -> usize {
         | NativeBuiltin::ListNull
         | NativeBuiltin::ListProduct => 1,
         NativeBuiltin::BinOp(_)
+        | NativeBuiltin::ListAppend
         | NativeBuiltin::ListMap
         | NativeBuiltin::ListFilter
         | NativeBuiltin::ListTake
