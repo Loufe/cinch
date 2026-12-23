@@ -7595,10 +7595,7 @@ impl Checker {
                 let value = path.parts() == ["True"];
                 Ok(Some((if value { yes } else { no }, dec_ty(PTerm::Lit(value)))))
             }
-            // `P && Q` and `P || Q` are the short-circuiting `if`
-            // forms the surface reduces them to (primitive types
-            // specification section 10): the components decide
-            // through the same machinery.
+            // `P && Q` or `P || Q`: the parser turns both into `if`.
             ast::Term::If { cond, then, els, .. } => {
                 let (is_and, la, ra) = match (&**els, &**then) {
                     (ast::Term::Con(p), q) if p.parts() == ["False"] => (true, &**cond, q),

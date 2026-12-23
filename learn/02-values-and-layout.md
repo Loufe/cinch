@@ -101,13 +101,15 @@ Left associativity groups `10 - 3 - 2` as `(10 - 3) - 2`, or `5`. Precedence gro
 
 Comparison operators are non-associative, so chaining them is a compile error:
 
-<!-- cinch:reject contains="the non-associative operator `==` cannot be chained at precedence 3; add parentheses" -->
+<!-- cinch:reject contains="the non-associative operator `<` cannot be chained at precedence 3; add parentheses" -->
 ```cinch
 main: Int
-main = if 1 == 1 == True then 0 else 1
+main = if 1 < 2 < 3 then 0 else 1
 ```
 
-Write `1 == 1 && True` when you want two tests. Infix `&&` and `||` short-circuit (`False && x` and `True || x` skip `x`). If `spin` never returns, `if True || (spin 1 == 0) then 7 else 8` evaluates to `7`. By contrast, the prefix functions `(&&)` and `(||)` from `data/bool` are strict and evaluate both arguments.
+Write `1 < 2 && 2 < 3` instead.
+
+`&&` and `||` skip their right side when the left side already decides the answer. This is called short-circuiting. For example, if a function `spin` never returns, `True || (spin 1 == 0)` is still `True`.
 
 Cinch also applies a tight punctuation rule to `-`, `/`, `:`, and `.`:
 - `read-config` and `x-y` (tight `-`) are single kebab-case identifiers; put spaces around subtraction (`x - y`).
@@ -188,7 +190,7 @@ Comments start with `--` to the end of the line, or wrap nested regions with `{-
 | --- | --- |
 | `cinch: 2:11: integer literal cannot have type Bool (in main.cinch)` | `if 1 then 0 else 1` |
 | ``cinch: 2:12: the obligation `1 <= 0` of this call is false: its arguments are known here and do not satisfy it (in main.cinch)`` | `(0: Nat) - 1` |
-| ``cinch: main.cinch: 2:18: the non-associative operator `==` cannot be chained at precedence 3; add parentheses`` | `1 == 1 == True` |
+| ``cinch: main.cinch: 2:17: the non-associative operator `<` cannot be chained at precedence 3; add parentheses`` | `1 < 2 < 3` |
 | `cinch: main.cinch: 2:1: tabs are rejected in indentation` | a declaration indented with a tab |
 | ``cinch: main.cinch: 4:4: expected `in` ...`` | a `let` binding indented left of the first binding |
 

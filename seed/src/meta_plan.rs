@@ -1851,12 +1851,12 @@ fn projected_var(plan: &RelPlan) -> Option<VarId> {
     vars.into_iter().max()
 }
 
-/// Split a guard's top-level conjunction into its conjuncts. The parser
-/// resolves a surface `a && b` to the short-circuit form `if a then b else
-/// False`, which is split here; an application of the strict `(&&)` method
-/// splits too, and so does a chain the parser left unresolved, at its
-/// `&&`s, when every other operator in it is an equality, which binds
-/// tighter.
+/// Split a guard's top-level conjunction into its conjuncts. A conjunction
+/// takes one of three forms:
+/// - `if a then b else False`, which the parser makes from `a && b`;
+/// - a call of the `(&&)` function;
+/// - an infix chain the parser left unresolved, made only of `&&`s and
+///   equalities. Equalities bind tighter, so it splits at each `&&`.
 #[crate::grows_stack]
 fn guard_conjuncts(term: &Term, out: &mut Vec<Term>) {
     let term = peel_parens(term);
