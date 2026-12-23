@@ -1,6 +1,8 @@
 //! Zero-copy flat SoA slab definitions shared identically between 18-core CPU threads,
 //! Apple Silicon Metal GPU (`MTLStorageModeShared`), and Stage 4 Cinch FFI.
 
+pub mod imports;
+
 use rayon::prelude::*;
 use std::ffi::CString;
 use std::fs;
@@ -123,6 +125,45 @@ pub struct SourceSlab {
     pub files: Vec<FileEntry>,
     pub slices: Vec<SliceDesc>,
     pub modules: Vec<ModuleSpan>,
+}
+
+impl SourceSlab {
+    /// Append a disjoint module batch, preserving byte offsets within each file.
+    pub(crate) fn append(&mut self, other: Self) -> Result<(), String> {
+        let end = self.used_bytes + other.used_bytes;
+        if end > self.bytes.len() || end > u32::MAX as usize {
+            return Err("SourceSlab virtual reservation exceeded".into());
+        }
+        let bytes = self.used_bytes as u32;
+        let modules = self.files.len() as u32;
+        let slices = self.slices.len() as u32;
+        // Exclusive access to the destination mapping, checked capacity above.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                other.bytes.as_ptr(),
+                self.bytes.as_mut_ptr().add(self.used_bytes),
+                other.used_bytes,
+            );
+        }
+        self.used_bytes = end;
+        self.files.extend(other.files.into_iter().map(|mut f| {
+            f.mod_id += modules;
+            f.start_off += bytes;
+            f
+        }));
+        self.slices.extend(other.slices.into_iter().map(|mut s| {
+            s.mod_id += modules;
+            s.start_off += bytes;
+            s.end_off += bytes;
+            s
+        }));
+        self.modules.extend(other.modules.into_iter().map(|mut m| {
+            m.mod_id += modules;
+            m.slice_start += slices;
+            m
+        }));
+        Ok(())
+    }
 }
 
 /// Pin the current thread to macOS `QOS_CLASS_USER_INTERACTIVE` so Apple Silicon XNU
