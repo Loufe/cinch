@@ -5,6 +5,8 @@
 //! (`op`, `rep`, `dst`, `src_a`, `src_b`, `live_after`), ready for both 18-core CPU SIMD
 //! and Apple Metal GPU bitvector dataflow + Phase 5 direct AArch64 linear-scan codegen!
 
+mod byte_literals;
+
 use crate::core_slab::*;
 use crate::type_slab::*;
 use rayon::prelude::*;
@@ -751,6 +753,7 @@ impl<'a> FnLowerer<'a> {
                 self.chunk.emit(IR_LABEL, CT_UNIT, l_join, NO_VREG, NO_VREG);
                 if any_returns { res } else { NO_VREG }
             }
+            CORE_BYTES => self.lower_bytes(a, b, depth),
             CORE_TUPLE | CORE_LIST | CORE_RECORD => {
                 if tag == CORE_LIST {
                     let mut acc = self.alloc_vreg();
