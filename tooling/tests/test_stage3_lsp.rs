@@ -72,6 +72,28 @@ fn invalidated(g: &Json) { let hs: Vec<_> = g["hypotheses"].arr().iter().filter(
     let g = c.goal(URI,main,"by decide",3); assert_eq!(g["range"]["start"]["line"].num(),position(main,"by decide",3).0 as i64); kind(&g,"proved");
     let bad = main.replace("1 + 1 == 2","1 + 1 == 3"); assert!(!diags(&c.change(URI,&bad)).is_empty()); kind(&c.goal(URI,&bad,"by decide",3),"failed"); empty_diags(&c.close_doc(URI));
 }
+
+#[test]
+fn document_newline_fringe_preserves_cross_file_definition() {
+    let util = fixture("multifile_workspace_hover_definition_completion_and_semantic_tokens_util");
+    let main = fixture("multifile_workspace_hover_definition_completion_and_semantic_tokens_main");
+    let util_uri = "file:///workspace/Util.cinch";
+    let mut client = Lsp::new();
+    client.initialize();
+    empty_diags(&client.open(util_uri, util));
+
+    let padding = fixture("document_newline_fringe_preserves_cross_file_definition");
+    for ending in ["", "\n", "\r\n"] {
+        let source = format!("{main}{}{ending}", padding.trim_end());
+        empty_diags(&client.open(URI, &source));
+        let definition = client.at("textDocument/definition", URI, &source, "quad 21", 0);
+        let result = &definition["result"];
+        assert_eq!(result["uri"], text(util_uri));
+        assert_eq!(result["range"]["start"]["line"].num(), 4);
+        empty_diags(&client.close_doc(URI));
+    }
+}
+
 #[test] fn fallback_and_direct_failing_proof() {
     let src = fixture("fallback_and_direct_failing_proof_and_disproved"); let (mut c,n) = start(src); assert!(!diags(&n).is_empty());
     let gs = c.goals(URI); assert_eq!(gs.arr().len(),3); let g = &gs[0]; assert_eq!(g["declaration"],text("tactic-fallback")); kind(g,"proved"); assert_eq!(g["status"]["byTactic"],text("omega")); steps(g,&[("refl","failed"),("omega","succeeded")]);
