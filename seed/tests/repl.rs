@@ -342,7 +342,7 @@ fn runtime_backed_io_uses_the_native_compiler() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let mut repl = Repl::with_compiler(&dir, common::compiler_executable());
     let output = out(repl.eval(
-        "do { _ <- ioWrite (string/to-bytes \"runtime\\n\"); 42 }",
+        "do { _ <- ioWrite (to-bytes \"runtime\\n\"); 42 }",
     ));
     assert!(output.contains("runtime"), "{output}");
     assert!(output.contains("42: Int"), "{output}");
@@ -418,7 +418,7 @@ fn runtime_backed_probe_sees_a_session_definition() {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let mut repl = Repl::with_compiler(&dir, common::compiler_executable());
     repl.eval(common::cinch_corpus::source("repl", "runtime_backed_probe_sees_a_session_definition"));
-    repl.eval("shout s = ioWrite (string/to-bytes s)");
+    repl.eval("shout s = ioWrite (to-bytes s)");
     let output = out(repl.eval("shout \"session runtime\\n\""));
     assert!(output.contains("session runtime"), "{output}");
     assert!(output.contains("(): Unit"), "{output}");
@@ -450,7 +450,7 @@ fn runtime_backed_probe_uses_session_imports_and_the_project_directory() {
     out(repl.eval(common::cinch_corpus::source("repl", "runtime_backed_probe_uses_session_imports_and_the_project_directory")));
     out(repl.eval(common::cinch_corpus::source("repl", "runtime_backed_probe_uses_session_imports_and_the_project_directory_2")));
     let output = out(repl.eval(
-        "fs/write (path/from-string \"probe-out.txt\") (string/to-bytes \"ok\")",
+        "fs/write (path/from-string \"probe-out.txt\") (to-bytes \"ok\")",
     ));
     let trimmed = output.trim();
     assert!(

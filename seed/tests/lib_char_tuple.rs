@@ -20,14 +20,9 @@ mod common;
 
 use common::source_frontend::run_source;
 
-/// The `Main` module header: the shared imports and the two non-ASCII
-/// scalar helpers. A `case` in a `let` binder's right-hand side must
-/// indent past the binder's column under the layout rules, so the
-/// helpers are top-level.
-const HEADER: &str = "non-ascii-lower: Char\nnon-ascii-lower = case char/from-code 233 of\n  Some c -> c\n  None -> '?'\nnon-ascii-nbsp: Char\nnon-ascii-nbsp = case char/from-code 160 of\n  Some c -> c\n  None -> '?'\n";
-
+/// The `Main` module: the two non-ASCII scalar helpers, then the body.
 fn main_module(body: &str) -> String {
-    let mut src = String::from(HEADER);
+    let mut src = String::from(common::cinch_corpus::source("lib_char_tuple", "helpers"));
     src.push_str(body);
     src.push('\n');
     src

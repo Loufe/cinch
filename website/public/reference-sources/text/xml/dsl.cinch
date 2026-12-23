@@ -1,0 +1,126 @@
+-- | Combinators for traversing and filtering XML cursors.
+
+import data/list as list
+import algebra/semigroup
+import data/list (length-nat)
+import data/nat
+import data/string hiding (from-int, from-i64)
+import text/scan (string-contains)
+import text/xml/path (
+  Cursor, cursor-node, cursor-children, cursor-descendants, cursor-following, cursor-preceding, Child,
+  Descendant, Parent, query-cursors)
+import text/xml/value
+
+export XmlQuery (..), query-run, query-compose, query-map, query-flat-map
+export child, any-child, descendant, any-descendant, parent, self
+export following-siblings, preceding-siblings, query-text, query-attribute
+export query-text-nodes, query-comment-nodes, query-filter
+export query-where-attribute, query-where-text, query-where-contains
+export query-index, query-first, query-last, query-count
+
+data XmlQuery a b
+  | XmlQuery: (a -> list/List b) -> XmlQuery a b
+
+query-run: forall a b. XmlQuery a b -> a -> list/List b
+query-run (XmlQuery query) value = query value
+
+query-compose: forall a b c. XmlQuery a b -> XmlQuery b c -> XmlQuery a c
+query-compose (XmlQuery lhs) (XmlQuery rhs) = XmlQuery (\value -> collect rhs (lhs value))
+
+query-map: forall a b c. XmlQuery a b -> (b -> c) -> XmlQuery a c
+query-map (XmlQuery query) f = XmlQuery (\value -> collect (\item -> [f item]) (query value))
+
+query-flat-map: forall a b c. XmlQuery a b -> (b -> list/List c) -> XmlQuery a c
+query-flat-map (XmlQuery query) f = XmlQuery (\value -> collect f (query value))
+
+collect: forall a b. (a -> list/List b) -> list/List a -> list/List b
+collect f values = case values of list/Nil -> list/Nil; list/Cons x xs -> f x <> collect f xs
+
+child: String -> XmlQuery Cursor Cursor
+child key = XmlQuery (\cursor -> query-cursors [Child key] cursor)
+
+any-child: XmlQuery Cursor Cursor
+any-child = XmlQuery (\cursor -> cursor-children cursor)
+
+descendant: String -> XmlQuery Cursor Cursor
+descendant key = XmlQuery (\cursor -> query-cursors [Descendant key] cursor)
+
+any-descendant: XmlQuery Cursor Cursor
+any-descendant = XmlQuery (\cursor -> cursor-descendants cursor)
+
+parent: XmlQuery Cursor Cursor
+parent = XmlQuery (\cursor -> query-cursors [Parent] cursor)
+
+self: XmlQuery Cursor Cursor
+self = XmlQuery (\cursor -> [cursor])
+
+following-siblings: XmlQuery Cursor Cursor
+following-siblings = XmlQuery (\cursor -> cursor-following cursor)
+
+preceding-siblings: XmlQuery Cursor Cursor
+preceding-siblings = XmlQuery (\cursor -> cursor-preceding cursor)
+
+query-text: XmlQuery Cursor String
+query-text = XmlQuery (\cursor -> [value-text (cursor-node cursor)])
+
+query-attribute: String -> XmlQuery Cursor String
+query-attribute key = XmlQuery (\cursor -> case value-attribute key (cursor-node cursor) of
+  Some value -> [value]
+  None -> list/Nil)
+
+query-text-nodes: XmlQuery Cursor String
+query-text-nodes = XmlQuery (\cursor -> collect text-one (value-children (cursor-node cursor)))
+
+text-one: Node -> list/List String
+text-one node = case node of
+  Text _ -> [value-text node]
+  CdataValue _ -> [value-text node]
+  _ -> list/Nil
+
+query-comment-nodes: XmlQuery Cursor String
+query-comment-nodes = XmlQuery (\cursor -> collect comment-one (value-children (cursor-node cursor)))
+
+comment-one: Node -> list/List String
+comment-one node = case node of
+  CommentValue bytes -> case from-bytes bytes of Some text -> [text]; None -> list/Nil
+  _ -> list/Nil
+
+query-filter: forall a. (a -> Bool) -> XmlQuery a a
+query-filter predicate = XmlQuery (\value -> if predicate value then [value] else list/Nil)
+
+query-where-attribute: String -> String -> XmlQuery Cursor Cursor
+query-where-attribute key expected = XmlQuery (\cursor ->
+  case value-attribute key (cursor-node cursor) of
+    Some value -> if value == expected then [cursor] else list/Nil
+    None -> list/Nil)
+
+query-where-text: String -> XmlQuery Cursor Cursor
+query-where-text expected = XmlQuery (\cursor ->
+  if value-text (cursor-node cursor) == expected then [cursor] else list/Nil)
+
+query-where-contains: String -> String -> XmlQuery Cursor Cursor
+query-where-contains key part = XmlQuery (\cursor -> case value-attribute key (cursor-node cursor) of
+  Some value -> if string-contains part value then [cursor] else list/Nil
+  None -> list/Nil)
+
+query-index: forall a b. Nat -> XmlQuery a b -> XmlQuery a b
+query-index n (XmlQuery query) = XmlQuery (\value -> nth n (query value))
+
+nth: forall a. Nat -> list/List a -> list/List a
+nth n values = case values of
+  list/Nil -> list/Nil
+  list/Cons x xs -> if n == 1 then [x] else if n > 1 then nth (n - 1) xs else list/Nil
+
+query-first: forall a b. XmlQuery a b -> XmlQuery a b
+query-first (XmlQuery query) = XmlQuery (\value -> nth 1 (query value))
+
+query-last: forall a b. XmlQuery a b -> XmlQuery a b
+query-last (XmlQuery query) = XmlQuery (\value -> final (query value))
+
+final: forall a. list/List a -> list/List a
+final values = case values of
+  list/Cons _ (list/Cons x xs) -> final (list/Cons x xs)
+  _ -> values
+
+query-count: forall a b. XmlQuery a b -> a -> Nat
+query-count (XmlQuery query) value = length-nat (query value)

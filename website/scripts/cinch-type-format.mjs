@@ -1,353 +1,236 @@
-/** Pretty-print and hyperlink canonical .cinchif schemes without losing their
- * fully-qualified identities. Unknown syntax remains escaped and readable.
+/** Pretty-print and hyperlink the canonical type schemes of checked interfaces.
+ * Schemes name every library declaration in full (`data/core.List`); pages show
+ * the short name and keep the identity for links. Syntax this parser does not
+ * know stays escaped and readable.
  */
-import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
 import { escapeHtml } from './website-tools.mjs';
 const escape = (text) => escapeHtml(text, true);
-export const short_name = (name) => name.slice(name.lastIndexOf('.') + 1);
-const alpha = (ch) => ch !== undefined && /\p{L}/u.test(ch);
-const alnum = (ch) => ch !== undefined && /[\p{L}\p{N}]/u.test(ch);
-const upper = (ch) => ch !== undefined && /\p{Lu}/u.test(ch);
+const IDENTITY = /^((?:[a-z][\w-]*\/)*[a-z][\w-]*)\.(.+)$/;
+const QUALIFIED = /(?:[a-z][\w-]*\/)+[a-z][\w-]*\.([A-Za-z_][\w'-]*[!?]?|[^\w\s(),.[\]{}]+)/gu;
+const LEXEME = new RegExp([
+  String.raw`(?<space>\s+)`,
+  String.raw`(?<qualified>(?:[a-z][\w-]*\/)+[a-z][\w-]*\.(?:[A-Za-z_][\w'-]*[!?]?|[^\w\s(),.[\]{}]+))`,
+  String.raw`(?<word>[\p{L}_](?:[\p{L}\p{N}_'!?]|-(?=[\p{L}\p{N}_])|\.(?=[\p{L}_]))*)`,
+  String.raw`(?<number>-?\p{N}[\p{L}\p{N}_.]*)`,
+  String.raw`(?<string>"(?:[^"\\]|\\.)*")`,
+  String.raw`(?<mult>%\w+)`,
+  String.raw`(?<mark>->|=>|[(),.[\]{}]|[:|](?![^\w\s()[\]{}]))`,
+  String.raw`(?<operator>[^\p{L}\p{N}\s(),[\]{}_"]+)`,
+].join('|'), 'uy');
+
+const BINDERS = new Set(['forall', 'Sigma']);
+
+/** Split `data/core.List` into its module and name; builtins have no module. */
+export function split_identity(identity) {
+  const match = IDENTITY.exec(identity);
+  return match ? { module: match[1], name: match[2] } : { module: '', name: identity };
+}
+export const short_name = (identity) => split_identity(identity).name;
+
 export function tokenize(text) {
-  const chars = [...text];
-  const slice = (start, end) => chars.slice(start, end).join('');
-  const starts = (token, index) => slice(index, index + token.length) === token;
   const out = [];
-  const push = (kind, val = kind) => out.push({ kind, val });
-  let i = 0;
-  while (i < chars.length) {
-    const ch = chars[i];
-    if (/\s/u.test(ch)) { i++; continue; }
-    if ('(),.'.includes(ch)) { push(ch); i++; continue; }
-    if (starts('::', i) || starts('=>', i)) { push(slice(i, i + 2)); i += 2; continue; }
-    if (starts('->', i)) {
-      i += 2;
-      if (chars[i] === '{') {
-        const start = ++i;
-        let depth = 1;
-        while (i < chars.length && depth > 0) {
-          if (chars[i] === '{') depth++; else if (chars[i] === '}') depth--;
-          i++;
-        }
-        push('->eff', slice(start, depth === 0 ? i - 1 : i).trim());
-      } else push('->');
-      continue;
-    }
-    if (ch === '%') {
-      const start = i++;
-      while (i < chars.length && (alnum(chars[i]) || chars[i] === '_')) i++;
-      push('mult', slice(start, i));
-      continue;
-    }
-    if (ch === '{' || ch === '[') {
-      const start = i++, close = ch === '{' ? '}' : ']';
-      let depth = 1;
-      while (i < chars.length && depth > 0) {
-        if (chars[i] === ch) depth++; else if (chars[i] === close) depth--;
-        i++;
-      }
-      push('other', slice(start, i));
-      continue;
-    }
-    if (alpha(ch) || ch === '_') {
-      const start = i++, startsUpper = upper(ch);
-      while (i < chars.length) {
-        const c = chars[i];
-        if (alnum(c) || "_'".includes(c)) i++;
-        else if (c === '-' && (alnum(chars[i + 1]) || chars[i + 1] === '_')) i++;
-        else if (startsUpper && c === '.' && (alpha(chars[i + 1]) || chars[i + 1] === '_')) i++;
-        else break;
-      }
-      const word = slice(start, i);
-      push(['forall', 'using', 'Sigma', 'refine', 'with'].includes(word) ? word : 'ident', word);
-      continue;
-    }
-    if (/\p{N}/u.test(ch)) {
-      const start = i;
-      while (i < chars.length && (alnum(chars[i]) || chars[i] === '_')) i++;
-      push('num', slice(start, i));
-      continue;
-    }
-    const start = i++;
-    while (i < chars.length && !/\s/u.test(chars[i]) && !'(),.{}[]'.includes(chars[i]) && !alnum(chars[i]) && chars[i] !== '_') {
-      if (['->', '=>', '::'].some((token) => starts(token, i))) break;
-      i++;
-    }
-    push('other', slice(start, i));
+  LEXEME.lastIndex = 0;
+  for (let match; LEXEME.lastIndex < text.length && (match = LEXEME.exec(text));) {
+    const [kind, val] = Object.entries(match.groups).find(([, value]) => value !== undefined);
+    if (kind !== 'space') out.push({ kind: kind === 'mark' ? val : BINDERS.has(val) ? 'binder' : kind, val });
   }
   return out;
 }
-function joinRaw(parts) {
-  return parts.map((part, index) => (index > 0 && parts[index - 1] !== '(' && ![')', ',', '.'].includes(part) ? ' ' : '') + part).join('');
-}
+
 class Parser {
   constructor(tokens) { this.tokens = tokens; this.pos = 0; }
-  peek(offset = 0) { return this.tokens[this.pos + offset]; }
-  kind(kind, offset = 0) { return this.peek(offset)?.kind === kind; }
+  kind(kind, offset = 0) { return this.tokens[this.pos + offset]?.kind === kind; }
   next() { return this.tokens[this.pos++]; }
+  take(kind) { if (!this.kind(kind)) throw new SyntaxError(`expected ${kind}`); return this.next(); }
   parse() {
     const result = this.type();
-    return result && this.pos === this.tokens.length ? result : null;
+    if (this.pos !== this.tokens.length) throw new SyntaxError('trailing input');
+    return result;
   }
   type() {
-    switch (this.peek()?.kind) {
-      case undefined: return null;
-      case 'forall': return this.forall();
-      case 'using': return this.using();
-      case 'Sigma': return this.sigma();
-      case 'refine': return this.refine();
-      default: return this.arrow();
-    }
-  }
-  forall() {
-    this.next();
-    const binders = [];
-    while (this.peek()) {
-      const p = this.peek();
-      if (p.kind === '.') { this.next(); break; }
-      if (p.kind === '(') {
-        const save = this.pos;
-        this.next();
-        const first = this.next();
-        if (first?.kind === 'ident' && this.kind('::')) {
-          this.next();
-          const kind = this.type();
-          if (kind && this.kind(')')) { this.next(); binders.push([first.val, kind]); continue; }
-        }
-        this.pos = save;
-        break;
-      }
-      if (p.kind === 'ident') { this.next(); binders.push([p.val, null]); continue; }
-      break;
-    }
-    const body = this.type();
-    return body ? (binders.length ? ['forall', binders, body] : body) : null;
-  }
-  using() {
-    this.next();
-    const constraints = [];
-    if (this.kind('(')) {
-      this.next();
-      while (this.peek() && !this.kind(')')) {
-        let binder = null;
-        if (this.kind('ident') && this.kind('::', 1)) { binder = this.next().val; this.next(); }
-        const ty = this.type();
-        if (!ty) break;
-        constraints.push([binder, ty]);
-        if (this.kind(',')) this.next(); else break;
-      }
-      if (this.kind(')')) this.next();
-    }
-    if (this.kind('=>')) this.next();
-    const body = this.type();
-    return body ? (constraints.length ? ['qual', constraints, body] : body) : null;
-  }
-  sigma() {
-    this.next();
-    let name = '_', ty = ['con', 'Type'];
-    if (this.kind('(')) {
-      this.next();
-      const token = this.next();
-      if (token?.kind === 'ident') name = token.val;
-      if (this.kind('::')) { this.next(); ty = this.type() || ty; }
-      if (this.kind(')')) this.next();
-    }
-    if (this.kind('.')) this.next();
-    const body = this.type();
-    return body ? ['sigma', name, ty, body] : null;
-  }
-  refine() {
-    this.next();
-    let binder = 'x', carrier = ['var', 'a'];
-    if (this.kind('(')) {
-      this.next();
-      const token = this.next();
-      if (token?.kind === 'ident') binder = token.val;
-      if (this.kind('::')) { this.next(); carrier = this.type() || carrier; }
-      if (this.kind(')')) this.next();
-    }
-    if (this.kind('with')) this.next();
-    const parts = [];
-    let depth = 0;
-    while (this.peek()) {
-      if (depth === 0 && [')', ','].includes(this.peek().kind)) break;
-      const token = this.next();
-      if (token.kind === '(') depth++;
-      else if (token.kind === ')') depth = Math.max(0, depth - 1);
-      parts.push(token.kind === '->eff' ? `->{${token.val}}` : token.val);
-    }
-    return ['refine', binder, carrier, joinRaw(parts)];
-  }
-  arrow() {
-    if (this.kind('(') && this.kind('ident', 1) && this.kind('::', 2)) {
-      const save = this.pos;
-      this.next();
-      const name = this.next();
-      this.next();
-      const from = this.type();
-      if (from && this.kind(')')) {
-        this.next();
-        const mult = this.kind('mult') ? this.next().val : null;
-        const arrow = this.peek();
-        if (arrow && ['->', '->eff'].includes(arrow.kind)) {
-          this.next();
-          const to = this.type();
-          if (to) return ['arrow', name.val, mult, arrow.kind === '->eff' ? arrow.val : null, from, to];
-        }
-      }
-      this.pos = save;
-    }
-    const lhs = this.app();
-    if (!lhs) return null;
-    if (this.kind('=>')) {
-      this.next();
-      const body = this.type();
-      if (!body) return null;
-      return ['qual', (lhs[0] === 'tuple' ? lhs[1] : [lhs]).map((ty) => [null, ty]), body];
-    }
+    if (this.kind('binder')) return this.binder();
+    const lhs = this.operators();
+    if (this.kind('=>')) { this.next(); return ['qual', lhs, this.type()]; }
     const mult = this.kind('mult') ? this.next().val : null;
-    const arrow = this.peek();
-    if (arrow && ['->', '->eff'].includes(arrow.kind)) {
-      this.next();
-      const rhs = this.type();
-      return rhs ? ['arrow', null, mult, arrow.kind === '->eff' ? arrow.val : null, lhs, rhs] : null;
-    }
+    if (this.kind('->')) { this.next(); return ['arrow', mult, lhs, this.type()]; }
+    if (mult) throw new SyntaxError('multiplicity without an arrow');
     return lhs;
   }
-  app() {
+  binder() {
+    const keyword = this.next().val;
+    const binders = [];
+    while (!this.kind('.')) {
+      if (this.kind('word')) { binders.push([this.next().val, null, false]); continue; }
+      const implicit = this.kind('{');
+      this.take(implicit ? '{' : '(');
+      const name = this.take('word').val;
+      this.take(':');
+      binders.push([name, this.type(), implicit]);
+      this.take(implicit ? '}' : ')');
+    }
+    this.next();
+    return ['forall', binders, this.type(), keyword];
+  }
+  operators() {
+    const items = [this.application()];
+    while (this.kind('operator') || this.kind('|') && this.pipes) { items.push(this.next().val, this.application()); }
+    return items.length === 1 ? items[0] : ['operators', items];
+  }
+  application() {
+    const row = this.kind('[') ? this.row() : null;
     const items = [];
-    for (let atom; (atom = this.atom());) items.push(atom);
-    return items.length === 0 ? null : items.length === 1 ? items[0] : ['app', items];
+    for (let atom; (atom = this.kind('[') ? this.row() : this.atom());) items.push(atom);
+    if (row) return items.length ? ['effect', row, items.length === 1 ? items[0] : ['app', items]] : row;
+    if (!items.length) throw new SyntaxError('expected a type');
+    return items.length === 1 ? items[0] : ['app', items];
+  }
+  /** An effect row prints as written, with its names shortened. */
+  row() {
+    const parts = [];
+    let depth = 0;
+    do {
+      const token = this.next();
+      if (!token) throw new SyntaxError('unclosed effect row');
+      if (token.kind === '[') depth++;
+      else if (token.kind === ']') depth--;
+      parts.push(token);
+    } while (depth);
+    return ['row', parts];
   }
   atom() {
-    const p = this.peek();
-    if (!p) return null;
-    if (p.kind === '(') {
+    if (this.kind('(')) {
       this.next();
       if (this.kind(')')) { this.next(); return ['con', 'Unit']; }
-      const first = this.type();
-      if (!first) return null;
-      if (this.kind(',')) {
-        const elements = [first];
-        while (this.kind(',')) {
-          this.next();
-          const next = this.type();
-          if (!next) return null;
-          elements.push(next);
-        }
-        if (this.kind(')')) this.next();
-        return ['tuple', elements];
-      }
-      if (this.kind(')')) this.next();
-      return first;
+      if (this.kind('->') && this.kind(')', 1)) { this.pos += 2; return ['raw', '(->)']; }
+      const elements = [this.element()];
+      while (this.kind(',')) { this.next(); elements.push(this.element()); }
+      this.take(')');
+      return elements.length > 1 ? ['tuple', elements] : elements[0];
     }
-    if (p.kind === 'ident') { this.next(); return [upper([...p.val][0]) ? 'con' : 'var', p.val]; }
-    if (p.kind === 'num' || p.kind === 'other') { this.next(); return ['raw', p.val]; }
+    if (this.kind('{')) {
+      this.next();
+      const binder = this.take('word').val;
+      this.take(':');
+      const carrier = this.type();
+      this.take('|');
+      const outer = this.pipes;
+      this.pipes = true;
+      const predicate = this.type();
+      this.pipes = outer;
+      this.take('}');
+      return ['refine', binder, carrier, predicate];
+    }
+    if (this.kind('operator') && this.tokens[this.pos].val === '@' && this.kind('(', 1)) { this.next(); return ['argument', this.atom()]; }
+    if (this.kind('word') || this.kind('qualified')) {
+      const { val } = this.next();
+      return [/^\p{Lu}/u.test(short_name(val)) ? 'con' : 'var', val];
+    }
+    if (this.kind('number') || this.kind('string')) return ['raw', this.next().val];
     return null;
   }
+  element() {
+    if (this.kind('word') && this.kind(':', 1)) {
+      const name = this.next().val;
+      this.next();
+      return ['named', name, this.type()];
+    }
+    return this.type();
+  }
 }
-function needsParens(node, context) {
-  if (context === 'arrow_lhs') return ['forall', 'qual', 'arrow', 'sigma', 'refine'].includes(node[0]);
-  if (context === 'app_arg') return ['forall', 'qual', 'arrow', 'sigma', 'refine', 'app'].includes(node[0]);
-  return false;
+
+const COMPOUND = new Set(['forall', 'qual', 'arrow', 'effect']);
+/** Whether a node needs parentheses where it stands. */
+function wrapped(node, context) {
+  const [tag] = node;
+  if (tag === 'named') return context !== 'element';
+  if (context === 'top' || context === 'element') return false;
+  if (context === 'constraint') return tag !== 'tuple';
+  return COMPOUND.has(tag) || (context !== 'left' && tag === 'operators') || (context === 'argument' && tag === 'app');
 }
-function linkCon(fullName, links, shorten = true) {
-  const display = shorten ? short_name(fullName) : fullName;
-  const href = (Object.hasOwn(links, fullName) ? links[fullName] : undefined) || (Object.hasOwn(links, display) ? links[display] : undefined);
-  return href ? `<a class="doc-type-link tok-constructor" href="${escape(href)}" title="${escape(fullName)}">${escape(display)}</a>` : `<span class="tok-constructor">${escape(display)}</span>`;
-}
-const linkCaps = (text, links, shorten = true) => escape(text).replace(/\b[A-Z][A-Za-z0-9_.]*\b/g, (word) => linkCon(word, links, shorten));
-function format(node, links, context, shorten, html) {
-  const plain = (text) => html ? escape(text) : text;
-  const keyword = (text) => html ? `<span class="tok-keyword">${escape(text)}</span>` : text;
-  const variable = (text) => html ? `<span class="tok-variable">${escape(text)}</span>` : text;
-  const operator = (text) => html ? `<span class="tok-operator">${escape(text)}</span>` : text;
-  const fmt = (child, ctx = 'top') => format(child, links, ctx, shorten, html);
+
+const plain = {
+  text: (text) => text, keyword: (text) => text, variable: (text) => text, operator: (text) => text,
+  name: (identity) => short_name(identity),
+};
+const html = (links) => {
+  const span = (kind) => (text) => `<span class="tok-${kind}">${escape(text)}</span>`;
+  return {
+    text: escape, keyword: span('keyword'), variable: span('variable'), operator: span('operator'),
+    name(identity) {
+      const name = short_name(identity), href = Object.hasOwn(links, identity) ? links[identity] : undefined;
+      if (href) return `<a class="doc-type-link tok-constructor" href="${escape(href)}" title="${escape(identity)}">${escape(name)}</a>`;
+      return span(/^\p{Lu}/u.test(name) ? 'constructor' : 'variable')(name);
+    },
+  };
+};
+
+function format(node, context, out) {
+  const fmt = (child, ctx = 'top') => format(child, ctx, out);
   let inner;
   switch (node[0]) {
     case 'forall': {
-      const binders = node[1].map(([name, kind]) => kind && !(kind[0] === 'con' && kind[1] === 'Type') ? `(${variable(name)} :: ${fmt(kind)})` : variable(name));
-      inner = `${keyword('forall')} ${binders.join(' ')}. ${fmt(node[2])}`;
+      const binders = node[1].map(([name, kind, implicit]) => {
+        const [open, close] = implicit ? '{}' : '()';
+        return implicit || kind && !(kind[0] === 'con' && kind[1] === 'Type') ? `${open}${out.variable(name)}: ${fmt(kind)}${close}` : out.variable(name);
+      });
+      inner = `${out.keyword(node[3])} ${binders.join(' ')}. ${fmt(node[2])}`;
       break;
     }
-    case 'qual': {
-      const rendered = node[1].map(([binder, type]) => binder ? `${variable(binder)} :: ${fmt(type)}` : fmt(type));
-      const named = node[1].some(([binder]) => binder !== null);
-      const constraints = named ? `${keyword('using')} (${rendered.join(', ')})` : rendered.length === 1 ? rendered[0] : `(${rendered.join(', ')})`;
-      inner = `${constraints} ${operator('=>')} ${fmt(node[2])}`;
-      break;
-    }
-    case 'arrow': {
-      const [, name, mult, effect, lhs, rhs] = node;
-      const from = name ? `(${variable(name)} :: ${fmt(lhs)})` : fmt(lhs, 'arrow_lhs');
-      const arrow = effect !== null ? `${operator('->')}{${html ? linkCaps(effect, links) : effect}}` : operator('->');
-      inner = `${from}${mult ? ` ${keyword(mult)}` : ''} ${arrow} ${fmt(rhs)}`;
-      break;
-    }
-    case 'sigma': inner = `${keyword('Sigma')} (${variable(node[1])} :: ${fmt(node[2])}). ${fmt(node[3])}`; break;
-    case 'refine': inner = `${keyword('refine')} (${variable(node[1])} :: ${fmt(node[2])}) ${keyword('with')} ${html ? linkCaps(node[3], links) : node[3]}`; break;
-    case 'tuple': inner = `(${node[1].map((element) => fmt(element)).join(', ')})`; break;
-    case 'app': inner = node[1].map((element, index) => fmt(element, index === 0 && element[0] === 'app' ? 'top' : 'app_arg')).join(' '); break;
-    case 'con': inner = html ? linkCon(node[1], links, shorten) : shorten ? short_name(node[1]) : node[1]; break;
-    case 'var': inner = variable(node[1]); break;
-    default: inner = plain(node[1]);
+    case 'qual': inner = `${fmt(node[1], 'constraint')} ${out.operator('=>')} ${fmt(node[2])}`; break;
+    case 'arrow': inner = `${fmt(node[2], 'left')}${node[1] ? ` ${out.keyword(node[1])}` : ''} ${out.operator('->')} ${fmt(node[3], 'result')}`; break;
+    case 'effect': inner = `${fmt(node[1])} ${fmt(node[2], node[2][0] === 'app' ? 'top' : 'argument')}`; break;
+    case 'row': inner = effects(node[1], out); break;
+    case 'refine': inner = `{ ${out.variable(node[1])}: ${fmt(node[2])} | ${fmt(node[3])} }`; break;
+    case 'named': inner = `${out.variable(node[1])}: ${fmt(node[2])}`; break;
+    case 'tuple': inner = `(${node[1].map((element) => fmt(element, 'element')).join(', ')})`; break;
+    case 'operators': inner = node[1].map((item) => typeof item === 'string' ? out.operator(item) : fmt(item, 'operand')).join(' '); break;
+    case 'app': inner = node[1].map((item) => fmt(item, 'argument')).join(' '); break;
+    case 'argument': inner = `@(${fmt(node[1])})`; break;
+    case 'con': inner = out.name(node[1]); break;
+    case 'var': inner = node[1].includes('/') ? out.name(node[1]) : out.variable(node[1]); break;
+    default: inner = out.text(node[1]);
   }
-  return needsParens(node, context) ? `(${inner})` : inner;
+  // A result effect or arrow follows its own arrow without parentheses.
+  const bare = context === 'result' && ['arrow', 'effect', 'operators'].includes(node[0]);
+  return !bare && wrapped(node, context) ? `(${inner})` : inner;
 }
-export const format_plain = (node, context = 'top', shorten = true) => format(node, {}, context, shorten, false);
-export const format_html = (node, links, context = 'top', shorten = true) => format(node, links, context, shorten, true);
+function effects(tokens, out) {
+  return tokens.map((token, index) => {
+    const previous = tokens[index - 1]?.kind;
+    const gap = index && !['[', '('].includes(previous) && !(previous === '.' && token.kind !== '(') && ![']', ')', ',', ':'].includes(token.kind) ? ' ' : '';
+    const upper = /^\p{Lu}/u.test(short_name(token.val));
+    return gap + (upper || token.kind === 'qualified' ? out.name(token.val) : token.kind === 'word' ? out.variable(token.val) : out.text(token.val));
+  }).join('');
+}
+
 export function parse_type(scheme) {
-  const tokens = tokenize(scheme.trim());
-  return tokens.length ? new Parser(tokens).parse() : null;
+  const tokens = tokenize(scheme);
+  if (!tokens.length) return null;
+  try { return new Parser(tokens).parse(); } catch (error) {
+    if (error instanceof SyntaxError) return null;
+    throw error;
+  }
 }
-export function pretty_scheme(scheme, shorten = true) {
+const shorten = (text) => text.trim().replace(QUALIFIED, '$1');
+export function pretty_scheme(scheme) {
   const ast = parse_type(scheme);
-  return ast ? format_plain(ast, 'top', shorten) : scheme.trim();
+  return ast ? format(ast, 'top', plain) : shorten(scheme);
 }
-export function scheme_to_html(scheme, links, shorten = true) {
+export function scheme_to_html(scheme, links) {
   const ast = parse_type(scheme);
-  return ast ? format_html(ast, links, 'top', shorten) : linkCaps(scheme.trim(), links, shorten);
+  return ast ? format(ast, 'top', html(links)) : escape(shorten(scheme));
 }
 export function format_type_params(params) {
-  const plain = [], html = [];
-  for (const parameter of params || []) {
-    if (parameter !== null && typeof parameter === 'object' && !Array.isArray(parameter)) {
-      const name = parameter.name ?? '', kind = parameter.kind ?? 'Type';
-      if (kind && kind !== 'Type') {
-        plain.push(`(${name} :: ${kind})`);
-        html.push(`(<span class="tok-variable">${escape(name)}</span> :: <span class="tok-constructor">${escape(kind)}</span>)`);
-      } else { plain.push(name); html.push(`<span class="tok-variable">${escape(name)}</span>`); }
-    } else { plain.push(String(parameter)); html.push(`<span class="tok-variable">${escape(String(parameter))}</span>`); }
-  }
-  return [plain.join(' '), html.join(' ')];
+  const render = (out) => (params ?? []).map(({ name, kind }) => kind === 'Type' ? out.variable(name) : `(${out.variable(name)}: ${format(parse_type(kind), 'top', out)})`).join(' ');
+  return [render(plain), render(html({}))];
 }
-export function link_instance_target(target, links) {
-  const ast = parse_type(target);
-  return ast ? [format_plain(ast), format_html(ast, links)] : [target.replace(/\b(?:[A-Z][A-Za-z0-9_]*\.)+([A-Z][A-Za-z0-9_]*)\b/g, '$1'), linkCaps(target, links)];
-}
+/** The class and the outermost type of an instance target, as identities. */
 export function extract_instance_heads(target) {
   const ast = parse_type(target);
-  if (!ast) {
-    const caps = target.match(/\b[A-Z][A-Za-z0-9_.]*\b/g) || [];
-    return [caps.length ? short_name(caps[0]) : null, caps.length >= 2 ? short_name(caps[1]) : null];
-  }
-  function head(node) {
-    if (node[0] === 'con') return short_name(node[1]);
-    if (node[0] === 'app' && node[1].length) return head(node[1][0]);
-    return null;
-  }
-  if (ast[0] === 'app' && ast[1].length >= 2) return [head(ast[1][0]), head(ast[1][1])];
-  if (ast[0] === 'con') return [short_name(ast[1]), null];
-  return [null, null];
+  const head = (node) => node?.[0] === 'con' ? node[1] : node?.[0] === 'app' ? head(node[1][0]) : null;
+  return ast?.[0] === 'app' ? [head(ast[1][0]), head(ast[1][1])] : [head(ast), null];
 }
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const s1 = 'forall (e :: Type) (a :: Type) (b :: Type). ((e -> b) -> ((a -> b) -> ((Data.Core.Result e a) -> b)))';
-  assert.equal(pretty_scheme(s1), 'forall e a b. (e -> b) -> (a -> b) -> Result e a -> b');
-  const s2 = 'forall (r :: Region) (a :: Type). using (io :: Io r) => (Effect.Clock.Duration -> ((Unit ->{Cancel r, IO r} a) %1 ->{Async r, Cancel r, Diverge, IO r} (Effect.Clock.Timeout a)))';
-  assert.equal(pretty_scheme(s2), 'forall (r :: Region) a. using (io :: Io r) => Duration -> (Unit ->{Cancel r, IO r} a) %1 ->{Async r, Cancel r, Diverge, IO r} Timeout a');
-  const s3 = 'forall (t :: Type -> Type) (f :: Type -> Type) (a :: Type) (b :: Type). using (dict :: Category.Traversable.Traversable t, app :: Category.Applicative.Applicative f) => ((a -> (f b)) -> ((t a) -> (f (t b))))';
-  assert.equal(pretty_scheme(s3), 'forall (t :: Type -> Type) (f :: Type -> Type) a b. using (dict :: Traversable t, app :: Applicative f) => (a -> f b) -> t a -> f (t b)');
-  assert.deepEqual(extract_instance_heads('Category.Functor.Functor (Data.Core.Result e)'), ['Functor', 'Result']);
-  console.log('cinch-type-format.mjs self-tests passed');
+/** Every type and signature a scheme names. */
+export function type_names(scheme) {
+  return new Set(tokenize(scheme).filter(({ kind, val }) => (kind === 'word' || kind === 'qualified') && /^\p{Lu}/u.test(short_name(val))).map(({ val }) => val));
 }

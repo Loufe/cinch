@@ -154,7 +154,7 @@ fn crc64_states_match_independent_digest_checkpoint_and_split_vectors() {
             })
             .collect::<Vec<_>>();
         run(&format!(
-            "let table = crc64/table {poly} in all [{}]",
+            "let table = text-crc64/table {poly} in all [{}]",
             checks.join(",\n")
         ));
     }
@@ -180,7 +180,7 @@ fn crc64_arbitrary_restored_words_match_reference_updates() {
             })
             .collect::<Vec<_>>();
         run(&format!(
-            "let table = crc64/table {poly} in all [{}]",
+            "let table = text-crc64/table {poly} in all [{}]",
             checks.join(",\n")
         ));
     }
@@ -210,7 +210,7 @@ fn crc64_checkpoint_errors_match_independent_identifier_size_and_table_checks() 
         .into_iter()
         .map(|(poly, checks)| {
             format!(
-                "(let table = crc64/table {poly} in all [{}])",
+                "(let table = text-crc64/table {poly} in all [{}])",
                 checks.join(",\n")
             )
         })
@@ -223,7 +223,7 @@ fn crc64_checkpoint_errors_match_independent_identifier_size_and_table_checks() 
 /// Retained branches, mutable source buffers and fresh digest/checkpoint outputs stay independent.
 #[test]
 fn crc64_state_buffers_tables_and_retained_branches_are_independent() {
-    run("aliases && crc64/state-error-message InvalidCrc64StateIdentifier == \"CRC-64 state identifier is invalid\" && crc64/state-error-message (InvalidCrc64StateSize 20 19) == \"CRC-64 state requires 20 bytes; received 19\" && crc64/state-error-message (crc64/StateTableMismatch 0 1) == \"CRC-64 state table does not match\"");
+    run("aliases && text-crc64/state-error-message InvalidCrc64StateIdentifier == \"CRC-64 state identifier is invalid\" && text-crc64/state-error-message (InvalidCrc64StateSize 20 19) == \"CRC-64 state requires 20 bytes; received 19\" && text-crc64/state-error-message (crc64/StateTableMismatch 0 1) == \"CRC-64 state table does not match\"");
 }
 
 /// Explicit writes, generic adapters and copy failures retain advanced source and checksum handles.
@@ -235,7 +235,7 @@ fn crc64_streams_preserve_hashes_and_source_continuations() {
 /// One-byte stream chunks run with bounded live memory and constant stack usage.
 #[test]
 fn crc64_single_byte_stream_copy_is_bounded_and_releases_buffers() {
-    run("case crc64/copy 1 (reader-from-bytes (bytes/new 65536)) initial of (Ok count, (source, state)) -> count == 65536 && eq-u64 (text-crc64/state-word state) (text-crc64/sum text-crc64/ecma (bytes/new 65536)); other -> False");
+    run("case effect-crc64/copy 1 (stream/reader-from-bytes (bytes/new 65536)) initial of (Ok count, (source, state)) -> count == 65536 && eq-u64 (text-crc64/state-word state) (text-crc64/sum text-crc64/ecma (bytes/new 65536)); other -> False");
 }
 
 /// Raw block/tail reads retain ephemeral table and input owners under optimized poisoned-free execution.

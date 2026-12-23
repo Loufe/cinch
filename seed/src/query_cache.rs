@@ -261,9 +261,6 @@ pub fn compute_epoch_key(
     for obj in &opts.lent_objects {
         hash_package_object_family(&mut h, "lent_obj", obj);
     }
-    if let Some(ref iface_opt) = opts.interface_optimisations {
-        hash_file_identity(&mut h, "iface_opt", iface_opt, true);
-    }
     hex_digest(h)
 }
 

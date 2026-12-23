@@ -7,7 +7,7 @@ use serde_json::Value;
 /// Render code units with their explicit machine carrier.
 fn units(values: &Value) -> String {
     format!(
-        "([{}] :: List U16)",
+        "([{}]: List U16)",
         values
             .as_array()
             .unwrap()
@@ -71,7 +71,7 @@ fn utf16_matches_scalar_and_surrogate_reference_vectors() {
         serde_json::from_str(include_str!("fixtures/go-stdlib-vectors.json")).unwrap();
     let mut checks = Vec::new();
     for row in data["utf16"]["scalars"].as_array().unwrap() {
-        let value = format!("({} :: I64)", row["value"]);
+        let value = format!("({}: I64)", row["value"]);
         let length = row["length"].as_i64().unwrap();
         checks.push(format!(
             "(case utf16/rune-length {value} of None -> {}; Some n -> n == {})",
@@ -101,16 +101,16 @@ fn utf16_matches_scalar_and_surrogate_reference_vectors() {
     }
     for row in data["utf16"]["pairs"].as_array().unwrap() {
         checks.push(format!(
-            "eq-i64 (utf16/decode-rune ({} :: I64) ({} :: I64)) ({} :: I64)",
+            "eq-i64 (utf16/decode-rune ({}: I64) ({}: I64)) ({}: I64)",
             row["high"], row["low"], row["decoded"]
         ));
     }
     checks.push(
-        "(case utf16/rune-length (-9223372036854775808 :: I64) of None -> True; Some n -> False)"
+        "(case utf16/rune-length (-9223372036854775808: I64) of None -> True; Some n -> False)"
             .into(),
     );
     checks.push(
-        "(case utf16/rune-length (9223372036854775807 :: I64) of None -> True; Some n -> False)"
+        "(case utf16/rune-length (9223372036854775807: I64) of None -> True; Some n -> False)"
             .into(),
     );
     run_checks(checks);

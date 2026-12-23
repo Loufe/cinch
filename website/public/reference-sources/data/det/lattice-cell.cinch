@@ -1,0 +1,59 @@
+-- | Data.Det.LatticeCell: generic monotonic semilattice cell (`LatticeCell a`).
+--
+-- The general LVar primitive parameterized by any bounded semilattice
+-- (`Algebra.Semigroup` `<>`, `Algebra.Monoid` `mempty`, `Algebra.Semilattice`
+-- commutativity + idempotence witness).
+--
+--   * `lattice-new` initializes the cell to `mempty` (bottom).
+--   * `lattice-put` monotonically combines `delta` into the cell via `<>`.
+--     Because `<>` is associative, commutative, and idempotent, concurrent
+--     `lattice-put` calls always converge to the exact same value regardless
+--     of thread interleaving.
+--   * `lattice-is-at-least` tests the derived lattice order (`(want <> cur) == cur`).
+--   * `lattice-freeze` seals the cell against future puts and returns its final value.
+
+import effect/concurrent/mvar as mvar
+import effect/concurrent/atomic as atomic
+import algebra/monoid (Monoid, mempty)
+import algebra/semigroup (Semigroup, (<>))
+import algebra/semilattice (Semilattice, is-at-least)
+import data/result (Result, Ok, Err)
+import effect/concurrent/atomic (Atomic, MemoryOrder, Acquire, SeqCst, load, store)
+import effect/concurrent/mvar (MVar, read)
+import effect/det (Error, FreezeConflict)
+import relation/eq (Eq)
+
+export LatticeCell
+export new, put, is-at-least, freeze
+
+-- | A monotonic semilattice cell. Constructors are private.
+data LatticeCell a
+  | MkLatticeCell: MVar a -> Atomic Bool -> LatticeCell a
+
+-- | Allocate a `LatticeCell a` initialized to `mempty`.
+new: forall a. (ma: Monoid a, sl: Semilattice a) => [MVar] LatticeCell a
+new = MkLatticeCell (mvar/new mempty) (atomic/new False)
+
+-- | Monotonically combine `delta` into the cell using `<>`.
+put: forall a. (sa: Semigroup a, sl: Semilattice a) => LatticeCell a -> a -> [MVar] Result Error Unit
+put (MkLatticeCell state frozen) delta = do
+  is-frozen <- load frozen Acquire
+  case is-frozen of
+    True -> Err (FreezeConflict "Data.Det.LatticeCell: put after freeze")
+    False -> do
+      cur <- mvar/take state
+      let next = cur <> delta
+      mvar/put state next
+      Ok ()
+
+-- | Return `True` if the cell's current value is at least `want` in the
+-- semilattice order.
+is-at-least: forall a. (sa: Semigroup a, eq: Eq a, sl: Semilattice a) => LatticeCell a -> a -> [MVar] Bool
+is-at-least (MkLatticeCell state _) want =
+  semilattice/is-at-least want (read state)
+
+-- | Freeze the cell (rejecting future puts) and return its final converged value.
+freeze: forall a. (Nonempty a) => LatticeCell a -> [MVar] a
+freeze (MkLatticeCell state frozen) =
+  case store frozen True SeqCst of
+    _ -> read state

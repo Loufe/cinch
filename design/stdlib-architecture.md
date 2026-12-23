@@ -1,6 +1,6 @@
 # Standard library architecture
 
-Cinch's standard library lives under `packages/stdlib/` (331 `.cinch` modules across `Algebra`, `Category`, `Crypto`, `Data`, `Effect`, `Function`, `Image`, `Prim`, `Relation`, and `Text`). Checked API documentation is generated from compiled `.cinchif` interfaces into [`library/`](../library/00-index.md) and published with Hoogle-style type search at `/packages/stdlib/`.
+Cinch's standard library lives under `packages/stdlib/` (537 `.cinch` modules, listed in `package.toml`). Checked API documentation is generated from checked interfaces into [`library/`](../library/00-index.md) and published with Hoogle-style type search at `/packages/stdlib/`.
 
 ---
 

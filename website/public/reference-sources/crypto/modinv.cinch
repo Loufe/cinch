@@ -1,0 +1,224 @@
+-- | Constant-time inversion modulo an odd number of at most 256 bits.
+-- The method is Bernstein and Yang's division steps ("Fast constant-time gcd
+-- computation and modular inversion", 2019). Each step halves one of two
+-- numbers that start as the modulus and the input, and 590 steps bring any pair
+-- of that size to its greatest common divisor. The steps are taken 59 at a
+-- time on the low 62 bits alone, which yields a two-by-two transition; the
+-- transition is then applied once to the full numbers and once to the two
+-- coefficients that track the inverse modulo m. Numbers are five signed limbs
+-- of 62 bits, so a row of the transition fits a 128-bit accumulator.
+--
+-- Every input takes the same sequence of operations: there is no branch or
+-- memory access that depends on the value inverted. An inversion costs about
+-- as much as twenty field multiplications, where the exponentiation it
+-- replaces costs more than two hundred and fifty.
+
+import algebra/arithmetic
+import algebra/bits
+import data/machine
+import data/wide
+
+export Words (..), Modulus, modulus, invert
+
+-- | A 256-bit number as four 64-bit words, least significant first.
+#[repr(C, value)]
+data Words = {
+  word0: U64,
+  word1: U64,
+  word2: U64,
+  word3: U64,
+}
+
+-- | Five 62-bit limbs, least significant first, each read as a signed integer.
+#[repr(C, value)]
+data Limbs = {
+  limb0: U64,
+  limb1: U64,
+  limb2: U64,
+  limb3: U64,
+  limb4: U64,
+}
+
+-- | An odd modulus in limbs, with its inverse modulo 2^62.
+#[repr(C, value)]
+data Modulus = {
+  modulus0: U64,
+  modulus1: U64,
+  modulus2: U64,
+  modulus3: U64,
+  modulus4: U64,
+  modulus-inverse: U64,
+}
+
+-- | The transition of a batch of division steps, scaled by 2^62, and the step
+-- counter the next batch starts from.
+#[repr(C, value)]
+data Steps = {
+  steps-u: U64,
+  steps-v: U64,
+  steps-q: U64,
+  steps-r: U64,
+  steps-zeta: U64,
+}
+
+-- | Prepare an odd modulus of at most 256 bits.
+modulus: Words -> Modulus
+modulus m = case limbs-of m of
+  Limbs a b c d e -> Modulus a b c d e (inverse62 a)
+
+-- | The inverse of x modulo m for x in [0, m); the inverse of zero is zero.
+invert: Modulus -> Words -> Words
+invert m x = case m of
+  Modulus m0 m1 m2 m3 m4 _ ->
+    words-of (rounds m 10 18446744073709551615 (Limbs 0 0 0 0 0) (Limbs 1 0 0 0 0) (Limbs m0 m1 m2 m3 m4) (limbs-of x))
+
+-- | Ten batches of 59 steps. Throughout, d f0 = f and e f0 = g modulo m for
+-- the starting f0 = m and g0 = x up to a shared power of two the batches
+-- divide out, so when g reaches zero d is the inverse up to the sign of f.
+rounds: Modulus -> Nat -> U64 -> Limbs -> Limbs -> Limbs -> Limbs -> Limbs
+rounds m left zeta d e f g =
+  if left == 0 then (case f of Limbs _ _ _ _ top -> normalize m top d)
+  else case f of
+    Limbs f0 _ _ _ _ -> case g of
+      Limbs g0 _ _ _ _ -> case steps 59 zeta f0 g0 8 0 0 8 of
+        Steps u v q r next ->
+          rounds m (left - 1) next (row-modulo m u v d e) (row-modulo m q r d e) (row u v f g) (row q r f g)
+
+-- | Division steps on the low bits of f and g. zeta is negative when the next
+-- odd g replaces f. The transition starts at 8 times the identity, so that 59
+-- doublings scale it by 2^62, one limb.
+steps: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> Steps
+steps left zeta f g u v q r =
+  if left == 0 then Steps u v q r zeta
+  else
+    with (add = WrappingAddU64) in with (sub = WrappingSubU64) in
+    let
+      negative = sign-mask zeta
+      odd = (0: U64) - (g & 1)
+      g1 = g + (((f ^ negative) - negative) & odd)
+      q1 = q + (((u ^ negative) - negative) & odd)
+      r1 = r + (((v ^ negative) - negative) & odd)
+      swap = negative & odd
+      f1 = f + (g1 & swap)
+      u1 = u + (q1 & swap)
+      v1 = v + (r1 & swap)
+    in
+    steps (left - 1) ((zeta ^ swap) - 1) f1 (g1 >> (1: U32)) (u1 << (1: U32)) (v1 << (1: U32)) q1 r1
+
+-- | One row of a transition applied to the coefficients: (u d + v e + k m) / 2^62,
+-- where k is the multiple of m that clears the low limb and keeps the result
+-- between -2m and m.
+row-modulo: Modulus -> U64 -> U64 -> Limbs -> Limbs -> Limbs
+row-modulo m u v d e = case m of
+  Modulus m0 m1 m2 m3 m4 inverse -> case d of
+    Limbs d0 d1 d2 d3 d4 -> case e of
+      Limbs e0 e1 e2 e3 e4 ->
+        with (add = WrappingAddI128) in
+        let
+          c0 = product u d0 + product v e0
+          k = multiple inverse u v d4 e4 (wrapping-i128-to-u64 c0)
+          c1 = carry (c0 + product m0 k) + product u d1 + product v e1 + product m1 k
+          c2 = carry c1 + product u d2 + product v e2 + product m2 k
+          c3 = carry c2 + product u d3 + product v e3 + product m3 k
+          c4 = carry c3 + product u d4 + product v e4 + product m4 k
+        in
+        Limbs (low c1) (low c2) (low c3) (low c4) (wrapping-i128-to-u64 (carry c4))
+
+-- | The multiple of the modulus a row adds: m is added for each negative
+-- coefficient the row reads, less whatever leaves the low limb zero.
+multiple: U64 -> U64 -> U64 -> U64 -> U64 -> U64 -> U64
+multiple inverse u v d4 e4 c =
+  with (add = WrappingAddU64) in with (sub = WrappingSubU64) in with (mul = WrappingMulU64) in
+  let k = (u & sign-mask d4) + (v & sign-mask e4) in
+  k - low62 (inverse * c + k)
+
+-- | One row of a transition applied to the numbers themselves: (u f + v g) / 2^62, exactly.
+row: U64 -> U64 -> Limbs -> Limbs -> Limbs
+row u v f g = case f of
+  Limbs f0 f1 f2 f3 f4 -> case g of
+    Limbs g0 g1 g2 g3 g4 ->
+      with (add = WrappingAddI128) in
+      let
+        c1 = carry (product u f0 + product v g0) + product u f1 + product v g1
+        c2 = carry c1 + product u f2 + product v g2
+        c3 = carry c2 + product u f3 + product v g3
+        c4 = carry c3 + product u f4 + product v g4
+      in
+      Limbs (low c1) (low c2) (low c3) (low c4) (wrapping-i128-to-u64 (carry c4))
+
+-- | Bring d from (-2m, m) into [0, m), negating it when f ended negative.
+normalize: Modulus -> U64 -> Limbs -> Limbs
+normalize m sign d = case m of
+  Modulus m0 m1 m2 m3 m4 _ -> case d of
+    Limbs d0 d1 d2 d3 d4 ->
+      with (add = WrappingAddU64) in with (sub = WrappingSubU64) in
+      let
+        lift = sign-mask d4
+        negate = sign-mask sign
+        a0 = ((d0 + (m0 & lift)) ^ negate) - negate
+        a1 = (((d1 + (m1 & lift)) ^ negate) - negate) + shift62 a0
+        a2 = (((d2 + (m2 & lift)) ^ negate) - negate) + shift62 a1
+        a3 = (((d3 + (m3 & lift)) ^ negate) - negate) + shift62 a2
+        a4 = (((d4 + (m4 & lift)) ^ negate) - negate) + shift62 a3
+        again = sign-mask a4
+        b0 = low62 a0 + (m0 & again)
+        b1 = low62 a1 + (m1 & again) + shift62 b0
+        b2 = low62 a2 + (m2 & again) + shift62 b1
+        b3 = low62 a3 + (m3 & again) + shift62 b2
+        b4 = a4 + (m4 & again) + shift62 b3
+      in
+      Limbs (low62 b0) (low62 b1) (low62 b2) (low62 b3) b4
+
+-- | The inverse of an odd number modulo 2^62. An odd number is its own
+-- inverse modulo 8, and each Newton step doubles the bits that are right.
+inverse62: U64 -> U64
+inverse62 m =
+  with (sub = WrappingSubU64) in with (mul = WrappingMulU64) in
+  let
+    x6 = m * ((2: U64) - m * m)
+    x12 = x6 * ((2: U64) - m * x6)
+    x24 = x12 * ((2: U64) - m * x12)
+    x48 = x24 * ((2: U64) - m * x24)
+    x96 = x48 * ((2: U64) - m * x48)
+  in
+  low62 x96
+
+-- | Four 64-bit words as five 62-bit limbs.
+limbs-of: Words -> Limbs
+limbs-of w = case w of
+  Words a b c d ->
+    Limbs (low62 a) (low62 ((a >> (62: U32)) | (b << (2: U32)))) (low62 ((b >> (60: U32)) | (c << (4: U32))))
+      (low62 ((c >> (58: U32)) | (d << (6: U32)))) (d >> (56: U32))
+
+-- | Five limbs in [0, 2^62) holding a number below 2^256, as four 64-bit words.
+words-of: Limbs -> Words
+words-of l = case l of
+  Limbs a b c d e ->
+    Words (a | (b << (62: U32))) ((b >> (2: U32)) | (c << (60: U32))) ((c >> (4: U32)) | (d << (58: U32)))
+      ((d >> (6: U32)) | (e << (56: U32)))
+
+-- | The 128-bit product of two limbs read as signed integers.
+product: U64 -> U64 -> I128
+product a b =
+  with (mul = WrappingMulI128) in
+  i64-to-i128 (wrapping-u64-to-i64 a) * i64-to-i128 (wrapping-u64-to-i64 b)
+
+-- | Drop the low limb of an accumulator, keeping its sign.
+carry: I128 -> I128
+carry c = wrapping-shr-i128 c 62
+
+-- | The low limb of an accumulator.
+low: I128 -> U64
+low c = low62 (wrapping-i128-to-u64 c)
+
+-- | The low 62 bits.
+low62: U64 -> U64
+low62 x = x & 4611686018427387903
+
+-- | All ones when the limb is negative, zero otherwise.
+sign-mask: U64 -> U64
+sign-mask x = wrapping-i64-to-u64 (wrapping-shr-i64 (wrapping-u64-to-i64 x) 63)
+
+-- | A limb divided by 2^62, rounding down.
+shift62: U64 -> U64
+shift62 x = wrapping-i64-to-u64 (wrapping-shr-i64 (wrapping-u64-to-i64 x) 62)

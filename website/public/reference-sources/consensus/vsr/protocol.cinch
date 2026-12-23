@@ -1,0 +1,607 @@
+-- | Zero-allocation (`#[no-alloc]`) fixed-size binary wire framing, quorum
+-- arithmetic, and LRAT-verified Castagnoli CRC32C message validation for
+-- Viewstamped Replication Revisited (Liskov & Cowling 2012) (`Consensus.Vsr.Protocol`).
+--
+-- Designed for strict JPL / TigerBeetle-style static memory determinism:
+--   * Exact 64-byte `#[repr(C, value)]` `VsrHeader` with natural 8-byte
+--     alignment and zero implicit compiler padding.
+--   * All 10 VSR wire message kinds (`Prepare`, `PrepareOk`, `Commit`,
+--     `StartViewChange`, `DoViewChange`, `StartView`, `RequestPrepare`,
+--     `Recovery`, `RecoveryResponse`, `Ping`) and 3 replica statuses
+--     (`VsrNormal`, `VsrViewChange`, `VsrRecovering`).
+--   * Constant-time branchless SWAR `vsr-popcount-u32`, quorum helpers
+--     (`vsr-quorum-size`, `vsr-primary-for-view`), and zero-allocation raw DMA
+--     codecs (`vsr-encode-msg-raw`, `vsr-validate-msg-raw`, `vsr-decode-msg-raw`)
+--     rejecting bad magic, version, kind, truncation, or CRC32C tamper.
+
+import engine/simd/crc32c as crc32c
+import data/bool
+import data/core
+import data/machine
+import engine/simd/crc32c (finish, update-dma)
+import prim/atomic
+import prim/simd-ext
+
+-- Wire constants & validation status codes
+export wire-magic, wire-version, header-size, max-payload-bytes
+export decode-ok, decode-truncated, decode-bad-magic
+export decode-bad-version, decode-bad-kind, decode-bad-crc, decode-bad-length
+
+-- Message kinds & replica statuses (both U8 wire codes and algebraic enums)
+export MsgKind, Prepare, PrepareOk, Commit, StartViewChange
+export DoViewChange, StartView, RequestPrepare, Recovery, RecoveryResponse, Ping
+export kind-prepare, kind-prepare-ok, kind-commit, kind-start-view-change
+export kind-do-view-change, kind-start-view, kind-request-prepare
+export kind-recovery, kind-recovery-response, kind-ping
+export msg-kind-to-u8, msg-kind-from-u8, kind-is-valid
+export Status, Normal, ViewChange, Recovering
+export status-normal, status-view-change, status-recovering
+export status-to-u8, status-from-u8
+
+-- Unboxed 64-byte POD wire header
+export Header (..), header-make, header-invalid, header-is-valid
+
+-- Quorum, primary rotation, and bitmask helpers
+export quorum-size, f-size, primary-for-view, popcount-u32, replica-bit
+
+-- DMA memory & LRAT-verified Castagnoli CRC32C wire codecs
+export copy-dma, zero-dma, payload-hash-raw
+export compute-crc-raw, encode-header-raw, decode-header-raw
+export encode-msg-raw, validate-msg-raw, decode-msg-raw
+
+-- =========================================================================
+-- 0. Internal #[no-alloc] boolean & word-packing helpers
+-- =========================================================================
+
+-- | Internal `#[no-alloc]` boolean true avoiding heap constructor allocation.
+#[inline(always)]
+#[no-alloc]
+na-true: Bool
+na-true = eq-u32 0 0
+
+-- | Internal `#[no-alloc]` boolean false avoiding heap constructor allocation.
+#[inline(always)]
+#[no-alloc]
+na-false: Bool
+na-false = eq-u32 0 1
+
+-- | Internal `#[no-alloc]` short-circuiting boolean conjunction.
+#[inline(always)]
+#[no-alloc]
+na-and: Bool -> Bool -> Bool
+na-and a b = if a then b else na-false
+
+-- | Internal `#[no-alloc]` short-circuiting boolean disjunction.
+#[inline(always)]
+#[no-alloc]
+na-or: Bool -> Bool -> Bool
+na-or a b = if a then na-true else b
+
+-- | Pack `(version, kind, flags)` into one little-endian `U32` word.
+#[inline(always)]
+#[no-alloc]
+pack-vkf: U8 -> U8 -> U16 -> U32
+pack-vkf ver kind flags =
+  bit-or-u32
+    (bit-or-u32 (u8-to-u32 ver) (wrapping-shl-u32 (u8-to-u32 kind) 8))
+    (wrapping-shl-u32 (u16-to-u32 flags) 16)
+
+-- =========================================================================
+-- 1. Wire Constants, Message Kinds, Replica Statuses & Decode Status Codes
+-- =========================================================================
+
+-- | 32-bit VSR wire protocol magic (`0x56535231`, ASCII `"VSR1"`).
+#[inline(always)]
+#[no-alloc]
+wire-magic: U32
+wire-magic = 0x56535231
+
+-- | VSR binary wire format version (`1`).
+#[inline(always)]
+#[no-alloc]
+wire-version: U8
+wire-version = 1
+
+-- | Fixed byte length of `VsrHeader` (`64` bytes).
+#[inline(always)]
+#[no-alloc]
+header-size: U32
+header-size = 64
+
+-- | Maximum single-frame payload length in bytes (`65472` bytes = 64 KiB - 64B).
+#[inline(always)]
+#[no-alloc]
+max-payload-bytes: U32
+max-payload-bytes = 65472
+
+-- | Decode validation status: wire frame is valid and CRC32C-verified (`0`).
+#[inline(always)]
+#[no-alloc]
+decode-ok: U32
+decode-ok = 0
+
+-- | Decode validation status: buffer shorter than 64B header or declared payload (`1`).
+#[inline(always)]
+#[no-alloc]
+decode-truncated: U32
+decode-truncated = 1
+
+-- | Decode validation status: header magic does not match `vsr-wire-magic` (`2`).
+#[inline(always)]
+#[no-alloc]
+decode-bad-magic: U32
+decode-bad-magic = 2
+
+-- | Decode validation status: protocol version does not match `vsr-wire-version` (`3`).
+#[inline(always)]
+#[no-alloc]
+decode-bad-version: U32
+decode-bad-version = 3
+
+-- | Decode validation status: message kind is outside `1..10` (`4`).
+#[inline(always)]
+#[no-alloc]
+decode-bad-kind: U32
+decode-bad-kind = 4
+
+-- | Decode validation status: Castagnoli CRC32C mismatch (tamper or corruption) (`5`).
+#[inline(always)]
+#[no-alloc]
+decode-bad-crc: U32
+decode-bad-crc = 5
+
+-- | Decode validation status: declared `payload-len` exceeds `vsr-max-payload-bytes` (`6`).
+#[inline(always)]
+#[no-alloc]
+decode-bad-length: U32
+decode-bad-length = 6
+
+-- | Wire code for `Prepare` message (`1`).
+#[inline(always)]
+#[no-alloc]
+kind-prepare: U8
+kind-prepare = 1
+
+-- | Wire code for `PrepareOk` message (`2`).
+#[inline(always)]
+#[no-alloc]
+kind-prepare-ok: U8
+kind-prepare-ok = 2
+
+-- | Wire code for `Commit` message (`3`).
+#[inline(always)]
+#[no-alloc]
+kind-commit: U8
+kind-commit = 3
+
+-- | Wire code for `StartViewChange` message (`4`).
+#[inline(always)]
+#[no-alloc]
+kind-start-view-change: U8
+kind-start-view-change = 4
+
+-- | Wire code for `DoViewChange` message (`5`).
+#[inline(always)]
+#[no-alloc]
+kind-do-view-change: U8
+kind-do-view-change = 5
+
+-- | Wire code for `StartView` message (`6`).
+#[inline(always)]
+#[no-alloc]
+kind-start-view: U8
+kind-start-view = 6
+
+-- | Wire code for `RequestPrepare` gap-repair message (`7`).
+#[inline(always)]
+#[no-alloc]
+kind-request-prepare: U8
+kind-request-prepare = 7
+
+-- | Wire code for `Recovery` message (`8`).
+#[inline(always)]
+#[no-alloc]
+kind-recovery: U8
+kind-recovery = 8
+
+-- | Wire code for `RecoveryResponse` message (`9`).
+#[inline(always)]
+#[no-alloc]
+kind-recovery-response: U8
+kind-recovery-response = 9
+
+-- | Wire code for `Ping` liveness heartbeat (`10`).
+#[inline(always)]
+#[no-alloc]
+kind-ping: U8
+kind-ping = 10
+
+-- | Algebraic enumeration of VSR wire message kinds (`1..10`).
+data MsgKind
+  -- | Primary-to-backup log entry replication (`1`).
+  | Prepare: MsgKind
+  -- | Backup-to-primary prepare acknowledgement (`2`).
+  | PrepareOk: MsgKind
+  -- | Primary-to-backup commit watermark broadcast (`3`).
+  | Commit: MsgKind
+  -- | View-change initiation broadcast (`4`).
+  | StartViewChange: MsgKind
+  -- | Quorum log-suffix transfer to new primary (`5`).
+  | DoViewChange: MsgKind
+  -- | New primary authoritative view & log installation (`6`).
+  | StartView: MsgKind
+  -- | Backup-to-primary missing-op gap repair request (`7`).
+  | RequestPrepare: MsgKind
+  -- | Recovering or lagging replica catch-up request (`8`).
+  | Recovery: MsgKind
+  -- | Peer response to a `Recovery` request (`9`).
+  | RecoveryResponse: MsgKind
+  -- | Lightweight liveness ping (`10`).
+  | Ping: MsgKind
+
+-- | Encode a `VsrMsgKind` constructor to its frozen `U8` wire opcode (`1..10`).
+#[inline(always)]
+#[no-alloc]
+msg-kind-to-u8: MsgKind -> U8
+msg-kind-to-u8 k = case k of
+  Prepare -> kind-prepare
+  PrepareOk -> kind-prepare-ok
+  Commit -> kind-commit
+  StartViewChange -> kind-start-view-change
+  DoViewChange -> kind-do-view-change
+  StartView -> kind-start-view
+  RequestPrepare -> kind-request-prepare
+  Recovery -> kind-recovery
+  RecoveryResponse -> kind-recovery-response
+  Ping -> kind-ping
+
+-- | Decode a `U8` wire opcode (`1..10`) to `VsrMsgKind` (defaults to `VsrPing`).
+msg-kind-from-u8: U8 -> MsgKind
+msg-kind-from-u8 code =
+  if eq-u8 code 1 then Prepare
+  else if eq-u8 code 2 then PrepareOk
+  else if eq-u8 code 3 then Commit
+  else if eq-u8 code 4 then StartViewChange
+  else if eq-u8 code 5 then DoViewChange
+  else if eq-u8 code 6 then StartView
+  else if eq-u8 code 7 then RequestPrepare
+  else if eq-u8 code 8 then Recovery
+  else if eq-u8 code 9 then RecoveryResponse
+  else Ping
+
+-- | Return `True` iff `kind` is a valid VSR wire opcode in `1..10`.
+#[inline(always)]
+#[no-alloc]
+kind-is-valid: U8 -> Bool
+kind-is-valid kind = na-and (ge-u8 kind 1) (le-u8 kind 10)
+
+-- | Wire/state code for `VsrNormal` replica status (`0`).
+#[inline(always)]
+#[no-alloc]
+status-normal: U8
+status-normal = 0
+
+-- | Wire/state code for `VsrViewChange` replica status (`1`).
+#[inline(always)]
+#[no-alloc]
+status-view-change: U8
+status-view-change = 1
+
+-- | Wire/state code for `VsrRecovering` replica status (`2`).
+#[inline(always)]
+#[no-alloc]
+status-recovering: U8
+status-recovering = 2
+
+-- | Operational phase of a VSR replica (`Normal`, `ViewChange`, `Recovering`).
+data Status
+  -- | Normal log replication (`0`).
+  | Normal: Status
+  -- | View change protocol in progress (`1`).
+  | ViewChange: Status
+  -- | Crash recovery catching up from WAL/peers (`2`).
+  | Recovering: Status
+
+-- | Convert `VsrStatus` to its `U8` code (`0..2`).
+#[inline(always)]
+#[no-alloc]
+status-to-u8: Status -> U8
+status-to-u8 st = case st of
+  Normal -> status-normal
+  ViewChange -> status-view-change
+  Recovering -> status-recovering
+
+-- | Convert a `U8` status code (`0..2`) to `VsrStatus`.
+status-from-u8: U8 -> Status
+status-from-u8 code =
+  if eq-u8 code 0 then Normal
+  else if eq-u8 code 1 then ViewChange
+  else Recovering
+
+-- =========================================================================
+-- 2. Exact 64-Byte `#[repr(C, value)]` `VsrHeader`
+-- =========================================================================
+
+-- | Exact 64-byte `#[repr(C, value)]` VSR wire message header with natural
+-- alignment (zero implicit padding) and Castagnoli CRC32C protection.
+--
+-- Little-endian wire layout (64 bytes):
+--   * `+0 ` : `vsr-magic`       (`U32`: `0x56535231`, `"VSR1"`)
+--   * `+4 ` : `vsr-version`     (`U8`:  `1`)
+--   * `+5 ` : `vsr-kind`        (`U8`:  `1..10`)
+--   * `+6 ` : `vsr-flags`       (`U16`: flags / decode status on invalid sentinel)
+--   * `+8 ` : `vsr-cluster-id`  (`U32`: cluster identifier)
+--   * `+12` : `vsr-replica-id`  (`U32`: sender replica identifier)
+--   * `+16` : `vsr-view`        (`U64`: view number)
+--   * `+24` : `vsr-op`          (`U64`: operation index or repair target op)
+--   * `+32` : `vsr-commit`      (`U64`: commit watermark)
+--   * `+40` : `vsr-normal-view` (`U64`: highest view in which sender was `Normal`)
+--   * `+48` : `vsr-payload-len` (`U32`: payload bytes following this 64B header)
+--   * `+52` : `vsr-crc32c`      (`U32`: Castagnoli CRC32C over header + payload)
+--   * `+56` : `vsr-aux`         (`U64`: payload hash / recovery nonce / aux word)
+#[repr(C, value)]
+data Header = {
+  -- | Protocol magic (`0x56535231`, `"VSR1"`).
+  vsr-magic: U32,
+  -- | Protocol wire version (`1`).
+  vsr-version: U8,
+  -- | VSR message kind (`1..10`).
+  vsr-kind: U8,
+  -- | Message flags (`0` on valid wire frames; error code on invalid sentinel).
+  vsr-flags: U16,
+  -- | Logical cluster identifier.
+  vsr-cluster-id: U32,
+  -- | Sender replica identifier (`0..cluster-size-1`).
+  vsr-replica-id: U32,
+  -- | Current view number of the message.
+  vsr-view: U64,
+  -- | Log operation index (`op-num` or target repair op).
+  vsr-op: U64,
+  -- | Highest known committed log index (`commit-num`).
+  vsr-commit: U64,
+  -- | Highest view in which sender operated in `VsrNormal` status.
+  vsr-normal-view: U64,
+  -- | Byte length of the variable payload immediately following this header.
+  vsr-payload-len: U32,
+  -- | Finalized LRAT-verified Castagnoli CRC32C over header fields + payload.
+  vsr-crc32c: U32,
+  -- | Auxiliary 64-bit metadata (payload digest, nonce, or target view).
+  vsr-aux: U64,
+
+}
+-- | Construct a valid `VsrHeader` ready for encoding via `vsr-encode-msg-raw`.
+#[inline(always)]
+#[no-alloc]
+header-make: U8 -> U32 -> U32 -> U64 -> U64 -> U64 -> U64 -> U32 -> U64 -> Header
+header-make kind cluster-id replica-id view op commit normal-view payload-len aux =
+  Header wire-magic wire-version kind 0 cluster-id replica-id view op commit normal-view payload-len 0 aux
+
+-- | Construct an invalid sentinel `VsrHeader` carrying error code `err-code` in `vsr-flags`.
+#[inline(always)]
+#[no-alloc]
+header-invalid: U32 -> Header
+header-invalid err-code =
+  Header 0 0 0 (wrapping-u32-to-u16 err-code) 0 0 0 0 0 0 0 0 0
+
+-- | Return `True` iff `hdr` has valid VSR magic, version, and message kind.
+#[inline(always)]
+#[no-alloc]
+header-is-valid: Header -> Bool
+header-is-valid hdr =
+  na-and
+    (na-and (eq-u32 hdr.vsr-magic wire-magic) (eq-u8 hdr.vsr-version wire-version))
+    (kind-is-valid hdr.vsr-kind)
+
+-- =========================================================================
+-- 3. Quorum, Primary Rotation & Branchless SWAR Bitmask Helpers
+-- =========================================================================
+
+-- | Return the strict majority quorum size `f + 1 = (n / 2) + 1` for a cluster
+-- of `n` replicas (`3 -> 2`, `5 -> 3`, `1 -> 1`, `0 -> 0`).
+#[inline(always)]
+#[no-alloc]
+quorum-size: U32 -> U32
+quorum-size n =
+  if eq-u32 n 0 then 0
+  else wrapping-add-u32 (wrapping-shr-u32 n 1) 1
+
+-- | Return the maximum tolerated crash faults `f = (n - 1) / 2` (`3 -> 1`, `5 -> 2`).
+#[inline(always)]
+#[no-alloc]
+f-size: U32 -> U32
+f-size n =
+  if le-u32 n 1 then 0
+  else wrapping-shr-u32 (wrapping-sub-u32 n 1) 1
+
+-- | Deterministic round-robin primary replica index `view % n` (`0` when `n == 0`).
+#[inline(always)]
+#[no-alloc]
+primary-for-view: U64 -> U32 -> U32
+primary-for-view view n =
+  let n64 = u32-to-u64 n in
+  case decide (n64 /= 0) of
+    Yes _ -> wrapping-u64-to-u32 (rem-u64 view n64)
+    No _ -> 0
+
+-- | Branchless O(1) SWAR bitmask population count for 32-bit quorum masks.
+#[inline(always)]
+#[no-alloc]
+popcount-u32: U32 -> U32
+popcount-u32 x =
+  let a = wrapping-sub-u32 x (bit-and-u32 (wrapping-shr-u32 x 1) 0x55555555) in
+  let b = wrapping-add-u32 (bit-and-u32 a 0x33333333) (bit-and-u32 (wrapping-shr-u32 a 2) 0x33333333) in
+  let c = bit-and-u32 (wrapping-add-u32 b (wrapping-shr-u32 b 4)) 0x0F0F0F0F in
+  wrapping-shr-u32 (wrapping-mul-u32 c 0x01010101) 24
+
+-- | Single-bit mask `1 << replica-id` for replica IDs `< 32` (`0` otherwise).
+#[inline(always)]
+#[no-alloc]
+replica-bit: U32 -> U32
+replica-bit rid =
+  if lt-u32 rid 32 then wrapping-shl-u32 1 rid else 0
+
+-- =========================================================================
+-- 4. Zero-Alloc DMA Memory & Payload Digest Helpers
+-- =========================================================================
+
+-- | Byte-copy tail loop for `vsr-copy-dma`.
+#[no-alloc]
+vsr-copy-dma-tail: I64 -> I64 -> U32 -> [MVar] Unit
+vsr-copy-dma-tail dst src rem =
+  if eq-u32 rem 0 then ()
+  else do
+    b <- raw-load-u8 src
+    raw-store-u8 dst b
+    vsr-copy-dma-tail (wrapping-add-i64 dst 1) (wrapping-add-i64 src 1) (wrapping-sub-u32 rem 1)
+
+-- | Copy `len` raw DMA bytes from `src` to `dst` using 8-byte + 1-byte transfers.
+#[no-alloc]
+copy-dma: I64 -> I64 -> U32 -> [MVar] Unit
+copy-dma dst src len =
+  if ge-u32 len 8 then do
+    w <- raw-load-u64 src
+    raw-store-u64 dst w
+    copy-dma (wrapping-add-i64 dst 8) (wrapping-add-i64 src 8) (wrapping-sub-u32 len 8)
+  else vsr-copy-dma-tail dst src len
+
+-- | Byte-zero tail loop for `vsr-zero-dma`.
+#[no-alloc]
+vsr-zero-dma-tail: I64 -> U32 -> [MVar] Unit
+vsr-zero-dma-tail dst rem =
+  if eq-u32 rem 0 then ()
+  else do
+    raw-store-u8 dst 0
+    vsr-zero-dma-tail (wrapping-add-i64 dst 1) (wrapping-sub-u32 rem 1)
+
+-- | Zero-fill `len` raw DMA bytes starting at `dst` using 8-byte + 1-byte stores.
+#[no-alloc]
+zero-dma: I64 -> U32 -> [MVar] Unit
+zero-dma dst len =
+  if ge-u32 len 8 then do
+    raw-store-u64 dst 0
+    zero-dma (wrapping-add-i64 dst 8) (wrapping-sub-u32 len 8)
+  else vsr-zero-dma-tail dst len
+
+-- | Compute a deterministic 64-bit payload digest over `len` raw DMA bytes at
+-- `addr` using dual-seeded LRAT-verified Castagnoli CRC32C (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+payload-hash-raw: I64 -> U32 -> [MVar] U64
+payload-hash-raw addr len = do
+  c-lo <- update-dma (hw-crc32c-u32 crc32c/init len) addr len
+  c-hi <- update-dma (hw-crc32c-u32 0x9E3779B9 len) addr len
+  let lo = finish c-lo
+  let hi = finish c-hi
+  bit-or-u64 (u32-to-u64 lo) (wrapping-shl-u64 (u32-to-u64 hi) 32)
+
+-- =========================================================================
+-- 5. LRAT-Verified Castagnoli CRC32C & Raw DMA Wire Codecs
+-- =========================================================================
+
+-- | Compute finalized Castagnoli CRC32C over all authenticated fields of `hdr`
+-- (excluding `vsr-crc32c`) plus `payload-len` raw DMA payload bytes at `payload-addr`.
+#[inline(always)]
+#[no-alloc]
+compute-crc-raw: Header -> I64 -> U32 -> [MVar] U32
+compute-crc-raw hdr payload-addr payload-len = do
+  let c0 = hw-crc32c-u32 crc32c/init hdr.vsr-magic
+  let c1 = hw-crc32c-u32 c0 (pack-vkf hdr.vsr-version hdr.vsr-kind hdr.vsr-flags)
+  let c2 = hw-crc32c-u32 c1 hdr.vsr-cluster-id
+  let c3 = hw-crc32c-u32 c2 hdr.vsr-replica-id
+  let c4 = hw-crc32c-u64 c3 hdr.vsr-view
+  let c5 = hw-crc32c-u64 c4 hdr.vsr-op
+  let c6 = hw-crc32c-u64 c5 hdr.vsr-commit
+  let c7 = hw-crc32c-u64 c6 hdr.vsr-normal-view
+  let c8 = hw-crc32c-u32 c7 payload-len
+  let c9 = hw-crc32c-u64 c8 hdr.vsr-aux
+  c10 <- update-dma c9 payload-addr payload-len
+  finish c10
+
+-- | Store a 64-byte `VsrHeader` directly into raw DMA address `dst`.
+#[inline(always)]
+#[no-alloc]
+encode-header-raw: I64 -> Header -> [MVar] Unit
+encode-header-raw dst hdr = do
+  raw-store-u32 dst hdr.vsr-magic
+  raw-store-u32 (wrapping-add-i64 dst 4) (pack-vkf hdr.vsr-version hdr.vsr-kind hdr.vsr-flags)
+  raw-store-u32 (wrapping-add-i64 dst 8) hdr.vsr-cluster-id
+  raw-store-u32 (wrapping-add-i64 dst 12) hdr.vsr-replica-id
+  raw-store-u64 (wrapping-add-i64 dst 16) hdr.vsr-view
+  raw-store-u64 (wrapping-add-i64 dst 24) hdr.vsr-op
+  raw-store-u64 (wrapping-add-i64 dst 32) hdr.vsr-commit
+  raw-store-u64 (wrapping-add-i64 dst 40) hdr.vsr-normal-view
+  raw-store-u32 (wrapping-add-i64 dst 48) hdr.vsr-payload-len
+  raw-store-u32 (wrapping-add-i64 dst 52) hdr.vsr-crc32c
+  raw-store-u64 (wrapping-add-i64 dst 56) hdr.vsr-aux
+
+-- | Load a 64-byte `VsrHeader` directly from raw DMA address `src`.
+#[inline(always)]
+#[no-alloc]
+decode-header-raw: I64 -> [MVar] Header
+decode-header-raw src = do
+  magic <- raw-load-u32 src
+  vkf <- raw-load-u32 (wrapping-add-i64 src 4)
+  let ver = wrapping-u32-to-u8 vkf
+  let kind = wrapping-u32-to-u8 (wrapping-shr-u32 vkf 8)
+  let flags = wrapping-u32-to-u16 (wrapping-shr-u32 vkf 16)
+  cid <- raw-load-u32 (wrapping-add-i64 src 8)
+  rid <- raw-load-u32 (wrapping-add-i64 src 12)
+  view <- raw-load-u64 (wrapping-add-i64 src 16)
+  op <- raw-load-u64 (wrapping-add-i64 src 24)
+  commit <- raw-load-u64 (wrapping-add-i64 src 32)
+  nview <- raw-load-u64 (wrapping-add-i64 src 40)
+  plen <- raw-load-u32 (wrapping-add-i64 src 48)
+  crc <- raw-load-u32 (wrapping-add-i64 src 52)
+  aux <- raw-load-u64 (wrapping-add-i64 src 56)
+  Header magic ver kind flags cid rid view op commit nview plen crc aux
+
+-- | Encode a complete VSR wire message (`64B` header with LRAT-verified
+-- Castagnoli CRC32C + `payload-len` bytes from `payload-addr`) into `dst`
+-- (`dst-cap` bytes). Returns total wire length (`64 + payload-len`) or `0`
+-- if `payload-len` exceeds `vsr-max-payload-bytes` or `dst-cap`.
+#[no-alloc]
+encode-msg-raw: I64 -> U32 -> Header -> I64 -> U32 -> [MVar] U32
+encode-msg-raw dst dst-cap hdr payload-addr payload-len =
+  if gt-u32 payload-len max-payload-bytes then 0
+  else
+    let total = wrapping-add-u32 header-size payload-len in
+    if gt-u32 total dst-cap then 0
+    else do
+      let p-dst = wrapping-add-i64 dst 64
+      _ <- if gt-u32 payload-len 0 then copy-dma p-dst payload-addr payload-len else ()
+      let h0 = Header wire-magic wire-version hdr.vsr-kind hdr.vsr-flags hdr.vsr-cluster-id hdr.vsr-replica-id hdr.vsr-view hdr.vsr-op hdr.vsr-commit hdr.vsr-normal-view payload-len 0 hdr.vsr-aux
+      crc <- compute-crc-raw h0 p-dst payload-len
+      let h1 = Header wire-magic wire-version hdr.vsr-kind hdr.vsr-flags hdr.vsr-cluster-id hdr.vsr-replica-id hdr.vsr-view hdr.vsr-op hdr.vsr-commit hdr.vsr-normal-view payload-len crc hdr.vsr-aux
+      encode-header-raw dst h1
+      total
+
+-- | Validate an encoded VSR wire message at `src` (`buf-len` bytes), checking
+-- header bounds, magic `"VSR1"`, version `1`, kind `1..10`, payload bounds,
+-- and Castagnoli CRC32C over header + payload.
+-- Returns `vsr-decode-ok` (`0`) or a specific non-zero rejection code.
+#[no-alloc]
+validate-msg-raw: I64 -> U32 -> [MVar] U32
+validate-msg-raw src buf-len =
+  if lt-u32 buf-len header-size then decode-truncated
+  else do
+    hdr <- decode-header-raw src
+    if ne-u32 hdr.vsr-magic wire-magic then decode-bad-magic
+      else if ne-u8 hdr.vsr-version wire-version then decode-bad-version
+      else if if kind-is-valid hdr.vsr-kind then na-false else na-true then decode-bad-kind
+      else if gt-u32 hdr.vsr-payload-len max-payload-bytes then decode-bad-length
+      else
+        let total = wrapping-add-u32 header-size hdr.vsr-payload-len in
+        if gt-u32 total buf-len then decode-truncated
+        else do
+          expect-crc <- compute-crc-raw hdr (wrapping-add-i64 src 64) hdr.vsr-payload-len
+          if eq-u32 hdr.vsr-crc32c expect-crc then decode-ok else decode-bad-crc
+
+-- | Validate and decode a VSR wire message at `src` (`buf-len` bytes).
+-- Returns the authenticated `VsrHeader` (`vsr-header-is-valid == True`) on
+-- success, or `vsr-header-invalid err-code` on bad magic, version, kind,
+-- truncation, or CRC32C tamper.
+#[no-alloc]
+decode-msg-raw: I64 -> U32 -> [MVar] Header
+decode-msg-raw src buf-len = do
+  st <- validate-msg-raw src buf-len
+  if eq-u32 st decode-ok then decode-header-raw src else header-invalid st

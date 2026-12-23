@@ -46,7 +46,7 @@ fn textproto_matches_reference_framing() {
         checks.push(format!("dot-read-case {} {} {}", s(&row["input"]), if row["ok"].as_bool().unwrap() { "True" } else { "False" }, s(&row["output"])));
     }
     for row in f["dot_writes"].as_array().unwrap() {
-        checks.push(format!("hex (dot-encode (input {})) == {}", s(&row["input"]), s(&row["output"])));
+        checks.push(format!("hex (text-proto/dot-encode (input {})) == {}", s(&row["input"]), s(&row["output"])));
     }
     checks.push("header-api ()".into());
     run(&checks);

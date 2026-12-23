@@ -69,7 +69,7 @@ fn neg(inner: String) -> String {
 fn resolution_program(base: &str, pairs: &[(&str, &str)]) -> String {
     assert!(!pairs.is_empty() && pairs.len() <= 8);
     let mut s = String::from(common::cinch_corpus::source("lib_uri_ipaddr", "resolution_program"));
-    s.push_str("\n  checks b =\n");
+    s.push_str("\nchecks b =\n");
     for (i, (r, e)) in pairs.iter().enumerate() {
         s.push_str(&format!(
             "    let c{} = if resolve-eq b {r:?} {e:?} then 0 else {} in\n",
@@ -81,7 +81,7 @@ fn resolution_program(base: &str, pairs: &[(&str, &str)]) -> String {
     s.push_str(&format!("    {}\n", sum.join(" + ")));
     s.push_str(common::cinch_corpus::source("lib_uri_ipaddr", "resolution_program_2"));
     s.push_str(&format!(
-        "  main = case uri/parse {base:?} of\n    Err _ -> 255\n    Ok b -> checks b\n"
+        "main = case uri/parse {base:?} of\n  Err _ -> 255\n  Ok b -> checks b\n"
     ));
     s
 }

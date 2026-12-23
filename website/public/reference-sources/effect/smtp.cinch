@@ -1,0 +1,681 @@
+-- | An SMTP client over Effect.Net and Effect.Tls (RFC 5321, RFC 3207): greeting, EHLO with a HELO fallback,
+-- extensions, implicit TLS 1.3 and STARTTLS upgrades, PLAIN and CRAM-MD5 authentication, envelope commands,
+-- message data, verification, reset and quit, plus one-call send-mail helpers.
+--
+-- A client is an explicit value: the socket or TLS connection, the bytes read ahead of the current reply, the
+-- server's name, the name to greet with, the greeting state and whether the client is still open. Every operation
+-- returns its result together with the next client, so the greeting state machine (not greeted, greeted
+-- with or without extensions, or greeting failed for good) is visible in the types. The first command
+-- that needs a greeting sends EHLO, falling back to HELO when EHLO is refused; a failed greeting is
+-- remembered and returned by every later command. Over plaintext sockets PLAIN authentication is only
+-- offered to the local machine; over `SmtpTlsClient` (via `smtp-dial-tls` or `smtp-starttls`) PLAIN
+-- authentication is allowed to remote hosts over the encrypted TLS 1.3 link.
+
+import text/smtp as smtp
+import effect/net as net
+import crypto/tls as crypto-tls
+import effect/tls as effect-tls
+import data/bool as bool
+import data/string as string
+import crypto/tls (config-with-server-name, config-server-name)
+import data/bytes
+import data/bytes/build as build
+import data/list
+import data/machine (max-bound-u64, wrapping-i64-to-u64)
+import data/nat
+import data/result hiding (map, from)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare, slice)
+import effect/net (NotFound, PermissionDenied, InvalidArgument, TimedOut, Cancelled, Socket, connect)
+import effect/tls (io-error-message, Conn, client)
+import text/base64 (encode, decode)
+import text/smtp (
+  SmtpReplyError, SmtpProtocolError, SmtpEof, SmtpNetError, SmtpHelloTooLate, SmtpNoAuth,
+  SmtpBadChallenge, SmtpClosed, Reply, reply-code, reply-message, ReplyReader, NeedLine, reply-reader,
+  reply-line, validate-line, strip-line, dot-encode, extension-lookup, auth-mechanisms, Auth,
+  auth-start, auth-next)
+
+export Client (..), dial, hello, extension, auth, mail, rcpt, smtp-data
+export verify, reset, noop, quit, close, send-mail, auth-offered
+export TlsClient (..), dial-tls, starttls
+export tls-hello, tls-extension, tls-auth-offered, tls-auth
+export tls-mail, tls-rcpt, tls-data, tls-verify, tls-reset, tls-noop
+export tls-quit, tls-close, send-mail-tls, send-mail-starttls
+
+-- | How far the greeting has got.
+data Greeting
+  -- | No greeting sent yet.
+  | NotGreeted: Greeting
+  -- | Greeted with EHLO (its extensions, latest first) or with HELO (no extensions).
+  | Greeted: Option (List (String, String)) -> Greeting
+  -- | Both EHLO and HELO failed; the error is returned from now on.
+  | GreetFailed: smtp/Error -> Greeting
+
+-- | A client: socket, unread input, server name, local name, greeting and whether it is open.
+data Client
+  -- | Fields in the order listed above.
+  | Client: Socket -> Bytes -> String -> String -> Greeting -> Bool -> Client
+
+-- | The server name.
+server-name: Client -> String
+server-name c = case c of Client s b sv l g o -> sv
+
+-- | The client with another greeting state.
+with-greeting: Client -> Greeting -> Client
+with-greeting c g = case c of Client s b sv l old o -> Client s b sv l g o
+
+-- | Clamp a `Nat` port to `U64` (saturating at `max-bound-u64`).
+nat-to-u64-clamped: Nat -> U64
+nat-to-u64-clamped n = case checked-to-i64 n of
+  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
+  None -> max-bound-u64
+
+-- | Connect to a server and read its 220 greeting. The host is also the name authentication checks against.
+dial: String -> Nat -> [IO] Result smtp/Error Client
+dial host port = case connect host (nat-to-u64-clamped port) of
+  Err e -> Err (SmtpNetError (net-text e))
+  Ok sock ->
+    let c = Client sock (new 0) host "localhost" NotGreeted True in
+    (case read-reply c 220 of
+      (Ok r, c2) -> Ok c2
+      (Err e, c2) -> do
+        _ <- ignore (net/close sock)
+        Err e)
+
+-- | A network error's text.
+net-text: net/Error -> String
+net-text e = case e of
+  NotFound -> "smtp: not found"
+  PermissionDenied -> "smtp: permission denied"
+  InvalidArgument -> "smtp: invalid network argument"
+  net/IoError -> "smtp: network I/O error"
+  TimedOut -> "smtp: network deadline expired"
+  Cancelled -> "smtp: network operation cancelled"
+
+-- | Read one line (without its line end), reading more from the socket as needed; a final unterminated line
+-- is returned as it is, and an exhausted stream is SmtpEof.
+#[diverges]
+read-line: Client -> [IO] (Result smtp/Error String, Client)
+read-line c = case c of
+  Client sock pending sv local g open ->
+    if bool/not open then (Err SmtpClosed, c)
+    else case newline-at pending 0 of
+      Some i -> (Ok (strip-line (slice pending 0 (i + 1))), Client sock (slice pending (i + 1) (minus (len pending) (i + 1))) sv local g open)
+      None -> (case net/read sock 4096 of
+        Err e -> (Err (SmtpNetError (net-text e)), c)
+        Ok more ->
+          if len more == 0 then (if len pending == 0 then (Err SmtpEof, c) else (Ok (strip-line pending), Client sock (new 0) sv local g open))
+          else read-line (Client sock (build/concat [pending, more]) sv local g open))
+
+-- | The first LF from i.
+newline-at: Bytes -> Nat -> Option Nat
+newline-at b i = if i >= len b then None else if get b i == 10 then Some i else newline-at b (i + 1)
+
+-- | n bytes from an offset, copied.
+slice: Bytes -> Nat -> Nat -> Bytes
+slice b o n = let out = new n in let c = (if o + n <= len b then copy-range out b 0 o n else ()) in out
+
+-- | Saturating subtraction.
+minus: Nat -> Nat -> Nat
+minus a b = if b <= a then a - b else 0
+
+-- | Read a complete reply with an expected code (0 accepts any).
+read-reply: Client -> Nat -> [IO] (Result smtp/Error Reply, Client)
+read-reply c expect = feed c (reply-reader expect)
+
+-- | Feed lines to a reply reader until the reply completes.
+#[diverges]
+feed: Client -> ReplyReader -> [IO] (Result smtp/Error Reply, Client)
+feed c reader = case read-line c of
+  (Err e, c2) -> (Err e, c2)
+  (Ok line, c2) -> (case reply-line reader line of
+    NeedLine next -> feed c2 next
+    smtp/Done r -> (r, c2))
+
+-- | Send one command line and read its reply.
+cmd: Client -> Nat -> String -> [IO] (Result smtp/Error Reply, Client)
+cmd c expect line = case c of
+  Client sock pending sv local g open ->
+    if bool/not open then (Err SmtpClosed, c)
+    else case net/write sock (to-bytes (string/concat line "\r\n")) of
+      Err e -> (Err (SmtpNetError (net-text e)), c)
+      Ok n -> read-reply c expect
+
+-- | Greet the server if no greeting has been made: EHLO, then HELO when EHLO fails. Returns the greeting's
+-- outcome, which is remembered.
+greet: Client -> [IO] (Result smtp/Error Unit, Client)
+greet c = case c of
+  Client sock pending sv local g open -> (case g of
+    Greeted exts -> (Ok (), c)
+    GreetFailed e -> (Err e, c)
+    NotGreeted -> (case cmd c 250 (string/concat "EHLO " local) of
+      (Ok r, c2) -> (Ok (), with-greeting c2 (Greeted (Some (smtp/extensions (reply-message r)))))
+      (Err e, c2) -> (case cmd c2 250 (string/concat "HELO " local) of
+        (Ok r, c3) -> (Ok (), with-greeting c3 (Greeted None))
+        (Err e2, c3) -> (Err e2, with-greeting c3 (GreetFailed e2)))))
+
+-- | The extensions once greeted (None before, after a HELO greeting, or after a failed one).
+extensions: Client -> Option (List (String, String))
+extensions c = case c of
+  Client sock pending sv local g open -> (case g of
+    Greeted exts -> exts
+    other -> None)
+
+-- | Choose the name to greet with; refused once the server has been greeted.
+hello: Client -> String -> [IO] (Result smtp/Error Unit, Client)
+hello c name = case validate-line name of
+  Err e -> (Err e, c)
+  Ok u -> (case c of
+    Client sock pending sv local g open -> (case g of
+      NotGreeted -> greet (Client sock pending sv name g open)
+      other -> (Err SmtpHelloTooLate, c)))
+
+-- | Whether the server offers an extension, and its parameters (greeting first if needed).
+extension: Client -> String -> [IO] (Option String, Client)
+extension c name = case greet c of
+  (Err e, c2) -> (None, c2)
+  (Ok u, c2) -> (case extensions c2 of
+    None -> (None, c2)
+    Some exts -> (extension-lookup exts name, c2))
+
+-- | The authentication mechanisms the server offers.
+auth-offered: Client -> List String
+auth-offered c = case extensions c of
+  None -> Nil
+  Some exts -> auth-mechanisms exts
+
+-- | Authenticate. A refusal on this side, or any failure during the exchange, cancels it with "*" and quits.
+auth: Client -> Auth -> [IO] (Result smtp/Error Unit, Client)
+auth c auth = case greet c of
+  (Err e, c2) -> (Err e, c2)
+  (Ok u, c2) -> (case auth-start auth (server-name c2) False of
+    Err e -> (Err e, snd-client (quit c2))
+    Ok start -> (case start of
+      (mech, resp) ->
+        let first = if len resp == 0 then string/concat "AUTH " mech else string/concat "AUTH " (string/concat mech (string/concat " " (encode resp))) in
+        exchange auth (cmd c2 0 first)))
+
+-- | One round of the authentication exchange: decode the server's reply and answer it.
+#[diverges]
+exchange: Auth -> (Result smtp/Error Reply, Client) -> [IO] (Result smtp/Error Unit, Client)
+exchange auth sent = case sent of
+  (Err e, c) -> (Err e, c)
+  (Ok r, c) ->
+    let code = reply-code r in
+    let message = (if code == 334 then decode-challenge (reply-message r) else if code == 235 then Ok (to-bytes (reply-message r)) else Err (SmtpReplyError code (reply-message r))) in
+    (case message of
+      Err e -> abort c e
+      Ok m -> (case auth-next auth m (code == 334) of
+        Err e -> abort c e
+        Ok next -> (case next of
+          None -> (Ok (), c)
+          Some resp -> exchange auth (cmd c 0 (encode resp)))))
+
+-- | A decoded base64 challenge.
+decode-challenge: String -> Result smtp/Error Bytes
+decode-challenge text = case decode text of
+  Ok b -> Ok b
+  Err e -> Err SmtpBadChallenge
+
+-- | Cancel an exchange with "*", quit, and report the error.
+abort: Client -> smtp/Error -> [IO] (Result smtp/Error Unit, Client)
+abort c e = case cmd c 501 "*" of
+  (r, c2) -> (Err e, snd-client (quit c2))
+
+-- | The client of a result pair.
+snd-client: (Result smtp/Error Unit, Client) -> Client
+snd-client p = case p of
+  (r, c) -> c
+
+-- | The client of a reply pair, ignoring the reply.
+drop-reply: (Result smtp/Error Reply, Client) -> (Result smtp/Error Unit, Client)
+drop-reply p = case p of
+  (Ok r, c) -> (Ok (), c)
+  (Err e, c) -> (Err e, c)
+
+-- | Start a mail transaction from a sender (greeting first if needed); BODY=8BITMIME and SMTPUTF8 are
+-- requested when the server offers them.
+mail: Client -> String -> [IO] (Result smtp/Error Unit, Client)
+mail c from = case validate-line from of
+  Err e -> (Err e, c)
+  Ok u -> (case greet c of
+    (Err e, c2) -> (Err e, c2)
+    (Ok v, c2) -> drop-reply (cmd c2 250 (string/concat (string/concat "MAIL FROM:<" (string/concat from ">")) (mail-params (extensions c2)))))
+
+-- | The MAIL parameters for the offered extensions.
+mail-params: Option (List (String, String)) -> String
+mail-params exts = case exts of
+  None -> ""
+  Some e ->
+    let eight = (case extension-lookup e "8BITMIME" of
+      Some v -> " BODY=8BITMIME"
+      None -> "") in
+    string/concat eight (case extension-lookup e "SMTPUTF8" of
+      Some v -> " SMTPUTF8"
+      None -> "")
+
+-- | Add a recipient (any 25x reply accepts it).
+rcpt: Client -> String -> [IO] (Result smtp/Error Unit, Client)
+rcpt c rcpts = case validate-line rcpts of
+  Err e -> (Err e, c)
+  Ok u -> drop-reply (cmd c 25 (string/concat "RCPT TO:<" (string/concat rcpts ">")))
+
+-- | Send the message: DATA, the transparency-encoded body and its end, then the server's 250.
+smtp-data: Client -> Bytes -> [IO] (Result smtp/Error Unit, Client)
+smtp-data c message = case cmd c 354 "DATA" of
+  (Err e, c2) -> (Err e, c2)
+  (Ok r, c2) -> (case c2 of
+    Client sock pending sv local g open -> (case net/write sock (dot-encode message) of
+      Err e -> (Err (SmtpNetError (net-text e)), c2)
+      Ok n -> drop-reply (read-reply c2 250)))
+
+-- | Ask the server to verify an address.
+verify: Client -> String -> [IO] (Result smtp/Error Unit, Client)
+verify c address = case validate-line address of
+  Err e -> (Err e, c)
+  Ok u -> greeted-cmd c (string/concat "VRFY " address)
+
+-- | Abort the current mail transaction.
+reset: Client -> [IO] (Result smtp/Error Unit, Client)
+reset c = greeted-cmd c "RSET"
+
+-- | Check the connection.
+noop: Client -> [IO] (Result smtp/Error Unit, Client)
+noop c = greeted-cmd c "NOOP"
+
+-- | Greet if needed, then send a command that expects 250.
+greeted-cmd: Client -> String -> [IO] (Result smtp/Error Unit, Client)
+greeted-cmd c line = case greet c of
+  (Err e, c2) -> (Err e, c2)
+  (Ok u, c2) -> drop-reply (cmd c2 250 line)
+
+-- | Quit: QUIT and the server's 221, then close the connection (it stays open when the reply is wrong).
+quit: Client -> [IO] (Result smtp/Error Unit, Client)
+quit c = case greet c of
+  (g, c2) -> (case cmd c2 221 "QUIT" of
+    (Err e, c3) -> (Err e, c3)
+    (Ok r, c3) -> close c3)
+
+-- | Close the connection without quitting.
+close: Client -> [IO] (Result smtp/Error Unit, Client)
+close c = case c of
+  Client sock pending sv local g open ->
+    if bool/not open then (Ok (), c)
+    else (case net/close sock of
+      Ok u -> (Ok (), Client sock (new 0) sv local g False)
+      Err e -> (Err (SmtpNetError (net-text e)), Client sock (new 0) sv local g False))
+
+-- | Send one message: connect, greet, authenticate when asked (the server must offer AUTH), give the sender
+-- and recipients, send the data and quit.
+send-mail: String -> Nat -> Option Auth -> String -> List String -> Bytes -> [IO] Result smtp/Error Unit
+send-mail host port auth from rcpts message = case valid-all (Cons from rcpts) of
+  Err e -> Err e
+  Ok u -> (case dial host port of
+    Err e -> Err e
+    Ok c -> (case greet c of
+      (Err e, c2) -> Err e
+      (Ok v, c2) -> (case authenticate c2 auth of
+        (Err e, c3) -> Err e
+        (Ok w, c3) -> deliver c3 from rcpts message)))
+
+-- | Refuse when any address contains CR or LF.
+valid-all: List String -> Result smtp/Error Unit
+valid-all addresses = case addresses of
+  Nil -> Ok ()
+  Cons a rest -> (case validate-line a of
+    Err e -> Err e
+    Ok u -> valid-all rest)
+
+-- | Authenticate when asked to.
+authenticate: Client -> Option Auth -> [IO] (Result smtp/Error Unit, Client)
+authenticate c credentials = case credentials of
+  None -> (Ok (), c)
+  Some a -> (case extensions c of
+    None -> (Err SmtpNoAuth, c)
+    Some exts -> (case extension-lookup exts "AUTH" of
+      None -> (Err SmtpNoAuth, c)
+      Some v -> auth c a))
+
+-- | The envelope, the data and quit.
+deliver: Client -> String -> List String -> Bytes -> [IO] Result smtp/Error Unit
+deliver c from rcpts message = case mail c from of
+  (Err e, c2) -> Err e
+  (Ok u, c2) -> (case recipients c2 rcpts of
+    (Err e, c3) -> Err e
+    (Ok v, c3) -> (case smtp-data c3 message of
+      (Err e, c4) -> Err e
+      (Ok w, c4) -> (case quit c4 of
+        (r, c5) -> r)))
+
+-- | Every recipient in order.
+recipients: Client -> List String -> [IO] (Result smtp/Error Unit, Client)
+recipients c rcpts = case rcpts of
+  Nil -> (Ok (), c)
+  Cons a rest -> (case rcpt c a of
+    (Err e, c2) -> (Err e, c2)
+    (Ok u, c2) -> recipients c2 rest)
+
+-- ---------------------------------------------------------------------
+-- TLS 1.3 SMTP client (implicit SMTPS and STARTTLS per RFC 3207).
+-- ---------------------------------------------------------------------
+
+-- | A TLS 1.3 SMTP client: encrypted connection, unread decrypted bytes, server name,
+-- local greeting name, greeting state, and open flag.
+data TlsClient (r: Region)
+  -- | Fields in the order listed above.
+  | TlsClient: Conn r -> Bytes -> String -> String -> Greeting -> Bool -> TlsClient r
+
+-- | The server name of a TLS SMTP client.
+tls-server-name: forall r. TlsClient r -> String
+tls-server-name c = case c of TlsClient conn b sv l g o -> sv
+
+-- | Return the TLS SMTP client with an updated greeting state.
+tls-with-greeting: forall r. TlsClient r -> Greeting -> TlsClient r
+tls-with-greeting c g = case c of TlsClient conn b sv l old o -> TlsClient conn b sv l g o
+
+-- | The extensions offered after a TLS EHLO greeting.
+tls-extensions: forall r. TlsClient r -> Option (List (String, String))
+tls-extensions c = case c of
+  TlsClient conn b sv l g o -> (case g of
+    Greeted exts -> exts
+    other -> None)
+
+-- | Connect to an SMTP server using implicit TLS 1.3 (SMTPS) and read its 220 greeting.
+dial-tls: forall r. String -> Nat -> crypto-tls/Config -> [IO] Result smtp/Error (TlsClient r)
+dial-tls host port cfg = case effect-tls/dial host (nat-to-u64-clamped port) cfg of
+  Err te -> Err (SmtpNetError (io-error-message te))
+  Ok conn ->
+    let c = TlsClient conn (new 0) host "localhost" NotGreeted True in
+    (case tls-read-reply c 220 of
+      (Ok r, c2) -> Ok c2
+      (Err e, c2) ->
+        case tls-close c2 of
+          (res, _) ->
+            let _ = ignore res in
+            Err e)
+
+-- | Upgrade a plaintext `SmtpClient` to TLS 1.3 via `STARTTLS` (RFC 3207).
+-- Greets if needed, verifies the server advertises `STARTTLS`, issues `STARTTLS` expecting `220`,
+-- completes the TLS 1.3 client handshake, and resets the greeting state to `NotGreeted` so a fresh
+-- encrypted `EHLO` is sent per RFC 3207 section 4.2.
+starttls: forall r. Client -> crypto-tls/Config -> [IO] Result smtp/Error (TlsClient r)
+starttls c cfg = case greet c of
+  (Err e, c2) -> Err e
+  (Ok _, c2) -> case extensions c2 of
+    None -> Err (SmtpProtocolError "smtp: server does not support STARTTLS")
+    Some exts -> case extension-lookup exts "STARTTLS" of
+      None -> Err (SmtpProtocolError "smtp: server does not support STARTTLS")
+      Some _ -> case cmd c2 220 "STARTTLS" of
+        (Err e, _) -> Err e
+        (Ok _, c3) -> case c3 of
+          Client sock _ sv local _ open ->
+            if bool/not open then Err SmtpClosed
+            else
+              let cfg-sni = if len (to-bytes (config-server-name cfg)) == 0 then config-with-server-name sv cfg else cfg in
+              case client sock cfg-sni of
+                Err te -> Err (SmtpNetError (io-error-message te))
+                Ok conn -> Ok (TlsClient conn (new 0) sv local NotGreeted True)
+
+-- | Read one decrypted line (without CR/LF) from a TLS SMTP connection.
+#[diverges]
+tls-read-line: forall r. TlsClient r -> [IO] (Result smtp/Error String, TlsClient r)
+tls-read-line c = case c of
+  TlsClient conn pending sv local g open ->
+    if bool/not open then (Err SmtpClosed, c)
+    else case newline-at pending 0 of
+      Some i -> (Ok (strip-line (slice pending 0 (i + 1))), TlsClient conn (slice pending (i + 1) (minus (len pending) (i + 1))) sv local g open)
+      None -> (case effect-tls/read conn 4096 of
+        Err te -> (Err (SmtpNetError (io-error-message te)), c)
+        Ok (more, conn2) ->
+          if len more == 0 then
+            if len pending == 0 then (Err SmtpEof, TlsClient conn2 pending sv local g open)
+            else (Ok (strip-line pending), TlsClient conn2 (new 0) sv local g open)
+          else tls-read-line (TlsClient conn2 (build/concat [pending, more]) sv local g open))
+
+-- | Read a complete SMTP reply over TLS expecting `expect` (`0` accepts any code).
+tls-read-reply: forall r. TlsClient r -> Nat -> [IO] (Result smtp/Error Reply, TlsClient r)
+tls-read-reply c expect = tls-feed c (reply-reader expect)
+
+-- | Feed decrypted lines to a reply reader until the SMTP reply completes.
+#[diverges]
+tls-feed: forall r. TlsClient r -> ReplyReader -> [IO] (Result smtp/Error Reply, TlsClient r)
+tls-feed c reader = case tls-read-line c of
+  (Err e, c2) -> (Err e, c2)
+  (Ok line, c2) -> (case reply-line reader line of
+    NeedLine next -> tls-feed c2 next
+    smtp/Done r -> (r, c2))
+
+-- | Send one SMTP command line over TLS and read its reply.
+tls-cmd: forall r. TlsClient r -> Nat -> String -> [IO] (Result smtp/Error Reply, TlsClient r)
+tls-cmd c expect line = case c of
+  TlsClient conn pending sv local g open ->
+    if bool/not open then (Err SmtpClosed, c)
+    else case effect-tls/write conn (to-bytes (string/concat line "\r\n")) of
+      Err te -> (Err (SmtpNetError (io-error-message te)), c)
+      Ok (_, conn2) -> tls-read-reply (TlsClient conn2 pending sv local g open) expect
+
+-- | Greet the server over TLS if not yet greeted (EHLO with HELO fallback), remembering the outcome.
+tls-greet: forall r. TlsClient r -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-greet c = case c of
+  TlsClient conn pending sv local g open -> (case g of
+    Greeted exts -> (Ok (), c)
+    GreetFailed e -> (Err e, c)
+    NotGreeted -> (case tls-cmd c 250 (string/concat "EHLO " local) of
+      (Ok r, c2) -> (Ok (), tls-with-greeting c2 (Greeted (Some (smtp/extensions (reply-message r)))))
+      (Err e, c2) -> (case tls-cmd c2 250 (string/concat "HELO " local) of
+        (Ok r, c3) -> (Ok (), tls-with-greeting c3 (Greeted None))
+        (Err e2, c3) -> (Err e2, tls-with-greeting c3 (GreetFailed e2)))))
+
+-- | Choose the local name to greet with over TLS; refused once the server has been greeted.
+tls-hello: forall r. TlsClient r -> String -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-hello c name = case validate-line name of
+  Err e -> (Err e, c)
+  Ok _ -> (case c of
+    TlsClient conn pending sv local g open -> (case g of
+      NotGreeted -> tls-greet (TlsClient conn pending sv name g open)
+      other -> (Err SmtpHelloTooLate, c)))
+
+-- | Query whether the server offers an extension over TLS, greeting first if needed.
+tls-extension: forall r. TlsClient r -> String -> [IO] (Option String, TlsClient r)
+tls-extension c name = case tls-greet c of
+  (Err _, c2) -> (None, c2)
+  (Ok _, c2) -> (case tls-extensions c2 of
+    None -> (None, c2)
+    Some exts -> (extension-lookup exts name, c2))
+
+-- | Return the authentication mechanisms advertised by the server over TLS.
+tls-auth-offered: forall r. TlsClient r -> List String
+tls-auth-offered c = case tls-extensions c of
+  None -> Nil
+  Some exts -> auth-mechanisms exts
+
+-- | Authenticate over an encrypted TLS 1.3 SMTP connection. Passes `True` for TLS to
+-- `smtp-auth-start` so `PLAIN` authentication is permitted to non-localhost hosts.
+tls-auth: forall r. TlsClient r -> Auth -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-auth c auth = case tls-greet c of
+  (Err e, c2) -> (Err e, c2)
+  (Ok _, c2) -> (case auth-start auth (tls-server-name c2) True of
+    Err e -> (Err e, tls-snd-client (tls-quit c2))
+    Ok start -> (case start of
+      (mech, resp) ->
+        let first = if len resp == 0 then string/concat "AUTH " mech else string/concat "AUTH " (string/concat mech (string/concat " " (encode resp))) in
+        tls-exchange auth (tls-cmd c2 0 first)))
+
+-- | Run one round of a SASL authentication exchange over TLS.
+#[diverges]
+tls-exchange: forall r. Auth -> (Result smtp/Error Reply, TlsClient r) -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-exchange auth sent = case sent of
+  (Err e, c) -> (Err e, c)
+  (Ok r, c) ->
+    let code = reply-code r in
+    let message = (if code == 334 then decode-challenge (reply-message r) else if code == 235 then Ok (to-bytes (reply-message r)) else Err (SmtpReplyError code (reply-message r))) in
+    (case message of
+      Err e -> tls-abort c e
+      Ok m -> (case auth-next auth m (code == 334) of
+        Err e -> tls-abort c e
+        Ok next -> (case next of
+          None -> (Ok (), c)
+          Some resp -> tls-exchange auth (tls-cmd c 0 (encode resp)))))
+
+-- | Cancel a TLS authentication exchange with "*", quit, and return the error.
+tls-abort: forall r. TlsClient r -> smtp/Error -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-abort c e = case tls-cmd c 501 "*" of
+  (_, c2) -> (Err e, tls-snd-client (tls-quit c2))
+
+-- | Extract the TLS client from a `(Result SmtpError Unit, SmtpTlsClient r)` pair.
+tls-snd-client: forall r. (Result smtp/Error Unit, TlsClient r) -> TlsClient r
+tls-snd-client p = case p of (_, c) -> c
+
+-- | Drop the reply payload from a TLS command result pair.
+tls-drop-reply: forall r. (Result smtp/Error Reply, TlsClient r) -> (Result smtp/Error Unit, TlsClient r)
+tls-drop-reply p = case p of
+  (Ok _, c) -> (Ok (), c)
+  (Err e, c) -> (Err e, c)
+
+-- | Start a mail transaction over TLS (greeting first if needed), requesting `BODY=8BITMIME`
+-- and `SMTPUTF8` when advertised.
+tls-mail: forall r. TlsClient r -> String -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-mail c from = case validate-line from of
+  Err e -> (Err e, c)
+  Ok _ -> (case tls-greet c of
+    (Err e, c2) -> (Err e, c2)
+    (Ok _, c2) -> tls-drop-reply (tls-cmd c2 250 (string/concat (string/concat "MAIL FROM:<" (string/concat from ">")) (mail-params (tls-extensions c2)))))
+
+-- | Add a recipient over TLS (accepting any 25x reply).
+tls-rcpt: forall r. TlsClient r -> String -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-rcpt c rcpt = case validate-line rcpt of
+  Err e -> (Err e, c)
+  Ok _ -> tls-drop-reply (tls-cmd c 25 (string/concat "RCPT TO:<" (string/concat rcpt ">")))
+
+-- | Send the transparency-encoded message body over TLS after `DATA` (354) and expect 250.
+tls-data: forall r. TlsClient r -> Bytes -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-data c message = case tls-cmd c 354 "DATA" of
+  (Err e, c2) -> (Err e, c2)
+  (Ok _, c2) -> (case c2 of
+    TlsClient conn pending sv local g open -> (case effect-tls/write conn (dot-encode message) of
+      Err te -> (Err (SmtpNetError (io-error-message te)), c2)
+      Ok (_, conn2) -> tls-drop-reply (tls-read-reply (TlsClient conn2 pending sv local g open) 250)))
+
+-- | Ask the server to verify an address over TLS (`VRFY`).
+tls-verify: forall r. TlsClient r -> String -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-verify c address = case validate-line address of
+  Err e -> (Err e, c)
+  Ok _ -> tls-greeted-cmd c (string/concat "VRFY " address)
+
+-- | Abort the current mail transaction over TLS (`RSET`).
+tls-reset: forall r. TlsClient r -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-reset c = tls-greeted-cmd c "RSET"
+
+-- | Check the TLS SMTP connection (`NOOP`).
+tls-noop: forall r. TlsClient r -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-noop c = tls-greeted-cmd c "NOOP"
+
+-- | Greet over TLS if needed, then send a command expecting 250.
+tls-greeted-cmd: forall r. TlsClient r -> String -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-greeted-cmd c line = case tls-greet c of
+  (Err e, c2) -> (Err e, c2)
+  (Ok _, c2) -> tls-drop-reply (tls-cmd c2 250 line)
+
+-- | Send `QUIT` over TLS expecting 221, then send `close_notify` and close the underlying socket.
+tls-quit: forall r. TlsClient r -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-quit c = case tls-greet c of
+  (_, c2) -> (case tls-cmd c2 221 "QUIT" of
+    (Err e, c3) -> (Err e, c3)
+    (Ok _, c3) -> tls-close c3)
+
+-- | Close the TLS SMTP connection (sending `close_notify` and closing the socket) without `QUIT`.
+tls-close: forall r. TlsClient r -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-close c = case c of
+  TlsClient conn _ sv local g open ->
+    if bool/not open then (Ok (), c)
+    else (case effect-tls/close conn of
+      Ok _ -> (Ok (), TlsClient conn (new 0) sv local g False)
+      Err te -> (Err (SmtpNetError (io-error-message te)), TlsClient conn (new 0) sv local g False))
+
+-- | Authenticate a TLS SMTP client when credentials are supplied (requiring server `AUTH` extension).
+tls-authenticate: forall r. TlsClient r -> Option Auth -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-authenticate c auth = case auth of
+  None -> (Ok (), c)
+  Some a -> (case tls-extensions c of
+    None -> (Err SmtpNoAuth, c)
+    Some exts -> (case extension-lookup exts "AUTH" of
+      None -> (Err SmtpNoAuth, c)
+      Some _ -> tls-auth c a))
+
+-- | Deliver one message over an established TLS SMTP client and quit.
+tls-deliver: forall r. TlsClient r -> String -> List String -> Bytes -> [IO] Result smtp/Error Unit
+tls-deliver c from rcpts message = case tls-mail c from of
+  (Err e, c2) ->
+    case tls-close c2 of
+      (res, _) ->
+        let _ = ignore res in
+        Err e
+  (Ok _, c2) -> (case tls-recipients c2 rcpts of
+    (Err e, c3) ->
+      case tls-close c3 of
+        (res, _) ->
+          let _ = ignore res in
+          Err e
+    (Ok _, c3) -> (case tls-data c3 message of
+      (Err e, c4) ->
+        case tls-close c4 of
+          (res, _) ->
+            let _ = ignore res in
+            Err e
+      (Ok _, c4) -> (case tls-quit c4 of
+        (r, _) -> r)))
+
+-- | Send every recipient over TLS in order.
+tls-recipients: forall r. TlsClient r -> List String -> [IO] (Result smtp/Error Unit, TlsClient r)
+tls-recipients c rcpts = case rcpts of
+  Nil -> (Ok (), c)
+  Cons a rest -> (case tls-rcpt c a of
+    (Err e, c2) -> (Err e, c2)
+    (Ok _, c2) -> tls-recipients c2 rest)
+
+-- | Send one message over implicit TLS 1.3 (SMTPS): dial TLS, greet, authenticate when requested,
+-- deliver the envelope and body, and quit.
+send-mail-tls: String -> Nat -> crypto-tls/Config -> Option Auth -> String -> List String -> Bytes -> [IO] Result smtp/Error Unit
+send-mail-tls host port cfg auth from rcpts message = case valid-all (Cons from rcpts) of
+  Err e -> Err e
+  Ok _ -> (case dial-tls host port cfg of
+    Err e -> Err e
+    Ok c -> (case tls-greet c of
+      (Err e, c2) ->
+        case tls-close c2 of
+          (res, _) ->
+            let _ = ignore res in
+            Err e
+      (Ok _, c2) -> (case tls-authenticate c2 auth of
+        (Err e, c3) ->
+          case tls-close c3 of
+            (res, _) ->
+              let _ = ignore res in
+              Err e
+        (Ok _, c3) -> tls-deliver c3 from rcpts message)))
+
+-- | Send one message using `STARTTLS` (RFC 3207): dial plaintext, upgrade to TLS 1.3 via `STARTTLS`,
+-- greet over the encrypted channel, authenticate when requested, deliver the envelope and body, and quit.
+send-mail-starttls: String -> Nat -> crypto-tls/Config -> Option Auth -> String -> List String -> Bytes -> [IO] Result smtp/Error Unit
+send-mail-starttls host port cfg auth from rcpts message = case valid-all (Cons from rcpts) of
+  Err e -> Err e
+  Ok _ -> (case dial host port of
+    Err e -> Err e
+    Ok c -> (case starttls c cfg of
+      Err e ->
+        case close c of
+          (res, _) ->
+            let _ = ignore res in
+            Err e
+      Ok tc -> (case tls-greet tc of
+        (Err e, tc2) ->
+          case tls-close tc2 of
+            (res, _) ->
+              let _ = ignore res in
+              Err e
+        (Ok _, tc2) -> (case tls-authenticate tc2 auth of
+          (Err e, tc3) ->
+            case tls-close tc3 of
+              (res, _) ->
+                let _ = ignore res in
+                Err e
+          (Ok _, tc3) -> tls-deliver tc3 from rcpts message))))

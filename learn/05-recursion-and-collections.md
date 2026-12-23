@@ -155,6 +155,7 @@ Unlike a record's fixed fields, `{1 => 7, 2 => 12}` builds an ordered `Map` whos
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/list as list
 import category/foldable
 import data/list as list
 
@@ -195,10 +196,10 @@ main =
     && total-acc sample == 12
     && total-fold sample == 12
     && total-generic sample == 12
-    && sum (doubled [1, 2]) == 6
-    && sum (case partition (\x -> 3 < x) sample of
+    && list/sum 0 (doubled [1, 2]) == 6
+    && list/sum 0 (case partition (\x -> 3 < x) sample of
       (yes, _) -> yes) == 9
-    && sum (sort [3, 1, 2]) == 6
+    && list/sum 0 (sort [3, 1, 2]) == 6
     && list/length sample == 3
     then case top sample of
       None -> 1
@@ -250,7 +251,7 @@ all-over bound xs = case xs of
   Cons y rest -> if bound < y then all-over bound rest else False
 ```
 
-In the standard library, `list-length` computes `count` and `all (\y -> bound < y) xs` computes `all-over`.
+In the standard library, `list/length` computes `count` and `all (\y -> bound < y) xs` computes `all-over`.
 
 </details>
 

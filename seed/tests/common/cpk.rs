@@ -792,7 +792,7 @@ pub fn pack(rows: &[(String, String, Value)], objects: Option<&Value>) -> Result
     let mut documents: HashMap<String, Value> = HashMap::new();
 
     for (name, _, doc) in rows {
-        if doc.get("schema").and_then(Value::as_u64) != Some(10)
+        if doc.get("schema").and_then(Value::as_u64) != Some(cinch::interface::SCHEMA_VERSION as u64)
             || doc.get("module").and_then(Value::as_str) != Some(name.as_str())
             || documents.contains_key(name)
         {

@@ -1,55 +1,49 @@
 -- Binary stdin/stdout server for native Kafka tests. Only this process owns
 -- broker state; the Rust bridge transports opaque frames across TCP and pipes.
 
+import kafka/errors as errors
+import kafka/protocol/wire as wire
+import kafka/client/mock/cluster as cluster
+import data/list as list
+import data/string as string
 import data/bool
 import data/bytes hiding (get-u8)
 import data/bytes/build as build
 import data/core
-import data/list hiding (Cons, List, Nil)
-import data/list as list
+import data/list hiding (Nil, Cons, List)
 import data/machine
 import data/nat
 import data/option hiding (from-list, map)
 import data/result hiding (from, map)
-import data/string hiding (
-  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
-  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
-)
-import data/string as string
-import kafka/client/mock/cluster (
-  Cluster, ClusterState, Fault, TopicState, add-topic, clear-faults, cluster-new, cluster-state-new,
-  drop-end-txn-acks, drop-produce-acks, inject-fault, modify-state, read-state, relocate-broker,
-  set-topic-config
-)
-import kafka/client/mock/cluster as cluster
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
 import kafka/errors (NetworkError, mk-kafka-error)
-import kafka/errors as errors
+import kafka/client/mock/cluster (
+  TopicState, Fault, ClusterState, Cluster, cluster-state-new, add-topic, inject-fault, clear-faults,
+  cluster-new, read-state, modify-state, drop-produce-acks, drop-end-txn-acks, set-topic-config,
+  relocate-broker)
 import kafka/network/frame-parser
-import kafka/protocol/generated/add-offsets-to-txn-request as AotReq
-import kafka/protocol/generated/add-offsets-to-txn-response as AotResp
-import kafka/protocol/generated/add-partitions-to-txn-request as AptReq
-import kafka/protocol/generated/add-partitions-to-txn-response as AptResp
-import kafka/protocol/generated/end-txn-request as EtReq
-import kafka/protocol/generated/end-txn-response as EtResp
-import kafka/protocol/generated/heartbeat-request as HbReq
-import kafka/protocol/generated/heartbeat-response as HbResp
-import kafka/protocol/generated/join-group-request as JgReq
-import kafka/protocol/generated/join-group-response as JgResp
-import kafka/protocol/generated/produce-request as PReq
-import kafka/protocol/generated/produce-response as PResp
-import kafka/protocol/generated/request-header as ReqHdr
-import kafka/protocol/generated/response-header as RespHdr
-import kafka/protocol/generated/txn-offset-commit-request as TocReq
-import kafka/protocol/generated/txn-offset-commit-response as TocResp
 import kafka/protocol/message
 import kafka/protocol/primitives
 import kafka/protocol/wire (
-  InvalidLength, error-message, get-i16-be, get-i32-be, get-raw-bytes, put-i16-be, put-i32-be,
-  run-put
-)
-import kafka/protocol/wire as wire
+  InvalidLength, error-message, put-i16-be, put-i32-be, run-put, get-i16-be, get-i32-be, get-raw-bytes)
 import kafka/protocol/wire/primitives
-import mock-control
+import kafka/protocol/generated/request-header as ReqHdr
+import kafka/protocol/generated/response-header as RespHdr
+import kafka/protocol/generated/produce-request as PReq
+import kafka/protocol/generated/produce-response as PResp
+import kafka/protocol/generated/join-group-request as JgReq
+import kafka/protocol/generated/join-group-response as JgResp
+import kafka/protocol/generated/heartbeat-request as HbReq
+import kafka/protocol/generated/heartbeat-response as HbResp
+import kafka/protocol/generated/add-partitions-to-txn-request as AptReq
+import kafka/protocol/generated/add-partitions-to-txn-response as AptResp
+import kafka/protocol/generated/add-offsets-to-txn-request as AotReq
+import kafka/protocol/generated/add-offsets-to-txn-response as AotResp
+import kafka/protocol/generated/end-txn-request as EtReq
+import kafka/protocol/generated/end-txn-response as EtResp
+import kafka/protocol/generated/txn-offset-commit-request as TocReq
+import kafka/protocol/generated/txn-offset-commit-response as TocResp
+import mock-control as mock-control
 
 valid-host: String -> Bool
 valid-host host =
@@ -72,29 +66,29 @@ rejected code message = Err (errors/from-code code message)
 
 -- Argument validation precedes the first mutation. A rejected control keeps
 -- the complete old state, including pending transactions and fault counters.
-apply-control: ClusterState -> MockControlRequest -> Result errors/Error ClusterState
+apply-control: ClusterState -> mock-control/Request -> Result errors/Error ClusterState
 apply-control state request = case request of
-  MockReset cluster host port ->
+  mock-control/Reset cluster host port ->
     if not (valid-host host) || le-i32 port 0 || gt-i32 port 65535 then rejected 42 "invalid broker endpoint"
     else Ok (relocate-broker host port (cluster-state-new cluster))
-  MockAddTopic topic count ->
+  mock-control/AddTopic topic count ->
     if le-i32 count 0 then rejected 42 "partition count must be positive"
     else if topic-exists topic state.topics then rejected 36 "topic already exists"
     else Ok (add-topic topic count state)
-  MockInjectFault api code count ->
+  mock-control/InjectFault api code count ->
     if lt-i32 count 0 then rejected 42 "negative fault count"
     else Ok (inject-fault api code count state)
-  MockDropEndTxnAcks count ->
+  mock-control/DropEndTxnAcks count ->
     if lt-i32 count 0 then rejected 42 "negative EndTxn ACK count"
     else Ok (drop-end-txn-acks count state)
-  MockSetTopicConfig topic key value ->
+  mock-control/SetTopicConfig topic key value ->
     if not (topic-exists topic state.topics) then rejected 3 "topic does not exist"
     else Ok (set-topic-config topic key value state)
-  MockDropProduceAcks count ->
+  mock-control/DropProduceAcks count ->
     if lt-i32 count 0 then rejected 42 "negative Produce ACK count"
     else Ok (drop-produce-acks count state)
-  MockClearFaults -> Ok (clear-faults state)
-  MockRelocate host port ->
+  mock-control/ClearFaults -> Ok (clear-faults state)
+  mock-control/Relocate host port ->
     if not (valid-host host) || le-i32 port 0 || gt-i32 port 65535 then rejected 42 "invalid broker endpoint"
     else Ok (relocate-broker host port state)
 
@@ -127,7 +121,7 @@ handle-control state frame =
         Err error -> (state, control-response correlation 42 (error-message error))
         Ok (header, body) ->
           if ne-i16 header.request-api-version 0 then (state, control-response correlation 35 "unsupported native Mock control version")
-          else case decode-mock-control body of
+          else case mock-control/decode-mock-control body of
             Err error -> (state, control-response correlation 42 (error-message error))
             Ok request -> case apply-control state request of
               Err error -> (state, control-response correlation error.error-code error.message)

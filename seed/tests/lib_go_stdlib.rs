@@ -222,18 +222,16 @@ fn new_library_declarations_have_canonical_documentation() {
 /// without claiming execution on foreign hardware.
 #[test]
 fn inline_kernels_compile_for_portable_arm_crc_and_big_endian_targets() {
-    let source = [
-        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
-        include_str!("../../packages/stdlib/text/binary.cinch"),
-        include_str!("../../packages/stdlib/text/adler32.cinch"),
-        include_str!("../../packages/stdlib/text/crc64.cinch"),
-        include_str!("../../packages/stdlib/text/checksum.cinch"),
-        include_str!("../../packages/stdlib/text/hex.cinch"),
-        include_str!("../../packages/stdlib/text/base32.cinch"),
-        include_str!("../../packages/stdlib/text/fnv.cinch"),
-        common::cinch_corpus::source("lib_go_stdlib", "inline_kernels_compile_for_portable_arm_crc_and_big_endian_targets"),
-    ]
-    .join("\n");
+    let modules = [
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("text/adler32.cinch", include_str!("../../packages/stdlib/text/adler32.cinch")),
+        ("text/crc64.cinch", include_str!("../../packages/stdlib/text/crc64.cinch")),
+        ("text/checksum.cinch", include_str!("../../packages/stdlib/text/checksum.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/base32.cinch", include_str!("../../packages/stdlib/text/base32.cinch")),
+        ("text/fnv.cinch", include_str!("../../packages/stdlib/text/fnv.cinch")),
+    ];
     let dir = tempfile::tempdir().unwrap();
     for (name, triple, arch, endian, crc) in [
         (
@@ -280,18 +278,9 @@ fn inline_kernels_compile_for_portable_arm_crc_and_big_endian_targets() {
         if crc {
             profile.features.push("ArmCrc32".into());
         }
-        let source_copy = source.clone();
-        let program = std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn(move || {
-                cinch::driver::check_sources_profile(&source_copy, "kernels.cinch", &profile)
-                    .map(|program| (profile, program))
-            })
-            .unwrap()
-            .join()
-            .unwrap()
+        let main = common::cinch_corpus::source("lib_go_stdlib", "inline_kernels_compile_for_portable_arm_crc_and_big_endian_targets");
+        let ir = common::project_ir("lib_go_stdlib", &modules, main, &profile)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let ir = cinch::codegen::emit_for(&program.0, &program.1).unwrap();
         assert!(
             !ir.contains("crc32q"),
             "{name}: x86 instruction leaked into foreign target"
@@ -419,7 +408,7 @@ fn varints_match_go_including_signed_extrema_and_malformed_input() {
         "ffffffffffffffffff80",
         "8080808080808080808000",
     ] {
-        checks.push(format!("case binary/read-uvarint {} 0 of\n    Err BinaryVarintOverflow -> True\n    _ -> False", bytes(h)));
+        checks.push(format!("case binary/read-uvarint {} 0 of\n    Err binary/VarintOverflow -> True\n    _ -> False", bytes(h)));
     }
     checks.push(format!("uvarint-is {} 0 0 2", bytes("8000")));
     run("varints", checks);
@@ -467,15 +456,15 @@ fn base32_matches_go_rfc4648_both_alphabets_and_raw_forms() {
         }
     }
     checks.push(format!(
-        "base32-is Base32Standard \"MZ======\" {}",
+        "base32-is base32/Standard \"MZ======\" {}",
         bytes("66")
     ));
     checks.push(format!(
-        "base32-is Base32Standard \"MZ\\r\\nXW6===\\n\" {}",
+        "base32-is base32/Standard \"MZ\\r\\nXW6===\\n\" {}",
         bytes("666f6f")
     ));
     checks.push(format!(
-        "base32-is Base32Standard \"MZXW6YTB\\r\\nOI======\\n\" {}",
+        "base32-is base32/Standard \"MZXW6YTB\\r\\nOI======\\n\" {}",
         bytes("666f6f626172")
     ));
     for lane in 0..8 {

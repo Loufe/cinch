@@ -63,7 +63,7 @@ fn codec_consumer() -> (String, Vec<String>) {
     let mut groups = vec!["small".to_string()];
     for (index, batch) in checks.chunks(16).enumerate() {
         let name = group_name(index);
-        declarations.push(format!("  -- | Check independent bounded large-input observations.\n  {name} :: Unit -> Bool\n  {name} unit = all [{}]", batch.join(",\n    ")));
+        declarations.push(format!("  -- | Check independent bounded large-input observations.\n  {name}: Unit -> Bool\n  {name} unit = all [{}]", batch.join(",\n    ")));
         calls.push(format!("{name} ()"));
         selection.push(format!("    else if name == \"{name}\" then {name} ()"));
         groups.push(name);
@@ -170,7 +170,7 @@ fn url_consumer() -> (String, Vec<String>) {
                 .iter()
                 .map(|value| format!("{value}\0"))
                 .collect::<String>();
-            declarations.push(format!("  -- | Check independent bounded capability observations.\n  {name} :: Unit -> Nat\n  {name} unit = {runner} (string/to-bytes {}) (u32-to-nat (runtime-size 0))",literal(&stream)));
+            declarations.push(format!("  -- | Check independent bounded capability observations.\n  {name}: Unit -> Nat\n  {name} unit = {runner} (string/to-bytes {}) (u32-to-nat (runtime-size 0))",literal(&stream)));
             selection.push(format!("    else if name == \"{name}\" then {name} ()"));
             calls.push(name.clone());
             groups.push(name);
@@ -196,7 +196,7 @@ fn url_consumer() -> (String, Vec<String>) {
         .map(|key| row[*key].to_string())
         .collect::<Vec<_>>();
         args.push(literal(row["error"].as_str().unwrap()));
-        declarations.push(format!("  -- | Check independent query stress boundaries.\n  {name} :: Unit -> Nat\n  {name} unit = if query-stress-case {} then 0 else 1",args.join(" ")));
+        declarations.push(format!("  -- | Check independent query stress boundaries.\n  {name}: Unit -> Nat\n  {name} unit = if query-stress-case {} then 0 else 1",args.join(" ")));
         selection.push(format!("    else if name == \"{name}\" then {name} ()"));
         calls.push(name.clone());
         groups.push(name);
@@ -205,7 +205,7 @@ fn url_consumer() -> (String, Vec<String>) {
     for (block, batch) in calls.chunks(8).enumerate() {
         let name = format!("check-block-{}", (b'a' + block as u8) as char);
         let mut body = format!(
-            "  -- | Check a shallow capability batch.\n  {name} :: Unit -> Nat\n  {name} unit =\n"
+            "  -- | Check a shallow capability batch.\n  {name}: Unit -> Nat\n  {name} unit =\n"
         );
         for (index, call) in batch.iter().enumerate() {
             body.push_str(&format!(

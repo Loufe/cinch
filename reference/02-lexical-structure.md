@@ -189,8 +189,7 @@ For multiline text, Cinch provides two Ruby-inspired forms that automatically st
 
 <!-- cinch:run exit=0 -->
 ```cinch
-import data/nat
-import data/string
+import data/string as string
 
 upper: String
 upper = "\u{41}"

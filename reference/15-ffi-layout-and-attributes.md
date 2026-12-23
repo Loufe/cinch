@@ -109,11 +109,9 @@ On macOS (`darwin`), a create, write, seek, read, and unlink round trip uses `pr
 
 <!-- cinch:run exit=0 -->
 ```cinch
-import data/bytes
-import data/nat
-import data/result
-import data/string
-import prim/sys/darwin
+import data/bytes as bytes
+import data/string as string
+import prim/sys/darwin as darwin
 
 main: [IO r] Int
 main = case darwin/create "doc-fs-probe.txt" of

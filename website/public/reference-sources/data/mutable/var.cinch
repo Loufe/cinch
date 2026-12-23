@@ -1,0 +1,70 @@
+-- Data.Mutable.Var: the single mutable cell (Haskell's `IORef`/`STRef`,
+-- OCaml's `ref`).
+--
+-- A `Var r a` always holds one value. `var-write` releases the value it
+-- replaces; `var-modify` moves the value out and back, so a uniquely held
+-- value is rewritten without a copy. It is not synchronized: the shared
+-- cell between tasks is `Effect.Stm`'s `TVar`.
+--
+-- The trusted core is the private `cinch.runtime.slots*` imports (the
+-- compiler's `slots.rs`); none of them leaves the module. The one slot is
+-- written before the cell is returned.
+
+export Var, new, read, write, modify, modify-with, swap
+
+foreign import ccall "cinch.runtime.slotsNew" slots-new: forall a. U64 -> Array a
+foreign import ccall "cinch.runtime.slotsRead" slots-read: forall a. Array a -> U64 -> a
+foreign import ccall "cinch.runtime.slotsWrite" slots-write: forall a. Array a -> U64 -> a -> Unit
+foreign import ccall "cinch.runtime.slotsTake" slots-take: forall a. Array a -> U64 -> a
+
+data Var (r: Region) a
+  | MkVar: Array a -> Var r a
+
+cell: forall r a. Var r a -> Array a
+cell v = case v of
+  MkVar c -> c
+
+new: forall r a. a -> [Mut r] Var r a
+new x =
+  let c = slots-new 1 in
+  let written = slots-write c 0 x in
+  MkVar c
+
+read: forall r a. Var r a -> [Mut r] a
+read v =
+  let c = cell v in
+  let x = slots-read c 0 in
+  x
+
+write: forall r a. Var r a -> a -> [Mut r] Unit
+write v x =
+  let c = cell v in
+  let written = slots-write c 0 x in
+  written
+
+modify: forall r a. Var r a -> (a -> a) -> [Mut r] Unit
+modify v f =
+  let c = cell v in
+  let x = slots-take c 0 in
+  let written = slots-write c 0 (f x) in
+  written
+
+-- Move the value out, let `f` compute a result and the replacement, and
+-- store the replacement: `var-modify` with a result, so a uniquely held
+-- value is rewritten without a copy.
+modify-with: forall r a b. Var r a -> (a -> (b, a)) -> [Mut r] b
+modify-with v f =
+  let c = cell v in
+  let x = slots-take c 0 in
+  case f x of
+    (result, next) ->
+      let written = slots-write c 0 next in
+      result
+
+-- Store `x` and return the value it replaced.
+swap: forall r a. Var r a -> a -> [Mut r] a
+swap v x =
+  let c = cell v in
+  let old = slots-take c 0 in
+  let written = slots-write c 0 x in
+  old

@@ -1,6 +1,7 @@
 -- | Reference HPKE consumers.
 import data/list as list
 import data/bytes as bytes
+import data/string as string
 import crypto/hpke (
   Kem, DhkemX25519, DhkemP256, DhkemP384, MlKem768, MlKem1024, MlKem768X25519, Kdf, HkdfSha256,
   HkdfSha384, HkdfSha512, Aead, Aes128Gcm, Aes256Gcm, ChaCha20Poly1305, ExportOnly, Suite, suite,
@@ -11,7 +12,7 @@ import crypto/hpke (
 import text/hex (encode, decode)
 -- | Bytes from hex.
 b: String -> Bytes
-b text = case decode text of Ok v -> v; Err e -> new 0
+b text = case decode text of Ok v -> v; Err e -> bytes/new 0
 -- | Suite and mode names.
 data Names
   -- | KEM, KDF, AEAD and mode.
@@ -47,6 +48,7 @@ derives kem ikm sk pk = case derive-key-pair kem (b ikm) of
   Ok k -> encode (private-key-bytes k) == sk && (pk == "" || encode (public-key-bytes (hpke-public-key-of k)) == pk)
   Err e -> False
 -- | Derive a key that the row has already checked.
+#[diverges]
 key: Kem -> String -> PrivateKey
 key kem ikm = case derive-key-pair kem (b ikm) of
   Ok k -> k
@@ -75,7 +77,7 @@ conversation sender recipient messages = case messages of
     (aad, pt, sealed) -> (case (seal sender (b aad) (b pt), open recipient (b aad) (b sealed)) of
       (Ok sent, Ok got) -> (case (sent, got) of
         ((ct, s2), (opened, r2)) -> encode ct == sealed && encode opened == pt
-          && (case open recipient (b (concat aad "01")) (b sealed) of Err OpenFailed -> True; other -> False)
+          && (case open recipient (b (string/concat aad "01")) (b sealed) of Err OpenFailed -> True; other -> False)
           && sequence s2 == sequence sender + 1 && conversation s2 r2 rest)
       other -> False))
 -- | Both contexts export the expected secrets.
@@ -89,7 +91,7 @@ exported sender recipient exports = case exports of
 -- | Export-only suites refuse to seal.
 export-only: Suite -> Context -> Bool
 export-only s ctx = case suite-aead s of
-  ExportOnly -> (case seal ctx (new 0) (new 1) of Err ExportOnlyAead -> True; other -> False)
+  ExportOnly -> (case seal ctx (bytes/new 0) (bytes/new 1) of Err ExportOnlyAead -> True; other -> False)
   other -> True
 -- | Mismatched suites, malformed keys and encapsulations, inconsistent PSKs and long exports are refused.
 refusals: Bool
@@ -98,15 +100,15 @@ refusals =
   let p = key DhkemP256 "02" in
   let sx = suite DhkemX25519 HkdfSha256 Aes128Gcm in
   let sp = suite DhkemP256 HkdfSha256 Aes128Gcm in
-  (case setup-sender sx (hpke-public-key-of p) (new 0) None None x of Err KeyMismatch -> True; other -> False)
-  && (case setup-sender sx (hpke-public-key-of x) (new 0) None (Some (new 32, new 0)) x of Err InconsistentPsk -> True; other -> False)
-  && (case setup-recipient sp p (new 64) (new 0) None None of Err InvalidEncapsulation -> True; other -> False)
-  && (case setup-recipient sp p (new 65) (new 0) None None of Err InvalidEncapsulation -> True; other -> False)
-  && (case setup-recipient sx x (new 32) (new 0) None None of Err InvalidEncapsulation -> True; other -> False)
-  && (case public-key DhkemP256 (new 65) of Err InvalidKey -> True; other -> False)
-  && (case private-key DhkemP256 (new 32) of Err InvalidKey -> True; other -> False)
-  && (case setup-sender sx (hpke-public-key-of x) (new 0) None None x of
-    Ok setup -> (case setup of (enc, ctx) -> (case hpke-export ctx (new 0) 8161 of Err ExportTooLong -> True; other -> False))
+  (case setup-sender sx (hpke-public-key-of p) (bytes/new 0) None None x of Err KeyMismatch -> True; other -> False)
+  && (case setup-sender sx (hpke-public-key-of x) (bytes/new 0) None (Some (bytes/new 32, bytes/new 0)) x of Err InconsistentPsk -> True; other -> False)
+  && (case setup-recipient sp p (bytes/new 64) (bytes/new 0) None None of Err InvalidEncapsulation -> True; other -> False)
+  && (case setup-recipient sp p (bytes/new 65) (bytes/new 0) None None of Err InvalidEncapsulation -> True; other -> False)
+  && (case setup-recipient sx x (bytes/new 32) (bytes/new 0) None None of Err InvalidEncapsulation -> True; other -> False)
+  && (case public-key DhkemP256 (bytes/new 65) of Err InvalidKey -> True; other -> False)
+  && (case private-key DhkemP256 (bytes/new 32) of Err InvalidKey -> True; other -> False)
+  && (case setup-sender sx (hpke-public-key-of x) (bytes/new 0) None None x of
+    Ok setup -> (case setup of (enc, ctx) -> (case hpke-export ctx (bytes/new 0) 8161 of Err ExportTooLong -> True; other -> False))
     Err e -> False)
 -- | Roundtrip Base and PSK HPKE seal/open/export for a KEM, plus key/enc sizes.
 check-kem-roundtrip: Kem -> Kdf -> Aead -> Nat -> Nat -> Bool
@@ -146,7 +148,7 @@ pqc-and-p384-checks =
   let xwing = check-kem-roundtrip MlKem768X25519 HkdfSha256 ChaCha20Poly1305 1216 1120 in
   let sxw = suite MlKem768X25519 HkdfSha256 Aes256Gcm in
   let kxw = key MlKem768X25519 "deadbeef" in
-  let auth-refused = (case setup-sender sxw (hpke-public-key-of kxw) (new 0) (Some kxw) None kxw of Err KeyMismatch -> True; other -> False) in
+  let auth-refused = (case setup-sender sxw (hpke-public-key-of kxw) (bytes/new 0) (Some kxw) None kxw of Err KeyMismatch -> True; other -> False) in
   let ids-ok = kem-id DhkemP384 == 17 && kem-id MlKem768 == 65 && kem-id MlKem1024 == 66 && kem-id MlKem768X25519 == 25722 in
   p384-base && p384-auth && ml768 && ml1024 && xwing && auth-refused && ids-ok
 -- | The index of the first failing row, or 200.

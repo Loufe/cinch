@@ -19,8 +19,8 @@ import text/hex (encode, decode)
 data-bytes: Nat -> Bytes
 data-bytes n = if n <= 65536 then
     let size = u32-to-nat (runtime-size (wrapping-i64-to-u32 (nat/to-i64 n))) in
-    let b = new size in let done = fill-bytes b 0 in b
-  else new 0
+    let b = bytes/new size in let done = fill-bytes b 0 in b
+  else bytes/new 0
 -- | Keep constant corpus setup in the executable instead of the checker's byte-buffer evaluator.
 prim runtime-size: U32 -> U32
   llvm {
@@ -32,7 +32,7 @@ fill-bytes: Bytes -> Nat -> Unit
 fill-bytes b i = if i < bytes/len b then let w = bytes/set b i (nat/rem (i * 37 + 11) 256) in fill-bytes b (i + 1) else ()
 -- | Parse independently recorded bytes.
 input: String -> Bytes
-input text = case decode text of Ok b -> b; Err e -> new 0
+input text = case decode text of Ok b -> b; Err e -> bytes/new 0
 -- | Compare bytes with recorded hex.
 same: Bytes -> String -> Bool
 same a hex = encode a == hex
@@ -41,10 +41,10 @@ all: list/List Bool -> Bool
 all values = case values of list/Nil -> True; list/Cons first rest -> first && all rest
 -- | Copy an interval.
 part: Bytes -> Nat -> Nat -> Bytes
-part b start n = if start + n <= bytes/len b then let out = new n in let c = copy-range out b 0 start n in out else new 0
+part b start n = if start + n <= bytes/len b then let out = bytes/new n in let c = copy-range out b 0 start n in out else bytes/new 0
 -- | Join two buffers.
 concat: Bytes -> Bytes -> Bytes
-concat a b = let out = new (bytes/len a + bytes/len b) in
+concat a b = let out = bytes/new (bytes/len a + bytes/len b) in
   let x = copy-range out a 0 0 (bytes/len a) in let y = copy-range out b (bytes/len a) 0 (bytes/len b) in out
 -- | Overwrite one byte when present.
 poke: Bytes -> Nat -> Nat -> Unit
@@ -53,6 +53,7 @@ poke b i v = if i < bytes/len b && v < 256 then bytes/set b i v else ()
 flipped: Bytes -> Nat -> Bytes
 flipped b i = let out = part b 0 (bytes/len b) in let x = poke out i (if i < bytes/len b then nat/rem (get b i + 1) 256 else 0) in out
 -- | Expand a key with either constructor, or a zero key on error.
+#[diverges]
 key-of: Bool -> String -> Key
 key-of hardware text = case (if hardware then aes/key (input text) else portable-key (input text)) of
   Ok key -> key
@@ -76,13 +77,13 @@ block-path hardware k p c = let key = key-of hardware k in
     && key-size key * 2 == bytes/len (input k) * 2
 -- | Apply a fresh stream to a message in two chunks split at a point.
 split-stream: Result cipher/Error XorStream -> Bytes -> Nat -> Bytes
-split-stream start message point = if point <= bytes/len message then split-at start (part message 0 point) (part message point (bytes/len message - point)) else new 0
+split-stream start message point = if point <= bytes/len message then split-at start (part message 0 point) (part message point (bytes/len message - point)) else bytes/new 0
 -- | Apply a fresh stream to two chunks in order and join the outputs.
 split-at: Result cipher/Error XorStream -> Bytes -> Bytes -> Bytes
 split-at start first-chunk second-chunk = case start of
   Ok stream -> case stream-xor stream first-chunk of
     (first, next) -> case stream-xor next second-chunk of (second, last) -> concat first second
-  Err e -> new 0
+  Err e -> bytes/new 0
 -- | Every split of every keystream mode equals the one-shot vector.
 splits: BlockCipher -> Bytes -> Bytes -> String -> String -> String -> list/List Nat -> Bool
 splits c iv m ctr ofb cfb points = case points of
@@ -109,11 +110,11 @@ cbc-chunks c iv m expected =
 -- | Encrypt two whole-block chunks with one chained state and join them.
 cbc-two: BlockCipher -> Bytes -> Bytes -> Bytes -> Bytes
 cbc-two c iv first-chunk second-chunk = case cbc-encrypter c iv of
-  Err e -> new 0
+  Err e -> bytes/new 0
   Ok state -> case cbc-crypt-blocks state first-chunk of
-    Err e -> new 0
+    Err e -> bytes/new 0
     Ok (first, next) -> case cbc-crypt-blocks next second-chunk of
-      Err e -> new 0
+      Err e -> bytes/new 0
       Ok (second, last) -> concat first second
 -- | The counter wraps from all-ones to zero.
 wrap-case: String -> String -> String -> Bool
@@ -152,14 +153,14 @@ rejected result = case result of Err AuthenticationFailed -> True; other -> Fals
 errors: Unit -> Bool
 errors unit =
   let c = cipher (key-of True "000102030405060708090a0b0c0d0e0f") in
-  (case aes/key (new 15) of Err (InvalidAesKeySize 15) -> True; other -> False)
-    && (case portable-key (new 33) of Err (InvalidAesKeySize 33) -> True; other -> False)
-    && (case encrypt-block (key-of True "000102030405060708090a0b0c0d0e0f") (new 17) of Err (InvalidAesBlockSize 17) -> True; other -> False)
-    && (case ctr-xor c (new 15) (new 3) of Err (InvalidIvSize 16 15) -> True; other -> False)
-    && (case cbc-encrypt c (new 16) (new 17) of Err (InvalidInputSize 17) -> True; other -> False)
+  (case aes/key (bytes/new 15) of Err (InvalidAesKeySize 15) -> True; other -> False)
+    && (case portable-key (bytes/new 33) of Err (InvalidAesKeySize 33) -> True; other -> False)
+    && (case encrypt-block (key-of True "000102030405060708090a0b0c0d0e0f") (bytes/new 17) of Err (InvalidAesBlockSize 17) -> True; other -> False)
+    && (case ctr-xor c (bytes/new 15) (bytes/new 3) of Err (InvalidIvSize 16 15) -> True; other -> False)
+    && (case cbc-encrypt c (bytes/new 16) (bytes/new 17) of Err (InvalidInputSize 17) -> True; other -> False)
     && (case gcm-with-tag-size c 11 of Err (InvalidTagSize 11) -> True; other -> False)
     && (case gcm-with-nonce-size c 0 of Err (InvalidNonceSize 12 0) -> True; other -> False)
-    && (case gcm-seal (gcm c) (new 11) (new 1) (new 0) of Err (InvalidNonceSize 12 11) -> True; other -> False)
+    && (case gcm-seal (gcm c) (bytes/new 11) (bytes/new 1) (bytes/new 0) of Err (InvalidNonceSize 12 11) -> True; other -> False)
     && key-error-message (InvalidAesKeySize 15) == "AES key must be 16, 24 or 32 bytes; received 15"
     && cipher/error-message AuthenticationFailed == "message authentication failed"
     && cipher/error-message (InvalidIvSize 16 15) == "initialization vector must be 16 bytes; received 15"

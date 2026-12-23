@@ -4,7 +4,7 @@
 //! The bug these tests hold shut: a base type was identified by its bare
 //! spelling while that spelling was unique across the embedded family, so
 //! a second declaration of the same spelling anywhere in the family
-//! silently renamed the first. `Data.Producer.Step` lost the identity
+//! silently renamed the first. `data/producer.Step` lost the identity
 //! `Step` to a private `data Step` in an unrelated base module, and the
 //! builtin `vecStreamStep`, which is typed at the producer's step form,
 //! then failed to typecheck against its own prelude.
@@ -75,8 +75,8 @@ fn a_base_type_keeps_its_identity_beside_a_second_declaration() {
     let ifaces = check(&family, &parse_user(producer_program_src())).expect("the program checks");
     let producer = ifaces
         .iter()
-        .find(|iface| iface.module == "Data.Producer")
-        .expect("Data.Producer");
+        .find(|iface| iface.module == "data/producer")
+        .expect("data/producer");
     let steps: Vec<&str> = producer
         .exports
         .types
@@ -84,7 +84,7 @@ fn a_base_type_keeps_its_identity_beside_a_second_declaration() {
         .filter(|export| export.name == "Step")
         .map(|export| export.identity.as_str())
         .collect();
-    assert_eq!(steps, ["Data.Producer.Step"]);
+    assert_eq!(steps, ["data/producer.Step"]);
     let extra = ifaces
         .iter()
         .find(|iface| iface.module == "Extra.Producer")
@@ -128,8 +128,8 @@ fn two_declarations_with_one_bare_name_both_print_qualified() {
     let message = common::check(&dir, "Main.cinch").expect_err("the mismatch is refused");
     common::cleanup(&dir);
     assert!(
-        message.contains("expected Steps.Step, got Data.Producer.Step Nat Nat")
-            || message.contains("expected Data.Producer.Step Nat Nat, found Steps.Step"),
+        message.contains("expected Steps.Step, got data/producer.Step Nat Nat")
+            || message.contains("expected data/producer.Step Nat Nat, found Steps.Step"),
         "two declarations share the bare name, so both print qualified: {message}"
     );
 }
@@ -137,7 +137,7 @@ fn two_declarations_with_one_bare_name_both_print_qualified() {
 /// The reported bug, on disk and end to end: a project loads a module
 /// that declares `Step` and `Done` privately, and its own producer
 /// program must still check and run. Before the change the loaded
-/// declaration renamed `Data.Producer.Step` to `Step`, and the builtin
+/// declaration renamed `data/producer.Step` to `Step`, and the builtin
 /// `vecStreamStep` no longer matched the prelude it was typed against.
 #[test]
 fn a_loaded_module_declaring_step_and_done_changes_nothing() {
@@ -165,7 +165,7 @@ fn a_loaded_module_declaring_step_and_done_changes_nothing() {
             .map(|export| export.identity.clone())
             .unwrap_or_else(|| panic!("{module} exports no `Step`"))
     };
-    assert_eq!(identity("Data.Producer"), "Data.Producer.Step");
+    assert_eq!(identity("data/producer"), "data/producer.Step");
     assert_eq!(identity("Extra.Producer"), "Extra.Producer.Step");
     common::cleanup(&dir);
 }

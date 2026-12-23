@@ -116,6 +116,8 @@ This `#[rewrite]` rule holds by `refl` and leaves `assumptions.declared` empty:
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+
 ident: Nat -> Nat
 ident n = n
 
@@ -173,6 +175,8 @@ The rule below equates `count-down` with `tick` via `Loop/same`, rewriting calls
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+
 count-down: Nat -> Nat
 count-down n = case n of
   0 -> 0
@@ -260,6 +264,9 @@ When a candidate rewrite or fusion step stops, the manifest records a non-null `
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+import data/bytes as bytes
+
 map-l: (a -> b) -> List a -> List b
 map-l f xs = case xs of
   Nil -> Nil
@@ -292,6 +299,7 @@ main = if trace-run == 90 then 0 else 1
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
 import data/producer
 
 step3: Nat -> Step Nat Nat
@@ -315,6 +323,7 @@ Pipelines over `data/producer` (such as `prod-map` and `prod-fold`) fuse into a 
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
 import data/producer
 
 step3: Nat -> Step Nat Nat

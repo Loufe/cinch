@@ -1,0 +1,211 @@
+-- | Format-sniffing image decoder and extensible format registry (image decoding,
+-- `image.DecodeConfig`, and `image.RegisterFormat`). Supports `?`-wildcard magic
+-- headers and ships built-in registrations for PNG, JPEG, and GIF.
+
+import image/jpeg as jpeg
+import image/gif as gif
+import data/string as string
+import data/bool
+import data/bytes
+import data/list
+import data/nat
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import image/gif (gif-decode)
+import image/jpeg (to-raster, ColorModel, GrayModel, YcbcrModel, RgbModel, CmykModel, config-model)
+import image/png as png
+import image/raster (PixelFormat, Gray8, Rgb8, Indexed, Raster)
+import relation/eq
+
+export Config (..), config, config-width, config-height, config-format, config-pixel-format
+export DecodeError, UnknownFormat, FormatError, error-message
+export Registration (..), Registry (..), empty-image-registry, default-image-registry, register-image-format
+export magic-match, sniff, sniff-with
+export decode, decode-config, decode-with, decode-config-with
+
+-- | Decoded image dimensions, pixel format, and format name (e.g. `"png"`, `"jpeg"`, `"gif"`).
+data Config
+  -- | Width, height, pixel format, and format name.
+  | Config: Nat -> Nat -> PixelFormat -> String -> Config
+
+-- | Construct an `ImageConfig`.
+config: Nat -> Nat -> PixelFormat -> String -> Config
+config w h fmt name = Config w h fmt name
+
+-- | Width in pixels.
+config-width: Config -> Nat
+config-width c = case c of Config w _ _ _ -> w
+
+-- | Height in pixels.
+config-height: Config -> Nat
+config-height c = case c of Config _ h _ _ -> h
+
+-- | Raster pixel format produced by decoding.
+config-pixel-format: Config -> PixelFormat
+config-pixel-format c = case c of Config _ _ f _ -> f
+
+-- | Registered format name (such as `"png"`, `"jpeg"`, or `"gif"`).
+config-format: Config -> String
+config-format c = case c of Config _ _ _ n -> n
+
+-- | Errors produced by format sniffing or dispatching.
+data DecodeError
+  -- | No registered magic header matched the input bytes.
+  | UnknownFormat: DecodeError
+  -- | A matched decoder reported a format-specific error (format name and message).
+  | FormatError: String -> String -> DecodeError
+
+-- | Render an image decode error as text.
+error-message: DecodeError -> String
+error-message err = case err of
+  UnknownFormat -> "image: unknown format"
+  FormatError fmt msg -> string/concat "image (" (string/concat fmt (string/concat "): " msg))
+
+-- | One registered format: name, magic pattern (`?` = 63 matches any byte), decoder, and config decoder.
+data Registration
+  -- | Format name, magic bytes, full decoder, and header-only config decoder.
+  | Registration: String -> Bytes -> (Bytes -> Result DecodeError Raster) -> (Bytes -> Result DecodeError Config) -> Registration
+
+-- | Ordered list of registered image formats (checked in registration order).
+data Registry
+  -- | Private list of format registrations.
+  | Registry: List Registration -> Registry
+
+-- | An empty format registry.
+empty-image-registry: Registry
+empty-image-registry = Registry Nil
+
+-- | Register a format at the end of the registry, preserving registration order.
+register-image-format: Registry -> String -> Bytes -> (Bytes -> Result DecodeError Raster) -> (Bytes -> Result DecodeError Config) -> Registry
+register-image-format reg name magic decode-fn config-fn = case reg of
+  Registry entries -> Registry (append-reg entries (Registration name magic decode-fn config-fn))
+
+-- | Append one registration to the end of a list.
+append-reg: List Registration -> Registration -> List Registration
+append-reg xs item = case xs of
+  Nil -> Cons item Nil
+  Cons x rest -> Cons x (append-reg rest item)
+
+-- | Match `magic` against the prefix of `input`; byte 63 (`'?'`) matches any single byte.
+magic-match: Bytes -> Bytes -> Bool
+magic-match magic input =
+  if len input < len magic then False
+  else match-loop magic input 0 (len magic)
+
+-- | Bytewise magic pattern check.
+match-loop: Bytes -> Bytes -> Nat -> Nat -> Bool
+match-loop magic input i n =
+  if i >= n then True
+  else if i < len magic && i < len input then
+    let m = get magic i in
+    if m == 63 || m == get input i then match-loop magic input (i + 1) n
+    else False
+  else False
+
+-- | Built-in PNG magic signature (`\x89PNG\r\n\x1a\n`).
+png-magic: Bytes
+png-magic = from-u8s [137, 80, 78, 71, 13, 10, 26, 10]
+
+-- | Built-in JPEG magic signature (`\xff\xd8`).
+jpeg-magic: Bytes
+jpeg-magic = from-u8s [255, 216]
+
+-- | Built-in GIF87a/GIF89a magic signature (`GIF8?a`).
+gif-magic: Bytes
+gif-magic = to-bytes "GIF8?a"
+
+-- | Decode PNG via `Image.Png`.
+decode-png-entry: Bytes -> Result DecodeError Raster
+decode-png-entry input = case png/decode input of
+  Ok r -> Ok r
+  Err e -> Err (FormatError "png" (png/error-message e))
+
+-- | Decode PNG config via `Image.Png`.
+config-png-entry: Bytes -> Result DecodeError Config
+config-png-entry input = case png/config input of
+  Ok (w, h, fmt) -> Ok (Config w h fmt "png")
+  Err e -> Err (FormatError "png" (png/error-message e))
+
+-- | Decode JPEG via `Image.Jpeg`, converting to `Raster`.
+decode-jpeg-entry: Bytes -> Result DecodeError Raster
+decode-jpeg-entry input = case jpeg/decode input of
+  Ok img -> Ok (to-raster img)
+  Err e -> Err (FormatError "jpeg" (jpeg/error-message e))
+
+-- | Map a `JpegColorModel` to its decoded `PixelFormat`.
+jpeg-model-pixel-format: ColorModel -> PixelFormat
+jpeg-model-pixel-format m = case m of
+  GrayModel -> Gray8
+  YcbcrModel -> Rgb8
+  RgbModel -> Rgb8
+  CmykModel -> Rgb8
+
+-- | Decode JPEG config via `Image.Jpeg`.
+config-jpeg-entry: Bytes -> Result DecodeError Config
+config-jpeg-entry input = case jpeg/decode-config input of
+  Ok cfg -> Ok (Config (jpeg/config-width cfg) (jpeg/config-height cfg) (jpeg-model-pixel-format (config-model cfg)) "jpeg")
+  Err e -> Err (FormatError "jpeg" (jpeg/error-message e))
+
+-- | Decode GIF via `Image.Gif`.
+decode-gif-entry: Bytes -> Result DecodeError Raster
+decode-gif-entry input = case gif-decode input of
+  Ok r -> Ok r
+  Err e -> Err (FormatError "gif" (gif/error-message e))
+
+-- | Decode GIF config via `Image.Gif`.
+config-gif-entry: Bytes -> Result DecodeError Config
+config-gif-entry input = case gif/config input of
+  Ok (w, h, _) -> Ok (Config w h Indexed "gif")
+  Err e -> Err (FormatError "gif" (gif/error-message e))
+
+-- | Default registry containing PNG, JPEG, and GIF.
+default-image-registry: Registry
+default-image-registry =
+  let r1 = register-image-format empty-image-registry "png" png-magic decode-png-entry config-png-entry in
+  let r2 = register-image-format r1 "jpeg" jpeg-magic decode-jpeg-entry config-jpeg-entry in
+  register-image-format r2 "gif" gif-magic decode-gif-entry config-gif-entry
+
+-- | Locate the first matching registration in a list.
+find-registration: List Registration -> Bytes -> Option Registration
+find-registration entries input = case entries of
+  Nil -> None
+  Cons reg rest -> case reg of
+    Registration name magic dec cfg ->
+      if magic-match magic input then Some reg
+      else find-registration rest input
+
+-- | Sniff the format name using a custom registry.
+sniff-with: Registry -> Bytes -> Option String
+sniff-with reg input = case reg of
+  Registry entries -> case find-registration entries input of
+    None -> None
+    Some (Registration name _ _ _) -> Some name
+
+-- | Sniff the format name using `default-image-registry` (`"png"`, `"jpeg"`, `"gif"`).
+sniff: Bytes -> Option String
+sniff input = sniff-with default-image-registry input
+
+-- | Decode an image using a custom registry, returning `(Raster, format-name)`.
+decode-with: Registry -> Bytes -> Result DecodeError (Raster, String)
+decode-with reg input = case reg of
+  Registry entries -> case find-registration entries input of
+    None -> Err UnknownFormat
+    Some (Registration name _ dec _) -> case dec input of
+      Err e -> Err e
+      Ok r -> Ok (r, name)
+
+-- | Decode an image using `default-image-registry`, returning `(Raster, format-name)`.
+decode: Bytes -> Result DecodeError (Raster, String)
+decode input = decode-with default-image-registry input
+
+-- | Decode image metadata without decompressing pixels using a custom registry.
+decode-config-with: Registry -> Bytes -> Result DecodeError Config
+decode-config-with reg input = case reg of
+  Registry entries -> case find-registration entries input of
+    None -> Err UnknownFormat
+    Some (Registration _ _ _ cfg) -> cfg input
+
+-- | Decode image metadata without decompressing pixels using `default-image-registry`.
+decode-config: Bytes -> Result DecodeError Config
+decode-config input = decode-config-with default-image-registry input

@@ -119,8 +119,8 @@ Pure `Eq` rules respect effect order. If a callback mutates a byte buffer, inter
 
 <!-- cinch:run exit=0 -->
 ```cinch
-import data/bytes as bytes
 import data/nat as nat
+import data/bytes as bytes
 
 map-l: (a -> b) -> List a -> List b
 map-l f xs = case xs of

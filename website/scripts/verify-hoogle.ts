@@ -3,61 +3,61 @@ import { parseTypeExpr, runHoogleSearch, type CompactSearchEntry } from '../src/
 
 const sample: CompactSearchEntry[] = [
   {
-    m: 'Data.List',
+    m: 'data/list',
     n: 'map',
     k: 'v',
-    s: 'map :: forall a b. (a -> b) -> List a -> List b',
+    s: 'map: forall a b. (a -> b) -> List a -> List b',
     d: 'Apply a function to every element of a list.',
     h: 'v-map',
     l: 54,
   },
   {
-    m: 'Data.Result',
-    n: 'result-to-option',
+    m: 'data/result',
+    n: 'to-option',
     k: 'v',
-    s: 'result-to-option :: forall e a. Result e a -> Option a',
+    s: 'to-option: forall e a. Result e a -> Option a',
     d: 'The value as an option, the error dropped.',
-    h: 'v-result-to-option',
+    h: 'v-to-option',
     l: 116,
   },
   {
-    m: 'Data.Result',
-    n: 'option-to-result',
+    m: 'data/result',
+    n: 'from-option',
     k: 'v',
-    s: 'option-to-result :: forall e a. e -> Option a -> Result e a',
+    s: 'from-option: forall e a. e -> Option a -> Result e a',
     d: 'The option as a result, with the error supplied for None.',
-    h: 'v-option-to-result',
+    h: 'v-from-option',
     l: 123,
   },
   {
-    m: 'Data.List',
+    m: 'data/list',
     n: 'sort',
     k: 'v',
-    s: 'sort :: forall a. using (ord :: Ord a) => List a -> List a',
+    s: 'sort: forall a. (ord: Ord a) => List a -> List a',
     d: 'Sort a list in ascending order.',
     h: 'v-sort',
     l: 201,
   },
   {
-    m: 'Function.Combinators',
+    m: 'function/combinators',
     n: 'id',
     k: 'v',
-    s: 'id :: forall a. a -> a',
+    s: 'id: forall a. a -> a',
     d: 'The identity function.',
     h: 'v-id',
     l: 12,
   },
   {
-    m: 'Crypto.Aes',
-    n: 'aes-encrypt',
+    m: 'crypto/aes',
+    n: 'encrypt',
     k: 'v',
-    s: 'aes-encrypt :: Bytes -> Bytes -> Result AesError Bytes',
+    s: 'encrypt: Bytes -> Bytes -> Result AesError Bytes',
     d: 'Encrypt a block with AES.',
-    h: 'v-aes-encrypt',
+    h: 'v-encrypt',
     l: 88,
   },
   {
-    m: 'Category.Functor',
+    m: 'category/functor',
     n: 'Functor',
     k: 'c',
     s: 'signature Functor f',
@@ -68,7 +68,7 @@ const sample: CompactSearchEntry[] = [
 ];
 
 assert.ok(parseTypeExpr('(a -> b) -> List a -> List b'));
-assert.ok(parseTypeExpr('forall (r :: Region) a. using (io :: Io r) => STM a ->{Cancel r, STM} Option a'));
+assert.ok(parseTypeExpr('forall (r: Region) a. (d: Eq a) => STM a -> [Cancel r, STM] Option a'));
 
 // 1. Alpha-renamed type signature query
 const mapHits = runHoogleSearch(sample, '(x -> y) -> List x -> List y');
@@ -80,9 +80,9 @@ assert.equal(reordered[0]?.entry.n, 'map');
 
 // 3. Result -> Option query
 const resOpt = runHoogleSearch(sample, 'Result e a -> Option a');
-assert.equal(resOpt[0]?.entry.n, 'result-to-option');
+assert.equal(resOpt[0]?.entry.n, 'to-option');
 
-// 4. Polymorphic subsumption: Int -> Int finds id :: a -> a
+// 4. Polymorphic subsumption: Int -> Int finds id: a -> a
 const poly = runHoogleSearch(sample, 'Int -> Int');
 assert.ok(poly.some((h) => h.entry.n === 'id'));
 
@@ -91,24 +91,28 @@ const ordHits = runHoogleSearch(sample, 'Ord a => List a -> List a');
 assert.equal(ordHits[0]?.entry.n, 'sort');
 
 // 6. Module include/exclude & kind filters
-const scoped = runHoogleSearch(sample, '+Data.Result option');
+const scoped = runHoogleSearch(sample, '+data/result option');
 assert.equal(scoped.length, 2);
-assert.ok(scoped.every((h) => h.entry.m === 'Data.Result'));
+assert.ok(scoped.every((h) => h.entry.m === 'data/result'));
 
-const excluded = runHoogleSearch(sample, '-Crypto Bytes -> Result');
-assert.ok(excluded.every((h) => !h.entry.m.startsWith('Crypto')));
+const excluded = runHoogleSearch(sample, '-crypto Bytes -> Result');
+assert.ok(excluded.every((h) => !h.entry.m.startsWith('crypto/')));
 
 const classes = runHoogleSearch(sample, 'is:class');
 assert.equal(classes.length, 1);
 assert.equal(classes[0]?.entry.n, 'Functor');
 
-const cryptoScoped = runHoogleSearch(sample, '+Crypto Bytes');
+const cryptoScoped = runHoogleSearch(sample, '+crypto Bytes');
 assert.equal(cryptoScoped.length, 1);
-assert.equal(cryptoScoped[0]?.entry.m, 'Crypto.Aes');
+assert.equal(cryptoScoped[0]?.entry.m, 'crypto/aes');
 
-// 7. Combined name :: type query
-const combined = runHoogleSearch(sample, 'map :: (a -> b) -> List a -> List b');
+// 7. Combined name: type query
+const combined = runHoogleSearch(sample, 'map: (a -> b) -> List a -> List b');
 assert.equal(combined.length, 1);
 assert.equal(combined[0]?.entry.n, 'map');
 
-console.log('Hoogle search tests passed (10 assertions)');
+// 8. Refinements, effects and preconditions compare by their types
+assert.deepEqual(parseTypeExpr('(i < len b) => (b: Bytes) -> { r: Nat | r > 0 }')?.tag, 'qual');
+assert.equal(runHoogleSearch(sample, 'List a -> [IO] List a')[0]?.entry.n, 'sort');
+
+console.log('Hoogle search tests passed');

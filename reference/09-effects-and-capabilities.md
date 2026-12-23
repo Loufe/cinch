@@ -220,6 +220,8 @@ Omitting a required capability fails checking at the call site:
 
 <!-- cinch:reject contains="capability in scope" -->
 ```cinch
+import data/string as string
+
 #[capability]
 data Printer = { tag: String }
 
@@ -403,6 +405,8 @@ Handler clauses may perform other effects. Handling `Ask` removes `Ask` from the
 
 <!-- cinch:run stdout="asked\n" exit=7 -->
 ```cinch
+import data/string as string
+
 effect Ask
   ask: [Ask] Int
 

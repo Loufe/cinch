@@ -3,10 +3,10 @@ import data/nat as nat
 import data/bytes as bytes
 import data/list as list
 import data/bool as bool
-import text/ALG
+import text/ALG as ALG
 import text/binary as binary
 import text/hex (decode)
-import effect/ALG
+import effect/ALG as adapter
 import effect/stream (InvalidChunkSize, reader-from-bytes, write-all)
 -- | Build deterministic input independently of digest calculations.
 data-bytes: Nat -> Bool -> Bytes
@@ -52,62 +52,62 @@ splits: Bytes -> String -> list/List Nat -> Bool
 splits raw expected points = case points of
   list/Nil -> True
   list/Cons point rest -> if point <= bytes/len raw then
-    let prefix = ALG-state-update ALG-state (part raw 0 point) in
-    let saved = ALG-state-save prefix in
-    case ALG-state-load saved of
+    let prefix = ALG/state-update ALG/state (part raw 0 point) in
+    let saved = ALG/state-save prefix in
+    case ALG/state-load saved of
       Err error -> False
-      Ok restored -> same (ALG-state-sum (ALG-state-update restored (part raw point (bytes/len raw - point)))) (input expected)
-        && same saved (ALG-state-save prefix) && splits raw expected rest
+      Ok restored -> same (ALG/state-sum (ALG/state-update restored (part raw point (bytes/len raw - point)))) (input expected)
+        && same saved (ALG/state-save prefix) && splits raw expected rest
     else False
 -- | Compare each public digest, checkpoint and prefix append with independent complete bytes.
 valid-case: Nat -> Bool -> String -> String -> Nat -> String -> list/List Nat -> Bool
 valid-case n fill expected saved mid checkpoint points =
-  let raw = data-bytes n fill in let state = ALG-state-update ALG-state raw in
+  let raw = data-bytes n fill in let state = ALG/state-update ALG/state raw in
   let prefix = from-u8s [1, 2, 3] in
-  same (ALG-sum raw) (input expected) && same (ALG-state-sum state) (input expected)
-    && ALG-size == DIGEST_SIZE && ALG-state-size state == DIGEST_SIZE && ALG-block-size == 64 && ALG-state-block-size state == 64
-    && same (ALG-state-sum (ALG-state-reset state)) (ALG-sum (bytes/new 0))
-    && same (ALG-state-save state) (input saved)
-    && same (ALG-state-save (ALG-state-update ALG-state (part raw 0 mid))) (input checkpoint)
-    && same (ALG-state-append prefix state) (concat prefix (input expected))
-    && same (ALG-state-append-save prefix state) (concat prefix (input saved))
+  same (ALG/sum raw) (input expected) && same (ALG/state-sum state) (input expected)
+    && ALG/size == DIGEST_SIZE && ALG/state-size state == DIGEST_SIZE && ALG/block-size == 64 && ALG/state-block-size state == 64
+    && same (ALG/state-sum (ALG/state-reset state)) (ALG/sum (bytes/new 0))
+    && same (ALG/state-save state) (input saved)
+    && same (ALG/state-save (ALG/state-update ALG/state (part raw 0 mid))) (input checkpoint)
+    && same (ALG/state-append prefix state) (concat prefix (input expected))
+    && same (ALG/state-append-save prefix state) (concat prefix (input saved))
     && splits raw expected points
 -- | Check success, identifier rejection or size rejection for one checkpoint input.
 load-case: String -> Nat -> Bool
-load-case text kind = case ALG-state-load (input text) of
-  Ok state -> kind == 0 && same (ALG-state-save state) (input text)
+load-case text kind = case ALG/state-load (input text) of
+  Ok state -> kind == 0 && same (ALG/state-save state) (input text)
   Err error -> case error of
-    InvalidMODULEStateIdentifier -> kind == 1
-    InvalidMODULEStateSize expected actual -> kind == 2 && expected == CHECKPOINT_SIZE && actual == wrapping-i64-to-u64 (len-i64 (input text))
+    ALG/InvalidMODULEStateIdentifier -> kind == 1
+    ALG/InvalidMODULEStateSize expected actual -> kind == 2 && expected == CHECKPOINT_SIZE && actual == wrapping-i64-to-u64 (len-i64 (input text))
 -- | Mutating caller buffers after updates, digests or saves never changes a retained state.
 aliases: Unit -> Bool
 aliases unit =
   let raw = data-bytes 300 False in
-  let state = ALG-state-update ALG-state raw in
-  let before = ALG-state-sum state in
-  let branch = ALG-state-update state (from-u8s [9]) in
+  let state = ALG/state-update ALG/state raw in
+  let before = ALG/state-sum state in
+  let branch = ALG/state-update state (from-u8s [9]) in
   let scribble = poke raw 299 0 in
-  let digest = ALG-state-sum state in
+  let digest = ALG/state-sum state in
   let flipped = poke digest 0 7 in
-  let saved = ALG-state-save state in
+  let saved = ALG/state-save state in
   let wipe = poke saved 30 7 in
-  same (ALG-state-sum state) before && bool/not (same (ALG-state-sum branch) before)
-    && same (ALG-state-sum state) (ALG-sum (data-bytes 300 False))
+  same (ALG/state-sum state) before && bool/not (same (ALG/state-sum branch) before)
+    && same (ALG/state-sum state) (ALG/sum (data-bytes 300 False))
 -- | Explicit writes, the generic writer and bounded copies agree with the whole-buffer digest.
 stream-case: forall r. [IO r] Bool
 stream-case =
   let raw = data-bytes 1000 False in
-  let explicit = case ALG-write ALG-state (part raw 0 400) of
-        (count, next) -> case ALG-write next (part raw 400 600) of (rest, last) -> count == 400 && rest == 600 && same (ALG-state-sum last) (ALG-sum raw) in
-  let generic = case write-all (ALG-hashing-writer ALG-state) raw of
+  let explicit = case adapter/write ALG/state (part raw 0 400) of
+        (count, next) -> case adapter/write next (part raw 400 600) of (rest, last) -> count == 400 && rest == 600 && same (ALG/state-sum last) (ALG/sum raw) in
+  let generic = case write-all (adapter/hashing-writer ALG/state) raw of
         (Ok count, writer) -> count == 1000
         (Err error, writer) -> False in
-  let copied = case ALG-copy 7 (reader-from-bytes raw) ALG-state of
-        (Ok count, (source, state)) -> count == 1000 && same (ALG-state-sum state) (ALG-sum raw)
+  let copied = case adapter/copy 7 (reader-from-bytes raw) ALG/state of
+        (Ok count, (source, state)) -> count == 1000 && same (ALG/state-sum state) (ALG/sum raw)
         other -> False in
   explicit && generic && copied
 -- | A zero chunk size is rejected before any source read.
 zero-copy: forall r. [IO r] Bool
-zero-copy = case ALG-copy 0 (reader-from-bytes (bytes/new 5)) ALG-state of
-  (Err InvalidChunkSize, (source, state)) -> same (ALG-state-sum state) (ALG-sum (bytes/new 0))
+zero-copy = case adapter/copy 0 (reader-from-bytes (bytes/new 5)) ALG/state of
+  (Err InvalidChunkSize, (source, state)) -> same (ALG/state-sum state) (ALG/sum (bytes/new 0))
   other -> False

@@ -207,7 +207,7 @@ fn recurrence_on_a_definition_fails_when_a_cycle_does_not_re_establish() {
     expect_err(
         "recurrence definition unwitnessed",
         &common::cinch_corpus::fill(&common::cinch_corpus::source("temporal_attrs", "recurrence_on_a_definition_fails_when_a_cycle_does_not_re_establish"), &[("_n_WALK_MUT", &(walk_mut_src()).to_string())])
-        .replace("    Cons x rest -> do\n      refSet m 3\n      walk m rest", "    Cons x rest ->\n      walk m rest"),
+        .replace("    list/Cons x rest -> do\n      refSet m 3\n      walk m rest", "    list/Cons x rest ->\n      walk m rest"),
         &["temporal recurrence", "not witnessed at the recursive call", "no step of the cycle re-establishes"],
     );
 }

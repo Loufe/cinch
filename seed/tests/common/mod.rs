@@ -354,6 +354,19 @@ pub fn drive_opts(mode: Mode, dir: &Path, entry: &str, out: Option<PathBuf>, opt
     drive_native_opts(mode, dir, entry, out, opts)
 }
 
+/// The IR of `main` for `profile`, with `modules` compiled from source beside it.
+/// Library modules normally link as objects; listing one here puts its kernels in the text.
+pub fn project_ir(tag: &str, modules: &[(&str, &str)], main: &str, profile: &TargetProfile) -> Result<String, String> {
+    let dir = project(tag, &[modules, &[("Main.cinch", main)]].concat());
+    let (entry, out, profile) = (dir.join("Main.cinch"), dir.join("program.ll"), profile.clone());
+    let path = out.clone();
+    on_driver_thread(move || cinch::driver::driver_with_profile_opts(
+        Mode::EmitIr, StageMode::Refresh, &entry, Some(&path), &profile, &DriverOptions::default()))?;
+    let ir = read_output(&dir, "program.ll");
+    cleanup(&dir);
+    Ok(ir)
+}
+
 /// Exercise the Rust driver's target ABI and linker, independently of the selected frontend.
 pub fn drive_native_opts(mode: Mode, dir: &Path, entry: &str, out: Option<PathBuf>, opts: &DriverOptions) -> Result<i32, String> {
     let (path, opts) = (dir.join(entry), opts.clone());

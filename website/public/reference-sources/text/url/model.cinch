@@ -1,0 +1,235 @@
+-- | Immutable byte-preserving URL components, rendering and independent observations.
+-- Decoded fields remain bytes, including invalid UTF-8. Rendering returns bytes;
+-- the optional text view succeeds only when the complete result is valid UTF-8.
+-- Manual components are copied, raw encoding hints are checked before use, and
+-- all byte getters return fresh storage. Retained versions share private owners.
+import text/url/codec as codec
+import text/url/scan as scan
+import text/url/userinfo as userinfo
+import text/url/codec (Host, Fragment, escape, unescape, unescape-path-hint, unescape-fragment-hint)
+import text/url/error (Failure)
+import text/url/query
+import text/url/scan (copy, find-byte, last-byte)
+import text/url/userinfo (Userinfo, user-password, username)
+import data/bool
+import data/bytes
+import data/list
+import data/nat
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+
+export Url, Components, Parts, from-components, components, empty, clone
+export scheme, url-opaque, userinfo, host, path, fragment, raw-query
+export raw-path, raw-fragment, force-query, omit-host, escaped-path, escaped-fragment, to-bytes
+export to-text, is-absolute, hostname, port, query, redacted, request-uri
+export marshal-binary, append-binary, with-path, with-fragment
+
+-- | Explicit URL fields: scheme, opaque, user, host, path, fragment, raw query,
+-- raw path hint, raw fragment hint, forced query delimiter and omitted host.
+-- Byte fields may contain arbitrary bytes; constructing a URL snapshots them.
+data Components
+  -- | A complete field bundle, including explicit user/password and delimiter presence.
+  | Parts: Bytes -> Bytes -> Option Userinfo -> Bytes -> Bytes -> Bytes -> Bytes -> Bytes -> Bytes -> Bool -> Bool -> Components
+
+-- | An immutable URL whose component byte buffers have no external mutable aliases.
+data Url
+  -- | Private owned component state.
+  | UrlState: Components -> Url
+
+-- | Snapshot every externally mutable byte field in a component bundle.
+from-components: Components -> Url
+from-components parts = case parts of
+  Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> UrlState (Parts (copy scheme) (copy bodybytes) user (copy host) (copy path) (copy fragment) (copy query) (copy rawpath) (copy rawfragment) force omit)
+
+-- | Return a fresh editable component snapshot without exposing the private owners.
+components: Url -> Components
+components value = case value of
+  UrlState parts -> case parts of
+    Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> Parts (copy scheme) (copy bodybytes) user (copy host) (copy path) (copy fragment) (copy query) (copy rawpath) (copy rawfragment) force omit
+
+-- | Construct the empty relative reference.
+empty: Url
+empty = UrlState (Parts (new 0) (new 0) None (new 0) (new 0) (new 0) (new 0) (new 0) (new 0) False False)
+
+-- | Retain an independent immutable URL version without copying private buffers.
+clone: Url -> Url
+clone value = value
+
+-- | Observe scheme as a fresh byte buffer.
+scheme: Url -> Bytes
+scheme value = case value of UrlState parts -> case parts of Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> (copy scheme)
+
+-- | Observe opaque as a fresh byte buffer.
+url-opaque: Url -> Bytes
+url-opaque value = case value of UrlState parts -> case parts of Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> (copy bodybytes)
+
+-- | Observe user without exposing mutable storage.
+userinfo: Url -> Option Userinfo
+userinfo value = case value of UrlState parts -> case parts of Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> user
+
+-- | Observe host as a fresh byte buffer.
+host: Url -> Bytes
+host value = case value of UrlState parts -> case parts of Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> (copy host)
+
+-- | Observe path as a fresh byte buffer.
+path: Url -> Bytes
+path value = case value of UrlState parts -> case parts of Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> (copy path)
+
+-- | Observe fragment as a fresh byte buffer.
+fragment: Url -> Bytes
+fragment value = case value of UrlState parts -> case parts of Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> (copy fragment)
+
+-- | Observe raw query as a fresh byte buffer.
+raw-query: Url -> Bytes
+raw-query value = case value of UrlState parts -> case parts of Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> (copy query)
+
+-- | Observe raw path as a fresh byte buffer.
+raw-path: Url -> Bytes
+raw-path value = case value of UrlState parts -> case parts of Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> (copy rawpath)
+
+-- | Observe raw fragment as a fresh byte buffer.
+raw-fragment: Url -> Bytes
+raw-fragment value = case value of UrlState parts -> case parts of Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> (copy rawfragment)
+
+-- | Observe force query without exposing mutable storage.
+force-query: Url -> Bool
+force-query value = case value of UrlState parts -> case parts of Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> force
+
+-- | Observe omit host without exposing mutable storage.
+omit-host: Url -> Bool
+omit-host value = case value of UrlState parts -> case parts of Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> omit
+
+-- | Choose a valid raw path spelling only when it decodes to the stored path.
+escaped-path: Url -> Bytes
+escaped-path value =
+  let plain = path value in let raw = raw-path value in
+  let canonical = if plain == string/to-bytes "*" then plain else escape codec/Path plain in
+  if len raw == 0 then canonical else case unescape-path-hint raw of
+    Err failure -> canonical
+    Ok decoded -> if decoded == plain then raw else canonical
+
+-- | Choose a valid raw fragment spelling only when it decodes to the stored fragment.
+escaped-fragment: Url -> Bytes
+escaped-fragment value =
+  let plain = fragment value in let raw = raw-fragment value in
+  let canonical = escape Fragment plain in
+  if len raw == 0 then canonical else case unescape-fragment-hint raw of
+    Err failure -> canonical
+    Ok decoded -> if decoded == plain then raw else canonical
+
+-- | Set an escaped path on a copied field snapshot, preserving a noncanonical raw hint.
+with-path: Bytes -> Url -> Result Failure Url
+with-path encoded value = case unescape codec/Path encoded of
+  Err failure -> Err failure
+  Ok decoded -> let raw = if encoded == escape codec/Path decoded then (new 0: Bytes) else encoded in
+    case components value of
+      Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> Ok (from-components (Parts scheme bodybytes user host decoded fragment query raw rawfragment force omit))
+
+-- | Set an escaped fragment, preserving a noncanonical raw hint and decoded bytes.
+with-fragment: Bytes -> Url -> Result Failure Url
+with-fragment encoded value = case unescape Fragment encoded of
+  Err failure -> Err failure
+  Ok decoded -> let raw = if encoded == escape Fragment decoded then (new 0: Bytes) else encoded in
+    case components value of
+      Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit -> Ok (from-components (Parts scheme bodybytes user host path decoded query rawpath raw force omit))
+
+-- | Test a two-byte structural prefix without reading beyond the buffer.
+double-slash: Bytes -> Bool
+double-slash bytes = if len bytes >= 2 then get bytes 0 == 47 && get bytes 1 == 47 else False
+
+-- | Determine whether a nonempty path begins with its structural slash.
+leading-slash: Bytes -> Bool
+leading-slash bytes = if len bytes > 0 then get bytes 0 == 47 else False
+
+-- | Render a user and host authority, retaining explicit empty user information.
+authority: Bytes -> Bytes -> Option Userinfo -> Bytes -> Bool -> Bytes
+authority scheme host user path omit =
+  let present = case user of None -> False; Some info -> True in
+  if len scheme == 0 && len host == 0 && not present then new 0
+  else if omit && len host == 0 && not present then new 0
+  else let prefix = if len host > 0 || len path > 0 || present then string/to-bytes "//" else new 0 in
+    let identity = case user of None -> (new 0: Bytes); Some info -> scan/concat [userinfo/bytes info, string/to-bytes "@"] in
+    scan/concat [prefix, identity, escape Host host]
+
+-- | Render path disambiguation prefixes without normalizing separators or dots.
+render-path: Bytes -> Bytes -> Bytes -> Bool -> Bool -> Bytes
+render-path path host prefix omit no-user =
+  let safe = if omit && len host == 0 && no-user && double-slash path then scan/concat [string/to-bytes "%2F", scan/slice path 1 (len path)] else path in
+  if len safe > 0 && not (leading-slash safe) && len host > 0 then scan/concat [string/to-bytes "/", safe]
+  else if len prefix == 0 then
+    let end = find-byte safe 0 (len safe) 47 in
+    if find-byte safe 0 end 58 < end then scan/concat [string/to-bytes "./", safe] else safe
+  else safe
+
+-- | Reassemble fresh URL bytes, preserving raw query and opaque bytes exactly.
+to-bytes: Url -> Bytes
+to-bytes value = case value of
+  UrlState parts -> case parts of
+    Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit ->
+      let scheme-prefix = if len scheme > 0 then scan/concat [scheme, string/to-bytes ":"] else new 0 in
+      let body = (if len bodybytes > 0 then scan/concat [scheme-prefix, bodybytes]
+        else let auth = authority scheme host user path omit in
+          let prefix = scan/concat [scheme-prefix, auth] in
+          let no-user = case user of None -> True; Some info -> False in
+          scan/concat [prefix, render-path (escaped-path value) host prefix omit no-user]) in
+      let suffix = if force || len query > 0 then scan/concat [string/to-bytes "?", query] else new 0 in
+      let ending = if len fragment > 0 then scan/concat [string/to-bytes "#", escaped-fragment value] else new 0 in
+      scan/concat [body, suffix, ending]
+
+-- | Decode rendered bytes as UTF-8 only when every preserved byte is valid text.
+to-text: Url -> Option String
+to-text value = from-bytes (to-bytes value)
+
+-- | A URL is absolute precisely when its scheme is nonempty.
+is-absolute: Url -> Bool
+is-absolute value = len (scheme value) > 0
+
+-- | Validate a decimal suffix without numeric conversion or an artificial port range.
+digits: Bytes -> Nat -> Bool
+digits bytes at = if at < len bytes then
+  let byte = get bytes at in byte >= 48 && byte <= 57 && digits bytes (at + 1) else True
+
+-- | Split an optional lexical port, preserving malformed manual host fields as hostname data.
+split-host-port: Bytes -> (Bytes, Bytes)
+split-host-port host = let colon = last-byte host 0 (len host) 58 in
+  if colon < len host && digits host (colon + 1) then (scan/slice host 0 colon, scan/slice host (colon + 1) (len host))
+  else (host, new 0)
+
+-- | Return host bytes without a valid optional port and without enclosing IP brackets.
+hostname: Url -> Bytes
+hostname value = case split-host-port (host value) of
+  (name, port) -> if len name >= 2 then
+    if get name 0 == 91 && get name (len name - 1) == 93 then scan/slice name 1 (len name - 1) else name
+    else name
+
+-- | Return lexical decimal port bytes, including an empty result for an absent or empty port.
+port: Url -> Bytes
+port value = case split-host-port (host value) of (name, port) -> port
+
+-- | Parse raw query fields with the default bound, discarding malformed pairs and their diagnostics.
+query: Url -> Values
+query value = case parse-query (raw-query value) of (values, failure) -> values
+
+-- | Return fresh URL bytes with a present password replaced by five lowercase x bytes.
+redacted: Url -> Bytes
+redacted value = case components value of
+  Parts scheme bodybytes user host path fragment query rawpath rawfragment force omit ->
+    let redacted = case user of None -> None; Some info -> (case userinfo/password info of None -> Some info; Some password -> Some (user-password (username info) (string/to-bytes "xxxxx"))) in
+    to-bytes (from-components (Parts scheme bodybytes redacted host path fragment query rawpath rawfragment force omit))
+
+-- | Render a request target, excluding fragment and using slash for an empty hierarchical path.
+request-uri: Url -> Bytes
+request-uri value =
+  let bodybytes = url-opaque value in let path = escaped-path value in
+  let body = if len bodybytes == 0 then (if len path == 0 then string/to-bytes "/" else path) else if double-slash bodybytes then scan/concat [scheme value, string/to-bytes ":", bodybytes] else bodybytes in
+  let query = raw-query value in
+  if force-query value || len query > 0 then scan/concat [body, string/to-bytes "?", query] else body
+
+-- | Serialize a URL to its fresh byte representation.
+marshal-binary: Url -> Bytes
+marshal-binary value = to-bytes value
+
+-- | Append serialized URL bytes to a copied prefix without mutating either input.
+append-binary: Bytes -> Url -> Bytes
+append-binary prefix value = scan/concat [prefix, to-bytes value]

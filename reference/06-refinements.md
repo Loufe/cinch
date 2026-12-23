@@ -318,11 +318,12 @@ A `decide` branch (or `if i < bytes-len b`) discharges the obligation, and the r
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/bytes as bytes
 import data/bytes
 
 byte-at-or-zero: (b: Bytes) -> (i: Nat) -> Nat
-byte-at-or-zero b i = case decide (i < bytes-len b) of
-  Yes w -> bytes-get b i
+byte-at-or-zero b i = case decide (i < bytes/len b) of
+  Yes w -> bytes/get b i
   No _ -> 0
 
 main: Int
@@ -331,12 +332,13 @@ main = if byte-at-or-zero (bytes/from-list (Cons 65 Nil)) 0 == 65 then 0 else 1
 
 Calling `bytes-get` without bounds evidence fails with a diagnostic naming the unsatisfied obligation and how to discharge it:
 
-<!-- cinch:reject contains="the obligation `0 < (data/bytes/len b)` needs `Dec` evidence or a branch fact at this use" -->
+<!-- cinch:reject contains="the obligation `0 < (data/bytes.len b)` needs `Dec` evidence or a branch fact at this use" -->
 ```cinch
+import data/bytes as bytes
 import data/bytes
 
 first: (b: Bytes) -> Nat
-first b = bytes-get b 0
+first b = bytes/get b 0
 
 main: Int
 main = 0
@@ -350,16 +352,17 @@ Related patterns across the standard library:
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
 import data/nat
 
 magnitude: (x: I64) -> Option Nat
 magnitude x = case decide (0 <= x) of
-  Yes w -> Some (nat-from-i64 x)
+  Yes w -> Some (nat/from-i64 x)
   No _ -> None
 
 exact: (x: I64) -> Option { r: Nat | r == x }
 exact x = case decide (0 <= x) of
-  Yes w -> Some (nat-from-i64 x)
+  Yes w -> Some (nat/from-i64 x)
   No _ -> None
 
 main: Int

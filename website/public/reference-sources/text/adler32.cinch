@@ -1,0 +1,189 @@
+-- | Adler-32 checksums, persistent accumulators and versioned binary checkpoints.
+-- Updates consume sixteen bytes with packed parallel weighted reductions and normalize
+-- the two sums after segments of at most 5552 bytes. Accumulators use explicit
+-- 32-bit wrapping; normal states satisfy the segment's no-overflow bound.
+-- Digest bytes use network order. Retaining a state branches the computation,
+-- and all returned byte buffers are fresh. This checksum does not authenticate data.
+
+import algebra/arithmetic
+import algebra/bits
+import data/bytes hiding (set)
+import data/bytes/word
+import data/machine hiding (BigEndian, LittleEndian)
+import data/nat hiding (sub, add)
+import data/result
+import data/string hiding (sb-clear, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare, join)
+import data/wide
+import text/binary
+
+export sum, update
+export State, state, state-update, state-reset
+export state-size, state-block-size, state-word
+export state-sum, state-append, state-save, state-append-save, state-load
+export StateError, InvalidAdler32StateIdentifier, InvalidAdler32StateSize, state-error-message
+
+-- | Checksum all input bytes from the standard initial state 1. Empty input yields 1.
+sum: Bytes -> U32
+sum input = update 1 input
+
+-- | Continue a finished checksum with more bytes. Empty input preserves every supplied bit.
+-- Full segments use explicit machine-word wrapping before modular reduction.
+update: U32 -> Bytes -> U32
+update previous input = segments input 0 previous
+
+-- | Normalize after at most 5552 bytes, bounding ordinary accumulator growth.
+#[diverges]
+segments: Bytes -> I64 -> U32 -> U32
+segments input start previous = with (add = WrappingAddI64) in with (sub = WrappingSubI64) in
+  let n = len-i64 input in
+  if 0 <= start && start < n then
+    let
+      end = if 5552 <= n - start then start + 5552 else n + 0
+      low0 = previous & 65535
+      high0 = previous >> 16
+    in case accumulate input start end low0 high0 of
+      (low, high) -> segments input end (reduce-sums low high)
+  else previous
+
+-- | Advance complete 16-byte blocks and exact tail bytes within one bounded segment.
+-- The weighted sum includes sixteen copies of the preceding low accumulator.
+#[diverges]
+accumulate: Bytes -> I64 -> I64 -> U32 -> U32 -> (U32, U32)
+accumulate input i end low high =
+  let n = len-i64 input in
+  if 16 <= n then
+    let stop = if end <= n then end else wrapping-add-i64 n 0 in
+    if 16 <= stop then
+      let
+        stop-lim = with (sub = WrappingSubI64) in stop - 16
+        nn = from-i64 n
+        lim = nn - 16
+      in if 0 <= i && i <= stop-lim && i <= (with (sub = WrappingSubI64) in n - 16) && from-i64 i <= lim then
+        with (add = WrappingAddI64) in with (add = WrappingAddU32) in
+        let
+          chunk = load-u128-at input i
+          w0 = wrapping-u128-to-u64 chunk
+          w1 = wrapping-u128-to-u64 (chunk >> 64)
+          sums = adler16 w0 w1
+          total = wrapping-u64-to-u32 sums
+          weighted = wrapping-u64-to-u32 (sums >> 32)
+        in accumulate input (i + 16) end (low + total) (high + ((low << 4) + weighted))
+      else accumulate-tail input i stop low high
+    else accumulate-tail input i stop low high
+  else accumulate-tail input i end low high
+
+-- | Finish remaining bytes after the final complete 16-byte block within one segment.
+accumulate-tail: Bytes -> I64 -> I64 -> U32 -> U32 -> (U32, U32)
+accumulate-tail input i end low high = with (add = WrappingAddI64) in with (add = WrappingAddU32) in
+  if 0 <= i && i < end && i < len-i64 input then
+    let
+      b = u8-to-u32 (get-u8-at input i)
+      next = low + b
+    in accumulate-tail input (i + 1) end next (high + next)
+  else (low, high)
+
+-- | Reduce both unsigned accumulators by the fixed positive modulus and pack the finished checksum.
+reduce-sums: U32 -> U32 -> U32
+reduce-sums low high = ((rem-u32 high 65521) << 16) | rem-u32 low 65521
+
+-- | An immutable scalar checksum accumulator; input buffers are never retained.
+data State
+  -- | Private complete checksum word, including both sixteen-bit accumulator halves.
+  | AdlerState: U32 -> State
+
+-- | Initial accumulator: low sum 1 and high sum 0.
+state: State
+state = AdlerState 1
+
+-- | Consume a complete chunk without changing any earlier retained state or input bytes.
+state-update: State -> Bytes -> State
+state-update state input = case state of AdlerState word -> AdlerState (update word input)
+
+-- | Return the initial accumulator, leaving the supplied state unchanged.
+state-reset: State -> State
+state-reset _ = state
+
+-- | Digest size in bytes, always four.
+state-size: State -> Nat
+state-size state = 4
+
+-- | Preferred input granularity in bytes, always four; updates accept any chunk length.
+state-block-size: State -> Nat
+state-block-size state = 4
+
+-- | Observe the complete numeric checksum without advancing the state.
+state-word: State -> U32
+state-word state = case state of AdlerState word -> word
+
+-- | Return four fresh checksum bytes in network order without advancing or resetting.
+state-sum: State -> Bytes
+state-sum state = u32 BigEndian (state-word state)
+
+-- | Join two byte intervals in fresh storage without retaining mutable aliases.
+join: Bytes -> Bytes -> Bytes
+join first last = do
+  let
+    n = len first
+    out = new (n + len last)
+  copy-range out first 0 0 n
+  copy-range out last n 0 (len last)
+  out
+
+-- | Append the network-order digest to a copied prefix without changing either argument.
+state-append: Bytes -> State -> Bytes
+state-append prefix state = join prefix (state-sum state)
+
+-- | Return an eight-byte checkpoint: ASCII adl, version byte 1, and the network-order checksum.
+state-save: State -> Bytes
+state-save state = state-append (from-u8s [97, 100, 108, 1]) state
+
+-- | Append a complete binary checkpoint to a copied prefix, preserving the state.
+state-append-save: Bytes -> State -> Bytes
+state-append-save prefix state = join prefix (state-save state)
+
+-- | A checkpoint identifier or complete byte length is invalid.
+data StateError
+  -- | The four-byte adl/version identifier is absent or does not match.
+  | InvalidAdler32StateIdentifier: StateError
+  -- | Expected complete checkpoint length and actual input length.
+  | InvalidAdler32StateSize: Nat -> Nat -> StateError
+
+-- | Render a checkpoint diagnostic with the complete required and actual lengths.
+state-error-message: StateError -> String
+state-error-message error = case error of
+  InvalidAdler32StateIdentifier -> "Adler-32 state identifier is invalid"
+  InvalidAdler32StateSize expected actual -> concat "Adler-32 state requires " (concat (nat-to-string expected) (concat " bytes; received " (nat-to-string actual)))
+
+-- | Restore a complete checkpoint without retaining its mutable input buffer.
+-- Identifier checks precede exact-size checks. Every stored word is accepted;
+-- ordinary checksum states should be produced by initialization and updates.
+state-load: Bytes -> Result StateError State
+state-load input =
+  if 4 <= len input then
+    if get input 0 == 97 && get input 1 == 100 && get input 2 == 108 && get input 3 == 1 then
+      if len input == 8 then case read-u32 BigEndian input 4 of
+        Ok word -> Ok (AdlerState word)
+        Err error -> Err (InvalidAdler32StateSize 8 (len input))
+      else Err (InvalidAdler32StateSize 8 (len input))
+    else Err InvalidAdler32StateIdentifier
+  else Err InvalidAdler32StateIdentifier
+
+-- | Reduce sixteen little-endian packed bytes to their sum (low 32 bits) and descending weighted sum (high 32 bits).
+-- Each intermediate 16-bit SWAR lane stays well below 65536, so multiplying by packed weights is exact.
+adler16: U64 -> U64 -> U64
+adler16 w0 w1 = with (add = WrappingAddU64) in with (mul = WrappingMulU64) in
+  let
+    even0 = w0 & 0x00FF00FF00FF00FF
+    odd0 = (w0 >> 8) & 0x00FF00FF00FF00FF
+    even1 = w1 & 0x00FF00FF00FF00FF
+    odd1 = (w1 >> 8) & 0x00FF00FF00FF00FF
+    s0 = ((even0 + odd0) * 0x0001000100010001) >> 48
+    s1 = ((even1 + odd1) * 0x0001000100010001) >> 48
+    total = s0 + s1
+    even = even0 + even1
+    odd = odd0 + odd1
+    w-even = (even * 0x0008000600040002) >> 48
+    w-odd = (odd * 0x0007000500030001) >> 48
+    weighted = (s0 << 3) + (w-even + w-odd)
+  in total | (weighted << 32)
+

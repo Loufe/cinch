@@ -126,7 +126,7 @@ fn map_float_source(width: u32) -> String {
     let mut template = include_str!("fixtures/mutable-map-float.cinch.in").to_owned();
     for (token, value) in [
         ("@FLOAT@", format!("F{width}")),
-        ("@POLICY@", format!("map-f{width}-ieee-policy")),
+        ("@POLICY@", format!("f{width}-ieee-policy")),
         ("@NAN@", patterns[0].to_string()),
         ("@OTHER_NAN@", patterns[1].to_string()),
         ("@NEGATIVE_NAN@", patterns[2].to_string()),

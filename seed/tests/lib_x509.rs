@@ -255,7 +255,7 @@ fn x509_certificates_parsing_pem_and_signatures_match_go() {
         };
         let fn_name = format!("cert-row{idx}");
         defs.push_str(&format!(
-            "  -- | Verify parsed fields of cert vector {}.\n  {fn_name} :: Bool\n  {fn_name} =\n    check-cert-core {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n      && check-cert-ext {} {} {} {} {} {} {} {} {} {} {}\n\n",
+            "-- | Verify parsed fields of cert vector {}.\n{fn_name}: Bool\n{fn_name} =\n  check-cert-core {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}\n      && check-cert-ext {} {} {} {} {} {} {} {} {} {} {}\n\n",
             c["name"].as_str().unwrap(),
             s(c, "der"),
             c["version"].as_u64().unwrap(),

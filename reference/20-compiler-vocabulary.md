@@ -102,6 +102,8 @@ Writing bytes to stdout with `ioWrite` (root `IO r` is supplied by `main` automa
 
 <!-- cinch:run exit=0 stdout="hi\n" -->
 ```cinch
+import data/bytes as bytes
+
 main: [IO r] Int
 main =
   case ioWrite (bytes/from-u8s [104, 105, 10]) of
@@ -338,6 +340,8 @@ move-city new-city = set .user.address.city new-city
 
 <!-- cinch:run exit=0 -->
 ```cinch
+import data/nat as nat
+
 safe-div: Nat -> Nat -> Option Nat
 safe-div n d = case decide (NonZero d) of
   Yes w -> Some (nat/div n (NonZero d w))

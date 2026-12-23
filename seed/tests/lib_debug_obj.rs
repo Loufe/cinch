@@ -48,7 +48,7 @@ fn i64_expr(n: i64) -> String {
     if n < 0 {
         format!("(wrapping-sub-i64 0 {})", (-n) as u64)
     } else {
-        format!("({n} :: I64)")
+        format!("({n}: I64)")
     }
 }
 
@@ -57,7 +57,7 @@ fn i16_expr(n: i64) -> String {
     if n < 0 {
         format!("(wrapping-sub-i16 0 {})", (-n) as u16)
     } else {
-        format!("({n} :: I16)")
+        format!("({n}: I16)")
     }
 }
 

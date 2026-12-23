@@ -1,0 +1,1451 @@
+-- | RFC 9002 QUIC Loss Detection, RTT Estimation, and power-of-two DMA-backed
+-- `SentPacketRing` (fixed 48-byte stride `SentPacketEntry`).
+--
+-- Isolation & memory contract:
+--   * Zero dependency on `Net.Quic.Types` — uses `U64` packet numbers, `U8`
+--     packet-number-space constants (`pn-space-initial`, `pn-space-handshake`,
+--     `pn-space-app`), and `Engine.Types` (`TimeNs`, DMA alloc/free).
+--   * `SentPacketEntry` is an exact 48-byte `#[repr(C, value)]` POD record.
+--   * `RttEstimator` is an exact 48-byte `#[repr(C, value)]` POD record.
+--   * `AckOutcome` is an exact 88-byte `#[repr(C, value)]` POD summary returned
+--     by `recovery-on-ack-received`, `recovery-on-ack-ranges-received`, and
+--     `recovery-on-loss-timeout` so callers feed BBRv2 / CUBIC with zero heap
+--     allocations and zero RC traffic.
+--   * `SentPacketRing` and `RecoveryState` are 8-byte `#[repr(C, value)]` POD
+--     handles backed by a single page-aligned DMA slab (`engine-dma-alloc`).
+--   * All steady-state operations (`recovery-on-packet-sent`,
+--     `recovery-on-ack-received`, `recovery-on-ack-ranges-received`,
+--     `recovery-pto-duration-ns`, `recovery-loss-time-ns`,
+--     `recovery-next-timeout-ns`, `recovery-on-loss-timeout`) are `#[no-alloc]`.
+
+import data/bool
+import data/core
+import data/machine
+import data/option
+import engine/types
+import prim/atomic
+
+-- Packet-number-space constants (RFC 9000 / RFC 9002)
+export pn-space-initial, pn-space-handshake, pn-space-app
+
+-- Sent packet status constants
+export pkt-status-empty, pkt-status-in-flight, pkt-status-acked, pkt-status-lost
+
+-- RFC 9002 Appendix A.2 constants
+export initial-rtt-ns, granularity-ns, default-max-ack-delay-ns
+export packet-threshold, persistent-congestion-threshold
+
+-- POD records
+export SentPacketEntry (..), RttEstimator (..), AckOutcome (..)
+export sent-packet-entry-empty, ack-outcome-empty
+
+-- Pure #[no-alloc] RttEstimator API
+export rtt-estimator-init, rtt-estimator-update
+export rtt-estimator-pto-base-ns, rtt-estimator-loss-delay-ns
+
+-- Standalone DMA-backed SentPacketRing API
+export SentPacketRing (..), sent-ring-new, sent-ring-destroy
+export sent-ring-push, sent-ring-load, sent-ring-store-status
+export sent-ring-head, sent-ring-tail, sent-ring-count, sent-ring-cap
+
+-- RFC 9002 Recovery engine API
+export State (..), new, new-with-max-ack-delay, destroy
+export new-raw, destroy-raw
+export set-handshake-confirmed, set-handshake-confirmed-raw, set-max-ack-delay-ns, set-app-limited
+export on-packet-sent, on-packet-sent-raw, on-ack-received, on-ack-ranges-received, on-ack-ranges-received-raw
+export pto-duration-ns, pto-duration-ns-raw, loss-time-ns, loss-time-ns-raw, next-timeout-ns, next-timeout-ns-raw
+export on-loss-timeout, on-loss-timeout-raw
+export rtt, rtt-raw, bytes-in-flight, bytes-in-flight-raw, pto-count
+export delivered-bytes, delivered-ns, in-flight-count
+export largest-acked-pn, largest-acked-pn-raw, is-app-limited
+
+-- =========================================================================
+-- 0. Constants & internal #[no-alloc] helpers
+-- =========================================================================
+
+#[inline(always)]
+#[no-alloc]
+pn-space-initial: U8
+pn-space-initial = 0
+
+#[inline(always)]
+#[no-alloc]
+pn-space-handshake: U8
+pn-space-handshake = 1
+
+#[inline(always)]
+#[no-alloc]
+pn-space-app: U8
+pn-space-app = 2
+
+#[inline(always)]
+#[no-alloc]
+pkt-status-empty: U8
+pkt-status-empty = 0
+
+#[inline(always)]
+#[no-alloc]
+pkt-status-in-flight: U8
+pkt-status-in-flight = 1
+
+#[inline(always)]
+#[no-alloc]
+pkt-status-acked: U8
+pkt-status-acked = 2
+
+#[inline(always)]
+#[no-alloc]
+pkt-status-lost: U8
+pkt-status-lost = 3
+
+-- | RFC 9002 kInitialRtt = 333 ms (in nanoseconds).
+#[inline(always)]
+#[no-alloc]
+initial-rtt-ns: U64
+initial-rtt-ns = 333000000
+
+-- | RFC 9002 kGranularity = 1 ms (in nanoseconds).
+#[inline(always)]
+#[no-alloc]
+granularity-ns: U64
+granularity-ns = 1000000
+
+-- | RFC 9000 / 9002 default max_ack_delay = 25 ms (in nanoseconds).
+#[inline(always)]
+#[no-alloc]
+default-max-ack-delay-ns: U64
+default-max-ack-delay-ns = 25000000
+
+-- | RFC 9002 kPacketThreshold = 3 packets.
+#[inline(always)]
+#[no-alloc]
+packet-threshold: U64
+packet-threshold = 3
+
+-- | RFC 9002 kPersistentCongestionThreshold = 3 PTOs.
+#[inline(always)]
+#[no-alloc]
+persistent-congestion-threshold: U64
+persistent-congestion-threshold = 3
+
+#[inline(always)]
+#[no-alloc]
+u64-unset: U64
+u64-unset = 18446744073709551615
+
+#[inline(always)]
+#[no-alloc]
+b-true: Bool
+b-true = eq-u32 0 0
+
+#[inline(always)]
+#[no-alloc]
+b-false: Bool
+b-false = eq-u32 0 1
+
+#[inline(always)]
+#[no-alloc]
+both: Bool -> Bool -> Bool
+both a b = if a then b else b-false
+
+#[inline(always)]
+#[no-alloc]
+addr-at: U64 -> U64 -> I64
+addr-at base off = wrapping-u64-to-i64 (wrapping-add-u64 base off)
+
+#[inline(always)]
+#[no-alloc]
+max-u64: U64 -> U64 -> U64
+max-u64 a b = if gt-u64 a b then a else b
+
+#[inline(always)]
+#[no-alloc]
+min-u64: U64 -> U64 -> U64
+min-u64 a b = if lt-u64 a b then a else b
+
+#[inline(always)]
+#[no-alloc]
+abs-diff-u64: U64 -> U64 -> U64
+abs-diff-u64 a b = if ge-u64 a b then wrapping-sub-u64 a b else wrapping-sub-u64 b a
+
+#[inline(always)]
+#[no-alloc]
+is-pow2-u32: U32 -> Bool
+is-pow2-u32 n =
+  if lt-u32 n 16 then b-false
+  else eq-u32 (bit-and-u32 n (wrapping-sub-u32 n 1)) 0
+
+#[inline(always)]
+#[no-alloc]
+clamp-space: U8 -> U8
+clamp-space sp = if gt-u8 sp 2 then 2 else sp
+
+-- =========================================================================
+-- 1. Core POD records (`SentPacketEntry` 48B, `RttEstimator` 48B, `AckOutcome`)
+-- =========================================================================
+
+-- | Fixed-stride 48-byte sent-packet metadata entry stored in `SentPacketRing`.
+#[repr(C, value)]
+data SentPacketEntry = {
+  pkt-pn: U64,
+  pkt-sent-ns: U64,
+  pkt-delivered-bytes: U64,
+  pkt-delivered-ns: U64,
+  pkt-bytes: U32,
+  pkt-pn-space: U8,
+  pkt-ack-eliciting: U8,
+  pkt-in-flight: U8,
+  pkt-is-app-limited: U8,
+  pkt-status: U8,
+  pkt-pad0: U8,
+  pkt-pad1: U16,
+  pkt-pad2: U32,
+
+}
+#[inline(always)]
+#[no-alloc]
+sent-packet-entry-empty: Unit -> SentPacketEntry
+sent-packet-entry-empty _ = SentPacketEntry 0 0 0 0 0 0 0 0 0 0 0 0 0
+
+-- | RFC 9002 Section 5 RTT estimator (48-byte POD).
+#[repr(C, value)]
+data RttEstimator = {
+  rtt-latest-ns: U64,
+  rtt-smoothed-ns: U64,
+  rtt-var-ns: U64,
+  rtt-min-ns: U64,
+  rtt-max-ack-delay-ns: U64,
+  rtt-has-sample: U8,
+  rtt-pad0: U8,
+  rtt-pad1: U16,
+  rtt-pad2: U32,
+
+}
+-- | Unboxed summary of an ACK or loss-timeout event, feeding BBRv2 / CUBIC
+-- directly without heap allocation.
+#[repr(C, value)]
+data AckOutcome = {
+  ack-out-acked-bytes: U64,
+  ack-out-lost-bytes: U64,
+  ack-out-delivered-bytes: U64,
+  ack-out-delivered-ns: U64,
+  ack-out-prior-delivered-bytes: U64,
+  ack-out-prior-delivered-ns: U64,
+  ack-out-prior-sent-ns: U64,
+  ack-out-latest-rtt-ns: U64,
+  ack-out-largest-acked-pn: U64,
+  ack-out-acked-packets: U32,
+  ack-out-lost-packets: U32,
+  ack-out-is-app-limited: U8,
+  ack-out-persistent-congestion: U8,
+  ack-out-pto-fired: U8,
+  ack-out-rtt-updated: U8,
+  ack-out-pad: U32,
+
+}
+#[inline(always)]
+#[no-alloc]
+ack-outcome-empty: Unit -> AckOutcome
+ack-outcome-empty _ = AckOutcome 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+
+-- =========================================================================
+-- 2. RFC 9002 Section 5 RTT Estimation (#[no-alloc])
+-- =========================================================================
+
+-- | Initialize an `RttEstimator` with `kInitialRtt = 333ms`,
+-- `rttvar = kInitialRtt / 2`, and `max-ack-delay-ns` (defaults to `25ms` if `0`).
+#[inline(always)]
+#[no-alloc]
+rtt-estimator-init: U64 -> RttEstimator
+rtt-estimator-init max-ack-delay-ns =
+  let mad = if eq-u64 max-ack-delay-ns 0 then default-max-ack-delay-ns else max-ack-delay-ns in
+  RttEstimator 0 initial-rtt-ns (wrapping-shr-u64 initial-rtt-ns 1) u64-unset mad 0 0 0 0
+
+-- | Update `RttEstimator` on a new `latest-rtt-ns` sample and `ack-delay-ns`
+-- per RFC 9002 Section 5.3. When `clamp-ack-delay /= 0`, `ack-delay-ns` is
+-- clamped to `rtt-max-ack-delay-ns` (for Application Data after confirmation).
+#[no-alloc]
+rtt-estimator-update: RttEstimator -> U64 -> U64 -> U8 -> RttEstimator
+rtt-estimator-update r latest-rtt ack-delay-ns clamp-ack-delay =
+  if eq-u8 r.rtt-has-sample 0 then
+    let srtt = latest-rtt in
+    let rvar = wrapping-shr-u64 latest-rtt 1 in
+    RttEstimator latest-rtt srtt rvar latest-rtt r.rtt-max-ack-delay-ns 1 0 0 0
+  else
+    let min-r = min-u64 r.rtt-min-ns latest-rtt in
+    let eff-delay = (
+      if ne-u8 clamp-ack-delay 0 then min-u64 ack-delay-ns r.rtt-max-ack-delay-ns
+      else ack-delay-ns) in
+    let adj-rtt = (
+      if ge-u64 latest-rtt (saturating-add-u64 min-r eff-delay) then
+        wrapping-sub-u64 latest-rtt eff-delay
+      else latest-rtt) in
+    let diff = abs-diff-u64 r.rtt-smoothed-ns adj-rtt in
+    let new-var = wrapping-shr-u64 (saturating-add-u64 (saturating-mul-u64 3 r.rtt-var-ns) diff) 2 in
+    let new-srtt = wrapping-shr-u64 (saturating-add-u64 (saturating-mul-u64 7 r.rtt-smoothed-ns) adj-rtt) 3 in
+    RttEstimator latest-rtt new-srtt new-var min-r r.rtt-max-ack-delay-ns 1 0 0 0
+
+-- | Base RFC 9002 PTO duration (without `2^pto_count` backoff):
+-- `smoothed_rtt + max(4 * rttvar, kGranularity) + max_ack_delay`.
+#[inline(always)]
+#[no-alloc]
+rtt-estimator-pto-base-ns: RttEstimator -> U64
+rtt-estimator-pto-base-ns r =
+  let var4 = saturating-mul-u64 4 r.rtt-var-ns in
+  let var-term = max-u64 var4 granularity-ns in
+  saturating-add-u64 (saturating-add-u64 r.rtt-smoothed-ns var-term) r.rtt-max-ack-delay-ns
+
+-- | RFC 9002 Section 6.1.2 time-threshold loss delay:
+-- `max(9/8 * max(latest_rtt, smoothed_rtt), kGranularity)`.
+#[inline(always)]
+#[no-alloc]
+rtt-estimator-loss-delay-ns: RttEstimator -> U64
+rtt-estimator-loss-delay-ns r =
+  let base = max-u64 r.rtt-latest-ns r.rtt-smoothed-ns in
+  let scaled = wrapping-shr-u64 (saturating-mul-u64 base 9) 3 in
+  max-u64 scaled granularity-ns
+
+-- =========================================================================
+-- 3. Standalone 48-byte-stride SentPacketRing helpers & API
+-- =========================================================================
+
+-- Entry stride = 48 bytes (`idx * 48 = (idx << 5) + (idx << 4)`).
+#[inline(always)]
+#[no-alloc]
+entry-offset: U64 -> U64 -> U64
+entry-offset entries-off slot =
+  let b = wrapping-add-u64 (wrapping-shl-u64 slot 5) (wrapping-shl-u64 slot 4) in
+  wrapping-add-u64 entries-off b
+
+#[inline(always)]
+#[no-alloc]
+store-entry-at: U64 -> SentPacketEntry -> [MVar] Unit
+store-entry-at ea e = do
+  _ <- raw-store-u64 (addr-at ea 0) e.pkt-pn
+  _ <- raw-store-u64 (addr-at ea 8) e.pkt-sent-ns
+  _ <- raw-store-u64 (addr-at ea 16) e.pkt-delivered-bytes
+  _ <- raw-store-u64 (addr-at ea 24) e.pkt-delivered-ns
+  _ <- raw-store-u32 (addr-at ea 32) e.pkt-bytes
+  _ <- raw-store-u8 (addr-at ea 36) e.pkt-pn-space
+  _ <- raw-store-u8 (addr-at ea 37) e.pkt-ack-eliciting
+  _ <- raw-store-u8 (addr-at ea 38) e.pkt-in-flight
+  _ <- raw-store-u8 (addr-at ea 39) e.pkt-is-app-limited
+  _ <- raw-store-u8 (addr-at ea 40) e.pkt-status
+  _ <- raw-store-u8 (addr-at ea 41) 0
+  _ <- raw-store-u32 (addr-at ea 44) 0
+  ()
+
+#[inline(always)]
+#[no-alloc]
+load-entry-at: U64 -> [MVar] SentPacketEntry
+load-entry-at ea = do
+  pn <- raw-load-u64 (addr-at ea 0)
+  sent-ns <- raw-load-u64 (addr-at ea 8)
+  del-bytes <- raw-load-u64 (addr-at ea 16)
+  del-ns <- raw-load-u64 (addr-at ea 24)
+  nbytes <- raw-load-u32 (addr-at ea 32)
+  sp <- raw-load-u8 (addr-at ea 36)
+  ae <- raw-load-u8 (addr-at ea 37)
+  inf <- raw-load-u8 (addr-at ea 38)
+  appl <- raw-load-u8 (addr-at ea 39)
+  st <- raw-load-u8 (addr-at ea 40)
+  SentPacketEntry pn sent-ns del-bytes del-ns nbytes sp ae inf appl st 0 0 0
+
+-- | Handle to a standalone power-of-two DMA-backed `SentPacketRing`.
+-- Slab layout:
+--   +0  head :: U64
+--   +8  tail :: U64
+--   +16 cap  :: U32
+--   +20 mask :: U32
+--   +24 slab-bytes :: U64
+--   +64 entries[cap] (48 bytes each)
+data SentPacketRing = {
+  ring-base: U64,
+
+}
+#[inline(always)]
+#[no-alloc]
+sr-off-head: U64
+sr-off-head = 0
+
+#[inline(always)]
+#[no-alloc]
+sr-off-tail: U64
+sr-off-tail = 8
+
+#[inline(always)]
+#[no-alloc]
+sr-off-cap: U64
+sr-off-cap = 16
+
+#[inline(always)]
+#[no-alloc]
+sr-off-mask: U64
+sr-off-mask = 20
+
+#[inline(always)]
+#[no-alloc]
+sr-off-slab: U64
+sr-off-slab = 24
+
+#[inline(always)]
+#[no-alloc]
+sr-off-entries: U64
+sr-off-entries = 64
+
+-- | Allocate a standalone DMA-backed `SentPacketRing` with power-of-two
+-- capacity `cap` (`>= 16`). Returns `None` on invalid capacity or mmap error.
+sent-ring-new: U32 -> [IO, MVar] Option SentPacketRing
+sent-ring-new cap =
+  if not (is-pow2-u32 cap) then None
+  else do
+    let raw-bytes = wrapping-add-u64 sr-off-entries (wrapping-mul-u64 (u32-to-u64 cap) 48)
+    let aligned = bit-and-u64 (wrapping-add-u64 raw-bytes 4095) (bit-not-u64 4095)
+    base <- engine-dma-alloc aligned 4096
+    case eq-u64 base 0 of
+      True -> None
+      False -> do
+        _ <- raw-store-u64 (addr-at base sr-off-head) 0
+        _ <- raw-store-u64 (addr-at base sr-off-tail) 0
+        _ <- raw-store-u32 (addr-at base sr-off-cap) cap
+        _ <- raw-store-u32 (addr-at base sr-off-mask) (wrapping-sub-u32 cap 1)
+        _ <- raw-store-u64 (addr-at base sr-off-slab) aligned
+        Some (SentPacketRing base)
+
+sent-ring-destroy: SentPacketRing -> [IO, MVar] Unit
+sent-ring-destroy r =
+  if eq-u64 r.ring-base 0 then ()
+  else do
+    sz <- raw-load-u64 (addr-at r.ring-base sr-off-slab)
+    _ <- engine-dma-free r.ring-base sz
+    ()
+
+#[inline(always)]
+#[no-alloc]
+sent-ring-head: SentPacketRing -> [MVar] U64
+sent-ring-head r = raw-load-u64 (addr-at r.ring-base sr-off-head)
+
+#[inline(always)]
+#[no-alloc]
+sent-ring-tail: SentPacketRing -> [MVar] U64
+sent-ring-tail r = raw-load-u64 (addr-at r.ring-base sr-off-tail)
+
+#[inline(always)]
+#[no-alloc]
+sent-ring-cap: SentPacketRing -> [MVar] U32
+sent-ring-cap r = raw-load-u32 (addr-at r.ring-base sr-off-cap)
+
+#[inline(always)]
+#[no-alloc]
+sent-ring-count: SentPacketRing -> [MVar] U64
+sent-ring-count r = do
+  h <- raw-load-u64 (addr-at r.ring-base sr-off-head)
+  t <- raw-load-u64 (addr-at r.ring-base sr-off-tail)
+  saturating-sub-u64 t h
+
+#[no-alloc]
+sent-ring-push: SentPacketRing -> SentPacketEntry -> [MVar] Bool
+sent-ring-push r e = do
+  let base = r.ring-base
+  h <- raw-load-u64 (addr-at base sr-off-head)
+  t <- raw-load-u64 (addr-at base sr-off-tail)
+  cap-u32 <- raw-load-u32 (addr-at base sr-off-cap)
+  let cap = u32-to-u64 cap-u32
+  case ge-u64 (wrapping-sub-u64 t h) cap of
+    True -> b-false
+    False -> do
+      mask-u32 <- raw-load-u32 (addr-at base sr-off-mask)
+      let mask = u32-to-u64 mask-u32
+      let slot = bit-and-u64 t mask
+      let ea = wrapping-add-u64 base (entry-offset sr-off-entries slot)
+      _ <- store-entry-at ea e
+      _ <- raw-store-u64 (addr-at base sr-off-tail) (wrapping-add-u64 t 1)
+      b-true
+
+#[no-alloc]
+sent-ring-load: SentPacketRing -> U64 -> [MVar] SentPacketEntry
+sent-ring-load r idx = do
+  let base = r.ring-base
+  mask-u32 <- raw-load-u32 (addr-at base sr-off-mask)
+  let mask = u32-to-u64 mask-u32
+  let slot = bit-and-u64 idx mask
+  load-entry-at (wrapping-add-u64 base (entry-offset sr-off-entries slot))
+
+#[no-alloc]
+sent-ring-store-status: SentPacketRing -> U64 -> U8 -> [MVar] Unit
+sent-ring-store-status r idx st = do
+  let base = r.ring-base
+  mask-u32 <- raw-load-u32 (addr-at base sr-off-mask)
+  let mask = u32-to-u64 mask-u32
+  let slot = bit-and-u64 idx mask
+  let ea = wrapping-add-u64 base (entry-offset sr-off-entries slot)
+  raw-store-u8 (addr-at ea 40) st
+
+-- =========================================================================
+-- 4. RecoveryState DMA Slab Layout & Lifecycle
+-- =========================================================================
+
+-- | Handle to an RFC 9002 recovery engine backed by a single DMA slab (8B POD).
+--
+-- Slab layout:
+--   Header (bytes 0..319):
+--     +0   ring-head            :: U64
+--     +8   ring-tail            :: U64
+--     +16  ring-cap             :: U32
+--     +20  ring-mask            :: U32
+--     +24  slab-bytes           :: U64
+--     +32  rtt-latest-ns        :: U64
+--     +40  rtt-smoothed-ns      :: U64
+--     +48  rtt-var-ns           :: U64
+--     +56  rtt-min-ns           :: U64
+--     +64  rtt-max-ack-delay-ns :: U64
+--     +72  first-rtt-sample-ns  :: U64
+--     +80  bytes-in-flight      :: U64
+--     +88  delivered-bytes      :: U64
+--     +96  delivered-ns         :: U64
+--     +104 app-limited-until    :: U64  (delivered_bytes watermark; 0 = not app-limited)
+--     +112 pto-count            :: U32
+--     +116 rtt-has-sample       :: U8
+--     +117 handshake-confirmed  :: U8
+--     +118 active-space-mask    :: U8   (bitmask of spaces with packets in ring)
+--     +119 pad                  :: U8
+--     +120 in-flight-count      :: U64
+--     +128 largest-acked[3]     :: [U64; 3] (128, 136, 144)
+--     +152 has-largest-acked[3] :: [U8; 3]  (152, 153, 154)
+--     +160 loss-time-ns[3]      :: [U64; 3] (160, 168, 176)
+--     +184 last-ae-sent-ns[3]   :: [U64; 3] (184, 192, 200)
+--     +208 lost-run-start-ns[3] :: [U64; 3] (208, 216, 224)
+--     +232 lost-run-end-ns[3]   :: [U64; 3] (232, 240, 248)
+--     +256 lost-run-count[3]    :: [U32; 3] (256, 260, 264)
+--     +272 ae-in-flight[3]      :: [U32; 3] (272, 276, 280)
+--   Entries (bytes 448..):
+--     +448 entries[cap]        :: [SentPacketEntry; cap] (48 bytes each)
+data State = {
+  base: U64,
+
+}
+#[inline(always)] #[no-alloc] off-head: U64
+off-head = 0
+#[inline(always)] #[no-alloc] off-tail: U64
+off-tail = 8
+#[inline(always)] #[no-alloc] off-cap: U64
+off-cap = 16
+#[inline(always)] #[no-alloc] off-mask: U64
+off-mask = 20
+#[inline(always)] #[no-alloc] off-slab: U64
+off-slab = 24
+#[inline(always)] #[no-alloc] off-rtt-latest: U64
+off-rtt-latest = 32
+#[inline(always)] #[no-alloc] off-rtt-smoothed: U64
+off-rtt-smoothed = 40
+#[inline(always)] #[no-alloc] off-rtt-var: U64
+off-rtt-var = 48
+#[inline(always)] #[no-alloc] off-rtt-min: U64
+off-rtt-min = 56
+#[inline(always)] #[no-alloc] off-rtt-mad: U64
+off-rtt-mad = 64
+#[inline(always)] #[no-alloc] off-first-rtt-ns: U64
+off-first-rtt-ns = 72
+#[inline(always)] #[no-alloc] off-bif: U64
+off-bif = 80
+#[inline(always)] #[no-alloc] off-deliv-bytes: U64
+off-deliv-bytes = 88
+#[inline(always)] #[no-alloc] off-deliv-ns: U64
+off-deliv-ns = 96
+#[inline(always)] #[no-alloc] off-app-lim: U64
+off-app-lim = 104
+#[inline(always)] #[no-alloc] off-pto-cnt: U64
+off-pto-cnt = 112
+#[inline(always)] #[no-alloc] off-rtt-has: U64
+off-rtt-has = 116
+#[inline(always)] #[no-alloc] off-hs-conf: U64
+off-hs-conf = 117
+#[inline(always)] #[no-alloc] off-space-mask: U64
+off-space-mask = 118
+#[inline(always)] #[no-alloc] off-inf-cnt: U64
+off-inf-cnt = 120
+#[inline(always)] #[no-alloc] off-largest-acked: U64
+off-largest-acked = 128
+#[inline(always)] #[no-alloc] off-has-largest-acked: U64
+off-has-largest-acked = 152
+#[inline(always)] #[no-alloc] off-loss-time: U64
+off-loss-time = 160
+#[inline(always)] #[no-alloc] off-last-ae-ns: U64
+off-last-ae-ns = 184
+#[inline(always)] #[no-alloc] off-lost-start: U64
+off-lost-start = 208
+#[inline(always)] #[no-alloc] off-lost-end: U64
+off-lost-end = 232
+#[inline(always)] #[no-alloc] off-lost-cnt: U64
+off-lost-cnt = 256
+#[inline(always)] #[no-alloc] off-ae-inf: U64
+off-ae-inf = 272
+-- Scan scratchpad inside DMA slab (bytes 288..431) so ACK/loss loops carry
+-- zero `#[repr(value)]` struct locals across tail calls.
+#[inline(always)] #[no-alloc] sc-acked-bytes: U64
+sc-acked-bytes = 288
+#[inline(always)] #[no-alloc] sc-lost-bytes: U64
+sc-lost-bytes = 296
+#[inline(always)] #[no-alloc] sc-max-ack-pn: U64
+sc-max-ack-pn = 304
+#[inline(always)] #[no-alloc] sc-max-ack-sent: U64
+sc-max-ack-sent = 312
+#[inline(always)] #[no-alloc] sc-prior-db: U64
+sc-prior-db = 320
+#[inline(always)] #[no-alloc] sc-prior-dn: U64
+sc-prior-dn = 328
+#[inline(always)] #[no-alloc] sc-prior-sn: U64
+sc-prior-sn = 336
+#[inline(always)] #[no-alloc] sc-next-lt: U64
+sc-next-lt = 344
+#[inline(always)] #[no-alloc] sc-min-lost: U64
+sc-min-lost = 352
+#[inline(always)] #[no-alloc] sc-max-lost: U64
+sc-max-lost = 360
+#[inline(always)] #[no-alloc] sc-acked-pkts: U64
+sc-acked-pkts = 368
+#[inline(always)] #[no-alloc] sc-lost-pkts: U64
+sc-lost-pkts = 372
+#[inline(always)] #[no-alloc] sc-lost-elig: U64
+sc-lost-elig = 376
+#[inline(always)] #[no-alloc] sc-max-ack-ae: U64
+sc-max-ack-ae = 380
+#[inline(always)] #[no-alloc] sc-has-max-ack: U64
+sc-has-max-ack = 381
+#[inline(always)] #[no-alloc] sc-has-ae-acked: U64
+sc-has-ae-acked = 382
+#[inline(always)] #[no-alloc] sc-prior-al: U64
+sc-prior-al = 383
+#[inline(always)] #[no-alloc] sc-has-prior: U64
+sc-has-prior = 384
+-- Loop-invariant scan parameters (bytes 392..447) so `ack-pass-loop` and
+-- `loss-pass-loop` stay within 4 register arguments for `tailcc`.
+#[inline(always)] #[no-alloc] sc-p-largest: U64
+sc-p-largest = 392
+#[inline(always)] #[no-alloc] sc-p-first-range: U64
+sc-p-first-range = 400
+#[inline(always)] #[no-alloc] sc-p-ranges-addr: U64
+sc-p-ranges-addr = 408
+#[inline(always)] #[no-alloc] sc-p-loss-delay: U64
+sc-p-loss-delay = 416
+#[inline(always)] #[no-alloc] sc-p-lost-send: U64
+sc-p-lost-send = 424
+#[inline(always)] #[no-alloc] sc-p-first-rtt: U64
+sc-p-first-rtt = 432
+#[inline(always)] #[no-alloc] sc-p-range-cnt: U64
+sc-p-range-cnt = 440
+#[inline(always)] #[no-alloc] sc-p-sp: U64
+sc-p-sp = 444
+#[inline(always)] #[no-alloc] sc-p-single-sp: U64
+sc-p-single-sp = 445
+#[inline(always)] #[no-alloc] sc-p-has-rtt: U64
+sc-p-has-rtt = 446
+#[inline(always)] #[no-alloc] off-entries: U64
+off-entries = 512
+
+#[inline(always)]
+#[no-alloc]
+space-u64-off: U64 -> U8 -> U64
+space-u64-off base-off sp =
+  wrapping-add-u64 base-off (wrapping-shl-u64 (u8-to-u64 (clamp-space sp)) 3)
+
+#[inline(always)]
+#[no-alloc]
+space-u32-off: U64 -> U8 -> U64
+space-u32-off base-off sp =
+  wrapping-add-u64 base-off (wrapping-shl-u64 (u8-to-u64 (clamp-space sp)) 2)
+
+#[inline(always)]
+#[no-alloc]
+space-u8-off: U64 -> U8 -> U64
+space-u8-off base-off sp =
+  wrapping-add-u64 base-off (u8-to-u64 (clamp-space sp))
+
+-- | Allocate a new RFC 9002 recovery DMA slab directly (returning raw base
+-- address `U64`, or `0` on invalid capacity / mmap error).
+new-raw: U32 -> U64 -> [IO, MVar] U64
+new-raw ring-cap max-ack-delay-ns =
+  if not (is-pow2-u32 ring-cap) then 0
+  else do
+    let raw-bytes = wrapping-add-u64 off-entries (wrapping-mul-u64 (u32-to-u64 ring-cap) 48)
+    let aligned = bit-and-u64 (wrapping-add-u64 raw-bytes 4095) (bit-not-u64 4095)
+    base <- engine-dma-alloc aligned 4096
+    case eq-u64 base 0 of
+      True -> 0
+      False -> do
+        let rtt = rtt-estimator-init max-ack-delay-ns
+        _ <- raw-store-u64 (addr-at base off-head) 0
+        _ <- raw-store-u64 (addr-at base off-tail) 0
+        _ <- raw-store-u32 (addr-at base off-cap) ring-cap
+        _ <- raw-store-u32 (addr-at base off-mask) (wrapping-sub-u32 ring-cap 1)
+        _ <- raw-store-u64 (addr-at base off-slab) aligned
+        _ <- raw-store-u64 (addr-at base off-rtt-latest) rtt.rtt-latest-ns
+        _ <- raw-store-u64 (addr-at base off-rtt-smoothed) rtt.rtt-smoothed-ns
+        _ <- raw-store-u64 (addr-at base off-rtt-var) rtt.rtt-var-ns
+        _ <- raw-store-u64 (addr-at base off-rtt-min) rtt.rtt-min-ns
+        _ <- raw-store-u64 (addr-at base off-rtt-mad) rtt.rtt-max-ack-delay-ns
+        _ <- raw-store-u64 (addr-at base off-first-rtt-ns) 0
+        _ <- raw-store-u64 (addr-at base off-bif) 0
+        _ <- raw-store-u64 (addr-at base off-deliv-bytes) 0
+        _ <- raw-store-u64 (addr-at base off-deliv-ns) 0
+        _ <- raw-store-u64 (addr-at base off-app-lim) 0
+        _ <- raw-store-u32 (addr-at base off-pto-cnt) 0
+        _ <- raw-store-u8 (addr-at base off-rtt-has) 0
+        _ <- raw-store-u8 (addr-at base off-hs-conf) 0
+        _ <- raw-store-u8 (addr-at base off-space-mask) 0
+        _ <- raw-store-u64 (addr-at base off-inf-cnt) 0
+        base
+
+-- | Allocate a new RFC 9002 `RecoveryState` with a power-of-two
+-- `SentPacketRing` of `ring-cap` entries (`>= 16`) and explicit
+-- `max-ack-delay-ns` (defaults to `25ms` when `0`).
+new-with-max-ack-delay: U32 -> U64 -> [IO, MVar] Option State
+new-with-max-ack-delay ring-cap max-ack-delay-ns = do
+  b <- new-raw ring-cap max-ack-delay-ns
+  case eq-u64 b 0 of
+    True -> None
+    False -> Some (State b)
+
+-- | Allocate a new RFC 9002 `RecoveryState` with default `max_ack_delay = 25ms`.
+new: U32 -> [IO, MVar] Option State
+new ring-cap = new-with-max-ack-delay ring-cap default-max-ack-delay-ns
+
+-- | Release a raw recovery DMA slab allocated by `recovery-new-raw`.
+destroy-raw: U64 -> [IO, MVar] Unit
+destroy-raw base =
+  if eq-u64 base 0 then ()
+  else do
+    sz <- raw-load-u64 (addr-at base off-slab)
+    _ <- engine-dma-free base sz
+    ()
+
+-- | Release the DMA slab owned by `rec`.
+destroy: State -> [IO, MVar] Unit
+destroy rec = destroy-raw rec.base
+
+-- =========================================================================
+-- 5. Accessors & configuration (#[no-alloc])
+-- =========================================================================
+
+#[inline(always)]
+#[no-alloc]
+load-rtt: U64 -> [MVar] RttEstimator
+load-rtt base =
+  RttEstimator
+    (raw-load-u64 (addr-at base off-rtt-latest))
+    (raw-load-u64 (addr-at base off-rtt-smoothed))
+    (raw-load-u64 (addr-at base off-rtt-var))
+    (raw-load-u64 (addr-at base off-rtt-min))
+    (raw-load-u64 (addr-at base off-rtt-mad))
+    (raw-load-u8 (addr-at base off-rtt-has))
+    0 0 0
+
+#[inline(always)]
+#[no-alloc]
+store-rtt: U64 -> RttEstimator -> [MVar] Unit
+store-rtt base r = do
+  _ <- raw-store-u64 (addr-at base off-rtt-latest) r.rtt-latest-ns
+  _ <- raw-store-u64 (addr-at base off-rtt-smoothed) r.rtt-smoothed-ns
+  _ <- raw-store-u64 (addr-at base off-rtt-var) r.rtt-var-ns
+  _ <- raw-store-u64 (addr-at base off-rtt-min) r.rtt-min-ns
+  _ <- raw-store-u64 (addr-at base off-rtt-mad) r.rtt-max-ack-delay-ns
+  _ <- raw-store-u8 (addr-at base off-rtt-has) r.rtt-has-sample
+  ()
+
+#[inline(always)]
+#[no-alloc]
+rtt-raw: U64 -> [MVar] RttEstimator
+rtt-raw base = load-rtt base
+
+#[inline(always)]
+#[no-alloc]
+rtt: State -> [MVar] RttEstimator
+rtt rec = load-rtt rec.base
+
+#[inline(always)]
+#[no-alloc]
+bytes-in-flight-raw: U64 -> [MVar] U64
+bytes-in-flight-raw base = raw-load-u64 (addr-at base off-bif)
+
+#[inline(always)]
+#[no-alloc]
+bytes-in-flight: State -> [MVar] U64
+bytes-in-flight rec = raw-load-u64 (addr-at rec.base off-bif)
+
+#[inline(always)]
+#[no-alloc]
+in-flight-count: State -> [MVar] U64
+in-flight-count rec = raw-load-u64 (addr-at rec.base off-inf-cnt)
+
+#[inline(always)]
+#[no-alloc]
+pto-count: State -> [MVar] U32
+pto-count rec = raw-load-u32 (addr-at rec.base off-pto-cnt)
+
+#[inline(always)]
+#[no-alloc]
+delivered-bytes: State -> [MVar] U64
+delivered-bytes rec = raw-load-u64 (addr-at rec.base off-deliv-bytes)
+
+#[inline(always)]
+#[no-alloc]
+delivered-ns: State -> [MVar] U64
+delivered-ns rec = raw-load-u64 (addr-at rec.base off-deliv-ns)
+
+#[inline(always)]
+#[no-alloc]
+largest-acked-pn-raw: U64 -> U8 -> [MVar] U64
+largest-acked-pn-raw base sp =
+  raw-load-u64 (addr-at base (space-u64-off off-largest-acked sp))
+
+#[inline(always)]
+#[no-alloc]
+largest-acked-pn: State -> U8 -> [MVar] U64
+largest-acked-pn rec sp =
+  largest-acked-pn-raw rec.base sp
+
+#[inline(always)]
+#[no-alloc]
+is-app-limited: State -> [MVar] Bool
+is-app-limited rec = do
+  lim <- raw-load-u64 (addr-at rec.base off-app-lim)
+  case eq-u64 lim 0 of
+    True -> b-false
+    False -> lt-u64 (raw-load-u64 (addr-at rec.base off-deliv-bytes)) lim
+
+#[inline(always)]
+#[no-alloc]
+set-handshake-confirmed-raw: U64 -> U8 -> [MVar] Unit
+set-handshake-confirmed-raw base confirmed =
+  raw-store-u8 (addr-at base off-hs-conf) (if ne-u8 confirmed 0 then 1 else 0)
+
+#[inline(always)]
+#[no-alloc]
+set-handshake-confirmed: State -> U8 -> [MVar] Unit
+set-handshake-confirmed rec confirmed =
+  set-handshake-confirmed-raw rec.base confirmed
+
+#[inline(always)]
+#[no-alloc]
+set-max-ack-delay-ns: State -> U64 -> [MVar] Unit
+set-max-ack-delay-ns rec mad-ns =
+  raw-store-u64 (addr-at rec.base off-rtt-mad) mad-ns
+
+-- | Mark the connection as application-limited until all currently in-flight
+-- bytes have been delivered (BBRv2 delivery-rate estimation).
+#[inline(always)]
+#[no-alloc]
+set-app-limited: State -> [MVar] Unit
+set-app-limited rec = do
+  let base = rec.base
+  deliv <- raw-load-u64 (addr-at base off-deliv-bytes)
+  bif <- raw-load-u64 (addr-at base off-bif)
+  let app-mark = saturating-add-u64 deliv (if gt-u64 bif 0 then bif else 1)
+  raw-store-u64 (addr-at base off-app-lim) app-mark
+
+-- =========================================================================
+-- 6. Packet Send Tracking (RFC 9002 Appendix A.5 + BBR delivery snapshot)
+-- =========================================================================
+
+-- | Record transmission of a QUIC packet in `pn-space` (`0`=Initial,
+-- `1`=Handshake, `2`=AppData) of `nbytes` at `sent-ns`.
+-- Returns `True` on success, or `False` if the `SentPacketRing` is full.
+#[no-alloc]
+on-packet-sent-raw: U64 -> U8 -> U64 -> U32 -> U64 -> U8 -> U8 -> [MVar] Bool
+on-packet-sent-raw base pn-space pn nbytes sent-ns ack-eliciting in-flight = do
+  let sp = clamp-space pn-space
+  h <- raw-load-u64 (addr-at base off-head)
+  t <- raw-load-u64 (addr-at base off-tail)
+  cap-u32 <- raw-load-u32 (addr-at base off-cap)
+  let cap = u32-to-u64 cap-u32
+  case ge-u64 (wrapping-sub-u64 t h) cap of
+    True -> b-false
+    False -> do
+      bif <- raw-load-u64 (addr-at base off-bif)
+      -- When starting a fresh flight from idle (bytes_in_flight == 0), anchor
+      -- delivered_ns to sent_ns for accurate BBR delivery-rate sampling.
+      deliv-ns0 <- raw-load-u64 (addr-at base off-deliv-ns)
+      deliv-ns <- case eq-u64 bif 0 of
+        True -> do
+          _ <- raw-store-u64 (addr-at base off-deliv-ns) sent-ns
+          sent-ns
+        False -> deliv-ns0
+      deliv-bytes <- raw-load-u64 (addr-at base off-deliv-bytes)
+      app-lim-w <- raw-load-u64 (addr-at base off-app-lim)
+      let is-appl = if both (ne-u64 app-lim-w 0) (lt-u64 deliv-bytes app-lim-w) then (1: U8) else (0: U8)
+      let ae = if ne-u8 ack-eliciting 0 then (1: U8) else (0: U8)
+      let inf = if ne-u8 in-flight 0 then (1: U8) else (0: U8)
+      mask-u32 <- raw-load-u32 (addr-at base off-mask)
+      let mask = u32-to-u64 mask-u32
+      let slot = bit-and-u64 t mask
+      let ea = wrapping-add-u64 base (entry-offset off-entries slot)
+      let entry = SentPacketEntry pn sent-ns deliv-bytes deliv-ns nbytes sp ae inf is-appl pkt-status-in-flight 0 0 0
+      _ <- store-entry-at ea entry
+      _ <- raw-store-u64 (addr-at base off-tail) (wrapping-add-u64 t 1)
+      let sp-bit = wrapping-shl-u8 1 (u8-to-u32 sp)
+      old-mask <- raw-load-u8 (addr-at base off-space-mask)
+      _ <- raw-store-u8 (addr-at base off-space-mask) (bit-or-u8 old-mask sp-bit)
+      _ <- case ne-u8 inf 0 of
+        True -> do
+          _ <- raw-store-u64 (addr-at base off-bif) (saturating-add-u64 bif (u32-to-u64 nbytes))
+          ic <- raw-load-u64 (addr-at base off-inf-cnt)
+          raw-store-u64 (addr-at base off-inf-cnt) (wrapping-add-u64 ic 1)
+        False -> ()
+      _ <- case ne-u8 ae 0 of
+        True -> do
+          _ <- raw-store-u64 (addr-at base (space-u64-off off-last-ae-ns sp)) sent-ns
+          ae-c <- raw-load-u32 (addr-at base (space-u32-off off-ae-inf sp))
+          raw-store-u32 (addr-at base (space-u32-off off-ae-inf sp)) (wrapping-add-u32 ae-c 1)
+        False -> ()
+      b-true
+
+#[inline(always)]
+#[no-alloc]
+on-packet-sent: State -> U8 -> U64 -> U32 -> U64 -> U8 -> U8 -> [MVar] Bool
+on-packet-sent rec pn-space pn nbytes sent-ns ack-eliciting in-flight =
+  on-packet-sent-raw rec.base pn-space pn nbytes sent-ns ack-eliciting in-flight
+
+-- =========================================================================
+-- 7. Ring compaction, ACK range matching, & RFC 9002 Loss Detection
+-- =========================================================================
+
+-- Advance `ring-head` past leading entries that are no longer in-flight.
+#[no-alloc]
+advance-ring-head: U64 -> U64 -> U64 -> U64 -> [MVar] U64
+advance-ring-head base idx tail mask =
+  if ge-u64 idx tail then idx
+  else do
+    let slot = bit-and-u64 idx mask
+    let ea = wrapping-add-u64 base (entry-offset off-entries slot)
+    st <- raw-load-u8 (addr-at ea 40)
+    case eq-u8 st pkt-status-in-flight of
+      True -> idx
+      False -> advance-ring-head base (wrapping-add-u64 idx 1) tail mask
+
+-- Check if packet `pn` falls within the first ACK range `[largest - first-range .. largest]`
+-- or any additional `(gap, ack-range-len)` range stored in DMA at `ranges-addr`.
+#[no-alloc]
+pn-in-extra-ranges: U64 -> U64 -> I64 -> U32 -> U32 -> [MVar] Bool
+pn-in-extra-ranges pn prev-smallest ranges-addr count i =
+  if ge-u32 i count then b-false
+  else do
+    let off = wrapping-shl-u64 (u32-to-u64 i) 4
+    gap <- raw-load-u64 (wrapping-add-i64 ranges-addr (wrapping-u64-to-i64 off))
+    rlen <- raw-load-u64 (wrapping-add-i64 ranges-addr (wrapping-u64-to-i64 (wrapping-add-u64 off 8)))
+    let skip = saturating-add-u64 gap 2
+    case lt-u64 prev-smallest skip of
+      True -> b-false
+      False ->
+        let hi = wrapping-sub-u64 prev-smallest skip in
+        let lo = saturating-sub-u64 hi rlen in
+        if both (ge-u64 pn lo) (le-u64 pn hi) then b-true
+        else if gt-u64 pn hi then b-false
+        else pn-in-extra-ranges pn lo ranges-addr count (wrapping-add-u32 i 1)
+
+#[inline(always)]
+#[no-alloc]
+pn-in-ack-frame: U64 -> U64 -> U64 -> I64 -> U32 -> [MVar] Bool
+pn-in-ack-frame pn largest first-range ranges-addr range-count =
+  if gt-u64 pn largest then b-false
+  else
+    let first-lo = saturating-sub-u64 largest first-range in
+    if ge-u64 pn first-lo then b-true
+    else if eq-u32 range-count 0 then b-false
+    else if eq-i64 ranges-addr 0 then b-false
+    else pn-in-extra-ranges pn first-lo ranges-addr range-count 0
+
+-- Reset the in-slab ACK/loss scan scratchpad before running passes.
+#[inline(always)]
+#[no-alloc]
+reset-scan-scratch: U64 -> [MVar] Unit
+reset-scan-scratch base = do
+  _ <- raw-store-u64 (addr-at base sc-acked-bytes) 0
+  _ <- raw-store-u64 (addr-at base sc-lost-bytes) 0
+  _ <- raw-store-u64 (addr-at base sc-max-ack-pn) 0
+  _ <- raw-store-u64 (addr-at base sc-max-ack-sent) 0
+  _ <- raw-store-u64 (addr-at base sc-prior-db) 0
+  _ <- raw-store-u64 (addr-at base sc-prior-dn) 0
+  _ <- raw-store-u64 (addr-at base sc-prior-sn) 0
+  _ <- raw-store-u64 (addr-at base sc-next-lt) 0
+  _ <- raw-store-u64 (addr-at base sc-min-lost) u64-unset
+  _ <- raw-store-u64 (addr-at base sc-max-lost) 0
+  _ <- raw-store-u32 (addr-at base sc-acked-pkts) 0
+  _ <- raw-store-u32 (addr-at base sc-lost-pkts) 0
+  _ <- raw-store-u32 (addr-at base sc-lost-elig) 0
+  _ <- raw-store-u8 (addr-at base sc-max-ack-ae) 0
+  _ <- raw-store-u8 (addr-at base sc-has-max-ack) 0
+  _ <- raw-store-u8 (addr-at base sc-has-ae-acked) 0
+  _ <- raw-store-u8 (addr-at base sc-prior-al) 0
+  _ <- raw-store-u8 (addr-at base sc-has-prior) 0
+  ()
+
+-- Pass 1: Acknowledge matching in-flight packets in `sp` and collect the
+-- largest newly acknowledged packet + BBR delivery-rate sample.
+-- Kept to 4 register arguments (`base idx tail mask`) so `tailcc` uses zero stack args.
+#[no-alloc]
+ack-pass-loop: U64 -> U64 -> U64 -> U64 -> [MVar] Unit
+ack-pass-loop base idx tail mask =
+  if ge-u64 idx tail then ()
+  else do
+    let slot = bit-and-u64 idx mask
+    let ea = wrapping-add-u64 base (entry-offset off-entries slot)
+    st <- raw-load-u8 (addr-at ea 40)
+    case ne-u8 st pkt-status-in-flight of
+      True -> ack-pass-loop base (wrapping-add-u64 idx 1) tail mask
+      False -> do
+        sp <- raw-load-u8 (addr-at base sc-p-sp)
+        p-sp <- raw-load-u8 (addr-at ea 36)
+        case ne-u8 p-sp sp of
+          True -> ack-pass-loop base (wrapping-add-u64 idx 1) tail mask
+          False -> do
+            largest <- raw-load-u64 (addr-at base sc-p-largest)
+            single-space <- raw-load-u8 (addr-at base sc-p-single-sp)
+            pn <- raw-load-u64 (addr-at ea 0)
+            case gt-u64 pn largest of
+              True ->
+                case ne-u8 single-space 0 of
+                  True -> ()
+                  False -> ack-pass-loop base (wrapping-add-u64 idx 1) tail mask
+              False -> do
+                first-range <- raw-load-u64 (addr-at base sc-p-first-range)
+                ranges-addr <- raw-load-i64 (addr-at base sc-p-ranges-addr)
+                range-count <- raw-load-u32 (addr-at base sc-p-range-cnt)
+                in-ack <- pn-in-ack-frame pn largest first-range ranges-addr range-count
+                case in-ack of
+                  True -> do
+                    sent-ns <- raw-load-u64 (addr-at ea 8)
+                    p-deliv <- raw-load-u64 (addr-at ea 16)
+                    p-deliv-ns <- raw-load-u64 (addr-at ea 24)
+                    nbytes <- raw-load-u32 (addr-at ea 32)
+                    ae <- raw-load-u8 (addr-at ea 37)
+                    inf <- raw-load-u8 (addr-at ea 38)
+                    appl <- raw-load-u8 (addr-at ea 39)
+                    _ <- raw-store-u8 (addr-at ea 40) pkt-status-acked
+                    _ <- case ne-u8 inf 0 of
+                      True -> do
+                        bif <- raw-load-u64 (addr-at base off-bif)
+                        _ <- raw-store-u64 (addr-at base off-bif) (saturating-sub-u64 bif (u32-to-u64 nbytes))
+                        ic <- raw-load-u64 (addr-at base off-inf-cnt)
+                        _ <- raw-store-u64 (addr-at base off-inf-cnt) (saturating-sub-u64 ic 1)
+                        ab <- raw-load-u64 (addr-at base sc-acked-bytes)
+                        raw-store-u64 (addr-at base sc-acked-bytes) (saturating-add-u64 ab (u32-to-u64 nbytes))
+                      False -> ()
+                    _ <- case ne-u8 ae 0 of
+                      True -> do
+                        ae-c <- raw-load-u32 (addr-at base (space-u32-off off-ae-inf sp))
+                        _ <- raw-store-u32 (addr-at base (space-u32-off off-ae-inf sp)) (saturating-sub-u32 ae-c 1)
+                        _ <- raw-store-u32 (addr-at base (space-u32-off off-lost-cnt sp)) 0
+                        raw-store-u8 (addr-at base sc-has-ae-acked) 1
+                      False -> ()
+                    ap <- raw-load-u32 (addr-at base sc-acked-pkts)
+                    _ <- raw-store-u32 (addr-at base sc-acked-pkts) (wrapping-add-u32 ap 1)
+                    has-m <- raw-load-u8 (addr-at base sc-has-max-ack)
+                    cur-mpn <- raw-load-u64 (addr-at base sc-max-ack-pn)
+                    let is-new-max = if eq-u8 has-m 0 then b-true else gt-u64 pn cur-mpn
+                    _ <- case is-new-max of
+                      True -> do
+                        _ <- raw-store-u64 (addr-at base sc-max-ack-pn) pn
+                        _ <- raw-store-u64 (addr-at base sc-max-ack-sent) sent-ns
+                        _ <- raw-store-u8 (addr-at base sc-max-ack-ae) ae
+                        raw-store-u8 (addr-at base sc-has-max-ack) 1
+                      False -> ()
+                    has-p <- raw-load-u8 (addr-at base sc-has-prior)
+                    cur-pdb <- raw-load-u64 (addr-at base sc-prior-db)
+                    let is-new-prior = if eq-u8 has-p 0 then b-true else ge-u64 p-deliv cur-pdb
+                    _ <- case is-new-prior of
+                      True -> do
+                        _ <- raw-store-u64 (addr-at base sc-prior-db) p-deliv
+                        _ <- raw-store-u64 (addr-at base sc-prior-dn) p-deliv-ns
+                        _ <- raw-store-u64 (addr-at base sc-prior-sn) sent-ns
+                        _ <- raw-store-u8 (addr-at base sc-prior-al) appl
+                        raw-store-u8 (addr-at base sc-has-prior) 1
+                      False -> ()
+                    ack-pass-loop base (wrapping-add-u64 idx 1) tail mask
+                  False ->
+                    ack-pass-loop base (wrapping-add-u64 idx 1) tail mask
+
+-- Pass 2: RFC 9002 Section 6.1 packet-threshold (kPacketThreshold = 3) and
+-- time-threshold (max(9/8 * max(latest_rtt, smoothed_rtt), 1ms)) loss detection.
+-- Kept to 4 register arguments (`base idx tail mask`) so `tailcc` uses zero stack args.
+#[no-alloc]
+loss-pass-loop: U64 -> U64 -> U64 -> U64 -> [MVar] Unit
+loss-pass-loop base idx tail mask =
+  if ge-u64 idx tail then ()
+  else do
+    let slot = bit-and-u64 idx mask
+    let ea = wrapping-add-u64 base (entry-offset off-entries slot)
+    st <- raw-load-u8 (addr-at ea 40)
+    case ne-u8 st pkt-status-in-flight of
+      True -> loss-pass-loop base (wrapping-add-u64 idx 1) tail mask
+      False -> do
+        sp <- raw-load-u8 (addr-at base sc-p-sp)
+        p-sp <- raw-load-u8 (addr-at ea 36)
+        case ne-u8 p-sp sp of
+          True -> loss-pass-loop base (wrapping-add-u64 idx 1) tail mask
+          False -> do
+            largest-acked <- raw-load-u64 (addr-at base sc-p-largest)
+            single-space <- raw-load-u8 (addr-at base sc-p-single-sp)
+            pn <- raw-load-u64 (addr-at ea 0)
+            case gt-u64 pn largest-acked of
+              True ->
+                case ne-u8 single-space 0 of
+                  True -> ()
+                  False -> loss-pass-loop base (wrapping-add-u64 idx 1) tail mask
+              False -> do
+                sent-ns <- raw-load-u64 (addr-at ea 8)
+                loss-delay <- raw-load-u64 (addr-at base sc-p-loss-delay)
+                lost-send-time <- raw-load-u64 (addr-at base sc-p-lost-send)
+                let by-pkt = le-u64 (saturating-add-u64 pn packet-threshold) largest-acked
+                let by-time = le-u64 sent-ns lost-send-time
+                let is-lost = if by-pkt then b-true else by-time
+                case is-lost of
+                  True -> do
+                    nbytes <- raw-load-u32 (addr-at ea 32)
+                    ae <- raw-load-u8 (addr-at ea 37)
+                    inf <- raw-load-u8 (addr-at ea 38)
+                    _ <- raw-store-u8 (addr-at ea 40) pkt-status-lost
+                    _ <- case ne-u8 inf 0 of
+                      True -> do
+                        bif <- raw-load-u64 (addr-at base off-bif)
+                        _ <- raw-store-u64 (addr-at base off-bif) (saturating-sub-u64 bif (u32-to-u64 nbytes))
+                        ic <- raw-load-u64 (addr-at base off-inf-cnt)
+                        _ <- raw-store-u64 (addr-at base off-inf-cnt) (saturating-sub-u64 ic 1)
+                        lb <- raw-load-u64 (addr-at base sc-lost-bytes)
+                        raw-store-u64 (addr-at base sc-lost-bytes) (saturating-add-u64 lb (u32-to-u64 nbytes))
+                      False -> ()
+                    _ <- case ne-u8 ae 0 of
+                      True -> do
+                        ae-c <- raw-load-u32 (addr-at base (space-u32-off off-ae-inf sp))
+                        raw-store-u32 (addr-at base (space-u32-off off-ae-inf sp)) (saturating-sub-u32 ae-c 1)
+                      False -> ()
+                    lp <- raw-load-u32 (addr-at base sc-lost-pkts)
+                    _ <- raw-store-u32 (addr-at base sc-lost-pkts) (wrapping-add-u32 lp 1)
+                    has-rtt <- raw-load-u8 (addr-at base sc-p-has-rtt)
+                    first-rtt-ns <- raw-load-u64 (addr-at base sc-p-first-rtt)
+                    let pc-elig = both (ne-u8 has-rtt 0) (both (ne-u8 ae 0) (ge-u64 sent-ns first-rtt-ns))
+                    _ <- case pc-elig of
+                      True -> do
+                        cur-min <- raw-load-u64 (addr-at base sc-min-lost)
+                        cur-max <- raw-load-u64 (addr-at base sc-max-lost)
+                        ec <- raw-load-u32 (addr-at base sc-lost-elig)
+                        _ <- raw-store-u64 (addr-at base sc-min-lost) (min-u64 cur-min sent-ns)
+                        _ <- raw-store-u64 (addr-at base sc-max-lost) (max-u64 cur-max sent-ns)
+                        raw-store-u32 (addr-at base sc-lost-elig) (wrapping-add-u32 ec 1)
+                      False -> ()
+                    loss-pass-loop base (wrapping-add-u64 idx 1) tail mask
+                  False -> do
+                    let cand-lt = saturating-add-u64 sent-ns loss-delay
+                    cur-lt <- raw-load-u64 (addr-at base sc-next-lt)
+                    let new-lt = if eq-u64 cur-lt 0 then cand-lt else min-u64 cur-lt cand-lt
+                    _ <- raw-store-u64 (addr-at base sc-next-lt) new-lt
+                    loss-pass-loop base (wrapping-add-u64 idx 1) tail mask
+
+-- Update consecutive-loss window and check RFC 9002 Section 7.6 persistent
+-- congestion (`max_lost_sent - min_lost_sent >= 3 * PTO_base`).
+#[no-alloc]
+check-persistent-congestion: U64 -> U8 -> U64 -> U8 -> [MVar] U8
+check-persistent-congestion base sp pto-base-ns has-sample = do
+  elig <- raw-load-u32 (addr-at base sc-lost-elig)
+  case eq-u32 elig 0 of
+    True -> 0
+    False ->
+      case eq-u8 has-sample 0 of
+        True -> 0
+        False -> do
+          min-lost <- raw-load-u64 (addr-at base sc-min-lost)
+          max-lost <- raw-load-u64 (addr-at base sc-max-lost)
+          prev-cnt <- raw-load-u32 (addr-at base (space-u32-off off-lost-cnt sp))
+          prev-start <- raw-load-u64 (addr-at base (space-u64-off off-lost-start sp))
+          prev-end <- raw-load-u64 (addr-at base (space-u64-off off-lost-end sp))
+          let run-start = if eq-u32 prev-cnt 0 then min-lost else min-u64 prev-start min-lost
+          let run-end = if eq-u32 prev-cnt 0 then max-lost else max-u64 prev-end max-lost
+          let run-cnt = wrapping-add-u32 prev-cnt elig
+          _ <- raw-store-u64 (addr-at base (space-u64-off off-lost-start sp)) run-start
+          _ <- raw-store-u64 (addr-at base (space-u64-off off-lost-end sp)) run-end
+          _ <- raw-store-u32 (addr-at base (space-u32-off off-lost-cnt sp)) run-cnt
+          case lt-u32 run-cnt 2 of
+            True -> 0
+            False ->
+              let span = saturating-sub-u64 run-end run-start in
+              let pc-period = saturating-mul-u64 pto-base-ns persistent-congestion-threshold in
+              case ge-u64 span pc-period of
+                True -> do
+                  _ <- raw-store-u32 (addr-at base (space-u32-off off-lost-cnt sp)) 0
+                  1
+                False -> 0
+
+-- Shared RFC 9002 ACK + Loss Detection entry point supporting both single-range
+-- and multi-range DMA ACK frames (`AckMap.ack-map-extract-ranges-raw` format).
+#[no-alloc]
+on-ack-ranges-received-raw: U64 -> U8 -> U64 -> U64 -> I64 -> U32 -> U64 -> U64 -> [MVar] AckOutcome
+on-ack-ranges-received-raw base pn-space largest-acked first-ack-range ranges-addr range-count ack-delay-ns now-ns = do
+  let sp = clamp-space pn-space
+  h0 <- raw-load-u64 (addr-at base off-head)
+  t0 <- raw-load-u64 (addr-at base off-tail)
+  mask-u32 <- raw-load-u32 (addr-at base off-mask)
+  let mask = u32-to-u64 mask-u32
+  let sp-bit = wrapping-shl-u8 1 (u8-to-u32 sp)
+  sp-mask <- raw-load-u8 (addr-at base off-space-mask)
+  let single-sp = if eq-u8 sp-mask sp-bit then (1: U8) else (0: U8)
+  -- Update largest_acked[sp]
+  had-la <- raw-load-u8 (addr-at base (space-u8-off off-has-largest-acked sp))
+  prev-la <- raw-load-u64 (addr-at base (space-u64-off off-largest-acked sp))
+  let eff-la = if eq-u8 had-la 0 then largest-acked else max-u64 prev-la largest-acked
+  _ <- raw-store-u64 (addr-at base (space-u64-off off-largest-acked sp)) eff-la
+  _ <- raw-store-u8 (addr-at base (space-u8-off off-has-largest-acked sp)) 1
+  -- Pass 1: Acknowledge packets in ACK ranges
+  _ <- reset-scan-scratch base
+  _ <- raw-store-u8 (addr-at base sc-p-sp) sp
+  _ <- raw-store-u8 (addr-at base sc-p-single-sp) single-sp
+  _ <- raw-store-u64 (addr-at base sc-p-largest) largest-acked
+  _ <- raw-store-u64 (addr-at base sc-p-first-range) first-ack-range
+  _ <- raw-store-i64 (addr-at base sc-p-ranges-addr) ranges-addr
+  _ <- raw-store-u32 (addr-at base sc-p-range-cnt) range-count
+  _ <- ack-pass-loop base h0 t0 mask
+  -- Update cumulative delivered bytes & timestamp
+  acked-bytes <- raw-load-u64 (addr-at base sc-acked-bytes)
+  acked-pkts <- raw-load-u32 (addr-at base sc-acked-pkts)
+  deliv0 <- raw-load-u64 (addr-at base off-deliv-bytes)
+  let deliv1 = saturating-add-u64 deliv0 acked-bytes
+  _ <- raw-store-u64 (addr-at base off-deliv-bytes) deliv1
+  deliv-ns1 <- case gt-u32 acked-pkts 0 of
+    True -> do
+      _ <- raw-store-u64 (addr-at base off-deliv-ns) now-ns
+      now-ns
+    False -> raw-load-u64 (addr-at base off-deliv-ns)
+  -- Clear app-limited if we delivered past the watermark
+  app-lim-w <- raw-load-u64 (addr-at base off-app-lim)
+  _ <- case both (ne-u64 app-lim-w 0) (ge-u64 deliv1 app-lim-w) of
+    True -> raw-store-u64 (addr-at base off-app-lim) 0
+    False -> ()
+  -- Update RTT when largest newly acknowledged == largest_acked AND at least one
+  -- newly acknowledged packet is ack-eliciting (RFC 9002 Section 5.1)
+  has-max-ack <- raw-load-u8 (addr-at base sc-has-max-ack)
+  max-ack-pn <- raw-load-u64 (addr-at base sc-max-ack-pn)
+  max-ack-sent <- raw-load-u64 (addr-at base sc-max-ack-sent)
+  has-ae-acked <- raw-load-u8 (addr-at base sc-has-ae-acked)
+  let can-rtt = both (ne-u8 has-max-ack 0) (both (eq-u64 max-ack-pn largest-acked) (ne-u8 has-ae-acked 0))
+  let latest-rtt-sample = if can-rtt then saturating-sub-u64 now-ns max-ack-sent else 0
+  let rtt-updated = if can-rtt then (1: U8) else (0: U8)
+  _ <- case can-rtt of
+    True -> do
+      had-sample <- raw-load-u8 (addr-at base off-rtt-has)
+      _ <- case eq-u8 had-sample 0 of
+        True -> raw-store-u64 (addr-at base off-first-rtt-ns) now-ns
+        False -> ()
+      let clamp-delay = if eq-u8 sp pn-space-app then (1: U8) else (0: U8)
+      r-old <- load-rtt base
+      let r-new = rtt-estimator-update r-old latest-rtt-sample ack-delay-ns clamp-delay
+      store-rtt base r-new
+    False -> ()
+  -- Reset PTO count on newly acknowledged packets (RFC 9002 Appendix A.7)
+  _ <- case gt-u32 acked-pkts 0 of
+    True -> raw-store-u32 (addr-at base off-pto-cnt) 0
+    False -> ()
+  -- Advance head before loss pass to skip already-acked leading slots
+  h1 <- advance-ring-head base h0 t0 mask
+  _ <- raw-store-u64 (addr-at base off-head) h1
+  -- Pass 2: RFC 9002 Loss Detection
+  rtt1 <- load-rtt base
+  let loss-delay = rtt-estimator-loss-delay-ns rtt1
+  let pto-base = rtt-estimator-pto-base-ns rtt1
+  has-rtt1 <- raw-load-u8 (addr-at base off-rtt-has)
+  let lost-send-time = saturating-sub-u64 now-ns loss-delay
+  first-rtt-ns <- raw-load-u64 (addr-at base off-first-rtt-ns)
+  _ <- raw-store-u64 (addr-at base sc-p-largest) eff-la
+  _ <- raw-store-u64 (addr-at base sc-p-loss-delay) loss-delay
+  _ <- raw-store-u64 (addr-at base sc-p-lost-send) lost-send-time
+  _ <- raw-store-u64 (addr-at base sc-p-first-rtt) first-rtt-ns
+  _ <- raw-store-u8 (addr-at base sc-p-has-rtt) has-rtt1
+  _ <- loss-pass-loop base h1 t0 mask
+  next-lt <- raw-load-u64 (addr-at base sc-next-lt)
+  _ <- raw-store-u64 (addr-at base (space-u64-off off-loss-time sp)) next-lt
+  pc <- check-persistent-congestion base sp pto-base has-rtt1
+  -- Compact head past newly-lost leading slots
+  h2 <- advance-ring-head base h1 t0 mask
+  _ <- raw-store-u64 (addr-at base off-head) h2
+  AckOutcome
+    acked-bytes
+    (raw-load-u64 (addr-at base sc-lost-bytes))
+    deliv1
+    deliv-ns1
+    (raw-load-u64 (addr-at base sc-prior-db))
+    (raw-load-u64 (addr-at base sc-prior-dn))
+    (raw-load-u64 (addr-at base sc-prior-sn))
+    latest-rtt-sample
+    eff-la
+    acked-pkts
+    (raw-load-u32 (addr-at base sc-lost-pkts))
+    (raw-load-u8 (addr-at base sc-prior-al))
+    pc
+    0
+    rtt-updated
+    0
+
+#[inline(always)]
+#[no-alloc]
+on-ack-ranges-received: State -> U8 -> U64 -> U64 -> I64 -> U32 -> U64 -> U64 -> [MVar] AckOutcome
+on-ack-ranges-received rec pn-space largest-acked first-ack-range ranges-addr range-count ack-delay-ns now-ns =
+  on-ack-ranges-received-raw rec.base pn-space largest-acked first-ack-range ranges-addr range-count ack-delay-ns now-ns
+
+-- | Convenience RFC 9002 ACK handler for a contiguous ACK range
+-- `[largest-acked - first-ack-range .. largest-acked]`.
+#[inline(always)]
+#[no-alloc]
+on-ack-received: State -> U8 -> U64 -> U64 -> U64 -> U64 -> [MVar] AckOutcome
+on-ack-received rec pn-space largest-acked first-ack-range ack-delay-ns now-ns =
+  on-ack-ranges-received-raw rec.base pn-space largest-acked first-ack-range 0 0 ack-delay-ns now-ns
+
+-- =========================================================================
+-- 8. RFC 9002 Section 6.2 PTO & Loss Detection Timer
+-- =========================================================================
+
+-- | Current PTO duration in nanoseconds:
+-- `(smoothed_rtt + max(4 * rttvar, 1ms) + max_ack_delay) << min(pto_count, 16)`.
+#[no-alloc]
+pto-duration-ns-raw: U64 -> [MVar] U64
+pto-duration-ns-raw base = do
+  rtt <- load-rtt base
+  let pto-base = rtt-estimator-pto-base-ns rtt
+  cnt <- raw-load-u32 (addr-at base off-pto-cnt)
+  let shift = if gt-u32 cnt 16 then (16: U32) else cnt
+  let mul = wrapping-shl-u64 1 shift
+  saturating-mul-u64 pto-base mul
+
+#[inline(always)]
+#[no-alloc]
+pto-duration-ns: State -> [MVar] U64
+pto-duration-ns rec = pto-duration-ns-raw rec.base
+
+-- | Return the earliest active time-threshold loss deadline across all three
+-- packet number spaces (in nanoseconds), or `0` if no loss timer is armed.
+#[no-alloc]
+loss-time-ns-raw: U64 -> [MVar] U64
+loss-time-ns-raw base = do
+  t0 <- raw-load-u64 (addr-at base (space-u64-off off-loss-time pn-space-initial))
+  t1 <- raw-load-u64 (addr-at base (space-u64-off off-loss-time pn-space-handshake))
+  t2 <- raw-load-u64 (addr-at base (space-u64-off off-loss-time pn-space-app))
+  let m01 = if eq-u64 t0 0 then t1 else if eq-u64 t1 0 then t0 else min-u64 t0 t1
+  if eq-u64 m01 0 then t2 else if eq-u64 t2 0 then m01 else min-u64 m01 t2
+
+#[inline(always)]
+#[no-alloc]
+loss-time-ns: State -> [MVar] U64
+loss-time-ns rec = loss-time-ns-raw rec.base
+
+-- | Return the earliest RFC 9002 loss-detection OR PTO timeout timestamp
+-- (nanoseconds), or `0` if no ack-eliciting packets are in flight.
+#[no-alloc]
+next-timeout-ns-raw: U64 -> [MVar] U64
+next-timeout-ns-raw base = do
+  lt <- loss-time-ns-raw base
+  case ne-u64 lt 0 of
+    True -> lt
+    False -> do
+      ae0 <- raw-load-u32 (addr-at base (space-u32-off off-ae-inf pn-space-initial))
+      ae1 <- raw-load-u32 (addr-at base (space-u32-off off-ae-inf pn-space-handshake))
+      ae2 <- raw-load-u32 (addr-at base (space-u32-off off-ae-inf pn-space-app))
+      pto <- pto-duration-ns-raw base
+      d0 <- case gt-u32 ae0 0 of
+        True -> saturating-add-u64 (raw-load-u64 (addr-at base (space-u64-off off-last-ae-ns pn-space-initial))) pto
+        False -> 0
+      d1 <- case gt-u32 ae1 0 of
+        True -> saturating-add-u64 (raw-load-u64 (addr-at base (space-u64-off off-last-ae-ns pn-space-handshake))) pto
+        False -> 0
+      d2 <- case gt-u32 ae2 0 of
+        True -> saturating-add-u64 (raw-load-u64 (addr-at base (space-u64-off off-last-ae-ns pn-space-app))) pto
+        False -> 0
+      let m01 = if eq-u64 d0 0 then d1 else if eq-u64 d1 0 then d0 else min-u64 d0 d1
+      if eq-u64 m01 0 then d2 else if eq-u64 d2 0 then m01 else min-u64 m01 d2
+
+#[inline(always)]
+#[no-alloc]
+next-timeout-ns: State -> [MVar] U64
+next-timeout-ns rec = next-timeout-ns-raw rec.base
+
+-- Pick which space has the earliest active loss time (`3` = none).
+#[inline(always)]
+#[no-alloc]
+earliest-loss-space: U64 -> [MVar] U8
+earliest-loss-space base = do
+  t0 <- raw-load-u64 (addr-at base (space-u64-off off-loss-time pn-space-initial))
+  t1 <- raw-load-u64 (addr-at base (space-u64-off off-loss-time pn-space-handshake))
+  t2 <- raw-load-u64 (addr-at base (space-u64-off off-loss-time pn-space-app))
+  let best-s0 = if ne-u64 t0 0 then (0: U8) else (3: U8)
+  let best-t0 = t0
+  let take1 = both (ne-u64 t1 0) (if eq-u8 best-s0 3 then b-true else lt-u64 t1 best-t0)
+  let best-s1 = if take1 then (1: U8) else best-s0
+  let best-t1 = if take1 then t1 else best-t0
+  let take2 = both (ne-u64 t2 0) (if eq-u8 best-s1 3 then b-true else lt-u64 t2 best-t1)
+  if take2 then (2: U8) else best-s1
+
+-- | Handle expiration of the RFC 9002 loss-detection / PTO timer at `now-ns`.
+--
+-- * If a time-threshold loss deadline is active, runs time-threshold loss
+--   detection for that space and returns lost bytes/packets and persistent
+--   congestion status.
+-- * Otherwise (PTO fired), increments `pto_count` and sets
+--   `ack-out-pto-fired = 1` so the caller transmits 1-2 probe packets.
+#[no-alloc]
+on-loss-timeout-raw: U64 -> U64 -> [MVar] AckOutcome
+on-loss-timeout-raw base now-ns = do
+  sp <- earliest-loss-space base
+  case lt-u8 sp 3 of
+    True -> do
+      rtt <- load-rtt base
+      h0 <- raw-load-u64 (addr-at base off-head)
+      t0 <- raw-load-u64 (addr-at base off-tail)
+      mask-u32 <- raw-load-u32 (addr-at base off-mask)
+      let mask = u32-to-u64 mask-u32
+      let sp-bit = wrapping-shl-u8 1 (u8-to-u32 sp)
+      sp-mask <- raw-load-u8 (addr-at base off-space-mask)
+      let single-sp = if eq-u8 sp-mask sp-bit then (1: U8) else (0: U8)
+      la <- raw-load-u64 (addr-at base (space-u64-off off-largest-acked sp))
+      let loss-delay = rtt-estimator-loss-delay-ns rtt
+      let pto-base = rtt-estimator-pto-base-ns rtt
+      has-rtt <- raw-load-u8 (addr-at base off-rtt-has)
+      let lost-send-time = saturating-sub-u64 now-ns loss-delay
+      first-rtt-ns <- raw-load-u64 (addr-at base off-first-rtt-ns)
+      _ <- reset-scan-scratch base
+      _ <- raw-store-u8 (addr-at base sc-p-sp) sp
+      _ <- raw-store-u8 (addr-at base sc-p-single-sp) single-sp
+      _ <- raw-store-u64 (addr-at base sc-p-largest) la
+      _ <- raw-store-u64 (addr-at base sc-p-loss-delay) loss-delay
+      _ <- raw-store-u64 (addr-at base sc-p-lost-send) lost-send-time
+      _ <- raw-store-u64 (addr-at base sc-p-first-rtt) first-rtt-ns
+      _ <- raw-store-u8 (addr-at base sc-p-has-rtt) has-rtt
+      _ <- loss-pass-loop base h0 t0 mask
+      _ <- raw-store-u64 (addr-at base (space-u64-off off-loss-time sp)) (raw-load-u64 (addr-at base sc-next-lt))
+      pc <- check-persistent-congestion base sp pto-base has-rtt
+      h1 <- advance-ring-head base h0 t0 mask
+      _ <- raw-store-u64 (addr-at base off-head) h1
+      AckOutcome
+        0
+        (raw-load-u64 (addr-at base sc-lost-bytes))
+        (raw-load-u64 (addr-at base off-deliv-bytes))
+        (raw-load-u64 (addr-at base off-deliv-ns))
+        0 0 0 0 la
+        0
+        (raw-load-u32 (addr-at base sc-lost-pkts))
+        0
+        pc
+        0
+        0
+        0
+    False -> do
+      -- PTO fired: exponential backoff (`pto_count += 1`).
+      cnt <- raw-load-u32 (addr-at base off-pto-cnt)
+      _ <- raw-store-u32 (addr-at base off-pto-cnt) (saturating-add-u32 cnt 1)
+      AckOutcome
+        0 0
+        (raw-load-u64 (addr-at base off-deliv-bytes))
+        (raw-load-u64 (addr-at base off-deliv-ns))
+        0 0 0 0 0
+        0 0 0 0
+        1
+        0 0
+
+#[inline(always)]
+#[no-alloc]
+on-loss-timeout: State -> U64 -> [MVar] AckOutcome
+on-loss-timeout rec now-ns = on-loss-timeout-raw rec.base now-ns

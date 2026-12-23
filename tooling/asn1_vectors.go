@@ -66,11 +66,11 @@ func main() {
 		}
 		rows = append(rows, row{der(oid, ""), "Asn1Oid [" + strings.Join(arcs, ", ") + "]"})
 	}
-	rows = append(rows, row{der("héllo", "utf8"), "Asn1String tag-utf8-string " + hx("héllo")},
-		row{der("Hello World", "printable"), "Asn1String tag-printable-string " + hx("Hello World")},
-		row{der("a@b.c", "ia5"), "Asn1String tag-ia5-string " + hx("a@b.c")},
-		row{der("12 34", "numeric"), "Asn1String tag-numeric-string " + hx("12 34")})
-	rows = append(rows, row{der([]byte{1, 2, 3}, ""), "Asn1OctetString " + hx("\x01\x02\x03")}, row{der([]byte{}, ""), "Asn1OctetString (bytes-new 0)"})
+	rows = append(rows, row{der("héllo", "utf8"), "Asn1String asn1/tag-utf8-string " + hx("héllo")},
+		row{der("Hello World", "printable"), "Asn1String asn1/tag-printable-string " + hx("Hello World")},
+		row{der("a@b.c", "ia5"), "Asn1String asn1/tag-ia5-string " + hx("a@b.c")},
+		row{der("12 34", "numeric"), "Asn1String asn1/tag-numeric-string " + hx("12 34")})
+	rows = append(rows, row{der([]byte{1, 2, 3}, ""), "Asn1OctetString " + hx("\x01\x02\x03")}, row{der([]byte{}, ""), "Asn1OctetString (bytes/new 0)"})
 	rows = append(rows, row{der(asn1.RawValue{FullBytes: asn1.NullBytes}, ""), "Asn1Null"})
 	for _, bs := range []asn1.BitString{{Bytes: []byte{0x80}, BitLength: 1}, {Bytes: []byte{0xa0, 0x00}, BitLength: 9}, {Bytes: []byte{0xff, 0xff}, BitLength: 16}, {Bytes: []byte{}, BitLength: 0}} {
 		rows = append(rows, row{der(bs, ""), fmt.Sprintf("Asn1BitString %s %d", hx(string(bs.Bytes)), bs.BitLength)})
@@ -79,12 +79,12 @@ func main() {
 	t2 := time.Date(2051, 1, 2, 3, 4, 5, 0, time.UTC)
 	rows = append(rows, row{der(t1, "utc"), "Asn1UtcTime " + hx(t1.Format("060102150405Z"))}, row{der(t2, ""), "Asn1GeneralizedTime " + hx(t2.Format("20060102150405Z"))})
 	rows = append(rows, row{der(asn1.Enumerated(3), ""), "Asn1Enumerated 3"})
-	rows = append(rows, row{der(pair{7, "x"}, ""), "asn1-sequence [Asn1Integer 7, Asn1String tag-utf8-string " + hx("x") + "]"})
-	rows = append(rows, row{der([]int{300, 2, 1}, "set"), "asn1-set [Asn1Integer 300, Asn1Integer 2, Asn1Integer 1]"})
-	rows = append(rows, row{der([]pair{{1, "a"}, {2, "bb"}}, ""), "asn1-sequence [asn1-sequence [Asn1Integer 1, Asn1String tag-utf8-string " + hx("a") + "], asn1-sequence [Asn1Integer 2, Asn1String tag-utf8-string " + hx("bb") + "]]"})
-	rows = append(rows, row{der(tagged{X: 5, Y: 6, Z: 0}, ""), "asn1-sequence [asn1-explicit 0 (Asn1Integer 5), asn1-implicit 1 (Asn1Integer 6)]"})
-	rows = append(rows, row{der(tagged{X: -1, Y: 300, Z: 9}, ""), "asn1-sequence [asn1-explicit 0 (Asn1Integer (0 - 1)), asn1-implicit 1 (Asn1Integer 300), asn1-explicit 5 (Asn1Integer 9)]"})
-	rows = append(rows, row{der(asn1.RawValue{Class: asn1.ClassApplication, Tag: 100, IsCompound: false, Bytes: []byte{9}}, ""), "Asn1Raw class-application 100 False " + hx("\x09")})
+	rows = append(rows, row{der(pair{7, "x"}, ""), "asn1/sequence [Asn1Integer 7, Asn1String asn1/tag-utf8-string " + hx("x") + "]"})
+	rows = append(rows, row{der([]int{300, 2, 1}, "set"), "asn1/set [Asn1Integer 300, Asn1Integer 2, Asn1Integer 1]"})
+	rows = append(rows, row{der([]pair{{1, "a"}, {2, "bb"}}, ""), "asn1/sequence [asn1/sequence [Asn1Integer 1, Asn1String asn1/tag-utf8-string " + hx("a") + "], asn1/sequence [Asn1Integer 2, Asn1String asn1/tag-utf8-string " + hx("bb") + "]]"})
+	rows = append(rows, row{der(tagged{X: 5, Y: 6, Z: 0}, ""), "asn1/sequence [asn1/explicit 0 (Asn1Integer 5), asn1/implicit 1 (Asn1Integer 6)]"})
+	rows = append(rows, row{der(tagged{X: -1, Y: 300, Z: 9}, ""), "asn1/sequence [asn1/explicit 0 (Asn1Integer (0 - 1)), asn1/implicit 1 (Asn1Integer 300), asn1/explicit 5 (Asn1Integer 9)]"})
+	rows = append(rows, row{der(asn1.RawValue{Class: asn1.ClassApplication, Tag: 100, IsCompound: false, Bytes: []byte{9}}, ""), "Asn1Raw asn1/class-application 100 False " + hx("\x09")})
 	long := strings.Repeat("y", 300)
 	rows = append(rows, row{der([]byte(long), ""), "Asn1OctetString " + hx(long)})
 	// DER violations: non-minimal or indefinite lengths, non-minimal or empty integers, non-canonical

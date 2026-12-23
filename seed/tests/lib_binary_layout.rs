@@ -311,15 +311,13 @@ fn rust_binary_layout_optimized_ownership_contracts() {
 #[test]
 fn binary_layout_kernels_compile_for_wasm_arm_and_big_endian_targets() {
     let directory = tempfile::tempdir().unwrap();
-    let kernels = [
-        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
-        include_str!("../../packages/stdlib/text/binary.cinch"),
-        include_str!("../../packages/stdlib/data/float.cinch"),
-        include_str!("../../packages/stdlib/data/complex.cinch"),
-        include_str!("../../packages/stdlib/text/binary/layout.cinch"),
-        common::cinch_corpus::source("lib_binary_layout", "binary_layout_kernels_compile_for_wasm_arm_and_big_endian_targets"),
-    ]
-    .join("\n");
+    let modules = [
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("data/float.cinch", include_str!("../../packages/stdlib/data/float.cinch")),
+        ("data/complex.cinch", include_str!("../../packages/stdlib/data/complex.cinch")),
+        ("text/binary/layout.cinch", include_str!("../../packages/stdlib/text/binary/layout.cinch")),
+    ];
     for (triple, arch, endian) in [
         ("wasm32-unknown-unknown", "wasm32", "little"),
         ("aarch64-unknown-linux-gnu", "aarch64", "little"),
@@ -337,20 +335,7 @@ fn binary_layout_kernels_compile_for_wasm_arm_and_big_endian_targets() {
             profile.endian = endian.into();
             profile
         });
-        let input = kernels.clone();
-        let ir = std::thread::Builder::new()
-            .stack_size(64 * 1024 * 1024)
-            .spawn(move || {
-                let program = cinch::driver::check_sources_profile(
-                    &input,
-                    "binary-layout-kernels.cinch",
-                    &profile,
-                )?;
-                cinch::codegen::emit_for(&profile, &program)
-            })
-            .unwrap()
-            .join()
-            .unwrap()
+        let ir = common::project_ir("lib_binary_layout", &modules, common::cinch_corpus::source("lib_binary_layout", "binary_layout_kernels_compile_for_wasm_arm_and_big_endian_targets"), &profile)
             .unwrap();
         assert!(
             ir.contains("<4 x i32>"),

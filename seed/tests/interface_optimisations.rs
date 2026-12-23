@@ -76,13 +76,13 @@ fn indexed_artifacts_match_single_module_output_including_nested_modules() {
     let (program, ifaces) = check(common::cinch_corpus::source("interface_optimisations", "indexed_artifacts_match_single_module_output_including_nested_modules"));
     let class = cinch::simplify::unfoldable_names(&program);
     let index = cinch::ifaceopt::ModuleBodyIndex::new(&program, &class);
-    for module in ["Shelf", "Shelf.Slot", "Main"] {
+    for module in ["shelf", "shelf/slot", "main"] {
         let iface = ifaces.iter().find(|iface| iface.module == module).expect(module);
         let indexed = index.for_module(iface);
         let single = cinch::ifaceopt::for_module_in(iface, &program, &class);
         assert_eq!(indexed.to_json(), single.to_json(), "{module}");
-        if module.starts_with("Shelf") {
-            assert!(indexed.bodies.iter().any(|body| body.unit == "Shelf.Slot.flip-inner"));
+        if module == "shelf/slot" {
+            assert!(indexed.bodies.iter().any(|body| body.unit == "shelf/slot.flip-inner"));
         }
     }
 }
@@ -90,16 +90,19 @@ fn indexed_artifacts_match_single_module_output_including_nested_modules() {
 #[test]
 fn artifact_round_trips_and_carries_the_class() {
     let (program, ifaces) = check(main_src());
-    let bool_iface = ifaces.iter().find(|i| i.module == "Data.Bool").expect("Data.Bool");
+    let bool_iface = ifaces.iter().find(|i| i.module == "data/bool").expect("data/bool");
     let artifact = for_module(bool_iface, &program);
     assert!(
-        artifact.bodies.iter().any(|b| b.unit == "Data.Bool.not"),
-        "the artifact must carry the prim wrapper `not`: {:?}",
+        artifact.bodies.iter().any(|b| b.unit == "data/bool.prim-not"),
+        "the artifact must carry `prim-not`: {:?}",
         artifact.bodies.iter().map(|b| &b.unit).collect::<Vec<_>>()
     );
     // The `prim` unit itself has an inline-IR body, never a Core one.
     assert!(!artifact.bodies.iter().any(|b| b.unit.ends_with("prim-not")));
-    assert_eq!(artifact.iface_hash, bool_iface.iface_hash());
+    assert_eq!(
+        artifact.iface_hash,
+        bool_iface.dependency_key(cinch::interface::LoweringScope::Whole)
+    );
 
     let text = artifact.to_json();
     let back = Optimisation::from_json(&text).expect("parse");
@@ -117,53 +120,53 @@ mod cpk;
 fn a_stale_artifact_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("Main.cinch");
+    let object = dir.path().join("Main.o");
     std::fs::write(&source, main_src()).unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_cinch"))
-        .args(["check", "--emit-interface-optimisations"])
-        .arg(&source).env("CINCH_STORE", dir.path().join("store"))
-        .output().expect("publish a package with unfoldings");
+        .args(["emit-object", "-o"])
+        .arg(&object)
+        .arg(&source)
+        .env("CINCH_STORE", dir.path().join("store"))
+        .output()
+        .expect("publish a package object with unfoldings");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let build = dir.path().join("build");
-    let package = build.join("Main.cpk");
-    assert!(load_package(&package).unwrap().modules.contains("Data.Bool"));
-    assert!(!build.join("Data.Bool.cinchopt").exists());
+    let package = dir.path().join("Main.cpk");
+    assert!(load_package(&package).unwrap().modules.contains("data/bool"));
     let bytes = std::fs::read(&package).unwrap();
     let parsed = cpk::PackedInterfaces::open(&bytes).unwrap();
     let docs = parsed.documents().unwrap();
     let mut metadata = parsed.metadata().unwrap();
-    metadata["optimisations"]["Data.Bool"]["iface_hash"] = serde_json::Value::String("0".into());
+    metadata["optimisations"]["data/bool"]["iface_hash"] = serde_json::Value::String("0".into());
     let repacked = cpk::pack(&docs, Some(&metadata)).unwrap();
     cpk::publish(&package, &repacked).unwrap();
     let error = load_package(&package).err().expect("stale artifact refused");
     assert!(error.to_string().contains("produced against interface"), "{error}");
-
 }
 
 #[test]
 fn a_foreign_body_replaces_the_same_call_a_local_body_does() {
     let (mut program, ifaces) = check(main_src());
-    let bool_iface = ifaces.iter().find(|i| i.module == "Data.Bool").unwrap().clone();
+    let bool_iface = ifaces.iter().find(|i| i.module == "data/bool").unwrap().clone();
     // The artifact is produced while the producer still owns the body.
     let foreign = foreign_defs(&for_module(&bool_iface, &program));
     assert!(!foreign.is_empty());
-    let before = calls_to(&program, &["Data.Bool."]);
-    assert!(before > 0, "the fixture must call into Data.Bool");
-
-    // Separate compilation: the consumer has the contract and the artifact,
-    // not the body. Removing the units is what the driver's
-    // `--interface-optimisations` path does after checking.
-    program.fns.retain(|f: &FnDef| !f.id.as_str().starts_with("Data.Bool."));
+    // Separate compilation: the consumer module (`iface-opt`) has only its own
+    // units plus the `.cpk` optimisation artifact (`--package-object` at
+    // `LoweringScope::Whole`), not the external module's source definitions.
+    program.fns.retain(|f: &FnDef| f.id.as_str().starts_with("iface-opt."));
+    let before = calls_to(&program, &["data/bool."]);
+    assert!(before > 0, "the fixture must call into data/bool");
 
     let mut report = SimplifyReport::default();
     simplify_with_foreign(&mut program, &foreign, &SimplifyOptions::default(), &mut report);
-    let after = calls_to(&program, &["Data.Bool."]);
-    assert_eq!(after, 0, "every Data.Bool call site must be unfolded");
+    let after = calls_to(&program, &["data/bool."]);
+    assert_eq!(after, 0, "every data/bool call site must be unfolded");
     assert!(
         program
             .inline
             .values()
-            .any(|facts| facts.callees.iter().any(|c| c == "Data.Bool.not")),
-        "some call site must be recorded as an unfolding of `not`"
+            .any(|facts| facts.callees.iter().any(|c| c == "data/bool.prim-not")),
+        "some call site must be recorded as an unfolding of `prim-not`"
     );
 }
 

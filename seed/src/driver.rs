@@ -2389,18 +2389,14 @@ pub(crate) fn checking_profile(profile: &crate::core::TargetProfile) -> String {
 }
 
 /// The build's lowering scope. Linking package objects defaults to a
-/// whole-program build, which specializes their templates; a narrower scope
-/// keeps the packages' exports opaque. `--interface-optimisations` inlines
-/// another package's bodies, so it is whole-program only. Anything else is
-/// module-scoped unless `--lowering-scope` says otherwise.
+/// whole-program build, which unfolds and specializes their templates and
+/// bodies; a narrower scope keeps the packages' exports opaque. Anything else
+/// is module-scoped unless `--lowering-scope` says otherwise.
 fn effective_lowering_scope(opts: &DriverOptions) -> Result<crate::interface::LoweringScope> {
     use crate::interface::LoweringScope;
     match opts.lowering_scope {
-        None if opts.interface_optimisations.is_some() || !opts.package_objects.is_empty() => Ok(LoweringScope::Whole),
+        None if !opts.package_objects.is_empty() => Ok(LoweringScope::Whole),
         None => Ok(LoweringScope::Module),
-        Some(scope) if opts.interface_optimisations.is_some() && scope != LoweringScope::Whole => Err(Error::plain(
-            "--interface-optimisations lowers across package boundaries and needs --lowering-scope whole",
-        )),
         Some(scope) => Ok(scope),
     }
 }
@@ -4145,7 +4141,7 @@ fn write_artifacts<'a>(
     // below. The class pass and the encoding are only paid for when this
     // compile is a library producer (or the caller asked), so a check of a
     // user program does not run them.
-    let write_optimisations = opts.emit_interface_optimisations || mode == Mode::EmitObject;
+    let write_optimisations = mode == Mode::EmitObject;
     let body_index = if write_optimisations && !opts.interface_package_only {
         Some(crate::ifaceopt::ModuleBodyIndex::new_with_templates(
             checked_templates,
@@ -6763,9 +6759,8 @@ pub struct DriverOptions {
     /// compiled interfaces.
     pub dependency_checking: DependencyChecking,
     /// `--lowering-scope`: how far lowering crosses module boundaries.
-    /// Unset, a build that inlines or specializes another module's bodies
-    /// (`--interface-optimisations`, package templates) is `Whole` and
-    /// every other build is `Module`.
+    /// Unset, a build that links `--package-object` artifacts defaults to
+    /// `Whole` and every other build defaults to `Module`.
     pub lowering_scope: Option<crate::interface::LoweringScope>,
     /// Objects this build calls into but does not link (a package object's
     /// already-built dependencies): only their published lent conventions
@@ -6859,12 +6854,6 @@ pub struct DriverOptions {
     /// `--inline-model <threshold|benefit>`: which site test the inliner
     /// uses (`crate::simplify::InlineModel`). Default `benefit`.
     pub inline_model: Option<String>,
-    /// Checked package with optional unfoldings for cross-object call sites.
-    /// The caller links the object that supplies units left after inlining.
-    pub interface_optimisations: Option<PathBuf>,
-    /// Include unfoldings in the checked package. Object production enables
-    /// this by default.
-    pub emit_interface_optimisations: bool,
     /// `--case-of-case`: run the case-of-case rule (off by default; the join
     /// node, its introduction and its printing stay on either way).
     pub case_of_case: bool,
@@ -6919,13 +6908,6 @@ pub struct DriverOptions {
     /// `--no-runtime-dispatch`: disable runtime ISA feature detection and Core
     /// multi-versioning (pure static baseline).
     pub no_runtime_dispatch: bool,
-    /// The words the CLI forwards to the program `Mode::Run` executes:
-    /// every argument after the entry file (`cinch run f.cinch a b`, or
-    /// everything after `--` verbatim). They land on the built program's
-    /// own command line, so the program reads them with
-    /// `effect/process`'s `process-args` (`word 0` of that capture is
-    /// the program itself, not one of these). Empty for a library
-    /// caller, which is every test: only the CLI has words to forward.
     /// `--per-module` (for `emit-ir`): emit one `<Module>.ll` file per Cinch
     /// module plus a `modules.json` index inside `-o <dir>` instead of a single
     /// monolithic `.ll` file.
@@ -6935,6 +6917,13 @@ pub struct DriverOptions {
     pub no_query_cache: bool,
     /// `--format text|sarif`: output format for compiler/meta diagnostics.
     pub format: OutputFormat,
+    /// The words the CLI forwards to the program `Mode::Run` executes:
+    /// every argument after the entry file (`cinch run f.cinch a b`, or
+    /// everything after `--` verbatim). They land on the built program's
+    /// own command line, so the program reads them with
+    /// `effect/process`'s `process-args` (`word 0` of that capture is
+    /// the program itself, not one of these). Empty for a library
+    /// caller, which is every test: only the CLI has words to forward.
     pub program_args: Vec<String>,
 }
 
@@ -7853,7 +7842,6 @@ fn base_artifact_eligible(
         || opts.shared
         || !opts.emit_modules.is_empty()
         || !opts.lent_objects.is_empty()
-        || opts.emit_interface_optimisations
         || opts.dump_core.is_some()
         || opts.per_module
         || !adapters.is_empty()
@@ -8670,7 +8658,6 @@ fn driver_with_profile_opts_impl(
         && opts.array_report_out.is_none()
         && opts.array_kernels_out.is_none()
         && !opts.escape_report
-        && !opts.emit_interface_optimisations
         && !opts
             .array_target
             .as_deref()
@@ -8993,9 +8980,6 @@ fn driver_with_profile_opts_impl(
     for obj in opts.package_objects.iter().chain(opts.lent_objects.iter()) {
         push_world_cpk(&package_execution_path(obj));
         push_world_cpk(&obj.with_extension("cpk"));
-    }
-    if let Some(cpk) = &opts.interface_optimisations {
-        push_world_cpk(cpk);
     }
     // A source-checked base only lends its ABI. An installed base supplies
     // instantiation templates and dictionaries like any other package.
@@ -9340,8 +9324,6 @@ fn driver_with_profile_opts_impl(
             .map_err(|e| Error::plain(e.to_string()))?;
         if mode != Mode::Check
             && mode != Mode::EmitObject
-            && !opts.emit_interface_optimisations
-            && opts.interface_optimisations.is_none()
             && dump.stage().is_none()
         {
             std::fs::create_dir_all(&out_dir)
@@ -9432,55 +9414,7 @@ fn driver_with_profile_opts_impl(
                 || !crate::core::symbol_in_modules(unit.strip_suffix("#tail").unwrap_or(unit), &own)
         });
     }
-    let (mut program, foreign) = if let Some(package) = &opts.interface_optimisations {
-        let table = crate::ifaceopt::load_package(package)?;
-        if !table.templates.is_empty() {
-            let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.to_string()).collect();
-            for tpl in table.templates {
-                if present.insert(tpl.id.to_string()) {
-                    program.fns.push(tpl);
-                }
-            }
-        }
-        if table.bodies.is_empty() || mode == Mode::EmitObject {
-            (program, table.bodies)
-        } else {
-            // Specialization runs first, with the library's own bodies still
-            // present: a dictionary projection becomes a direct call to the
-            // method unit, and the method's definition is what the artifact
-            // describes. Only then do the external units leave this program.
-            let mut no_simplify = opts.simplifier();
-            no_simplify.max_iterations = 0;
-            let (specialized, _) =
-                crate::specialize::optimize_with(&program, profile, &no_simplify)?;
-            let mut program = specialized;
-            let local: std::collections::BTreeSet<&str> =
-                ifaces.iter().map(|i| i.module.as_str()).collect();
-            let module_of = |unit: &str| -> Option<String> {
-                let mut best: Option<&str> = None;
-                for m in table.modules.iter() {
-                    if unit.starts_with(m.as_str())
-                        && unit.as_bytes().get(m.len()) == Some(&b'.')
-                        && best.map_or(true, |b: &str| m.len() > b.len())
-                    {
-                        best = Some(m);
-                    }
-                }
-                best.map(str::to_string)
-            };
-            program.fns.retain(|f| match module_of(&f.id.symbol()) {
-                Some(m) => local.contains(m.as_str()) || crate::repr::is_val_specialization(&f.id.symbol()),
-                None => true,
-            });
-            program.instances.retain(|i| match module_of(&i.id.symbol()) {
-                Some(m) => local.contains(m.as_str()),
-                None => true,
-            });
-            (program, table.bodies)
-        }
-    } else {
-        (program, Vec::new())
-    };
+    let mut foreign: Vec<crate::core::FnDef> = Vec::new();
     trace_driver_phase(phase_trace, "interface_bodies.end");
     if !opts.package_objects.is_empty() || !opts.lent_objects.is_empty() {
         let sources: Vec<PathBuf> = opts
@@ -9506,6 +9440,39 @@ fn driver_with_profile_opts_impl(
             }
         }
         program.external_modules = ext_list;
+        if lowering_scope == crate::interface::LoweringScope::Whole
+            && mode != Mode::EmitObject
+        {
+            let mut present_fns: HashSet<String> = program
+                .fns
+                .iter()
+                .chain(&foreign)
+                .map(|f| f.id.to_string())
+                .collect();
+            let mut present_prims: HashSet<String> = program
+                .prims
+                .iter()
+                .chain(&program.imported_prims)
+                .map(|p| p.unit.clone())
+                .collect();
+            for object in &opts.package_objects {
+                let cpk_path = package_execution_path(object);
+                if cpk_path.exists() {
+                    if let Ok(table) = crate::ifaceopt::load_package(&cpk_path) {
+                        for b in table.bodies {
+                            if present_fns.insert(b.id.to_string()) {
+                                foreign.push(b);
+                            }
+                        }
+                        for p in table.prims {
+                            if present_prims.insert(p.unit.clone()) {
+                                program.imported_prims.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     // The instantiations the linked package objects demand: copies of
     // another package's polymorphic units they call at a class vector no
@@ -9565,7 +9532,7 @@ fn driver_with_profile_opts_impl(
         inst.source.imported_families = program.imported_families.clone();
         if lowering_scope == crate::interface::LoweringScope::Whole
             && matches!(mode, Mode::Build | Mode::Run | Mode::EmitIr)
-            && proof_attachment.is_none() && foreign.is_empty()
+            && proof_attachment.is_none()
         {
             inst.expose_callbacks(&mut program);
         }
@@ -9605,8 +9572,7 @@ fn driver_with_profile_opts_impl(
     // inlining still runs, with the full rules.
     let closed_build = matches!(mode, Mode::Build | Mode::Run | Mode::EmitIr)
         && (emit_modules.is_empty() || base_artifact.is_some())
-        && opts.package_objects.is_empty()
-        && opts.interface_optimisations.is_none();
+        && opts.package_objects.is_empty();
     if closed_build && std::env::var_os("CINCH_NO_PRUNE").is_none() {
         let mut roots: Vec<String> = Vec::new();
         let mut mentioned: Vec<String> = Vec::new();
@@ -9722,20 +9688,14 @@ fn driver_with_profile_opts_impl(
             std::mem::size_of::<crate::core::CAlt<crate::core::Core>>(),
         );
     }
-    let checked_templates = if (opts.emit_interface_optimisations || mode == Mode::EmitObject)
-        && !opts.interface_package_only
-    {
+    let checked_templates = if mode == Mode::EmitObject && !opts.interface_package_only {
         Some(program.clone())
     } else {
         None
     };
     let mut collector_origins = None;
-    let (mut program, mut opt, method_families) = if mode == Mode::Check
-        && !opts.emit_interface_optimisations
-        && opts.interface_optimisations.is_none()
-    {
-        // Contract and checked-Core output use the checked program. Only
-        // a request to publish or consume unfoldings needs residual IR.
+    let (mut program, mut opt, method_families) = if mode == Mode::Check {
+        // Contract and checked-Core output use the checked program.
         (program, crate::core::OptReport::default(), Vec::new())
     } else if mode == Mode::EmitObject {
         if proof_attachment.is_some() {
@@ -9753,20 +9713,6 @@ fn driver_with_profile_opts_impl(
             &opts.simplifier(),
         )?
         }
-    } else if !foreign.is_empty() {
-        if proof_attachment.is_some() {
-            return Err(Error::plain("production proof provenance for interface-specialized units is unavailable"));
-        }
-        // The split above already specialized and removed the external
-        // units, so this step is the simplifier only.
-        let mut opt = crate::core::OptReport::default();
-        crate::simplify::simplify_with_foreign(
-            &mut program,
-            &foreign,
-            &opts.simplifier(),
-            &mut opt.simplify,
-        );
-        (program, opt, Vec::new())
     } else {
         if proof_attachment.is_some() {
             let (program, report, origins) =
