@@ -74,7 +74,6 @@ pub enum NativeBuiltin {
     Not,
     Fst,
     Snd,
-    ListAppend,
     ListReverse,
     ListLength,
     ListMap,
@@ -491,14 +490,6 @@ impl PromotedEnv {
         add("function/combinators.fst", vec!["a", "b"], vec![Ty::Tuple(vec![a.clone(), b.clone()])], a.clone(), false, NativeBuiltin::Fst);
         add("function/combinators.snd", vec!["a", "b"], vec![Ty::Tuple(vec![a.clone(), b.clone()])], b.clone(), false, NativeBuiltin::Snd);
 
-        add(
-            "data/list.append",
-            vec!["a"],
-            vec![list_ty(a.clone()), list_ty(a.clone())],
-            list_ty(a.clone()),
-            false,
-            NativeBuiltin::ListAppend,
-        );
         add(
             "data/list.reverse",
             vec!["a"],
@@ -978,22 +969,6 @@ impl PromotedEnv {
                 PVal::Tuple(mut items) if items.len() == 2 => Some(items.swap_remove(1)),
                 _ => None,
             },
-            NativeBuiltin::ListAppend => {
-                let [xs, ys]: [PVal; 2] = args.try_into().ok()?;
-                let (items, tail) = xs.as_list()?;
-                match tail {
-                    None => Some(PVal::from_list(items, Some(ys))),
-                    Some(_) if items.is_empty() => None,
-                    Some(t) => {
-                        // Partially reduce known prefix: `[a, b | t] ++ ys -> [a, b | append t ys]`
-                        let stuck = PVal::Neutral(Ty::Adt(
-                            format!("{PROMOTED_FN_PREFIX}data/list.append").into(),
-                            vec![t.to_ty()?, ys.to_ty()?],
-                        ));
-                        Some(PVal::from_list(items, Some(stuck)))
-                    }
-                }
-            }
             NativeBuiltin::ListReverse => {
                 let [xs]: [PVal; 1] = args.try_into().ok()?;
                 let (mut items, tail) = xs.as_list()?;
@@ -1173,7 +1148,6 @@ fn native_arity(b: NativeBuiltin) -> usize {
         | NativeBuiltin::ListNull
         | NativeBuiltin::ListProduct => 1,
         NativeBuiltin::BinOp(_)
-        | NativeBuiltin::ListAppend
         | NativeBuiltin::ListMap
         | NativeBuiltin::ListFilter
         | NativeBuiltin::ListTake
@@ -1419,7 +1393,7 @@ mod tests {
 
     #[test]
     fn native_list_and_higher_order_evaluation() {
-        let env = PromotedEnv::with_builtins();
+        let mut env = PromotedEnv::with_builtins();
         let list = PVal::from_list(vec![PVal::Nat(2), PVal::Nat(3), PVal::Nat(4)], None)
             .to_ty()
             .unwrap();
@@ -1434,13 +1408,28 @@ mod tests {
         let prod = env.eval_to_iterm("data/list.product", &[list.clone()]).unwrap();
         assert_eq!(prod, ITerm::Num("24".into()));
 
-        // Partial symbolic append: `data/list.append [2, 3] rest` -> `Cons 2 (Cons 3 rest)`
+        // Exercise the promoted ++ operator on a symbolic tail. Registering
+        // data/list.append as a builtin would also intercept the library's
+        // proofs about append and join-lists.
+        let ns = Ty::Adt(crate::known::LIST.into(), vec![Ty::Nat]);
+        env.register(PromotedFn {
+            identity: "Main.concat".into(),
+            type_params: vec![],
+            param_tys: vec![ns.clone(), ns.clone()],
+            ret_ty: ns,
+            returns_idx: false,
+            body: PromotedBody::Expr(Arc::new(PExpr::BinOp {
+                op: PBinOp::ListAppend,
+                lhs: Box::new(PExpr::Var(0)),
+                rhs: Box::new(PExpr::Var(1)),
+            })),
+        });
         let prefix = PVal::from_list(vec![PVal::Nat(2), PVal::Nat(3)], None)
             .to_ty()
             .unwrap();
         let rest = Ty::Param("rest".into());
         let app = env
-            .eval_to_ty("data/list.append", &[prefix, rest.clone()])
+            .eval_to_ty("Main.concat", &[prefix, rest.clone()])
             .unwrap();
         let expected_app = PVal::from_list(vec![PVal::Nat(2), PVal::Nat(3)], Some(PVal::Neutral(rest)))
             .to_ty()
