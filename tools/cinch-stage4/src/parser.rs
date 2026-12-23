@@ -220,6 +220,21 @@ fn op_prec(h: u64) -> (u8, bool) {
     }
 }
 
+// Shared with dependency discovery so aliases and selection lists never
+// become part of the requested module path.
+pub(crate) fn import_hash(kind: &[u8], hash: &[u64], mut pos: usize, end: usize) -> u64 {
+    let mut result = 14695981039346656037u64;
+    while pos < end && matches!(kind[pos], TOK_CON | TOK_VAR | TOK_WORD) {
+        result = (result ^ hash[pos]).wrapping_mul(1099511628211);
+        pos += 1;
+        if pos == end || !matches!(kind[pos], TOK_PROJ_DOT | TOK_QUAL_SLASH) {
+            break;
+        }
+        pos += 1;
+    }
+    result
+}
+
 struct DeclParser<'a> {
     kind: &'a [u8],
     flags: &'a [u8],
@@ -462,22 +477,7 @@ impl<'a> DeclParser<'a> {
     fn parse_import_decl(&mut self, mod_id: u32, decl_idx: u32) -> ParsedDeclMeta {
         let kw = self.bump();
         let name_tok = if !self.at_end() { self.pos as u32 } else { NO_NODE };
-        let mut mod_hash = 14695981039346656037u64;
-        // Walk qualified module path `A.B.C` or `A/B/C`
-        while !self.at_end() {
-            let k = self.peek_kind();
-            let h = self.peek_hash();
-            // Keywords may be path components in an import.
-            if matches!(k, TOK_CON | TOK_VAR | TOK_WORD) {
-                mod_hash = (mod_hash ^ h).wrapping_mul(1099511628211);
-                self.pos += 1;
-                if self.peek_kind() == TOK_PROJ_DOT || self.peek_kind() == TOK_QUAL_SLASH {
-                    self.pos += 1;
-                    continue;
-                }
-            }
-            break;
-        }
+        let mod_hash = import_hash(self.kind, self.hash, self.pos, self.end);
         let end_tok = self.end as u32;
         self.pos = self.end;
         let root = self.chunk.push_node(AST_DECL_IMPORT, 0, name_tok, end_tok, kw);
