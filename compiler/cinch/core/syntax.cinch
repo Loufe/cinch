@@ -61,7 +61,7 @@ export any-term-child, any-runtime-child, CAlternative, CAlternativesEnd, CApply
   core-data-params, core-effect-closed, core-effects, core-term-children, core-type,
   effect-proper-value, effect-quants-scoped, effect-requirements, effect-type-scope, evidence-type,
   handler-abort-mask, handler-body-allowed, handler-body-direct, handler-capture-mask,
-  handler-clause-type, handler-closure-classify, handler-escapes-k, handler-is-evidence,
+  handler-clause-type, handler-closure-classify, handler-operation-class, handler-escapes-k, handler-is-evidence,
   handler-kind, handler-opening-metas, handler-opening-values, handler-openings-closed,
   handler-operation-scheme, handler-parts, handler-performs, handler-residual,
   handler-resumption-count, handler-resumption-count-for, handler-resumption-safe,
@@ -1004,6 +1004,14 @@ handler-closure-classify closure = case closure of
     UProofFun pred row b -> handler-closure-classify body
     other -> 0
   other -> 0
+-- Calling a tail clause directly leaves its evidence installed. If
+-- the clause can forward to the same label, dispatch it outside the
+-- matching prompt, then reinstall the prompt only on resumption.
+handler-operation-class: UType -> UType -> CoreTerm -> Nat
+handler-operation-class label row closure =
+  let mode = handler-closure-classify closure in
+  if mode == 1 && bool/not (handler-row-absent label row) then 0 else mode
+
 handler-closure-strip-tail: CoreTerm -> CoreTerm
 handler-closure-strip-tail closure = case closure of
   CLambda sp raw-ty pattern body ->
@@ -1049,16 +1057,16 @@ handler-abort-mask: CoreTerm -> Nat
 handler-abort-mask term = case term of
   CHandler sp ty returned operations -> handler-ops-abort-mask operations
   other -> 0
-handler-ops-capture-mask: CoreTerm -> Nat
-handler-ops-capture-mask ops = case ops of
+handler-ops-capture-mask: UType -> CoreTerm -> Nat
+handler-ops-capture-mask label ops = case ops of
   CHandlerEnd sp -> 0
   CHandlerOperation sp slot openings row closure rest ->
-    let bit = if slot < 64 && handler-closure-classify closure == 0 then pow2-nat slot else 0 in
-    bit + handler-ops-capture-mask rest
+    let bit = if slot < 64 && handler-operation-class label row closure == 0 then pow2-nat slot else 0 in
+    bit + handler-ops-capture-mask label rest
   other -> 0
-handler-capture-mask: CoreTerm -> Nat
-handler-capture-mask term = case term of
-  CHandler sp ty returned operations -> handler-ops-capture-mask operations
+handler-capture-mask: UType -> CoreTerm -> Nat
+handler-capture-mask label term = case term of
+  CHandler sp ty returned operations -> handler-ops-capture-mask label operations
   other -> 0
 handler-closure-escapes: CoreTerm -> Bool
 handler-closure-escapes closure = case closure of
@@ -1087,11 +1095,12 @@ handler-escapes-k term = case term of
 handler-body-allowed: UType -> list/List String -> CoreTerm -> CoreTerm -> Bool
 handler-body-allowed label names handled-by body =
   handler-is-evidence handled-by || handler-body-direct label names body
-handler-strip-ops: CoreTerm -> CoreTerm
-handler-strip-ops ops = case ops of
+handler-strip-ops: UType -> CoreTerm -> CoreTerm
+handler-strip-ops label ops = case ops of
   CHandlerEnd sp -> ops
   CHandlerOperation sp slot openings row closure rest ->
-    CHandlerOperation sp slot openings row (handler-closure-strip-tail closure) (handler-strip-ops rest)
+    let prepared = if handler-operation-class label row closure == 1 then handler-closure-strip-tail closure else closure in
+    CHandlerOperation sp slot openings row prepared (handler-strip-ops label rest)
   other -> ops
 index-local-terms: Span -> UType -> IndexTerm -> list/List CoreTerm
 index-local-terms sp carrier value = case value of

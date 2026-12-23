@@ -9,7 +9,7 @@ import cinch/core/syntax (
   CProved, CQualElim, CQualIntro, CQualifiedUse, CRecursiveBinding, CRecursiveFunctions,
   CRecursiveValues, CRefine, CRefineProof, CRequire, CScope, CSpawn, CTuple, CUse, CWith,
   CoreEvidence, CoreTerm, UniformData, core-constructor-fields, core-data-layout, core-type,
-  handler-abort-mask, handler-capture-mask, handler-closure-classify, handler-parts,
+  handler-abort-mask, handler-capture-mask, handler-operation-class, handler-parts,
   map-recursive-functions
 )
 import cinch/document
@@ -567,12 +567,12 @@ ev-perform hooks definitions locals w sp name fn-ty args =
                     case ev-apply-words w21 clo (vals <> [id-clo]) of
                       (w22, res) -> if ev-in-ev-function locals then emit-yield-guard locals ret-ty res w22 else (w22, res)
       other -> unsupported w sp "effect operation needs a checked label and dispatch slot"
-ev-dispatch-body: Writer -> String -> String -> String -> String -> CoreTerm -> Writer
-ev-dispatch-body w out-llvm vtable slot-word k-clo operations = case operations of
+ev-dispatch-body: UType -> Writer -> String -> String -> String -> String -> CoreTerm -> Writer
+ev-dispatch-body label w out-llvm vtable slot-word k-clo operations = case operations of
   CHandlerEnd sp -> line w "  unreachable"
   CHandlerOperation sp slot openings op-row closure rest ->
-    if handler-closure-classify closure == 1 then
-      ev-dispatch-body w out-llvm vtable slot-word k-clo rest
+    if handler-operation-class label op-row closure == 1 then
+      ev-dispatch-body label w out-llvm vtable slot-word k-clo rest
     else
       let slot-str = nat-to-string slot in
       let (w1, cmp) = fresh w "%evsc" in
@@ -590,14 +590,14 @@ ev-dispatch-body w out-llvm vtable slot-word k-clo operations = case operations 
           in case ev-apply-words w11 op-clo (unpacked <> [k-clo]) of
             (w12, res) ->
               let w13 = line-label (insn4 w12 "  ret " out-llvm " " res) miss-l in
-              ev-dispatch-body w13 out-llvm vtable slot-word k-clo rest
+              ev-dispatch-body label w13 out-llvm vtable slot-word k-clo rest
   other -> line w "  unreachable"
-ev-dispatch-worker: String -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> UType -> CoreTerm -> Writer -> Writer
-ev-dispatch-worker name bounds rigids out-ty operations w =
+ev-dispatch-worker: UType -> String -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> UType -> CoreTerm -> Writer -> Writer
+ev-dispatch-worker label name bounds rigids out-ty operations w =
   let scoped = with-representations bounds rigids w
       out-llvm = value-llvm (scoped.context) out-ty
       started = line (line scoped (cat ["define ", worker-linkage scoped name, out-llvm, " ", symbol name, "(i64 %arg0, i64 %arg1, i64 %arg2)", worker-open scoped])) "entry:"
-  in line (ev-dispatch-body started out-llvm "%arg0" "%arg1" "%arg2" operations) "}"
+  in line (ev-dispatch-body label started out-llvm "%arg0" "%arg1" "%arg2" operations) "}"
 ev-catch-dispatch-worker: String -> Nat -> Nat -> Writer -> Writer
 ev-catch-dispatch-worker name err-code ok-code w =
   let err-desc = shape-description 1 0 [err-code] in
@@ -676,9 +676,9 @@ ev-handle: ExprHooks -> list/List CoreDefinition -> list/List Local -> Writer ->
 ev-handle hooks definitions locals w sp ty label residual body handled-by = case handled-by of
   CHandler hsp hty returned operations -> case handler-parts hty of
     Some (hlabel, hinput, houtput, hrow) ->
-      let original = handler-strip-evidence handled-by in
+      let original = handler-strip-evidence label handled-by in
       let abort-mask = handler-abort-mask handled-by in
-      let (stripped, capture-mask) = prepare-resumptions label (handler-capture-mask handled-by) original in
+      let (stripped, capture-mask) = prepare-resumptions label (handler-capture-mask label handled-by) original in
       let has-dispatch = abort-mask + capture-mask > 0 in
       let hash-str = ev-label-hash label in
       let body-llvm = value-llvm (w.context) (core-type body) in
@@ -690,7 +690,7 @@ ev-handle hooks definitions locals w sp ty label residual body handled-by = case
               let (wd1, dname) = fresh-scoped w1 ".evd" in
               (case wd1.context of
                 RuntimeContext datas bounds rigids queue inlining ->
-                  (request-demand (EvDispatchDemand dname bounds rigids ty operations) wd1, Some dname))
+                  (request-demand (EvDispatchDemand dname bounds rigids label ty operations) wd1, Some dname))
             else (w1, None)) in
           let (w2, ev-ptr) = fresh w1d "%evf" in
           let (w3, marker) = fresh w2 "%evmk" in

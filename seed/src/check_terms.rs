@@ -25921,7 +25921,11 @@ impl Checker {
                         ));
                         body.clone()
                     }
-                    Some(kl) if ecore_is_tail_resumptive(&body, kl) => {
+                    // A direct call leaves the prompt installed. Forwarding
+                    // must instead dispatch outside it, even for a tail k.
+                    Some(kl) if ecore_is_tail_resumptive(&body, kl)
+                        && matches!(perf_resolved.tail, RowTail::Closed)
+                        && !perf_resolved.labels.iter().any(|op| op.head == label.head) => {
                         strip_tail_resumption(&body, kl)
                     }
                     Some(kl) => {
