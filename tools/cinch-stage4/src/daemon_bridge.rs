@@ -78,6 +78,15 @@ pub fn compile_ir_slab_release(
     opt_level: u8,
     sock_override: Option<&Path>,
 ) -> Result<(Vec<u8>, bool), String> {
+    // The LLVM wire backend has no lowering for buffer runtime calls. Never
+    // let its unknown-op fallback discard a reachable buffer allocation.
+    for f in &ir.fns {
+        for i in f.inst_start as usize..(f.inst_start + f.inst_len) as usize {
+            if ir.op[i] == crate::ir_slab::IR_CALL_RT && ir.src_a[i] == crate::runtime_abi::RT_BUF_NEW as u32 {
+                return Err("LLVM release backend does not support byte buffers; use the native build".into());
+            }
+        }
+    }
     let wm = ir_slab_to_wire_module(ir, entry_fn_idx, opt_level, EMIT_EXECUTABLE);
     compile_via_daemon_or_fallback(&wm, sock_override)
 }
