@@ -35,7 +35,7 @@ import cinch/runtime-ir/cache
 import cinch/runtime-ir/discovery
 import cinch/runtime-ir/foreign (
   drop-typed-fields-rev, ev-lookup-op-slot, ev-op-sig, ev-row-first-label, frame-rhs-shape,
-  lambda-parameters, program-frame-borrows, subst-given-ev, subst-given-evs
+  lambda-parameters, move-call-inputs, moved-local, program-frame-borrows, subst-given-ev, subst-given-evs
 )
 import cinch/runtime-ir/llvm (
   all-i64-llvms, apply-ret-needs-sret, class-vector, closure-word-classes, constructor-context,
@@ -308,7 +308,14 @@ try-move-into-call hooks definitions locals w id ty value body =
     CUse at cty (GlobalSymbol cname) role actuals | role /= "constructor" ->
       let args = arguments body [] in
       (case single-direct-move-slot id args 0 of
-        None -> None
+        None ->
+          -- Reuse the worker argument analysis for nested calls. Only
+          -- this binding owns a cleanup here, so require its exact move.
+          (case move-call-inputs (Local id ty value : locals) [Discard ty value] w body [] of
+            (moved, []) -> (case moved-local id moved of
+              Some _ -> Some (hooks.hook-expr definitions moved w body)
+              None -> None)
+            _ -> None)
         Some slot ->
           if term-uses-ev body then None
           else case worker-definition cname w of

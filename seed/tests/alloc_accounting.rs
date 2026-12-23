@@ -400,3 +400,16 @@ fn a_compiled_structure_drops_back_to_the_immortal_baseline() {
     assert!(quiet.stderr.is_empty(), "{quiet:?}");
     common::cleanup(&dir);
 }
+
+#[test]
+fn nested_calls_preserve_uniqueness_unless_a_sibling_needs_the_input() {
+    let source = common::cinch_corpus::source("alloc_accounting", "nested_move");
+    let (dir, exe) = built("nested_move", source);
+    let out = run_with(&exe, &[("CINCH_ALLOC_STATS", "1")]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let line = stats_line(&out).expect("cinch-alloc line");
+    // Four lists and the one unavoidable copy. Allow for constant folding
+    // of the first cell and small fixed runtime overhead.
+    assert!(field(&line, "header-blocks") <= 5050, "{line}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
