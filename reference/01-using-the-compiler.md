@@ -37,6 +37,27 @@ Every compile command takes one entry `.cinch` file. Imports resolve against sib
 
 Commands are grouped into everyday single-word verbs (`check`, `build`, `run`, `test`, `fmt`, `lint`, `fix`) and focused tool families (`emit`, `verify`, `pkg`, `doc`, `meta`, `hotpatch`, `daemon`). Run `cinch --help` for an overview, or `cinch help <command>` for details on any command or flag group (`-C`, `-V`, `-W`).
 
+## Timing an interface check
+
+With a matching Stage 3 compiler and package, run the diagnostic command in a fresh process.
+
+```sh
+cinch --time-check-types --interfaces "$stage/base.cpk" main.cinch check
+```
+
+This host-target check prints one JSON object. The five wall-clock intervals are in nanoseconds.
+The compiler reads the source before starting the timer. A missing source exits with status 2 before opening the package.
+
+| Field | Work measured |
+| --- | --- |
+| `open_ns` | Open and read or map the package |
+| `decode_ns` | Decode the snapshot used by `--check-types` |
+| `validate_ns` | Validate the package contracts |
+| `parse_ns` | Index interface fixities and parse the source |
+| `check_ns` | Process source overlays, elaborate, check types and write diagnostics |
+
+Measure process startup separately. A mapped package can incur page faults during later phases. The check uses the ordinary package validation rules.
+
 ## Daily commands
 
 | Command | Purpose | Primary outputs |

@@ -128,3 +128,26 @@ fn native_help_and_first_program_use_the_same_stage_inputs() {
         assert!(Command::new(s.path("answer.exe")).status().unwrap().success());
     }
 }
+
+#[test]
+fn timed_type_check_reports_numeric_phases_and_preserves_read_order() {
+    let s = Suite::new();
+    let chapter = fs::read_to_string(s.root.join("learn/01-first-program.md")).unwrap();
+    let example = chapter.split_once("```cinch\n").unwrap().1.split_once("```").unwrap().0;
+    s.source("main.cinch", example);
+    let timed = |cpk: &str, source: &str| {
+        bare_run(
+            &s.compiler,
+            s.temp.path(),
+            &["--time-check-types", "--interfaces", cpk, source, "timed"],
+        )
+    };
+    timed("absent.cpk", "absent.cinch").code(2);
+    timed("absent.cpk", "main.cinch").code(7);
+    let run = timed("base.cpk", "main.cinch");
+    run.code(0);
+    let report = run.json();
+    for field in ["open_ns", "decode_ns", "validate_ns", "parse_ns", "check_ns"] {
+        assert!(report.get_u64(field).is_some(), "{field}: {}", run.stdout);
+    }
+}
