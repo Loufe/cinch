@@ -6799,38 +6799,63 @@ impl Count {
 /// usage design, section 2).
 #[derive(crate::StackClone, Debug, Default)]
 struct UseNode {
+    // Whole moves of this place, including moves of any ancestor.
     occ: Count,
+    // Every path uses this place or a descendant, possibly different
+    // descendants on different paths.
+    covered: bool,
     kids: Vec<(String, UseNode)>,
     loans: Option<Box<Vec<LoanNode>>>,
 }
 
 impl UseNode {
+    fn whole(occ: Count) -> Self {
+        Self { occ, covered: occ.min > 0, ..Self::default() }
+    }
+
     #[crate::grows_stack]
     fn add(&mut self, path: &[String], c: Count) {
+        self.covered |= c.min > 0;
         if path.is_empty() {
             self.occ = self.occ.seq(c);
+            for (_, child) in &mut self.kids {
+                child.add(&[], c);
+            }
             return;
         }
         match self.kids.iter_mut().find(|(n, _)| *n == path[0]) {
             Some((_, k)) => k.add(&path[1..], c),
             None => {
-                let mut k = UseNode::default();
+                let mut k = Self::whole(self.occ);
                 k.add(&path[1..], c);
                 self.kids.push((path[0].clone(), k));
             }
         }
     }
 
-    /// Sequential composition along one path.
+    /// Extend whole moves to the same set of places *before* merging.
+    /// For `if b then take x.r else x.r.t`, each branch moves `x.r.t`
+    /// once. Joining the two spellings separately would give 0..2.
     #[crate::grows_stack]
-    fn seq_add(&mut self, other: &UseNode) {
-        self.occ = self.occ.seq(other.occ);
-        for (n, k) in &other.kids {
-            match self.kids.iter_mut().find(|(m, _)| m == n) {
-                Some((_, mine)) => mine.seq_add(k),
-                None => self.kids.push((n.clone(), k.clone())),
+    fn merge_places(&mut self, other: &Self, combine: fn(Count, Count) -> Count) {
+        for (name, _) in &other.kids {
+            if !self.kids.iter().any(|(n, _)| n == name) {
+                self.kids.push((name.clone(), Self::whole(self.occ)));
             }
         }
+        for (name, child) in &mut self.kids {
+            match other.kids.iter().find(|(n, _)| n == name) {
+                Some((_, rhs)) => child.merge_places(rhs, combine),
+                None => child.merge_places(&Self::whole(other.occ), combine),
+            }
+        }
+        self.occ = combine(self.occ, other.occ);
+        let coverage = |used| if used { Count::ONE } else { Count::ZERO };
+        self.covered = combine(coverage(self.covered), coverage(other.covered)).min > 0;
+    }
+
+    fn seq_add(&mut self, other: &Self) {
+        self.merge_places(other, Count::seq);
         if let Some(other_loans) = &other.loans {
             self.loans
                 .get_or_insert_with(Default::default)
@@ -6838,49 +6863,20 @@ impl UseNode {
         }
     }
 
-    /// Branch composition: each path takes one side; a place absent from
-    /// one side counts zero there.
-    #[crate::grows_stack]
-    fn join(&mut self, other: &UseNode) {
-        self.occ = self.occ.join(other.occ);
-        let mut names: Vec<String> = self.kids.iter().map(|(n, _)| n.clone()).collect();
-        for (n, _) in &other.kids {
-            if !names.contains(n) {
-                names.push(n.clone());
-            }
-        }
-        for n in names {
-            let mine = match self.kids.iter_mut().find(|(m, _)| *m == n) {
-                Some((_, k)) => k,
-                None => {
-                    self.kids.push((n.clone(), UseNode::default()));
-                    &mut self.kids.last_mut().expect("just pushed").1
-                }
-            };
-            match other.kids.iter().find(|(m, _)| *m == n) {
-                Some((_, k)) => mine.join(k),
-                None => mine.join(&UseNode::default()),
-            }
-        }
+    fn join(&mut self, other: &Self) {
+        self.merge_places(other, Count::join);
     }
 
-    /// The consumptions of the root this subtree implies: the root's own
-    /// occurrences, plus one split per path fusing the disjoint places
-    /// below it.
+    /// Whole moves already contribute to every child. Disjoint children
+    /// share one split, so take the maximum rather than adding them again.
     #[crate::grows_stack]
     fn consumptions(&self) -> Count {
-        let mut fused: Option<Count> = None;
-        for (_, k) in &self.kids {
-            let kc = k.consumptions();
-            fused = Some(match fused {
-                None => kc,
-                Some(f) => f.fuse(kc),
-            });
+        let mut count = self.occ;
+        for (_, child) in &self.kids {
+            count = count.fuse(child.consumptions());
         }
-        match fused {
-            None => self.occ,
-            Some(f) => self.occ.seq(f),
-        }
+        count.min = count.min.max(u32::from(self.covered));
+        count
     }
 }
 
@@ -14496,7 +14492,7 @@ impl Checker {
         path_label: &str,
         span: ast::Span,
     ) -> Result<()> {
-        if !(node.occ == Count::ZERO && !node.kids.is_empty()) {
+        if node.kids.is_empty() {
             return Ok(());
         }
         let mut cur = self.uni.zonk(ty);
@@ -14531,7 +14527,7 @@ impl Checker {
                 continue;
             };
             let kid_opt = node.kids.iter().find(|(k, _)| k == fname).map(|(_, v)| v);
-            let kc = kid_opt.map(|k| k.consumptions()).unwrap_or(Count::ZERO);
+            let kc = kid_opt.map(|k| k.consumptions()).unwrap_or(node.occ);
             let full = format!("{path_label}.{fname}");
             if kc.min != 1 || kc.max != 1 {
                 return Err(Error::at(
