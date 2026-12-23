@@ -13143,7 +13143,7 @@ mod int_domain_tests {
 
         // 2. Saturated `prim/machine.*` canonicalizes to `Core::Prim` (including rotates, bitscans, conversions).
         let rot_global = Core::App(
-            Box::new(Core::Global(GlobalId("prim/machine.rotate-left-u64".into()), vec![])),
+            Box::new(Core::Global(GlobalId::new("prim/machine.rotate-left-u64"), vec![])),
             vec![Core::Var(x), Core::Int(7)],
         );
         let expected_rot = prim_app(
@@ -13156,7 +13156,7 @@ mod int_domain_tests {
         ));
 
         let widen_global = Core::App(
-            Box::new(Core::Global(GlobalId("prim/machine.u32-to-u64".into()), vec![])),
+            Box::new(Core::Global(GlobalId::new("prim/machine.u32-to-u64"), vec![])),
             vec![Core::Var(x)],
         );
         let expected_widen = prim_app(
@@ -13469,7 +13469,7 @@ mod int_domain_tests {
         // joins `unfoldable_names` AND inlines at direct call sites even when also
         // referenced in a live dictionary value.
         let mut user_prim = FnDef {
-            id: GlobalId("Tls.aes-round".into()),
+            id: GlobalId::new("Tls.aes-round"),
             params: vec!["blk".into(), "key".into()].into(),
             body: Core::Unit,
             prim: None,
@@ -13484,10 +13484,10 @@ mod int_domain_tests {
         };
         user_prim.meta.prim_body = true;
         let inst_method = FnDef {
-            id: GlobalId("Tls.Cipher_Aes.encrypt-block".into()),
+            id: GlobalId::new("Tls.Cipher_Aes.encrypt-block"),
             params: vec!["self".into(), "blk".into(), "key".into()].into(),
             body: Core::App(
-                Box::new(Core::Global(GlobalId("Tls.aes-round".into()), vec![])),
+                Box::new(Core::Global(GlobalId::new("Tls.aes-round"), vec![])),
                 vec![Core::Var(LocalId(1)), Core::Var(LocalId(2))],
             ),
             prim: None,
@@ -13501,15 +13501,15 @@ mod int_domain_tests {
             },
         };
         let caller = FnDef {
-            id: GlobalId("Main.main".into()),
+            id: GlobalId::new("Main.main"),
             params: vec!["b".into(), "k".into()].into(),
             body: Core::Let(
                 LocalId(2),
                 Class::Obj,
                 // Keep a value reference to the method too (simulating a live dictionary)
-                Box::new(Core::Global(GlobalId("Tls.Cipher_Aes.encrypt-block".into()), vec![])),
+                Box::new(Core::Global(GlobalId::new("Tls.Cipher_Aes.encrypt-block"), vec![])),
                 Box::new(Core::App(
-                    Box::new(Core::Global(GlobalId("Tls.Cipher_Aes.encrypt-block".into()), vec![])),
+                    Box::new(Core::Global(GlobalId::new("Tls.Cipher_Aes.encrypt-block"), vec![])),
                     vec![Core::Unit, Core::Var(LocalId(0)), Core::Var(LocalId(1))],
                 )),
             ),
@@ -13524,7 +13524,7 @@ mod int_domain_tests {
             },
         };
         let mut prog = Program::from_functions(vec![user_prim, inst_method, caller]);
-        prog.main = Some(GlobalId("Main.main".into()));
+        prog.main = Some(GlobalId::new("Main.main"));
         let class = unfoldable_names(&prog);
         assert!(
             class.contains("Tls.Cipher_Aes.encrypt-block"),
@@ -13532,7 +13532,7 @@ mod int_domain_tests {
         );
         let mut rep = SimplifyReport::default();
         simplify(&mut prog, &SimplifyOptions::default(), &mut rep);
-        let main_fn = prog.fns.iter().find(|f| f.id.0 == "Main.main").unwrap();
+        let main_fn = prog.fns.iter().find(|f| f.id.as_str() == "Main.main").unwrap();
         let mut mentioned = Vec::new();
         units_mentioned(&main_fn.body, &mut mentioned);
         assert!(
@@ -13715,7 +13715,7 @@ mod join_copy_tests {
         let restored_fns = crate::ifaceopt::foreign_defs(&decoded);
         let restored_fn = restored_fns
             .iter()
-            .find(|f| f.id.0 == "Main.classify-modes")
+            .find(|f| f.id.as_str() == "Main.classify-modes")
             .expect("foreign_defs reconstructs classify-modes FnDef");
         assert_eq!(restored_fn.hints.inline, Some(crate::core::InlineHint::Always));
 
@@ -13728,12 +13728,12 @@ mod join_copy_tests {
         let compute = optimized
             .fns
             .iter()
-            .find(|f| f.id.0 == "Main.compute")
+            .find(|f| f.id.as_str() == "Main.compute")
             .unwrap_or_else(|| {
                 optimized
                     .fns
                     .iter()
-                    .find(|f| f.id.0 == "Main.main")
+                    .find(|f| f.id.as_str() == "Main.main")
                     .expect("Main.compute or Main.main exists")
             });
         let mut calls = Vec::new();
