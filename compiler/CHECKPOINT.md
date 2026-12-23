@@ -154,15 +154,15 @@ inferred from the diagnostic text rather than observed. Do not retry it.
 
 **2. `lib_uri_ipaddr`'s actual mechanism, observed.** `lib_uri_ipaddr`'s 20 failures are
 one cause. Every failing case builds a byte buffer in a call and indexes it in the same
-expression, and the obligation arrives as `i < bytes-len #dependent-argument` while the
-caller's guard states `i < bytes-len (mk n)`. Four probes settle it:
+expression, and the obligation arrives as `i < bytes/len #dependent-argument` while the
+caller's guard states `i < bytes/len (mk n)`. Four probes settle it:
 
-- `f b i = if i < bytes-len b then bytes-get b i == 0 else False` passes (same local
+- `f b i = if i < bytes/len b then bytes/get b i == 0 else False` passes (same local
   on both sides).
-- `if i < bytes-len (mk n) then (if i < bytes-len (mk n) then ... )` passes: the guard
+- `if i < bytes/len (mk n) then (if i < bytes/len (mk n) then ... )` passes: the guard
   fact does form and is usable, so the branch-fact machinery is sound.
-- `if i < bytes-len (mk n) then get-at (mk n) i` fails, with a *user-declared*
-  `using (i < bytes-len b)` precondition, so this is not about `bytes-get`.
+- `if i < bytes/len (mk n) then get-at (mk n) i` fails, with a *user-declared*
+  `using (i < bytes/len b)` precondition, so this is not about `bytes/get`.
 - Adding an explicit `let c = mk n` changes nothing.
 
 The cause is that `scope-index-valid` (`Bootstrap.Core.cinch`) requires
@@ -239,7 +239,7 @@ What the same probes still establish, unchanged:
 - A nested identical guard over a call-built buffer (`if i < bytes-len (mk n) then (if i <
   bytes-len (mk n) then True else False) else False`) checks clean, so the fact both forms and is
   usable when the use is a nested guard rather than a call with a precondition.
-- A guard over an intrinsic call (`bytes-new n`) nested inside itself also checks clean.
+- A guard over an intrinsic call (`bytes/new n`) nested inside itself also checks clean.
 - The failing shape differs in exactly one way: the use is a *call whose callee carries a
   precondition*, so the obligation is discharged by `discharge-checked-call` rather than by
   `scoped-core-branch`.

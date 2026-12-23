@@ -9,26 +9,26 @@ fn run(body: &str) {
     for (name, source) in [
         (
             "Text.Adler32",
-            include_str!("../prelude/Text/Adler32.cinch"),
+            include_str!("../../packages/stdlib/text/adler32.cinch"),
         ),
         (
             "Effect.Adler32",
-            include_str!("../prelude/Effect/Adler32.cinch"),
+            include_str!("../../packages/stdlib/effect/adler32.cinch"),
         ),
-        ("Text.Binary", include_str!("../prelude/Text/Binary.cinch")),
-        ("Text.Hex", include_str!("../prelude/Text/Hex.cinch")),
+        ("Text.Binary", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
             "Effect.Stream",
-            include_str!("../prelude/Effect/Stream.cinch"),
+            include_str!("../../packages/stdlib/effect/stream.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), source).unwrap();
     }
-    std::fs::write(directory.path().join("Main.cinch"), format!("{HELPERS}\n  -- | Observe the complete runtime fixture result.\n  main :: Unit ->{{IO r}} Int\n  main unit = with (io = newIO ()) in if ({body}) then 0 else 1\n")).unwrap();
+    std::fs::write(directory.path().join("Main.cinch"), common::cinch_corpus::fill(&common::cinch_corpus::source("lib_adler32", "run"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_n_body", &(body).to_string())])).unwrap();
     let exe = directory.path().join("consumer");
     let profile = cinch::core::TargetProfile {
         reclaim: true,
@@ -148,7 +148,7 @@ fn adler32_checkpoint_errors_match_independent_identity_and_size_checks() {
 /// Earlier states, copied append prefixes and loaded states remain isolated from mutation.
 #[test]
 fn adler32_state_buffers_and_retained_branches_are_independent() {
-    run("aliases && adler32-state-error-message InvalidAdler32StateIdentifier == \"Adler-32 state identifier is invalid\" && adler32-state-error-message (InvalidAdler32StateSize 8 7) == \"Adler-32 state requires 8 bytes; received 7\"");
+    run("aliases && text-adler32/state-error-message InvalidAdler32StateIdentifier == \"Adler-32 state identifier is invalid\" && text-adler32/state-error-message (InvalidAdler32StateSize 8 7) == \"Adler-32 state requires 8 bytes; received 7\"");
 }
 
 /// Explicit writes, generic adapters and copy failures preserve counts and advanced handles.
@@ -160,7 +160,7 @@ fn adler32_streams_preserve_hashes_and_source_continuations() {
 /// One-byte source chunks run within ordinary live-space limits and do not grow the call stack.
 #[test]
 fn adler32_single_byte_stream_copy_is_bounded_and_releases_buffers() {
-    run("case adler32-copy 1 (reader-from-bytes (bytes-new 65536)) adler32-state of (Ok count, (source, state)) -> count == 65536 && eq-u32 (adler32-state-word state) (adler32-sum (bytes-new 65536)); other -> False");
+    run("case effect-adler32/copy 1 (stream/reader-from-bytes (bytes/new 65536)) text-adler32/state of (Ok count, (source, state)) -> count == 65536 && eq-u32 (text-adler32/state-word state) (text-adler32/sum (bytes/new 65536)); other -> False");
 }
 
 /// New public and private declarations have canonical module-owned documentation.
@@ -169,19 +169,19 @@ fn adler32_declarations_have_canonical_documentation() {
     for (name, source) in [
         (
             "Text.Adler32",
-            include_str!("../prelude/Text/Adler32.cinch"),
+            include_str!("../../packages/stdlib/text/adler32.cinch"),
         ),
         (
             "Effect.Adler32",
-            include_str!("../prelude/Effect/Adler32.cinch"),
+            include_str!("../../packages/stdlib/effect/adler32.cinch"),
         ),
     ] {
-        let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+        let parsed = common::stage3_cli::doc_extract(source, Some(name), name).unwrap();
         assert!(parsed.doc.is_some());
         assert!(parsed.diagnostics.is_empty());
         assert!(parsed.orphans.is_empty());
         let mut declarations = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
         for declaration in declarations {
             let doc = declaration
                 .doc
@@ -195,123 +195,6 @@ fn adler32_declarations_have_canonical_documentation() {
 }
 
 /// Checked consumers build input bytes from compact independent corpus descriptions.
-const HELPERS: &str = r#"-- | Independent Adler-32 checkpoint and stream fixture consumers.
-module Main where
-  import Text.Adler32
-  import Text.Binary
-  import Text.Hex
-  import Effect.Adler32
-  import Effect.Stream
-  -- | Build deterministic input independently of checksum calculations.
-  data-bytes :: Nat -> Bool -> Bytes
-  data-bytes n fill =
-    if n <= 65536 then
-      let size = u32-to-nat (runtime-size (wrapping-i64-to-u32 (nat-to-i64 n))) in
-      let b = bytes-new size in let done = fill-bytes b fill 0 in b
-    else bytes-new 0
-  -- | Keep constant corpus setup in the executable instead of the checker's byte-buffer evaluator.
-  -- Fixture lengths fit U32; the LLVM identity preserves their exact runtime values.
-  prim runtime-size :: U32 -> U32 where
-    llvm {
-      %value = or i32 %0, 0
-      ret i32 %value
-    }
-  -- | Fill either all-ones bytes or a full-byte permutation with an exact bounded loop.
-  fill-bytes :: Bytes -> Bool -> Nat -> Unit
-  fill-bytes b fill i = if i < bytes-len b then
-    let written = bytes-set b i (if fill then 255 else nat-rem (i * 37 + 11) 256) in fill-bytes b fill (i + 1)
-    else ()
-  -- | Parse independently recorded network-order bytes.
-  input :: String -> Bytes
-  input text = case hex-decode text of Ok b -> b; Err error -> bytes-new 0
-  -- | Compare every byte, including the full scalar state payload.
-  same :: Bytes -> Bytes -> Bool
-  same a b = eq-i64 (bytes-compare a b) 0
-  -- | Conjoin bounded runtime fixture batches.
-  all :: List Bool -> Bool
-  all values = case values of Nil -> True; Cons first rest -> first && all rest
-  -- | Copy an exactly checked source interval for independent update calls.
-  part :: Bytes -> Nat -> Nat -> Bytes
-  part b start n = if start + n <= bytes-len b then
-    let out = bytes-new n in let copied = bytes-copy-range out b 0 start n in out
-    else bytes-new 0
-  -- | Resume every requested split and preserve the saved prefix state.
-  splits :: Bytes -> U32 -> List Nat -> Bool
-  splits raw expected points = case points of
-    Nil -> True
-    Cons point rest -> if point <= bytes-len raw then
-      let prefix = adler32-state-update adler32-state (part raw 0 point) in
-      let saved = adler32-state-save prefix in
-      case adler32-state-load saved of
-        Err error -> False
-        Ok restored -> eq-u32 (adler32-state-word (adler32-state-update restored (part raw point (bytes-len raw - point)))) expected
-          && same saved (adler32-state-save prefix) && splits raw expected rest
-      else False
-  -- | Compare every digest/state observation with independent network-order fixtures.
-  valid-case :: Nat -> Bool -> U32 -> String -> String -> Nat -> String -> String -> String -> List Nat -> Bool
-  valid-case n fill expected digest saved mid checkpoint appended appended-save points =
-    let raw = data-bytes n fill in let state = adler32-state-update adler32-state raw in
-    eq-u32 (adler32-sum raw) expected && eq-u32 (adler32-state-word state) expected
-      && adler32-state-size state == 4 && adler32-state-block-size state == 4
-      && eq-u32 (adler32-state-word (adler32-state-reset state)) 1
-      && same (adler32-state-sum state) (input digest) && same (adler32-state-save state) (input saved)
-      && same (adler32-state-save (adler32-state-update adler32-state (part raw 0 mid))) (input checkpoint)
-      && same (adler32-state-append (input "aabbcc") state) (input appended)
-      && same (adler32-state-append-save (input "aabbcc") state) (input appended-save)
-      && splits raw expected points
-  -- | Restore arbitrary accepted bits before a single update, including overflow-sensitive long input.
-  arbitrary-case :: Nat -> Bool -> U32 -> String -> U32 -> Bool
-  arbitrary-case n fill seed saved expected = let raw = data-bytes n fill in
-    eq-u32 (adler32-update seed raw) expected && (case adler32-state-load (input saved) of
-      Err error -> False
-      Ok state -> eq-u32 (adler32-state-word (adler32-state-update state raw)) expected)
-  -- | Compare malformed checkpoint classification and complete required/actual byte lengths.
-  load-case :: String -> Nat -> Bool
-  load-case text kind = let b = input text in case adler32-state-load b of
-    Ok state -> kind == 0 && same (adler32-state-save state) b
-    Err InvalidAdler32StateIdentifier -> kind == 1
-    Err (InvalidAdler32StateSize expected actual) -> kind == 2 && expected == 8 && actual == bytes-len b
-  -- | Mutating inputs, returned bytes and append prefixes cannot change scalar state branches.
-  aliases :: Bool
-  aliases = let raw = string-to-bytes "hello" in let state = adler32-state-update adler32-state raw in
-    let saved = adler32-state-save state in let observed = adler32-state-sum state in
-    let prefix = input "aabbcc" in let appended = adler32-state-append prefix state in
-    let changed-prefix = if 0 < bytes-len prefix then bytes-set prefix 0 0 else () in
-    let changed-input = if 0 < bytes-len raw then bytes-set raw 0 0 else () in
-    let changed-sum = if 0 < bytes-len observed then bytes-set observed 0 0 else () in
-    case adler32-state-load saved of
-      Err error -> False
-      Ok loaded -> let changed-save = if 4 < bytes-len saved then bytes-set saved 4 0 else () in
-        eq-u32 (adler32-state-word loaded) (adler32-state-word state)
-          && eq-u32 (adler32-state-word state) (adler32-sum (string-to-bytes "hello"))
-          && same appended (adler32-state-append (input "aabbcc") state)
-          && eq-u32 (adler32-state-word adler32-state) 1
-  -- | Explicit scalar writes and generic writer adaptation retain full counts without changing prior states.
-  stream-cases :: forall r. using (io :: Io r) => Unit ->{IO r} Bool
-  stream-cases unit = case adler32-write adler32-state (string-to-bytes "hello") of
-    (n, next) -> n == 5 && eq-u32 (adler32-state-word next) (adler32-sum (string-to-bytes "hello"))
-      && eq-u32 (adler32-state-word adler32-state) 1
-      && (case stream-copy 3 (reader-from-string "abcdefg") (adler32-hashing-writer next) of (Ok count, (source, sink)) -> count == 7; other -> False)
-  -- | Emit one successful prefix followed by an error with a separately readable advanced source.
-  failing :: forall r. using (io :: Io r) => ByteReader r
-  failing = stream-reader (\n -> (Ok (string-to-bytes "ab"), stream-reader (\m -> (Err (StreamShortWrite 7 3), reader-from-string "z"))))
-  -- | Failure preserves the checksum of earlier successful bytes and the source supplied with that error.
-  failed-copy :: forall r. using (io :: Io r) => Unit ->{IO r} Bool
-  failed-copy unit = case adler32-copy 2 failing adler32-state of
-    (Err (StreamShortWrite required accepted), (source, state)) -> required == 7 && accepted == 3 && eq-u32 (adler32-state-word state) (adler32-sum (string-to-bytes "ab"))
-      && (case stream-read source 1 of (Ok b, next) -> same b (string-to-bytes "z"); other -> False)
-    other -> False
-  -- | Oversized source chunks do not change the checksum, and their advanced source remains observable.
-  invalid-copy :: forall r. using (io :: Io r) => Unit ->{IO r} Bool
-  invalid-copy unit = let source = stream-reader (\n -> (Ok (string-to-bytes "bad"), reader-from-string "x")) in
-    case adler32-copy 1 source adler32-state of
-      (Err (StreamInvalidCount requested actual), (next, state)) -> requested == 1 && actual == 3 && eq-u32 (adler32-state-word state) 1
-        && (case stream-read next 1 of (Ok b, after) -> same b (string-to-bytes "x"); other -> False)
-      other -> False
-  -- | A zero chunk rejects before consuming input and preserves the supplied checksum state.
-  zero-copy :: forall r. using (io :: Io r) => Unit ->{IO r} Bool
-  zero-copy unit = case adler32-copy 0 (reader-from-string "a") adler32-state of
-    (Err StreamInvalidChunkSize, (source, state)) -> eq-u32 (adler32-state-word state) 1
-      && (case stream-read source 1 of (Ok b, next) -> same b (string-to-bytes "a"); other -> False)
-    other -> False
-"#;
+fn helpers_src() -> &'static str {
+    common::cinch_corpus::source("lib_adler32", "helpers")
+}

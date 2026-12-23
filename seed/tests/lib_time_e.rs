@@ -59,15 +59,15 @@ mod common;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DURATION: &str = include_str!("../prelude/Data/Time/Duration.cinch");
-const TIMESTAMP: &str = include_str!("../prelude/Data/Time/Timestamp.cinch");
-const WEEKDAY: &str = include_str!("../prelude/Data/Time/Weekday.cinch");
-const DATE: &str = include_str!("../prelude/Data/Time/Date.cinch");
-const TIME_OF_DAY: &str = include_str!("../prelude/Data/Time/TimeOfDay.cinch");
-const DATE_TIME: &str = include_str!("../prelude/Data/Time/DateTime.cinch");
-const SCAN: &str = include_str!("../prelude/Text/Time/Scan.cinch");
-const ISO: &str = include_str!("../prelude/Text/Time/Iso.cinch");
-const STRTIME: &str = include_str!("../prelude/Text/Time/Strtime.cinch");
+const DURATION: &str = include_str!("../../packages/stdlib/data/time/duration.cinch");
+const TIMESTAMP: &str = include_str!("../../packages/stdlib/data/time/timestamp.cinch");
+const WEEKDAY: &str = include_str!("../../packages/stdlib/data/time/weekday.cinch");
+const DATE: &str = include_str!("../../packages/stdlib/data/time/date.cinch");
+const TIME_OF_DAY: &str = include_str!("../../packages/stdlib/data/time/time-of-day.cinch");
+const DATE_TIME: &str = include_str!("../../packages/stdlib/data/time/date-time.cinch");
+const SCAN: &str = include_str!("../../packages/stdlib/text/time/scan.cinch");
+const ISO: &str = include_str!("../../packages/stdlib/text/time/iso.cinch");
+const STRTIME: &str = include_str!("../../packages/stdlib/text/time/strtime.cinch");
 
 const FIX_ISO_DATE: &str = include_str!("fixtures/time/e/iso_date.cinch");
 const FIX_ISO_TIME: &str = include_str!("fixtures/time/e/iso_time.cinch");
@@ -94,15 +94,15 @@ fn run_main(name: &str, main_src: &str) -> i32 {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp project dir");
     for (file, src) in [
-        ("Data.Time.Duration.cinch", DURATION),
-        ("Data.Time.Timestamp.cinch", TIMESTAMP),
-        ("Data.Time.Weekday.cinch", WEEKDAY),
-        ("Data.Time.Date.cinch", DATE),
-        ("Data.Time.TimeOfDay.cinch", TIME_OF_DAY),
-        ("Data.Time.DateTime.cinch", DATE_TIME),
-        ("Text.Time.Scan.cinch", SCAN),
-        ("Text.Time.Iso.cinch", ISO),
-        ("Text.Time.Strtime.cinch", STRTIME),
+        ("data/time/duration.cinch", DURATION),
+        ("data/time/timestamp.cinch", TIMESTAMP),
+        ("data/time/weekday.cinch", WEEKDAY),
+        ("data/time/date.cinch", DATE),
+        ("data/time/time-of-day.cinch", TIME_OF_DAY),
+        ("data/time/date-time.cinch", DATE_TIME),
+        ("text/time/scan.cinch", SCAN),
+        ("text/time/iso.cinch", ISO),
+        ("text/time/strtime.cinch", STRTIME),
         ("Main.cinch", main_src),
     ] {
         std::fs::write(dir.join(file), src).expect("write module");
@@ -180,28 +180,7 @@ fn a_failed_check_is_named_by_its_bit() {
     // trips exits with 4 and nothing else. `2024-02-30` is not a date.
     expect_exit(
         "bit-names-the-failed-check",
-        r#"
-module Main where
-  import Data.Result
-  import Text.Time.Iso
-
-  parses :: String -> Bool
-  parses s = case date-from-string s of
-    Err _ -> False
-    Ok _ -> True
-
-  check-leap-day :: Int
-  check-leap-day = if parses "2024-02-29" then 0 else 1
-
-  check-year-end :: Int
-  check-year-end = if parses "2024-12-31" then 0 else 2
-
-  check-deliberately-wrong :: Int
-  check-deliberately-wrong = if parses "2024-02-30" then 0 else 4
-
-  main :: Int
-  main = check-leap-day + check-year-end + check-deliberately-wrong
-"#,
+        common::cinch_corpus::source("lib_time_e", "a_failed_check_is_named_by_its_bit"),
         4,
     );
 }

@@ -18,6 +18,35 @@ pub fn content_hash(data: &[u8]) -> String {
     result.to_string()
 }
 
+/// Mirror the seed's native declaration projection. Only direct body
+/// rows disappear. Attributes remain attached to the contract they wrap.
+fn contract_row(row: &mut Json, schema12: bool) -> bool {
+    let Json::Array(fields) = row else { return true };
+    if matches!(fields.first(), Some(Json::Str(tag)) if tag == "DFun" || (schema12 && tag == "DWorld")) {
+        return false;
+    }
+    if !schema12 { return true; }
+    let mut inner = fields;
+    let bodies = loop {
+        match inner.as_mut_slice() {
+            [Json::Str(tag), _, Json::Array(child)] if tag == "DAttributed" => inner = child,
+            [Json::Str(tag), _, _, _, Json::Array(bodies)] if tag == "DPrim" => break bodies,
+            _ => return true,
+        }
+    };
+    let checked = bodies.iter().all(|body| {
+        let Json::Array(items) = body else { return false };
+        matches!(items.as_slice(), [Json::Str(kind), _, _, Json::Bool(false), _, proof, _, _]
+            if kind == "PrimBody" && !matches!(proof, Json::Null))
+    });
+    if checked {
+        for body in bodies {
+            if let Json::Array(items) = body { items[2] = Json::Null; }
+        }
+    }
+    true
+}
+
 pub fn interface_hash(doc: &Json) -> Result<String, String> {
     let mut copy = doc
         .as_object()
@@ -26,7 +55,53 @@ pub fn interface_hash(doc: &Json) -> Result<String, String> {
     copy.insert("compiler".into(), Json::Str(String::new()));
     copy.insert("source_hash".into(), Json::Str(String::new()));
     copy.insert("units".into(), Json::Array(Vec::new()));
+    // The seed's schema-12 contract projection (design/interface-checking.md section
+    // 6.1): provenance is representation, and a native table's function
+    // bodies, their schemes, its unsupported list and source hash are its
+    // implementation, covered by the body hash instead. Schema 10 blanks only
+    // `compiler`, `source_hash` and `units`.
+    let schema12 = matches!(copy.get("schema"), Some(Json::Int(12)));
+    if schema12 {
+        copy.remove("provenance");
+        if let Some(Json::Object(summary)) = copy.get_mut("call_summary") {
+            summary.retain(|key, _| key == "summary_digest");
+        }
+        if let Some(Json::Object(exports)) = copy.get_mut("exports") {
+            exports.remove("typed_templates");
+            exports.remove("prim_evidence");
+            if let Some(Json::Object(layout)) = exports.get_mut("family_layout") {
+                layout.remove("units");
+            }
+            if let Some(Json::Object(table)) = exports.get_mut("native_module") {
+                for key in ["source_hash", "bindings", "unsupported"] {
+                    table.remove(key);
+                }
+                if let Some(Json::Array(rows)) = table.get_mut("declarations") {
+                    rows.retain_mut(|row| contract_row(row, schema12));
+                }
+            }
+        }
+    }
     Ok(content_hash(canonical(&Json::Object(copy)).as_bytes()))
+}
+
+#[test]
+fn seed_contract_preserves_trust_but_not_checked_target_fragments() {
+    let source = r#"{"schema":12,"call_summary":{"summary_digest":"digest","calls":["call"]},
+        "exports":{"native_module":{"declarations":[["DWorld","make",0,null,"world body"],
+        ["DAttributed",[],["DPrim","twice","type","spec",
+        [["PrimBody","llvm","fragment",false,[],"proof",[],[]]]]]]}}}"#;
+    let hash = |s: &str| interface_hash(&json::parse_unique(s).unwrap()).unwrap();
+    let contract = hash(source);
+    for (from, to) in [("world body", "new body"), ("fragment", "other"), ("\"call\"", "\"other\"")] {
+        assert_eq!(contract, hash(&source.replace(from, to)));
+    }
+    for (from, to) in [("\"digest\"", "\"new\""), ("proof", "other"), ("spec", "different")] {
+        assert_ne!(contract, hash(&source.replace(from, to)));
+    }
+    for assumed in [source.replace("false", "true"), source.replace("\"proof\"", "null")] {
+        assert_ne!(hash(&assumed), hash(&assumed.replace("fragment", "other")));
+    }
 }
 
 pub fn read_contract(path: &Path) -> Result<Json, String> {
@@ -217,17 +292,35 @@ pub fn validate_contract(doc: &Json, runtime_abi: i64) -> Result<(), String> {
         "assertions",
         "contracts",
         "laws",
-        "must_use",
-        "upgrades",
         "units",
     ]
     .into_iter()
     .collect();
-    let optional: BTreeSet<&str> = ["prim_proofs"].into_iter().collect();
+    let optional: BTreeSet<&str> = [
+        "must_use",
+        "upgrades",
+        "prim_proofs",
+        "dispatch",
+        "meta_schemas",
+        "meta_facts",
+        "meta_rules",
+        "open_variants",
+        "call_summary",
+        "sealed",
+        "scc_hash",
+        "provenance",
+    ]
+    .into_iter()
+    .collect();
     for req in &required {
         if !map.contains_key(*req) {
             return Err("incomplete or unknown interface fields".into());
         }
+    }
+    if map.get("schema").and_then(|v| v.as_i64()) == Some(10)
+        && (!map.contains_key("must_use") || !map.contains_key("upgrades"))
+    {
+        return Err("incomplete or unknown interface fields".into());
     }
     for key in map.keys() {
         if !required.contains(key.as_str()) && !optional.contains(key.as_str()) {
@@ -245,7 +338,7 @@ pub fn validate_contract(doc: &Json, runtime_abi: i64) -> Result<(), String> {
             }
         }
     }
-    if map.get("schema").and_then(|v| v.as_i64()) != Some(10) {
+    if !matches!(map.get("schema").and_then(|v| v.as_i64()), Some(10 | 12)) {
         return Err("wrong interface schema".into());
     }
     if map.get("runtime_abi").and_then(|v| v.as_i64()) != Some(runtime_abi) {
@@ -267,11 +360,14 @@ pub fn validate_contract(doc: &Json, runtime_abi: i64) -> Result<(), String> {
         "assertions",
         "contracts",
         "laws",
-        "must_use",
         "units",
-        "upgrades",
     ] {
         require_list(map.get(key))?;
+    }
+    for key in ["must_use", "upgrades"] {
+        if let Some(val) = map.get(key) {
+            require_list(Some(val))?;
+        }
     }
     let assumptions = map["assumptions"]
         .as_object()

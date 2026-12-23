@@ -30,30 +30,23 @@ fn check(dir: &Path, entry: &str) -> Result<(), String> {
     common::check(dir, entry)
 }
 
-const LIB_MANIFEST: &str = r#"{
-  "schema": 2,
-  "name": "acme/lib",
-  "version": "0.1.0",
-  "modules": [
-    { "name": "Api", "path": "Api.cinch" },
-    { "name": "Internal", "path": "Internal.cinch", "exposed": false }
-  ],
-  "order": ["Api", "Internal"]
-}"#;
+fn lib_manifest_src() -> &'static str {
+    common::cinch_corpus::source("package_prelude", "lib_manifest")
+}
 
 fn library(dir: &Path) {
     write(dir, &[
         (
-            "vendor/acme/lib/0.1.0/.cinchpkg",
-            LIB_MANIFEST,
+            "vendor/acme/lib/0.1.0/package.toml",
+            lib_manifest_src(),
         ),
         (
             "vendor/acme/lib/0.1.0/Api.cinch",
-            "module Api where\n  export greeting\n\n  greeting :: Int\n  greeting = 7\n",
+            common::cinch_corpus::source("package_prelude", "library"),
         ),
         (
             "vendor/acme/lib/0.1.0/Internal.cinch",
-            "module Internal where\n  secret :: Int\n  secret = 8\n",
+            common::cinch_corpus::source("package_prelude", "library_2"),
         ),
     ]);
 }
@@ -66,7 +59,7 @@ fn an_exposed_module_is_importable_and_an_internal_one_is_not() {
         &dir,
         &[(
             "Main.cinch",
-            "module Main where\n  import Api\n\n  main :: Int\n  main = greeting - 7\n",
+            common::cinch_corpus::source("package_prelude", "an_exposed_module_is_importable_and_an_internal_one_is_not"),
         )],
     );
     check(&dir, "Main.cinch").expect("an exposed module imports");
@@ -75,7 +68,7 @@ fn an_exposed_module_is_importable_and_an_internal_one_is_not() {
         &dir,
         &[(
             "Main2.cinch",
-            "module Main2 where\n  import Internal\n\n  main :: Int\n  main = secret - 8\n",
+            common::cinch_corpus::source("package_prelude", "an_exposed_module_is_importable_and_an_internal_one_is_not_2"),
         )],
     );
     let err = check(&dir, "Main2.cinch").expect_err("an internal module is refused");
@@ -86,17 +79,9 @@ fn an_exposed_module_is_importable_and_an_internal_one_is_not() {
     assert!(err.contains("acme/lib"), "and the package: {err}");
 }
 
-const PRELUDE_MANIFEST: &str = r#"{
-  "schema": 2,
-  "name": "acme/app",
-  "version": "0.1.0",
-  "prelude": "Acme.Prelude",
-  "modules": [
-    { "name": "Acme.Prelude", "path": "Acme.Prelude.cinch" },
-    { "name": "Main", "path": "Main.cinch" }
-  ],
-  "order": ["Acme.Prelude", "Main"]
-}"#;
+fn prelude_manifest_src() -> &'static str {
+    common::cinch_corpus::source("package_prelude", "prelude_manifest")
+}
 
 #[test]
 fn a_packages_prelude_is_an_implicit_import() {
@@ -104,14 +89,14 @@ fn a_packages_prelude_is_an_implicit_import() {
     write(
         &dir,
         &[
-            (".cinchpkg", PRELUDE_MANIFEST),
+            ("package.toml", prelude_manifest_src()),
             (
                 "Acme.Prelude.cinch",
-                "module Acme.Prelude where\n  import Prelude\n  export module Prelude\n\n  export helper\n\n  helper :: Int -> Int\n  helper n = n + 1\n",
+                common::cinch_corpus::source("package_prelude", "a_packages_prelude_is_an_implicit_import"),
             ),
             (
                 "Main.cinch",
-                "module Main where\n\n  main :: Int\n  main = helper 41 - 42\n",
+                common::cinch_corpus::source("package_prelude", "a_packages_prelude_is_an_implicit_import_2"),
             ),
         ],
     );
@@ -121,21 +106,21 @@ fn a_packages_prelude_is_an_implicit_import() {
 #[test]
 fn an_undeclared_prelude_is_refused_at_load() {
     let dir = scratch("pkg-bad-prelude");
-    let manifest = PRELUDE_MANIFEST.replace(
-        "\"prelude\": \"Acme.Prelude\"",
-        "\"prelude\": \"Nope.Missing\"",
+    let manifest = prelude_manifest_src().replace(
+        "prelude = \"Acme.Prelude\"",
+        "prelude = \"Nope.Missing\"",
     );
     write(
         &dir,
         &[
-            (".cinchpkg", manifest.as_str()),
+            ("package.toml", manifest.as_str()),
             (
                 "Acme.Prelude.cinch",
-                "module Acme.Prelude where\n  import Prelude\n  export module Prelude\n",
+                common::cinch_corpus::source("package_prelude", "an_undeclared_prelude_is_refused_at_load"),
             ),
             (
                 "Main.cinch",
-                "module Main where\n\n  main :: Int\n  main = 0\n",
+                common::cinch_corpus::source("package_prelude", "an_undeclared_prelude_is_refused_at_load_2"),
             ),
         ],
     );
@@ -149,14 +134,14 @@ fn two_paths_to_one_declaration_are_one_name() {
     write(
         &dir,
         &[
-            ("A.cinch", "module A where\n  x :: Int\n  x = 5\n"),
+            ("A.cinch", common::cinch_corpus::source("package_prelude", "two_paths_to_one_declaration_are_one_name_3")),
             (
                 "B.cinch",
-                "module B where\n  import A\n  export module A\n",
+                common::cinch_corpus::source("package_prelude", "two_paths_to_one_declaration_are_one_name_4"),
             ),
             (
                 "Main.cinch",
-                "module Main where\n  import A\n  import B\n\n  main :: Int\n  main = x - 5\n",
+                common::cinch_corpus::source("package_prelude", "two_paths_to_one_declaration_are_one_name"),
             ),
         ],
     );
@@ -164,13 +149,13 @@ fn two_paths_to_one_declaration_are_one_name() {
 
     write(
         &dir,
-        &[("C.cinch", "module C where\n  x :: Int\n  x = 9\n")],
+        &[("C.cinch", common::cinch_corpus::source("package_prelude", "two_paths_to_one_declaration_are_one_name_5"))],
     );
     write(
         &dir,
         &[(
             "Main2.cinch",
-            "module Main2 where\n  import A\n  import C\n\n  main :: Int\n  main = x\n",
+            common::cinch_corpus::source("package_prelude", "two_paths_to_one_declaration_are_one_name_2"),
         )],
     );
     let err = check(&dir, "Main2.cinch").expect_err("two declarations under one name collide");
@@ -181,16 +166,7 @@ fn two_paths_to_one_declaration_are_one_name() {
 }
 
 fn none_manifest(module: &str, path: &str) -> String {
-    format!(
-        r#"{{
-  "schema": 2,
-  "name": "acme/bare",
-  "version": "0.1.0",
-  "prelude": "none",
-  "modules": [ {{ "name": "{module}", "path": "{path}" }} ],
-  "order": ["{module}"]
-}}"#
-    )
+    common::cinch_corpus::fill(&common::cinch_corpus::source("package_prelude", "none_manifest"), &[("module", &(module).to_string()), ("path", &(path).to_string())])
 }
 
 #[test]
@@ -199,10 +175,10 @@ fn prelude_none_leaves_the_preregistered_types_and_nothing_else() {
     write(
         &dir,
         &[
-            (".cinchpkg", none_manifest("Bare", "Bare.cinch").as_str()),
+            ("package.toml", none_manifest("Bare", "Bare.cinch").as_str()),
             (
                 "Bare.cinch",
-                "module Bare where\n\n  answer :: Int\n  answer = 42\n",
+                common::cinch_corpus::source("package_prelude", "prelude_none_leaves_the_preregistered_types_and_nothing_else"),
             ),
         ],
     );
@@ -212,10 +188,10 @@ fn prelude_none_leaves_the_preregistered_types_and_nothing_else() {
     write(
         &math,
         &[
-            (".cinchpkg", none_manifest("Math", "Math.cinch").as_str()),
+            ("package.toml", none_manifest("Math", "Math.cinch").as_str()),
             (
                 "Math.cinch",
-                "module Math where\n\n  total :: Int\n  total = 1 + 2\n",
+                common::cinch_corpus::source("package_prelude", "prelude_none_leaves_the_preregistered_types_and_nothing_else_2"),
             ),
         ],
     );

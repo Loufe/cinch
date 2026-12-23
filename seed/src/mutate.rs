@@ -308,6 +308,9 @@ pub fn classify_error_category(message: &str) -> CompileFailCategory {
     let lower = message.to_ascii_lowercase();
     if lower.contains("temporal ")
         || lower.contains("machine `")
+        || lower.contains("invariant `")
+        || lower.contains("liveness `")
+        || lower.contains("refinement `")
         || lower.contains("refinement violation (`refines")
         || lower.contains("refinement liveness violation")
         || lower.contains("vacuous temporal contract")
@@ -319,6 +322,7 @@ pub fn classify_error_category(message: &str) -> CompileFailCategory {
         return CompileFailCategory::Model;
     }
     if lower.contains("bv_decide")
+        || lower.contains("e-meta-proof-failed")
         || lower.contains("vacuous proof hypothesis")
         || lower.contains("tactic `")
         || lower.contains("disproved")
@@ -389,32 +393,31 @@ pub fn classify_error_category(message: &str) -> CompileFailCategory {
     CompileFailCategory::Type
 }
 
+#[crate::grows_stack]
 fn decl_subject_name(decl: &ast::Decl) -> Option<String> {
     match decl {
         ast::Decl::Attributed { inner, .. } => decl_subject_name(inner),
         ast::Decl::ValueSig { name, .. } => Some(name.text.clone()),
         ast::Decl::Equation { eq, .. } => Some(eq.name.text.clone()),
         ast::Decl::Machine(m) => Some(m.name.text.clone()),
-        ast::Decl::Contract(c) => Some(c.name.text.clone()),
-        ast::Decl::Refines(r) => Some(format!("refines:{}:{}", r.concrete.text, r.abstract_target.text)),
-        ast::Decl::Instance(i) => Some(i.name.text.clone()),
+        ast::Decl::Instance(i) => i.name.as_ref().map(|n| n.text.clone()),
         _ => None,
     }
 }
 
+#[crate::grows_stack]
 fn decl_allows_compile_fail(decl: &ast::Decl) -> bool {
     match decl {
         ast::Decl::Attributed { inner, .. } => decl_allows_compile_fail(inner),
         ast::Decl::ValueSig { .. }
         | ast::Decl::Equation { .. }
         | ast::Decl::Machine(_)
-        | ast::Decl::Contract(_)
-        | ast::Decl::Refines(_)
         | ast::Decl::Instance(_) => true,
         _ => false,
     }
 }
 
+#[crate::grows_stack]
 fn strip_compile_fail_attrs(decl: &ast::Decl) -> Result<(Option<CompileFailSpec>, ast::Decl)> {
     match decl {
         ast::Decl::Attributed { attrs, inner } => {
@@ -455,6 +458,23 @@ fn strip_compile_fail_attrs(decl: &ast::Decl) -> Result<(Option<CompileFailSpec>
     }
 }
 
+fn decl_has_compile_fail_attr(mut decl: &ast::Decl) -> bool {
+    while let ast::Decl::Attributed { attrs, inner } = decl {
+        if attrs.iter().any(|attr| attr.name() == "compile_fail") {
+            return true;
+        }
+        decl = inner;
+    }
+    false
+}
+
+/// Fast zero-allocation check for whether any module contains a `#[compile_fail]` attribute.
+pub fn any_compile_fail_attr(modules: &[ast::Module]) -> bool {
+    modules
+        .iter()
+        .any(|m| m.decls.iter().any(decl_has_compile_fail_attr))
+}
+
 /// Extract every `#[compile_fail]` declaration (plus sibling equations of the
 /// same function/proof name in the same module) out of `modules`.
 pub fn extract_compile_fail_cases(
@@ -468,6 +488,9 @@ pub fn extract_compile_fail_cases(
         let mut cf_by_index: HashMap<usize, (CompileFailSpec, ast::Decl, String)> = HashMap::new();
         let mut cf_value_names: HashMap<String, usize> = HashMap::new();
         for (idx, d) in m.decls.iter().enumerate() {
+            if !decl_has_compile_fail_attr(d) {
+                continue;
+            }
             let (spec_opt, stripped) = strip_compile_fail_attrs(d)?;
             if let Some(spec) = spec_opt {
                 if !decl_allows_compile_fail(&stripped) {
@@ -605,7 +628,7 @@ fn is_valid_ident_path(s: &str) -> bool {
     if s.is_empty() || s.starts_with('"') || s.ends_with('"') {
         return false;
     }
-    s.split('.').all(|seg| {
+    s.split('/').all(|seg| {
         !seg.is_empty()
             && seg
                 .chars()
@@ -613,7 +636,7 @@ fn is_valid_ident_path(s: &str) -> bool {
     })
 }
 
-/// Parse `#[check_mutations]` or `#[check_mutations(mutators = [ident1, Mod.ident2])]`.
+/// Parse `#[check_mutations]` or `#[check_mutations(mutators = [ident1, mod/ident2])]`.
 /// Strictly rejects string literals so mutators are always language-level identifiers.
 pub fn parse_check_mutations_attr(attr: &ast::Attribute) -> Result<CheckMutationsSpec> {
     let Some(raw_args) = attr.args.as_deref() else {
@@ -826,19 +849,21 @@ pub fn collect_mutation_metadata(
 }
 
 
+#[crate::grows_stack]
 fn unwrap_decl_equation(d: &ast::Decl) -> Option<&ast::Equation> {
     match d {
         ast::Decl::Attributed { inner, .. } => unwrap_decl_equation(inner),
-        ast::Decl::Equation { modifier: None, eq } => Some(eq),
+        ast::Decl::Equation { modifier: None, eq } => Some(&**eq),
         _ => None,
     }
 }
 
 
+#[crate::grows_stack]
 fn replace_decl_equation_body(d: &mut ast::Decl, new_body: ast::Term) {
     match d {
         ast::Decl::Attributed { inner, .. } => replace_decl_equation_body(inner, new_body),
-        ast::Decl::Equation { eq, .. } => eq.body = new_body,
+        ast::Decl::Equation { eq, .. } => std::sync::Arc::make_mut(eq).body = new_body,
         _ => {}
     }
 }
@@ -876,7 +901,7 @@ pub fn build_bv_equiv_check_modules(
                 if orig_eq.is_some() {
                     return None; // multi-clause
                 }
-                orig_eq = Some(eq.clone());
+                orig_eq = Some((**eq).clone());
             }
             _ => {}
         }
@@ -907,28 +932,26 @@ pub fn build_bv_equiv_check_modules(
     cm.decls.push(ast::Decl::ValueSig {
         name: ast::Name::new(&orig_name, sig_span),
         modifier: None,
-        owned_attrs: Vec::new(),
         ty: ty.clone(),
         span: sig_span,
     });
     cm.decls.push(ast::Decl::Equation {
         modifier: None,
-        eq: oeq,
+        eq: std::sync::Arc::new(oeq),
     });
     cm.decls.push(ast::Decl::ValueSig {
         name: ast::Name::new(&mut_name, sig_span),
         modifier: None,
-        owned_attrs: Vec::new(),
         ty: ty.clone(),
         span: sig_span,
     });
     cm.decls.push(ast::Decl::Equation {
         modifier: None,
-        eq: meq,
+        eq: std::sync::Arc::new(meq),
     });
 
     // Synthesize:
-    //   proof __cinch_equiv_proof :: (p0 :: T0) -> ... -> Eq (__orig p0 ...) (__mut p0 ...)
+    //   proof __cinch_equiv_proof : (p0 : T0) -> ... -> Eq (__orig p0 ...) (__mut p0 ...)
     //   proof __cinch_equiv_proof p0 ... = by bv_decide
     let arg_names: Vec<String> = (0..param_tys.len()).map(|i| format!("__eq_p{i}")).collect();
     let make_ty_call = |fname: &str| {
@@ -963,7 +986,6 @@ pub fn build_bv_equiv_check_modules(
             ast::Name::new(aname, sig_span),
             Box::new(pty.clone()),
             None,
-            None,
             Box::new(proof_ty),
             sig_span,
         );
@@ -972,13 +994,12 @@ pub fn build_bv_equiv_check_modules(
     cm.decls.push(ast::Decl::ValueSig {
         name: ast::Name::new(&proof_name, sig_span),
         modifier: Some(ast::Name::new("proof", sig_span)),
-        owned_attrs: Vec::new(),
         ty: proof_ty,
         span: sig_span,
     });
     cm.decls.push(ast::Decl::Equation {
         modifier: Some(ast::Name::new("proof", sig_span)),
-        eq: ast::Equation {
+        eq: std::sync::Arc::new(ast::Equation {
             attrs: Vec::new(),
             name: ast::Name::new(&proof_name, sig_span),
             pats: arg_names
@@ -999,7 +1020,7 @@ pub fn build_bv_equiv_check_modules(
             ),
             locals: Vec::new(),
             span: sig_span,
-        },
+        }),
     });
 
     Some(check_mods)
@@ -1023,14 +1044,14 @@ fn split_simple_bv_fn_ty(ty: &ast::Type) -> Option<(Vec<ast::Type>, ast::Type)> 
     let mut cur = ty;
     loop {
         match cur {
-            ast::Type::DepFun(_, dom, _, None, cod, _) => {
+            ast::Type::DepFun(_, dom, _, cod, _) => {
                 if !is_bv_scalar_type(dom) {
                     return None;
                 }
                 params.push((**dom).clone());
                 cur = cod;
             }
-            ast::Type::Fun { arg, eff: None, res, .. } => {
+            ast::Type::Fun { arg, res, .. } => {
                 if !is_bv_scalar_type(arg) {
                     return None;
                 }
@@ -1045,592 +1066,4 @@ fn split_simple_bv_fn_ty(ty: &ast::Type) -> Option<(Vec<ast::Type>, ast::Type)> 
             }
         }
     }
-}
-
-// ============================================================================
-// 4. `cinch mutate` CLI entrypoint
-// ============================================================================
-
-/// Execute `cinch mutate [--verify | --tests] [--fn <name>] [--mutators <a,b>] [--json] <file.cinch>`.
-pub fn cli(args: &[String]) -> i32 {
-    let mut mode_verify = false;
-    let mut mode_tests = false;
-    let mut json_out = false;
-    let mut filter_fn: Option<String> = None;
-    let mut mutators: Vec<String> = Vec::new();
-    let mut file: Option<String> = None;
-
-    let mut i = 0usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--verify" => mode_verify = true,
-            "--tests" => mode_tests = true,
-            "--json" => json_out = true,
-            "--fn" => {
-                if let Some(v) = args.get(i + 1) {
-                    filter_fn = Some(v.clone());
-                    i += 1;
-                } else {
-                    eprintln!("cinch mutate: `--fn` requires a function name");
-                    return 2;
-                }
-            }
-            "--mutators" => {
-                if let Some(v) = args.get(i + 1) {
-                    for part in v.split(',') {
-                        let p = part.trim();
-                        if !p.is_empty() {
-                            if p.starts_with('"') || p.ends_with('"') || !is_valid_ident_path(p) {
-                                eprintln!(
-                                    "cinch mutate: invalid mutator identifier `{p}` (use language-level identifiers, not strings)"
-                                );
-                                return 2;
-                            }
-                            mutators.push(p.to_string());
-                        }
-                    }
-                    i += 1;
-                } else {
-                    eprintln!("cinch mutate: `--mutators` requires a comma-separated list of identifiers");
-                    return 2;
-                }
-            }
-            "--help" | "-h" => {
-                println!(
-                    "usage: cinch mutate [--verify | --tests] [--fn <name>] [--mutators <a,b>] [--json] <file.cinch>"
-                );
-                return 0;
-            }
-            other if other.starts_with('-') => {
-                eprintln!("cinch mutate: unknown flag `{other}`");
-                return 2;
-            }
-            path => file = Some(path.to_string()),
-        }
-        i += 1;
-    }
-
-    let Some(entry_path) = file else {
-        eprintln!(
-            "usage: cinch mutate [--verify | --tests] [--fn <name>] [--mutators <a,b>] [--json] <file.cinch>"
-        );
-        return 2;
-    };
-    if !mode_verify && !mode_tests {
-        mode_verify = true;
-        mode_tests = true;
-    }
-
-    match run_mutate_cli(
-        Path::new(&entry_path),
-        mode_verify,
-        mode_tests,
-        filter_fn.as_deref(),
-        &mutators,
-        json_out,
-    ) {
-        Ok(survived) => {
-            if survived == 0 {
-                0
-            } else {
-                1
-            }
-        }
-        Err(msg) => {
-            eprintln!("cinch mutate: {msg}");
-            1
-        }
-    }
-}
-
-fn load_mutate_sources(
-    entry: &Path,
-) -> Result<(
-    crate::driver::PreludeSources,
-    Vec<ast::Module>,
-    crate::check::StagingCx,
-)> {
-    let mut prelude = crate::driver::parse_prelude(&[])?;
-    let root = entry.parent().unwrap_or_else(|| Path::new("."));
-    let pkg_root = {
-        let mut cur = Some(root);
-        let mut found = None;
-        while let Some(d) = cur {
-            if d.join(".cinchpkg").is_file() {
-                found = Some(d.to_path_buf());
-                break;
-            }
-            cur = d.parent();
-        }
-        found
-    };
-    let mut visited: HashSet<std::path::PathBuf> = HashSet::new();
-    let mut ordered_files: Vec<(std::path::PathBuf, String)> = Vec::new();
-    let mut queue: Vec<std::path::PathBuf> = vec![entry.to_path_buf()];
-    let mut module_files = HashMap::new();
-    let mut dependencies = std::collections::BTreeMap::new();
-    let mut entry_modules = Vec::new();
-
-    while let Some(path) = queue.pop() {
-        let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if !visited.insert(canon) {
-            continue;
-        }
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| Error::plain(format!("{}: {e}", path.display())))?;
-        let scanned = crate::driver::scan_file(&text, &path.display().to_string())?;
-        let index = ordered_files.len();
-        for (module, imports) in scanned.modules {
-            if index == 0 { entry_modules.push(module.clone()); }
-            if module_files.insert(module.clone(), index).is_some() {
-                return Err(Error::plain(format!("module {module} is declared by more than one source")));
-            }
-            for (import, _) in &imports {
-                let rel_slash = import.replace('.', "/") + ".cinch";
-                let rel_dot = format!("{import}.cinch");
-                let mut candidates = vec![root.join(&rel_dot), root.join(&rel_slash)];
-                if let Some(package_root) = &pkg_root { candidates.push(package_root.join(&rel_slash)); }
-                if let Some(candidate) = candidates.into_iter().find(|candidate| candidate.is_file()) {
-                    queue.push(candidate);
-                }
-            }
-            dependencies.insert(module, imports.into_iter().map(|(module, _)| crate::interface::IfaceRef {
-                module, iface_hash: String::new(),
-            }).collect::<Vec<_>>());
-        }
-        ordered_files.push((path, text));
-    }
-    for (module, imports) in &mut dependencies {
-        imports.retain(|import| import.module != *module && module_files.contains_key(&import.module));
-    }
-    let order = crate::interface::topo_order(&dependencies).map_err(|error| Error::plain(error.to_string()))?;
-
-    let mut modules = Vec::new();
-    let mut files = HashMap::new();
-    let mut fixity_map = prelude.fixities.clone();
-    let mut import_tables = prelude.exported_fixities.clone();
-    let mut parsed_files = HashSet::new();
-    let mut parsed_modules = HashMap::new();
-    for name in order {
-        let index = module_files[&name];
-        let (path, text) = &ordered_files[index];
-        let label = path.display().to_string();
-        if parsed_files.insert(index) {
-            let parsed = crate::driver::parse_source(text, &label, &prelude.base, &import_tables)?;
-            fixity_map.extend(parsed.fixities);
-            import_tables.extend(parsed.exported_fixities);
-            for module in parsed.modules {
-                files.insert(module.name.text.clone(), label.clone());
-                parsed_modules.insert(module.name.text.clone(), module);
-            }
-        }
-        modules.push(parsed_modules.remove(&name).ok_or_else(||
-            Error::plain(format!("{label}: missing scanned module {name}")))?);
-    }
-    // As in the ordinary driver, explicit source shadows the embedded family.
-    let source_names: HashSet<&str> = modules.iter().map(|module| module.name.text.as_str()).collect();
-    prelude.modules.retain(|module| !source_names.contains(module.name.text.as_str()));
-    let mut scx = crate::check::StagingCx::default();
-    scx.mode = crate::check::StageMode::Refresh;
-    scx.fixities = fixity_map;
-    scx.files = files;
-    scx.entry_modules = entry_modules;
-    Ok((prelude, modules, scx))
-}
-
-// A CLI run owns the mutation gate; recursively invoking the source attribute
-// while checking a mutant would measure mutations of mutations instead.
-fn strip_mutation_gates(decl: &ast::Decl) -> ast::Decl {
-    match decl {
-        ast::Decl::Attributed { attrs, inner } => {
-            let inner = strip_mutation_gates(inner);
-            let attrs: Vec<_> = attrs.iter()
-                .filter(|attr| attr.name() != "check_mutations")
-                .cloned().collect();
-            if attrs.is_empty() { inner }
-            else { ast::Decl::Attributed { attrs, inner: Box::new(inner) } }
-        }
-        other => other.clone(),
-    }
-}
-
-fn build_schemata_modules(
-    base_modules: &[ast::Module],
-    mutants: &[AstMutant],
-) -> Vec<ast::Module> {
-    let mut mods = base_modules.to_vec();
-    let sp = Span::new(1, 1);
-    let mut by_mod_fn: HashMap<(String, String), Vec<(usize, ast::Term)>> = HashMap::new();
-    for m in mutants {
-        if let Some(mod_ast) = m.mutated_modules.iter().find(|mm| mm.name.text == m.module) {
-            for d in &mod_ast.decls {
-                if let Some(eq) = unwrap_decl_equation(d) {
-                    if eq.name.text == m.fn_name {
-                        by_mod_fn
-                            .entry((m.module.clone(), m.fn_name.clone()))
-                            .or_default()
-                            .push((m.id, eq.body.clone()));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut mutated_mods: HashSet<String> = HashSet::new();
-    for (mname, fname) in by_mod_fn.keys() {
-        mutated_mods.insert(mname.clone());
-        let _ = fname;
-    }
-
-    for m in &mut mods {
-        if !mutated_mods.contains(&m.name.text) {
-            continue;
-        }
-        // Inject `foreign import ccall "cinch_active_mutant_id" __cinch_mutant_id :: Unit -> I64`
-        let fn_ty = ast::Type::Fun {
-            arg: Box::new(ast::Type::Unit(sp)),
-            mult: None,
-            eff: None,
-            res: Box::new(ast::Type::Con(
-                ast::ConPath {
-                    segments: vec![ast::Name::new("I64", sp)],
-                },
-                sp,
-            )),
-            span: sp,
-        };
-        m.decls.push(ast::Decl::Foreign(ast::ForeignDecl {
-            is_import: true,
-            abi: "ccall".to_string(),
-            symbol: "cinch_active_mutant_id".to_string(),
-            name: ast::Name::new("__cinch_mutant_id", sp),
-            ty: fn_ty,
-            span: sp,
-        }));
-
-        for d in &mut m.decls {
-            let fname_opt = unwrap_decl_equation(d).map(|e| e.name.text.clone());
-            let Some(fname) = fname_opt else {
-                continue;
-            };
-            let Some(variants) = by_mod_fn.get(&(m.name.text.clone(), fname)) else {
-                continue;
-            };
-            let orig_body = unwrap_decl_equation(d).unwrap().body.clone();
-            let mut dispatch = orig_body;
-            for (mid, mbody) in variants.iter().rev() {
-                let id_call = ast::Term::App(
-                    Box::new(ast::Term::Var(ast::VarPath {
-                        quals: Vec::new(),
-                        name: ast::Name::new("__cinch_mutant_id", sp),
-                    })),
-                    vec![ast::Term::Unit(sp)],
-                    sp,
-                );
-                let cond = ast::Term::App(
-                    Box::new(ast::Term::Var(ast::VarPath {
-                        quals: Vec::new(),
-                        name: ast::Name::new("==", sp),
-                    })),
-                    vec![id_call, ast::Term::Int(mid.to_string(), sp)],
-                    sp,
-                );
-                dispatch = ast::Term::If {
-                    cond: Box::new(cond),
-                    then: Box::new(mbody.clone()),
-                    els: Box::new(dispatch),
-                    cond_attrs: Vec::new(),
-                    then_attrs: Vec::new(),
-                    else_attrs: Vec::new(),
-                    span: sp,
-                };
-            }
-            replace_decl_equation_body(d, dispatch);
-        }
-    }
-    mods
-}
-
-fn run_mutate_cli(
-    entry: &Path,
-    mode_verify: bool,
-    mode_tests: bool,
-    filter_fn: Option<&str>,
-    cli_mutators: &[String],
-    json_out: bool,
-) -> std::result::Result<usize, String> {
-    let (prelude, raw_modules, scx) = load_mutate_sources(entry).map_err(|e| e.to_string())?;
-    let (mut modules, _cf_cases) =
-        extract_compile_fail_cases(&raw_modules).map_err(|e| e.to_string())?;
-    let (explicit_targets, skip_fns, mutator_fns) =
-        collect_mutation_metadata(&modules).map_err(|e| e.to_string())?;
-    for module in &mut modules {
-        module.decls = module.decls.iter().map(strip_mutation_gates).collect();
-    }
-
-
-    let profile = crate::core::TargetProfile::native();
-    let empty_hashes: HashMap<String, String> = HashMap::new();
-    // Baseline check: original program must pass before mutating.
-    let (mut prepared, _, _, _, _) = crate::check::check_program_multi_full_prepared(
-        &prelude.modules,
-        &modules,
-        &empty_hashes,
-        &scx,
-        &[],
-        &profile,
-        None,
-        &mut Vec::new(),
-    )
-    .map_err(|e| format!("baseline program failed verification: {e}"))?;
-
-    // Collect functions to mutate: either filtered by `--fn`, explicitly marked
-    // `#[check_mutations]`, or all non-skipped non-proof/non-mutator functions in entry modules.
-    let mut fn_list: Vec<(String, String, Vec<String>)> = Vec::new();
-    let mut seen_fns: HashSet<(String, String)> = HashSet::new();
-    for t in &explicit_targets {
-        if let Some(f) = filter_fn {
-            if t.fn_name != f && format!("{}.{}", t.module, t.fn_name) != f {
-                continue;
-            }
-        }
-        let mut ms = t.spec.mutators.clone();
-        ms.extend(cli_mutators.iter().cloned());
-        if seen_fns.insert((t.module.clone(), t.fn_name.clone())) {
-            fn_list.push((t.module.clone(), t.fn_name.clone(), ms));
-        }
-    }
-    if fn_list.is_empty() {
-        for m in &modules {
-            for d in &m.decls {
-                if let Some(eq) = unwrap_decl_equation(d) {
-                    let qname = format!("{}.{}", m.name.text, eq.name.text);
-                    if skip_fns.contains(&qname)
-                        || mutator_fns.contains(&qname)
-                        || eq.name.text == "main"
-                    {
-                        continue;
-                    }
-                    if let Some(f) = filter_fn {
-                        if eq.name.text != f && qname != f {
-                            continue;
-                        }
-                    }
-                    if seen_fns.insert((m.name.text.clone(), eq.name.text.clone())) {
-                        fn_list.push((
-                            m.name.text.clone(),
-                            eq.name.text.clone(),
-                            cli_mutators.to_vec(),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    let mut summary = MutationSummary {
-        reports: Vec::new(),
-    };
-    let mut next_id = 1usize;
-    let mut all_mutants: Vec<AstMutant> = Vec::new();
-
-    for (mname, fname, mnames) in &fn_list {
-        all_mutants.extend(prepared.mutation_plugins(
-            &modules, mname, fname, mnames, &mut next_id,
-        ).map_err(|error| error.to_string())?);
-    }
-
-    // Phase 1: Static formal verification (`--verify`) + `bv_decide` equivalence filter
-    let mut surviving_for_tests: Vec<usize> = Vec::new();
-    for (idx, m) in all_mutants.iter().enumerate() {
-        let mut outcome = MutantOutcome::Survived;
-        let mut detail = String::new();
-        if mode_verify {
-            match crate::check::check_program_multi_full(
-                &prelude.modules,
-                &m.mutated_modules,
-                &empty_hashes,
-                &scx,
-                &[],
-                &profile,
-            ) {
-                Err(e) => {
-                    if !mutation_failure_is_observation(&e.message) {
-                        return Err(format!("invalid mutant #{} (not counted as killed): {}", m.id, e.message));
-                    }
-                    outcome = MutantOutcome::Killed;
-                    detail = e.message;
-                }
-                Ok(_) => {
-                    if let Some(eq_mods) = build_bv_equiv_check_modules(
-                        &modules,
-                        &m.mutated_modules,
-                        &m.module,
-                        &m.fn_name,
-                    ) {
-                        if crate::check::check_program_multi_full(
-                            &prelude.modules,
-                            &eq_mods,
-                            &empty_hashes,
-                            &scx,
-                            &[],
-                            &profile,
-                        )
-                        .is_ok()
-                        {
-                            outcome = MutantOutcome::Equivalent;
-                            detail = "proved equivalent by bv_decide".to_string();
-                        }
-                    }
-                }
-            }
-        }
-        if outcome == MutantOutcome::Survived && mode_tests {
-            surviving_for_tests.push(idx);
-        }
-        summary.reports.push(MutantReport {
-            id: m.id,
-            module: m.module.clone(),
-            fn_name: m.fn_name.clone(),
-            description: m.description.clone(),
-            outcome,
-            detail,
-        });
-    }
-
-    // Phase 2: Single-binary mutant schemata execution (`--tests`)
-    if mode_tests && !surviving_for_tests.is_empty() {
-        let test_mutants: Vec<AstMutant> = surviving_for_tests
-            .iter()
-            .map(|&idx| all_mutants[idx].clone())
-            .collect();
-        let harness = crate::mutation_harness::prepare(&modules, |module, name|
-            prepared.mutation_test_scheme(module, name)).map_err(|error| error.to_string())?;
-        let mut test_scx = scx.clone();
-        test_scx.entry_modules = vec![harness.entry_module.clone()];
-        let schemata_mods = build_schemata_modules(&harness.modules, &test_mutants);
-        let (program, _, _, _) = crate::check::check_program_multi_full(
-            &prelude.modules,
-            &schemata_mods,
-            &empty_hashes,
-            &test_scx,
-            &[],
-            &profile,
-        )
-        .map_err(|e| format!("failed to build mutant schemata: {e}"))?;
-        let (mut program, _) = crate::specialize::optimize(&program, &profile)
-            .map_err(|e| format!("failed to specialize mutant schemata: {e}"))?;
-        crate::ad::lower_program(&mut program)
-            .map_err(|e| format!("failed to lower mutant schemata: {e}"))?;
-        let mut program = crate::rc::insert_closed(program, &profile)
-            .map_err(|e| format!("failed to lower mutant schemata ownership: {e}"))?;
-        crate::stack::allocate(&mut program, &profile, &crate::driver::DriverOptions::default().stack());
-        let ir = crate::codegen::emit_for(&profile, &program).map_err(|e| e.to_string())?;
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "cinch_mutate_schemata_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::create_dir_all(&tmp_dir);
-        let ll_path = tmp_dir.join("schemata.ll");
-        let bin_path = tmp_dir.join("schemata_bin");
-        std::fs::write(&ll_path, &ir).map_err(|e| e.to_string())?;
-        let rt_archive = crate::driver::ensure_runtime().map_err(|e| e.to_string())?;
-        let link_out = std::process::Command::new("clang")
-            .args([
-                "-O0",
-                ll_path.to_str().unwrap(),
-                rt_archive.to_str().unwrap(),
-                "-o",
-                bin_path.to_str().unwrap(),
-                "-lpthread",
-                "-lm",
-            ])
-            .output()
-            .map_err(|e| format!("failed to invoke clang for mutant schemata: {e}"))?;
-        if !link_out.status.success() {
-            return Err(format!(
-                "clang failed linking mutant schemata:\n{}",
-                String::from_utf8_lossy(&link_out.stderr)
-            ));
-        }
-
-        use crate::mutation_runtime::{run_mutation_tests, MutationTestCase, MutationTestRun};
-        let execute = |ids: &[usize]| -> std::result::Result<Vec<(usize, String, MutationTestRun)>, String> {
-            let mut parallel = Vec::new();
-            let mut serial = Vec::new();
-            for &mutant_id in ids {
-                for test in harness.cases.iter().filter(|case| !case.ignored) {
-                    let case = MutationTestCase {
-                        mutant_id, test_index: test.index, should_fail: test.should_fail,
-                        fail_expected: test.fail_expected.clone(),
-                        timeout: std::time::Duration::from_millis(test.timeout_ms.unwrap_or(5000)),
-                    };
-                    let group = if test.serial { &mut serial } else { &mut parallel };
-                    group.push((mutant_id, test.name.clone(), case));
-                }
-            }
-            let mut completed = Vec::new();
-            for (group, jobs) in [(parallel, 2), (serial, 1)] {
-                let metadata: Vec<_> = group.iter().map(|(id, name, _)| (*id, name.clone())).collect();
-                let cases: Vec<_> = group.into_iter().map(|(_, _, case)| case).collect();
-                completed.extend(metadata.into_iter().zip(run_mutation_tests(&bin_path, &cases, jobs)?)
-                    .map(|((id, name), outcome)| (id, name, outcome)));
-            }
-            Ok(completed)
-        };
-        for (_, name, outcome) in execute(&[0])? {
-            if !matches!(outcome, MutationTestRun::Passed) {
-                return Err(format!("mutant schemata baseline test `{name}` did not pass: {outcome:?}"));
-            }
-        }
-        let ids: Vec<_> = surviving_for_tests.iter().map(|&idx| summary.reports[idx].id).collect();
-        let report_indices: HashMap<_, _> = surviving_for_tests.iter().map(|&idx| (summary.reports[idx].id, idx)).collect();
-        for (id, name, outcome) in execute(&ids)? {
-            let report = &mut summary.reports[report_indices[&id]];
-            match outcome {
-                MutationTestRun::Passed => {}
-                MutationTestRun::Failed(detail) if report.outcome != MutantOutcome::TimedOut => {
-                    report.outcome = MutantOutcome::Killed;
-                    report.detail = format!("killed by native test `{name}`: {detail}");
-                }
-                MutationTestRun::Failed(_) => {}
-                MutationTestRun::TimedOut => {
-                    report.outcome = MutantOutcome::TimedOut;
-                    report.detail = format!("native test `{name}` exceeded its deadline");
-                }
-            }
-        }
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-    }
-
-    if json_out {
-        println!(
-            "{{\"total\":{},\"killed\":{},\"equivalent\":{},\"survived\":{},\"timed_out\":{}}}",
-            summary.reports.len(),
-            summary.killed(),
-            summary.equivalent(),
-            summary.survived(),
-            summary.timed_out()
-        );
-    } else {
-        for r in &summary.reports {
-            println!(
-                "  [{}] #{} {}.{}: {}",
-                r.outcome.as_str(),
-                r.id,
-                r.module,
-                r.fn_name,
-                r.description
-            );
-        }
-        println!(
-            "mutation summary: {} total, {} killed, {} equivalent, {} survived",
-            summary.reports.len(),
-            summary.killed(),
-            summary.equivalent(),
-            summary.survived()
-        );
-    }
-    Ok(summary.survived() + summary.timed_out())
 }

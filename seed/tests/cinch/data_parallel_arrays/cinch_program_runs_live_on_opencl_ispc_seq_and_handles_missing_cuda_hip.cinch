@@ -1,0 +1,62 @@
+import data/device as device
+import data/core
+import data/array as array
+import data/array/packed (from-f32s)
+import data/array/compute (ExactTree)
+import data/device (
+  Device, Error, Backend, Cpu, Seq, Ispc, MetalRequired, OpenClRequired, WebGpu, NoHardware, open,
+  open-cuda-required, open-hip-required, open-webgpu-required, close, upload, buffer-free)
+import data/machine
+import data/result
+import data/nat
+
+ignore: forall a. a -> Unit
+ignore _ = ()
+
+run-dot: Backend -> Result Error F32
+run-dot backend =
+  let xs = from-f32s [1, 2, 3, 4, 5, 6, 7, 8]
+      ys = from-f32s [2, 2, 2, 2, 2, 2, 2, 2]
+  in case open backend of
+    Err e -> Err e
+    Ok dev ->
+      case upload dev xs of
+        Err e ->
+          let _ = ignore (close dev)
+          in Err e
+        Ok ba ->
+          case upload dev ys of
+            Err e ->
+              let _ = ignore (buffer-free ba)
+                  _ = ignore (close dev)
+              in Err e
+            Ok bb ->
+              let res = device/dot-f32 dev ba bb 8 ExactTree
+                  _ = ignore (buffer-free ba)
+                  _ = ignore (buffer-free bb)
+                  _ = ignore (close dev)
+              in res
+
+expect72: Result Error F32 -> Bool
+expect72 r = case r of
+  Ok v -> saturating-f32-to-i64 v == 72
+  Err _ -> False
+
+expect-no-hw: Result Error Device -> Bool
+expect-no-hw r = case r of
+  Err NoHardware -> True
+  Err _ -> False
+  Ok d -> let _ = ignore (close d) in False
+
+main: Int
+main =
+  let ok-seq = expect72 (run-dot Seq)
+      ok-cpu = expect72 (run-dot Cpu)
+      ok-ispc = expect72 (run-dot Ispc)
+      ok-ocl = expect72 (run-dot OpenClRequired)
+      ok-mtl = expect72 (run-dot MetalRequired)
+      no-cuda = expect-no-hw (open-cuda-required ())
+      no-hip = expect-no-hw (open-hip-required ())
+      ok-wgpu-fb = expect72 (run-dot WebGpu)
+      no-wgpu = expect-no-hw (open-webgpu-required ())
+  in if ok-seq && ok-cpu && ok-ispc && ok-ocl && ok-mtl && no-cuda && no-hip && ok-wgpu-fb && no-wgpu then 0 else 1

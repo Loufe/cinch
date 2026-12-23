@@ -1,8 +1,10 @@
 mod stage3_support;
-mod model_fixtures;
 use stage3_support::*;
-use model_fixtures::*;
 use std::{fs, process::Command};
+
+fn fixture(name: &str) -> String {
+    fs::read_to_string(root().join("seed/tests/cinch/stage3_model_cli").join(format!("{name}.cinch"))).unwrap()
+}
 
 fn model(args: &[&str]) -> (i32,String,String) { invoke(args,true,None) }
 fn invoke(args: &[&str], interfaces: bool, cap: Option<&str>) -> (i32,String,String) {
@@ -18,8 +20,8 @@ fn json(args: &[&str], code: i32) -> Json { parse(&result(model(args),code)) }
 
 #[test] fn compiler_sources_include_model_cli() {
     let entry = fs::read_to_string(root().join("compiler/programs/Run.Pipeline.cinch")).unwrap();
-    contains(&entry,"Cinch.ModelCli"); contains(&entry,"\"model\"");
-    assert!(root().join("compiler/Cinch.ModelCli.cinch").is_file());
+    contains(&entry,"cinch/model-cli"); contains(&entry,"\"model\"");
+    assert!(root().join("compiler/cinch/model-cli.cinch").is_file());
 }
 #[test] fn help_and_usage() {
     for args in [&[][..], &["--help"], &["-h"], &["help"], &["inspect","--help"], &["trace","-h"], &["dot","--help"]] {
@@ -27,7 +29,7 @@ fn json(args: &[&str], code: i32) -> Json { parse(&result(model(args),code)) }
     }
 }
 #[test] fn inspect_passing_text_json_and_auto_base_discovery() {
-    let t = Temp::new(); let src = t.source("Main.cinch",SAMPLE_OK);
+    let t = Temp::new(); let src = t.source("Main.cinch",&fixture("ok"));
     let s = result(model(&["inspect",&src]),0);
     for n in ["machine Main.LockSys","symmetry: [Node]","POR independent pairs","bumpLeft || bumpRight","params: [N0, N1]","[PASS] safety bounds"] { contains(&s,n); }
     contains(&result(invoke(&["inspect",&src,"LockSys"],false,None),0),"machine Main.LockSys");
@@ -45,18 +47,18 @@ fn json(args: &[&str], code: i32) -> Json { parse(&result(model(args),code)) }
     result(invoke(&["inspect",&src,&format!("--interfaces={p}")],false,None),0);
 }
 #[test] fn inspect_failing_model_reports_all_verdicts() {
-    let t = Temp::new(); let src = t.source("Bad.cinch",SAMPLE_BUGGY);
+    let t = Temp::new(); let src = t.source("Bad.cinch",&fixture("buggy"));
     let s = result(model(&["inspect",&src]),1);
     for n in ["machine Main.Stuck","1 deadlock(s)","[FAIL] safety capOne","[FAIL] safety noDeadlock","deadlock states: #2"] { contains(&s,n); }
     let d = json(&["inspect",&src,"--json"],1); assert_eq!(d.arr().len(),1); let m = &d[0]; assert_eq!(m["state_count"].num(),3); assert_eq!(m["deadlocks"],array(&[Json::Num(2)])); assert_eq!(m["contracts"].arr().len(),2);
     for c in m["contracts"].arr() { assert_eq!(c["passed"],Json::Bool(false)); assert!(!c["detail"].str().is_empty()); }
 }
 #[test] fn inspect_no_machines() {
-    let t = Temp::new(); let src = t.source("Main.cinch",SAMPLE_NO_MACHINES);
+    let t = Temp::new(); let src = t.source("Main.cinch",&fixture("no_machines"));
     contains(&result(model(&["inspect",&src]),0),"no `machine` declarations found"); assert!(json(&["inspect",&src,"--json"],0).arr().is_empty());
 }
 #[test] fn inspect_capped_flag_and_environment() {
-    let t = Temp::new(); let src = t.source("Cap.cinch",SAMPLE_CAPPED); let full = t.source("Full.cinch",&SAMPLE_CAPPED.replace("max_states = 4","max_states = 16"));
+    let t = Temp::new(); let src = t.source("Cap.cinch",&fixture("capped")); let full = t.source("Full.cinch",&fixture("capped").replace("max_states = 4","max_states = 16"));
     contains(&result(model(&["inspect",&src]),0),"[CAPPED at max_states=4]");
     let r = model(&["inspect",&src,"--model-fail-on-capped"]); contains(&r.2,"max_states = 4"); result(r,1);
     for v in ["1","true","TRUE","yes","YES"] { let r = invoke(&["inspect",&src],true,Some(v)); contains(&r.2,"max_states = 4"); result(r,1); }
@@ -65,16 +67,16 @@ fn json(args: &[&str], code: i32) -> Json { parse(&result(model(args),code)) }
     result(invoke(&["inspect",&full],true,Some("1")),0);
 }
 #[test] fn inspect_refinements_and_liveness() {
-    let t = Temp::new(); let src = t.source("Refines.cinch",SAMPLE_REFINES);
+    let t = Temp::new(); let src = t.source("Refines.cinch",&fixture("refines"));
     let d = json(&["inspect",&src,"ConcM","--json"],0); assert_eq!(d.arr().len(),1); let m = &d[0];
     assert_eq!(m["fair"],array(&[text("concStep")])); assert_eq!(m["contracts"].arr().len(),1); assert_eq!(m["contracts"][0]["passed"],Json::Bool(true));
     assert_eq!(m["refinements"].arr().len(),1); let r = &m["refinements"][0]; assert_eq!(r["concrete"],text("ConcM")); assert_eq!(r["abstract"],text("AbsM")); assert_eq!(r["has_measure"],Json::Bool(true)); assert_eq!(r["passed"],Json::Bool(true));
     // A failed refinement remains inspectable and determines inspect's exit status.
-    let bad = t.source("BadRef.cinch",&SAMPLE_REFINES.replace("s.phase == 2","s.phase == 1"));
+    let bad = t.source("BadRef.cinch",&fixture("refines").replace("s.phase == 2","s.phase == 1"));
     let d = json(&["inspect",&bad,"ConcM","--json"],1); assert_eq!(d[0]["refinements"][0]["passed"],Json::Bool(false));
 }
 #[test] fn trace_state_deadlock_and_where() {
-    let t = Temp::new(); let ok = t.source("Ok.cinch",SAMPLE_OK); let bad = t.source("Bad.cinch",SAMPLE_BUGGY);
+    let t = Temp::new(); let ok = t.source("Ok.cinch",&fixture("ok")); let bad = t.source("Bad.cinch",&fixture("buggy"));
     let s = result(model(&["trace",&ok,"LockSys","--state","0"]),0); contains(&s,"Shortest trace in `LockSys` to state #0:"); contains(&s,"State 0 (init):");
     assert_eq!(s,result(model(&["trace",&ok,"Main.LockSys"]),0));
     assert_eq!(s,result(model(&["trace",&ok,"LockSys","--state","+0"]),0));
@@ -91,14 +93,14 @@ fn json(args: &[&str], code: i32) -> Json { parse(&result(model(args),code)) }
     contains(&result(model(&["trace",&bad,"Main.Stuck","--deadlock","--where",r"\s -> s.n == 1"]),0),"to matching state #1");
 }
 #[test] fn dot_stdout_and_file() {
-    let t = Temp::new(); let ok = t.source("Ok.cinch",SAMPLE_OK); let bad = t.source("Bad.cinch",SAMPLE_BUGGY);
+    let t = Temp::new(); let ok = t.source("Ok.cinch",&fixture("ok")); let bad = t.source("Bad.cinch",&fixture("buggy"));
     let s = result(model(&["dot",&ok,"LockSys"]),0); for n in ["digraph \"LockSys\" {","rankdir=LR;","s0 [label=\"#0 init:","fillcolor=\"#e8f5e9\"","acquire(N0)"," -> "] { contains(&s,n); } assert!(s.trim().ends_with('}'));
     let out = t.0.join("graph.dot"); assert_eq!(result(model(&["dot",&ok,"LockSys","-o",out.to_str().unwrap()]),0),""); assert_eq!(fs::read_to_string(out).unwrap(),s);
     contains(&result(model(&["dot",&bad,"Stuck"]),0),"fillcolor=\"#ffd6d6\"");
     result(model(&["dot",&ok,"LockSys","-o",t.0.to_str().unwrap()]),1);
 }
 #[test] fn error_handling_and_exit_codes() {
-    let t = Temp::new(); let ok = t.source("Ok.cinch",SAMPLE_OK); let bad = t.source("Syntax.cinch",SAMPLE_SYNTAX_ERROR);
+    let t = Temp::new(); let ok = t.source("Ok.cinch",&fixture("ok")); let bad = t.source("Syntax.cinch",&fixture("syntax_error"));
     for args in [vec!["bogus"],vec!["inspect"],vec!["inspect",&ok,"--unknown-flag"],vec!["inspect",&ok,"LockSys","extra"],vec!["trace",&ok],vec!["trace",&ok,"LockSys","--state","notanint"],vec!["trace",&ok,"LockSys","--state","-1"],vec!["trace",&ok,"LockSys","--state"],vec!["trace",&ok,"LockSys","--where"],vec!["trace",&ok,"LockSys","--unknown"],vec!["dot",&ok],vec!["dot",&ok,"LockSys","-o"],vec!["dot",&ok,"LockSys","--unknown"],vec!["--interfaces"]] { result(model(&args),2); }
     result(model(&["trace",&ok,"LockSys","--state","18446744073709551616"]),2);
     for sub in ["inspect","trace","dot"] { let r = model(&[sub,&ok,"NoSuchMachine"]); contains(&r.2,"no machine named `NoSuchMachine`"); result(r,1); }
@@ -107,7 +109,7 @@ fn json(args: &[&str], code: i32) -> Json { parse(&result(model(args),code)) }
 }
 #[test] fn local_imported_helpers() {
     let t = Temp::new();
-    t.source("Util.cinch","module Util where\n  export bound\n  bound :: Nat\n  bound = 2\n");
-    let src = t.source("Main.cinch",&SAMPLE_BUGGY.replace("module Main where","module Main where\n  import Util").replace("s.n < 2","s.n < bound"));
+    t.source("Util.cinch",&fixture("util"));
+    let src = t.source("Main.cinch",&fixture("imported"));
     let d = json(&["inspect",&src,"Stuck","--json"],1); assert_eq!(d[0]["state_count"].num(),3);
 }

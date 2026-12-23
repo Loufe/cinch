@@ -1,0 +1,815 @@
+-- | Zero-allocation (`#[no-alloc]` hot-path) 4 KiB-aligned DMA-backed ordered
+-- MemTable (`Store.Lsm.MemTable`) for the Cinch NVMe-native LSM storage engine.
+--
+-- Architecture:
+--   * Backed by a single contiguous 4 KiB-aligned `engine-dma-alloc` slab
+--     holding the header, sentinel forward pointers, scratch predecessor array,
+--     and an 8-byte-aligned bump-allocated node arena.
+--   * Stores `(key, value, seq-no :: U64, is-tombstone :: U8)` entries ordered
+--     strictly by `(key ASC, seq-no DESC)` in a fixed-height (`12`-level)
+--     deterministic PRNG skiplist (branching factor 1/4).
+--   * Zero heap allocations and zero atomic RC ops on `memtable-put-raw`,
+--     `memtable-delete-raw`, `memtable-get-raw` (at snapshot `read-seq`),
+--     `memtable-iter-first`/`memtable-iter-next`/`memtable-iter-seek-raw`,
+--     `memtable-approx-bytes`, and O(1) `memtable-freeze`.
+
+import data/bool
+import data/core
+import data/machine
+import engine/types
+import prim/atomic
+
+-- Constants & status codes
+export mt-max-height, mt-invalid-off, mt-min-slab-bytes
+export mt-ok, mt-err-full, mt-err-frozen, mt-err-invalid
+export mt-status-found, mt-status-not-found, mt-status-tombstone, mt-status-invalid
+
+-- Unboxed POD handle, lookup result, and ordered iterator
+export Table (..), Lookup (..), Iter (..)
+export memtable-invalid, memtable-is-valid
+export memtable-new, memtable-new-seeded, memtable-destroy, memtable-reset
+
+-- O(1) freeze, size tracking & telemetry
+export memtable-freeze, memtable-is-frozen
+export memtable-approx-bytes, memtable-arena-used, memtable-capacity
+export memtable-count, memtable-min-seq, memtable-max-seq
+
+-- #[no-alloc] hot-path mutations & snapshot point lookup
+export memtable-insert-raw, memtable-put-raw, memtable-delete-raw
+export memtable-get-raw
+
+-- #[no-alloc] ordered range scan iterator & entry accessors
+export memtable-iter-invalid, memtable-iter-valid
+export memtable-iter-first, memtable-iter-seek-raw, memtable-iter-next
+export memtable-iter-key-addr, memtable-iter-key-len
+export memtable-iter-val-addr, memtable-iter-val-len
+export memtable-iter-seq, memtable-iter-is-tombstone
+
+-- =========================================================================
+-- 0. Internal #[no-alloc] boolean, comparison & raw DMA helpers
+-- =========================================================================
+
+-- | Internal `#[no-alloc]` boolean true avoiding heap constructor allocation.
+#[inline(always)]
+#[no-alloc]
+na-true: Bool
+na-true = eq-u32 0 0
+
+-- | Internal `#[no-alloc]` boolean false avoiding heap constructor allocation.
+#[inline(always)]
+#[no-alloc]
+na-false: Bool
+na-false = eq-u32 0 1
+
+-- | Internal `#[no-alloc]` short-circuiting boolean conjunction.
+#[inline(always)]
+#[no-alloc]
+na-and: Bool -> Bool -> Bool
+na-and a b = if a then b else na-false
+
+-- | Internal `#[no-alloc]` short-circuiting boolean disjunction.
+#[inline(always)]
+#[no-alloc]
+na-or: Bool -> Bool -> Bool
+na-or a b = if a then na-true else b
+
+-- | Round a 32-bit length up to an 8-byte boundary.
+#[inline(always)]
+#[no-alloc]
+align8-u32: U32 -> U32
+align8-u32 n = bit-and-u32 (wrapping-add-u32 n 7) (bit-not-u32 7)
+
+-- | Byte-wise tail copy helper for `copy-dma`.
+#[no-alloc]
+copy-dma-tail: I64 -> I64 -> U32 -> [MVar] Unit
+copy-dma-tail dst src rem =
+  if eq-u32 rem 0 then ()
+  else do
+    b <- raw-load-u8 src
+    _ <- raw-store-u8 dst b
+    copy-dma-tail (wrapping-add-i64 dst 1) (wrapping-add-i64 src 1) (wrapping-sub-u32 rem 1)
+
+-- | Copy `len` raw DMA bytes from `src` to `dst` (`#[no-alloc]`).
+#[no-alloc]
+copy-dma: I64 -> I64 -> U32 -> [MVar] Unit
+copy-dma dst src len =
+  if ge-u32 len 8 then do
+    w <- raw-load-u64 src
+    _ <- raw-store-u64 dst w
+    copy-dma (wrapping-add-i64 dst 8) (wrapping-add-i64 src 8) (wrapping-sub-u32 len 8)
+  else copy-dma-tail dst src len
+
+-- | Lexicographically compare two raw DMA byte slices (`-1`, `0`, or `1`).
+#[no-alloc]
+cmp-bytes-loop: I64 -> U32 -> I64 -> U32 -> U32 -> U32 -> [MVar] I32
+cmp-bytes-loop a a-len b b-len i min-len =
+  if ge-u32 i min-len then
+    if lt-u32 a-len b-len then -1
+    else if gt-u32 a-len b-len then 1
+    else 0
+  else do
+    ca <- raw-load-u8 (wrapping-add-i64 a (u32-to-i64 i))
+    cb <- raw-load-u8 (wrapping-add-i64 b (u32-to-i64 i))
+    case lt-u8 ca cb of
+      True -> -1
+      False ->
+        if gt-u8 ca cb then 1
+        else cmp-bytes-loop a a-len b b-len (wrapping-add-u32 i 1) min-len
+
+-- | Three-way lexicographical comparison of raw DMA byte slices `a` and `b`.
+#[inline(always)]
+#[no-alloc]
+cmp-bytes-dma: I64 -> U32 -> I64 -> U32 -> [MVar] I32
+cmp-bytes-dma a a-len b b-len =
+  let min-len = if lt-u32 a-len b-len then a-len else b-len in
+  cmp-bytes-loop a a-len b b-len 0 min-len
+
+-- =========================================================================
+-- 1. Constants, Status Codes & Unboxed POD Types
+-- =========================================================================
+
+-- | Fixed skiplist maximum tower height (`12` levels, 1/4 branching factor).
+#[inline(always)]
+#[no-alloc]
+mt-max-height: U32
+mt-max-height = 12
+
+-- | Sentinel arena offset denoting null / end of skiplist chain (`0xFFFFFFFF`).
+#[inline(always)]
+#[no-alloc]
+mt-invalid-off: U32
+mt-invalid-off = 0xFFFFFFFF
+
+-- | Minimum 4 KiB-aligned DMA slab size for an `LsmMemTable` (`16384` bytes).
+#[inline(always)]
+#[no-alloc]
+mt-min-slab-bytes: U32
+mt-min-slab-bytes = 16384
+
+-- | Mutation status: entry inserted cleanly (`0`).
+#[inline(always)]
+#[no-alloc]
+mt-ok: U32
+mt-ok = 0
+
+-- | Mutation status: DMA arena slab does not have enough remaining space (`1`).
+#[inline(always)]
+#[no-alloc]
+mt-err-full: U32
+mt-err-full = 1
+
+-- | Mutation status: MemTable has been frozen into immutable state (`2`).
+#[inline(always)]
+#[no-alloc]
+mt-err-frozen: U32
+mt-err-frozen = 2
+
+-- | Mutation status: invalid MemTable handle or oversized key/value (`3`).
+#[inline(always)]
+#[no-alloc]
+mt-err-invalid: U32
+mt-err-invalid = 3
+
+-- | Point-lookup status: live value found at `<= read-seq` (`0`).
+#[inline(always)]
+#[no-alloc]
+mt-status-found: U32
+mt-status-found = 0
+
+-- | Point-lookup status: key not present at `<= read-seq` (`1`).
+#[inline(always)]
+#[no-alloc]
+mt-status-not-found: U32
+mt-status-not-found = 1
+
+-- | Point-lookup status: deletion tombstone found at `<= read-seq` (`2`).
+#[inline(always)]
+#[no-alloc]
+mt-status-tombstone: U32
+mt-status-tombstone = 2
+
+-- | Point-lookup status: invalid MemTable handle (`3`).
+#[inline(always)]
+#[no-alloc]
+mt-status-invalid: U32
+mt-status-invalid = 3
+
+-- | 8-byte POD handle to a 4 KiB-aligned DMA-backed ordered MemTable.
+#[repr(C, value)]
+data Table = {
+  -- | Base address of the 4 KiB-aligned DMA slab (`0` = invalid).
+  mt-slab-addr: I64,
+}
+-- | 32-byte POD result of a zero-allocation snapshot MemTable point lookup.
+#[repr(C, value)]
+data Lookup = {
+  -- | Lookup status (`mt-status-found`, `mt-status-not-found`, `mt-status-tombstone`, `mt-status-invalid`).
+  ml-status: U32,
+  -- | Byte length of the matched value (`0` for tombstones or misses).
+  ml-val-len: U32,
+  -- | Direct zero-copy DMA pointer to the value bytes inside the MemTable slab (`0` if absent).
+  ml-val-addr: I64,
+  -- | 64-bit MVCC sequence number of the matched entry (`0` if absent).
+  ml-seq-no: U64,
+  -- | Tombstone flag (`1` = tombstone, `0` = live value).
+  ml-is-tombstone: U32,
+  -- | Alignment padding word.
+  ml-pad: U32,
+}
+-- | 16-byte POD ordered range-scan cursor over an `LsmMemTable`.
+#[repr(C, value)]
+data Iter = {
+  -- | Base address of the owning MemTable DMA slab (`0` = invalid).
+  mi-slab-addr: I64,
+  -- | Byte offset of the current skiplist node inside the DMA slab (`mt-invalid-off` when exhausted).
+  mi-node-off: U32,
+  -- | Validity flag (`1` = positioned on a valid entry, `0` = exhausted / invalid).
+  mi-valid: U32,
+}
+-- =========================================================================
+-- 2. DMA Slab Header & Node Layout Helpers
+-- =========================================================================
+
+-- Slab header layout (bytes 0..256):
+--   +0   : slab-bytes     :: U64
+--   +8   : arena-cap      :: U32
+--   +12  : arena-pos      :: U32  (starts at 256)
+--   +16  : entry-count    :: U32
+--   +20  : max-level      :: U32  (1..12)
+--   +24  : frozen         :: U32  (0=mutable, 1=immutable)
+--   +28  : destroyed      :: U32  (0=live, 1=destroyed)
+--   +32  : approx-bytes   :: U64
+--   +40  : max-seq        :: U64
+--   +48  : min-seq        :: U64
+--   +56  : rng-state      :: U64
+--   +64  : head-next[12]  :: [U32; 12] (bytes 64..112)
+--   +112 : update-buf[12] :: [U32; 12] (bytes 112..160)
+--   +160 : init-seed      :: U64       (preserved for deterministic reset)
+--   +256 : node arena     :: [U8; arena-cap - 256]
+
+-- Node layout (8-byte aligned at `off`):
+--   +0  : seq-no          :: U64
+--   +8  : key-len         :: U32
+--   +12 : val-len         :: U32
+--   +16 : is-tombstone    :: U8
+--   +17 : height          :: U8
+--   +18 : pad             :: U16
+--   +20 : next[height]    :: [U32; height]
+--   +(20 + 4*height)      : key[key-len]
+--   +(20 + 4*height + kl) : val[val-len]
+
+-- | Starting offset of the bump-allocated skiplist node arena inside the slab.
+#[inline(always)]
+#[no-alloc]
+mt-arena-start: U32
+mt-arena-start = 256
+
+-- | Load pointer to head sentinel forward slot at `lvl`.
+#[inline(always)]
+#[no-alloc]
+head-next-slot: I64 -> U32 -> I64
+head-next-slot slab lvl =
+  wrapping-add-i64 (wrapping-add-i64 slab 64) (wrapping-shl-i64 (u32-to-i64 lvl) 2)
+
+-- | Load pointer to scratch predecessor slot `update-buf[lvl]`.
+#[inline(always)]
+#[no-alloc]
+update-slot: I64 -> U32 -> I64
+update-slot slab lvl =
+  wrapping-add-i64 (wrapping-add-i64 slab 112) (wrapping-shl-i64 (u32-to-i64 lvl) 2)
+
+-- | Compute raw DMA address of a node at byte offset `off`.
+#[inline(always)]
+#[no-alloc]
+node-ptr: I64 -> U32 -> I64
+node-ptr slab off = wrapping-add-i64 slab (u32-to-i64 off)
+
+-- | Load forward offset `next[lvl]` from node `node-off` (`mt-invalid-off` = sentinel head).
+#[inline(always)]
+#[no-alloc]
+get-forward: I64 -> U32 -> U32 -> [MVar] U32
+get-forward slab node-off lvl =
+  if eq-u32 node-off mt-invalid-off then
+    raw-load-u32 (head-next-slot slab lvl)
+  else
+    let np = node-ptr slab node-off in
+    raw-load-u32 (wrapping-add-i64 (wrapping-add-i64 np 20) (wrapping-shl-i64 (u32-to-i64 lvl) 2))
+
+-- | Store forward offset `next[lvl]` on node `node-off` (`mt-invalid-off` = sentinel head).
+#[inline(always)]
+#[no-alloc]
+set-forward: I64 -> U32 -> U32 -> U32 -> [MVar] Unit
+set-forward slab node-off lvl next-off =
+  if eq-u32 node-off mt-invalid-off then
+    raw-store-u32 (head-next-slot slab lvl) next-off
+  else
+    let np = node-ptr slab node-off in
+    raw-store-u32 (wrapping-add-i64 (wrapping-add-i64 np 20) (wrapping-shl-i64 (u32-to-i64 lvl) 2)) next-off
+
+-- | Return the raw DMA address of the inline key bytes stored in node `off`.
+#[inline(always)]
+#[no-alloc]
+node-key-addr: I64 -> U32 -> [MVar] I64
+node-key-addr slab off = do
+  let np = node-ptr slab off
+  rh <- raw-load-u8 (wrapping-add-i64 np 17)
+  let h = u8-to-u32 rh
+  wrapping-add-i64 np (u32-to-i64 (wrapping-add-u32 20 (wrapping-shl-u32 h 2)))
+
+-- | Return the key length of node `off`.
+#[inline(always)]
+#[no-alloc]
+node-key-len: I64 -> U32 -> [MVar] U32
+node-key-len slab off = raw-load-u32 (wrapping-add-i64 (node-ptr slab off) 8)
+
+-- | Return the value length of node `off`.
+#[inline(always)]
+#[no-alloc]
+node-val-len: I64 -> U32 -> [MVar] U32
+node-val-len slab off = raw-load-u32 (wrapping-add-i64 (node-ptr slab off) 12)
+
+-- | Return the raw DMA address of the inline value bytes stored in node `off`.
+#[inline(always)]
+#[no-alloc]
+node-val-addr: I64 -> U32 -> [MVar] I64
+node-val-addr slab off = do
+  kaddr <- node-key-addr slab off
+  klen <- node-key-len slab off
+  wrapping-add-i64 kaddr (u32-to-i64 klen)
+
+-- | Return the 64-bit MVCC sequence number of node `off`.
+#[inline(always)]
+#[no-alloc]
+node-seq: I64 -> U32 -> [MVar] U64
+node-seq slab off = raw-load-u64 (node-ptr slab off)
+
+-- | Return the tombstone flag (`0` or `1`) of node `off`.
+#[inline(always)]
+#[no-alloc]
+node-tomb: I64 -> U32 -> [MVar] U8
+node-tomb slab off = raw-load-u8 (wrapping-add-i64 (node-ptr slab off) 16)
+
+-- | Compare node `off` against `(target-key, target-seq)` in internal order
+-- `(key ASC, seq-no DESC)`.
+-- Returns `< 0` iff node comes strictly BEFORE `(target-key, target-seq)`.
+#[inline(always)]
+#[no-alloc]
+cmp-node-target: I64 -> U32 -> I64 -> U32 -> U64 -> [MVar] I32
+cmp-node-target slab off key-addr key-len target-seq = do
+  n-kaddr <- node-key-addr slab off
+  n-klen <- node-key-len slab off
+  kc <- cmp-bytes-dma n-kaddr n-klen key-addr key-len
+  case ne-i32 kc 0 of
+    True -> kc
+    False -> do
+      n-seq <- node-seq slab off
+      case gt-u64 n-seq target-seq of
+        True -> -1
+        False -> if lt-u64 n-seq target-seq then 1 else 0
+
+-- =========================================================================
+-- 3. Lifecycle, Reset, Freeze & Telemetry
+-- =========================================================================
+
+-- | Construct an invalid sentinel `LsmMemTable`.
+#[inline(always)]
+#[no-alloc]
+memtable-invalid: Unit -> Table
+memtable-invalid _ = Table 0
+
+-- | Return `True` iff `mt` points to a live DMA slab.
+#[inline(always)]
+#[no-alloc]
+memtable-is-valid: Table -> [MVar] Bool
+memtable-is-valid mt =
+  if eq-i64 mt.mt-slab-addr 0 then na-false
+  else eq-u32 (raw-load-u32 (wrapping-add-i64 mt.mt-slab-addr 28)) 0
+
+-- | Initialize all 12 head forward pointers to `mt-invalid-off`.
+#[no-alloc]
+#[diverges]
+init-head-links: I64 -> U32 -> [MVar] Unit
+init-head-links slab lvl =
+  if ge-u32 lvl mt-max-height then ()
+  else do
+    _ <- raw-store-u32 (head-next-slot slab lvl) mt-invalid-off
+    _ <- raw-store-u32 (update-slot slab lvl) mt-invalid-off
+    init-head-links slab (wrapping-add-u32 lvl 1)
+
+-- | Allocate a 4 KiB-aligned DMA-backed ordered `LsmMemTable` with byte
+-- capacity `cap-bytes` (rounded up to 4 KiB, minimum `16384` bytes) and
+-- deterministic skiplist PRNG `seed`.
+memtable-new-seeded: U32 -> U64 -> [IO, MVar] Table
+memtable-new-seeded cap-bytes seed = do
+  let want = if lt-u32 cap-bytes mt-min-slab-bytes then mt-min-slab-bytes else cap-bytes
+  let aligned-u64 = bit-and-u64 (wrapping-add-u64 (u32-to-u64 want) 4095) (bit-not-u64 4095)
+  slab-u64 <- engine-dma-alloc aligned-u64 4096
+  case eq-u64 slab-u64 0 of
+    True -> memtable-invalid ()
+    False -> do
+      let slab = wrapping-u64-to-i64 slab-u64
+      let eff-cap = if gt-u64 aligned-u64 2147483648 then 2147483648 else wrapping-u64-to-u32 aligned-u64
+      let s = if eq-u64 seed 0 then 0x534B49504C495354 else seed
+      _ <- raw-store-u64 slab aligned-u64
+      _ <- raw-store-u32 (wrapping-add-i64 slab 8) eff-cap
+      _ <- raw-store-u32 (wrapping-add-i64 slab 12) mt-arena-start
+      _ <- raw-store-u32 (wrapping-add-i64 slab 16) 0
+      _ <- raw-store-u32 (wrapping-add-i64 slab 20) 1
+      _ <- raw-store-u32 (wrapping-add-i64 slab 24) 0
+      _ <- raw-store-u32 (wrapping-add-i64 slab 28) 0
+      _ <- raw-store-u64 (wrapping-add-i64 slab 32) 0
+      _ <- raw-store-u64 (wrapping-add-i64 slab 40) 0
+      _ <- raw-store-u64 (wrapping-add-i64 slab 48) 0
+      _ <- raw-store-u64 (wrapping-add-i64 slab 56) s
+      _ <- raw-store-u64 (wrapping-add-i64 slab 160) s
+      _ <- init-head-links slab 0
+      Table slab
+
+-- | Allocate a 4 KiB-aligned DMA-backed ordered `LsmMemTable` with byte
+-- capacity `cap-bytes` and default deterministic PRNG seed.
+memtable-new: U32 -> [IO, MVar] Table
+memtable-new cap-bytes = memtable-new-seeded cap-bytes 0x534B49504C495354
+
+-- | Unmap the DMA slab backing `mt`. Idempotent and safe on invalid handles.
+memtable-destroy: Table -> [IO, MVar] Unit
+memtable-destroy mt =
+  let slab = mt.mt-slab-addr in
+  if eq-i64 slab 0 then ()
+  else if ne-u32 (raw-load-u32 (wrapping-add-i64 slab 28)) 0 then ()
+  else do
+    slab-bytes <- raw-load-u64 slab
+    _ <- raw-store-u32 (wrapping-add-i64 slab 28) 1
+    _ <- engine-dma-free (wrapping-i64-to-u64 slab) slab-bytes
+    ()
+
+-- | Reset `mt` to an empty mutable MemTable in O(1) without releasing its
+-- DMA slab (`#[no-alloc]`). Ideal for recycling flushed immutable MemTables.
+#[no-alloc]
+memtable-reset: Table -> [MVar] Unit
+memtable-reset mt =
+  let slab = mt.mt-slab-addr in
+  if not (memtable-is-valid mt) then ()
+  else do
+    seed <- raw-load-u64 (wrapping-add-i64 slab 160)
+    _ <- raw-store-u32 (wrapping-add-i64 slab 12) mt-arena-start
+    _ <- raw-store-u32 (wrapping-add-i64 slab 16) 0
+    _ <- raw-store-u32 (wrapping-add-i64 slab 20) 1
+    _ <- raw-store-u32 (wrapping-add-i64 slab 24) 0
+    _ <- raw-store-u64 (wrapping-add-i64 slab 32) 0
+    _ <- raw-store-u64 (wrapping-add-i64 slab 40) 0
+    _ <- raw-store-u64 (wrapping-add-i64 slab 48) 0
+    _ <- raw-store-u64 (wrapping-add-i64 slab 56) seed
+    init-head-links slab 0
+
+-- | O(1) freeze `mt` into an immutable MemTable ready for SSTable flush (`#[no-alloc]`).
+-- Subsequent writes to a frozen MemTable return `mt-err-frozen`.
+#[inline(always)]
+#[no-alloc]
+memtable-freeze: Table -> [MVar] Unit
+memtable-freeze mt =
+  if memtable-is-valid mt then
+    raw-store-u32 (wrapping-add-i64 mt.mt-slab-addr 24) 1
+  else ()
+
+-- | Return `True` iff `mt` has been frozen into immutable state (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-is-frozen: Table -> [MVar] Bool
+memtable-is-frozen mt =
+  if not (memtable-is-valid mt) then na-false
+  else ne-u32 (raw-load-u32 (wrapping-add-i64 mt.mt-slab-addr 24)) 0
+
+-- | Return the approximate byte size of entries stored in `mt` (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-approx-bytes: Table -> [MVar] U64
+memtable-approx-bytes mt =
+  if memtable-is-valid mt then raw-load-u64 (wrapping-add-i64 mt.mt-slab-addr 32) else 0
+
+-- | Return the current DMA arena bump cursor offset in bytes (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-arena-used: Table -> [MVar] U32
+memtable-arena-used mt =
+  if memtable-is-valid mt then raw-load-u32 (wrapping-add-i64 mt.mt-slab-addr 12) else 0
+
+-- | Return total byte capacity of `mt`'s DMA slab (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-capacity: Table -> [MVar] U32
+memtable-capacity mt =
+  if memtable-is-valid mt then raw-load-u32 (wrapping-add-i64 mt.mt-slab-addr 8) else 0
+
+-- | Return total number of versioned entries stored in `mt` (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-count: Table -> [MVar] U32
+memtable-count mt =
+  if memtable-is-valid mt then raw-load-u32 (wrapping-add-i64 mt.mt-slab-addr 16) else 0
+
+-- | Return the smallest MVCC `seq-no` inserted into `mt` (`0` if empty, `#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-min-seq: Table -> [MVar] U64
+memtable-min-seq mt =
+  if memtable-is-valid mt then raw-load-u64 (wrapping-add-i64 mt.mt-slab-addr 48) else 0
+
+-- | Return the highest MVCC `seq-no` inserted into `mt` (`0` if empty, `#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-max-seq: Table -> [MVar] U64
+memtable-max-seq mt =
+  if memtable-is-valid mt then raw-load-u64 (wrapping-add-i64 mt.mt-slab-addr 40) else 0
+
+-- =========================================================================
+-- 4. Deterministic PRNG Skiplist Search & Insert (#[no-alloc])
+-- =========================================================================
+
+-- | Advance deterministic xorshift64* PRNG stored in the MemTable header.
+#[inline(always)]
+#[no-alloc]
+mt-next-rand: I64 -> [MVar] U64
+mt-next-rand slab = do
+  x0 <- raw-load-u64 (wrapping-add-i64 slab 56)
+  let x1 = bit-xor-u64 x0 (wrapping-shr-u64 x0 12)
+  let x2 = bit-xor-u64 x1 (wrapping-shl-u64 x1 25)
+  let x3 = bit-xor-u64 x2 (wrapping-shr-u64 x2 27)
+  _ <- raw-store-u64 (wrapping-add-i64 slab 56) x3
+  wrapping-mul-u64 x3 0x2545F4914F6CDD1D
+
+-- | Draw a geometric skiplist node height in `1 .. mt-max-height` (p = 1/4).
+#[no-alloc]
+#[diverges]
+random-height-loop: I64 -> U32 -> [MVar] U32
+random-height-loop slab h =
+  if ge-u32 h mt-max-height then mt-max-height
+  else do
+    r <- mt-next-rand slab
+    case eq-u64 (bit-and-u64 r 3) 0 of
+      True -> random-height-loop slab (wrapping-add-u32 h 1)
+      False -> h
+
+-- | Walk forward along `lvl` from `cur` while `next` sorts strictly before `(key, seq)`.
+#[no-alloc]
+#[diverges]
+walk-level: I64 -> U32 -> U32 -> I64 -> U32 -> U64 -> [MVar] U32
+walk-level slab cur lvl key-addr key-len target-seq = do
+  nxt <- get-forward slab cur lvl
+  case eq-u32 nxt mt-invalid-off of
+    True -> cur
+    False -> do
+      c <- cmp-node-target slab nxt key-addr key-len target-seq
+      case lt-i32 c 0 of
+        True -> walk-level slab nxt lvl key-addr key-len target-seq
+        False -> cur
+
+-- | Descend from level `lvl` down to `0`, recording each predecessor in `update-buf`.
+#[no-alloc]
+#[diverges]
+find-predecessors: I64 -> U32 -> U32 -> I64 -> U32 -> U64 -> [MVar] Unit
+find-predecessors slab cur lvl key-addr key-len target-seq = do
+  pred <- walk-level slab cur lvl key-addr key-len target-seq
+  _ <- raw-store-u32 (update-slot slab lvl) pred
+  case eq-u32 lvl 0 of
+    True -> ()
+    False -> find-predecessors slab pred (wrapping-sub-u32 lvl 1) key-addr key-len target-seq
+
+-- | Link newly allocated `new-off` into levels `0 .. height - 1` using `update-buf`.
+#[no-alloc]
+splice-node-levels: I64 -> U32 -> U32 -> U32 -> [MVar] Unit
+splice-node-levels slab new-off lvl height =
+  if ge-u32 lvl height then ()
+  else do
+    pred <- raw-load-u32 (update-slot slab lvl)
+    old-next <- get-forward slab pred lvl
+    _ <- set-forward slab new-off lvl old-next
+    _ <- set-forward slab pred lvl new-off
+    splice-node-levels slab new-off (wrapping-add-u32 lvl 1) height
+
+-- | Fill `update-buf[lvl .. height - 1]` with `mt-invalid-off` (sentinel head)
+-- whenever a new node grows the skiplist's `max-level`.
+#[no-alloc]
+init-new-levels: I64 -> U32 -> U32 -> [MVar] Unit
+init-new-levels slab lvl height =
+  if ge-u32 lvl height then ()
+  else do
+    _ <- raw-store-u32 (update-slot slab lvl) mt-invalid-off
+    init-new-levels slab (wrapping-add-u32 lvl 1) height
+
+-- | Insert a raw `(key, value, seq-no, is-tombstone)` entry into `mt` in
+-- `(key ASC, seq-no DESC)` order with zero heap allocation (`#[no-alloc]`).
+-- Returns `mt-ok` (`0`), `mt-err-full` (`1`), `mt-err-frozen` (`2`), or `mt-err-invalid` (`3`).
+#[no-alloc]
+memtable-insert-raw: Table -> I64 -> U32 -> I64 -> U32 -> U64 -> U8 -> [MVar] U32
+memtable-insert-raw mt key-addr key-len val-addr val-len seq-no is-tombstone =
+  if not (memtable-is-valid mt) then mt-err-invalid
+  else if memtable-is-frozen mt then mt-err-frozen
+  else if na-or (gt-u32 key-len 1048576) (gt-u32 val-len 16777216) then mt-err-invalid
+  else do
+    let slab = mt.mt-slab-addr
+    height <- random-height-loop slab 1
+    let hdr-bytes = wrapping-add-u32 20 (wrapping-shl-u32 height 2)
+    let raw-node-bytes = wrapping-add-u32 hdr-bytes (wrapping-add-u32 key-len val-len)
+    let node-bytes = align8-u32 raw-node-bytes
+    raw-pos <- raw-load-u32 (wrapping-add-i64 slab 12)
+    let pos = align8-u32 raw-pos
+    cap <- raw-load-u32 (wrapping-add-i64 slab 8)
+    case gt-u32 node-bytes (saturating-sub-u32 cap pos) of
+      True -> mt-err-full
+      False -> do
+        cur-max-lvl <- raw-load-u32 (wrapping-add-i64 slab 20)
+        let top-lvl = if gt-u32 cur-max-lvl 0 then wrapping-sub-u32 cur-max-lvl 1 else 0
+        _ <- find-predecessors slab mt-invalid-off top-lvl key-addr key-len seq-no
+        _ <- case gt-u32 height cur-max-lvl of
+          True -> do
+            _ <- init-new-levels slab cur-max-lvl height
+            raw-store-u32 (wrapping-add-i64 slab 20) height
+          False -> ()
+        -- Write node header + inline key + inline value into DMA bump arena
+        let np = node-ptr slab pos
+        _ <- raw-store-u64 np seq-no
+        _ <- raw-store-u32 (wrapping-add-i64 np 8) key-len
+        _ <- raw-store-u32 (wrapping-add-i64 np 12) val-len
+        let meta-u32 = bit-or-u32 (u8-to-u32 is-tombstone) (wrapping-shl-u32 (bit-and-u32 height 255) 8)
+        _ <- raw-store-u32 (wrapping-add-i64 np 16) meta-u32
+        let kdst = wrapping-add-i64 np (u32-to-i64 hdr-bytes)
+        _ <- case gt-u32 key-len 0 of
+          True -> copy-dma kdst key-addr key-len
+          False -> ()
+        let vdst = wrapping-add-i64 kdst (u32-to-i64 key-len)
+        _ <- case gt-u32 val-len 0 of
+          True -> copy-dma vdst val-addr val-len
+          False -> ()
+        -- Splice into skiplist levels 0 .. height - 1
+        _ <- splice-node-levels slab pos 0 height
+        -- Update arena bump cursor, entry count, approx bytes, and seq bounds
+        cnt <- raw-load-u32 (wrapping-add-i64 slab 16)
+        approx <- raw-load-u64 (wrapping-add-i64 slab 32)
+        prev-max <- raw-load-u64 (wrapping-add-i64 slab 40)
+        prev-min <- raw-load-u64 (wrapping-add-i64 slab 48)
+        _ <- raw-store-u32 (wrapping-add-i64 slab 12) (wrapping-add-u32 pos node-bytes)
+        _ <- raw-store-u32 (wrapping-add-i64 slab 16) (wrapping-add-u32 cnt 1)
+        _ <- raw-store-u64 (wrapping-add-i64 slab 32) (wrapping-add-u64 approx (u32-to-u64 node-bytes))
+        _ <- case gt-u64 seq-no prev-max of
+          True -> raw-store-u64 (wrapping-add-i64 slab 40) seq-no
+          False -> ()
+        _ <- case na-or (eq-u32 cnt 0) (lt-u64 seq-no prev-min) of
+          True -> raw-store-u64 (wrapping-add-i64 slab 48) seq-no
+          False -> ()
+        mt-ok
+
+-- | Insert a live `(key, value, seq-no)` entry into `mt` (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-put-raw: Table -> I64 -> U32 -> I64 -> U32 -> U64 -> [MVar] U32
+memtable-put-raw mt key-addr key-len val-addr val-len seq-no =
+  memtable-insert-raw mt key-addr key-len val-addr val-len seq-no 0
+
+-- | Insert a deletion tombstone `(key, seq-no)` into `mt` (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-delete-raw: Table -> I64 -> U32 -> U64 -> [MVar] U32
+memtable-delete-raw mt key-addr key-len seq-no =
+  memtable-insert-raw mt key-addr key-len 0 0 seq-no 1
+
+-- | Descend the skiplist without mutating `update-buf`, returning the first
+-- node offset `>= (key, target-seq)` in internal `(key ASC, seq DESC)` order.
+#[no-alloc]
+#[diverges]
+seek-ge-loop: I64 -> U32 -> U32 -> I64 -> U32 -> U64 -> [MVar] U32
+seek-ge-loop slab cur lvl key-addr key-len target-seq = do
+  pred <- walk-level slab cur lvl key-addr key-len target-seq
+  case eq-u32 lvl 0 of
+    True -> get-forward slab pred 0
+    False -> seek-ge-loop slab pred (wrapping-sub-u32 lvl 1) key-addr key-len target-seq
+
+-- | Point lookup for `(key-addr, key-len)` visible at snapshot `read-seq`
+-- (`seq-no <= read-seq`, highest sequence number wins) with zero heap
+-- allocations (`#[no-alloc]`).
+#[no-alloc]
+memtable-get-raw: Table -> I64 -> U32 -> U64 -> [MVar] Lookup
+memtable-get-raw mt key-addr key-len read-seq =
+  if not (memtable-is-valid mt) then Lookup mt-status-invalid 0 0 0 0 0
+  else do
+    let slab = mt.mt-slab-addr
+    cur-max-lvl <- raw-load-u32 (wrapping-add-i64 slab 20)
+    let top-lvl = if gt-u32 cur-max-lvl 0 then wrapping-sub-u32 cur-max-lvl 1 else 0
+    cand <- seek-ge-loop slab mt-invalid-off top-lvl key-addr key-len read-seq
+    case eq-u32 cand mt-invalid-off of
+      True -> Lookup mt-status-not-found 0 0 0 0 0
+      False -> do
+        cand-kaddr <- node-key-addr slab cand
+        cand-klen <- node-key-len slab cand
+        ck <- cmp-bytes-dma cand-kaddr cand-klen key-addr key-len
+        case ne-i32 ck 0 of
+          True -> Lookup mt-status-not-found 0 0 0 0 0
+          False -> do
+            rtomb <- node-tomb slab cand
+            let tomb = u8-to-u32 rtomb
+            seq <- node-seq slab cand
+            case ne-u32 tomb 0 of
+              True -> Lookup mt-status-tombstone 0 0 seq 1 0
+              False -> do
+                vlen <- node-val-len slab cand
+                vaddr <- node-val-addr slab cand
+                Lookup mt-status-found vlen vaddr seq 0 0
+
+-- =========================================================================
+-- 5. Zero-Allocation Range Scan Iterator (`LsmMemIter`)
+-- =========================================================================
+
+-- | Construct an invalid/exhausted `LsmMemIter`.
+#[inline(always)]
+#[no-alloc]
+memtable-iter-invalid: Unit -> Iter
+memtable-iter-invalid _ = Iter 0 mt-invalid-off 0
+
+-- | Return `True` iff `it` points to a valid MemTable entry (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-iter-valid: Iter -> Bool
+memtable-iter-valid it =
+  na-and (ne-u32 it.mi-valid 0) (ne-u32 it.mi-node-off mt-invalid-off)
+
+-- | Position a range-scan iterator on the smallest `(key ASC, seq DESC)` entry
+-- in `mt` (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-iter-first: Table -> [MVar] Iter
+memtable-iter-first mt =
+  if not (memtable-is-valid mt) then memtable-iter-invalid ()
+  else do
+    let slab = mt.mt-slab-addr
+    first <- get-forward slab mt-invalid-off 0
+    case eq-u32 first mt-invalid-off of
+      True -> Iter slab mt-invalid-off 0
+      False -> Iter slab first 1
+
+-- | Position a range-scan iterator at the first entry `>= (key, read-seq)`
+-- in `(key ASC, seq DESC)` order in O(log N) time (`#[no-alloc]`).
+#[no-alloc]
+memtable-iter-seek-raw: Table -> I64 -> U32 -> U64 -> [MVar] Iter
+memtable-iter-seek-raw mt key-addr key-len read-seq =
+  if not (memtable-is-valid mt) then memtable-iter-invalid ()
+  else do
+    let slab = mt.mt-slab-addr
+    cur-max-lvl <- raw-load-u32 (wrapping-add-i64 slab 20)
+    let top-lvl = if gt-u32 cur-max-lvl 0 then wrapping-sub-u32 cur-max-lvl 1 else 0
+    cand <- seek-ge-loop slab mt-invalid-off top-lvl key-addr key-len read-seq
+    case eq-u32 cand mt-invalid-off of
+      True -> Iter slab mt-invalid-off 0
+      False -> Iter slab cand 1
+
+-- | Advance `it` to the next entry in sorted `(key ASC, seq DESC)` order (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-iter-next: Iter -> [MVar] Iter
+memtable-iter-next it =
+  if not (memtable-iter-valid it) then Iter it.mi-slab-addr mt-invalid-off 0
+  else do
+    nxt <- get-forward it.mi-slab-addr it.mi-node-off 0
+    case eq-u32 nxt mt-invalid-off of
+      True -> Iter it.mi-slab-addr mt-invalid-off 0
+      False -> Iter it.mi-slab-addr nxt 1
+
+-- | Return the raw DMA pointer to the current entry's key bytes (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-iter-key-addr: Iter -> [MVar] I64
+memtable-iter-key-addr it =
+  if memtable-iter-valid it then node-key-addr it.mi-slab-addr it.mi-node-off else 0
+
+-- | Return the byte length of the current entry's key (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-iter-key-len: Iter -> [MVar] U32
+memtable-iter-key-len it =
+  if memtable-iter-valid it then node-key-len it.mi-slab-addr it.mi-node-off else 0
+
+-- | Return the raw DMA pointer to the current entry's value bytes (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-iter-val-addr: Iter -> [MVar] I64
+memtable-iter-val-addr it =
+  if memtable-iter-valid it then node-val-addr it.mi-slab-addr it.mi-node-off else 0
+
+-- | Return the byte length of the current entry's value (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-iter-val-len: Iter -> [MVar] U32
+memtable-iter-val-len it =
+  if memtable-iter-valid it then node-val-len it.mi-slab-addr it.mi-node-off else 0
+
+-- | Return the 64-bit MVCC sequence number of the current entry (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-iter-seq: Iter -> [MVar] U64
+memtable-iter-seq it =
+  if memtable-iter-valid it then node-seq it.mi-slab-addr it.mi-node-off else 0
+
+-- | Return the tombstone flag (`0` = live, `1` = tombstone) of the current entry (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+memtable-iter-is-tombstone: Iter -> [MVar] U8
+memtable-iter-is-tombstone it =
+  if memtable-iter-valid it then node-tomb it.mi-slab-addr it.mi-node-off else 0

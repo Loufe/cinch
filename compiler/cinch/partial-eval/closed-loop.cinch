@@ -1,0 +1,221 @@
+import cinch/core/ops (CoreClause, CoreDefinition, map-pattern-types, map-term-types)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CCase, CCast, CDischarge, CEGiven,
+  CENonempty, CForget, CGuard, CIf, CInt, CLet, CLocal, CPConstructor, CPVar, CPrimitive, CProved,
+  CQualifiedUse, CRefine, CRequire, CUse, CoreEvidence, CorePattern, CoreTerm, core-type
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/ownership (term-uses-id)
+import cinch/partial-eval/domain (
+  pe-has-usage-arrow, pe-is-discardable-local-type, pe-max-nat, pe-max-spec-nodes, pe-spine,
+  pe-term-max-id, pe-term-nodes, pe-types-closed
+)
+import cinch/partial-eval/env (pe-mentions-global, pe-term-simple-for-inline)
+import cinch/partial-eval/online (pe-pat-fields-list, pe-static-view)
+import cinch/type (mono, scheme-body, scheme-params, scheme-requirements)
+import cinch/type/subst (same-shape, substitute-rigid-types)
+import cinch/type/syntax (URigid, UType)
+import data/bool as bool
+import data/hash-map (HashMap, empty)
+-- Close a recursive higher-order worker before argument specialization.
+-- The regular specializer requires monomorphic definitions. A structural
+-- Nonempty witness has no callable methods, so when it is only forwarded
+-- to identical recursive calls the closed worker can omit it entirely.
+import data/hash-map as hash-map
+import data/list (length-nat, map)
+import data/list as list
+
+export same-actuals, select-arm, loop-candidate, close-loop, consume-callback, propagate-aliases,
+  remove-tail-alias
+
+loop-candidate: CoreDefinition -> Bool
+loop-candidate d = case (d.givens, d.private-types, d.clauses) of
+  (givens, [], [CoreClause _ pats body]) | length-nat givens <= 1 ->
+    (length-nat givens == 1 || pe-mentions-global d.name body)
+      && length-nat pats > 1 && length-nat (scheme-params d.scheme) > 0
+      && bool/not (pe-has-usage-arrow (scheme-body d.scheme)) && pe-term-nodes body <= pe-max-spec-nodes
+  _ -> False
+
+substitution: list/List (Nat, UType) -> list/List UType -> Option (list/List (Nat, UType))
+substitution openings actuals = case (openings, actuals) of
+  ([], []) -> Some []
+  ((_, URigid id _ _ _) : rest, ty : more) -> case substitution rest more of
+    Some pairs -> Some ((id, ty) : pairs)
+    None -> None
+  _ -> None
+
+same-actuals: list/List UType -> list/List UType -> Bool
+same-actuals xs ys = case (xs, ys) of
+  ([], []) -> True
+  (x : rest, y : more) -> same-shape x y && same-actuals rest more
+  _ -> False
+
+-- Refuse unsupported binding and evidence forms. In particular a
+-- polymorphically recursive edge cannot target the monomorphic worker.
+#[diverges]
+close-body: String -> Option String -> list/List UType -> String -> CoreTerm -> Option CoreTerm
+close-body original witness actuals target term =
+  let go = close-body original witness actuals target in
+  case term of
+    CQualifiedUse sp ty (GlobalSymbol name) "value" args [CEGiven _ _ sym]
+      | name == original && Some sym == witness && same-actuals actuals args ->
+        Some (CUse sp ty (GlobalSymbol target) "value" [])
+    CUse sp ty (GlobalSymbol name) "value" args | name == original && witness == None && same-actuals actuals args ->
+        Some (CUse sp ty (GlobalSymbol target) "value" [])
+    CApply sp ty f x -> case (go f, go x) of
+      (Some h, Some a) -> Some (CApply sp ty h a)
+      _ -> None
+    CApplyEff sp ty row f x -> case (go f, go x) of
+      (Some h, Some a) -> Some (CApplyEff sp ty row h a)
+      _ -> None
+    -- map-term-types has already substituted the binder scheme. Retain
+    -- both strict child computations in order, even for an unused result.
+    CLet sp ty id name sc rhs body | length-nat (scheme-params sc) == 0 && length-nat (scheme-requirements sc) == 0 ->
+      case (go rhs, go body) of
+        (Some r, Some b) -> Some (CLet sp ty id name sc r b)
+        _ -> None
+    CCase sp ty value arms -> case (go value, go arms) of
+      (Some v, Some a) -> Some (CCase sp ty v a)
+      _ -> None
+    CAlternative sp pat body rest -> case (go body, go rest) of
+      (Some b, Some r) -> Some (CAlternative sp pat b r)
+      _ -> None
+    CAlternativesEnd _ -> Some term
+    CLocal _ _ _ _ [] -> Some term
+    CInt _ _ _ -> Some term
+    CUse _ _ _ "constructor" _ -> Some term
+    _ -> None
+
+close-loop: CoreDefinition -> String -> UType -> list/List UType -> list/List CoreEvidence -> Nat -> Option CoreDefinition
+close-loop d target ty actuals evidence arity =
+  if bool/not (pe-types-closed actuals) || pe-has-usage-arrow ty then None
+  else
+    let witness = case (d.givens, evidence) of
+          ([], []) -> Some None
+          ([given], [CENonempty _ _]) -> Some (Some given.symbol)
+          _ -> None
+    in case (witness, d.clauses, substitution d.openings actuals) of
+      (Some forwarded, [CoreClause sp pats body], Some pairs) | length-nat pats == arity ->
+        let subst = substitute-rigid-types pairs in
+        case close-body d.name forwarded actuals target (map-term-types subst body) of
+          Some closed -> Some (CoreDefinition d.s target (mono ty) [] [] []
+            [CoreClause sp (map (map-pattern-types subst) pats) closed])
+          None -> None
+      _ -> None
+
+-- Match only flat constructor alternatives. The field lets keep computed
+-- arguments strict, in source order, even when the arm ignores a field.
+bind-fields: list/List CorePattern -> list/List CoreTerm -> CoreTerm -> Option CoreTerm
+bind-fields patterns values body = case (patterns, values) of
+  ([], []) -> Some body
+  (CPVar sp ty id name : ps, value : vs) -> case bind-fields ps vs body of
+    Some inner -> Some (CLet sp (core-type inner) id name (mono ty) value inner)
+    None -> None
+  _ -> None
+
+select-arm: String -> list/List CoreTerm -> CoreTerm -> Option CoreTerm
+select-arm name args alts = case alts of
+  CAlternative _ (CPConstructor _ _ ctor _ _ fields) body rest ->
+    if ctor /= name then select-arm name args rest
+    else case (body, pe-pat-fields-list fields) of
+      (CGuard _ _ _ _, _) -> None
+      (_, Some pats) -> bind-fields pats args body
+      _ -> None
+  _ -> None
+
+consume-leaf: CoreTerm -> CoreTerm -> Option (String, CoreTerm)
+consume-leaf alts term = case term of
+  CLet sp _ id name sc rhs body -> case consume-leaf alts body of
+    Some (tag, result) -> Some (tag, CLet sp (core-type result) id name sc rhs result)
+    None -> None
+  _ -> case pe-spine term [] of
+    (CUse _ _ (GlobalSymbol name) "constructor" _, args) -> case select-arm name args alts of
+      Some result -> Some (name, result)
+      None -> None
+    _ -> None
+
+-- A known constructor jumps straight to its arm. An operation keeps the
+-- full consumer as its continuation, even if the current handler aborts.
+-- Bound the copied continuation and restrict it to freshenable syntax.
+operation-exit: CoreTerm -> CoreTerm -> Bool
+operation-exit alts term = case pe-spine term [] of
+  (CUse _ _ _ "operation" _, _ : _) -> pe-term-nodes alts <= 48 && pe-term-simple-for-inline alts
+  (CQualifiedUse _ _ _ "operation" _ _, _ : _) -> pe-term-nodes alts <= 48 && pe-term-simple-for-inline alts
+  _ -> False
+consume-result: CoreTerm -> CoreTerm -> Option CoreTerm
+consume-result alts term = case term of
+  CLet sp _ id name sc rhs body -> case consume-result alts body of
+    Some result -> Some (CLet sp (core-type result) id name sc rhs result)
+    None -> None
+  CIf sp _ condition yes no -> case (consume-leaf alts yes, consume-leaf alts no) of
+    (Some (a, y), Some (b, n)) | a /= b -> Some (CIf sp (core-type y) condition y n)
+    (Some (_, y), None) | operation-exit alts no ->
+      Some (CIf sp (core-type y) condition y (CCase sp (core-type y) no alts))
+    (None, Some (_, n)) | operation-exit alts yes ->
+      Some (CIf sp (core-type n) condition (CCase sp (core-type n) yes alts) n)
+    _ -> None
+  _ -> None
+
+-- A small known callback immediately scrutinized by its caller can return
+-- directly into the selected arm, even if its computation performs IO.
+consume-callback: CoreDefinition -> Nat -> CoreTerm -> CoreTerm
+consume-callback callback off term = case term of
+  CCase sp ty value arms -> case pe-spine value [] of
+    (CUse _ _ (GlobalSymbol name) "value" [], args) | name == callback.name ->
+      (case pe-static-view sp off callback [] [] args of
+        Some inlined -> case consume-result arms inlined of
+          Some result -> result
+          None -> term
+        None -> term)
+    _ -> CCase sp ty value (consume-callback callback off arms)
+  CAlternative sp pat body rest ->
+    let b = consume-callback callback off body in
+    CAlternative sp pat b (consume-callback callback (pe-max-nat off (pe-term-max-id b + 1)) rest)
+  CLet sp ty id name sc rhs body ->
+    CLet sp ty id name sc rhs (consume-callback callback off body)
+  CIf sp ty c yes no ->
+    let y = consume-callback callback off yes in
+    CIf sp ty c y (consume-callback callback (pe-max-nat off (pe-term-max-id y + 1)) no)
+  _ -> term
+
+-- Match and callback parameters frequently alias one scalar local. Keep
+-- their uses on the original word so ownership lowering need not retain
+-- every temporary. Leave binding removal to the regular liveness pass.
+propagate-aliases: HashMap Nat CoreTerm -> CoreTerm -> CoreTerm
+propagate-aliases env term = case term of
+  CLocal _ _ id _ [] -> case hash-map/lookup id env of
+    Some value -> value
+    None -> term
+  CLet sp ty id name sc rhs body ->
+    let value = propagate-aliases env rhs
+        next = case value of
+          CLocal _ t _ _ [] | pe-is-discardable-local-type t && same-shape t (scheme-body sc) ->
+            hash-map/insert id value env
+          _ -> env
+    in CLet sp ty id name sc value (propagate-aliases next body)
+  CProved sp ty ev b -> CProved sp ty ev (propagate-aliases env b)
+  CRefine sp ty ev b -> CRefine sp ty ev (propagate-aliases env b)
+  CForget sp ty b -> CForget sp ty (propagate-aliases env b)
+  CCast sp ty b -> CCast sp ty (propagate-aliases env b)
+  CDischarge sp ty ev flag b -> CDischarge sp ty ev flag (propagate-aliases env b)
+  CPrimitive sp ty op args -> CPrimitive sp ty op (propagate-aliases env args)
+  CArgument sp a rest -> CArgument sp (propagate-aliases env a) (propagate-aliases env rest)
+  CRequire sp ty body -> CRequire sp ty (propagate-aliases env body)
+  CGuard sp ty g b -> CGuard sp ty (propagate-aliases env g) (propagate-aliases env b)
+  CCase sp ty v arms -> CCase sp ty (propagate-aliases env v) (propagate-aliases env arms)
+  CAlternative sp pat body rest -> CAlternative sp pat (propagate-aliases env body) (propagate-aliases env rest)
+  CApply sp ty f x -> CApply sp ty (propagate-aliases env f) (propagate-aliases env x)
+  CApplyEff sp ty row f x -> CApplyEff sp ty row (propagate-aliases env f) (propagate-aliases env x)
+  CIf sp ty c y n -> CIf sp ty (propagate-aliases env c) (propagate-aliases env y) (propagate-aliases env n)
+  _ -> term
+
+-- Late case cancellation can expose a final local-to-local binding after
+-- partial evaluation. Only erase it when every use can be rewritten.
+remove-tail-alias: CoreTerm -> CoreTerm
+remove-tail-alias term = case term of
+  CLet _ _ id _ sc value body -> case (value, scheme-params sc, scheme-requirements sc) of
+    (CLocal _ ty _ _ [], [], []) | pe-is-discardable-local-type ty && same-shape ty (scheme-body sc) ->
+      let copy = propagate-aliases (hash-map/insert id value empty) body
+      in if term-uses-id id copy then term else copy
+    _ -> term
+  _ -> term

@@ -22,33 +22,27 @@ use std::path::PathBuf;
 #[test]
 fn signature_preconditions_keep_quantified_value_parameters_in_scope() {
     for (name, declaration) in [
-        ("quantified-value", "probe :: forall (limit :: Nat). using (x <= limit) => (x :: Nat) -> Nat\n  probe x = x"),
-        ("display-name-collision", "probe :: forall (arg0 :: Nat). using (arg0-r <= arg0) => (arg0-r :: Nat) -> Nat\n  probe arg0-r = arg0-r"),
-        ("quantified-only-context", "probe :: forall (limit :: Nat). using (limit > 0) => Nat -> Nat\n  probe x = x"),
-        ("quantified-result-proof", "probe :: forall (limit :: Nat). using (x <= limit) => (x :: Nat) -> refined (out <= limit) Nat\n  probe x = x"),
-        ("quantified-refined-argument", "probe :: forall (limit :: Nat). refined (value <= limit) Nat -> refined (out <= limit) Nat\n  probe x = unrefine x"),
-        ("quantified-refined-argument-alias", "probe :: forall (limit :: Nat). refined (value <= limit) Nat -> refined (out <= limit) Nat\n  probe x = let alias = x in unrefine alias"),
-        ("quantified-refined-argument-shadow", "probe :: forall (limit :: Nat). refined (value <= limit) Nat -> refined (out <= limit) Nat\n  probe limit = unrefine limit"),
+        ("quantified-value", common::cinch_corpus::source("refinements", "signature_preconditions_keep_quantified_value_parameters_in_scope")),
+        ("display-name-collision", common::cinch_corpus::source("refinements", "signature_preconditions_keep_quantified_value_parameters_in_scope_2")),
+        ("quantified-only-context", common::cinch_corpus::source("refinements", "signature_preconditions_keep_quantified_value_parameters_in_scope_3")),
+        ("quantified-result-proof", common::cinch_corpus::source("refinements", "signature_preconditions_keep_quantified_value_parameters_in_scope_4")),
+        ("quantified-refined-argument", common::cinch_corpus::source("refinements", "signature_preconditions_keep_quantified_value_parameters_in_scope_5")),
+        ("quantified-refined-argument-alias", common::cinch_corpus::source("refinements", "signature_preconditions_keep_quantified_value_parameters_in_scope_6")),
+        ("quantified-refined-argument-shadow", common::cinch_corpus::source("refinements", "signature_preconditions_keep_quantified_value_parameters_in_scope_7")),
     ] {
-        let source = format!("module Main where\n  {declaration}\n  main :: Int\n  main = 0\n");
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("refinements", "signature_preconditions_keep_quantified_value_parameters_in_scope_8"), &[("_n_declaration", &(declaration).to_string())]);
         expect_checks(name, &source);
     }
-    expect_err("unbound-precondition-value", "module Main where\n  probe :: forall (limit :: Nat). using (x <= missing) => (x :: Nat) -> Nat\n  probe x = x\n  main :: Int\n  main = 0\n", &["missing"]);
-    expect_err("wrong-quantified-kind", "module Main where\n  probe :: forall (limit :: Type). using (x <= limit) => (x :: Nat) -> Nat\n  probe x = x\n  main :: Int\n  main = 0\n", &["kind"]);
-    expect_err("quantified-premise-cannot-strengthen", "module Main where\n  probe :: forall (limit :: Nat). using (x <= limit) => (x :: Nat) -> refined (out < limit) Nat\n  probe x = x\n  main :: Int\n  main = 0\n", &["x < limit", "needs `Dec` evidence"]);
-    expect_err("quantified-refined-argument-cannot-strengthen", "module Main where\n  probe :: forall (limit :: Nat). refined (value <= limit) Nat -> refined (out < limit) Nat\n  probe x = let alias = x in unrefine alias\n  main :: Int\n  main = 0\n", &["needs `Dec` evidence"]);
-    expect_err("quantified-result-cannot-be-captured-by-pattern", "module Main where\n  probe :: forall (limit :: Nat). (x :: Nat) -> refined (out <= limit) Nat\n  probe limit = limit\n  main :: Int\n  main = 0\n", &["needs `Dec` evidence"]);
+    expect_err("unbound-precondition-value", common::cinch_corpus::source("refinements", "signature_preconditions_keep_quantified_value_parameters_in_scope_9"), &["missing"]);
+    expect_err("wrong-quantified-kind", common::cinch_corpus::source("refinements", "signature_preconditions_keep_quantified_value_parameters_in_scope_10"), &["kind"]);
+    expect_err("quantified-premise-cannot-strengthen", common::cinch_corpus::source("refinements", "signature_preconditions_keep_quantified_value_parameters_in_scope_11"), &["x < limit", "needs `Dec` evidence"]);
+    expect_err("quantified-refined-argument-cannot-strengthen", common::cinch_corpus::source("refinements", "signature_preconditions_keep_quantified_value_parameters_in_scope_12"), &["needs `Dec` evidence"]);
+    expect_err("quantified-result-cannot-be-captured-by-pattern", common::cinch_corpus::source("refinements", "signature_preconditions_keep_quantified_value_parameters_in_scope_13"), &["needs `Dec` evidence"]);
 }
 
 #[test]
 fn decision_reads_byte_length_through_a_refinement_projection() {
-    expect_run("refined-buffer-length", r#"module Main where
-  import Data.Bytes
-  main :: Int
-  main = let buffer = bytes-new 3 in case decide (bytes-len buffer == 3) of
-    Yes evidence -> 42
-    No evidence -> 0
-"#, 42);
+    expect_run("refined-buffer-length", common::cinch_corpus::source("refinements", "decision_reads_byte_length_through_a_refinement_projection"), 42);
 }
 
 /// Assert that checking the program fails with errors containing every
@@ -167,21 +161,7 @@ fn surface_spelling_declares_the_refinement() {
     // refine (x :: T) with P`, the dependent binder taking `::` or `:`.
     expect_run(
         "spelling",
-        r#"
-module Main where
-  import Data.NonEmpty
-
-  type Small = refine (n :: Nat) with n < 5
-  type SmallColon = refine (n : Nat) with n < 5
-
-  main :: Int
-  main = case non-empty (Cons (1 :: Int) (Cons 2 Nil)) of
-    None -> 1
-    Some ne ->
-      let s = Small 3 (decide (3 < 5)) in
-      let c = SmallColon 3 (decide (3 < 5)) in
-      if unrefine s == 3 && unrefine c == 3 then 0 else 2
-"#,
+        common::cinch_corpus::source("refinements", "surface_spelling_declares_the_refinement"),
         0,
     );
 }
@@ -192,45 +172,45 @@ fn surface_spelling_refuses_a_wrong_predicate_naming_it() {
     // predicate and its admissible operand.
     expect_err(
         "wrong-pred-operand",
-        r#"
-module Main where
-  type Bad = refine (xs :: List Nat) with NonZero xs
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "surface_spelling_refuses_a_wrong_predicate_naming_it"),
         &["`NonZero` decides numeric values", "List Nat"],
     );
     // A comparison over a non-numeric container is refused naming the
     // form.
     expect_err(
         "wrong-pred-form",
-        r#"
-module Main where
-  type Bad = refine (xs :: List Nat) with xs < 5
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "surface_spelling_refuses_a_wrong_predicate_naming_it_2"),
         &["comparison or index equality"],
     );
     // A predicate that does not speak about the refined binder is
     // refused naming the binder.
     expect_err(
         "wrong-pred-binder",
-        r#"
-module Main where
-  type Bad = refine (xs :: List Nat) with NotNull (Cons 1 Nil)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "surface_spelling_refuses_a_wrong_predicate_naming_it_3"),
+        &["must mention the refined binder"],
+    );
+    // A predicate that never names the refined binder states nothing about
+    // the refined value, so it is refused rather than read through
+    // `pred_binder`'s first-free-name fallback (which let a *parameter*
+    // stand in as the refined value and made a callee's own check prove the
+    // substituted constant).
+    expect_err(
+        "binder-free-constant",
+        common::cinch_corpus::source("refinements", "surface_spelling_refuses_a_wrong_predicate_naming_it_4"),
+        &["must mention the refined binder"],
+    );
+    // The same hole through a result refinement that names a parameter
+    // instead of its own binder: `f i = 0` was accepted because the checker
+    // read `i` as the refined value.
+    expect_err(
+        "binder-free-parameter",
+        common::cinch_corpus::source("refinements", "surface_spelling_refuses_a_wrong_predicate_naming_it_5"),
         &["must mention the refined binder"],
     );
     // A `type` alias is not a refinement: refused naming the form.
     expect_err(
         "type-alias",
-        "module Main where\n  type T = Int\n\n  main :: Int\n  main = 0\n",
+        common::cinch_corpus::source("refinements", "surface_spelling_refuses_a_wrong_predicate_naming_it_6"),
         &["a `type` declaration is a refinement"],
     );
 }
@@ -241,33 +221,13 @@ fn unprovable_discharge_rejects_naming_it() {
     // constructed here).
     expect_err(
         "disproved-discharge",
-        r#"
-module Main where
-  type Small = refine (n :: Nat) with n < 5
-
-  bad :: Small
-  bad = Small 9 (decide (9 < 5))
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "unprovable_discharge_rejects_naming_it"),
         &["the discharge `9 < 5` is disproved"],
     );
     // A witness of the wrong proposition names both propositions.
     expect_err(
         "wrong-witness",
-        r#"
-module Main where
-  type Small = refine (n :: Nat) with n < 5
-
-  bad :: Nat -> Small
-  bad k = case decide (3 < 9) of
-    Yes w -> Small k w
-    No _ -> Small k (decide (3 < 9))
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "unprovable_discharge_rejects_naming_it_2"),
         &["is evidence of `3 < 9`, not of `k < 5`"],
     );
     // A discharge that only a runtime decision can settle is refused at
@@ -275,16 +235,7 @@ module Main where
     // the way to discharge it.
     expect_err(
         "unresolved-discharge",
-        r#"
-module Main where
-  type Small = refine (n :: Nat) with n < 5
-
-  bad :: Nat -> Small
-  bad k = Small k (decide (k < 5))
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "unprovable_discharge_rejects_naming_it_3"),
         &["the discharge `k < 5` is not decided at this construction"],
     );
 }
@@ -299,24 +250,7 @@ fn erased_representation_is_the_container() {
     // construction, byte for byte.
     let ir = ir_of(
         "erasure",
-        r#"
-module Main where
-  import Data.NonEmpty
-
-  proj :: forall a. NonEmpty a -> List a
-  proj ne = unrefine ne
-
-  list1 :: List Int
-  list1 = Cons (1 :: Int) Nil
-
-  ne1 :: NonEmpty Int
-  ne1 = NonEmpty (Cons (1 :: Int) Nil) (decide (NotNull (Cons (1 :: Int) Nil)))
-
-  main :: Int
-  main = case (proj ne1, list1) of
-    (Cons actual _, Cons expected _) -> if actual == expected then 0 else 1
-    _ -> 2
-"#,
+        common::cinch_corpus::source("refinements", "erased_representation_is_the_container"),
     );
     let proj = body_of(&ir, "Main.proj");
     assert!(
@@ -344,30 +278,22 @@ module Main where
 #[test]
 fn total_constructor_returns_option() {
     // The total API: `non-empty` discharges at runtime and returns
-    // `Option` (refinement types design: `from-list : List a -> Option
+    // `Option` (refinement types design: `from-list/list : List a -> Option
     // (NonEmpty a)`). The checks are top-level because a `case` in a
     // `let` binder's right-hand side must indent past the binder's
     // column under the layout rules.
     expect_run(
         "total-ctor",
-        r#"
-module Main where
-  import Category.Foldable
-  import Data.NonEmpty
+        common::cinch_corpus::source("refinements", "total_constructor_returns_option"),
+        0,
+    );
+}
 
-  check1 :: Int
-  check1 = case non-empty (Cons (1 :: Int) Nil) of
-    None -> 1
-    Some ne -> if length ne == 1 then 0 else 2
-
-  check2 :: Int
-  check2 = case non-empty (Nil :: List Int) of
-    None -> 0
-    Some _ -> 4
-
-  main :: Int
-  main = check1 + check2
-"#,
+#[test]
+fn nested_refined_literals_survive_sealing() {
+    expect_run(
+        "nested-refined-literals",
+        common::cinch_corpus::source("refinements", "nested_refined_literals"),
         0,
     );
 }
@@ -378,24 +304,7 @@ fn direct_construction_checks_and_erases() {
     // construction, erased from the runtime form.
     expect_run(
         "direct",
-        r#"
-module Main where
-  import Data.NonEmpty
-
-  type Small = refine (n :: Nat) with n < 5
-
-  ne :: NonEmpty Int
-  ne = NonEmpty (Cons (7 :: Int) (Cons 8 Nil)) (decide (NotNull (Cons (7 :: Int) (Cons 8 Nil))))
-
-  small :: Small
-  small = Small 3 (decide (3 < 5))
-
-  main :: Int
-  main =
-    case unrefine ne of
-      Nil -> 1
-      Cons h t -> if h == 7 && unrefine small == 3 then 0 else 2
-"#,
+        common::cinch_corpus::source("refinements", "direct_construction_checks_and_erases"),
         0,
     );
 }
@@ -406,32 +315,14 @@ fn forged_witness_cannot_be_constructed() {
     // constructor refuses a forged witness exactly so.
     expect_err(
         "forged-refl",
-        r#"
-module Main where
-  type Small = refine (n :: Nat) with n < 5
-
-  bad :: Small
-  bad = Small 9 refl
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "forged_witness_cannot_be_constructed"),
         &["9 < 5"],
     );
     // A `Dec` argument that does not decide its discharge cannot forge
     // the construction either: the discharge itself is refuted.
     expect_err(
         "forged-dec",
-        r#"
-module Main where
-  type Small = refine (n :: Nat) with n < 5
-
-  bad :: (d :: Dec (3 < 9)) -> Small
-  bad d = Small 9 d
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "forged_witness_cannot_be_constructed_2"),
         &["`9 < 5` is false"],
     );
 }
@@ -443,39 +334,13 @@ fn stale_witness_cannot_be_constructed() {
     // construction cannot consume it afterward.
     expect_err(
         "stale-witness",
-        r#"
-module Main where
-  type Small = refine (n :: Nat) with n < 5
-
-  prog :: forall region. Mut region Nat -> Option Small
-  prog m =
-    case decide (copyOut m < 5) of
-      Yes w ->
-        let u = refSet m 9 in
-        Some (Small (copyOut m) w)
-      No _ -> None
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "stale_witness_cannot_be_constructed"),
         &["stale evidence", "invalidated by the write"],
     );
     // The same witness used before the write constructs the refinement.
     expect_checks(
         "witness-before-write",
-        r#"
-module Main where
-  type Small = refine (n :: Nat) with n < 5
-
-  prog :: forall region. Mut region Nat -> Option Small
-  prog m =
-    case decide (copyOut m < 5) of
-      Yes w -> Some (Small (copyOut m) w)
-      No _ -> None
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "stale_witness_cannot_be_constructed_2"),
     );
 }
 
@@ -488,13 +353,7 @@ fn semigroup_nonempty_passes_its_law_samples() {
     // manifest reports both honestly.
     let m = manifest_of(
         "semigroup-nonempty",
-        r#"
-module Main where
-  import Data.NonEmpty
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "semigroup_nonempty_passes_its_law_samples"),
     );
     let assoc = m
         .find("Semigroup.assoc")
@@ -522,17 +381,7 @@ fn monoid_over_nonempty_is_rejected_naming_the_preservation_law() {
     // note's `Semigroup` yes / `Monoid` no).
     expect_err(
         "monoid-nonempty",
-        r#"
-module Main where
-  import Data.NonEmpty
-  import Algebra.Monoid
-
-  implicit instance Monoid_NonEmpty x :: Monoid (NonEmpty x) where
-    mempty = Nil
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "monoid_over_nonempty_is_rejected_naming_the_preservation_law"),
         &["preservation law `Data.NonEmpty.NonEmpty.preserve-mempty`"],
     );
 }
@@ -545,7 +394,7 @@ fn sorted_reverse_append_is_rejected_naming_the_preservation_law() {
     // preservation refutes it). The prelude's own `Semigroup Sorted`
     // (the merge) is shadowed out of the project so the reverse
     // instance is the only one over the carrier (the coherence rule).
-    let sorted = include_str!("../prelude/Data/Sorted.cinch");
+    let sorted = include_str!("../../packages/stdlib/data/sorted.cinch");
     let sorted_no_instance: String = sorted
         .lines()
         .filter(|l| {
@@ -559,18 +408,7 @@ fn sorted_reverse_append_is_rejected_naming_the_preservation_law() {
             ("Sorted.cinch", &sorted_no_instance),
             (
                 "Main.cinch",
-                r#"
-module Main where
-  import Data.Sorted
-  import Algebra.Semigroup
-
-
-  implicit instance Semigroup_SortedReverse :: Semigroup Sorted where
-    (<>) p q = (<>) q p
-
-  main :: Int
-  main = 0
-"#,
+                common::cinch_corpus::source("refinements", "sorted_reverse_append_is_rejected_naming_the_preservation_law"),
             ),
         ],
     );
@@ -594,14 +432,7 @@ fn unprovable_transfers_report_not_checked_honestly() {
     // never a false pass.
     let m = manifest_of(
         "not-checked",
-        r#"
-module Main where
-  import Data.NonEmpty
-  import Algebra.Monoid
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "unprovable_transfers_report_not_checked_honestly"),
     );
     let pres = m
         .find("NonEmpty.preserve-traverse")
@@ -633,13 +464,7 @@ fn nonzero_multiplicative_transfer_checks() {
     // `Monoid (NonEmpty a)`, whose identity violates its predicate).
     let m = manifest_of(
         "nonzero-transfer",
-        r#"
-module Main where
-  import Data.NonZero
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "nonzero_multiplicative_transfer_checks"),
     );
     for law in ["NonZero.preserve-<>", "NonZero.preserve-mempty"] {
         let at = m
@@ -660,78 +485,13 @@ fn the_four_refinements_exist_with_their_constructors() {
     // constructor discharging statically.
     expect_run(
         "four",
-        r#"
-module Main where
-  import Category.Foldable
-  import Data.NonEmpty
-  import Data.Sorted
-  import Data.NonZero
-  import Data.Ascii
-  import Data.String
-
-  check1 :: Int
-  check1 = case non-empty (Cons (1 :: Int) Nil) of
-    None -> 1
-    Some ne -> if length ne == 1 then 0 else 2
-
-  check2 :: Int
-  check2 = case to-sorted (Cons 1 (Cons 2 (Cons 3 Nil))) of
-    None -> 4
-    Some s -> if length (unrefine s) == 3 then 0 else 8
-
-  check3 :: Int
-  check3 = case non-zero (0 - 3) of
-    None -> 16
-    Some z -> if unrefine z == 0 - 3 then 0 else 32
-
-  check4 :: Int
-  check4 = case string-from-bytes (bytes-from-list (Cons 65 (Cons 66 Nil))) of
-    None -> 512
-    Some s -> case to-ascii s of
-      None -> 64
-      Some a -> if string-length (unrefine a) == 2 then 0 else 128
-
-  main :: Int
-  main = check1 + check2 + check3 + check4
-"#,
+        common::cinch_corpus::source("refinements", "the_four_refinements_exist_with_their_constructors"),
         0,
     );
     // The negative half: each total constructor refuses its non-values.
     expect_run(
         "four-negative",
-        r#"
-module Main where
-  import Data.NonEmpty
-  import Data.Sorted
-  import Data.NonZero
-  import Data.Ascii
-  import Data.String
-
-  check1 :: Int
-  check1 = case non-empty (Nil :: List Int) of
-    None -> 0
-    Some _ -> 1
-
-  check2 :: Int
-  check2 = case to-sorted (Cons 2 (Cons 1 Nil)) of
-    None -> 0
-    Some _ -> 2
-
-  check3 :: Int
-  check3 = case non-zero 0 of
-    None -> 0
-    Some _ -> 4
-
-  check4 :: Int
-  check4 = case string-from-bytes (bytes-from-list (Cons 195 (Cons 169 Nil))) of
-    None -> 1024
-    Some s -> case to-ascii s of
-      None -> 0
-      Some _ -> 8
-
-  main :: Int
-  main = check1 + check2 + check3 + check4
-"#,
+        common::cinch_corpus::source("refinements", "the_four_refinements_exist_with_their_constructors_2"),
         0,
     );
 }
@@ -743,31 +503,14 @@ fn the_bespoke_nonempty_type_is_gone() {
     // witness.
     expect_err(
         "bespoke-ctor",
-        r#"
-module Main where
-  import Data.NonEmpty
-
-  main :: Int
-  main = case NonEmpty (1 :: Int) (Cons 2 Nil) of
-    ne -> 0
-"#,
+        common::cinch_corpus::source("refinements", "the_bespoke_nonempty_type_is_gone"),
         &["type mismatch", "List"],
     );
     // And it has no constructor patterns: matching goes through
     // `unrefine` to the container's constructors.
     expect_err(
         "bespoke-pattern",
-        r#"
-module Main where
-  import Data.NonEmpty
-
-  f :: NonEmpty Int -> Int
-  f ne = case ne of
-    NonEmpty h t -> h
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "the_bespoke_nonempty_type_is_gone_2"),
         &["transparent constructor", "no constructor patterns"],
     );
 }
@@ -778,39 +521,13 @@ fn refined_values_project_explicitly() {
     // a refined value is not its base type; the projection is explicit.
     expect_err(
         "no-silent-subtyping",
-        r#"
-module Main where
-  import Data.NonEmpty
-
-  f :: List Int -> Int
-  f xs = 0
-
-  g :: NonEmpty Int -> Int
-  g ne = f ne
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("refinements", "refined_values_project_explicitly"),
         &["NonEmpty"],
     );
     // With the explicit projection the same program checks and runs.
     expect_run(
         "explicit-projection",
-        r#"
-module Main where
-  import Data.NonEmpty
-
-  f :: List Int -> Int
-  f xs = length xs
-
-  g :: NonEmpty Int -> Int
-  g ne = f (unrefine ne)
-
-  main :: Int
-  main = case non-empty (Cons (1 :: Int) (Cons 2 Nil)) of
-    None -> 1
-    Some ne -> if g ne == 2 then 0 else 2
-"#,
+        common::cinch_corpus::source("refinements", "refined_values_project_explicitly_2"),
         0,
     );
 }
@@ -818,30 +535,9 @@ module Main where
 
 #[test]
 fn anonymous_byte_refinement_keeps_outer_telescope_values() {
-    expect_checks("outer-before-refined-byte-value", r#"
-module Main where
-  import Data.Bytes
-  keep :: (n :: Nat) -> refined (n <= bytes-len bytes) Bytes -> refined (n <= bytes-len out) Bytes
-  keep n bytes = bytes
-  main :: Int
-  main = 0
-"#);
-    expect_err("byte-contract-cannot-strengthen-outer-bound", r#"
-module Main where
-  import Data.Bytes
-  keep :: (n :: Nat) -> refined (n <= bytes-len bytes) Bytes -> refined (n + 1 <= bytes-len out) Bytes
-  keep n bytes = bytes
-  main :: Int
-  main = 0
-"#, &["refinement"]);
-    expect_err("outer-nat-is-not-a-byte-carrier", r#"
-module Main where
-  import Data.Bytes
-  keep :: (n :: Nat) -> refined (bytes-len n <= bytes-len bytes) Bytes -> Bytes
-  keep n bytes = bytes
-  main :: Int
-  main = 0
-"#, &["byte-length"]);
+    expect_checks("outer-before-refined-byte-value", common::cinch_corpus::source("refinements", "anonymous_byte_refinement_keeps_outer_telescope_values"));
+    expect_err("byte-contract-cannot-strengthen-outer-bound", common::cinch_corpus::source("refinements", "anonymous_byte_refinement_keeps_outer_telescope_values_2"), &["refinement"]);
+    expect_err("outer-nat-is-not-a-byte-carrier", common::cinch_corpus::source("refinements", "anonymous_byte_refinement_keeps_outer_telescope_values_3"), &["byte-length"]);
 }
 
 
@@ -851,141 +547,79 @@ fn anonymous_refinement_display_does_not_capture_an_outer_r() {
     let predicate = PTerm::Cmp(IdxCmp::Le, Box::new(ITerm::Var("r".into())), Box::new(ITerm::Var("$it".into())));
     let refined = Ty::Adt("refined".into(), vec![Ty::Prp(Box::new(predicate)), Ty::Nat]);
     let text = refined.to_string();
-    assert_eq!(text, "refined (r <= r-r) Nat");
-    expect_checks("roundtrip-capture-free-refinement", &format!(r#"
-module Main where
-  keep :: (r :: Nat) -> {text} -> {text}
-  keep r value = value
-  main :: Int
-  main = 0
-"#));
-    expect_err("roundtrip-preserves-outer-bound", &format!(r#"
-module Main where
-  forge :: (r :: Nat) -> Nat -> {text}
-  forge r value = value
-  main :: Int
-  main = 0
-"#), &["refinement"]);
+    assert_eq!(text, "{{ r: Nat | r <= r-r }}");
+    expect_checks("roundtrip-capture-free-refinement", &common::cinch_corpus::fill(&common::cinch_corpus::source("refinements", "anonymous_refinement_display_does_not_capture_an_outer_r"), &[("_n_text", &(text).to_string())]));
+    expect_err("roundtrip-preserves-outer-bound", &common::cinch_corpus::fill(&common::cinch_corpus::source("refinements", "anonymous_refinement_display_does_not_capture_an_outer_r_2"), &[("_n_text", &(text).to_string())]), &["refinement"]);
 }
 
 #[test]
 fn inline_effectful_refined_arguments_keep_the_checked_value() {
-    let prefix = "module Main where\n  import Data.Bytes\n  accept-end :: using (j <= bytes-len b) => (b :: Bytes) -> (j :: Nat) -> Bytes\n  accept-end b j = b\n";
-    let signature = "  slice :: forall r. ((source :: Bytes) -> Unit ->{IO r} refined (p <= bytes-len source) Nat) -> (b :: Bytes) -> Unit ->{IO r} Bytes\n";
-    let body = "  slice provider b u = accept-end b (provider b u)\n  main :: Int\n  main = 0\n";
+    let prefix = common::cinch_corpus::source("refinements", "inline_effectful_refined_arguments_keep_the_checked_value");
+    let signature = common::cinch_corpus::source("refinements", "inline_effectful_refined_arguments_keep_the_checked_value_2");
+    let body = common::cinch_corpus::source("refinements", "inline_effectful_refined_arguments_keep_the_checked_value_3");
     let source = format!("{prefix}{signature}{body}");
     expect_checks("inline checked IO result", &source);
     expect_checks("explicit strict binding", &source.replace("accept-end b (provider b u)", "let value = provider b u in accept-end b value"));
-    expect_err("IO cannot disappear", &source.replace("-> Unit ->{IO r} Bytes", "-> Unit -> Bytes"), &[]);
-    expect_err("wrong buffer bound", &source.replace("p <= bytes-len source", "p <= bytes-len source + 1"), &[]);
+    expect_err("IO cannot disappear", &source.replace("-> [IO r] Bytes", "-> Unit -> Bytes"), &[]);
+    expect_err("wrong buffer bound", &source.replace("p <= bytes/len source", "p <= bytes/len source + 1"), &[]);
 }
 
 #[test]
 fn separate_effectful_refined_arguments_do_not_share_a_value_identity() {
-    let source = r#"module Main where
-  import Data.Bytes
-  same :: using (a == b) => (a :: Nat) -> (b :: Nat) -> Nat
-  same a b = a
-  compare :: forall r. (Unit ->{IO r} refined (p < 10) Nat) -> Unit ->{IO r} Nat
-  compare provider u = same (provider u) (provider u)
-  main :: Int
-  main = 0
-"#;
+    let source = common::cinch_corpus::source("refinements", "separate_effectful_refined_arguments_do_not_share_a_value_identity");
     expect_err("separate effectful readings", source, &[]);
 }
 
 #[test]
 fn inline_refined_argument_evaluates_after_the_function_prefix_once() {
-    expect_run("strict refined argument order", r#"module Main where
-  import Data.Bytes
-  import Effect.Io
-  finish :: forall r. Bytes -> Nat ->{IO r} Nat
-  finish b n = if 0 < bytes-len b then (if bytes-get b 0 == 2 then n else 99) else 99
-  start :: forall r. Bytes -> Unit ->{IO r} (Nat ->{IO r} Nat)
-  start b u = let written = if 0 < bytes-len b then bytes-set b 0 1 else () in finish b
-  argument :: forall r. Bytes -> Unit ->{IO r} refined (p < 10) Nat
-  argument b u = if 0 < bytes-len b then
-    let previous = bytes-get b 0 in
-    let written = bytes-set b 0 (if previous == 1 then 2 else 99) in
-    (7 :: Nat)
-    else (7 :: Nat)
-  main :: Unit ->{IO r} Int
-  main u = with (io = newIO ()) in
-    let b = bytes-new 1 in
-    nat-to-int ((start b ()) (argument b ()))
-"#, 7);
+    expect_run("strict refined argument order", common::cinch_corpus::source("refinements", "inline_refined_argument_evaluates_after_the_function_prefix_once"), 7);
 }
 
 #[test]
 fn later_argument_write_invalidates_an_inline_result_contract() {
-    let source = r#"module Main where
-  accept :: forall r. using (j < m) => (m :: Mut r Nat) -> (j :: Nat) -> Unit -> Nat
-  accept m j u = j
-  use :: forall r. (m :: Mut r Nat) -> (Unit ->{IO r} refined (p < m) Nat) -> (Unit ->{IO r} Unit) -> Unit ->{IO r} Nat
-  use m provider writer u = accept m (provider u) (writer u)
-  main :: Int
-  main = 0
-"#;
+    let source = common::cinch_corpus::source("refinements", "later_argument_write_invalidates_an_inline_result_contract");
     expect_checks("fresh inline result contract", &source.replace("(writer u)", "()"));
     expect_err("inline contract staleness", source, &["stale evidence"]);
 }
 
 #[test]
 fn anonymous_numeric_literals_use_the_checked_refinement_binder() {
-    expect_checks("anonymous-numerals", r#"module Main where
-  positive :: refined NonZero Nat
-  positive = 7
-  parenthesized :: refined (NonZero) Nat
-  parenthesized = 3
-  negative :: refined NonZero Int
-  negative = -5
-  main :: Int
-  main = 0
-"#);
-    expect_err("anonymous-zero", "module Main where\n  bad :: refined NonZero Nat\n  bad = 0\n", &["predicate", "false"]);
-    expect_err("anonymous-capture", "module Main where\n  bad :: (n :: Nat) -> refined NonZero Nat\n  bad n = 0\n", &["predicate", "false"]);
-    expect_err("anonymous-wrong-carrier", "module Main where\n  bad :: refined NonZero Bool\n  bad = True\n", &["NonZero", "Bool"]);
-    expect_err("anonymous-negative-natural", "module Main where\n  bad :: refined NonZero Nat\n  bad = -1\n", &["out of range", "Nat"]);
-    expect_err("anonymous-machine-overflow", "module Main where\n  bad :: refined NonZero U8\n  bad = 256\n", &["out of range", "U8"]);
+    expect_checks("anonymous-numerals", common::cinch_corpus::source("refinements", "anonymous_numeric_literals_use_the_checked_refinement_binder"));
+    expect_err("anonymous-zero", common::cinch_corpus::source("refinements", "anonymous_numeric_literals_use_the_checked_refinement_binder_2"), &["predicate", "false"]);
+    expect_err("anonymous-capture", common::cinch_corpus::source("refinements", "anonymous_numeric_literals_use_the_checked_refinement_binder_3"), &["predicate", "false"]);
+    expect_err("anonymous-wrong-carrier", common::cinch_corpus::source("refinements", "anonymous_numeric_literals_use_the_checked_refinement_binder_4"), &["NonZero", "Bool"]);
+    expect_err("anonymous-negative-natural", common::cinch_corpus::source("refinements", "anonymous_numeric_literals_use_the_checked_refinement_binder_5"), &["out of range", "Nat"]);
+    expect_err("anonymous-machine-overflow", "bad: { n: U8 | NonZero n }\nbad = 256\n", &["out of range", "U8"]);
 }
 
 #[test]
 fn numeric_literals_use_actual_scoped_refinement_facts() {
-    expect_checks("scoped-numeral-facts", r#"module Main where
-  capped :: (limit :: Nat) -> refined (out <= limit) Nat
-  capped limit = 0
-  positive-bound :: using (limit > 0) => (limit :: Nat) -> refined (out < limit) Nat
-  positive-bound limit = 0
-  negative-bound :: using (limit >= 0) => (limit :: I64) -> refined (out < limit) I64
-  negative-bound limit = -1
-  main :: Int
-  main = 0
-"#);
-    expect_err("unproved-strict-numeral", "module Main where\n  bad :: (limit :: Nat) -> refined (out < limit) Nat\n  bad limit = 0\n", &["predicate", "cannot be decided"]);
-    expect_err("ignored-unproved-numeral", "module Main where\n  bad :: (limit :: Nat) -> Int\n  bad limit = let ignored = (0 :: refined (out < limit) Nat) in 0\n", &["predicate", "cannot be decided"]);
-    expect_err("scoped-negative-natural", "module Main where\n  bad :: (limit :: Nat) -> refined (out <= limit) Nat\n  bad limit = -1\n", &["out of range", "Nat"]);
-    expect_err("scoped-machine-overflow", "module Main where\n  bad :: (limit :: U8) -> refined (out >= limit) U8\n  bad limit = 256\n", &["out of range", "U8"]);
+    expect_checks("scoped-numeral-facts", common::cinch_corpus::source("refinements", "numeric_literals_use_actual_scoped_refinement_facts"));
+    expect_err("unproved-strict-numeral", common::cinch_corpus::source("refinements", "numeric_literals_use_actual_scoped_refinement_facts_2"), &["predicate", "cannot be decided"]);
+    expect_err("ignored-unproved-numeral", common::cinch_corpus::source("refinements", "numeric_literals_use_actual_scoped_refinement_facts_3"), &["predicate", "cannot be decided"]);
+    expect_err("scoped-negative-natural", common::cinch_corpus::source("refinements", "numeric_literals_use_actual_scoped_refinement_facts_4"), &["out of range", "Nat"]);
+    expect_err("scoped-machine-overflow", common::cinch_corpus::source("refinements", "numeric_literals_use_actual_scoped_refinement_facts_5"), &["out of range", "U8"]);
 }
 
 #[test]
 fn logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions() {
     for (name, body, accepted) in [
-        ("closed truth", "value :: using (True) => Int\n  value = 7\n  use :: Int\n  use = value", true),
-        ("unused false precondition", "never :: using (False) => Int\n  never = 7", true),
-        ("false precondition cannot be discharged", "never :: using (False) => Int\n  never = 7\n  bad :: Int\n  bad = never", false),
-        ("actual false hypothesis discharges a nullary premise", "never :: using (False) => Int\n  never = 7\n  from-false :: False -> Int\n  from-false h = never", true),
-        ("unrelated true hypothesis cannot discharge false", "never :: using (False) => Int\n  never = 7\n  forge :: True -> Int\n  forge h = never", false),
-        ("quantified nullary declaration is valid", "unknown :: forall (limit :: Nat). using (limit > 0) => Nat\n  unknown = limit", true),
-        ("unresolved quantified index is not assumed", "unknown :: forall (limit :: Nat). using (limit > 0) => Nat\n  unknown = limit\n  bad :: Nat\n  bad = unknown", false),
-        ("obligation-bearing functions retain direct-call rule", "identity :: using (True) => Int -> Int\n  identity x = x\n  alias :: Int -> Int\n  alias = identity", false),
-        ("logical context and erased proof", "wrap :: using (True) => True -> Dec True\n  wrap h = Yes h", true),
-        ("compound truth", "value :: using (True && Not False) => Int\n  value = 7\n  use :: Int\n  use = value", true),
-        ("effect context and truth", "wrap :: forall r. using (io :: Io r, True) => True ->{IO r} Int\n  wrap h = 7", true),
-        ("runtime Boolean parameter is not a proposition", "bad :: forall (flag :: Bool). using (flag) => Int\n  bad = 0", false),
-        ("runtime Boolean binding is not a proposition", "flag :: Bool\n  flag = True\n  bad :: using (flag) => Int\n  bad = 0", false),
-        ("refinement-former shorthand is unchanged", "bad :: refined True Nat\n  bad = 0", false),
+        ("closed truth", common::cinch_corpus::source("refinements", "logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions"), true),
+        ("unused false precondition", "never: (False) => Int\n  never = 7", true),
+        ("false precondition cannot be discharged", common::cinch_corpus::source("refinements", "logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions_2"), false),
+        ("actual false hypothesis discharges a nullary premise", common::cinch_corpus::source("refinements", "logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions_3"), true),
+        ("unrelated true hypothesis cannot discharge false", common::cinch_corpus::source("refinements", "logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions_4"), false),
+        ("quantified nullary declaration is valid", common::cinch_corpus::source("refinements", "logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions_5"), true),
+        ("unresolved quantified index is not assumed", common::cinch_corpus::source("refinements", "logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions_6"), false),
+        ("obligation-bearing functions retain direct-call rule", common::cinch_corpus::source("refinements", "logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions_7"), false),
+        ("logical context and erased proof", "wrap: (True) => True -> Dec True\n  wrap h = Yes h", true),
+        ("compound truth", common::cinch_corpus::source("refinements", "logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions_8"), true),
+        ("effect context and truth", common::cinch_corpus::source("refinements", "logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions_9"), true),
+        ("runtime Boolean parameter is not a proposition", common::cinch_corpus::source("refinements", "logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions_10"), false),
+        ("runtime Boolean binding is not a proposition", common::cinch_corpus::source("refinements", "logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions_11"), false),
+        ("refinement-former shorthand is unchanged", common::cinch_corpus::source("refinements", "logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions_12"), false),
     ] {
-        let source = format!("module Main where\n  {body}\n  main :: Int\n  main = 0\n");
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("refinements", "logical_literal_preconditions_are_propositions_without_runtime_boolean_coercions_13"), &[("_n_body", &(body).to_string())]);
         let result = common::source_frontend::check_sources(&source, "literal-precondition.cinch");
         assert_eq!(result.is_ok(), accepted, "{name}: {result:?}\n{source}");
     }
@@ -994,23 +628,134 @@ fn logical_literal_preconditions_are_propositions_without_runtime_boolean_coerci
 
 #[test]
 fn signature_predicates_keep_checked_index_carrier_kinds() {
-    for (name, body, accepted) in [
-        ("numeric argument", "good :: using (n > 0) => (n :: Nat) -> Nat\n  good n = 0", true),
-        ("proof remains usable as proof", "good :: (h :: True) -> Dec True\n  good h = Yes h", true),
-        ("numeric argument after erased proof", "good :: using (n > 0) => (h :: True) -> (n :: Nat) -> Nat\n  good h n = 0", true),
-        ("numeric argument before erased proof", "good :: using (n > 0) => (n :: Nat) -> (h :: True) -> Nat\n  good n h = 0", true),
-        ("checked byte-length measure", "good :: using (j <= bytes-len b) => (b :: Bytes) -> (j :: Nat) -> Nat\n  good b j = j", true),
-        ("checked mutable numeric place", "good :: forall r. using (j < m) => (m :: Mut r Nat) -> (j :: Nat) -> Nat\n  good m j = j", true),
-        ("erased proof is not a number", "bad :: using (h > 0) => (h :: True) -> Nat\n  bad h = 0", false),
-        ("function is not a number", "bad :: using (f > 0) => (f :: Unit -> Nat) -> Nat\n  bad f = 0", false),
-        ("Boolean is not a number", "bad :: using (flag > 0) => (flag :: Bool) -> Nat\n  bad flag = 0", false),
-        ("Bytes needs an actual numeric measure", "bad :: using (b > 0) => (b :: Bytes) -> Nat\n  bad b = 0", false),
-        ("proof ordering without literals is invalid", "bad :: using (h > h) => (h :: True) -> Nat\n  bad h = 0", false),
-        ("proof arithmetic is invalid", "bad :: using (h + h > 0) => (h :: True) -> Nat\n  bad h = 0", false),
+    let template = common::cinch_corpus::source("refinements", "index-carrier");
+    for (name, case, accepted) in [
+        ("numeric argument", "index-numeric-control", true),
+        ("proof remains usable as proof", "index-proof-control", true),
+        ("numeric argument after erased proof", "index-after-proof", true),
+        ("numeric argument before erased proof", "index-before-proof", true),
+        ("checked byte-length measure", "index-byte-length", true),
+        ("checked mutable numeric place", "index-mutable-place", true),
+        ("erased proof is not a number", "index-erased-proof", false),
+        ("function is not a number", "index-function", false),
+        ("Boolean is not a number", "index-boolean", false),
+        ("Bytes needs an actual numeric measure", "index-bytes", false),
+        ("proof ordering without literals is invalid", "index-proof-order", false),
+        ("proof arithmetic is invalid", "index-proof-arithmetic", false),
     ] {
-        let source = format!("module Main where\n  import Data.Bytes\n  {body}\n  main :: Int\n  main = 0\n");
+        let body = common::cinch_corpus::source("refinements", case);
+        let source = common::cinch_corpus::fill(template, &[("body", body)]);
         let result = common::source_frontend::check_sources(&source, "signature-index-carriers.cinch");
         assert_eq!(result.is_ok(), accepted, "{name}: {}\n{source}",
             result.as_ref().err().map(ToString::to_string).unwrap_or_else(|| "accepted".into()));
     }
+}
+
+#[test]
+fn the_refined_former_needs_a_free_refined_binder() {
+    // The `refined P T` former has no stated binder: its refined value is
+    // the predicate's free name absent from the enclosing scope. A predicate
+    // with no free name states nothing about the refined value.
+    expect_err(
+        "former-binder-free-constant",
+        common::cinch_corpus::source("refinements", "the_refined_former_needs_a_free_refined_binder"),
+        &["must mention the refined binder"],
+    );
+    // The same through a signature: `i` is already a parameter, so it cannot
+    // be the former's refined value either.
+    expect_err(
+        "former-binder-free-parameter",
+        common::cinch_corpus::source("refinements", "the_refined_former_needs_a_free_refined_binder_2"),
+        &["must mention the refined binder"],
+    );
+    // And through an alias whose own parameter is the only free name.
+    expect_err(
+        "former-alias-parameter",
+        common::cinch_corpus::source("refinements", "the_refined_former_needs_a_free_refined_binder_3"),
+        &["must mention the refined binder"],
+    );
+    // The former still takes a free name absent from the enclosing scope, and
+    // a predicate that names both the refined value and a parameter is fine
+    // (`out` is the refined value, `n` the parameter).
+    expect_checks(
+        "former-free-binder",
+        common::cinch_corpus::source("refinements", "the_refined_former_needs_a_free_refined_binder_4"),
+    );
+}
+
+#[test]
+fn a_nested_refined_former_in_an_alias_also_needs_a_free_binder() {
+    // The alias check must recurse through every type former, not just the
+    // right-hand side's own application spine: a former nested inside
+    // `Option`, a tuple or a function arrow has no stated binder either, so a
+    // predicate whose only free value name is an alias parameter would make
+    // that parameter the refined value.
+    for (name, declaration) in [
+        (
+            "nested-option-former",
+            common::cinch_corpus::source("refinements", "a_nested_refined_former_in_an_alias_also_needs_a_free_binder"),
+        ),
+        (
+            "nested-tuple-former",
+            common::cinch_corpus::source("refinements", "a_nested_refined_former_in_an_alias_also_needs_a_free_binder_2"),
+        ),
+        (
+            "nested-single-parameter",
+            common::cinch_corpus::source("refinements", "a_nested_refined_former_in_an_alias_also_needs_a_free_binder_3"),
+        ),
+        (
+            "nested-arrow-former",
+            common::cinch_corpus::source("refinements", "a_nested_refined_former_in_an_alias_also_needs_a_free_binder_4"),
+        ),
+    ] {
+        expect_err(
+            name,
+            &common::cinch_corpus::fill(&common::cinch_corpus::source("refinements", "a_nested_refined_former_in_an_alias_also_needs_a_free_binder_5"), &[("_n_declaration", &(declaration).to_string())]),
+            &["must mention the refined binder"],
+        );
+    }
+    // A former under a constraint is inspected too: the constraint's clauses
+    // and its body are both recursed.
+    for (name, declaration) in [
+        (
+            "constraint-former",
+            common::cinch_corpus::source("refinements", "a_nested_refined_former_in_an_alias_also_needs_a_free_binder_6"),
+        ),
+        (
+            "constraint-nested-former",
+            common::cinch_corpus::source("refinements", "a_nested_refined_former_in_an_alias_also_needs_a_free_binder_7"),
+        ),
+    ] {
+        expect_err(
+            name,
+            &common::cinch_corpus::fill(&common::cinch_corpus::source("refinements", "a_nested_refined_former_in_an_alias_also_needs_a_free_binder_8"), &[("_n_declaration", &(declaration).to_string())]),
+            &["must mention the refined binder"],
+        );
+    }
+    // A binder the alias's own right-hand side scopes (a dependent arrow's
+    // parameter) is not free for the former either: `k` is bound by the
+    // arrow, `i` is an alias parameter, so the former has no free name.
+    for (name, declaration) in [
+        (
+            "rhs-bound-arrow-former",
+            common::cinch_corpus::source("refinements", "a_nested_refined_former_in_an_alias_also_needs_a_free_binder_9"),
+        ),
+        (
+            "rhs-bound-nested-former",
+            common::cinch_corpus::source("refinements", "a_nested_refined_former_in_an_alias_also_needs_a_free_binder_10"),
+        ),
+    ] {
+        expect_err(
+            name,
+            &common::cinch_corpus::fill(&common::cinch_corpus::source("refinements", "a_nested_refined_former_in_an_alias_also_needs_a_free_binder_11"), &[("_n_declaration", &(declaration).to_string())]),
+            &["must mention the refined binder"],
+        );
+    }
+    // A nested former whose predicate keeps a free name for itself is fine:
+    // `out` is the refined value and `n` stays a parameter, whether the
+    // former sits under a constraint, a tuple or a dependent arrow.
+    expect_checks(
+        "nested-former-free-binder",
+        common::cinch_corpus::source("refinements", "a_nested_refined_former_in_an_alias_also_needs_a_free_binder_12"),
+    );
 }

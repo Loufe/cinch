@@ -1,0 +1,142 @@
+-- expect: run 0
+import data/nat
+import data/int hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+
+-- A one-iteration observation ends in a result or another loop entry.
+-- Compare entries after reconstructing the worker frame. Trace payloads
+-- include operation arguments and replies, so the order is observable.
+data Frame f s
+  | Pack: f -> s -> Frame f s
+
+data Observation e r f s
+  | Exit: r -> Observation e r f s
+  | Back: Frame f s -> Observation e r f s
+  | Event: e -> Observation e r f s -> Observation e r f s
+  | Branch: Bool -> Observation e r f s -> Observation e r f s -> Observation e r f s
+
+-- Each premise is an obligation on the transformed children. These are
+-- congruence rules, not an assertion that the compiler met the premises.
+proof preserve-event: forall e r f s. (op: e) -> (p: Observation e r f s) -> (q: Observation e r f s) ->
+  (ih: Eq p q) -> Eq (Event op p) (Event op q)
+preserve-event op p q ih = by grind
+
+proof preserve-choice: forall e r f s. (b: Bool) ->
+  (l: Observation e r f s) -> (r0: Observation e r f s) ->
+  (x: Observation e r f s) -> (y: Observation e r f s) ->
+  (left: Eq l x) -> (right: Eq r0 y) ->
+  Eq (Branch b l r0) (Branch b x y)
+preserve-choice b l r0 x y left right = by grind
+
+-- Static and dynamic facts are independent. If the function changes
+-- there is no witness for same-code, even when every field agrees.
+proof preserve-frame: forall f s. (code: f) -> (fixed: f) -> (original: s) -> (fields: s) ->
+  (same-code: Eq code fixed) -> (same-state: Eq original fields) ->
+  Eq (Pack code original) (Pack fixed fields)
+preserve-frame code fixed original fields same-code same-state = by grind
+
+-- Compare both arms of walk-events for arbitrary code identities,
+-- cursor values and IO replies. Reconstruct the worker entry for
+-- comparison. The index and accumulator also test arithmetic equality.
+data Cursor
+  | Position: Nat -> Nat -> Nat -> Cursor
+data State
+  | At: Nat -> Cursor -> State
+
+proof walk-step: forall f. (act: f) -> (fixed: f) -> (acc: Nat) -> (i: Nat) ->
+  (limit: Nat) -> (reply: Nat) -> (op: Nat) -> (stop: Bool) -> (same: Eq act fixed) ->
+  Eq (Branch stop (Exit acc)
+        (Event op (Back (Pack act (At (acc + i) (Position (i + 1) limit reply))))))
+     (Branch stop (Exit acc)
+        (Event op (Back (Pack fixed (At (i + acc) (Position (1 + i) limit reply))))))
+walk-step act fixed acc i limit reply op stop same = by grind
+
+main: Int
+main = 0
+
+-- A finished segment can pass control to its next sibling. A stopped
+-- segment records its final operation and accumulator, with no tail.
+-- The event type can include the callback argument and its reply.
+data Segment e b
+  | Exhausted: Segment e b
+  | Advanced: e -> b -> Segment e b -> Segment e b
+  | Stopped: e -> b -> Segment e b
+
+-- Both sides of a regrouping reduce to the same event and state
+-- followed by equivalent tails. The recursive proof in
+-- lib_foldable/segment_laws discharges the reduction premises.
+proof regroup-advance: forall e b. (op: e) -> (acc: b) ->
+  (xs: Segment e b) -> (ys: Segment e b) ->
+  (left: Segment e b) -> (right: Segment e b) ->
+  (l: Eq left (Advanced op acc xs)) -> (r: Eq right (Advanced op acc ys)) ->
+  (ih: Eq xs ys) -> Eq left right
+regroup-advance op acc xs ys left right l r ih = by grind
+
+proof regroup-stop: forall e b. (op: e) -> (result: b) ->
+  (left: Segment e b) -> (right: Segment e b) ->
+  (l: Eq left (Stopped op result)) -> (r: Eq right (Stopped op result)) ->
+  Eq left right
+regroup-stop op result left right l r = by grind
+
+-- Natural-number representation lemmas. The backend separately checks
+-- that the literal fits and that the other operand is an immediate.
+proof tag-injective: (x: Nat) -> (y: Nat) ->
+  (same: Eq (x + x + 1) (y + y + 1)) -> Eq x y
+tag-injective x y same = by grind
+
+proof tag-order: (x: Nat) -> (y: Nat) ->
+  (less: x < y) -> x + x + 1 < y + y + 1
+tag-order x y less = by grind
+
+proof box-above-immediate: (limit: Nat) -> (x: Nat) -> (y: Nat) ->
+  (boxed: limit < x) -> (small: y <= limit) -> y < x
+box-above-immediate limit x y boxed small = by grind
+
+-- A product update is one pull followed by the two consumers in order.
+-- Replies are arbitrary. Reconstruction must keep both, even if the
+-- final result function later discards one of them.
+data Two s t
+  | PairState: s -> t -> Two s t
+
+proof product-yield: forall e r f s t. (read: e) -> (first: e) -> (second: e) ->
+  (step: f) -> (left: s) -> (right: t) -> (fields: Two s t) ->
+  (rebuild: Eq fields (PairState left right)) ->
+  (done: Bool) -> (result: r) ->
+  Eq (Event read (Branch done (Exit result) (Event first (Event second (Back (Pack step fields))))))
+     (Event read (Branch done (Exit result) (Event first (Event second (Back (Pack step (PairState left right)))))))
+product-yield read first second step left right fields rebuild done result = by grind
+
+-- Local induction step for an accumulator version of a pure Nat sum.
+-- Moving the pending addition is only justified for this algebra.
+proof accumulate-sum: (acc: Nat) -> (x: Nat) -> (rest: Nat) ->
+  Eq ((acc + x) + rest) (acc + (x + rest))
+accumulate-sum acc x rest = by grind
+
+proof accumulate-product: (acc: Nat) -> (x: Nat) -> (rest: Nat) ->
+  Eq ((acc * x) * rest) (acc * (x * rest))
+accumulate-product acc x rest = by ring
+
+-- The effect status cannot change between adjacent guard reads. On a
+-- yield, the return sentinel is the same at every recursive frame.
+guard-result: Nat -> Nat -> Nat
+guard-result status value = if status == 0 then value else 0
+
+proof guard-pass: (status: Nat) -> (value: Nat) ->
+  (pass: Eq (guard-result status value) value) ->
+  Eq (guard-result status (guard-result status value)) (guard-result status value)
+guard-pass status value pass = by grind
+
+proof guard-stop: (status: Nat) -> (value: Nat) ->
+  (stop: Eq (guard-result status value) 0) -> (fixed: Eq (guard-result status 0) 0) ->
+  Eq (guard-result status (guard-result status value)) (guard-result status value)
+guard-stop status value stop fixed = by grind
+
+-- Rejoining a tail continuation changes only the normal successor.
+-- The captured continuation (including its environment) and abort
+-- outcome are the original observations, even for multiple resumptions.
+proof resume-edge: forall e r f s. (request: e) -> (normal: Bool) -> (capture: Bool) ->
+  (saved: Observation e r f s) -> (abort: r) ->
+  (callee: f) -> (worker: f) -> (args: s) -> (slots: s) ->
+  (self: Eq callee worker) -> (transfer: Eq args slots) ->
+  Eq (Event request (Branch normal (Back (Pack callee args)) (Branch capture saved (Exit abort))))
+     (Event request (Branch normal (Back (Pack worker slots)) (Branch capture saved (Exit abort))))
+resume-edge request normal capture saved abort callee worker args slots self transfer = by grind

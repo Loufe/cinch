@@ -1,0 +1,131 @@
+-- | cinch/refactor/sweep: renamed symbols written inside text.
+--
+-- Object roots, lookup tables, and diagnostics spell a declaration as
+-- `module.name`, as `module/name`, or in the linker's escaped form. Those
+-- spellings name exactly one declaration, so they are rewritten wherever
+-- they appear whole. A bare kebab-case name is rewritten to its qualified
+-- form only on request, and only when one declaration had that name.
+
+import algebra/semigroup ((<>))
+import cinch/library
+import cinch/refactor/types
+import data/bool as bool
+import data/bytes as bytes
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list as list
+import data/string (concat-all, from-bytes, to-bytes)
+import text/lex (bytes-slice)
+import text/scan (string-contains, string-drop, string-split-on, string-take)
+
+export SweepTable (..), sweep-table, sweep-text
+
+data SweepTable = {
+  sw-paths: HashMap String String,
+  sw-bare: HashMap String (Option String),
+}
+
+add-paths: HashMap String String -> RenameOp -> HashMap String String
+add-paths acc op = list/foldl (\seen (old, new) -> hash-map/insert old new seen) acc
+  (list/zip (symbol-spellings op.rename-module op.rename-from) (symbol-spellings op.rename-module op.rename-to))
+
+last-segment: String -> String
+last-segment path = case list/last (string-split-on "/" path) of Some s -> s; None -> path
+
+add-bare: HashMap String (Option String) -> RenameOp -> HashMap String (Option String)
+add-bare acc op =
+  if bool/not (string-contains "-" op.rename-from) then acc
+  else hash-map/insert op.rename-from (case hash-map/lookup op.rename-from acc of
+    Some _ -> None
+    None -> Some (last-segment op.rename-module <> "/" <> op.rename-to)) acc
+
+sweep-table: Bool -> Bool -> list/List RenameOp -> SweepTable
+sweep-table qualified kebab ops =
+  let named = list/filter (\op -> (op: RenameOp).rename-kind /= "field") ops
+  in SweepTable (if qualified then list/foldl add-paths empty named else empty)
+       (if kebab then list/foldl add-bare empty named else empty)
+
+-- Letters, digits, and the marks that occur inside a written symbol:
+-- `_ - $ . /`.
+symbol-byte?: Nat -> Bool
+symbol-byte? b = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+  || b == 95 || b == 45 || b == 36 || b == 46 || b == 47
+
+-- `m.` and `i.` mark a global symbol's phase in front of its path.
+phase-prefix: String -> (String, String)
+phase-prefix run =
+  if string-take 1 (string-drop 1 run) == "." then (string-take 2 run, string-drop 2 run) else ("", run)
+
+-- The longest prefix of `run` ending at a dot that names a symbol, so a
+-- derived name such as `data/list.old.lambda1` follows its owner.
+#[diverges]
+rename-path: SweepTable -> String -> String -> Option String
+rename-path table run suffix = case hash-map/lookup run table.sw-paths of
+  Some next -> Some (next <> suffix)
+  None -> case last-dot run of
+    None -> None
+    Some (before, after) -> rename-path table before ("." <> after <> suffix)
+
+last-dot: String -> Option (String, String)
+last-dot run = case list/reverse (string-split-on "." run) of
+  after : first : rest -> Some (join-dots (list/reverse (first : rest)), after)
+  _ -> None
+
+join-dots: list/List String -> String
+join-dots parts = case parts of
+  [] -> ""
+  [one] -> one
+  p : rest -> p <> "." <> join-dots rest
+
+rename-run: SweepTable -> String -> Option String
+rename-run table run =
+  let (phase, path) = phase-prefix run
+  in case rename-path table path "" of
+    Some next -> Some (phase <> next)
+    None -> case hash-map/lookup run table.sw-bare of
+      Some (Some next) -> Some next
+      _ -> None
+
+punctuation?: Nat -> Bool
+punctuation? b = b == 46 || b == 47 || b == 45
+
+data Sweep = {
+  sp-kept: Nat,
+  sp-out: list/List String,
+  sp-count: Nat,
+}
+
+piece: Bytes -> Nat -> Nat -> String
+piece src start stop = case from-bytes (bytes-slice src (offset-u64 start) (offset-u64 stop)) of
+  Some text -> text
+  None -> ""
+
+-- A mark that ends a run is the sentence's, not the symbol's.
+#[diverges]
+settle-run: SweepTable -> Bytes -> Nat -> Nat -> Sweep -> Sweep
+settle-run table src start stop st =
+  if stop <= start then st
+  else if punctuation? (byte-at src (saturating-sub stop 1)) then settle-run table src start (saturating-sub stop 1) st
+  else case rename-run table (piece src start stop) of
+    None -> st
+    Some next -> Sweep stop (next : piece src st.sp-kept start : st.sp-out) (st.sp-count + 1)
+
+#[diverges]
+sweep-from: SweepTable -> Bytes -> Nat -> Nat -> Nat -> Sweep -> Sweep
+sweep-from table src size start at st =
+  if at >= size then settle-run table src start size st
+  else if symbol-byte? (byte-at src at) then sweep-from table src size start (at + 1) st
+  else sweep-from table src size (at + 1) (at + 1) (settle-run table src start at st)
+
+byte-at: Bytes -> Nat -> Nat
+byte-at src at = case decide (at < bytes/len src) of
+  Yes _ -> bytes/get src at
+  No _ -> 0
+
+-- The rewritten text and the number of names changed, or nothing.
+sweep-text: SweepTable -> String -> Option (String, Nat)
+sweep-text table text =
+  let src = to-bytes text
+      done = sweep-from table src (bytes/len src) 0 0 (Sweep 0 [] 0)
+  in if done.sp-count == 0 then None
+     else Some (concat-all (list/reverse (piece src done.sp-kept (bytes/len src) : done.sp-out)), done.sp-count)

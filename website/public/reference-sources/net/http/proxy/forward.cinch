@@ -1,0 +1,1138 @@
+-- | Zero-allocation (`#[no-alloc]`) L7 HTTP/1.1 Streaming Reverse Proxy
+-- Forwarder & L4 Zero-Copy Passthrough (`io_uring` `SPLICE` pair builder +
+-- portable/macOS DMA bidirectional relay with `SHUT_WR` half-close propagation
+-- and high/low watermark backpressure).
+--
+-- L7 RFC 9110 §7.6.1 compliance:
+--   * Strips all hop-by-hop headers: `Connection`, `Keep-Alive`,
+--     `Proxy-Connection`, `Transfer-Encoding`, `TE`, `Trailer`,
+--     `Proxy-Authenticate`, `Proxy-Authorization`, `Upgrade` (unless explicit
+--     WebSocket / protocol upgrade is enabled), PLUS any custom header names
+--     nominated in the request/response `Connection:` field value.
+--   * Injects `X-Forwarded-For` (appending to existing value if present),
+--     `X-Forwarded-Proto` (`http` / `https`), and `Via: 1.1 cinch-proxy`
+--     directly into the caller's DMA transmit buffer with zero heap allocation.
+--   * Enforces hysteresis backpressure (`high_water` / `low_water`) on bounded
+--     DMA ring buffers so a fast upstream can never OOM a slow client.
+--   * Cleanly maps upstream failure / circuit-open / timeout to RFC-compliant
+--     `502 Bad Gateway`, `503 Service Unavailable`, and `504 Gateway Timeout`
+--     responses.
+--
+-- L4 zero-copy passthrough:
+--   * `proxy-l4-splice-plan` and `proxy-l4-splice-step`: emit exact 64-byte
+--     Linux `io_uring` linked `IORING_OP_SPLICE` SQE pairs (`src -> pipe-wr`
+--     with `IOSQE_IO_LINK`, followed by `pipe-rd -> dst`, `off = -1`,
+--     `SPLICE_F_MOVE | SPLICE_F_NONBLOCK`) directly into `Engine.Reactor.Linux`.
+--   * `proxy-l4-relay-dma`: live macOS/portable DMA bidirectional zero-alloc
+--     relay over `Engine.Reactor.Darwin` non-blocking sockets with hysteresis
+--     backpressure and POSIX `shutdown(fd, SHUT_WR)` half-close propagation.
+
+import engine/reactor/linux as linux
+import data/bool
+import data/core
+import data/machine
+import engine/reactor/darwin (recv-dma, send-dma)
+import engine/reactor/linux (iosqe-io-link)
+import engine/simd/scan
+import engine/types
+import net/http/types (
+  hdr-connection, hdr-proxy-authenticate, hdr-proxy-authorization, hdr-te, hdr-transfer-encoding,
+  hdr-upgrade, hdr-via, known-header-match-dma, req-flag-chunked, req-flag-upgrade)
+import net/http/v1/parser (
+  ok, RequestView, request-view-has-header, request-view-has-flag, request-view-header-at)
+import net/http/v1/conn (
+  write-chunked-header-dma, write-connection-header-dma, write-header-raw-dma, write-crlf-dma,
+  write-bytes-dma)
+import net/http/proxy/maglev as maglev
+import net/http/proxy/pool as pool
+import prim/atomic
+
+-- Proxy error codes & status mapping
+export err-none, err-upstream-fail, err-circuit-open
+export err-timeout, err-pool-full, err-bad-response
+export error-to-status, write-error-response-dma
+
+-- Hop-by-hop classification & L7 zero-alloc DMA request/response rewriting
+export is-hop-by-hop-header, header-in-connection-list
+export rewrite-request-dma, rewrite-response-dma
+
+-- Bounded DMA Backpressure Ring Buffer (high-water / low-water hysteresis)
+export RingMeta (..), ring-slot-stride
+export ring-init, ring-load, ring-buffered, ring-free-space
+export ring-is-paused, ring-write-dma, ring-read-dma
+
+-- L4 Zero-Copy Passthrough (Linux io_uring SPLICE + macOS/portable DMA relay)
+export splice-f-move, splice-f-nonblock, splice-off-none
+export l4-splice-ok, l4-splice-sq-full, l4-splice-invalid
+export l4-relay-active, l4-relay-done, l4-relay-error
+export l4-relay-state-stride
+export SplicePairPlan (..)
+export l4-splice-plan, l4-splice-step
+export shutdown-wr
+export l4-relay-init, l4-relay-dma
+export l4-relay-bytes-c2u, l4-relay-bytes-u2c
+export l4-relay-c2u-paused, l4-relay-u2c-paused
+export l4-relay-upstream-shut-wr, l4-relay-client-shut-wr
+
+-- =========================================================================
+-- 0. Internal #[no-alloc] boolean, byte-packing & DMA copy helpers
+-- =========================================================================
+
+#[inline(always)]
+#[no-alloc]
+b-true: Bool
+b-true = eq-u32 0 0
+
+#[inline(always)]
+#[no-alloc]
+b-false: Bool
+b-false = eq-u32 0 1
+
+#[inline(always)]
+#[no-alloc]
+both: Bool -> Bool -> Bool
+both a b = if a then b else b-false
+
+#[inline(always)]
+#[no-alloc]
+either: Bool -> Bool -> Bool
+either a b = if a then b-true else b
+
+#[inline(always)]
+#[no-alloc]
+not-b: Bool -> Bool
+not-b a = if a then b-false else b-true
+
+#[inline(always)]
+#[no-alloc]
+ascii-lower: U8 -> U8
+ascii-lower b =
+  if lt-u8 (wrapping-sub-u8 b 65) 26 then bit-or-u8 b 32 else b
+
+#[inline(always)]
+#[no-alloc]
+is-ows: U8 -> Bool
+is-ows b = either (eq-u8 b 32) (eq-u8 b 9)
+
+#[inline(always)]
+#[no-alloc]
+load-u8-at: I64 -> U32 -> [MVar] U8
+load-u8-at base off = raw-load-u8 (wrapping-add-i64 base (u32-to-i64 off))
+
+#[inline(always)]
+#[no-alloc]
+pack-le4: U8 -> U8 -> U8 -> U8 -> U32
+pack-le4 c0 c1 c2 c3 =
+  bit-or-u32
+    (bit-or-u32 (u8-to-u32 c0) (wrapping-shl-u32 (u8-to-u32 c1) 8))
+    (bit-or-u32 (wrapping-shl-u32 (u8-to-u32 c2) 16) (wrapping-shl-u32 (u8-to-u32 c3) 24))
+
+#[inline(always)]
+#[no-alloc]
+pack-le8: U8 -> U8 -> U8 -> U8 -> U8 -> U8 -> U8 -> U8 -> U64
+pack-le8 c0 c1 c2 c3 c4 c5 c6 c7 =
+  let lo = u32-to-u64 (pack-le4 c0 c1 c2 c3) in
+  let hi = u32-to-u64 (pack-le4 c4 c5 c6 c7) in
+  bit-or-u64 lo (wrapping-shl-u64 hi 32)
+
+#[inline(always)]
+#[no-alloc]
+put1: I64 -> U32 -> U8 -> [MVar] U32
+put1 base pos b0 = do
+  _0 <- raw-store-u8 (wrapping-add-i64 base (u32-to-i64 pos)) b0
+  wrapping-add-u32 pos 1
+
+#[inline(always)]
+#[no-alloc]
+put2: I64 -> U32 -> U8 -> U8 -> [MVar] U32
+put2 base pos b0 b1 = do
+  p1 <- put1 base pos b0
+  put1 base p1 b1
+
+#[inline(always)]
+#[no-alloc]
+put3: I64 -> U32 -> U8 -> U8 -> U8 -> [MVar] U32
+put3 base pos b0 b1 b2 = do
+  p2 <- put2 base pos b0 b1
+  put1 base p2 b2
+
+#[inline(always)]
+#[no-alloc]
+put4: I64 -> U32 -> U8 -> U8 -> U8 -> U8 -> [MVar] U32
+put4 base pos b0 b1 b2 b3 = do
+  _0 <- raw-store-u32 (wrapping-add-i64 base (u32-to-i64 pos)) (pack-le4 b0 b1 b2 b3)
+  wrapping-add-u32 pos 4
+
+#[inline(always)]
+#[no-alloc]
+put8: I64 -> U32 -> U8 -> U8 -> U8 -> U8 -> U8 -> U8 -> U8 -> U8 -> [MVar] U32
+put8 base pos b0 b1 b2 b3 b4 b5 b6 b7 = do
+  _0 <- raw-store-u64 (wrapping-add-i64 base (u32-to-i64 pos)) (pack-le8 b0 b1 b2 b3 b4 b5 b6 b7)
+  wrapping-add-u32 pos 8
+
+#[no-alloc]
+dma-copy-raw: I64 -> I64 -> U32 -> [MVar] Unit
+dma-copy-raw dst src rem =
+  if ge-u32 rem 16 then do
+    v <- raw-load-u128 src
+    _0 <- raw-store-u128 dst v
+    dma-copy-raw (wrapping-add-i64 dst 16) (wrapping-add-i64 src 16) (wrapping-sub-u32 rem 16)
+  else if ge-u32 rem 8 then do
+    v <- raw-load-u64 src
+    _0 <- raw-store-u64 dst v
+    dma-copy-raw (wrapping-add-i64 dst 8) (wrapping-add-i64 src 8) (wrapping-sub-u32 rem 8)
+  else if gt-u32 rem 0 then do
+    v <- raw-load-u8 src
+    _0 <- raw-store-u8 dst v
+    dma-copy-raw (wrapping-add-i64 dst 1) (wrapping-add-i64 src 1) (wrapping-sub-u32 rem 1)
+  else ()
+
+-- POSIX `shutdown(fd, how)` FFI binding (`SHUT_WR = 1` on Darwin & Linux).
+foreign import ccall "shutdown" io-shutdown: I32 -> I32 -> [IO] I32
+
+-- | Half-close the write side (`SHUT_WR = 1`) of socket `fd`.
+shutdown-wr: Fd -> [IO] I32
+shutdown-wr fd =
+  if not (fd-is-valid fd) then -9
+  else io-shutdown fd.fd-raw 1
+
+-- =========================================================================
+-- 1. Proxy Error Codes & 502 / 503 / 504 Zero-Alloc Response Writer
+-- =========================================================================
+
+#[no-alloc]
+err-none: U8
+err-none = 0
+
+#[no-alloc]
+err-upstream-fail: U8
+err-upstream-fail = 1
+
+#[no-alloc]
+err-circuit-open: U8
+err-circuit-open = 2
+
+#[no-alloc]
+err-timeout: U8
+err-timeout = 3
+
+#[no-alloc]
+err-pool-full: U8
+err-pool-full = 4
+
+#[no-alloc]
+err-bad-response: U8
+err-bad-response = 5
+
+-- | Map a proxy failure reason to its canonical HTTP status code
+-- (`502 Bad Gateway`, `503 Service Unavailable`, or `504 Gateway Timeout`).
+#[inline(always)]
+#[no-alloc]
+error-to-status: U8 -> U16
+error-to-status err =
+  if eq-u8 err err-circuit-open then 503
+  else if eq-u8 err err-pool-full then 503
+  else if eq-u8 err err-timeout then 504
+  else 502
+
+-- | Write a complete HTTP/1.1 `502 Bad Gateway`, `503 Service Unavailable`,
+-- or `504 Gateway Timeout` response directly into DMA buffer `[base+pos, base+cap)`.
+-- Returns updated `pos`, or `cap + 1` on buffer overflow. Zero heap allocations.
+#[no-alloc]
+write-error-response-dma: I64 -> U32 -> U32 -> U16 -> [MVar] U32
+write-error-response-dma base pos cap status =
+  let rem = saturating-sub-u32 cap pos in
+  if eq-u16 status 503 then
+    -- "HTTP/1.1 503 Service Unavailable\r\n" (34)
+    -- "Content-Length: 19\r\n" (20)
+    -- "Connection: close\r\n" (19)
+    -- "Via: 1.1 cinch-proxy\r\n\r\n" (24)
+    -- "Service Unavailable" (19) => total 116 bytes
+    if lt-u32 rem 116 then wrapping-add-u32 cap 1
+    else do
+      p0 <- put8 base pos 72 84 84 80 47 49 46 49 -- "HTTP/1.1"
+      p1 <- put8 base p0 32 53 48 51 32 83 101 114 -- " 503 Ser"
+      p2 <- put8 base p1 118 105 99 101 32 85 110 97 -- "vice Una"
+      p3 <- put8 base p2 118 97 105 108 97 98 108 101 -- "vailable"
+      p4 <- put2 base p3 13 10
+      p5 <- put8 base p4 67 111 110 116 101 110 116 45 -- "Content-"
+      p6 <- put8 base p5 76 101 110 103 116 104 58 32 -- "Length: "
+      p7 <- put4 base p6 49 57 13 10 -- "19\r\n"
+      p8 <- put8 base p7 67 111 110 110 101 99 116 105 -- "Connecti"
+      p9 <- put8 base p8 111 110 58 32 99 108 111 115 -- "on: clos"
+      p10 <- put3 base p9 101 13 10 -- "e\r\n"
+      p11 <- put8 base p10 86 105 97 58 32 49 46 49 -- "Via: 1.1"
+      p12 <- put8 base p11 32 99 105 110 99 104 45 112 -- " cinch-p"
+      p13 <- put8 base p12 114 111 120 121 13 10 13 10 -- "roxy\r\n\r\n"
+      p14 <- put8 base p13 83 101 114 118 105 99 101 32 -- "Service "
+      p15 <- put8 base p14 85 110 97 118 97 105 108 97 -- "Unavaila"
+      put3 base p15 98 108 101 -- "ble"
+  else if eq-u16 status 504 then
+    -- "HTTP/1.1 504 Gateway Timeout\r\n" (30)
+    -- "Content-Length: 15\r\n" (20)
+    -- "Connection: close\r\n" (19)
+    -- "Via: 1.1 cinch-proxy\r\n\r\n" (24)
+    -- "Gateway Timeout" (15) => total 108 bytes
+    if lt-u32 rem 108 then wrapping-add-u32 cap 1
+    else do
+      p0 <- put8 base pos 72 84 84 80 47 49 46 49 -- "HTTP/1.1"
+      p1 <- put8 base p0 32 53 48 52 32 71 97 116 -- " 504 Gat"
+      p2 <- put8 base p1 101 119 97 121 32 84 105 109 -- "eway Tim"
+      p3 <- put4 base p2 101 111 117 116 -- "eout"
+      p4 <- put2 base p3 13 10
+      p5 <- put8 base p4 67 111 110 116 101 110 116 45
+      p6 <- put8 base p5 76 101 110 103 116 104 58 32
+      p7 <- put4 base p6 49 53 13 10 -- "15\r\n"
+      p8 <- put8 base p7 67 111 110 110 101 99 116 105
+      p9 <- put8 base p8 111 110 58 32 99 108 111 115
+      p10 <- put3 base p9 101 13 10
+      p11 <- put8 base p10 86 105 97 58 32 49 46 49
+      p12 <- put8 base p11 32 99 105 110 99 104 45 112
+      p13 <- put8 base p12 114 111 120 121 13 10 13 10
+      p14 <- put8 base p13 71 97 116 101 119 97 121 32 -- "Gateway "
+      p15 <- put4 base p14 84 105 109 101 -- "Time"
+      put3 base p15 111 117 116 -- "out"
+  else
+    -- Default: 502 Bad Gateway
+    -- "HTTP/1.1 502 Bad Gateway\r\n" (26)
+    -- "Content-Length: 11\r\n" (20)
+    -- "Connection: close\r\n" (19)
+    -- "Via: 1.1 cinch-proxy\r\n\r\n" (24)
+    -- "Bad Gateway" (11) => total 100 bytes
+    if lt-u32 rem 100 then wrapping-add-u32 cap 1
+    else do
+      p0 <- put8 base pos 72 84 84 80 47 49 46 49 -- "HTTP/1.1"
+      p1 <- put8 base p0 32 53 48 50 32 66 97 100 -- " 502 Bad"
+      p2 <- put8 base p1 32 71 97 116 101 119 97 121 -- " Gateway"
+      p3 <- put2 base p2 13 10
+      p4 <- put8 base p3 67 111 110 116 101 110 116 45
+      p5 <- put8 base p4 76 101 110 103 116 104 58 32
+      p6 <- put4 base p5 49 49 13 10 -- "11\r\n"
+      p7 <- put8 base p6 67 111 110 110 101 99 116 105
+      p8 <- put8 base p7 111 110 58 32 99 108 111 115
+      p9 <- put3 base p8 101 13 10
+      p10 <- put8 base p9 86 105 97 58 32 49 46 49
+      p11 <- put8 base p10 32 99 105 110 99 104 45 112
+      p12 <- put8 base p11 114 111 120 121 13 10 13 10
+      p13 <- put8 base p12 66 97 100 32 71 97 116 101 -- "Bad Gate"
+      put3 base p13 119 97 121 -- "way"
+
+-- =========================================================================
+-- 2. RFC 9110 §7.6.1 Hop-by-Hop Stripping & L7 DMA Header Rewriting
+-- =========================================================================
+
+#[inline(always)]
+#[no-alloc]
+eq-ci1: I64 -> U32 -> U8 -> [MVar] Bool
+eq-ci1 base off c = eq-u8 (ascii-lower (load-u8-at base off)) c
+
+#[inline(always)]
+#[no-alloc]
+eq-ci4: I64 -> U32 -> U8 -> U8 -> U8 -> U8 -> [MVar] Bool
+eq-ci4 base off c0 c1 c2 c3 =
+  both
+    (both (eq-ci1 base off c0) (eq-ci1 base (wrapping-add-u32 off 1) c1))
+    (both (eq-ci1 base (wrapping-add-u32 off 2) c2) (eq-ci1 base (wrapping-add-u32 off 3) c3))
+
+#[no-alloc]
+is-name-keep-alive: I64 -> U32 -> U32 -> [MVar] Bool
+is-name-keep-alive base off len =
+  if ne-u32 len 10 then b-false
+  else
+    both
+      (both (eq-ci4 base off 107 101 101 112) (eq-ci4 base (wrapping-add-u32 off 4) 45 97 108 105))
+      (both (eq-ci1 base (wrapping-add-u32 off 8) 118) (eq-ci1 base (wrapping-add-u32 off 9) 101))
+
+#[no-alloc]
+is-name-proxy-connection: I64 -> U32 -> U32 -> [MVar] Bool
+is-name-proxy-connection base off len =
+  if ne-u32 len 16 then b-false
+  else
+    both
+      (both (eq-ci4 base off 112 114 111 120) (eq-ci4 base (wrapping-add-u32 off 4) 121 45 99 111))
+      (both (eq-ci4 base (wrapping-add-u32 off 8) 110 110 101 99) (eq-ci4 base (wrapping-add-u32 off 12) 116 105 111 110))
+
+#[no-alloc]
+is-name-trailer: I64 -> U32 -> U32 -> [MVar] Bool
+is-name-trailer base off len =
+  if ne-u32 len 7 then b-false
+  else
+    both
+      (eq-ci4 base off 116 114 97 105)
+      (both (eq-ci1 base (wrapping-add-u32 off 4) 108)
+        (both (eq-ci1 base (wrapping-add-u32 off 5) 101) (eq-ci1 base (wrapping-add-u32 off 6) 114)))
+
+#[no-alloc]
+is-name-x-forwarded-for: I64 -> U32 -> U32 -> [MVar] Bool
+is-name-x-forwarded-for base off len =
+  if ne-u32 len 15 then b-false
+  else
+    both
+      (both (eq-ci4 base off 120 45 102 111) (eq-ci4 base (wrapping-add-u32 off 4) 114 119 97 114))
+      (both (eq-ci4 base (wrapping-add-u32 off 8) 100 101 100 45)
+        (both (eq-ci1 base (wrapping-add-u32 off 12) 102)
+          (both (eq-ci1 base (wrapping-add-u32 off 13) 111) (eq-ci1 base (wrapping-add-u32 off 14) 114))))
+
+#[no-alloc]
+is-name-x-forwarded-proto: I64 -> U32 -> U32 -> [MVar] Bool
+is-name-x-forwarded-proto base off len =
+  if ne-u32 len 17 then b-false
+  else
+    both
+      (both (eq-ci4 base off 120 45 102 111) (eq-ci4 base (wrapping-add-u32 off 4) 114 119 97 114))
+      (both (eq-ci4 base (wrapping-add-u32 off 8) 100 101 100 45)
+        (both (eq-ci4 base (wrapping-add-u32 off 12) 112 114 111 116)
+          (eq-ci1 base (wrapping-add-u32 off 16) 111)))
+
+-- | Classify whether a header (`known-id`, DMA name `[rx-base+name-off, +name-len)`)
+-- is an RFC 9110 §7.6.1 hop-by-hop header that MUST be stripped by a proxy.
+-- Preserves `Upgrade` only when `allow-upgrade` is `True`.
+#[no-alloc]
+is-hop-by-hop-header: U8 -> I64 -> U32 -> U32 -> Bool -> [MVar] Bool
+is-hop-by-hop-header known rx-base name-off name-len allow-upgrade =
+  if eq-u8 known hdr-connection then b-true
+  else if eq-u8 known hdr-transfer-encoding then b-true
+  else if eq-u8 known hdr-te then b-true
+  else if eq-u8 known hdr-proxy-authenticate then b-true
+  else if eq-u8 known hdr-proxy-authorization then b-true
+  else if eq-u8 known hdr-upgrade then not-b allow-upgrade
+  else if is-name-keep-alive rx-base name-off name-len then b-true
+  else if is-name-proxy-connection rx-base name-off name-len then b-true
+  else if is-name-trailer rx-base name-off name-len then b-true
+  else b-false
+
+#[no-alloc]
+skip-ows-fwd: I64 -> U32 -> U32 -> [MVar] U32
+skip-ows-fwd base pos end =
+  if lt-u32 pos end then
+    if is-ows (load-u8-at base pos) then skip-ows-fwd base (wrapping-add-u32 pos 1) end
+    else pos
+  else end
+
+#[no-alloc]
+trim-ows-back: I64 -> U32 -> U32 -> [MVar] U32
+trim-ows-back base start pos =
+  if gt-u32 pos start then
+    let prev = wrapping-sub-u32 pos 1 in
+    if is-ows (load-u8-at base prev) then trim-ows-back base start prev
+    else pos
+  else start
+
+-- Check if `target-name` appears as a comma-separated token inside a `Connection:` value.
+#[no-alloc]
+#[diverges]
+match-conn-tokens: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> [MVar] Bool
+match-conn-tokens rx-base pos end name-base name-off name-len = do
+  t-start <- skip-ows-fwd rx-base pos end
+  if ge-u32 t-start end then b-false
+    else do
+      comma <- dma-find-byte rx-base t-start end 44
+      let seg-end = if ge-i32 comma 0 then wrapping-i32-to-u32 comma else end
+      t-end <- trim-ows-back rx-base t-start seg-end
+      let t-len = wrapping-sub-u32 t-end t-start
+      if both (eq-u32 t-len name-len) (dma-ascii-eq-nocase rx-base t-start name-base name-off name-len) then
+          b-true
+        else if ge-i32 comma 0 then
+          match-conn-tokens rx-base (wrapping-add-u32 seg-end 1) end name-base name-off name-len
+        else b-false
+
+-- | Check whether header name `[rx-base+name-off, +name-len)` is nominated as
+-- hop-by-hop inside any `Connection:` header present in `rv` (RFC 9110 §7.6.1).
+#[no-alloc]
+#[diverges]
+scan-conn-headers: RequestView -> I64 -> U32 -> U32 -> U16 -> [MVar] Bool
+scan-conn-headers rv rx-base name-off name-len i =
+  if ge-u16 i rv.header-count then b-false
+  else do
+    hp <- request-view-header-at rv i
+    if eq-u8 hp.known hdr-connection then
+        let v-end = wrapping-add-u32 hp.val-off hp.val-len in
+        if match-conn-tokens rx-base hp.val-off v-end rx-base name-off name-len then b-true
+        else scan-conn-headers rv rx-base name-off name-len (wrapping-add-u16 i 1)
+      else scan-conn-headers rv rx-base name-off name-len (wrapping-add-u16 i 1)
+
+#[no-alloc]
+header-in-connection-list: RequestView -> I64 -> U32 -> U32 -> [MVar] Bool
+header-in-connection-list rv rx-base name-off name-len =
+  if not-b (request-view-has-header rv hdr-connection) then b-false
+  else scan-conn-headers rv rx-base name-off name-len 0
+
+-- Write `"<name>: <val>\r\n"` from DMA source slices into `tx-base[pos..cap)`.
+#[no-alloc]
+append-header-slice: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] U32
+append-header-slice tx-base pos cap rx-base name-off name-len val-off val-len =
+  write-header-raw-dma
+    tx-base pos cap
+    (wrapping-add-i64 rx-base (u32-to-i64 name-off)) name-len
+    (wrapping-add-i64 rx-base (u32-to-i64 val-off)) val-len
+
+-- Scan incoming headers for existing `X-Forwarded-For` or `Via` value offset/len
+-- (returns `0xFFFF` if not found).
+#[no-alloc]
+#[diverges]
+find-xff-index: RequestView -> I64 -> U16 -> [MVar] U16
+find-xff-index rv rx-base i =
+  if ge-u16 i rv.header-count then 65535
+  else do
+    hp <- request-view-header-at rv i
+    if is-name-x-forwarded-for rx-base hp.name-off hp.name-len then i
+      else find-xff-index rv rx-base (wrapping-add-u16 i 1)
+
+#[no-alloc]
+#[diverges]
+find-via-index: RequestView -> U16 -> [MVar] U16
+find-via-index rv i =
+  if ge-u16 i rv.header-count then 65535
+  else do
+    hp <- request-view-header-at rv i
+    if eq-u8 hp.known hdr-via then i
+      else find-via-index rv (wrapping-add-u16 i 1)
+
+-- Emit all non-hop-by-hop headers (skipping existing XFF, X-Forwarded-Proto, Via
+-- which are emitted canonically below).
+#[no-alloc]
+#[diverges]
+copy-filtered-headers: RequestView -> I64 -> I64 -> U32 -> U32 -> Bool -> U16 -> [MVar] U32
+copy-filtered-headers rv rx-base tx-base pos cap allow-upgrade i =
+  if gt-u32 pos cap then wrapping-add-u32 cap 1
+  else if ge-u16 i rv.header-count then pos
+  else do
+    hp <- request-view-header-at rv i
+    is-hbh <- is-hop-by-hop-header hp.known rx-base hp.name-off hp.name-len allow-upgrade
+    in-conn <- (
+      if both allow-upgrade (eq-u8 hp.known hdr-upgrade) then b-false
+      else header-in-connection-list rv rx-base hp.name-off hp.name-len)
+    is-xff <- is-name-x-forwarded-for rx-base hp.name-off hp.name-len
+    is-xfp <- is-name-x-forwarded-proto rx-base hp.name-off hp.name-len
+    let is-via = eq-u8 hp.known hdr-via
+    let skip = either (either is-hbh in-conn) (either is-xff (either is-xfp is-via))
+    next-pos <- (
+      if skip then pos
+      else append-header-slice tx-base pos cap rx-base hp.name-off hp.name-len hp.val-off hp.val-len)
+    copy-filtered-headers rv rx-base tx-base next-pos cap allow-upgrade (wrapping-add-u16 i 1)
+
+-- Write `"X-Forwarded-For: [<prev>, ]<client-ip>\r\n"`.
+#[no-alloc]
+write-xff-header: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> I64 -> U32 -> [MVar] U32
+write-xff-header tx-base pos cap rx-base prev-off prev-len ip-addr ip-len =
+  let extra = if gt-u32 prev-len 0 then wrapping-add-u32 prev-len 2 else 0 in
+  let need = wrapping-add-u32 (wrapping-add-u32 19 extra) ip-len in -- "X-Forwarded-For: " (17) + extra + ip + "\r\n" (2)
+  if gt-u32 need (saturating-sub-u32 cap pos) then wrapping-add-u32 cap 1
+  else do
+    p0 <- put8 tx-base pos 88 45 70 111 114 119 97 114 -- "X-Forwar"
+    p1 <- put8 tx-base p0 100 101 100 45 70 111 114 58 -- "ded-For:"
+    p2 <- put1 tx-base p1 32 -- " "
+    p3 <- (
+      if gt-u32 prev-len 0 then do
+        _c <- dma-copy-raw (wrapping-add-i64 tx-base (u32-to-i64 p2)) (wrapping-add-i64 rx-base (u32-to-i64 prev-off)) prev-len
+        put2 tx-base (wrapping-add-u32 p2 prev-len) 44 32 -- ", "
+      else p2)
+    _c2 <- dma-copy-raw (wrapping-add-i64 tx-base (u32-to-i64 p3)) ip-addr ip-len
+    put2 tx-base (wrapping-add-u32 p3 ip-len) 13 10
+
+-- Write `"X-Forwarded-Proto: http\r\n"` (25B) or `"X-Forwarded-Proto: https\r\n"` (26B).
+#[no-alloc]
+write-xfp-header: I64 -> U32 -> U32 -> Bool -> [MVar] U32
+write-xfp-header tx-base pos cap is-tls =
+  let need = if is-tls then (26: U32) else 25 in
+  if gt-u32 need (saturating-sub-u32 cap pos) then wrapping-add-u32 cap 1
+  else do
+    p0 <- put8 tx-base pos 88 45 70 111 114 119 97 114 -- "X-Forwar"
+    p1 <- put8 tx-base p0 100 101 100 45 80 114 111 116 -- "ded-Prot"
+    p2 <- put3 tx-base p1 111 58 32 -- "o: "
+    p3 <- put4 tx-base p2 104 116 116 112 -- "http"
+    if is-tls then put3 tx-base p3 115 13 10
+      else put2 tx-base p3 13 10
+
+-- Write `"Via: [<prev>, ]1.1 cinch-proxy\r\n"`.
+#[no-alloc]
+write-via-header: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> [MVar] U32
+write-via-header tx-base pos cap rx-base prev-off prev-len =
+  let extra = if gt-u32 prev-len 0 then wrapping-add-u32 prev-len 2 else 0 in
+  let need = wrapping-add-u32 22 extra in -- "Via: " (5) + extra + "1.1 cinch-proxy" (15) + "\r\n" (2)
+  if gt-u32 need (saturating-sub-u32 cap pos) then wrapping-add-u32 cap 1
+  else do
+    p0 <- put4 tx-base pos 86 105 97 58 -- "Via:"
+    p1 <- put1 tx-base p0 32 -- " "
+    p2 <- (
+      if gt-u32 prev-len 0 then do
+        _c <- dma-copy-raw (wrapping-add-i64 tx-base (u32-to-i64 p1)) (wrapping-add-i64 rx-base (u32-to-i64 prev-off)) prev-len
+        put2 tx-base (wrapping-add-u32 p1 prev-len) 44 32
+      else p1)
+    p3 <- put8 tx-base p2 49 46 49 32 99 105 110 99 -- "1.1 cinc"
+    p4 <- put8 tx-base p3 104 45 112 114 111 120 121 13 -- "h-proxy\r"
+    put1 tx-base p4 10
+
+-- Write `"Connection: Upgrade\r\n"` (21 bytes).
+#[no-alloc]
+write-conn-upgrade-header: I64 -> U32 -> U32 -> [MVar] U32
+write-conn-upgrade-header tx-base pos cap =
+  if gt-u32 21 (saturating-sub-u32 cap pos) then wrapping-add-u32 cap 1
+  else do
+    p0 <- put8 tx-base pos 67 111 110 110 101 99 116 105
+    p1 <- put8 tx-base p0 111 110 58 32 85 112 103 114
+    p2 <- put4 tx-base p1 97 100 101 13
+    put1 tx-base p2 10
+
+-- | Zero-allocation (`#[no-alloc]`) L7 HTTP/1.1 upstream request head
+-- rewriter: takes a parsed `RequestView` referencing `rx-base` and serializes
+-- the forwarded HTTP/1.1 request head into `tx-base[tx-pos..tx-cap)`:
+--   * Emits `<METHOD> <PATH>[?<QUERY>] HTTP/1.1\r\n`.
+--   * Copies all end-to-end headers, stripping RFC 9110 §7.6.1 hop-by-hop
+--     headers (`Connection`, `Keep-Alive`, `Proxy-Connection`,
+--     `Transfer-Encoding`, `TE`, `Trailer`, `Upgrade` unless `allow-upgrade`,
+--     plus any headers listed inside `Connection:`).
+--   * Re-emits `Transfer-Encoding: chunked` when incoming request is chunked,
+--     and `Connection: keep-alive` (or `Connection: Upgrade` when `allow-upgrade`).
+--   * Appends `X-Forwarded-For`, `X-Forwarded-Proto`, and `Via: 1.1 cinch-proxy`,
+--     followed by terminating `\r\n`.
+-- Returns new `tx-pos`, or `tx-cap + 1` on buffer overflow.
+#[no-alloc]
+rewrite-request-dma: RequestView
+  -> I64
+  -> I64
+  -> U32
+  -> U32
+  -> I64
+  -> U32
+  -> Bool
+  -> Bool
+  -> [MVar] U32
+rewrite-request-dma rv rx-base tx-base tx-pos tx-cap client-ip-addr client-ip-len is-tls allow-upgrade =
+  if ne-u8 rv.status ok then wrapping-add-u32 tx-cap 1
+  else
+    -- Request line: `<METHOD> <PATH>[?<QUERY>] HTTP/1.1\r\n`
+    let q-extra = if gt-u32 rv.query-len 0 then wrapping-add-u32 rv.query-len 1 else 0 in
+    let rline-len = wrapping-add-u32 (wrapping-add-u32 (wrapping-add-u32 rv.method-len 1) (wrapping-add-u32 rv.path-len q-extra)) 11 in
+    if gt-u32 rline-len (saturating-sub-u32 tx-cap tx-pos) then wrapping-add-u32 tx-cap 1
+    else do
+      _cm <- dma-copy-raw (wrapping-add-i64 tx-base (u32-to-i64 tx-pos)) (wrapping-add-i64 rx-base (u32-to-i64 rv.method-off)) rv.method-len
+      p1 <- put1 tx-base (wrapping-add-u32 tx-pos rv.method-len) 32
+      _cp <- dma-copy-raw (wrapping-add-i64 tx-base (u32-to-i64 p1)) (wrapping-add-i64 rx-base (u32-to-i64 rv.path-off)) rv.path-len
+      let p2 = wrapping-add-u32 p1 rv.path-len
+      p3 <- (
+        if gt-u32 rv.query-len 0 then do
+          pq <- put1 tx-base p2 63 -- '?'
+          _cq <- dma-copy-raw (wrapping-add-i64 tx-base (u32-to-i64 pq)) (wrapping-add-i64 rx-base (u32-to-i64 rv.query-off)) rv.query-len
+          wrapping-add-u32 pq rv.query-len
+        else p2)
+      p4 <- put8 tx-base p3 32 72 84 84 80 47 49 46 -- " HTTP/1."
+      p5 <- put3 tx-base p4 49 13 10 -- "1\r\n"
+      p6 <- copy-filtered-headers rv rx-base tx-base p5 tx-cap allow-upgrade 0
+      if gt-u32 p6 tx-cap then wrapping-add-u32 tx-cap 1
+        else do
+          -- Re-emit Transfer-Encoding: chunked if request uses chunked framing
+          p7 <- (
+            if request-view-has-flag rv req-flag-chunked then
+              write-chunked-header-dma tx-base p6 tx-cap
+            else p6)
+          if gt-u32 p7 tx-cap then wrapping-add-u32 tx-cap 1
+            else do
+              -- Upstream connection framing
+              p8 <- (
+                if both allow-upgrade (request-view-has-flag rv req-flag-upgrade) then
+                  write-conn-upgrade-header tx-base p7 tx-cap
+                else
+                  write-connection-header-dma tx-base p7 tx-cap b-true)
+              if gt-u32 p8 tx-cap then wrapping-add-u32 tx-cap 1
+                else do
+                  -- X-Forwarded-For
+                  xff-idx <- find-xff-index rv rx-base 0
+                  p9 <- (
+                    if eq-u16 xff-idx 65535 then
+                      write-xff-header tx-base p8 tx-cap rx-base 0 0 client-ip-addr client-ip-len
+                    else do
+                      xhp <- request-view-header-at rv xff-idx
+                      write-xff-header tx-base p8 tx-cap rx-base xhp.val-off xhp.val-len client-ip-addr client-ip-len)
+                  if gt-u32 p9 tx-cap then wrapping-add-u32 tx-cap 1
+                    else do
+                      -- X-Forwarded-Proto
+                      p10 <- write-xfp-header tx-base p9 tx-cap is-tls
+                      if gt-u32 p10 tx-cap then wrapping-add-u32 tx-cap 1
+                        else do
+                          -- Via: 1.1 cinch-proxy
+                          via-idx <- find-via-index rv 0
+                          p11 <- (
+                            if eq-u16 via-idx 65535 then
+                              write-via-header tx-base p10 tx-cap rx-base 0 0
+                            else do
+                              vhp <- request-view-header-at rv via-idx
+                              write-via-header tx-base p10 tx-cap rx-base vhp.val-off vhp.val-len)
+                          if gt-u32 p11 tx-cap then wrapping-add-u32 tx-cap 1
+                            else write-crlf-dma tx-base p11 tx-cap
+
+-- Rewrite an upstream HTTP/1.1 response head `[rx-base+rx-off, rx-base+rx-end)`
+-- into `tx-base[tx-pos..tx-cap)`, stripping hop-by-hop headers (preserving
+-- `Transfer-Encoding: chunked` if chunked and `Upgrade` if `allow-upgrade`)
+-- and appending `Via: 1.1 cinch-proxy` and `Connection: keep-alive|close`.
+-- Returns new `tx-pos`, or `0` if input is incomplete, or `tx-cap + 1` on error/overflow.
+#[no-alloc]
+#[diverges]
+rewrite-resp-headers-loop: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> Bool -> Bool -> [MVar] U32
+rewrite-resp-headers-loop rx-base pos end tx-base tx-pos tx-cap keep-alive allow-upgrade =
+  if gt-u32 tx-pos tx-cap then wrapping-add-u32 tx-cap 1
+  else if ge-u32 pos end then 0
+  else do
+    c0 <- load-u8-at rx-base pos
+    if eq-u8 c0 13 then
+        let lf = wrapping-add-u32 pos 1 in
+        if ge-u32 lf end then 0
+        else if ne-u8 (load-u8-at rx-base lf) 10 then wrapping-add-u32 tx-cap 1
+        else do
+          -- End of upstream headers: emit Connection + Via + CRLF + copy any trailing body
+          p1 <- write-connection-header-dma tx-base tx-pos tx-cap keep-alive
+          if gt-u32 p1 tx-cap then wrapping-add-u32 tx-cap 1
+            else do
+              p2 <- write-via-header tx-base p1 tx-cap rx-base 0 0
+              if gt-u32 p2 tx-cap then wrapping-add-u32 tx-cap 1
+                else do
+                  p3 <- write-crlf-dma tx-base p2 tx-cap
+                  if gt-u32 p3 tx-cap then wrapping-add-u32 tx-cap 1
+                    else
+                      let body-start = wrapping-add-u32 pos 2 in
+                      let body-rem = saturating-sub-u32 end body-start in
+                      if eq-u32 body-rem 0 then p3
+                      else write-bytes-dma tx-base p3 tx-cap (wrapping-add-i64 rx-base (u32-to-i64 body-start)) body-rem
+      else do
+        crlf <- dma-find-crlf rx-base pos end
+        if lt-i32 crlf 0 then 0
+          else do
+            let line-end = wrapping-i32-to-u32 crlf
+            colon <- dma-find-byte rx-base pos line-end 58
+            if lt-i32 colon 0 then wrapping-add-u32 tx-cap 1
+              else do
+                let cpos = wrapping-i32-to-u32 colon
+                let nlen = wrapping-sub-u32 cpos pos
+                known <- known-header-match-dma (wrapping-add-i64 rx-base (u32-to-i64 pos)) nlen
+                is-hbh <- is-hop-by-hop-header known rx-base pos nlen allow-upgrade
+                -- Keep Transfer-Encoding if upstream response is chunked; strip other hop-by-hop headers.
+                let keep-te = eq-u8 known hdr-transfer-encoding
+                next-tx <- (
+                  if both is-hbh (not-b keep-te) then tx-pos
+                  else do
+                    v-start <- skip-ows-fwd rx-base (wrapping-add-u32 cpos 1) line-end
+                    v-end <- trim-ows-back rx-base v-start line-end
+                    let vlen = wrapping-sub-u32 v-end v-start
+                    append-header-slice tx-base tx-pos tx-cap rx-base pos nlen v-start vlen)
+                rewrite-resp-headers-loop rx-base (wrapping-add-u32 line-end 2) end tx-base next-tx tx-cap keep-alive allow-upgrade
+
+-- | Zero-allocation (`#[no-alloc]`) L7 HTTP/1.1 response rewriter.
+-- Copies the upstream status line, strips hop-by-hop headers, appends
+-- `Connection:` + `Via: 1.1 cinch-proxy`, and copies any already-buffered body bytes.
+#[no-alloc]
+rewrite-response-dma: I64 -> U32 -> U32 -> I64 -> U32 -> U32 -> Bool -> Bool -> [MVar] U32
+rewrite-response-dma rx-base rx-off rx-end tx-base tx-pos tx-cap keep-alive allow-upgrade = do
+  sl-crlf <- dma-find-crlf rx-base rx-off rx-end
+  if lt-i32 sl-crlf 0 then 0
+    else do
+      let sl-end = wrapping-add-u32 (wrapping-i32-to-u32 sl-crlf) 2
+      let sl-len = wrapping-sub-u32 sl-end rx-off
+      p1 <- write-bytes-dma tx-base tx-pos tx-cap (wrapping-add-i64 rx-base (u32-to-i64 rx-off)) sl-len
+      if gt-u32 p1 tx-cap then wrapping-add-u32 tx-cap 1
+        else rewrite-resp-headers-loop rx-base sl-end rx-end tx-base p1 tx-cap keep-alive allow-upgrade
+
+-- =========================================================================
+-- 3. Bounded DMA Ring Buffer with High-Water / Low-Water Backpressure
+-- =========================================================================
+--
+-- Ring metadata slot (32 bytes at `meta-addr`):
+--   +0  : data-addr   :: I64 (backing DMA byte buffer)
+--   +8  : cap         :: U32 (capacity in bytes)
+--   +12 : head        :: U32 (read cursor in `0..cap-1`)
+--   +16 : len         :: U32 (buffered bytes in `0..cap`)
+--   +20 : high-water  :: U32 (pauses producer reads when `len >= high-water`)
+--   +24 : low-water   :: U32 (resumes producer reads when `len <= low-water`)
+--   +28 : read-paused :: U32 (0 = reading, 1 = backpressure active)
+
+#[no-alloc]
+ring-slot-stride: U32
+ring-slot-stride = 32
+
+#[repr(C, value)]
+data RingMeta = {
+  data-addr: I64,
+  cap: U32,
+  head: U32,
+  len: U32,
+  high-water: U32,
+  low-water: U32,
+  read-paused: U32,
+
+}
+#[no-alloc]
+ring-init: I64 -> I64 -> U32 -> U32 -> U32 -> [MVar] Unit
+ring-init meta-addr data-addr cap high-water low-water = do
+  let hw = if gt-u32 high-water cap then cap else if eq-u32 high-water 0 then cap else high-water
+  let lw = if gt-u32 low-water hw then hw else low-water
+  _0 <- raw-store-i64 meta-addr data-addr
+  _1 <- raw-store-u32 (wrapping-add-i64 meta-addr 8) cap
+  _2 <- raw-store-u32 (wrapping-add-i64 meta-addr 12) 0
+  _3 <- raw-store-u32 (wrapping-add-i64 meta-addr 16) 0
+  _4 <- raw-store-u32 (wrapping-add-i64 meta-addr 20) hw
+  _5 <- raw-store-u32 (wrapping-add-i64 meta-addr 24) lw
+  raw-store-u32 (wrapping-add-i64 meta-addr 28) 0
+
+#[inline(always)]
+#[no-alloc]
+ring-load: I64 -> [MVar] RingMeta
+ring-load m =
+  RingMeta
+    (raw-load-i64 m)
+    (raw-load-u32 (wrapping-add-i64 m 8))
+    (raw-load-u32 (wrapping-add-i64 m 12))
+    (raw-load-u32 (wrapping-add-i64 m 16))
+    (raw-load-u32 (wrapping-add-i64 m 20))
+    (raw-load-u32 (wrapping-add-i64 m 24))
+    (raw-load-u32 (wrapping-add-i64 m 28))
+
+#[inline(always)]
+#[no-alloc]
+ring-buffered: I64 -> [MVar] U32
+ring-buffered m = raw-load-u32 (wrapping-add-i64 m 16)
+
+#[inline(always)]
+#[no-alloc]
+ring-free-space: I64 -> [MVar] U32
+ring-free-space m =
+  saturating-sub-u32 (raw-load-u32 (wrapping-add-i64 m 8)) (raw-load-u32 (wrapping-add-i64 m 16))
+
+#[inline(always)]
+#[no-alloc]
+ring-is-paused: I64 -> [MVar] Bool
+ring-is-paused m = ne-u32 (raw-load-u32 (wrapping-add-i64 m 28)) 0
+
+-- | Write up to `len` bytes from `src-addr` into the bounded DMA ring at
+-- `meta-addr` (clamped to free space — never overflows or allocates).
+-- Automatically trips `read-paused = 1` when `buffered >= high-water`.
+-- Returns the number of bytes actually accepted.
+#[no-alloc]
+ring-write-dma: I64 -> I64 -> U32 -> [MVar] U32
+ring-write-dma meta-addr src-addr len = do
+  rm <- ring-load meta-addr
+  let free = saturating-sub-u32 rm.cap rm.len
+  let take = if lt-u32 len free then len else free
+  if eq-u32 take 0 then 0
+    else do
+      let tail0 = wrapping-add-u32 rm.head rm.len
+      let tail = if ge-u32 tail0 rm.cap then wrapping-sub-u32 tail0 rm.cap else tail0
+      let first-contig = wrapping-sub-u32 rm.cap tail
+      let n1 = if lt-u32 take first-contig then take else first-contig
+      let n2 = wrapping-sub-u32 take n1
+      _0 <- dma-copy-raw (wrapping-add-i64 rm.data-addr (u32-to-i64 tail)) src-addr n1
+      _1 <- (
+        if gt-u32 n2 0 then
+          dma-copy-raw rm.data-addr (wrapping-add-i64 src-addr (u32-to-i64 n1)) n2
+        else ())
+      let new-len = wrapping-add-u32 rm.len take
+      _2 <- raw-store-u32 (wrapping-add-i64 meta-addr 16) new-len
+      _3 <- if ge-u32 new-len rm.high-water then raw-store-u32 (wrapping-add-i64 meta-addr 28) 1 else ()
+      take
+
+-- | Read up to `max-len` bytes from the bounded DMA ring at `meta-addr` into
+-- `dst-addr`. Automatically clears `read-paused = 0` once `buffered <= low-water`
+-- (hysteresis prevents thrashing around the high-water mark).
+-- Returns the number of bytes drained.
+#[no-alloc]
+ring-read-dma: I64 -> I64 -> U32 -> [MVar] U32
+ring-read-dma meta-addr dst-addr max-len = do
+  rm <- ring-load meta-addr
+  let take = if lt-u32 max-len rm.len then max-len else rm.len
+  if eq-u32 take 0 then 0
+    else do
+      let first-contig = wrapping-sub-u32 rm.cap rm.head
+      let n1 = if lt-u32 take first-contig then take else first-contig
+      let n2 = wrapping-sub-u32 take n1
+      _0 <- dma-copy-raw dst-addr (wrapping-add-i64 rm.data-addr (u32-to-i64 rm.head)) n1
+      _1 <- (
+        if gt-u32 n2 0 then
+          dma-copy-raw (wrapping-add-i64 dst-addr (u32-to-i64 n1)) rm.data-addr n2
+        else ())
+      let new-head0 = wrapping-add-u32 rm.head take
+      let new-head = if ge-u32 new-head0 rm.cap then wrapping-sub-u32 new-head0 rm.cap else new-head0
+      let new-len = wrapping-sub-u32 rm.len take
+      _2 <- raw-store-u32 (wrapping-add-i64 meta-addr 12) new-head
+      _3 <- raw-store-u32 (wrapping-add-i64 meta-addr 16) new-len
+      _4 <- if le-u32 new-len rm.low-water then raw-store-u32 (wrapping-add-i64 meta-addr 28) 0 else ()
+      take
+
+-- =========================================================================
+-- 4. L4 Zero-Copy Passthrough: Linux io_uring `SPLICE` & Portable DMA Relay
+-- =========================================================================
+
+-- Linux `<fcntl.h>` splice flags & sentinel offset `-1` for sockets/pipes.
+#[no-alloc]
+splice-f-move: U32
+splice-f-move = 1
+
+#[no-alloc]
+splice-f-nonblock: U32
+splice-f-nonblock = 2
+
+#[no-alloc]
+splice-off-none: U64
+splice-off-none = 0xFFFFFFFFFFFFFFFF
+
+-- Linux `IORING_OP_SPLICE` opcode (29) matching `Prim.Sys.Io.Linux.ioring-op-splice`.
+#[no-alloc]
+uring-op-splice-u8: U8
+uring-op-splice-u8 = 29
+
+#[no-alloc]
+l4-splice-ok: U8
+l4-splice-ok = 0
+
+#[no-alloc]
+l4-splice-sq-full: U8
+l4-splice-sq-full = 1
+
+#[no-alloc]
+l4-splice-invalid: U8
+l4-splice-invalid = 2
+
+-- | Pure POD descriptor pair representing one zero-copy pipe-pair L4 splice:
+--   * `sp-sqe-in`:  `splice(src_fd, -1, pipe_wr_fd, -1, chunk_len, SPLICE_F_MOVE|SPLICE_F_NONBLOCK)` with `IOSQE_IO_LINK`
+--   * `sp-sqe-out`: `splice(pipe_rd_fd, -1, dst_fd, -1, chunk_len, SPLICE_F_MOVE|SPLICE_F_NONBLOCK)`
+#[repr(C, value)]
+data SplicePairPlan = {
+  sqe-in: IoSqe,
+  sqe-out: IoSqe,
+  splice-flags: U32,
+  chunk-len: U32,
+
+}
+-- | Build a portable, `#[no-alloc]` linked pipe-pair splice plan
+-- (`src-fd -> pipe-wr-fd -> pipe-rd-fd -> dst-fd`).
+#[no-alloc]
+l4-splice-plan: Fd -> Fd -> Fd -> Fd -> U32 -> IoToken -> IoToken -> SplicePairPlan
+l4-splice-plan src-fd pipe-wr-fd pipe-rd-fd dst-fd chunk-len tok-in tok-out =
+  let sflags = bit-or-u32 splice-f-move splice-f-nonblock in
+  let sqe0 = IoSqe op-code-splice iosqe-io-link 0 pipe-wr-fd.fd-raw splice-off-none chunk-len (wrapping-i32-to-u32 src-fd.fd-raw) splice-off-none tok-in.io-token-raw in
+  let sqe1 = IoSqe op-code-splice 0 0 dst-fd.fd-raw splice-off-none chunk-len (wrapping-i32-to-u32 pipe-rd-fd.fd-raw) splice-off-none tok-out.io-token-raw in
+  SplicePairPlan sqe0 sqe1 sflags chunk-len
+
+-- Write one 64-byte Linux `struct io_uring_sqe` for `IORING_OP_SPLICE` directly
+-- into `sqe-addr` (100% `#[no-alloc]`, matching `Engine.Reactor.Linux.linux-write-sqe-slot`).
+#[no-alloc]
+write-uring-splice-sqe: I64 -> U8 -> I32 -> I32 -> U32 -> U32 -> U64 -> [MVar] Unit
+write-uring-splice-sqe sqe-addr sqe-flags fd-in fd-out len splice-flags user-data = do
+  let w0 = bit-or-u32 (u8-to-u32 uring-op-splice-u8) (wrapping-shl-u32 (u8-to-u32 sqe-flags) 8)
+  _0 <- raw-store-u32 sqe-addr w0
+  _1 <- raw-store-u32 (wrapping-add-i64 sqe-addr 4) (wrapping-i32-to-u32 fd-out)
+  _2 <- raw-store-u64 (wrapping-add-i64 sqe-addr 8) splice-off-none
+  _3 <- raw-store-u64 (wrapping-add-i64 sqe-addr 16) splice-off-none
+  _4 <- raw-store-u32 (wrapping-add-i64 sqe-addr 24) len
+  _5 <- raw-store-u32 (wrapping-add-i64 sqe-addr 28) splice-flags
+  _6 <- raw-store-u64 (wrapping-add-i64 sqe-addr 32) user-data
+  _7 <- raw-store-u32 (wrapping-add-i64 sqe-addr 40) 0
+  _8 <- raw-store-u32 (wrapping-add-i64 sqe-addr 44) (wrapping-i32-to-u32 fd-in)
+  _9 <- raw-store-u64 (wrapping-add-i64 sqe-addr 48) 0
+  raw-store-u64 (wrapping-add-i64 sqe-addr 56) 0
+
+-- | Enqueue one atomic linked pair of Linux `io_uring` `IORING_OP_SPLICE` SQEs
+-- (`src-fd -> pipe-wr-fd` with `IOSQE_IO_LINK`, followed by `pipe-rd-fd -> dst-fd`)
+-- directly into `LinuxReactor`'s SQ ring with zero heap allocation.
+-- Returns `l4-splice-ok`, `l4-splice-sq-full` (if fewer than 2 SQ slots free),
+-- or `l4-splice-invalid`.
+#[no-alloc]
+l4-splice-step: linux/Reactor -> Fd -> Fd -> Fd -> Fd -> U32 -> IoToken -> IoToken -> [MVar] U8
+l4-splice-step rx src-fd pipe-wr-fd pipe-rd-fd dst-fd chunk-len tok-in tok-out =
+  if either (eq-i64 rx.sq-ring-ptr 0) (either (eq-i64 rx.sqes-ptr 0) (eq-i64 rx.state-ptr 0)) then
+    l4-splice-invalid
+  else if either (eq-u32 chunk-len 0) (either (not-b (fd-is-valid src-fd)) (not-b (fd-is-valid dst-fd))) then
+    l4-splice-invalid
+  else if either (not-b (fd-is-valid pipe-wr-fd)) (not-b (fd-is-valid pipe-rd-fd)) then
+    l4-splice-invalid
+  else do
+    let head-addr = wrapping-add-i64 rx.sq-ring-ptr (u32-to-i64 rx.sq-head-off)
+    let tail-addr = wrapping-add-i64 rx.sq-ring-ptr (u32-to-i64 rx.sq-tail-off)
+    head <- raw-load-u32 head-addr
+    _fa <- load-acquire-i64 (wrapping-add-i64 rx.state-ptr 8)
+    tail <- raw-load-u32 tail-addr
+    let inflight = wrapping-sub-u32 tail head
+    let free-sq = saturating-sub-u32 rx.sq-entries inflight
+    if lt-u32 free-sq 2 then l4-splice-sq-full
+      else do
+        let sflags = bit-or-u32 splice-f-move splice-f-nonblock
+        let idx0 = bit-and-u32 tail rx.sq-mask
+        let idx1 = bit-and-u32 (wrapping-add-u32 tail 1) rx.sq-mask
+        let sqe0 = wrapping-add-i64 rx.sqes-ptr (wrapping-shl-i64 (u32-to-i64 idx0) 6)
+        let sqe1 = wrapping-add-i64 rx.sqes-ptr (wrapping-shl-i64 (u32-to-i64 idx1) 6)
+        _w0 <- write-uring-splice-sqe sqe0 iosqe-io-link src-fd.fd-raw pipe-wr-fd.fd-raw chunk-len sflags tok-in.io-token-raw
+        _w1 <- write-uring-splice-sqe sqe1 0 pipe-rd-fd.fd-raw dst-fd.fd-raw chunk-len sflags tok-out.io-token-raw
+        let arr-base = wrapping-add-i64 rx.sq-ring-ptr (u32-to-i64 rx.sq-array-off)
+        _a0 <- raw-store-u32 (wrapping-add-i64 arr-base (wrapping-shl-i64 (u32-to-i64 idx0) 2)) idx0
+        _a1 <- raw-store-u32 (wrapping-add-i64 arr-base (wrapping-shl-i64 (u32-to-i64 idx1) 2)) idx1
+        let next-tail = wrapping-add-u32 tail 2
+        _ts <- store-release-i64 (wrapping-add-i64 rx.state-ptr 8) (u32-to-i64 next-tail)
+        _t <- raw-store-u32 tail-addr next-tail
+        pend <- raw-load-u32 rx.state-ptr
+        _p <- raw-store-u32 rx.state-ptr (wrapping-add-u32 pend 2)
+        l4-splice-ok
+
+-- -------------------------------------------------------------------------
+-- Live macOS / Portable DMA Bidirectional L4 Relay with `SHUT_WR` Half-Close
+-- -------------------------------------------------------------------------
+--
+-- State slab layout (128 bytes at `relay-addr`):
+--   +0  .. +31 : c2u ProxyRingMeta (client -> upstream)
+--   +32 .. +63 : u2c ProxyRingMeta (upstream -> client)
+--   +64 : client-eof       :: U8
+--   +65 : upstream-eof     :: U8
+--   +66 : upstream-shut-wr :: U8
+--   +67 : client-shut-wr   :: U8
+--   +68 : last-err         :: U32
+--   +72 : bytes-c2u        :: U64
+--   +80 : bytes-u2c        :: U64
+--   +88 : scratch-addr     :: I64 (contiguous scratch DMA buffer for send/recv chunks)
+--   +96 : scratch-cap      :: U32
+
+#[no-alloc]
+l4-relay-state-stride: U32
+l4-relay-state-stride = 128
+
+#[no-alloc]
+l4-relay-active: U8
+l4-relay-active = 0
+
+#[no-alloc]
+l4-relay-done: U8
+l4-relay-done = 1
+
+#[no-alloc]
+l4-relay-error: U8
+l4-relay-error = 2
+
+-- | Initialize a 128-byte L4 bidirectional DMA relay state at `relay-addr`,
+-- using two DMA ring data buffers (`c2u-buf`, `u2c-buf`, each `ring-cap` bytes
+-- with backpressure `high-water` / `low-water`) and a scratch chunk buffer
+-- (`scratch-addr`, `scratch-cap` bytes).
+#[no-alloc]
+l4-relay-init: I64 -> I64 -> I64 -> U32 -> U32 -> U32 -> I64 -> U32 -> [MVar] Unit
+l4-relay-init relay-addr c2u-buf u2c-buf ring-cap high-water low-water scratch-addr scratch-cap = do
+  _0 <- ring-init relay-addr c2u-buf ring-cap high-water low-water
+  _1 <- ring-init (wrapping-add-i64 relay-addr 32) u2c-buf ring-cap high-water low-water
+  _2 <- raw-store-u32 (wrapping-add-i64 relay-addr 64) 0
+  _3 <- raw-store-u32 (wrapping-add-i64 relay-addr 68) 0
+  _4 <- raw-store-u64 (wrapping-add-i64 relay-addr 72) 0
+  _5 <- raw-store-u64 (wrapping-add-i64 relay-addr 80) 0
+  _6 <- raw-store-i64 (wrapping-add-i64 relay-addr 88) scratch-addr
+  raw-store-u32 (wrapping-add-i64 relay-addr 96) scratch-cap
+
+#[inline(always)]
+#[no-alloc]
+l4-relay-bytes-c2u: I64 -> [MVar] U64
+l4-relay-bytes-c2u relay-addr = raw-load-u64 (wrapping-add-i64 relay-addr 72)
+
+#[inline(always)]
+#[no-alloc]
+l4-relay-bytes-u2c: I64 -> [MVar] U64
+l4-relay-bytes-u2c relay-addr = raw-load-u64 (wrapping-add-i64 relay-addr 80)
+
+#[inline(always)]
+#[no-alloc]
+l4-relay-c2u-paused: I64 -> [MVar] Bool
+l4-relay-c2u-paused relay-addr = ring-is-paused relay-addr
+
+#[inline(always)]
+#[no-alloc]
+l4-relay-u2c-paused: I64 -> [MVar] Bool
+l4-relay-u2c-paused relay-addr = ring-is-paused (wrapping-add-i64 relay-addr 32)
+
+#[inline(always)]
+#[no-alloc]
+l4-relay-upstream-shut-wr: I64 -> [MVar] Bool
+l4-relay-upstream-shut-wr relay-addr = ne-u8 (raw-load-u8 (wrapping-add-i64 relay-addr 66)) 0
+
+#[inline(always)]
+#[no-alloc]
+l4-relay-client-shut-wr: I64 -> [MVar] Bool
+l4-relay-client-shut-wr relay-addr = ne-u8 (raw-load-u8 (wrapping-add-i64 relay-addr 67)) 0
+
+-- Pump one direction (`src-fd -> ring -> dst-fd`) with backpressure and `SHUT_WR` half-close.
+-- Returns `0` on ok/progress, `1` on fatal socket error.
+relay-pump-dir: Fd -> Fd -> I64 -> I64 -> I64 -> I64 -> I64 -> U32 -> [IO, MVar] U8
+relay-pump-dir src-fd dst-fd ring-meta eof-flag-addr shut-flag-addr bytes-ctr-addr scratch-addr scratch-cap = do
+  -- 1. Read from `src-fd` if not EOF and not backpressure-paused.
+  eof0 <- raw-load-u8 eof-flag-addr
+  rd-err <- (
+    if eq-u8 eof0 0 && not (ring-is-paused ring-meta) then do
+      free <- ring-free-space ring-meta
+      let want = if lt-u32 free scratch-cap then free else scratch-cap
+      if gt-u32 want 0 then do
+          nr <- recv-dma src-fd scratch-addr want
+          if gt-i32 nr 0 then do
+              _w <- ring-write-dma ring-meta scratch-addr (wrapping-i32-to-u32 nr)
+              (0: U8)
+            else if eq-i32 nr 0 then do
+              _e <- raw-store-u8 eof-flag-addr 1
+              0
+            else if eq-i32 nr -35 || eq-i32 nr -4 then 0 -- EAGAIN / EINTR
+            else 1
+        else 0
+    else 0)
+  if ne-u8 rd-err 0 then 1
+    else do
+      -- 2. Drain buffered ring bytes into `dst-fd` directly (peek contiguous head segment, zero extra copy).
+      rm <- ring-load ring-meta
+      wr-err <- (
+        if gt-u32 rm.len 0 then do
+          let contig = wrapping-sub-u32 rm.cap rm.head
+          let send-len = if lt-u32 rm.len contig then rm.len else contig
+          let src-ptr = wrapping-add-i64 rm.data-addr (u32-to-i64 rm.head)
+          nw <- send-dma dst-fd src-ptr send-len
+          if gt-i32 nw 0 then do
+              let sent = wrapping-i32-to-u32 nw
+              let new-head0 = wrapping-add-u32 rm.head sent
+              let new-head = if ge-u32 new-head0 rm.cap then wrapping-sub-u32 new-head0 rm.cap else new-head0
+              let new-len = wrapping-sub-u32 rm.len sent
+              _h <- raw-store-u32 (wrapping-add-i64 ring-meta 12) new-head
+              _l <- raw-store-u32 (wrapping-add-i64 ring-meta 16) new-len
+              _p <- if le-u32 new-len rm.low-water then raw-store-u32 (wrapping-add-i64 ring-meta 28) 0 else ()
+              prev-b <- raw-load-u64 bytes-ctr-addr
+              _c <- raw-store-u64 bytes-ctr-addr (wrapping-add-u64 prev-b (u32-to-u64 sent))
+              (0: U8)
+            else if eq-i32 nw -35 || eq-i32 nw -4 then 0
+            else 1
+        else 0)
+      if ne-u8 wr-err 0 then 1
+        else do
+          -- 3. Propagate `SHUT_WR` half-close once source hit EOF and ring is completely drained.
+          eof1 <- raw-load-u8 eof-flag-addr
+          shut1 <- raw-load-u8 shut-flag-addr
+          if ne-u8 eof1 0 && eq-u8 shut1 0 && eq-u32 (ring-buffered ring-meta) 0 then do
+              _s <- shutdown-wr dst-fd
+              _f <- raw-store-u8 shut-flag-addr 1
+              0
+            else 0
+
+-- | Drive one zero-allocation bidirectional L4 DMA relay step between
+-- `client-fd` and `upstream-fd` using the relay state at `relay-addr`.
+-- Enforces high/low-water backpressure independently in both directions and
+-- propagates `SHUT_WR` half-closes cleanly once each direction drains.
+-- Returns `l4-relay-active`, `l4-relay-done`, or `l4-relay-error`.
+l4-relay-dma: Fd -> Fd -> I64 -> [IO, MVar] U8
+l4-relay-dma client-fd upstream-fd relay-addr = do
+  scratch-addr <- raw-load-i64 (wrapping-add-i64 relay-addr 88)
+  scratch-cap <- raw-load-u32 (wrapping-add-i64 relay-addr 96)
+  e1 <- relay-pump-dir
+             client-fd upstream-fd
+             relay-addr
+             (wrapping-add-i64 relay-addr 64)
+             (wrapping-add-i64 relay-addr 66)
+             (wrapping-add-i64 relay-addr 72)
+             scratch-addr scratch-cap
+  if ne-u8 e1 0 then l4-relay-error
+    else do
+      e2 <- relay-pump-dir
+                 upstream-fd client-fd
+                 (wrapping-add-i64 relay-addr 32)
+                 (wrapping-add-i64 relay-addr 65)
+                 (wrapping-add-i64 relay-addr 67)
+                 (wrapping-add-i64 relay-addr 80)
+                 scratch-addr scratch-cap
+      if ne-u8 e2 0 then l4-relay-error
+        else do
+          done-c2u <- ne-u8 (raw-load-u8 (wrapping-add-i64 relay-addr 66)) 0
+          done-u2c <- ne-u8 (raw-load-u8 (wrapping-add-i64 relay-addr 67)) 0
+          if done-c2u && done-u2c then l4-relay-done
+            else l4-relay-active

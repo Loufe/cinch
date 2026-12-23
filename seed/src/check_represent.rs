@@ -23,6 +23,59 @@
 //     forced one constructor at a time on `case`) on outgoing edges and O(1)
 //     proxy-unwrapping `inject` on incoming edges.
 
+/// Implicit representations form a directed forest. Compress terminal
+/// lookups but keep actual edges separate for named overrides that can
+/// target an intermediate node. Never synthesize an inverse conversion.
+#[derive(Clone, Default)]
+struct CarrierPaths {
+    next: HashMap<String, String>,
+    terminal: HashMap<String, String>,
+}
+
+impl CarrierPaths {
+    fn reaches(&mut self, from: &str, target: &str) -> bool {
+        if self.next.contains_key(target) {
+            let mut cursor = from;
+            while let Some(next) = self.next.get(cursor) {
+                if cursor == target { return true; }
+                cursor = next;
+            }
+            return false;
+        }
+        let mut path = Vec::new();
+        let mut cursor = from;
+        while let Some(next) = self.terminal.get(cursor) {
+            path.push(cursor.to_owned());
+            cursor = next;
+        }
+        let end = cursor.to_owned();
+        for key in path { self.terminal.insert(key, end.clone()); }
+        end == target
+    }
+
+    fn link(&mut self, target: String, carrier: String) {
+        self.next.insert(target.clone(), carrier.clone());
+        self.terminal.insert(target, carrier);
+    }
+}
+
+#[test]
+fn carrier_paths_keep_suffixes_and_named_intermediate_targets() {
+    let mut paths = CarrierPaths::default();
+    for (a, b) in [("A", "B"), ("B", "C"), ("C", "D"), ("X", "B")] {
+        assert!(!paths.reaches(b, a));
+        paths.link(a.into(), b.into());
+    }
+    assert!(paths.reaches("A", "D"));
+    assert_eq!(paths.terminal["A"], "D");
+    assert!(paths.reaches("A", "B"));
+    assert!(!paths.reaches("D", "A"));
+    assert!(!paths.reaches("X", "A"));
+    paths.link("D".into(), "E".into());
+    assert!(paths.reaches("X", "E"));
+    assert!(paths.reaches("A", "E"));
+}
+
 #[derive(Clone, Debug)]
 struct RepresentCtorInfo {
     ctor_name: String,
@@ -36,6 +89,7 @@ struct RepresentCtorInfo {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 struct RepresentSpecInfo {
     target_fn: GlobalId,
     source_fn_ty: Ty,
@@ -46,6 +100,7 @@ struct RepresentSpecInfo {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 struct RepresentInfo {
     id: String,
     module: String,
@@ -68,6 +123,7 @@ struct RepresentInfo {
 
 #[derive(Clone)]
 struct PolyReprTemplate {
+    #[allow(dead_code)]
     id: GlobalId,
     tparams: Vec<String>,
     param_ids: Vec<LocalId>,
@@ -80,6 +136,7 @@ struct PolyReprTemplate {
 
 impl Checker {
     /// Replace occurrences of `target` (stripped of `Via`) with `carrier`.
+    #[crate::grows_stack]
     fn repr_replace_ty(ty: &Ty, target_key: &str, carrier: &Ty) -> Ty {
         if crate::types::repr_type_key(ty) == target_key {
             return carrier.clone();
@@ -156,13 +213,13 @@ impl Checker {
     ) -> Result<String> {
         let parts = path.parts();
         if parts.len() >= 2 {
-            let full = parts.join(".");
+            let full = format!("{}.{}", parts[..parts.len() - 1].join("/"), parts[parts.len() - 1]);
             if self.represent_instances.contains_key(&full) {
                 return Ok(full);
             }
             return Err(Error::at(
                 span,
-                format!("unknown `Represent` instance `{full}`"),
+                format!("unknown `Represent` instance `{}`", parts.join("/")),
             ));
         }
         let bare = parts[0];
@@ -246,38 +303,20 @@ impl Checker {
                 ),
             ));
         }
-        // Reject cyclic representation chains (e.g. A -> B and B -> A).
-        {
-            let mut cur_key = carrier_key.clone();
-            let mut visited = HashSet::new();
-            visited.insert(target_key.clone());
-            while let Some(next_id) = self.implicit_reprs.get(&cur_key) {
-                if let Some(next_info) = self.represent_instances.get(next_id) {
-                    let nk = crate::types::repr_type_key(&next_info.carrier_ty);
-                    if !visited.insert(nk.clone()) {
-                        return Err(Error::at(
-                            inst.span,
-                            crate::diagnostic!(
-                                "cyclic `Represent` chain involving {} and {}",
-                                target_ty,
-                                carrier_ty
-                            ),
-                        ));
-                    }
-                    cur_key = nk;
-                } else {
-                    break;
-                }
-            }
+        if self.carrier_paths.reaches(&carrier_key, &target_key) {
+            return Err(Error::at(inst.span, crate::diagnostic!(
+                "cyclic `Represent` chain involving {} and {}", target_ty, carrier_ty
+            )));
         }
-        let inst_id = format!("{module}.{}", inst.name.text);
-        if inst.implicit {
+        let inst_name = inst_decl_name(inst);
+        let inst_id = format!("{module}.{inst_name}");
+        if !inst.named {
             if let Some(existing) = self.implicit_reprs.get(&target_key) {
                 if existing != &inst_id {
                     return Err(Error::at(
                         inst.span,
                         crate::diagnostic!(
-                            "overlapping implicit `Represent` instance for {}: `{}` conflicts with `{}` (make one a named `instance` selected via `via`)",
+                            "overlapping implicit `Represent` instance for {}: `{}` conflicts with `{}` (make one a `named instance` selected via `via`)",
                             target_ty,
                             inst_id,
                             existing
@@ -290,7 +329,7 @@ impl Checker {
         // Synthesize the internal 1-step view ADT (`Module.Inst$View`) with the
         // exact constructor names and tag order of the target ADT, replacing
         // recursive `target_ty` field occurrences with `carrier_ty`.
-        let view_adt_short = format!("{}$View", inst.name.text);
+        let view_adt_short = format!("{inst_name}$View");
         let view_adt_name = format!("{module}.{view_adt_short}");
         let view_adt_ty = Ty::Adt(view_adt_name.clone().into(), Vec::new());
 
@@ -343,15 +382,15 @@ impl Checker {
                 carrier_fields.push(c_fty);
                 is_rec.push(rec);
             }
-            let view_ctor_short = format!("{}$View${cname}", inst.name.text);
+            let view_ctor_short = format!("{inst_name}$View${cname}");
             let view_ctor_id = fn_id(module, &view_ctor_short);
-            let builder_id = GlobalId(format!("{inst_id}$ctor_{cname}"));
+            let builder_id = GlobalId::new(format!("{inst_id}$ctor_{cname}"));
 
             let view_ctor_ty = Ty::funs(&carrier_fields, view_adt_ty.clone());
             let view_ctor_info = ValueInfo {
                 module: module.to_string(),
                 name: view_ctor_short.clone(),
-                scheme: Scheme::mono(view_ctor_ty),
+                scheme: Arc::new(Scheme::mono(view_ctor_ty)),
                 kind: ValueKind::Ctor {
                     tag,
                     arity: carrier_fields.len(),
@@ -407,24 +446,25 @@ impl Checker {
         let info = RepresentInfo {
             id: inst_id.clone(),
             module: module.to_string(),
-            name: inst.name.text.clone(),
-            implicit: inst.implicit,
+            name: inst_name.to_string(),
+            implicit: !inst.named,
             target_ty,
             target_key: target_key.clone(),
             target_adt_name,
             target_adt_args,
             carrier_ty,
             view_adt_name,
-            view_fn_id: GlobalId(format!("{inst_id}$view")),
-            proxy_step_id: GlobalId(format!("{inst_id}$proxy_step")),
-            inject_fn_id: GlobalId(format!("{inst_id}$inject")),
-            from_carrier_id: GlobalId(format!("{inst_id}$from_carrier")),
+            view_fn_id: GlobalId::new(format!("{inst_id}$view")),
+            proxy_step_id: GlobalId::new(format!("{inst_id}$proxy_step")),
+            inject_fn_id: GlobalId::new(format!("{inst_id}$inject")),
+            from_carrier_id: GlobalId::new(format!("{inst_id}$from_carrier")),
             ctors,
             specializations: HashMap::new(),
             span: inst.span,
         };
         self.represent_instances.insert(inst_id.clone(), info);
-        if inst.implicit {
+        if !inst.named {
+            self.carrier_paths.link(target_key.clone(), carrier_key);
             self.implicit_reprs.insert(target_key, inst_id);
             self.sync_uni_active_reprs();
         }
@@ -435,13 +475,15 @@ impl Checker {
     /// mandatory `justify` clauses on every constructor and `view`, fast-path
     /// `specialize` clauses (with mandatory `justify`), and synthesize
     /// `Inst$View` ctor units, `Inst$proxy_step`, `Inst$inject`, and dictionary.
+    #[crate::grows_stack]
     fn check_represent_instance(
         &mut self,
         module: &str,
         inst: &ast::InstDecl,
         declaration: &GlobalId,
     ) -> Result<()> {
-        let inst_id = format!("{module}.{}", inst.name.text);
+        let inst_name = inst_decl_name(inst);
+        let inst_id = format!("{module}.{inst_name}");
         let info = self
             .represent_instances
             .get(&inst_id)
@@ -476,6 +518,7 @@ impl Checker {
         result
     }
 
+    #[crate::grows_stack]
     fn check_represent_instance_inner(
         &mut self,
         module: &str,
@@ -511,6 +554,7 @@ impl Checker {
         }
 
         // 2. Validate and check constructor builders (one per constructor of T).
+        let inst_name = inst_decl_name(inst);
         let mut builders_by_ctor: HashMap<String, &ast::ReprBuilder> = HashMap::new();
         for b in &inst.repr_builders {
             if !info.ctors.iter().any(|c| c.ctor_name == b.ctor.text) {
@@ -518,7 +562,7 @@ impl Checker {
                     b.span,
                     format!(
                         "`Represent` instance `{}` defines builder for unknown constructor `{}` of `{}`",
-                        inst.name.text, b.ctor.text, info.target_adt_name
+                        inst_name, b.ctor.text, info.target_adt_name
                     ),
                 ));
             }
@@ -527,7 +571,7 @@ impl Checker {
                     b.span,
                     format!(
                         "`Represent` instance `{}` defines constructor `{}` more than once",
-                        inst.name.text, b.ctor.text
+                        inst_name, b.ctor.text
                     ),
                 ));
             }
@@ -538,7 +582,7 @@ impl Checker {
                     inst.span,
                     format!(
                         "`Represent` instance `{}` is missing builder for constructor `{}`",
-                        inst.name.text, c.ctor_name
+                        inst_name, c.ctor_name
                     ),
                 ));
             };
@@ -548,7 +592,7 @@ impl Checker {
                     format!(
                         "builder `{}` in `Represent` instance `{}` expects {} argument(s), got {}",
                         c.ctor_name,
-                        inst.name.text,
+                        inst_name,
                         c.carrier_field_tys.len(),
                         b.pats.len()
                     ),
@@ -584,7 +628,7 @@ impl Checker {
                     m.span,
                     format!(
                         "unexpected method `{}` in `Represent` instance `{}` (expected constructor builders, `view`, `justify`, or `specialize`)",
-                        m.name.text, inst.name.text
+                        m.name.text, inst_name
                     ),
                 ));
             }
@@ -594,7 +638,7 @@ impl Checker {
                 inst.span,
                 format!(
                     "`Represent` instance `{}` must define a shallow 1-step `view` function",
-                    inst.name.text
+                    inst_name
                 ),
             ));
         }
@@ -623,7 +667,7 @@ impl Checker {
                             j.span,
                             format!(
                                 "`justify {}` in `Represent` instance `{}` names unknown constructor",
-                                cname.text, inst.name.text
+                                cname.text, inst_name
                             ),
                         ));
                     }
@@ -632,7 +676,7 @@ impl Checker {
                             j.span,
                             format!(
                                 "duplicate `justify {}` clause in `Represent` instance `{}`",
-                                cname.text, inst.name.text
+                                cname.text, inst_name
                             ),
                         ));
                     }
@@ -643,7 +687,7 @@ impl Checker {
                             j.span,
                             format!(
                                 "duplicate `justify view` clause in `Represent` instance `{}`",
-                                inst.name.text
+                                inst_name
                             ),
                         ));
                     }
@@ -662,7 +706,7 @@ impl Checker {
                     inst.span,
                     format!(
                         "`Represent` instance `{}` is missing mandatory `justify {}` isomorphism clause",
-                        inst.name.text, c.ctor_name
+                        inst_name, c.ctor_name
                     ),
                 ));
             };
@@ -672,7 +716,7 @@ impl Checker {
                     format!(
                         "`justify {}` in `Represent` instance `{}` expects {} binder(s), got {}",
                         c.ctor_name,
-                        inst.name.text,
+                        inst_name,
                         c.carrier_field_tys.len(),
                         j.pats.len()
                     ),
@@ -730,7 +774,7 @@ impl Checker {
                 &j.proof,
                 &view_adt_ty,
                 j.span,
-                &format!("`{}` section (`justify {}`)", inst.name.text, c.ctor_name),
+                &format!("`{}` section (`justify {}`)", inst_name, c.ctor_name),
             );
             self.restore_view_ctors(saved);
             jres?;
@@ -743,7 +787,7 @@ impl Checker {
                 inst.span,
                 format!(
                     "`Represent` instance `{}` is missing mandatory `justify view` round-trip clause",
-                    inst.name.text
+                    inst_name
                 ),
             ));
         };
@@ -752,7 +796,7 @@ impl Checker {
                 vj.span,
                 format!(
                     "`justify view` in `Represent` instance `{}` expects 1 binder, got {}",
-                    inst.name.text,
+                    inst_name,
                     vj.pats.len()
                 ),
             ));
@@ -775,7 +819,7 @@ impl Checker {
             &vj.proof,
             &info.carrier_ty,
             vj.span,
-            &format!("`{}` round-trip (`justify view`)", inst.name.text),
+            &format!("`{}` round-trip (`justify view`)", inst_name),
         )?;
 
         // 5. Synthesize `Inst$proxy_step`, `Inst$inject`, `Inst$from_carrier`,
@@ -791,6 +835,7 @@ impl Checker {
             subdict_count: 0,
             methods: vec![info.inject_fn_id.clone(), info.from_carrier_id.clone()],
             own: vec![0, 0],
+            own_formers: Vec::new(),
         };
         self.instance_defs.push(inst_def);
 
@@ -802,7 +847,7 @@ impl Checker {
                     spec.span,
                     format!(
                         "`specialize {}` in `Represent` instance `{}` requires a `justify` clause",
-                        spec.target.name.text, inst.name.text
+                        spec.target.name.text, inst_name
                     ),
                 ));
             };
@@ -837,7 +882,7 @@ impl Checker {
                     crate::diagnostic!(
                         "`specialize {}` in `Represent` instance `{}`: function type {} does not mention {}",
                         spec.target.name.text,
-                        inst.name.text,
+                        inst_name,
                         self.uni.zonk(&inst_ty),
                         info.target_ty
                     ),
@@ -858,7 +903,7 @@ impl Checker {
             let fast_ret = Self::repr_replace_ty(&z_ret, &info.target_key, &info.carrier_ty);
             let fast_fn_ty = Ty::funs(&fast_params, fast_ret.clone());
 
-            let spec_fn_id = GlobalId(format!("{}$spec_{}", info.id, spec.target.name.text));
+            let spec_fn_id = GlobalId::from_interned(format!("{}$spec_{}", info.id, spec.target.name.text).into());
             let spec_eq = ast::Equation {
                 attrs: Vec::new(),
                 name: spec.target.name.clone(),
@@ -911,14 +956,14 @@ impl Checker {
 
     fn register_internal_repr_fn(&mut self, module: &str, id: &GlobalId, ty: Ty) {
         let short = id
-            .0
+            .symbol()
             .strip_prefix(&format!("{module}."))
-            .unwrap_or(&id.0)
+            .unwrap_or(&id.symbol())
             .to_string();
         let vinfo = ValueInfo {
             module: module.to_string(),
             name: short.clone(),
-            scheme: Scheme::mono(ty),
+            scheme: Arc::new(Scheme::mono(ty)),
             kind: ValueKind::TopFn,
         };
         self.qualified.insert((module.to_string(), short), vinfo);
@@ -1006,6 +1051,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn subst_ast_term(t: &ast::Term, env: &HashMap<String, ast::Term>) -> ast::Term {
         match t {
             ast::Term::Var(vp) if vp.quals.is_empty() => {
@@ -1031,16 +1077,21 @@ impl Checker {
                 let s = Box::new(Self::subst_ast_term(scrut, env));
                 let new_alts = alts
                     .iter()
-                    .map(|a| {
-                        let mut sub = env.clone();
-                        Self::remove_pat_vars(&a.pat, &mut sub);
-                        ast::Alt {
-                            attrs: a.attrs.clone(),
-                            pat: a.pat.clone(),
-                            guard: a.guard.as_ref().map(|g| Self::subst_ast_term(g, &sub)),
-                            guard_attrs: a.guard_attrs.clone(),
-                            body: Self::subst_ast_term(&a.body, &sub),
-                            span: a.span,
+                    .map(|a| match a {
+                        ast::Alt::Arm(a) => {
+                            let mut sub = env.clone();
+                            Self::remove_pat_vars(&a.pat, &mut sub);
+                            ast::Alt::Arm(ast::AltArm {
+                                attrs: a.attrs.clone(),
+                                pat: a.pat.clone(),
+                                guard: a.guard.as_ref().map(|g| Self::subst_ast_term(g, &sub)),
+                                guard_attrs: a.guard_attrs.clone(),
+                                body: Self::subst_ast_term(&a.body, &sub),
+                                span: a.span,
+                            })
+                        }
+                        ast::Alt::Splice(tm, sp) => {
+                            ast::Alt::Splice(Box::new(Self::subst_ast_term(tm, env)), *sp)
                         }
                     })
                     .collect();
@@ -1096,6 +1147,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn remove_pat_vars(p: &ast::Pat, env: &mut HashMap<String, ast::Term>) {
         match p {
             ast::Pat::Var(n, _) => {
@@ -1110,9 +1162,15 @@ impl Checker {
                 env.remove(&n.text);
                 Self::remove_pat_vars(sub, env);
             }
-            ast::Pat::Record(_, fs, _) => {
-                for (_, sub) in fs {
-                    Self::remove_pat_vars(sub, env);
+            ast::Pat::Record { fields, .. } => {
+                for f in fields {
+                    match f {
+                        ast::PatRecordField::Field(_, Some(p)) => Self::remove_pat_vars(p, env),
+                        ast::PatRecordField::Field(fname, None) => {
+                            env.remove(&fname.text);
+                        }
+                        ast::PatRecordField::Splice(..) => {}
+                    }
                 }
             }
             _ => {}
@@ -1121,6 +1179,7 @@ impl Checker {
 
     /// Replace every view constructor leaf (`Nil`, `Cons b bs`, ...) in the
     /// result positions of `view`'s body with the corresponding builder body.
+    #[crate::grows_stack]
     fn reconstruct_view_ast(
         t: &ast::Term,
         info: &RepresentInfo,
@@ -1159,13 +1218,19 @@ impl Checker {
             ast::Term::Case(scrut, alts, sp) => ast::Term::Case(
                 scrut.clone(),
                 alts.iter()
-                    .map(|a| ast::Alt {
-                        attrs: a.attrs.clone(),
-                        pat: a.pat.clone(),
-                        guard: a.guard.clone(),
-                        guard_attrs: a.guard_attrs.clone(),
-                        body: Self::reconstruct_view_ast(&a.body, info, builders, span),
-                        span: a.span,
+                    .map(|a| match a {
+                        ast::Alt::Arm(a) => ast::Alt::Arm(ast::AltArm {
+                            attrs: a.attrs.clone(),
+                            pat: a.pat.clone(),
+                            guard: a.guard.clone(),
+                            guard_attrs: a.guard_attrs.clone(),
+                            body: Self::reconstruct_view_ast(&a.body, info, builders, span),
+                            span: a.span,
+                        }),
+                        ast::Alt::Splice(tm, sp) => ast::Alt::Splice(
+                            Box::new(Self::reconstruct_view_ast(tm, info, builders, span)),
+                            *sp,
+                        ),
                     })
                     .collect(),
                 *sp,
@@ -1196,6 +1261,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn flatten_ast_app<'a>(t: &'a ast::Term, args: &mut Vec<&'a ast::Term>) -> &'a ast::Term {
         match t {
             ast::Term::App(f, a, _) => {
@@ -1210,6 +1276,7 @@ impl Checker {
     }
 
     /// Structurally compare two AST terms up to currying and alpha-renaming.
+    #[crate::grows_stack]
     fn ast_term_eq(a: &ast::Term, b: &ast::Term) -> bool {
         if matches!(a, ast::Term::App(..)) || matches!(b, ast::Term::App(..)) {
             let mut a_args = Vec::new();
@@ -1245,7 +1312,11 @@ impl Checker {
             (ast::Term::Case(s1, alts1, _), ast::Term::Case(s2, alts2, _)) => {
                 Self::ast_term_eq(s1, s2)
                     && alts1.len() == alts2.len()
-                    && alts1.iter().zip(alts2).all(|(x, y)| Self::ast_term_eq(&x.body, &y.body))
+                    && alts1.iter().zip(alts2).all(|(x, y)| match (x, y) {
+                        (ast::Alt::Arm(ax), ast::Alt::Arm(ay)) => Self::ast_term_eq(&ax.body, &ay.body),
+                        (ast::Alt::Splice(tx, _), ast::Alt::Splice(ty, _)) => Self::ast_term_eq(tx, ty),
+                        _ => false,
+                    })
             }
             (ast::Term::If { cond: c1, then: t1, els: e1, .. }, ast::Term::If { cond: c2, then: t2, els: e2, .. }) => {
                 Self::ast_term_eq(c1, c2) && Self::ast_term_eq(t1, t2) && Self::ast_term_eq(e1, e2)
@@ -1255,6 +1326,7 @@ impl Checker {
     }
 
     /// Rewrite occurrences of `from` -> `to` inside `term` (one-step congruence).
+    #[crate::grows_stack]
     fn ast_rewrite(term: &ast::Term, from: &ast::Term, to: &ast::Term) -> ast::Term {
         if Self::ast_term_eq(term, from) {
             return to.clone();
@@ -1268,13 +1340,18 @@ impl Checker {
             ast::Term::Case(s, alts, sp) => ast::Term::Case(
                 Box::new(Self::ast_rewrite(s, from, to)),
                 alts.iter()
-                    .map(|a| ast::Alt {
-                        attrs: a.attrs.clone(),
-                        pat: a.pat.clone(),
-                        guard: a.guard.as_ref().map(|g| Self::ast_rewrite(g, from, to)),
-                        guard_attrs: a.guard_attrs.clone(),
-                        body: Self::ast_rewrite(&a.body, from, to),
-                        span: a.span,
+                    .map(|a| match a {
+                        ast::Alt::Arm(a) => ast::Alt::Arm(ast::AltArm {
+                            attrs: a.attrs.clone(),
+                            pat: a.pat.clone(),
+                            guard: a.guard.as_ref().map(|g| Self::ast_rewrite(g, from, to)),
+                            guard_attrs: a.guard_attrs.clone(),
+                            body: Self::ast_rewrite(&a.body, from, to),
+                            span: a.span,
+                        }),
+                        ast::Alt::Splice(tm, sp) => {
+                            ast::Alt::Splice(Box::new(Self::ast_rewrite(tm, from, to)), *sp)
+                        }
                     })
                     .collect(),
                 *sp,
@@ -1341,6 +1418,7 @@ impl Checker {
 
     /// Perform beta/case-iota/if-reduction on an AST term (and unfold simple
     /// single-equation pure top-level definitions up to `fuel` steps).
+    #[crate::grows_stack]
     fn ast_reduce(&self, term: &ast::Term, fuel: usize) -> ast::Term {
         if fuel == 0 {
             return term.clone();
@@ -1349,9 +1427,11 @@ impl Checker {
             ast::Term::Case(scrut, alts, sp) => {
                 let s = self.ast_reduce(scrut, fuel - 1);
                 for alt in alts {
-                    if let Some(bindings) = Self::match_ast_pat(&alt.pat, &s) {
-                        let body = Self::subst_ast_term(&alt.body, &bindings);
-                        return self.ast_reduce(&body, fuel - 1);
+                    if let ast::Alt::Arm(arm) = alt {
+                        if let Some(bindings) = Self::match_ast_pat(&arm.pat, &s) {
+                            let body = Self::subst_ast_term(&arm.body, &bindings);
+                            return self.ast_reduce(&body, fuel - 1);
+                        }
                     }
                 }
                 ast::Term::Case(Box::new(s), alts.clone(), *sp)
@@ -1421,6 +1501,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn match_ast_pat(pat: &ast::Pat, term: &ast::Term) -> Option<HashMap<String, ast::Term>> {
         match pat {
             ast::Pat::Wild(_) => Some(HashMap::new()),
@@ -1469,6 +1550,7 @@ impl Checker {
 
     /// Convert a checked `ITerm` back to an approximate AST term for congruence
     /// matching against `view` / `reconstruct` bodies.
+    #[crate::grows_stack]
     fn iterm_to_ast(it: &ITerm, env: &Env, span: ast::Span) -> Option<ast::Term> {
         match it {
             ITerm::Var(v) => Some(ast::Term::Var(ast::VarPath {
@@ -1553,6 +1635,7 @@ impl Checker {
 
     /// Check a `justify` clause (`justify Nil = ...`, `justify Cons b bs = ...`,
     /// or `justify view xs = ...`) proving `Eq lhs_ast rhs_ast`.
+    #[crate::grows_stack]
     fn check_repr_justify_clause(
         &mut self,
         info: &RepresentInfo,
@@ -1573,6 +1656,7 @@ impl Checker {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[crate::grows_stack]
     fn check_repr_justify_clause_inner(
         &mut self,
         info: &RepresentInfo,
@@ -1773,6 +1857,7 @@ impl Checker {
     }
 
     /// Instantiate a cited law (`Sig.law args...`) and extract its `PTerm`.
+    #[crate::grows_stack]
     fn extract_law_prop(
         &mut self,
         env: &mut Env,
@@ -1843,6 +1928,7 @@ impl Checker {
 
     /// Check the mandatory `justify` clause on `specialize f = fast justify pf`.
     #[allow(clippy::too_many_arguments)]
+    #[crate::grows_stack]
     fn check_specialize_justify(
         &mut self,
         info: &RepresentInfo,
@@ -2109,8 +2195,8 @@ impl Checker {
             step_alts.push(CAlt::new(
                 CPat::Con {
                     tag: c.tag,
-                    fields,
-                    classes: fclasses,
+                    fields: fields.into(),
+                    classes: (fclasses).into(),
                 },
                 arm_body,
             ));
@@ -2215,8 +2301,8 @@ impl Checker {
             inject_alts.push(CAlt::new(
                 CPat::Con {
                     tag: c.tag,
-                    fields,
-                    classes: fclasses,
+                    fields: fields.into(),
+                    classes: (fclasses).into(),
                 },
                 arm_body,
             ));
@@ -2275,12 +2361,12 @@ impl Checker {
     ) {
         if self.represent_instances.is_empty()
             || tparams.is_empty()
-            || id.0.contains("$repr_")
-            || id.0.contains("$ctor_")
-            || id.0.contains("$view")
-            || id.0.contains("$proxy_step")
-            || id.0.contains("$inject")
-            || id.0.contains("$spec_")
+            || id.as_str().contains("$repr_")
+            || id.as_str().contains("$ctor_")
+            || id.as_str().contains("$view")
+            || id.as_str().contains("$proxy_step")
+            || id.as_str().contains("$inject")
+            || id.as_str().contains("$spec_")
         {
             return;
         }
@@ -2298,6 +2384,7 @@ impl Checker {
             .as_ref()
             .map(|t| self.uni.zonk(t))
             .unwrap_or(Ty::Unit);
+        #[crate::grows_stack]
         fn collect_ecore_locals(e: &ECore, out: &mut HashSet<LocalId>) {
             match e {
                 ECore::Var(l) => { out.insert(*l); }
@@ -2380,6 +2467,7 @@ impl Checker {
     /// Lower `Represent` constructors, `case` views, `specialize` fast paths,
     /// `with (T via Inst)` scopes, demand-driven polymorphic specializations,
     /// and lazy 1-step view proxy boundaries in `body` (and any `letrec` recs).
+    #[crate::grows_stack]
     fn lower_represent_in_fn(
         &mut self,
         id: &GlobalId,
@@ -2397,6 +2485,7 @@ impl Checker {
         Ok(())
     }
 
+    #[crate::grows_stack]
     fn lower_represent_ecore(
         &mut self,
         enclosing: &GlobalId,
@@ -2505,7 +2594,7 @@ impl Checker {
                                             .iter()
                                             .map(|t| crate::repr::repr_of(t, &[], self, &mut |_| {}))
                                             .collect();
-                                        *classes = new_classes;
+                                        *classes = (new_classes).into();
                                         for (loc, cty) in fields.iter().zip(&cinfo.carrier_field_tys) {
                                             if !self.local_tys.contains_key(loc) {
                                                 self.local_tys.insert(*loc, cty.clone());
@@ -2527,7 +2616,7 @@ impl Checker {
                 // Check static `represent-to` / `represent-from` on a known `Represent` dictionary!
                 if let ECore::DictProj(dict, slot, _, _) = head.as_ref() {
                     if let ECore::InstDict(inst_gid, _, _, _) = dict.as_ref() {
-                        if let Some(info) = self.represent_instances.get(&inst_gid.0).cloned() {
+                        if let Some(info) = self.represent_instances.get(inst_gid.as_str()).cloned() {
                             if *slot == 0 && args.len() == 1 {
                                 // `represent-to`: if argument is ALREADY represented by `info`, zero-cost identity!
                                 let arg_ty = self.ecore_ty_of(&args[0]);
@@ -2568,8 +2657,8 @@ impl Checker {
                         self.find_represent_specialization(&gid_c, &zargs, scope)
                     {
                         self.repr_sites.push(crate::core::OptSite {
-                            fn_id: enclosing.0.clone(),
-                            kind: format!("represent:{inst_id}.{}", gid_c.0),
+                            fn_id: enclosing.to_string(),
+                            kind: format!("represent:{inst_id}.{}", gid_c.symbol()),
                             stop: None,
                         });
                         *head = Box::new(ECore::Global(spec_fn_id, Vec::new()));
@@ -2643,8 +2732,8 @@ impl Checker {
                     self.find_represent_specialization(&gid_c, &zargs, scope)
                 {
                     self.repr_sites.push(crate::core::OptSite {
-                        fn_id: enclosing.0.clone(),
-                        kind: format!("represent:{inst_id}.{}", gid_c.0),
+                        fn_id: enclosing.to_string(),
+                        kind: format!("represent:{inst_id}.{}", gid_c.symbol()),
                         stop: None,
                     });
                     *e = ECore::Global(spec_fn_id, Vec::new());
@@ -2698,7 +2787,7 @@ impl Checker {
         targs: &[Ty],
         scope: &HashMap<String, String>,
     ) -> Option<GlobalId> {
-        let (mod_name, ctor_short) = ctor_id.0.rsplit_once('.')?;
+        let (mod_name, ctor_short) = ctor_id.parts()?;
         let vinfo = self
             .qualified
             .get(&(mod_name.to_string(), ctor_short.to_string()))?;
@@ -2717,12 +2806,13 @@ impl Checker {
             .map(|c| c.builder_id.clone())
     }
 
+    #[crate::grows_stack]
     fn ecore_ty_of(&self, e: &ECore) -> Option<Ty> {
         match e {
             ECore::Var(l) => self.local_tys.get(l).map(|t| self.uni.zonk(t)),
             ECore::WithRepr { result_ty, .. } => Some(self.uni.zonk(result_ty)),
             ECore::Ctor(cid, targs) => {
-                let (m, n) = cid.0.rsplit_once('.')?;
+                let (m, n) = cid.parts()?;
                 let v = self.qualified.get(&(m.to_string(), n.to_string()))?;
                 if !matches!(&v.kind, ValueKind::Ctor { .. }) {
                     return None;
@@ -2737,7 +2827,7 @@ impl Checker {
                 ))
             }
             ECore::Global(gid, targs) => {
-                let (m, n) = gid.0.rsplit_once('.')?;
+                let (m, n) = gid.parts()?;
                 let v = self.qualified.get(&(m.to_string(), n.to_string()))?;
                 if targs.is_empty() {
                     Some(self.uni.zonk(&v.scheme.ty))
@@ -2777,7 +2867,7 @@ impl Checker {
         targs: &[Ty],
         scope: &HashMap<String, String>,
     ) -> Option<(String, GlobalId)> {
-        let (m, n) = gid.0.rsplit_once('.')?;
+        let (m, n) = gid.parts()?;
         let v = self.qualified.get(&(m.to_string(), n.to_string()))?;
         let sub: HashMap<String, Ty> = v
             .scheme
@@ -2819,6 +2909,7 @@ impl Checker {
     /// Demand-driven Tier 2 specialization of a polymorphic function `gid`
     /// instantiated at concrete `targs` when at least one instantiated type
     /// has an active `Represent` instance in `scope`.
+    #[crate::grows_stack]
     fn try_specialize_poly_for_represent(
         &mut self,
         gid: &GlobalId,
@@ -2882,7 +2973,7 @@ impl Checker {
         // Create unique specialized unit id and memoize BEFORE recursing
         // (breaks recursion cycles for `take`, `foldl`, `map`, `filter`, etc.!).
         let spec_idx = self.repr_poly_specs.len();
-        let spec_id = GlobalId(format!("{}$repr_{spec_idx}", gid.0));
+        let spec_id = GlobalId::from_interned(format!("{}$repr_{spec_idx}", gid.symbol()).into());
         self.repr_poly_specs
             .insert((gid.clone(), key_str), spec_id.clone());
 
@@ -2934,7 +3025,7 @@ impl Checker {
         args: &mut [ECore],
         scope: &HashMap<String, String>,
     ) -> Option<ECore> {
-        let (m, n) = gid.0.rsplit_once('.')?;
+        let (m, n) = gid.parts()?;
         let v = self.qualified.get(&(m.to_string(), n.to_string()))?;
         if v.scheme.params.is_empty() {
             return None;
@@ -2986,6 +3077,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn ty_has_param(ty: &Ty) -> bool {
         match ty {
             Ty::Param(_) => true,
@@ -3003,6 +3095,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn subst_ecore_tys(&self, e: &ECore, sub: &HashMap<String, Ty>) -> ECore {
         let st = |t: &Ty| Self::subst_ty(&self.uni.zonk(t), sub);
         let go = |x: &ECore| self.subst_ecore_tys(x, sub);
@@ -3044,8 +3137,8 @@ impl Checker {
             ECore::Let(l, v, b) => ECore::Let(*l, Box::new(go(v)), Box::new(go(b))),
             ECore::If(c, t, f) => ECore::If(
                 Box::new(go(c)),
-                CBranch { body: Box::new(go(&t.body)), weight: t.weight },
-                CBranch { body: Box::new(go(&f.body)), weight: f.weight },
+                CBranch(Box::new(crate::core::CBranchInner { body: Box::new(go(&t.body)), weight: t.weight })),
+                CBranch(Box::new(crate::core::CBranchInner { body: Box::new(go(&f.body)), weight: f.weight })),
             ),
             ECore::Case { scrut, alts } => ECore::Case {
                 scrut: Box::new(go(scrut)),

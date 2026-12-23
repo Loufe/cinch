@@ -81,7 +81,7 @@ struct PhysicalTaskScope {
     callback: CoreVal,
 }
 
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 struct PhysicalTask {
     word: NodeId,
     scope: usize,
@@ -127,6 +127,7 @@ struct PhysicalNativeJoin {
     tasks: Vec<usize>,
 }
 
+#[crate::grows_stack]
 fn validate_physical_native_aggregate(registry: &UfRegistry, value: &CoreVal,
     production: &crate::driver::CountedProgramView<'_>) -> Result<(), String> {
     if let CoreVal::Conditional { yes, no, .. } = value {
@@ -227,6 +228,7 @@ fn register_physical_native_aggregate(g: &mut SemGraph, registry: &mut UfRegistr
     Ok(CoreVal::NativeAggregate { origin: identity, tag, fields, block: Some(block) })
 }
 
+#[crate::grows_stack]
 fn checked_physical_native_parameter(registry: &UfRegistry, value: &CoreVal,
     expected: &Ty, production: &crate::driver::CountedProgramView<'_>)
     -> Result<bool, String> {
@@ -293,6 +295,7 @@ fn check_physical_task_byte_observation(registry: &UfRegistry) -> Result<(), Str
     Ok(())
 }
 
+#[crate::grows_stack]
 fn physical_task_reach_covered(g: &SemGraph, reach: NodeId, completed: NodeId) -> bool {
     use super::sem::SemOp;
     if reach == completed || matches!(g.op(completed), SemOp::BoolConst(true))
@@ -319,6 +322,7 @@ fn physical_task_reach_covered(g: &SemGraph, reach: NodeId, completed: NodeId) -
     }
 }
 
+#[crate::grows_stack]
 fn bind_physical_task_type(registry: &mut UfRegistry, value: &CoreVal,
     local: LocalId, pod: PodContext<'_>) -> Result<(), String> {
     if !registry.physical.enabled { return Ok(()); }
@@ -349,11 +353,11 @@ fn bind_physical_task_type(registry: &mut UfRegistry, value: &CoreVal,
                 };
                 if !same_result_parameter && !actual_core_returns_local(production, callee, local) {
                     return Err(format!("generic native result binder lacks its exact output projection: {} local {} has {declared:?}, return {returned:?}",
-                        caller.0, local.0));
+                        caller.symbol(), local.0));
                 }
                 let output = pod.output.ok_or_else(|| format!(
                     "generic native result {} local {} has no checked activation output; actual caller/site {:?}",
-                    caller.0, local.0, pod.invocation.map(|call|
+                    caller.symbol(), local.0, pod.invocation.map(|call|
                         (&call.caller.id, call.site))))?
                     .for_owner(callee)?;
                 let actual = unifier.zonk(output.ty);
@@ -369,7 +373,7 @@ fn bind_physical_task_type(registry: &mut UfRegistry, value: &CoreVal,
             };
             if !checked_physical_native_parameter(registry, value, &actual, production)? {
                 return Err(format!("native task result differs from its actual checked output binder: {} local {} expects {actual:?}",
-                    caller.0, local.0));
+                    caller.symbol(), local.0));
             }
             let record = &mut registry.physical.native_aggregates[origin.0];
             // Keep the genuine producer/custody and defer source stamping until
@@ -390,7 +394,7 @@ fn bind_physical_task_type(registry: &mut UfRegistry, value: &CoreVal,
                     .zonk(production.local_type(&previous.caller, previous.local)?);
                 if previous_ty != ty {
                     return Err(format!("actual task alias changes its checked type at {} local {}",
-                        actual.id.0, local.0));
+                        actual.id.symbol(), local.0));
                 }
             } else {
                 registry.physical.tasks[*index].source =
@@ -402,6 +406,7 @@ fn bind_physical_task_type(registry: &mut UfRegistry, value: &CoreVal,
     }
 }
 
+#[crate::grows_stack]
 fn validate_physical_task_parameter(registry: &UfRegistry, value: &CoreVal,
     expected: &Ty, production: &crate::driver::CountedProgramView<'_>)
     -> Result<bool, String> {
@@ -432,6 +437,7 @@ fn validate_physical_task_parameter(registry: &UfRegistry, value: &CoreVal,
     }
 }
 
+#[crate::grows_stack]
 fn physical_find_core_site<'a>(expression: &'a Core, address: usize) -> Option<&'a Core> {
     if expression as *const Core as usize == address { return Some(expression); }
     let find = |child: &'a Core| physical_find_core_site(child, address);
@@ -441,12 +447,14 @@ fn physical_find_core_site<'a>(expression: &'a Core, address: usize) -> Option<&
             find(value).or_else(|| find(body)),
         Core::If(test, yes, no) => find(test).or_else(|| find(&yes.body)).or_else(|| find(&no.body)),
         Core::Case { scrut, alts } => find(scrut).or_else(|| alts.iter().find_map(|alt| find(&alt.body))),
-        Core::Lam { env, .. } | Core::InstDict(_, env, _) | Core::Jump { args: env, .. }
+        Core::Lam { env, .. } | Core::InstDict(_, env, _)
         | Core::Reuse { args: env, .. } | Core::DeclsQuote { holes: env, .. } => env.iter().find_map(find),
+        Core::Jump { args: env, .. } => env.iter().find_map(find),
         Core::DictProj(child, ..) | Core::Proj(child, _) | Core::Demand(child, _)
         | Core::LazyInit(_, child) | Core::BoxInit(_, child, _) | Core::BoxGet(child, _)
         | Core::BoxClear(child, _) | Core::RefSet(_, child, _) | Core::Dup(_, _, child)
-        | Core::Drop(_, _, child) | Core::Release { body: child, .. } => find(child),
+        | Core::Drop(_, _, child) => find(child),
+        Core::Release(rel) => { let child = &rel.body; find(child) },
         Core::Quote { holes, body, .. } => holes.iter().find_map(find)
             .or_else(|| body.as_deref().and_then(find)),
         _ => None,
@@ -466,6 +474,7 @@ fn record_physical_runtime_site(_registry: &mut UfRegistry,
         address: site as *const Core as usize })
 }
 
+#[crate::grows_stack]
 fn physical_callback_type(registry: &UfRegistry, closure: &CoreVal,
     production: &crate::driver::CountedProgramView<'_>) -> Result<Ty, String> {
     let ty = match closure {
@@ -496,7 +505,7 @@ fn physical_callback_type(registry: &UfRegistry, closure: &CoreVal,
             }
         }
         CoreVal::Function(name) => {
-            let worker = crate::core::GlobalId(name.clone());
+            let worker = crate::core::GlobalId::from_interned(name.clone().into());
             let original = production.original_unit(&worker)?;
             match production.source_header().checked_closure_type(original) {
                 Ok(ty) => ty,
@@ -522,14 +531,17 @@ fn physical_site_callback_type(registry: &UfRegistry, closure: &CoreVal,
 }
 
 fn physical_callback_arrow(ty: &Ty) -> Result<(&Ty, &Ty), String> {
+    static UNIT_TY: Ty = Ty::Unit;
     match ty {
         Ty::Fun(domain, _, _, result) => Ok((domain, result)),
+        Ty::Thunk { inner, .. } => Ok((&UNIT_TY, inner)),
         // A dependent or qualified callback needs its actual instantiated
         // application projection. Peeling away those binders is not a proof.
         _ => Err(format!("actual callback needs its instantiated arrow projection: {ty:?}")),
     }
 }
 
+#[crate::grows_stack]
 fn physical_result_value(registry: &UfRegistry, value: &CoreVal, expected: &Ty,
     production: &crate::driver::CountedProgramView<'_>) -> Result<(), String> {
     match value {
@@ -561,9 +573,10 @@ fn physical_result_value(registry: &UfRegistry, value: &CoreVal, expected: &Ty,
 }
 
 #[allow(clippy::too_many_arguments)]
+#[crate::grows_stack]
 fn physical_apply_callback(g: &mut SemGraph, closure: &CoreVal, argument: CoreVal,
     output_type: &Ty, site: &PhysicalRuntimeSite, reach: NodeId, dma: &mut DmaMem,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>, signatures: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'_>, visiting: &mut HashSet<String>,
     word_bits: u16, registry: &mut UfRegistry) -> Result<CoreVal, String> {
@@ -583,11 +596,11 @@ fn physical_apply_callback(g: &mut SemGraph, closure: &CoreVal, argument: CoreVa
         CoreVal::BoundFunction { name, captured, .. } => (name, captured.as_slice()),
         _ => return Err("native runtime callback is not an actual resolved closure".into()),
     };
-    let worker = production.definition(&crate::core::GlobalId(name.clone()))?;
+    let worker = production.definition(&crate::core::GlobalId::from_interned(name.clone().into()))?;
     let constructor = worker.ctor.is_some()
         || matches!(worker.prim.as_ref(), Some(PrimOp::Value(ValOp::Construct { .. })));
     if !constructor && (worker.prim.is_some() || worker.meta.prim_body) {
-        return Err(format!("runtime callback {} needs its actual primitive apply-body projection", worker.id.0));
+        return Err(format!("runtime callback {} needs its actual primitive apply-body projection", worker.id.symbol()));
     }
     let mut expanded = Vec::with_capacity(captures.len() + 1);
     expanded.extend_from_slice(captures);
@@ -597,8 +610,8 @@ fn physical_apply_callback(g: &mut SemGraph, closure: &CoreVal, argument: CoreVa
         .ok_or("runtime callback lost its actual producing callsite")?;
     record_physical_protocol_invocation(g, registry, production, caller, expression,
         worker, &expanded, reach, true, dma)?;
-    if visiting.contains(&worker.id.0) {
-        return Err(format!("actual runtime callback {} needs its recursive invocation-domain proof", worker.id.0));
+    if visiting.contains(worker.id.as_str()) {
+        return Err(format!("actual runtime callback {} needs its recursive invocation-domain proof", worker.id.symbol()));
     }
     if !constructor {
         require_normal_source_activation(g, registry, reach)?;
@@ -606,7 +619,7 @@ fn physical_apply_callback(g: &mut SemGraph, closure: &CoreVal, argument: CoreVa
     let ownership = begin_physical_closure_call(g, registry, closure, worker, &expanded,
         reach, production, dma)?;
     let frame = enter_physical_callback(g, registry, &worker.id, reach, &expanded)?;
-    visiting.insert(worker.id.0.clone());
+    visiting.insert(worker.id.to_string());
     let environment = expanded.iter().enumerate()
         .map(|(slot, value)| (LocalId(slot), value.clone())).collect();
     let callback_pod = PodContext { proof_owner: Some(&worker.id), proof_site: None,
@@ -621,7 +634,7 @@ fn physical_apply_callback(g: &mut SemGraph, closure: &CoreVal, argument: CoreVa
             primitives, definitions, signatures, inlinable, callback_pod, visiting, word_bits,
             registry, false)
     };
-    visiting.remove(&worker.id.0);
+    visiting.remove(worker.id.as_str());
     match result {
         Ok(result) => {
             if let Err(error) = finish_physical_closure_call(g, registry, ownership,
@@ -638,7 +651,7 @@ fn physical_apply_callback(g: &mut SemGraph, closure: &CoreVal, argument: CoreVa
 
 #[allow(clippy::too_many_arguments)]
 fn physical_finish_task(g: &mut SemGraph, index: usize, reach: NodeId, dma: &mut DmaMem,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>, signatures: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'_>, visiting: &mut HashSet<String>,
     word_bits: u16, registry: &mut UfRegistry) -> Result<CoreVal, String> {
@@ -659,7 +672,7 @@ fn physical_finish_task(g: &mut SemGraph, index: usize, reach: NodeId, dma: &mut
     let memory_cursor = (dma.writes.len(), dma.objects.len(), dma.raw_epoch);
     if physical_task_has_bytes(&task.closure) {
         return Err(format!("actual task callback {} site {} has captured Bytes without a concurrent immutable/owned-loan domain",
-            task.site.caller.0, task.site.address));
+            task.site.caller.symbol(), task.site.address));
     }
     let previous_actor = registry.physical.active_task.replace(index);
     // The scheduler installs this fiber's own saved state, never the parent's.
@@ -678,7 +691,7 @@ fn physical_finish_task(g: &mut SemGraph, index: usize, reach: NodeId, dma: &mut
         physical_result_value(registry, &result, returned_ty, production)?;
         if memory_cursor != (dma.writes.len(), dma.objects.len(), dma.raw_epoch) {
             return Err(format!("actual task callback {} site {} changes the shared byte/metadata journal; needs real framed concurrent writer closure",
-                task.site.caller.0, task.site.address));
+                task.site.caller.symbol(), task.site.address));
         }
         // This is a genuine commuting-effect case, not a sequential schedule
         // presented as universal concurrency. Any shared/raw observation needs
@@ -689,7 +702,7 @@ fn physical_finish_task(g: &mut SemGraph, index: usize, reach: NodeId, dma: &mut
                 | PhysicalEffect::ReleaseBlock { .. } | PhysicalEffect::ApplyTransfer { .. }
                 | PhysicalEffect::MarkShared { .. } | PhysicalEffect::TaskRuntime { .. }) {
                 return Err(format!("actual task callback {} site {} has a noncommuting event {:?}; missing all-entry/shared-memory domain closure",
-                    task.site.caller.0, task.site.address, event.effect));
+                    task.site.caller.symbol(), task.site.address, event.effect));
             }
         }
         Ok(result)
@@ -714,7 +727,7 @@ fn physical_finish_task(g: &mut SemGraph, index: usize, reach: NodeId, dma: &mut
 #[allow(clippy::too_many_arguments)]
 fn lower_physical_concurrent_call(g: &mut SemGraph, definition: &FnDef, arguments: &[CoreVal],
     reach: NodeId, dma: &mut DmaMem,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>, signatures: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'_>, visiting: &mut HashSet<String>,
     word_bits: u16, registry: &mut UfRegistry) -> Result<Option<CoreVal>, String> {
@@ -745,7 +758,7 @@ fn lower_physical_concurrent_call(g: &mut SemGraph, definition: &FnDef, argument
 fn lower_physical_concurrent_occurrence(g: &mut SemGraph,
     occurrence: &crate::runtime_abi::CountedPrimitiveOccurrence<'_>, arguments: &[CoreVal],
     reach: NodeId, dma: &mut DmaMem,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>, signatures: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'_>, visiting: &mut HashSet<String>,
     word_bits: u16, registry: &mut UfRegistry) -> Result<Option<CoreVal>, String> {
@@ -769,9 +782,10 @@ fn lower_physical_concurrent_occurrence(g: &mut SemGraph,
 }
 
 #[allow(clippy::too_many_arguments)]
+#[crate::grows_stack]
 fn lower_physical_task_operation(g: &mut SemGraph, operation: crate::core::ConcOp,
     site: PhysicalRuntimeSite, arguments: &[CoreVal], reach: NodeId, dma: &mut DmaMem,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>, signatures: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'_>, visiting: &mut HashSet<String>,
     word_bits: u16, registry: &mut UfRegistry) -> Result<Option<CoreVal>, String> {
@@ -799,13 +813,13 @@ fn lower_physical_task_operation(g: &mut SemGraph, operation: crate::core::ConcO
     use crate::core::ConcOp;
     match operation {
         ConcOp::WithScope => {
-            let callback_ty = physical_site_callback_type(registry, &arguments[1], &site, production)?;
+            let callback_ty = physical_site_callback_type(registry, &arguments[0], &site, production)?;
             let (_, output_type) = physical_callback_arrow(&callback_ty)?;
             let word = physical_fresh(g, registry, "actual_scope_open", SemTy::Bv(64));
             let scope = registry.physical.task_scopes.len();
             registry.physical.task_scopes.push(PhysicalTaskScope { word, live: reach,
-                children: Vec::new(), site: site.clone(), callback: arguments[1].clone() });
-            let returned = physical_apply_callback(g, &arguments[1], CoreVal::PhysicalScope(scope), output_type, &site,
+                children: Vec::new(), site: site.clone(), callback: arguments[0].clone() });
+            let returned = physical_apply_callback(g, &arguments[0], CoreVal::PhysicalScope(scope), output_type, &site,
                 reach, dma, primitives, definitions, signatures, inlinable, pod, visiting, word_bits, registry)?;
             let mut child = 0;
             while child < registry.physical.task_scopes[scope].children.len() {
@@ -847,7 +861,7 @@ fn lower_physical_task_operation(g: &mut SemGraph, operation: crate::core::ConcO
             physical_fault(g, registry, reach, live);
             let callback_ty = physical_site_callback_type(registry, &arguments[1], &site, production)?;
             let (domain, returned) = physical_callback_arrow(&callback_ty)?;
-            if *domain != Ty::Unit || !matches!(returned, Ty::Adt(_, arguments) if arguments.len() == 2) {
+            if domain != &Ty::Unit || !matches!(returned, Ty::Adt(_, arguments) if arguments.len() == 2) {
                 return Err(format!("actual spawn callback lacks its checked Unit -> Result arrow: {callback_ty:?}"));
             }
             mark_physical_task_closure(g, registry, &arguments[1], reach, production, dma)?;
@@ -892,6 +906,7 @@ fn lower_physical_task_operation(g: &mut SemGraph, operation: crate::core::ConcO
     }
 }
 
+#[crate::grows_stack]
 fn physical_task_has_bytes(value: &CoreVal) -> bool {
     match value {
         CoreVal::Bytes(_) => true,
@@ -934,6 +949,7 @@ fn physical_result_payload<'a>(registry: &UfRegistry, value: &'a CoreVal,
     }
 }
 
+#[crate::grows_stack]
 fn physical_result_alternatives<'a>(g: &mut SemGraph, value: &'a CoreVal,
     reach: NodeId, alternatives: &mut Vec<(NodeId, &'a CoreVal)>) {
     if matches!(g.op(reach), super::sem::SemOp::BoolConst(false)) { return; }
@@ -949,6 +965,7 @@ fn physical_result_alternatives<'a>(g: &mut SemGraph, value: &'a CoreVal,
 }
 
 #[allow(clippy::too_many_arguments)]
+#[crate::grows_stack]
 fn physical_join_handover<'a>(g: &mut SemGraph, registry: &mut UfRegistry,
     site: &PhysicalRuntimeSite, layout: crate::runtime_abi::JoinLayout,
     tasks: &[usize], ranks: &[NodeId], alternatives: &[Vec<(NodeId, &'a CoreVal)>],
@@ -1019,6 +1036,7 @@ fn physical_join_handover<'a>(g: &mut SemGraph, registry: &mut UfRegistry,
         PhysicalNativeAggregateKind::Ok, vec![tuple], reach, memory, production)
 }
 
+#[crate::grows_stack]
 fn physical_result_failure(g: &mut SemGraph, registry: &UfRegistry, value: &CoreVal,
     layout: crate::runtime_abi::JoinLayout,
     production: &crate::driver::CountedProgramView<'_>) -> Result<NodeId, String> {
@@ -1035,7 +1053,7 @@ fn physical_result_failure(g: &mut SemGraph, registry: &UfRegistry, value: &Core
 fn lower_physical_join(g: &mut SemGraph, registry: &mut UfRegistry,
     site: &PhysicalRuntimeSite, layout: crate::runtime_abi::JoinLayout,
     arguments: &[CoreVal], reach: NodeId, dma: &mut DmaMem,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>, signatures: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'_>, visiting: &mut HashSet<String>,
     word_bits: u16) -> Result<CoreVal, String> {

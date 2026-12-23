@@ -85,7 +85,7 @@ def consumer(expressions: list[str], width: int) -> str:
         source += ',\n'.join(f'    ({value})' for value in expressions[first:first + width]) + '\n    ]\n'
         dispatch = f'if batch == "{number}" then checks{number} () else ' + dispatch
     source += '\n  -- | Select one bounded independent ownership process.\n  selected :: String -> Bool\n  selected batch = ' + dispatch
-    return source + '\n  -- | Run an exact independently selected fixture batch.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n'
+    return source + '\n  -- | Run an exact independently selected fixture batch.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in case process/args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n'
 
 
 def run(command: list[str], **kwargs) -> subprocess.CompletedProcess:
@@ -101,7 +101,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--crosscheck-only', action='store_true')
     parser.add_argument('--compiler', type=Path)
-    parser.add_argument('--module-source', type=Path, default=ROOT / 'seed/prelude/Data/Bytes/View.cinch')
+    parser.add_argument('--module-source', type=Path, default=ROOT / 'packages/stdlib/data/bytes/view.cinch')
     parser.add_argument('--native-interfaces', type=Path)
     parser.add_argument('--artifacts', type=Path)
     parser.add_argument('--output', type=Path)

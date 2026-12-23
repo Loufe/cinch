@@ -1,0 +1,51 @@
+-- | Kafka RecordBatch v2 Zstandard (RFC 8878) codec delegating to stdlib
+-- `Text.Zstd` and `Text.XxHash`.
+
+import data/bool
+import data/bytes hiding (len)
+import data/bytes as bytes
+import data/machine
+import data/nat
+import data/result
+import kafka/protocol/compression/types (CorruptData, Overflow)
+import kafka/protocol/compression/types as types
+import text/xx-hash
+import text/zstd (OutputLimitExceeded)
+import text/zstd as zstd
+
+export xxhash64, xxhash64-slice
+export compress, decompress
+
+slice-i64: Bytes -> I64 -> I64 -> Bytes
+slice-i64 src start len =
+  if 0 <= start && 0 <= len then
+    let sn = from-i64 start in
+    let ln = from-i64 len in
+    let dst = new ln in
+    if sn + ln <= bytes/len src && ln <= bytes/len dst then
+      let _ = copy-range dst src 0 sn ln in dst
+    else dst
+  else new 0
+
+xxhash64-slice: Bytes -> I64 -> I64 -> U64 -> U64
+xxhash64-slice bs start len seed =
+  xxh64-seeded seed (slice-i64 bs start len)
+
+xxhash64: Bytes -> U64 -> U64
+xxhash64 bs seed = xxh64-seeded seed bs
+
+map-zstd-err: zstd/Error -> types/Error
+map-zstd-err e = case e of
+  zstd/Truncated -> types/Truncated (zstd/error-message e)
+  OutputLimitExceeded -> Overflow (zstd/error-message e)
+  zstd/ChecksumMismatch -> types/ChecksumMismatch (zstd/error-message e)
+  _ -> CorruptData (zstd/error-message e)
+
+compress: Bytes -> Result types/Error Bytes
+compress src = Ok (zstd/compress src)
+
+decompress: Bytes -> Result types/Error Bytes
+decompress src =
+  case zstd/decompress src of
+    Ok out -> Ok out
+    Err e -> Err (map-zstd-err e)

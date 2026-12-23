@@ -125,7 +125,7 @@ mod tests {
     fn kernel_abi_name_normalization_ir_extract_and_clang_check() {
         assert_eq!(kernel_abi::normalize_name("Prim.Sys.Io.Darwin.DarwinKevent"), "kevent");
         assert_eq!(kernel_abi::normalize_name("SockAddrIn"), "sock_addr_in");
-        assert_eq!(kernel_abi::normalize_name("IoUringSqe"), "io_uring_sqe");
+        assert_eq!(kernel_abi::normalize_name("UringSqe"), "io_uring_sqe");
         assert_eq!(kernel_abi::normalize_name("Timespec"), "timespec");
 
         let ir = r#"

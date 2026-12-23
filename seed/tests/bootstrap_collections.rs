@@ -10,19 +10,19 @@ fn quote(text: &str) -> String {
 #[test]
 fn compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries() {
     let dir = common::project("collection_consumer", &[
-        ("Cinch.Ast.cinch", include_str!("../../compiler/Cinch.Ast.cinch")),
-        ("Cinch.Report.cinch", include_str!("../../compiler/Cinch.Report.cinch")),
-        ("Cinch.Check.cinch", include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.Resolve.cinch", include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Builtin.cinch", include_str!("../../compiler/Cinch.Builtin.cinch")),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
+        ("cinch/ast.cinch", include_str!("../../compiler/cinch/ast.cinch")),
+        ("cinch/report.cinch", include_str!("../../compiler/cinch/report.cinch")),
+        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/resolve.cinch", include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/builtin.cinch", include_str!("../../compiler/cinch/builtin.cinch")),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.Collections.cinch")),
     ]);
 
-    let (_, interfaces) = cinch::driver::check_sources_ifaces("module Main where\n  main :: Int\n  main = 0\n", "collection-base.cinch").unwrap();
+    let (_, interfaces) = cinch::driver::check_sources_ifaces(common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries"), "collection-base.cinch").unwrap();
     for (module, identity) in [
         ("Data.List", "Data.List.FromList_List"),
         ("Data.Bytes", "Data.Bytes.FromList_Bytes"),
@@ -43,46 +43,46 @@ fn compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionari
     }
     rows.sort();
     std::fs::write(dir.join("interfaces.json"), format!("{{\"schema\":1,\"interfaces\":[{}]}}", rows.join(","))).unwrap();
-    let bag = "data Bag where\n    Bag :: Nat -> Bag\n  implicit instance BagNat :: FromList Bag Nat where\n    from-list items = Bag 0\n  ";
-    let choices = "data Bag where\n    Bag :: Nat -> Bag\n  implicit instance BagNat :: FromList Bag Nat where\n    from-list items = Bag 0\n  implicit instance BagBool :: FromList Bag Bool where\n    from-list items = Bag 1\n  ";
+    let bag = common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_2");
+    let choices = common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_3");
     let cases = vec![
-        ("expected Int list", "answer :: List Int\n  answer = [1, 2]".to_string(), true),
-        ("expected Nat list", "answer :: List Nat\n  answer = [1, 2]".to_string(), true),
-        ("negative Nat element", "bad :: List Nat\n  bad = [-1]".to_string(), false),
-        ("machine byte collection", "answer :: Bytes\n  answer = [0, 255]".to_string(), true),
-        ("out of range byte", "bad :: Bytes\n  bad = [256]".to_string(), false),
-        ("inferred default List Int", "discard :: forall a. a -> Int\n  discard x = 0\n  answer :: Int\n  answer = discard [1, 2]".to_string(), true),
-        ("polymorphic empty list", "empty :: forall a. List a\n  empty = []".to_string(), true),
-        ("generalized local empty list", "answer :: (List Nat, List Bool)\n  answer = let empty = [] in (empty, empty)".to_string(), true),
-        ("nested expected list", "answer :: List (List Nat)\n  answer = [[1], []]".to_string(), true),
-        ("tuple element expectation", "answer :: List (Nat, Bool)\n  answer = [(1, True)]".to_string(), true),
-        ("nested tuple element expectation", "answer :: List ((Nat, Bool), Nat)\n  answer = [((1, True), 2)]".to_string(), true),
-        ("constructor element expectation", "data Box a where\n    Box :: a -> Box a\n  answer :: List (Box Nat)\n  answer = [Box 1]".to_string(), true),
-        ("polymorphic application element", "identity :: forall a. a -> a\n  identity x = x\n  answer :: List Nat\n  answer = [identity 1]".to_string(), true),
-        ("incompatible element types", "bad :: List Nat\n  bad = [1, True]".to_string(), false),
+        ("expected Int list", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_12").to_string(), true),
+        ("expected Nat list", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_13").to_string(), true),
+        ("negative Nat element", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_14").to_string(), false),
+        ("machine byte collection", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_15").to_string(), true),
+        ("out of range byte", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_16").to_string(), false),
+        ("inferred default List Int", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_4").to_string(), true),
+        ("polymorphic empty list", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_5").to_string(), true),
+        ("generalized local empty list", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_17").to_string(), true),
+        ("nested expected list", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_18").to_string(), true),
+        ("tuple element expectation", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_19").to_string(), true),
+        ("nested tuple element expectation", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_20").to_string(), true),
+        ("constructor element expectation", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_6").to_string(), true),
+        ("polymorphic application element", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_7").to_string(), true),
+        ("incompatible element types", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_21").to_string(), false),
         ("custom container", format!("{bag}answer :: Bag\n  answer = [1, 2]"), true),
         ("ambiguous numeric element defaults Int", format!("{choices}bad :: Bag\n  bad = [1]"), false),
         ("custom container chooses Bool evidence", format!("{choices}answer :: Bag\n  answer = [True]"), true),
-        ("application numeric ambiguity also defaults Int", format!("{choices}identity :: forall a. a -> a\n  identity x = x\n  bad :: Bag\n  bad = [identity 1]"), false),
+        ("application numeric ambiguity also defaults Int", format!("{choices}identity: forall a. a -> a\n  identity x = x\n  bad: Bag\n  bad = [identity 1]"), false),
         ("explicit Nat selects matching collection dictionary", format!("{choices}answer :: Bag\n  answer = [(1 :: Nat)]"), true),
-        ("application preserves explicit element type", format!("{choices}identity :: forall a. a -> a\n  identity x = x\n  answer :: Bag\n  answer = [identity (1 :: Nat)]"), true),
-        ("numeric ambiguity selects actual Int dictionary", format!("{choices}implicit instance BagInt :: FromList Bag Int where\n    from-list items = Bag 2\n  answer :: Bag\n  answer = [1]"), true),
-        ("refined numeric element", "answer :: List (InRange 1 4 Nat)\n  answer = [2]".to_string(), true),
-        ("refined numeric element rejected", "bad :: List (InRange 1 4 Nat)\n  bad = [7]".to_string(), false),
+        ("application preserves explicit element type", format!("{choices}identity: forall a. a -> a\n  identity x = x\n  answer: Bag\n  answer = [identity (1: Nat)]"), true),
+        ("numeric ambiguity selects actual Int dictionary", format!("{choices}implicit instance BagInt: FromList Bag Int where\n    from-list items = Bag 2\n  answer: Bag\n  answer = [1]"), true),
+        ("refined numeric element", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_22").to_string(), true),
+        ("refined numeric element rejected", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_23").to_string(), false),
         ("empty custom container remains ambiguous", format!("{choices}bad :: Bag\n  bad = []"), false),
-        ("lexical dictionary chooses differing element type", "make :: using (chosen :: FromList (List Nat) Bool) => List Nat\n  make = [True]".to_string(), true),
-        ("lexical dictionary also determines inferred container", "make :: using (chosen :: FromList (List Nat) Bool) => List Nat\n  make = let xs = [True] in xs".to_string(), true),
-        ("lexical dictionary is not bypassed", "bad :: using (chosen :: FromList (List Nat) Bool) => List Nat\n  bad = [1]".to_string(), false),
-        ("list pattern", "read :: List Nat -> Nat\n  read [] = 0\n  read [x] = x\n  read (Cons first rest) = first".to_string(), true),
-        ("non exhaustive list pattern", "bad :: List Nat -> Nat\n  bad [x] = x".to_string(), false),
-        ("duplicate list pattern binding", "bad :: List Nat -> Nat\n  bad [x, x] = x\n  bad other = 0".to_string(), false),
-        ("element effects are retained", "make :: forall r. (Unit ->{IO r} Nat) -> Unit ->{IO r} List Nat\n  make f u = [f u]".to_string(), true),
-        ("element effects cannot disappear", "bad :: forall r. (Unit ->{IO r} Nat) -> Unit -> List Nat\n  bad f u = [f u]".to_string(), false),
+        ("lexical dictionary chooses differing element type", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_24").to_string(), true),
+        ("lexical dictionary also determines inferred container", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_25").to_string(), true),
+        ("lexical dictionary is not bypassed", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_26").to_string(), false),
+        ("list pattern", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_27").to_string(), true),
+        ("non exhaustive list pattern", "bad: List Nat -> Nat\n  bad [x] = x".to_string(), false),
+        ("duplicate list pattern binding", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_8").to_string(), false),
+        ("element effects are retained", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_9").to_string(), true),
+        ("element effects cannot disappear", common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_10").to_string(), false),
     ];
     let mut requests = Vec::new();
     let mut oracle_errors = Vec::new();
     for (name, body, accepted) in cases {
-        let source = format!("module Main where\n  {body}\n  main :: Int\n  main = 0\n");
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_collections", "compiled_cinch_elaborates_collection_literals_and_preserves_actual_dictionaries_11"), &[("_n_body", &(body).to_string())]);
         let actual = cinch::driver::check_sources(&source, "native-collection-oracle.cinch");
         if actual.is_ok() != accepted { oracle_errors.push(format!("{name}: {}", actual.err().map_or("accepted".into(), |e| e.message))); }
         let element = if name == "numeric ambiguity selects actual Int dictionary" { "Int" } else if accepted && name.starts_with("lexical dictionary") { "Bool" } else { "" };

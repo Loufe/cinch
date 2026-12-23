@@ -1,0 +1,111 @@
+import algebra/semigroup
+import cinch/core/grind/simplex (erased-pattern)
+import cinch/core/syntax (
+  CApply, CLet, CLocal, CPAs, CPConstructor, CPDone, CPField, CPTuple, CPVar, CPWild, CUse,
+  CorePattern, CoreTerm, OrdinarySlot, ProductSlot, RecordSlot, core-type
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/source-emission (SourceEmissionTrace, source-emission-unpack)
+import cinch/type (mono)
+import cinch/type/syntax (UFun, UType)
+import data/bool as bool
+-- After type checking, turn an unpacked field pattern into patterns on
+-- the owning record's physical slots. Rebuild a bound logical product in
+-- the successful arm, where ordinary let ownership and guard cleanup apply.
+import data/list as list
+import text/lex/token (Span)
+
+export lower-unpacked-patterns, lower-unpacked-patterns-with-source, needs-unpacked-patterns
+
+data Plan
+  | Plan: Nat -> list/List (Span, Nat, String, CoreTerm) -> Plan
+  | Invalid: Plan
+field-list: CorePattern -> list/List CorePattern
+field-list fields = case fields of CPField sp first rest -> first : (field-list rest); other -> []
+field-spine: Span -> list/List CorePattern -> CorePattern
+field-spine sp fields = foldr (CPField sp) (CPDone sp) fields
+runtime-patterns: list/List CorePattern -> list/List CorePattern
+runtime-patterns patterns = list/filter (\p -> bool/not (erased-pattern p)) patterns
+apply-words: Span -> CoreTerm -> list/List CoreTerm -> CoreTerm
+apply-words sp fn values = case (core-type fn, values) of
+  (UFun domain result, value : rest) -> apply-words sp (CApply sp result fn value) rest
+  other -> fn
+-- Capture each physical slot even if the nested pattern also binds it.
+-- These new locals are borrowed from the matched record during the arm.
+bind-slots: Span -> list/List UType -> list/List CorePattern -> Nat -> (list/List CorePattern, list/List CoreTerm, Nat)
+bind-slots sp fields patterns next = case (fields, patterns) of
+  (ty : more, pat : rest) -> (case bind-slots sp more rest (next + 1) of
+    (ps, args, end) -> ((CPAs sp ty next "#unpacked-slot" pat) : ps, (CLocal sp ty next "#unpacked-slot" []) : args, end))
+  other -> ([], [], next)
+bind-product: Span -> Nat -> String -> RecordSlot -> list/List CorePattern -> Plan -> (list/List CorePattern, Plan)
+bind-product sp id name slot patterns plan = case (slot, plan) of
+  (ProductSlot label ty ctor actuals fields, Plan next lets) | length-nat fields == length-nat patterns ->
+    (case bind-slots sp fields patterns next of
+      (ps, args, end) -> let fn = CUse sp (foldr UFun ty fields) (GlobalSymbol (ctor.constructor-name)) "constructor" actuals in
+        (ps, Plan end ((sp, id, name, apply-words sp fn args) : lets)))
+  other -> ([], Invalid)
+
+#[diverges]
+product-pattern: (String -> Option (list/List RecordSlot)) -> RecordSlot -> CorePattern -> Plan -> (list/List CorePattern, Plan)
+product-pattern lookup slot pat plan = case slot of
+  ProductSlot label ty ctor actuals fields -> (case pat of
+    CPWild sp t -> (list/map (CPWild sp) fields, plan)
+    CPVar sp t id name -> bind-product sp id name slot (list/map (CPWild sp) fields) plan
+    CPAs sp t id name inner -> (case product-pattern lookup slot inner plan of
+      (ps, nested) -> bind-product sp id name slot ps nested)
+    CPConstructor sp t name args sc children | (name == ctor.constructor-name) ->
+      let ps = runtime-patterns (field-list children) in
+      if length-nat ps == length-nat fields then lower-patterns lookup ps plan else ([], Invalid)
+    other -> ([], Invalid))
+  other -> ([], Invalid)
+#[diverges]
+record-patterns: (String -> Option (list/List RecordSlot)) -> list/List RecordSlot -> list/List CorePattern -> Plan -> (list/List CorePattern, Plan)
+record-patterns lookup slots patterns plan = case (slots, patterns) of
+  ([], []) -> ([], plan)
+  (slot : more, pat : rest) -> (case (case slot of
+    OrdinarySlot label ty -> (case lower-pattern lookup pat plan of (p, next) -> ([p], next))
+    other -> product-pattern lookup slot pat plan) of
+      (ps, next) -> case record-patterns lookup more rest next of (tail, end) -> (ps <> tail, end))
+  other -> ([], Invalid)
+needs-unpacked-patterns: (String -> Option (list/List RecordSlot)) -> list/List CorePattern -> Bool
+needs-unpacked-patterns lookup patterns = any (needs-unpacked-pattern lookup) patterns
+needs-unpacked-pattern: (String -> Option (list/List RecordSlot)) -> CorePattern -> Bool
+needs-unpacked-pattern lookup pat = case pat of
+  CPAs sp ty id name inner -> needs-unpacked-pattern lookup inner
+  CPConstructor sp ty name args sc fields -> (case lookup name of Some slots -> True; None -> needs-unpacked-pattern lookup fields)
+  CPTuple sp ty fields -> needs-unpacked-pattern lookup fields
+  CPField sp first rest -> needs-unpacked-pattern lookup first || needs-unpacked-pattern lookup rest
+  other -> False
+
+#[diverges]
+lower-pattern: (String -> Option (list/List RecordSlot)) -> CorePattern -> Plan -> (CorePattern, Plan)
+lower-pattern lookup pat plan = case pat of
+  CPAs sp ty id name inner -> (case lower-pattern lookup inner plan of (p, next) -> (CPAs sp ty id name p, next))
+  CPTuple sp ty fields -> (case lower-patterns lookup (field-list fields) plan of (ps, next) -> (CPTuple sp ty (field-spine sp ps), next))
+  CPConstructor sp ty name args sc fields -> (case (case lookup name of
+    Some slots -> record-patterns lookup slots (runtime-patterns (field-list fields)) plan
+    None -> lower-patterns lookup (field-list fields) plan) of
+      (ps, next) -> (CPConstructor sp ty name args sc (field-spine sp ps), next))
+  other -> (pat, plan)
+#[diverges]
+lower-patterns: (String -> Option (list/List RecordSlot)) -> list/List CorePattern -> Plan -> (list/List CorePattern, Plan)
+lower-patterns lookup patterns plan = case patterns of
+  [] -> ([], plan)
+  first : rest -> (case lower-pattern lookup first plan of
+    (p, next) -> case lower-patterns lookup rest next of (more, end) -> (p : more, end))
+rebuild: (Nat -> CoreTerm -> Bool) -> list/List (Span, Nat, String, CoreTerm) -> CoreTerm -> CoreTerm
+rebuild used bindings body = foldl (\acc (sp, id, name, rhs) -> if used id acc then CLet sp (core-type acc) id name (mono (core-type rhs)) rhs acc else acc) body bindings
+lower-unpacked-patterns: (Nat -> CoreTerm -> Bool) -> (String -> Option (list/List RecordSlot)) -> list/List CorePattern -> CoreTerm -> Nat -> Option (list/List CorePattern, CoreTerm)
+lower-unpacked-patterns used lookup patterns body next = case lower-patterns lookup patterns (Plan next []) of
+  (ps, Plan end bindings) -> Some (ps, rebuild used bindings body)
+  other -> None
+
+-- The traced arm executes the same planner exactly once and retains its
+-- actual fresh slot interval and logical reconstruction bindings.
+lower-unpacked-patterns-with-source: SourceEmissionTrace -> (Nat -> CoreTerm -> Bool) -> (String -> Option (list/List RecordSlot)) -> list/List CorePattern -> CoreTerm -> Nat -> Option (list/List CorePattern, CoreTerm, SourceEmissionTrace)
+lower-unpacked-patterns-with-source trace used lookup patterns body next = case lower-patterns lookup patterns (Plan next []) of
+  (physical, Plan end bindings) -> let rebuilt = rebuild used bindings body in
+    Some (physical, rebuilt, source-emission-unpack patterns body physical rebuilt next end (unpack-source-bindings bindings) trace)
+  other -> None
+unpack-source-bindings: list/List (Span, Nat, String, CoreTerm) -> list/List (Nat, CoreTerm)
+unpack-source-bindings bindings = list/map (\(span, id, name, value) -> (id, value)) bindings

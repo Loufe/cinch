@@ -1,0 +1,656 @@
+import algebra/semigroup
+import cinch/ast (TApp, TArg, TArgsEnd, TName, TypeExpr)
+import cinch/document
+import cinch/index
+import cinch/load (
+  InterfaceSet, interface-set-body, interface-set-instance, interface-set-signature
+)
+import cinch/nominal (
+  global-data-ordering-ordering, global-relation-ord-ord, interface-global, kernel-type-name,
+  raw-interface-global, resolved-text
+)
+import cinch/parse/type (parse-scheme)
+import cinch/proof
+import cinch/structural
+import cinch/total
+import cinch/type (
+  Requirement, Scheme, map-type-immediate, mono, open-qualified, pi-dependent,
+  reduce-structural-type, scheme-body, scheme-params, scheme-requirements,
+  structural-scheme-matches, unify-without-index-levels, uquals-of, without-index-levels
+)
+import cinch/type/pretty (empty-store)
+import cinch/type/subst (
+  kind-equal, refinement-view, same-shape, store-errors, structural-function-equal, type-kind,
+  typed-index-admissible, valid-type
+)
+import cinch/type/syntax (
+  KFun, KProp, KType, KValue, Kind, QCons, QEnd, Quant, Quants, UApp, UArg, UBound, UCompare, UCon,
+  UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall,
+  UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote,
+  UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp,
+  UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit,
+  UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr,
+  UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire,
+  URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, carrier-tree,
+  integer-literal-valid, kind-is-ground, quants-list, quants-of
+)
+import data/bool as bool
+import data/hash-map (HashMap, empty)
+-- Checked association between one actual global declaration and a total body.
+-- The final global environment supplies these declarations; term annotations
+-- cannot replace them. No source names or private callees are introduced here.
+import data/hash-map as hash-map
+import data/list (all, find, foldr)
+import data/list as list
+import data/nat (to-int)
+import data/string as string
+import text/parse (Failed, Outcome, Parsed)
+
+export BodyBinding, check-body-binding, binding-name, binding-native, binding-role
+export binding-scheme, binding-function, binding-equal, binding-matches
+export BodyBindings (..), empty-body-bindings, check-body-bindings, extend-body-bindings,
+  body-bindings-members
+export body-bindings-closed, body-binding, body-function, body-type-authorized,
+  body-kind-authorized, body-scheme-authorized
+export check-source-body-binding, check-imported-method-binding, selected-method-body,
+  method-selection-matches, ordering-method-matches
+export prepare-imported-method-binding, check-imported-method-binding-by-id
+export structural-binding, structural-bindings, extend-structural-body,
+  structural-function-authorized
+export checked-body-type-authorized
+export normalize-authorized-structural
+export checked-body-scheme-authorized
+export body-schemes-equal, body-types-equal
+export ForeignBoundary (..), ForeignParameter (..), PrimUseContract (..), PrimitiveFragment (..),
+  RuntimePrimVariant (..), InlinePrimitive (..)
+export PrimitiveImplementation, RuntimePrimitive, InlinePrimitiveBody, ForeignPrimitiveBody,
+  primitive-implementation-equal
+export primitive-implementation-document
+
+data ForeignParameter = {
+  parameter-type: UType,
+  class: String,
+  role: String,
+  width: Nat,
+  align: Nat,
+  signed: Bool,
+  nullable: Bool,
+}
+-- Checked boundary provenance only; this record grants no physical permission
+-- or semantic axiom for the external callee.
+data ForeignBoundary = {
+  symbol: String,
+  scheme: Scheme,
+  parameters: list/List ForeignParameter,
+  result: ForeignParameter,
+  trust-contract: Option (Option String),
+}
+data PrimUseContract = {
+  use-symbol: String,
+  use-params: list/List ForeignParameter,
+  use-result: ForeignParameter,
+}
+data PrimitiveFragment = {
+  text: String,
+  symbols: list/List String,
+  immediates: list/List Nat,
+  contracts: list/List PrimUseContract,
+}
+data RuntimePrimVariant = {
+  variant-mask: Nat,
+  variant-features: String,
+  variant-fragment: PrimitiveFragment,
+}
+data InlinePrimitive = {
+  owner: String,
+  chosen: String,
+  immediates: list/List Nat,
+  llvm: Option PrimitiveFragment,
+  assembly: Option PrimitiveFragment,
+  variants: list/List RuntimePrimVariant,
+  required-isa: Nat,
+}
+data PrimitiveImplementation
+  | RuntimePrimitive: String -> PrimitiveImplementation
+  | InlinePrimitiveBody: InlinePrimitive -> PrimitiveImplementation
+  | ForeignPrimitiveBody: ForeignBoundary -> PrimitiveImplementation
+primitive-implementation-equal: PrimitiveImplementation -> PrimitiveImplementation -> Bool
+primitive-implementation-equal first second = case (first, second) of
+  (RuntimePrimitive a, RuntimePrimitive b) -> a == b
+  (ForeignPrimitiveBody a, ForeignPrimitiveBody b) -> a.symbol == b.symbol && body-schemes-equal (a.scheme) (b.scheme)
+    && primitive-parameters-equal (a.parameters) (b.parameters) && primitive-parameter-equal (a.result) (b.result)
+    && primitive-trust-contracts-equal (a.trust-contract) (b.trust-contract)
+  (InlinePrimitiveBody a, InlinePrimitiveBody b) -> a.owner == b.owner && a.chosen == b.chosen && a.immediates == b.immediates
+    && primitive-optional-fragments-equal (a.llvm) (b.llvm) && primitive-optional-fragments-equal (a.assembly) (b.assembly)
+    && primitive-variants-equal (a.variants) (b.variants) && a.required-isa == b.required-isa
+  other -> False
+primitive-trust-contracts-equal: Option (Option String) -> Option (Option String) -> Bool
+primitive-trust-contracts-equal first second = case (first, second) of
+  (None, None) -> True
+  (Some None, Some None) -> True
+  (Some (Some a), Some (Some b)) -> a == b
+  other -> False
+primitive-parameter-equal: ForeignParameter -> ForeignParameter -> Bool
+primitive-parameter-equal first second = case (first, second) of
+  (ForeignParameter a category role width align signed nullable, ForeignParameter b other-category other-role other-width other-align other-signed other-nullable) -> same-shape a b && category == other-category && role == other-role && width == other-width && align == other-align && signed == other-signed && nullable == other-nullable
+primitive-parameters-equal: list/List ForeignParameter -> list/List ForeignParameter -> Bool
+primitive-parameters-equal first second = case (first, second) of ([], []) -> True; (a : rest, b : more) -> primitive-parameter-equal a b && primitive-parameters-equal rest more; other -> False
+primitive-contracts-equal: list/List PrimUseContract -> list/List PrimUseContract -> Bool
+primitive-contracts-equal first second = case (first, second) of
+  ([], []) -> True
+  (a : rest, b : more) -> a.use-symbol == b.use-symbol && primitive-parameters-equal (a.use-params) (b.use-params) && primitive-parameter-equal (a.use-result) (b.use-result) && primitive-contracts-equal rest more
+  other -> False
+primitive-fragments-equal: PrimitiveFragment -> PrimitiveFragment -> Bool
+primitive-fragments-equal first second = first.text == second.text && first.symbols == second.symbols && first.immediates == second.immediates && primitive-contracts-equal (first.contracts) (second.contracts)
+primitive-optional-fragments-equal: Option PrimitiveFragment -> Option PrimitiveFragment -> Bool
+primitive-optional-fragments-equal first second = case (first, second) of (None, None) -> True; (Some a, Some b) -> primitive-fragments-equal a b; other -> False
+primitive-variants-equal: list/List RuntimePrimVariant -> list/List RuntimePrimVariant -> Bool
+primitive-variants-equal first second = case (first, second) of
+  ([], []) -> True
+  (a : rest, b : more) -> a.variant-mask == b.variant-mask && a.variant-features == b.variant-features && primitive-fragments-equal (a.variant-fragment) (b.variant-fragment) && primitive-variants-equal rest more
+  other -> False
+
+-- Proof/cache provenance includes the complete retained implementation.
+-- Types use the existing canonical carrier tree, not display syntax.
+primitive-implementation-document: PrimitiveImplementation -> Json
+primitive-implementation-document implementation = case implementation of
+  RuntimePrimitive payload -> JObj "constructor" (JStr "RuntimePrimitive") (JObj "body" (JStr payload) JObjEnd)
+  InlinePrimitiveBody body -> JObj "constructor" (JStr "InlinePrimitiveBody") (JObj "body" (primitive-inline-document body) JObjEnd)
+  ForeignPrimitiveBody boundary -> JObj "constructor" (JStr "ForeignPrimitiveBody") (JObj "body" (primitive-boundary-document boundary) JObjEnd)
+primitive-document-list: forall a. (a -> Json) -> list/List a -> Json
+primitive-document-list encode values = foldr (\first acc -> JArr (encode first) acc) JArrEnd values
+primitive-document-option: forall a. (a -> Json) -> Option a -> Json
+primitive-document-option encode value = case value of None -> JArrEnd; Some present -> JArr (encode present) JArrEnd
+primitive-natural-document: Nat -> Json
+primitive-natural-document value = JNum (to-int value)
+primitive-scheme-document: Scheme -> Json
+primitive-scheme-document scheme = carrier-tree (UForall (quants-of (scheme-params scheme)) (UQual (uquals-of (scheme-requirements scheme)) (scheme-body scheme)))
+primitive-parameter-document: ForeignParameter -> Json
+primitive-parameter-document parameter =
+  JObj "parameter-type" (carrier-tree (parameter.parameter-type))
+    (JObj "class" (JStr (parameter.class))
+    (JObj "role" (JStr (parameter.role))
+    (JObj "width" (primitive-natural-document (parameter.width))
+    (JObj "align" (primitive-natural-document (parameter.align))
+    (JObj "signed" (JBool (parameter.signed))
+    (JObj "nullable" (JBool (parameter.nullable)) JObjEnd))))))
+primitive-boundary-document: ForeignBoundary -> Json
+primitive-boundary-document boundary =
+  JObj "symbol" (JStr (boundary.symbol))
+    (JObj "scheme" (primitive-scheme-document (boundary.scheme))
+    (JObj "parameters" (primitive-document-list primitive-parameter-document (boundary.parameters))
+    (JObj "result" (primitive-parameter-document (boundary.result))
+    (JObj "trust-contract" (primitive-document-option (primitive-document-option JStr) (boundary.trust-contract)) JObjEnd))))
+primitive-contract-document: PrimUseContract -> Json
+primitive-contract-document item =
+  JObj "use-symbol" (JStr (item.use-symbol))
+    (JObj "use-params" (primitive-document-list primitive-parameter-document (item.use-params))
+    (JObj "use-result" (primitive-parameter-document (item.use-result)) JObjEnd))
+primitive-fragment-document: PrimitiveFragment -> Json
+primitive-fragment-document fragment =
+  JObj "text" (JStr (fragment.text))
+    (JObj "symbols" (primitive-document-list JStr (fragment.symbols))
+    (JObj "immediates" (primitive-document-list primitive-natural-document (fragment.immediates))
+    (JObj "contracts" (primitive-document-list primitive-contract-document (fragment.contracts)) JObjEnd)))
+primitive-variant-document: RuntimePrimVariant -> Json
+primitive-variant-document variant =
+  JObj "variant-mask" (primitive-natural-document (variant.variant-mask))
+    (JObj "variant-features" (JStr (variant.variant-features))
+    (JObj "variant-fragment" (primitive-fragment-document (variant.variant-fragment)) JObjEnd))
+primitive-inline-document: InlinePrimitive -> Json
+primitive-inline-document body =
+  JObj "owner" (JStr (body.owner))
+    (JObj "chosen" (JStr (body.chosen))
+    (JObj "immediates" (primitive-document-list primitive-natural-document (body.immediates))
+    (JObj "llvm" (primitive-document-option primitive-fragment-document (body.llvm))
+    (JObj "assembly" (primitive-document-option primitive-fragment-document (body.assembly))
+    (JObj "variants" (primitive-document-list primitive-variant-document (body.variants))
+    (JObj "required-isa" (primitive-natural-document (body.required-isa)) JObjEnd))))))
+
+data BodyBinding
+  | VerifiedBody: String -> String -> String -> Scheme -> TotalFunction -> BodyBinding
+  | VerifiedMethodBody: String -> Nat -> String -> String -> String -> TypeExpr -> BodyBinding -> BodyBinding
+equal-type: UType -> UType -> Bool
+equal-type a b = valid-type a && valid-type b && unify-without-index-levels a b
+binding-name: BodyBinding -> String
+binding-name binding = case binding of VerifiedBody name native role sc function -> name; VerifiedMethodBody dictionary slot owner selector text factory actual -> binding-name actual
+binding-native: BodyBinding -> String
+binding-native binding = case binding of VerifiedBody name native role sc function -> native; VerifiedMethodBody dictionary slot owner selector text factory actual -> binding-native actual
+binding-role: BodyBinding -> String
+binding-role binding = case binding of VerifiedBody name native role sc function -> role; VerifiedMethodBody dictionary slot owner selector text factory actual -> binding-role actual
+binding-scheme: BodyBinding -> Scheme
+binding-scheme binding = case binding of VerifiedBody name native role sc function -> sc; VerifiedMethodBody dictionary slot owner selector text factory actual -> binding-scheme actual
+binding-function: BodyBinding -> TotalFunction
+binding-function binding = case binding of VerifiedBody name native role sc function -> function; VerifiedMethodBody dictionary slot owner selector text factory actual -> binding-function actual
+binding-matches: String -> String -> Scheme -> BodyBinding -> Bool
+binding-matches name role sc binding = name == binding-name binding && role == binding-role binding
+  && (case keyed-ordering-slots (binding-function binding) of
+    Some slots -> keyed-ordering-scheme sc
+    None -> (case (scheme-params sc, scheme-requirements sc) of ([], []) -> equal-type (scheme-body sc) (scheme-body (binding-scheme binding)); other -> False))
+binding-equal: BodyBinding -> BodyBinding -> Bool
+binding-equal first second = method-association-equal first second && binding-matches (binding-name first) (binding-role first) (binding-scheme first) second
+  && binding-native first == binding-native second && total-function-equal (binding-function first) (binding-function second)
+method-association-equal: BodyBinding -> BodyBinding -> Bool
+method-association-equal first second = case (first, second) of
+  (VerifiedMethodBody a slot owner selector text factory body, VerifiedMethodBody b number next member source subject other) -> a == b && slot == number && owner == next && selector == member && text == source && method-association-equal body other
+  (VerifiedBody a b c sc f, VerifiedBody x y z ty g) -> True
+  other -> False
+selected-method-body-matches: String -> Nat -> BodyBinding -> Bool
+selected-method-body-matches dictionary slot binding = case binding of
+  VerifiedMethodBody actual number owner selector text factory body -> actual == dictionary && slot == number
+  other -> False
+selected-method-body: String -> Nat -> list/List BodyBinding -> Option BodyBinding
+selected-method-body dictionary slot bindings = find (selected-method-body-matches dictionary slot) bindings
+method-field: String -> Json -> Json
+method-field name document = case document of JObj key value rest -> if key == name then value else method-field name rest; other -> JNull
+method-text: Json -> String
+method-text value = case value of JStr text -> text; other -> ""
+method-at: Nat -> Json -> Option String
+method-at slot rows = case rows of JArr (JStr native) rest -> if slot == 0 then Some native else method-at (slot - 1) rest; other -> None
+-- Both the dictionary implementation and its declaring method come from
+-- this complete checked interface set. A body alone cannot authorize a
+-- different method name, owner, class actuals or evidence subject.
+factory-owner: TypeExpr -> Option String
+factory-owner factory = case factory of TName s name -> Some name; TApp s head args -> factory-owner head; other -> None
+declared-member-at: Nat -> Json -> Option String
+declared-member-at slot rows = case rows of
+  JArr row rest -> (case method-field "slot" row of
+    JNum number -> if number == to-int slot then Some (method-text (method-field "name" row)) else declared-member-at slot rest
+    other -> None)
+  other -> None
+-- These closed index-method factories are already checked by InterfaceSet.
+-- Compare their resolved syntax structurally with the retained Core subject;
+-- qualified nominal identities are never interpreted as source aliases.
+factory-spine: UType -> list/List UType -> (UType, list/List UType)
+factory-spine ty arguments = case ty of UApp head arg -> factory-spine head (arg : arguments); other -> (ty, arguments)
+resolved-arguments-match: TypeExpr -> list/List UType -> Bool
+resolved-arguments-match syntax actuals = case (syntax, actuals) of
+  (TArgsEnd s, []) -> True
+  (TArg s first rest, actual : more) -> resolved-factory-match first actual && resolved-arguments-match rest more
+  other -> False
+resolved-factory-match: TypeExpr -> UType -> Bool
+resolved-factory-match syntax actual = valid-type actual && (case syntax of
+  TName s name -> (case actual of UCon identity kind -> identity == (if kernel-type-name name then name else interface-global name); other -> False)
+  TApp s head args -> (case factory-spine actual [] of (subject, actuals) -> resolved-factory-match head subject && resolved-arguments-match args actuals)
+  other -> False)
+same-types: list/List UType -> list/List UType -> Bool
+same-types first second = case (first, second) of
+  ([], []) -> True
+  (a : rest, b : more) -> equal-type a b && same-types rest more
+  other -> False
+method-selection-matches: String -> Nat -> String -> String -> list/List UType -> UType -> BodyBinding -> Bool
+method-selection-matches dictionary slot name owner actuals subject binding = case binding of
+  VerifiedMethodBody actual number declared selector source factory body -> dictionary == actual && slot == number
+    && owner == declared && name == selector && resolved-factory-match factory subject
+    && (case factory-spine subject [] of (UCon head kind, arguments) -> head == owner && same-types arguments actuals; other -> False)
+  other -> False
+ordering-method-matches: String -> Nat -> UType -> UType -> BodyBinding -> Bool
+ordering-method-matches dictionary slot key subject binding = case binding of
+  VerifiedMethodBody actual number owner selector source factory body ->
+    method-selection-matches dictionary slot selector (global-relation-ord-ord) [key] subject binding
+    && binding-matches (binding-name binding) "external" (mono (UFun key (UFun key (UCon "Bool" KType)))) binding
+  other -> False
+check-imported-method-binding: InterfaceSet -> String -> Nat -> Scheme -> Option BodyBinding
+check-imported-method-binding interfaces dictionary slot sc = case raw-interface-global dictionary of
+  Some identity -> (case prepare-imported-method-binding interfaces identity of
+    Some bind -> bind slot sc
+    None -> None)
+  None -> None
+prepare-imported-method-binding: InterfaceSet -> String -> Option (Nat -> Scheme -> Option BodyBinding)
+prepare-imported-method-binding interfaces identity = case interface-set-instance identity interfaces of
+  Some row -> (case (resolved-text row, method-field "ctx" row) of
+    (Some text, JArrEnd) -> (case parse-scheme "checked method factory" (to-bytes text) of
+      Parsed factory [] -> (case factory-owner factory of
+        Some owner -> (case interface-set-signature owner interfaces of
+          Some class-row ->
+            let methods = method-field "methods" row
+                declarations = method-field "methods" class-row
+                dictionary = interface-global identity
+                class-name = interface-global owner
+            in Some (\slot sc -> case (method-at slot methods, declared-member-at slot declarations) of
+              (Some native, Some member) -> (case interface-set-body native interfaces of
+                Some function -> (case check-body-binding (interface-global native) native "external" sc function of
+                  Some body -> Some (VerifiedMethodBody dictionary slot class-name (interface-global (concat-all [owner, ".", member])) text factory body)
+                  None -> None)
+                None -> None)
+              other -> None)
+          None -> None)
+        None -> None)
+      other -> None)
+    other -> None)
+  None -> None
+check-imported-method-binding-by-id: InterfaceSet -> String -> Nat -> Scheme -> Option BodyBinding
+check-imported-method-binding-by-id interfaces identity slot sc = case prepare-imported-method-binding interfaces identity of
+  Some bind -> bind slot sc
+  None -> None
+sort-type: String -> UType -> Bool
+sort-type sort ty = case ty of UCon name KType -> name == sort; other -> False
+numeric: UType -> Bool
+numeric carrier = sort-type "Nat" carrier || sort-type "Int" carrier || sort-type "I64" carrier
+comparison: String -> Option Comparison
+comparison name = if name == "<" then Some Less else if name == "<=" then Some AtMost else if name == "==" then Some Equal
+  else if name == "/=" then Some Unequal else if name == ">=" then Some AtLeast else if name == ">" then Some Greater else None
+result-variable: Arithmetic
+result-variable = AVariable "#checked-body-result"
+result-index: Nat -> UType -> UType -> Option Arithmetic
+result-index id carrier term = if bool/not (valid-type term && typed-index-admissible term) then None else case term of
+  UIndex actual (IBound key name) -> if id == key && equal-type actual carrier then Some result-variable else None
+  UIndex actual (IInteger n) -> if numeric actual && integer-literal-valid actual n then Some (AInteger n) else None
+  UIndexPromote value -> result-index id carrier value
+  UIndexMath operation a b -> (case (result-index id carrier a, result-index id carrier b) of
+    (Some first, Some second) -> if operation == "+" then Some (APlus first second) else if operation == "-" then Some (AMinus first second) else if operation == "*" then Some (ATimes first second) else None
+    other -> None)
+  other -> None
+result-predicate: Nat -> UType -> UType -> Option Proposition
+result-predicate id carrier predicate = if bool/not (valid-type predicate && kind-equal (type-kind predicate) KProp) then None else case predicate of
+  UPropLit value -> Some (if value then PTruth else PFalsehood)
+  UCompare relation a b -> (case (comparison relation, result-index id carrier a, result-index id carrier b) of (Some op, Some first, Some second) -> Some (PCompare op first second); other -> None)
+  UPropAnd a b -> (case (result-predicate id carrier a, result-predicate id carrier b) of (Some first, Some second) -> Some (PBoth first second); other -> None)
+  UPropOr a b -> (case (result-predicate id carrier a, result-predicate id carrier b) of (Some first, Some second) -> Some (PEither first second); other -> None)
+  UPropNot body -> (case result-predicate id carrier body of Some p -> Some (PNegate p); None -> None)
+  UPropNonZero value -> (case result-index id carrier value of Some n -> Some (PCompare Unequal n (AInteger 0)); None -> None)
+  other -> None
+result-facts: TotalFunction -> list/List Proposition
+result-facts function =
+  (if total-result function == "Nat" then [PCompare AtLeast result-variable (AInteger 0)]
+   else if total-result function == "I64" then [PCompare AtLeast result-variable (AInteger (-9223372036854775808)), PCompare AtMost result-variable (AInteger 9223372036854775807)] else [])
+  <> (case total-bounds function of Some (low, high) -> [PCompare AtLeast result-variable (AInteger low), PCompare AtMost result-variable (AInteger high)]; None -> [])
+result-valid: TotalFunction -> UType -> Bool
+result-valid function result = if bool/not (valid-type result) then False else case refinement-view result of
+  UCon name KType -> name == total-result function
+  URefine id name carrier predicate -> sort-type (total-result function) carrier && numeric carrier
+    && (case result-predicate id carrier predicate of Some goal -> (case prove (result-facts function) goal of Some evidence -> check-proof (result-facts function) goal evidence; None -> False); None -> False)
+  other -> False
+class-row-valid: TotalFunction -> list/List String -> UType -> Bool
+class-row-valid function parameters ty = case (parameters, ty) of
+  (expected : rest, UFun domain result) -> sort-type expected domain && class-row-valid function rest result
+  (expected : rest, UFunEff domain (URow UEnd) result) -> sort-type expected domain && class-row-valid function rest result
+  ([], result) -> result-valid function result
+  other -> False
+-- Source definitions and intrinsic/method tags need their own body/ABI
+-- reconstruction. This admission is for checked imported value records.
+check-body-binding: String -> String -> String -> Scheme -> TotalFunction -> Option BodyBinding
+check-body-binding name native role sc function =
+  if string/length name == 0 || native /= total-identity function
+    || role /= "external" || total-source-projection function then None
+  else case keyed-ordering-slots function of
+    Some slots -> if keyed-ordering-scheme sc then Some (VerifiedBody name native role sc function) else None
+    None -> (case (scheme-params sc, scheme-requirements sc) of
+      ([], []) -> if class-row-valid function (total-parameters function) (scheme-body sc) then Some (VerifiedBody name native role sc function) else None
+      other -> None)
+keyed-ordering-scheme: Scheme -> Bool
+keyed-ordering-scheme sc = case (scheme-params sc, scheme-requirements sc) of
+  ([input, key], [dictionary]) ->
+    let a = UBound (input.id) (input.name) KType
+        b = UBound (key.id) (key.name) KType
+        order = UCon (global-relation-ord-ord) (KFun KType KType)
+        result = UCon (global-data-ordering-ordering) KType
+    in kind-equal (input.kind) KType && kind-equal (key.kind) KType && input.id /= key.id
+    && bool/not (input.only || key.only)
+    && equal-type (dictionary.ty) (UApp order b)
+    && equal-type (scheme-body sc) (UFun (UFun a b) (UFun a (UFun a result)))
+  other -> False
+-- Source associations require an actual matching Core definition when the
+-- global context is closed. The imported admission above stays external-only.
+check-source-body-binding: String -> String -> Scheme -> TotalFunction -> Option BodyBinding
+check-source-body-binding name native sc function =
+  if string/length name == 0 || native /= total-identity function then None else
+    case (scheme-params sc, scheme-requirements sc) of
+      ([], []) -> if source-class-row-valid function (total-parameters function) (scheme-body sc) then Some (VerifiedBody name native "value" sc function) else None
+      other -> None
+source-class-row-valid: TotalFunction -> list/List String -> UType -> Bool
+source-class-row-valid function parameters ty = case (parameters, refinement-view ty) of
+  (expected : rest, UFun domain result) -> sort-type expected domain && source-class-row-valid function rest result
+  (expected : rest, UFunEff domain (URow UEnd) result) -> sort-type expected domain && source-class-row-valid function rest result
+  ([], URefine id name carrier predicate) -> result-valid function ty && (case total-bounds function of Some bounds -> True; None -> False)
+  ([], result) -> result-valid function result
+  other -> False
+body-binding: String -> list/List BodyBinding -> Option BodyBinding
+body-binding name bindings = find (\b -> name == binding-name b) bindings
+body-function: TotalFunction -> list/List BodyBinding -> Option BodyBinding
+body-function function bindings = find (\b -> total-function-equal function (binding-function b)) bindings
+-- The member order feeds proof lookup and export. The indexes check
+-- names and graph rows during construction without changing that order.
+data BodyBindings = {
+  bindings-members: list/List BodyBinding,
+  names: HashMap String BodyBinding,
+  natives: HashMap String TotalFunction,
+  total: TotalCompatibility,
+  structural-members: list/List (String, Scheme, StructuralFunction Json),
+  structurals: HashMap String (Scheme, StructuralFunction Json),
+}
+empty-body-bindings: BodyBindings
+empty-body-bindings = BodyBindings [] empty empty empty-total-compatibility [] empty
+check-body-bindings: list/List BodyBinding -> Option BodyBindings
+check-body-bindings members =
+  case check-body-bindings-into members empty-body-bindings of
+    Some (BodyBindings reversed names natives total structural-members structurals) -> Some (BodyBindings members names natives total structural-members structurals)
+    None -> None
+check-body-bindings-into: list/List BodyBinding -> BodyBindings -> Option BodyBindings
+check-body-bindings-into remaining context = case remaining of
+  [] -> Some context
+  first : rest -> case context of
+    BodyBindings members names natives total structural-members structurals -> (case hash-map/lookup (binding-name first) names of
+      Some prior -> None
+      None -> (case insert-body-binding first context of
+        Some checked -> check-body-bindings-into rest checked
+        None -> None))
+extend-body-bindings: BodyBinding -> BodyBindings -> Option BodyBindings
+extend-body-bindings binding context = case context of
+  BodyBindings members names natives total structural-members structurals -> case hash-map/lookup (binding-name binding) names of
+    Some prior -> if binding-equal prior binding then Some context else None
+    None -> insert-body-binding binding context
+insert-body-binding: BodyBinding -> BodyBindings -> Option BodyBindings
+insert-body-binding binding context = case context of
+  BodyBindings members names natives total structural-members structurals ->
+    let native = binding-native binding in
+    let function = binding-function binding in
+    let matches = case hash-map/lookup native natives of None -> True; Some prior -> total-function-equal prior function in
+    if bool/not matches then None else (case extend-total-compatibility function total of
+      None -> None
+      Some checked -> Some (BodyBindings (binding : members) (hash-map/insert (binding-name binding) binding names)
+        (hash-map/insert native function natives) checked structural-members structurals))
+body-bindings-closed: list/List BodyBinding -> Bool
+body-bindings-closed bindings = case check-body-bindings bindings of Some checked -> True; None -> False
+body-bindings-members: BodyBindings -> list/List BodyBinding
+body-bindings-members context = context.bindings-members
+
+structural-binding: String -> BodyBindings -> Option (Scheme, StructuralFunction Json)
+structural-binding name context = hash-map/lookup name (context.structurals)
+structural-bindings: BodyBindings -> list/List (String, Scheme, StructuralFunction Json)
+structural-bindings context = context.structural-members
+structural-function-authorized: StructuralFunction Json -> BodyBindings -> Bool
+structural-function-authorized function context = case structural-binding (structural-identity function) context of
+  Some (sc, checked) -> structural-function-equal function checked
+  None -> False
+structural-dependencies-authorized: list/List (StructuralFunction Json) -> BodyBindings -> Bool
+structural-dependencies-authorized dependencies context = all (\f -> structural-function-authorized f context) dependencies
+extend-structural-body: String -> Scheme -> StructuralFunction Json -> BodyBindings -> Option BodyBindings
+extend-structural-body name sc function context =
+  if name /= structural-identity function || bool/not (structural-scheme-matches sc function)
+    || bool/not (structural-dependencies-authorized (structural-dependencies function) context) then None else
+    case structural-binding name context of
+      Some (prior, existing) -> if structural-function-equal function existing && body-schemes-equal sc prior then Some context else None
+      None -> (case context of
+        BodyBindings members names natives total structures indexed ->
+          Some (BodyBindings members names natives total ((name, sc, function) : structures) (hash-map/insert name (sc, function) indexed)))
+
+-- Check both sorts of body in one walk. Normalization only resolves
+-- structural functions. Ordinary declarations cannot claim those bodies.
+data Authority
+  | TotalOnly: Authority
+  | StructuralOnly: Authority
+  | BothBodies: Authority
+
+call-allowed: Authority -> BodyBindings -> TotalFunction -> Bool
+call-allowed mode context function = case mode of
+  StructuralOnly -> True
+  other -> case hash-map/lookup (total-identity function) (context.natives) of
+    Some checked -> total-function-equal function checked
+    None -> False
+
+structural-allowed: Authority -> BodyBindings -> StructuralFunction Json -> Bool
+structural-allowed mode context function = case mode of
+  TotalOnly -> False
+  other -> structural-function-authorized function context
+
+checked-body-type-authorized: BodyBindings -> UType -> Bool
+checked-body-type-authorized context ty = type-authorized-in BothBodies context ty
+body-type-authorized: BodyBindings -> UType -> Bool
+body-type-authorized context ty = type-authorized-in TotalOnly context ty
+body-kind-authorized: BodyBindings -> Kind -> Bool
+body-kind-authorized context kind = kind-authorized-in TotalOnly context kind
+
+type-authorized-in: Authority -> BodyBindings -> UType -> Bool
+type-authorized-in mode context ty = case ty of
+  UIndexStructural function actuals args -> structural-allowed mode context function && type-authorized-in mode context actuals && type-authorized-in mode context args
+  UCon name kind -> kind-authorized-in mode context kind
+  UBound id name kind -> kind-authorized-in mode context kind
+  URigid id name level kind -> kind-authorized-in mode context kind
+  UMeta id kind -> kind-authorized-in mode context kind
+  UIndex carrier value -> type-authorized-in mode context carrier
+  UIndexConstructor name arrow input -> type-authorized-in mode context arrow && type-authorized-in mode context input
+  UIndexList element fields -> type-authorized-in mode context element && type-authorized-in mode context fields
+  UIndexTuple element fields -> type-authorized-in mode context element && type-authorized-in mode context fields
+  UIndexCall function args -> call-allowed mode context function && type-authorized-in mode context args
+  UIndexForget input -> type-authorized-in mode context input
+  UIndexPromote input -> type-authorized-in mode context input
+  UIndexByteLength input -> type-authorized-in mode context input
+  UIndexMeasure measure input -> type-authorized-in mode context input
+  UIndexStringLength input -> type-authorized-in mode context input
+  UIndexBorrowRead input -> type-authorized-in mode context input
+  UIndexMath operation a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UCompare relation a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UPropAnd a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UPropOr a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UPropImplies a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UPropIff a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UPropForall name dom body -> type-authorized-in mode context dom && type-authorized-in mode context body
+  UPropExists name dom body -> type-authorized-in mode context dom && type-authorized-in mode context body
+  UPropApp name args -> type-authorized-in mode context args
+  UPropNot input -> type-authorized-in mode context input
+  UPropNonZero input -> type-authorized-in mode context input
+  UPropNonZeroPending input -> type-authorized-in mode context input
+  UPropNotNull input -> type-authorized-in mode context input
+  UPropAscii input -> type-authorized-in mode context input
+  UPropOrdered input -> type-authorized-in mode context input
+  UPropNotNaN input -> type-authorized-in mode context input
+  UPropFinite input -> type-authorized-in mode context input
+  UPropPositive input -> type-authorized-in mode context input
+  UPropNonNegative input -> type-authorized-in mode context input
+  URequire predicates body -> type-authorized-in mode context predicates && type-authorized-in mode context body
+  URefine id name carrier predicate -> type-authorized-in mode context carrier && type-authorized-in mode context predicate
+  URefineFormer name ids body -> type-authorized-in mode context body
+  UPi id name domain row result -> type-authorized-in mode context domain && type-authorized-in mode context row && type-authorized-in mode context result
+  UApp a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UVia inner _ -> type-authorized-in mode context inner
+  UFun a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UFunEff a row b -> type-authorized-in mode context a && type-authorized-in mode context row && type-authorized-in mode context b
+  UUsageArrow usage arrow -> type-authorized-in mode context arrow
+  UProofFun a row b -> type-authorized-in mode context a && type-authorized-in mode context row && type-authorized-in mode context b
+  URow labels -> type-authorized-in mode context labels
+  URowJoin a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UTuple fields -> type-authorized-in mode context fields
+  USigma id name domain body -> type-authorized-in mode context domain && type-authorized-in mode context body
+  UForall quants body -> quants-spine-authorized-in mode context quants && type-authorized-in mode context body
+  UQual requirements body -> quals-authorized-in mode context requirements && type-authorized-in mode context body
+  UArg a b -> type-authorized-in mode context a && type-authorized-in mode context b
+  UPropLit _ -> True
+  UEnd -> True
+  UError -> True
+kind-authorized-in: Authority -> BodyBindings -> Kind -> Bool
+kind-authorized-in mode context kind = case kind of
+  KValue carrier -> type-authorized-in mode context carrier
+  KFun a b -> kind-authorized-in mode context a && kind-authorized-in mode context b
+  other -> True
+quants-spine-authorized-in: Authority -> BodyBindings -> Quants -> Bool
+quants-spine-authorized-in mode context quants = case quants of
+  QEnd -> True
+  QCons first rest -> kind-authorized-in mode context (first.kind) && quants-spine-authorized-in mode context rest
+quals-authorized-in: Authority -> BodyBindings -> UQuals -> Bool
+quals-authorized-in mode context requirements = case requirements of
+  UQEnd -> True
+  UQCons name ty rest -> type-authorized-in mode context ty && quals-authorized-in mode context rest
+
+scheme-authorized-in: Authority -> BodyBindings -> Scheme -> Bool
+scheme-authorized-in mode context sc =
+  (case scheme-params sc of
+    [] -> True
+    params -> all (\q -> kind-authorized-in mode context (q.kind)) params)
+  && (case scheme-requirements sc of
+    [] -> True
+    requirements -> all (\r -> type-authorized-in mode context (r.ty)) requirements)
+  && type-authorized-in mode context (scheme-body sc)
+
+body-scheme-authorized: BodyBindings -> Scheme -> Bool
+body-scheme-authorized context sc = scheme-authorized-in TotalOnly context sc
+checked-body-scheme-authorized: BodyBindings -> Scheme -> Bool
+checked-body-scheme-authorized context sc = scheme-authorized-in BothBodies context sc
+
+normalize-authorized-structural: BodyBindings -> UType -> UType
+normalize-authorized-structural context ty = if type-authorized-in StructuralOnly context ty then
+  reduce-structural-type (\function -> structural-unguarded context function) ty else UError
+
+body-scheme-parameters-equal: list/List Quant -> list/List Quant -> Bool
+body-scheme-parameters-equal first second = case (first, second) of
+  ([], []) -> True
+  (a : rest, b : more) -> a.only == b.only && body-scheme-parameters-equal rest more
+  other -> False
+body-scheme-requirements-equal: list/List Requirement -> list/List Requirement -> Bool
+body-scheme-requirements-equal first second = case (first, second) of
+  ([], []) -> True
+  (a : rest, b : more) -> body-types-equal (a.ty) (b.ty) && body-scheme-requirements-equal rest more
+  other -> False
+body-schemes-equal: Scheme -> Scheme -> Bool
+body-schemes-equal first second = body-scheme-parameters-equal (scheme-params first) (scheme-params second) &&
+  (case (open-qualified True first (empty-store "body scheme association"), open-qualified True second (empty-store "body scheme association")) of
+    ((body, requirements, actuals, checked), (other, more, types, done)) ->
+      (case (store-errors checked, store-errors done) of
+        ([], []) -> body-opened-kinds-equal actuals types && body-types-equal body other && body-scheme-requirements-equal requirements more
+        other -> False))
+
+body-opened-kinds-equal: list/List (Nat, UType) -> list/List (Nat, UType) -> Bool
+body-opened-kinds-equal first second = case (first, second) of
+  ([], []) -> True
+  ((first-id, a) : rest, (second-id, b) : more) -> kind-equal (type-kind a) (type-kind b) && body-opened-kinds-equal rest more
+  other -> False
+#[diverges]
+body-contract-shape: UType -> UType
+body-contract-shape ty = case map-type-immediate body-contract-shape ty of
+  UPi id name domain row result -> if pi-dependent (UPi id name domain row result) then UPi id name domain row result else
+    if same-shape row (URow UEnd) then UFun domain result else UFunEff domain row result
+  UFunEff domain (URow UEnd) result -> UFun domain result
+  UVia inner _ -> inner
+  other -> other
+-- These matching constructors survive both normalization passes and
+-- same-shape compares their children independently. Descend directly,
+-- leaving binder alignment and changes of head to the full comparison.
+body-types-equal: UType -> UType -> Bool
+body-types-equal first second = case (first, second) of
+  (UApp f x, UApp g y) -> body-types-equal f g && body-types-equal x y
+  (UFun a b, UFun c d) -> body-types-equal a c && body-types-equal b d
+  (UTuple a, UTuple b) -> body-types-equal a b
+  (UArg a b, UArg c d) -> body-types-equal a c && body-types-equal b d
+  (UEnd, UEnd) -> True
+  -- Binders with one id scope their variable alike, and each side keeps or
+  -- loses its binder by the same test on parts already found equal.
+  (UPi id _ a r b, UPi key _ c s d) | id == key -> body-types-equal a c && body-types-equal r s && body-types-equal b d
+  (UFunEff a r b, UFunEff c s d) -> body-types-equal a c && body-types-equal r s && body-types-equal b d
+  (URefine id _ a p, URefine key _ c q) | id == key -> body-types-equal a c && body-types-equal p q
+  (UCon _ k, UCon _ l) | kind-is-ground k && kind-is-ground l -> same-shape first second
+  (UBound _ _ k, UBound _ _ l) | kind-is-ground k && kind-is-ground l -> same-shape first second
+  (URigid _ _ _ k, URigid _ _ _ l) | kind-is-ground k && kind-is-ground l -> same-shape first second
+  other -> same-shape (body-contract-shape (without-index-levels first)) (body-contract-shape (without-index-levels second))
+structural-scheme-has-guards: UType -> Bool
+structural-scheme-has-guards ty = case ty of
+  URequire predicates body -> True
+  UFun domain result -> structural-domain-guarded domain || structural-scheme-has-guards result
+  UFunEff domain row result -> structural-domain-guarded domain || structural-scheme-has-guards result
+  UPi id name domain row result -> structural-domain-guarded domain || structural-scheme-has-guards result
+  other -> False
+structural-domain-guarded: UType -> Bool
+structural-domain-guarded ty = case ty of URefine id name carrier predicate -> True; URequire predicates body -> True; other -> False
+structural-unguarded: BodyBindings -> StructuralFunction Json -> Bool
+structural-unguarded context function = case structural-binding (structural-identity function) context of
+  Some (scheme, actual) -> structural-function-equal function actual && bool/not (structural-scheme-has-guards (scheme-body scheme))
+  None -> False

@@ -1,0 +1,399 @@
+-- | cinch/doc/extract: canonical documentation extractor (`-- | ...`),
+-- JSON serializer, and Markdown/HTML renderer matching `cinchdoc`.
+
+import algebra/semigroup ((<>))
+import cinch/doc/highlight (escape-html)
+import cinch/document (
+  JArr, JArrEnd, JBool, JNull, JNum, JObj, JObjEnd, JStr, Json, ordered-json-bytes
+)
+import data/bool (not)
+import data/char (is-ascii-alpha, is-ascii-alpha-numeric, is-ascii-lower, is-ascii-upper)
+import data/list (List, map, reverse)
+import data/nat (to-int)
+import data/option (None, Option, Some)
+import data/string (from-bytes, pack, unpack)
+import text/scan (
+  join, string-contains, string-drop, string-lines, string-split-on, string-starts-with,
+  string-strip
+)
+import text/show (nat-to-string)
+
+export DocBlock (..), DocDecl (..), ModuleDoc (..)
+export extract-module-doc, extract-doctests, module-doc-to-json, render-module-markdown,
+  render-module-html, render-html-index
+
+data DocBlock = {
+  db-summary: String,
+  db-markdown: String,
+  db-legacy: Bool,
+}
+
+data DocDecl = {
+  dd-id: String,
+  dd-name: String,
+  dd-kind: String,
+  dd-signature: String,
+  dd-line: Nat,
+  dd-doc: Option DocBlock,
+}
+
+data ModuleDoc = {
+  md-module: String,
+  md-file: String,
+  md-doc: Option DocBlock,
+  md-declarations: List DocDecl,
+  md-diagnostics: List String,
+  md-orphans: List String,
+}
+
+strip-doc-prefix: String -> String
+strip-doc-prefix raw =
+  let t = string-strip raw in
+  if string-starts-with "-- |" t then string-strip (string-drop 4 t)
+  else if string-starts-with "--|" t then string-strip (string-drop 3 t)
+  else if string-starts-with "-- " t then string-drop 3 t
+  else if t == "--" then ""
+  else t
+
+is-doc-start: String -> Bool
+is-doc-start raw =
+  let t = string-strip raw in
+  string-starts-with "-- |" t || string-starts-with "--|" t
+
+is-comment-line: String -> Bool
+is-comment-line raw = string-starts-with "--" (string-strip raw)
+
+build-doc-block: List String -> DocBlock
+build-doc-block raw-lines =
+  let cleaned = map strip-doc-prefix raw-lines
+      summary = case cleaned of
+        first : _ -> first
+        [] -> ""
+      md = join "\n" cleaned
+  in DocBlock summary md False
+
+extract-decl-head: String -> Option (String, String, String)
+extract-decl-head line =
+  if line == "" || string-starts-with " " line || string-starts-with "\t" line then None
+  else
+    let t = string-strip line in
+    if string-starts-with "import " t || string-starts-with "export " t
+       || string-starts-with "module " t || string-starts-with "--" t
+       || string-starts-with "#[" t || t == "" then None
+    else if string-starts-with "data " t then
+      let rest = string-strip (string-drop 5 t)
+          name = first-ident rest
+      in if name == "" then None else Some (name, "data", t)
+    else if string-starts-with "codata " t then
+      let name = first-ident (string-strip (string-drop 7 t))
+      in if name == "" then None else Some (name, "codata", t)
+    else if string-starts-with "effect " t then
+      let name = first-ident (string-strip (string-drop 7 t))
+      in if name == "" then None else Some (name, "effect", t)
+    else if string-starts-with "effects " t then
+      let name = first-ident (string-strip (string-drop 8 t))
+      in if name == "" then None else Some (name, "effects", t)
+    else if string-starts-with "shape " t then
+      let name = first-ident (string-strip (string-drop 6 t))
+      in if name == "" then None else Some (name, "shape", t)
+    else if string-starts-with "class " t then
+      let name = first-ident (string-strip (string-drop 6 t))
+      in if name == "" then None else Some (name, "class", t)
+    else if string-starts-with "instance " t then
+      let name = first-ident (string-strip (string-drop 9 t))
+      in if name == "" then None else Some (name, "instance", t)
+    else if string-starts-with "foreign " t then None
+    else if string-contains ":" t then
+      case string-split-on ":" t of
+        lhs : _ ->
+          let name = string-strip lhs
+          in if is-valid-val-name name then Some (name, "value", t) else None
+        _ -> None
+    else None
+
+first-ident: String -> String
+first-ident s = pack (reverse (take-id (unpack s) []))
+
+take-id: List Char -> List Char -> List Char
+take-id cs acc = case cs of
+  c : rest | is-ascii-alpha-numeric c || c == '_' || c == '-' || c == '\'' -> take-id rest (c : acc)
+  _ -> acc
+
+is-valid-val-name: String -> Bool
+is-valid-val-name s = case unpack s of
+  c : rest -> (is-ascii-lower c || c == '_') && all-val-chars rest
+  [] -> False
+
+all-val-chars: List Char -> Bool
+all-val-chars cs = case cs of
+  [] -> True
+  c : rest -> (is-ascii-alpha-numeric c || c == '_' || c == '-' || c == '\'' || c == '!' || c == '?') && all-val-chars rest
+
+brace-delta: List Char -> Int -> Int
+brace-delta cs d = case cs of
+  [] -> d
+  c : rest ->
+    if c == '{' || c == '(' || c == '[' then brace-delta rest (d + 1)
+    else if c == '}' || c == ')' || c == ']' then brace-delta rest (d - 1)
+    else brace-delta rest d
+
+ends-with-cont: String -> Bool
+ends-with-cont line =
+  let t = string-strip line
+  in case reverse (unpack t) of
+    c : rest ->
+      if c == ':' || c == ',' then True
+      else if c == '>' then case rest of c2 : _ -> c2 == '-'; [] -> False
+      else False
+    [] -> False
+
+collect-sig-cont: List String -> Int -> Nat -> List String -> (String, Nat, List String)
+collect-sig-cont lines depth extra acc = case lines of
+  [] -> (join " " (reverse acc), extra, [])
+  ln : rest ->
+    let t = string-strip ln
+        indented = string-starts-with " " ln || string-starts-with "\t" ln
+    in if t == "" || not indented then
+         (join " " (reverse acc), extra, lines)
+       else
+         let next-d = brace-delta (unpack t) depth
+             next-acc = t : acc
+         in if next-d > 0 || ends-with-cont t then
+              collect-sig-cont rest next-d (extra + 1) next-acc
+            else if string-starts-with "}" t && depth > 0 then
+              (join " " (reverse next-acc), extra + 1, rest)
+            else
+              (join " " (reverse next-acc), extra + 1, rest)
+
+parse-slot-names: String -> List String
+parse-slot-names sig =
+  case string-split-on "@{" sig of
+    _ : after : _ -> case string-split-on "}" after of
+      inside : _ ->
+        let parts = string-split-on "," inside
+        in collect-slot-names parts []
+      [] -> []
+    _ -> []
+
+collect-slot-names: List String -> List String -> List String
+collect-slot-names parts acc = case parts of
+  [] -> reverse acc
+  p : rest ->
+    let t = string-strip p
+        nm = first-ident t
+    in if nm == "" then collect-slot-names rest acc
+       else collect-slot-names rest (nm : acc)
+
+extract-slots-for: String -> String -> List (String, List String) -> List (String, List String)
+extract-slots-for kind sig acc =
+  if kind == "data" || kind == "codata" then
+    case string-split-on " " (string-strip sig) of
+      _ : name : _ ->
+        let slots = parse-slot-names sig
+        in case slots of
+          [] -> acc
+          _ -> (name, slots) : acc
+      _ -> acc
+  else acc
+
+zip-slot-labels: List String -> List String -> List String
+zip-slot-labels names args = case (names, args) of
+  (n : nr, a : ar) -> (n <> " = " <> a) : zip-slot-labels nr ar
+  _ -> []
+
+take-words: List String -> Nat -> List String -> (List String, List String)
+take-words ws n acc =
+  if n == 0 then (reverse acc, ws)
+  else case ws of
+    [] -> (reverse acc, [])
+    w : rest -> take-words rest (n - 1) (w : acc)
+
+expand-slot-sig: List (String, List String) -> String -> String
+expand-slot-sig table sig = case table of
+  [] -> sig
+  (tname, slots) : rest ->
+    let next = expand-one-slot tname slots sig
+    in expand-slot-sig rest next
+
+expand-one-slot: String -> List String -> String -> String
+expand-one-slot tname slots sig =
+  if string-contains (tname <> " {") sig || string-contains (tname <> " @{") sig then sig
+  else case string-split-on (tname <> " ") sig of
+    before : after : more ->
+      let ws = string-split-on " " (string-strip after)
+          (args, tail) = take-words ws (count-slots slots) []
+      in if count-slots args == count-slots slots then
+           let labelled = tname <> " { " <> join ", " (zip-slot-labels slots args) <> " }"
+               tail-s = case tail of [] -> ""; _ -> " " <> join " " tail
+               more-s = case more of [] -> ""; _ -> tname <> " " <> join (tname <> " ") more
+           in before <> labelled <> tail-s <> more-s
+         else sig
+    _ -> sig
+
+count-slots: forall a. List a -> Nat
+count-slots xs = case xs of
+  [] -> 0
+  _ : rest -> 1 + count-slots rest
+
+-- | Extract module docs and documented declarations from source text.
+extract-module-doc: String -> String -> String -> ModuleDoc
+extract-module-doc mod-name file-path source =
+  let lines = string-lines source
+  in scan-lines mod-name file-path lines 1 None [] False [] [] []
+
+#[diverges]
+scan-lines:
+  String ->
+  String ->
+  List String ->
+  Nat ->
+  Option DocBlock ->
+  List String ->
+  Bool ->
+  List (String, List String) ->
+  List DocDecl ->
+  List String ->
+  ModuleDoc
+scan-lines mod-name file-path lines line-no mod-doc pending in-doc slot-table decls orphans = case lines of
+  [] ->
+    let next-orphans = case pending of
+          [] -> orphans
+          _ -> "trailing orphan doc comment" : orphans
+    in ModuleDoc mod-name file-path mod-doc (reverse decls) [] (reverse next-orphans)
+  ln : rest ->
+    let t = string-strip ln in
+    if not in-doc && is-doc-start ln then
+      scan-lines mod-name file-path rest (line-no + 1) mod-doc [ln] True slot-table decls orphans
+    else if in-doc && is-comment-line ln then
+      scan-lines mod-name file-path rest (line-no + 1) mod-doc (ln : pending) True slot-table decls orphans
+    else if in-doc && t == "" then
+      case mod-doc of
+        None ->
+          let block = build-doc-block (reverse pending)
+          in scan-lines mod-name file-path rest (line-no + 1) (Some block) [] False slot-table decls orphans
+        Some _ ->
+          scan-lines mod-name file-path rest (line-no + 1) mod-doc pending False slot-table decls orphans
+    else if string-starts-with "import " t && is-none mod-doc && is-nonempty pending then
+      let block = build-doc-block (reverse pending)
+      in scan-lines mod-name file-path rest (line-no + 1) (Some block) [] False slot-table decls orphans
+    else if string-starts-with "module " t && is-none mod-doc && is-nonempty pending then
+      let block = build-doc-block (reverse pending)
+      in scan-lines mod-name file-path rest (line-no + 1) (Some block) [] False slot-table decls orphans
+    else case extract-decl-head ln of
+      Some (name, kind, sig0) ->
+        let d0 = brace-delta (unpack sig0) 0
+            (sig-full, extra, after) =
+              if d0 > 0 || ends-with-cont sig0 then collect-sig-cont rest d0 0 [string-strip sig0]
+              else (sig0, 0, rest)
+            next-slots = extract-slots-for kind sig-full slot-table
+            sig-final = if kind == "value" then expand-slot-sig next-slots sig-full else sig-full
+            doc-opt = case pending of
+              [] -> None
+              _ -> Some (build-doc-block (reverse pending))
+            id = mod-name <> "." <> name
+            decl = DocDecl id name kind sig-final line-no doc-opt
+        in scan-lines mod-name file-path after (line-no + 1 + extra) mod-doc [] False next-slots (decl : decls) orphans
+      None ->
+        scan-lines mod-name file-path rest (line-no + 1) mod-doc pending False slot-table decls orphans
+      _ ->
+        scan-lines mod-name file-path rest (line-no + 1) mod-doc pending False slot-table decls orphans
+
+-- | Extract fenced ```cinch doctest code blocks from doc comments in source text.
+extract-doctests: String -> List (Nat, String)
+extract-doctests source = collect-doctest-lines (string-lines source) 1 False False 0 [] []
+
+collect-doctest-lines: List String -> Nat -> Bool -> Bool -> Nat -> List String -> List (Nat, String) -> List (Nat, String)
+collect-doctest-lines lines line-no in-doc in-fence start-line cur acc = case lines of
+  [] -> reverse acc
+  ln : rest ->
+    let t = string-strip ln in
+    if is-comment-line ln then
+      let body = strip-doc-prefix ln
+          bt = string-strip body
+      in if in-fence then
+           if string-starts-with "```" bt then
+             let code = join "\n" (reverse cur)
+             in collect-doctest-lines rest (line-no + 1) True False 0 [] ((start-line, code) : acc)
+           else
+             collect-doctest-lines rest (line-no + 1) True True start-line (body : cur) acc
+         else if string-starts-with "```cinch" bt then
+           collect-doctest-lines rest (line-no + 1) True True line-no [] acc
+         else
+           collect-doctest-lines rest (line-no + 1) True False 0 [] acc
+    else
+      collect-doctest-lines rest (line-no + 1) False False 0 [] acc
+
+is-none: forall a. Option a -> Bool
+is-none opt = case opt of
+  None -> True
+  Some _ -> False
+
+is-nonempty: forall a. List a -> Bool
+is-nonempty xs = case xs of
+  [] -> False
+  _ : _ -> True
+
+doc-block-json: Option DocBlock -> Json
+doc-block-json d = case d of
+  None -> JNull
+  Some b ->
+    JObj "summary" (JStr b.db-summary)
+      (JObj "markdown" (JStr b.db-markdown)
+        (JObj "legacy" (JBool b.db-legacy) JObjEnd))
+
+decl-json: DocDecl -> Json
+decl-json d =
+  JObj "id" (JStr d.dd-id)
+    (JObj "name" (JStr d.dd-name)
+      (JObj "kind" (JStr d.dd-kind)
+        (JObj "signature" (JStr d.dd-signature)
+          (JObj "line" (JNum (to-int d.dd-line))
+            (JObj "doc" (doc-block-json d.dd-doc) JObjEnd)))))
+
+jarr-of: List Json -> Json
+jarr-of xs = case xs of
+  [] -> JArrEnd
+  x : rest -> JArr x (jarr-of rest)
+
+module-doc-to-json: ModuleDoc -> String
+module-doc-to-json m =
+  let doc =
+        JObj "module" (JStr m.md-module)
+          (JObj "file" (JStr m.md-file)
+            (JObj "doc" (doc-block-json m.md-doc)
+              (JObj "diagnostics" (jarr-of (map JStr m.md-diagnostics))
+                (JObj "orphans" (jarr-of (map JStr m.md-orphans))
+                  (JObj "declarations" (jarr-of (map decl-json m.md-declarations)) JObjEnd)))))
+  in case from-bytes (ordered-json-bytes doc) of
+    Some s -> s
+    None -> "{}"
+
+render-module-markdown: ModuleDoc -> String
+render-module-markdown m =
+  let header = "# " <> m.md-module <> "\n\n"
+      intro = case m.md-doc of
+        Some b -> b.db-markdown <> "\n\n"
+        None -> ""
+      items = map (\d ->
+        let doc-txt = case d.dd-doc of Some b -> "\n" <> b.db-markdown <> "\n"; None -> "\n"
+        in "## `" <> d.dd-name <> "`\n\n```cinch\n" <> d.dd-signature <> "\n```\n" <> doc-txt) m.md-declarations
+  in header <> intro <> join "\n" items
+
+render-module-html: ModuleDoc -> String
+render-module-html m =
+  let title = escape-html m.md-module
+      intro = case m.md-doc of
+        Some b -> "<p>" <> escape-html b.db-summary <> "</p>\n"
+        None -> ""
+      items = map (\d ->
+        let doc-txt = case d.dd-doc of Some b -> "<p>" <> escape-html b.db-summary <> "</p>"; None -> ""
+        in "<section id=\"" <> escape-html d.dd-name <> "\"><h2>" <> escape-html d.dd-name <> "</h2><pre><code>" <> escape-html d.dd-signature <> "</code></pre>" <> doc-txt <> "</section>\n") m.md-declarations
+      sidebar = "<nav><a href=\"index.html\">All Modules</a><ul>" <> join "" (map (\d -> "<li><a href=\"#" <> escape-html d.dd-name <> "\">" <> escape-html d.dd-name <> "</a></li>") m.md-declarations) <> "</ul></nav>"
+  in "<!doctype html><html><head><meta charset=\"utf-8\"><title>" <> title <> "</title></head><body>" <> sidebar <> "<main><h1>" <> title <> "</h1>" <> intro <> join "" items <> "</main></body></html>\n"
+
+render-html-index: String -> List ModuleDoc -> String
+render-html-index title mods =
+  let items = map (\m ->
+        let desc = case m.md-doc of Some b -> " — " <> escape-html b.db-summary; None -> ""
+        in "<li><a href=\"" <> escape-html m.md-module <> ".html\">" <> escape-html m.md-module <> "</a>" <> desc <> "</li>") mods
+  in "<!doctype html><html><head><meta charset=\"utf-8\"><title>" <> escape-html title <> "</title></head><body><h1>" <> escape-html title <> "</h1><ul>" <> join "" items <> "</ul></body></html>\n"

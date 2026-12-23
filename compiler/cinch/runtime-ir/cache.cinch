@@ -1,0 +1,161 @@
+-- | cinch/runtime-ir/cache: per-unit LLVM IR cache and demand contract types.
+--
+-- Pure contract module separating `Demand`, `OwnershipPlan`, `EmittedUnit`,
+-- and `UnitIrCache` from LLVM IR emission so `cinch/incremental` compiles
+-- completely in parallel with `cinch/runtime-ir`.
+
+import cinch/core/syntax (CoreGiven, CorePattern, CoreTerm)
+import cinch/foreign (ForeignPlan)
+import cinch/object (RuntimeUnit)
+import cinch/report (Diagnostic)
+import cinch/source-emission (SourceEmissionTrace, SourceWorker)
+import cinch/type/syntax (UType)
+import data/hash-map (HashMap, empty)
+import data/list as list
+
+export BlockShape (..), InlineShape, ExtendedShape, LayoutPlan (..), Local (..), MovedLocal,
+  Discard, Borrowed, KnotLocal, GivenLocal, SelfValue, KnownSelf, DiscardCounted
+export DeferredConstructor, LoopCapture, LoopMarker, IsaScope, EvScope, EvFunction, StackCell,
+  KnownWorker
+export RecursiveWorker (..), TailContext, LocalTail, GlobalTail, ValueTail, UnboxedAccTail, TrmcTail
+export Demand (..), SourceDemand, ConstructorDemand, LambdaDemand, RecursiveDemand, StubDemand,
+  ApplyShapeDemand, DictionaryDemand
+export ArrayDemand, MVarDemand, BuiltinDemand, SymbolEquality, MemoWorker
+export ExternalDemand, ExternalWordDemand, ExternalDictDemand, ForeignDemand, ForeignNullFault
+export PrimitiveIntrinsicDemand, PrimitiveUseDemand
+export CprDemand, CprWwDemand, CsrDemand, WwDemand, BorrowDemand, BuiltinBorrowDemand
+export EvDemand, EvDispatchDemand, EvCatchDispatchDemand, ArenaHelperDemand, MemcpyDemand,
+  MemsetDemand
+export MethodVersion (..), MethodSlot (..), FunctionHints (..)
+export OwnershipPlan (..), empty-ownership-plan
+export EmittedUnit (..), UnitIrCache (..), empty-unit-ir-cache
+
+-- The extended form retains the complete symbol and declaration. Its
+-- pointer mask can span any number of machine words.
+data BlockShape
+  | InlineShape: Nat -> BlockShape
+  | ExtendedShape: String -> String -> BlockShape
+
+data LayoutPlan = {
+  field0: list/List (String, list/List BlockShape),
+}
+data Local
+  | Local: Nat -> UType -> String -> Local
+  | MovedLocal: Nat -> UType -> String -> Local
+  | Discard: UType -> String -> Local
+  -- A counted register payload with no field type in a wildcard pattern.
+  | DiscardCounted: String -> Local
+  | Borrowed: Nat -> UType -> String -> Local
+  | KnotLocal: Nat -> UType -> UType -> String -> Local
+  | GivenLocal: String -> UType -> String -> Local
+  | SelfValue: String -> Nat -> UType -> String -> Local
+  | KnownSelf: String -> String -> list/List Nat -> list/List CoreGiven -> Local
+  | DeferredConstructor: Nat -> UType -> String -> list/List UType -> list/List CoreTerm -> Local
+  | LoopCapture: String -> String -> String -> Local
+  | LoopMarker: Local
+  | IsaScope: Nat -> Bool -> Local
+  | EvScope: String -> Local
+  | EvFunction: String -> list/List (UType, String) -> Local
+  | StackCell: Nat -> UType -> String -> Local
+  | TracePrompt
+  | CauseScope
+  | UsingCleanup: UType -> String -> UType -> String -> String -> Local
+  | KnownWorker: Nat -> String -> list/List (UType, String) -> list/List UType -> UType -> Local
+
+data RecursiveWorker = {
+  id: Nat,
+  ty: UType,
+  name: String,
+  patterns: list/List CorePattern,
+  body: CoreTerm,
+}
+data TailContext
+  | LocalTail: list/List RecursiveWorker -> list/List Local -> Nat -> TailContext
+  | GlobalTail: Nat -> Nat -> Option (String, String) -> list/List Bool -> TailContext
+  | ValueTail: String -> list/List Nat -> list/List UType -> String -> Option (String, Nat, Nat) -> TailContext
+  | UnboxedAccTail: String -> list/List Nat -> Nat -> Nat -> String -> Nat -> Nat -> Option (String, String) -> TailContext
+  | TrmcTail: String -> list/List Nat -> Nat -> Option (String, String) -> list/List Bool -> String -> String -> Option (String, Bool, Nat, BlockShape, list/List (Option Nat, UType, String)) -> TailContext
+
+data Demand
+  | SourceDemand: Demand -> SourceWorker -> Demand
+  | Demand: String -> list/List Nat -> Demand
+  | ConstructorDemand: String -> list/List Nat -> Demand
+  | LambdaDemand: String -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> list/List Local -> list/List CorePattern -> CoreTerm -> Demand
+  | RecursiveDemand: RecursiveWorker -> list/List RecursiveWorker -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> list/List Local -> Demand
+  | StubDemand: String -> list/List Nat -> Nat -> Demand
+  | ApplyShapeDemand: String -> list/List Nat -> Nat -> Demand
+  | DictionaryDemand: String -> list/List Nat -> Demand
+  | ArrayDemand: String -> list/List Nat -> Demand
+  | MVarDemand: String -> list/List Nat -> Demand
+  | BuiltinDemand: String -> Demand
+  | SymbolEquality: Demand
+  | MemoWorker: Demand
+  | ExternalDemand: RuntimeUnit -> Demand
+  | ExternalWordDemand: String -> Nat -> Demand
+  | ExternalDictDemand: RuntimeUnit -> Demand
+  | ForeignDemand: ForeignPlan -> Demand
+  | ForeignNullFault: Demand
+  | PrimitiveIntrinsicDemand: String -> Demand
+  | PrimitiveUseDemand: String -> String -> Demand
+  | CprDemand: String -> list/List Nat -> Demand
+  | CprWwDemand: String -> list/List Nat -> Demand
+  | CsrDemand: String -> list/List Nat -> Demand
+  | WwDemand: String -> list/List Nat -> Demand
+  | BorrowDemand: String -> list/List Nat -> Demand
+  | BuiltinBorrowDemand: String -> Demand
+  | EvDemand: String -> list/List Nat -> list/List UType -> Demand
+  | EvDispatchDemand: String -> list/List (Nat, Nat) -> list/List (Nat, Nat) -> UType -> CoreTerm -> Demand
+  | EvCatchDispatchDemand: String -> Nat -> Nat -> Demand
+  | ArenaHelperDemand: String -> Demand
+  | MemcpyDemand: Demand
+  | MemsetDemand: Demand
+
+data MethodVersion = {
+  field0: String,
+  field1: Nat,
+  field2: list/List Nat,
+}
+data MethodSlot = {
+  field0: Nat,
+  field1: Nat,
+  field2: list/List Nat,
+}
+data FunctionHints = {
+  inline: String,
+  cold: Bool,
+  loop: Option String,
+  multiversion: Bool,
+}
+data OwnershipPlan = {
+  borrows: HashMap String (list/List Bool),
+  frame-borrows: HashMap String (list/List Bool),
+  consumed: HashMap String (list/List Bool),
+  arenas: HashMap String Bool,
+  concurrent: Bool,
+  returns-unique: HashMap String Bool,
+}
+empty-ownership-plan: OwnershipPlan
+empty-ownership-plan = OwnershipPlan empty empty empty empty True empty
+
+data EmittedUnit = {
+  key: String,
+  g: String,
+  s: list/List (String, String),
+  c: String,
+  m: Nat,
+  e: list/List Diagnostic,
+  l: list/List (String, list/List BlockShape),
+  p: list/List Demand,
+  v: list/List MethodVersion,
+  d: Bool,
+  source-trace: Option SourceEmissionTrace,
+}
+data UnitIrCache = {
+  units: HashMap String EmittedUnit,
+  tails: HashMap String (Nat, Nat),
+  ownership: OwnershipPlan,
+  versions: list/List MethodVersion,
+  cache-size: Nat,
+}
+empty-unit-ir-cache: UnitIrCache
+empty-unit-ir-cache = UnitIrCache empty empty empty-ownership-plan [] 0

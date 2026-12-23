@@ -1,0 +1,1026 @@
+-- | Bidirectional PostgreSQL 19 schema metaprogramming (`postgres/ddl`):
+--   1. DB-First: Parses multi-statement PostgreSQL 19 DDL scripts (`CREATE TABLE`,
+--      `CREATE DOMAIN`, `CREATE TYPE ... AS ENUM / (...) / RANGE`, `CREATE EXTENSION`,
+--      `CREATE VIEW`, `ALTER TABLE`, `DROP TABLE`, including PG18/19 `VIRTUAL`
+--      generated columns, `WITHOUT OVERLAPS` temporal keys, and `[NOT] ENFORCED`
+--      constraints) via the zero-FFI `postgres/parser` into a `SchemaCatalog`,
+--      and generates idiomatic Draft-0.3 Cinch HKD table + enum + domain modules.
+--   2. Code-First: Diffs desired vs baseline `SchemaCatalog` snapshots into
+--      deterministic forward (`up-sql`) and reversible (`down-sql`) PostgreSQL 19
+--      migration statements.
+--   3. Live Introspection: Reads `pg_catalog` over any `PgReadable` `Conn` into
+--      a `SchemaCatalog` for online drift verification.
+
+import algebra/semigroup ((<>))
+import category/applicative ((<*>))
+import category/functor ((<$>))
+import data/array as array
+import data/bool
+import data/bytes
+import data/int
+import data/list
+import data/machine
+import data/nat (saturating-sub)
+import data/option hiding (from-list, map, or-else)
+import data/result (Err, Ok, Result)
+import data/sql/dialect (DoubleQuoteIdent, quote-ident)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, get-u8-at, length, load-le64-at,
+  load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import effect/io
+import effect/sql/backend (Error, RowDecoder, decode-col)
+import effect/stm (STM)
+import postgres/conn (Conn, PgReadable, actual-version, query)
+import postgres/parser/ast
+import postgres/parser/lower (parse-sql-with)
+import postgres/parser/tables (PgParserTables, build-parser)
+import postgres/sql (CatalogColumn, CatalogTable, SchemaCatalog)
+import postgres/types (Postgres)
+import postgres/wire (ServerError)
+import relation/eq (Eq, (/=), (==))
+import relation/ord ((<), (<=), (>), (>=))
+import text/show (show)
+
+export DomainSpec (..), EnumSpec (..), CompositeSpec (..), SchemaBundle (..)
+export catalog-from-with, to-catalog
+export type-to-cinch-type, snake-to-kebab, snake-to-pascal
+export emit-cinch-schema-module
+export SchemaDiff (..), diff-schema-catalogs, emit-create-table
+export introspect-live-catalog, capture-pg-catalog-snapshot
+
+-- =========================================================================
+-- 1. Rich Schema Bundle (Catalog + Domains + Enums + Composites)
+-- =========================================================================
+
+data DomainSpec = {
+  schema-name: String,
+  domain-name: String,
+  base-sql-type: String,
+  not-null: Bool,
+} deriving (Eq)
+
+data EnumSpec = {
+  schema-name: String,
+  enum-name: String,
+  labels: List String,
+} deriving (Eq)
+
+data CompositeSpec = {
+  schema-name: String,
+  name: String,
+  fields: List (String, String),
+} deriving (Eq)
+
+data SchemaBundle = {
+  catalog: SchemaCatalog,
+  domains: List DomainSpec,
+  enums: List EnumSpec,
+  composites: List CompositeSpec,
+} deriving (Eq)
+
+empty-schema-bundle: SchemaBundle
+empty-schema-bundle = SchemaBundle {
+  catalog = SchemaCatalog { tables = Nil, extensions = Nil },
+  domains = Nil,
+  enums = Nil,
+  composites = Nil,
+}
+
+-- =========================================================================
+-- 2. Identifier Case Conversions & SQL-to-Cinch Type Mapping
+-- =========================================================================
+
+ascii-lower-bytes: Bytes -> Nat -> List U8 -> List U8
+ascii-lower-bytes bs idx rev-acc =
+  if idx >= len bs then rev-acc
+  else
+    let
+      b = get-u8 bs idx
+      lo = if b >= 65 && b <= 90 then wrapping-add-u8 b 32 else b
+    in ascii-lower-bytes bs (idx + 1) (lo : rev-acc)
+
+lower-ascii: String -> String
+lower-ascii s =
+  case from-bytes (from-u8s (reverse (ascii-lower-bytes (to-bytes s) 0 Nil))) of
+    Some out -> out
+    None -> s
+
+kebab-loop: Bytes -> Nat -> List U8 -> List U8
+kebab-loop bs idx rev-acc =
+  if idx >= len bs then rev-acc
+  else
+    let
+      b = get-u8 bs idx
+      lo = if b >= 65 && b <= 90 then wrapping-add-u8 b 32 else if b == 95 then 45 else b
+    in kebab-loop bs (idx + 1) (lo : rev-acc)
+
+-- | Convert SQL `snake_case` identifier to idiomatic Cinch `kebab-case`.
+snake-to-kebab: String -> String
+snake-to-kebab s =
+  case from-bytes (from-u8s (reverse (kebab-loop (to-bytes s) 0 Nil))) of
+    Some out ->
+      if out == "type" || out == "data" || out == "meta" || out == "module" || out == "where" || out == "case" || out == "let" || out == "in" || out == "spec" then
+        out <> "-col"
+      else out
+    None -> s
+
+pascal-loop: Bytes -> Nat -> Bool -> List U8 -> List U8
+pascal-loop bs idx cap-next rev-acc =
+  if idx >= len bs then rev-acc
+  else
+    let b = get-u8 bs idx in
+    if b == 95 || b == 45 || b == 32 then
+      pascal-loop bs (idx + 1) True rev-acc
+    else
+      let
+        ch =
+          if cap-next && b >= 97 && b <= 122 then wrapping-sub-u8 b 32
+          else if not cap-next && b >= 65 && b <= 90 then wrapping-add-u8 b 32
+          else b
+      in pascal-loop bs (idx + 1) False (ch : rev-acc)
+
+-- | Convert SQL `snake_case` identifier to idiomatic Cinch `PascalCase`.
+snake-to-pascal: String -> String
+snake-to-pascal s =
+  case from-bytes (from-u8s (reverse (pascal-loop (to-bytes s) 0 True Nil))) of
+    Some out -> if out == "" then "Unnamed" else out
+    None -> "Unnamed"
+
+type-ref-sql: TypeRef -> String
+type-ref-sql tr =
+  let base = lower-ascii tr.qual-name.name in
+  if tr.array-dims > 0 then base <> "[]"
+  else if base == "timestamp" && tr.with-tz then "timestamptz"
+  else base
+
+-- | Map a normalized PostgreSQL type name to its idiomatic Cinch host type spelling.
+#[diverges]
+type-to-cinch-type: List DomainSpec -> List EnumSpec -> String -> String
+type-to-cinch-type domains enums raw-ty =
+  let t = lower-ascii raw-ty in
+  if has-array-brackets t then
+    let elem = strip-brackets t in
+    "PgArray " <> wrap-parens-if-app (type-to-cinch-type domains enums elem)
+  else if t == "bool" || t == "boolean" then "Bool"
+  else if t == "int2" || t == "smallint" || t == "smallserial" then "I16"
+  else if t == "int4" || t == "int" || t == "integer" || t == "serial" then "I32"
+  else if t == "int8" || t == "bigint" || t == "bigserial" then "I64"
+  else if t == "float4" || t == "real" then "F32"
+  else if t == "float8" || t == "double precision" then "F64"
+  else if t == "numeric" || t == "decimal" then "Numeric"
+  else if t == "text" || t == "varchar" || t == "character varying" || t == "char" || t == "bpchar" || t == "name" || t == "citext" then "String"
+  else if t == "bytea" then "Bytes"
+  else if t == "uuid" then "Uuid"
+  else if t == "date" then "Date"
+  else if t == "time" || t == "time without time zone" then "Time"
+  else if t == "timestamp" || t == "timestamp without time zone" then "Timestamp"
+  else if t == "timestamptz" || t == "timestamp with time zone" then "Timestamptz"
+  else if t == "interval" then "Interval"
+  else if t == "json" then "Json"
+  else if t == "jsonb" then "Jsonb"
+  else if t == "inet" || t == "cidr" then "Inet"
+  else if t == "int4range" then "Range I32"
+  else if t == "int8range" then "Range I64"
+  else if t == "daterange" then "Range Date"
+  else if t == "tstzrange" then "Range Timestamptz"
+  else if t == "vector" then "Vector"
+  else if t == "geometry" || t == "geography" then "Geometry"
+  else
+    case find-enum-by-name enums t of
+      Some e -> snake-to-pascal e.enum-name
+      None -> case find-domain-by-name domains t of
+        Some d -> snake-to-pascal d.domain-name
+        None -> "String"
+
+has-array-brackets: String -> Bool
+has-array-brackets s =
+  let bs = to-bytes s in
+  let n = len bs in
+  if n < 2 then False
+  else
+    let i1 = saturating-sub n 2 in
+    let i2 = saturating-sub n 1 in
+    if i1 < len bs && i2 < len bs then
+      get-u8 bs i1 == 91 && get-u8 bs i2 == 93
+    else False
+
+take-n-bytes: Bytes -> Nat -> Nat -> List U8 -> String
+take-n-bytes bs idx lim rev-acc =
+  if idx >= lim || idx >= len bs then
+    case from-bytes (from-u8s (reverse rev-acc)) of
+      Some s -> s
+      None -> ""
+  else take-n-bytes bs (idx + 1) lim (get-u8 bs idx : rev-acc)
+
+strip-brackets: String -> String
+strip-brackets s =
+  let bs = to-bytes s in
+  take-n-bytes bs 0 (saturating-sub (len bs) 2) Nil
+
+has-space-loop: Bytes -> Nat -> Bool
+has-space-loop bs idx =
+  if idx >= len bs then False
+  else get-u8 bs idx == 32 || has-space-loop bs (idx + 1)
+
+wrap-parens-if-app: String -> String
+wrap-parens-if-app s =
+  if has-space-loop (to-bytes s) 0 then "(" <> s <> ")" else s
+
+find-enum-by-name: List EnumSpec -> String -> Option EnumSpec
+find-enum-by-name es wanted = case es of
+  Nil -> None
+  e : rest -> if lower-ascii e.enum-name == wanted then Some e else find-enum-by-name rest wanted
+
+find-domain-by-name: List DomainSpec -> String -> Option DomainSpec
+find-domain-by-name ds wanted = case ds of
+  Nil -> None
+  d : rest -> if lower-ascii d.domain-name == wanted then Some d else find-domain-by-name rest wanted
+
+-- =========================================================================
+-- 3. DB-First: Replay PostgreSQL 19 DDL AST into `SchemaBundle`
+-- =========================================================================
+
+schema-or-public: Option String -> String
+schema-or-public s = case s of
+  Some x -> lower-ascii x
+  None -> "public"
+
+is-serial-type: String -> Bool
+is-serial-type t =
+  t == "serial" || t == "bigserial" || t == "smallserial"
+
+inspect-col-constraints: List ColConstraint -> (Bool, Bool, Bool, Bool, Bool)
+inspect-col-constraints cs = case cs of
+  Nil -> (False, False, False, False, False)
+  c : rest ->
+    let (nn, pk, uq, def, virt) = inspect-col-constraints rest in
+    case c of
+      ColNotNull -> (True, pk, uq, def, virt)
+      ColPrimaryKey -> (True, True, uq, def, virt)
+      ColUnique -> (nn, pk, True, def, virt)
+      ColDefault _ -> (nn, pk, uq, True, virt)
+      ColGenerated (Virtual _) -> (nn, pk, uq, True, True)
+      ColGenerated (Stored _) -> (nn, pk, uq, True, True)
+      ColGenerated (Identity _) -> (True, pk, uq, True, False)
+      _ -> (nn, pk, uq, def, virt)
+
+str-mem: String -> List String -> Bool
+str-mem x xs = case xs of
+  Nil -> False
+  h : t -> x == h || str-mem x t
+
+extract-table-pks: List TableConstraintSpec -> List String
+extract-table-pks cs = case cs of
+  Nil -> Nil
+  c : rest ->
+    case c of
+      TblPrimaryKey _ cols _ -> (lower-ascii <$> cols) <> extract-table-pks rest
+      _ -> extract-table-pks rest
+
+extract-table-uniques: List TableConstraintSpec -> List (List String)
+extract-table-uniques cs = case cs of
+  Nil -> Nil
+  c : rest ->
+    case c of
+      TblUnique _ cols _ -> (lower-ascii <$> cols) : extract-table-uniques rest
+      _ -> extract-table-uniques rest
+
+lower-create-cols: List String -> List ColumnSpec -> (List CatalogColumn, List String, List (List String))
+lower-create-cols tbl-pks specs = case specs of
+  Nil -> (Nil, Nil, Nil)
+  sp : rest ->
+    let
+      (more-cols, more-pks, more-uqs) = lower-create-cols tbl-pks rest
+      cname = lower-ascii sp.name
+      sql-t = type-ref-sql sp.col-type
+      (c-nn, c-pk, c-uq, c-def, c-gen) = inspect-col-constraints sp.constraints
+      in-tbl-pk = str-mem cname tbl-pks
+      is-ser = is-serial-type sql-t
+      col-rec = CatalogColumn {
+        name = cname,
+        sql-type = if sql-t == "serial" then "int4" else if sql-t == "bigserial" then "int8" else if sql-t == "smallserial" then "int2" else sql-t,
+        not-null = c-nn || c-pk || in-tbl-pk || is-ser,
+        has-default = c-def || is-ser,
+        is-virtual-generated = c-gen,
+      }
+      pks1 = if c-pk then cname : more-pks else more-pks
+      uqs1 = if c-uq then [cname] : more-uqs else more-uqs
+    in (col-rec : more-cols, pks1, uqs1)
+
+upsert-table: CatalogTable -> List CatalogTable -> List CatalogTable
+upsert-table new-t ts = case ts of
+  Nil -> [new-t]
+  t : rest ->
+    if lower-ascii t.schema-name == lower-ascii new-t.schema-name && lower-ascii t.table-name == lower-ascii new-t.table-name then
+      new-t : rest
+    else t : upsert-table new-t rest
+
+remove-tables-named: List QualName -> List CatalogTable -> List CatalogTable
+remove-tables-named qns ts = case ts of
+  Nil -> Nil
+  t : rest ->
+    if matches-any-qname t qns then remove-tables-named qns rest
+    else t : remove-tables-named qns rest
+
+matches-any-qname: CatalogTable -> List QualName -> Bool
+matches-any-qname tbl qns = case qns of
+  Nil -> False
+  q : rest ->
+    let
+      n-ok = lower-ascii tbl.table-name == lower-ascii q.name
+      s-ok = case q.schema of { None -> True; Some s -> lower-ascii tbl.schema-name == lower-ascii s }
+    in (n-ok && s-ok) || matches-any-qname tbl rest
+
+apply-alter-actions: CatalogTable -> List AlterAction -> CatalogTable
+apply-alter-actions tbl acts = case acts of
+  Nil -> tbl
+  act : rest ->
+    let tbl1 = case act of
+          AlterAddColumn col-sp ->
+            let (new-cols, new-pks, new-uqs) = lower-create-cols tbl.primary-key [col-sp] in
+            CatalogTable {
+              ..tbl,
+              columns = tbl.columns <> new-cols,
+              primary-key = tbl.primary-key <> new-pks,
+              unique-keys = tbl.unique-keys <> new-uqs,
+            }
+          AlterDropColumn cname _ ->
+            let clow = lower-ascii cname in
+            CatalogTable {
+              ..tbl,
+              columns = filter-out-col clow tbl.columns,
+            }
+          AlterSetNotNull cname ->
+            CatalogTable { ..tbl, columns = set-col-nullability (lower-ascii cname) True tbl.columns }
+          AlterDropNotNull cname ->
+            CatalogTable { ..tbl, columns = set-col-nullability (lower-ascii cname) False tbl.columns }
+          AlterAddConstraint (TblPrimaryKey _ cols _) ->
+            let pks = lower-ascii <$> cols in
+            CatalogTable { ..tbl, primary-key = pks }
+          AlterAddConstraint (TblUnique _ cols _) ->
+            CatalogTable { ..tbl, unique-keys = tbl.unique-keys <> [lower-ascii <$> cols] }
+          _ -> tbl
+    in apply-alter-actions tbl1 rest
+
+filter-out-col: String -> List CatalogColumn -> List CatalogColumn
+filter-out-col unwanted cols = case cols of
+  Nil -> Nil
+  c : rest ->
+    if lower-ascii c.name == unwanted then filter-out-col unwanted rest
+    else c : filter-out-col unwanted rest
+
+set-col-nullability: String -> Bool -> List CatalogColumn -> List CatalogColumn
+set-col-nullability target nn cols = case cols of
+  Nil -> Nil
+  c : rest ->
+    let c1 = if lower-ascii c.name == target then CatalogColumn { ..c, not-null = nn } else c in
+    c1 : set-col-nullability target nn rest
+
+alter-matching-table: QualName -> List AlterAction -> List CatalogTable -> List CatalogTable
+alter-matching-table qn acts ts = case ts of
+  Nil -> Nil
+  t : rest ->
+    if matches-any-qname t [qn] then apply-alter-actions t acts : rest
+    else t : alter-matching-table qn acts rest
+
+apply-ddl-stmt: SchemaBundle -> Stmt -> SchemaBundle
+apply-ddl-stmt b stmt = case stmt of
+  StmtCreateExtension ext ->
+    let
+      en = lower-ascii ext.name
+      exts1 = if str-mem en b.catalog.extensions then b.catalog.extensions else b.catalog.extensions <> [en]
+    in SchemaBundle { ..b, catalog = SchemaCatalog { ..b.catalog, extensions = exts1 } }
+  StmtCreateDomain dom ->
+    let d = DomainSpec {
+          schema-name = schema-or-public dom.domain.schema,
+          domain-name = lower-ascii dom.domain.name,
+          base-sql-type = type-ref-sql dom.base-type,
+          not-null = dom.not-null,
+        } in
+    SchemaBundle { ..b, domains = b.domains <> [d] }
+  StmtCreateEnum en ->
+    let e = EnumSpec {
+          schema-name = schema-or-public en.enum-type.schema,
+          enum-name = lower-ascii en.enum-type.name,
+          labels = en.labels,
+        } in
+    SchemaBundle { ..b, enums = b.enums <> [e] }
+  StmtCreateComposite comp ->
+    let
+      fs = (\pair -> case pair of (fn, tr) -> (lower-ascii fn, type-ref-sql tr)) <$> comp.attributes
+      c = CompositeSpec {
+        schema-name = schema-or-public comp.comp-type.schema,
+        name = lower-ascii comp.comp-type.name,
+        fields = fs,
+      }
+    in SchemaBundle { ..b, composites = b.composites <> [c] }
+  StmtCreateTable ct ->
+    let
+      tbl-pks = extract-table-pks ct.constraints
+      tbl-uqs = extract-table-uniques ct.constraints
+      (cols, inline-pks, inline-uqs) = lower-create-cols tbl-pks ct.columns
+      new-tbl = CatalogTable {
+        schema-name = schema-or-public ct.table.schema,
+        table-name = lower-ascii ct.table.name,
+        columns = cols,
+        primary-key = inline-pks <> tbl-pks,
+        unique-keys = inline-uqs <> tbl-uqs,
+      }
+    in SchemaBundle {
+      ..b,
+      catalog = SchemaCatalog { ..b.catalog, tables = upsert-table new-tbl b.catalog.tables },
+    }
+  StmtAlterTable alt ->
+    SchemaBundle {
+      ..b,
+      catalog = SchemaCatalog {
+        ..b.catalog,
+        tables = alter-matching-table alt.table alt.actions b.catalog.tables,
+      },
+    }
+  StmtDrop dr ->
+    if lower-ascii dr.object-kind == "table" then
+      SchemaBundle {
+        ..b,
+        catalog = SchemaCatalog {
+          ..b.catalog,
+          tables = remove-tables-named dr.names b.catalog.tables,
+        },
+      }
+    else b
+  _ -> b
+
+apply-ddl-stmts: SchemaBundle -> List Stmt -> SchemaBundle
+apply-ddl-stmts b stmts = case stmts of
+  Nil -> b
+  s : rest -> apply-ddl-stmts (apply-ddl-stmt b s) rest
+
+-- | Replay a multi-statement PostgreSQL 19 DDL script into a `SchemaBundle` using pre-built `PgParserTables`.
+#[diverges]
+catalog-from-with: PgParserTables -> String -> Result String SchemaBundle
+catalog-from-with tbl ddl-sql =
+  case parse-sql-with tbl ddl-sql of
+    Err pe -> Err ("pg19 DDL parse error: " <> pe.message)
+    Ok stmts -> Ok (apply-ddl-stmts empty-schema-bundle stmts)
+
+-- | Replay a multi-statement PostgreSQL 19 DDL script into a `SchemaBundle`.
+#[diverges]
+to-catalog: String -> Result String SchemaBundle
+to-catalog ddl-sql =
+  catalog-from-with (build-parser ()) ddl-sql
+
+-- =========================================================================
+-- 4. DB-First Codegen: `SchemaBundle` -> Idiomatic Draft-0.3 Cinch Source
+-- =========================================================================
+
+emit-enum-ctors: List String -> String
+emit-enum-ctors labels = case labels of
+  Nil -> ""
+  l : rest -> "  | " <> snake-to-pascal l <> "\n" <> emit-enum-ctors rest
+
+emit-enum-decls: List EnumSpec -> String
+emit-enum-decls enums = case enums of
+  Nil -> ""
+  e : rest ->
+    let tname = snake-to-pascal e.enum-name in
+    "data " <> tname <> "\n" <> emit-enum-ctors e.labels <> "  deriving (Eq)\n\n"
+      <> emit-enum-decls rest
+
+#[diverges]
+emit-domain-decls: List DomainSpec -> List EnumSpec -> List DomainSpec -> String
+emit-domain-decls all-doms enums doms = case doms of
+  Nil -> ""
+  d : rest ->
+    let
+      tname = snake-to-pascal d.domain-name
+      base-c = type-to-cinch-type all-doms enums d.base-sql-type
+    in "data " <> tname <> " = {\n  value: " <> base-c <> ",\n} deriving (Eq)\n\n"
+      <> emit-domain-decls all-doms enums rest
+
+col-write-policy-name: CatalogColumn -> String
+col-write-policy-name c =
+  if c.is-virtual-generated then "GeneratedNeverWrite"
+  else if c.has-default then "DefaultWrite"
+  else "RequiredWrite"
+
+#[diverges]
+emit-hkd-fields: List DomainSpec -> List EnumSpec -> List CatalogColumn -> String
+emit-hkd-fields doms enums cols = case cols of
+  Nil -> ""
+  c : rest ->
+    let
+      fname = snake-to-kebab c.name
+      null-tag = if c.not-null then "NotNull" else "Null"
+      wp = col-write-policy-name c
+      cty = wrap-parens-if-app (type-to-cinch-type doms enums c.sql-type)
+    in "  " <> fname <> ": Col ctx (ColSpec " <> null-tag <> " " <> wp <> " " <> cty <> "),\n"
+      <> emit-hkd-fields doms enums rest
+
+#[diverges]
+emit-table-decls: List DomainSpec -> List EnumSpec -> List CatalogTable -> String
+emit-table-decls doms enums ts = case ts of
+  Nil -> ""
+  t : rest ->
+    let row-name = snake-to-pascal t.table-name <> "Row" in
+    "data " <> row-name <> " ctx = {\n"
+      <> emit-hkd-fields doms enums t.columns
+      <> "}\n\n"
+      <> emit-table-decls doms enums rest
+
+-- | Render a complete, self-contained Draft-0.3 Cinch schema module for `bundle`.
+#[diverges]
+emit-cinch-schema-module: SchemaBundle -> String
+emit-cinch-schema-module bundle =
+  "-- Auto-generated Draft-0.3 Cinch PostgreSQL 19 schema module.\n"
+    <> "import data/array\n"
+    <> "import data/bool\n"
+    <> "import data/bytes\n"
+    <> "import data/int\n"
+    <> "import data/option\n"
+    <> "import data/sql/dialect (NotNull, Null)\n"
+    <> "import data/string\n"
+    <> "import postgres/ext/pgvector (Vector)\n"
+    <> "import postgres/ext/postgis (Geometry)\n"
+    <> "import postgres/query (Col, ColSpec, DefaultWrite, GeneratedNeverWrite, RequiredWrite)\n"
+    <> "import postgres/types\n"
+    <> "import relation/eq (Eq)\n\n"
+    <> emit-enum-decls bundle.enums
+    <> emit-domain-decls bundle.domains bundle.enums bundle.domains
+    <> emit-table-decls bundle.domains bundle.enums bundle.catalog.tables
+
+-- =========================================================================
+-- 5. Code-First Schema Diffing (`SchemaCatalog` -> Up/Down PG19 DDL)
+-- =========================================================================
+
+data SchemaDiff = {
+  up-sql: List String,
+  down-sql: List String,
+} deriving (Eq)
+
+pg-q: String -> String
+pg-q s = quote-ident DoubleQuoteIdent s
+
+qual-tbl-sql: CatalogTable -> String
+qual-tbl-sql t =
+  if t.schema-name == "" || t.schema-name == "public" then pg-q t.table-name
+  else pg-q t.schema-name <> "." <> pg-q t.table-name
+
+emit-col-ddl: CatalogColumn -> String
+emit-col-ddl c =
+  let
+    nn = if c.not-null then " NOT NULL" else ""
+  in pg-q c.name <> " " <> c.sql-type <> nn
+
+join-csv-strs: List String -> String
+join-csv-strs xs = case xs of
+  Nil -> ""
+  x : Nil -> x
+  x : rest -> x <> ", " <> join-csv-strs rest
+
+-- | Emit `CREATE TABLE` PostgreSQL 19 DDL for a `CatalogTable`.
+emit-create-table: CatalogTable -> String
+emit-create-table tbl =
+  let
+    col-defs = emit-col-ddl <$> tbl.columns
+    pk-def =
+      if length-nat tbl.primary-key == 0 then Nil
+      else ["PRIMARY KEY (" <> join-csv-strs (pg-q <$> tbl.primary-key) <> ")"]
+    uq-defs = (\uk -> "UNIQUE (" <> join-csv-strs (pg-q <$> uk) <> ")") <$> tbl.unique-keys
+    items = col-defs <> pk-def <> uq-defs
+  in "CREATE TABLE " <> qual-tbl-sql tbl <> " (" <> join-csv-strs items <> ")"
+
+find-cat-table: List CatalogTable -> String -> String -> Option CatalogTable
+find-cat-table ts sch nm = case ts of
+  Nil -> None
+  t : rest ->
+    if lower-ascii t.schema-name == lower-ascii sch && lower-ascii t.table-name == lower-ascii nm then Some t
+    else find-cat-table rest sch nm
+
+find-cat-col: List CatalogColumn -> String -> Option CatalogColumn
+find-cat-col cs nm = case cs of
+  Nil -> None
+  c : rest -> if lower-ascii c.name == lower-ascii nm then Some c else find-cat-col rest nm
+
+diff-extensions: List String -> List String -> (List String, List String)
+diff-extensions cur-exts des-exts =
+  let
+    added = filter-missing-str cur-exts des-exts
+    up = (\e -> "CREATE EXTENSION IF NOT EXISTS " <> pg-q e) <$> added
+    down = (\e -> "DROP EXTENSION IF EXISTS " <> pg-q e) <$> reverse added
+  in (up, down)
+
+filter-missing-str: List String -> List String -> List String
+filter-missing-str existing candidates = case candidates of
+  Nil -> Nil
+  x : rest ->
+    if str-mem (lower-ascii x) (lower-ascii <$> existing) then filter-missing-str existing rest
+    else x : filter-missing-str existing rest
+
+diff-table-columns: CatalogTable -> List CatalogColumn -> List CatalogColumn -> (List String, List String)
+diff-table-columns des-tbl cur-cols des-cols =
+  let
+    qname = qual-tbl-sql des-tbl
+    (add-up, add-down) = diff-added-cols qname cur-cols des-cols
+    (drop-up, drop-down) = diff-dropped-cols qname des-cols cur-cols
+  in (add-up <> drop-up, drop-down <> add-down)
+
+diff-added-cols: String -> List CatalogColumn -> List CatalogColumn -> (List String, List String)
+diff-added-cols qname cur-cols des-cols = case des-cols of
+  Nil -> (Nil, Nil)
+  dc : rest ->
+    let (ru, rd) = diff-added-cols qname cur-cols rest in
+    case find-cat-col cur-cols dc.name of
+      None ->
+        let
+          u = "ALTER TABLE " <> qname <> " ADD COLUMN " <> emit-col-ddl dc
+          d = "ALTER TABLE " <> qname <> " DROP COLUMN " <> pg-q dc.name
+        in (u : ru, rd <> [d])
+      Some cc ->
+        if cc.not-null /= dc.not-null then
+          let
+            u = "ALTER TABLE " <> qname <> " ALTER COLUMN " <> pg-q dc.name <> (if dc.not-null then " SET NOT NULL" else " DROP NOT NULL")
+            d = "ALTER TABLE " <> qname <> " ALTER COLUMN " <> pg-q dc.name <> (if cc.not-null then " SET NOT NULL" else " DROP NOT NULL")
+          in (u : ru, rd <> [d])
+        else (ru, rd)
+
+diff-dropped-cols: String -> List CatalogColumn -> List CatalogColumn -> (List String, List String)
+diff-dropped-cols qname des-cols cur-cols = case cur-cols of
+  Nil -> (Nil, Nil)
+  cc : rest ->
+    let (ru, rd) = diff-dropped-cols qname des-cols rest in
+    case find-cat-col des-cols cc.name of
+      Some _ -> (ru, rd)
+      None ->
+        let
+          u = "ALTER TABLE " <> qname <> " DROP COLUMN " <> pg-q cc.name
+          d = "ALTER TABLE " <> qname <> " ADD COLUMN " <> emit-col-ddl cc
+        in (u : ru, rd <> [d])
+
+diff-desired-tables: List CatalogTable -> List CatalogTable -> (List String, List String)
+diff-desired-tables cur-ts des-ts = case des-ts of
+  Nil -> (Nil, Nil)
+  dt : rest ->
+    let (ru, rd) = diff-desired-tables cur-ts rest in
+    case find-cat-table cur-ts dt.schema-name dt.table-name of
+      None ->
+        let
+          u = emit-create-table dt
+          d = "DROP TABLE " <> qual-tbl-sql dt
+        in (u : ru, rd <> [d])
+      Some ct ->
+        let (cu, cd) = diff-table-columns dt ct.columns dt.columns in
+        (cu <> ru, rd <> cd)
+
+diff-dropped-tables: List CatalogTable -> List CatalogTable -> (List String, List String)
+diff-dropped-tables des-ts cur-ts = case cur-ts of
+  Nil -> (Nil, Nil)
+  ct : rest ->
+    let (ru, rd) = diff-dropped-tables des-ts rest in
+    case find-cat-table des-ts ct.schema-name ct.table-name of
+      Some _ -> (ru, rd)
+      None ->
+        let
+          u = "DROP TABLE " <> qual-tbl-sql ct
+          d = emit-create-table ct
+        in (u : ru, rd <> [d])
+
+-- | Diff `current` vs `desired` `SchemaCatalog` snapshots into deterministic
+-- forward (`up-sql`) and reversible (`down-sql`) PostgreSQL 19 DDL migrations.
+diff-schema-catalogs: SchemaCatalog -> SchemaCatalog -> SchemaDiff
+diff-schema-catalogs current desired =
+  let
+    (ext-u, ext-d) = diff-extensions current.extensions desired.extensions
+    (tbl-u, tbl-d) = diff-desired-tables current.tables desired.tables
+    (drp-u, drp-d) = diff-dropped-tables desired.tables current.tables
+  in SchemaDiff {
+    up-sql = ext-u <> tbl-u <> drp-u,
+    down-sql = drp-d <> tbl-d <> ext-d,
+  }
+
+-- =========================================================================
+-- 6. Live `pg_catalog` Schema Introspection over `Conn`
+-- =========================================================================
+
+data RawCatAttrRow = {
+  schema-name: String,
+  table-name: String,
+  col-name: String,
+  type-name: String,
+  not-null: Bool,
+  has-default: Bool,
+  is-generated: Bool,
+}
+
+group-attr-rows: List RawCatAttrRow -> List CatalogTable -> List CatalogTable
+group-attr-rows rows acc = case rows of
+  Nil -> acc
+  r : rest ->
+    let
+      col = CatalogColumn {
+        name = r.col-name,
+        sql-type = r.type-name,
+        not-null = r.not-null,
+        has-default = r.has-default,
+        is-virtual-generated = r.is-generated,
+      }
+    in group-attr-rows rest (append-col-to-table r.schema-name r.table-name col acc)
+
+append-col-to-table: String -> String -> CatalogColumn -> List CatalogTable -> List CatalogTable
+append-col-to-table sch tbl col ts = case ts of
+  Nil ->
+    [CatalogTable {
+      schema-name = sch,
+      table-name = tbl,
+      columns = [col],
+      primary-key = Nil,
+      unique-keys = Nil,
+    }]
+  t : rest ->
+    if t.schema-name == sch && t.table-name == tbl then
+      CatalogTable { ..t, columns = t.columns <> [col] } : rest
+    else t : append-col-to-table sch tbl col rest
+
+-- | Introspect user tables, columns, and installed extensions from a live `PgReadable`
+-- PostgreSQL 14..19 server (`pg_catalog`).
+#[diverges]
+introspect-live-catalog:
+  forall (r: Region) (ver: Nat) access.
+  PgReadable access =>
+  Conn r ver access ->
+  [IO, STM] Result (Error ServerError) SchemaCatalog
+introspect-live-catalog conn =
+  let
+    attr-sql =
+      "SELECT n.nspname::text, c.relname::text, a.attname::text, t.typname::text, "
+        <> "a.attnotnull, a.atthasdef, (a.attgenerated <> '') "
+        <> "FROM pg_catalog.pg_attribute a "
+        <> "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
+        <> "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+        <> "JOIN pg_catalog.pg_type t ON t.oid = a.atttypid "
+        <> "WHERE c.relkind IN ('r', 'p', 'v', 'm') AND a.attnum > 0 AND NOT a.attisdropped "
+        <> "AND n.nspname NOT IN ('pg_catalog', 'information_schema') "
+        <> "ORDER BY n.nspname, c.relname, a.attnum"
+    attr-dec =
+      ((\s tbl cn tn nn hd ig -> RawCatAttrRow {
+        schema-name = s,
+        table-name = tbl,
+        col-name = cn,
+        type-name = tn,
+        not-null = nn,
+        has-default = hd,
+        is-generated = ig,
+      })
+        <$> decode-col 0
+        <*> decode-col 1
+        <*> decode-col 2
+        <*> decode-col 3
+        <*> decode-col 4
+        <*> decode-col 5
+        <*> decode-col 6: RowDecoder Postgres RawCatAttrRow)
+    ext-sql = "SELECT extname::text FROM pg_catalog.pg_extension ORDER BY extname"
+  in case query conn attr-sql Nil attr-dec of
+    Err e -> Err e
+    Ok attr-rows ->
+      case query conn ext-sql Nil (decode-col 0) of
+        Err e -> Err e
+        Ok exts ->
+          Ok (SchemaCatalog {
+            tables = group-attr-rows attr-rows Nil,
+            extensions = exts,
+          })
+
+-- =========================================================================
+-- 7. Live PostgreSQL `pg_catalog` + `information_schema` Meta Snapshot Exporter
+--    (Produces the canonical JSON bundle consumed by `snapshot db = "..."`)
+-- =========================================================================
+
+json-esc-bytes: Bytes -> Nat -> List U8 -> List U8
+json-esc-bytes bs idx rev-acc =
+  if idx >= len bs then rev-acc
+  else
+    let
+      b = get-u8 bs idx
+      next-acc =
+        if b == 34 then 34 : 92 : rev-acc
+        else if b == 92 then 92 : 92 : rev-acc
+        else if b == 10 then 110 : 92 : rev-acc
+        else if b == 13 then 114 : 92 : rev-acc
+        else if b == 9 then 116 : 92 : rev-acc
+        else if b < 32 then 32 : rev-acc
+        else b : rev-acc
+    in json-esc-bytes bs (idx + 1) next-acc
+
+json-str: String -> String
+json-str s =
+  let
+    body = case from-bytes (from-u8s (reverse (json-esc-bytes (to-bytes s) 0 Nil))) of
+      Some out -> out
+      None -> ""
+  in "\"" <> body <> "\""
+
+json-bool: Bool -> String
+json-bool b = if b then "true" else "false"
+
+join-json-items: List String -> String
+join-json-items xs = case xs of
+  Nil -> ""
+  [one] -> one
+  h : rest -> h <> ",\n" <> join-json-items rest
+
+data SnapTypeRow = {
+  s-oid: I32,
+  s-arr-oid: I32,
+  s-base-oid: I32,
+  s-schema: String,
+  s-name: String,
+  s-kind: String,
+  s-cat: String,
+  s-len: I32,
+  s-ext: String,
+}
+
+data SnapEnumRow = {
+  e-type-oid: I32,
+  e-schema: String,
+  e-name: String,
+  e-ord: I32,
+  e-label: String,
+}
+
+data SnapColRow = {
+  c-schema: String,
+  c-table: String,
+  c-ord: I32,
+  c-col: String,
+  c-dtype: String,
+  c-udt-schema: String,
+  c-udt-name: String,
+  c-type-oid: I32,
+  c-nullable: Bool,
+  c-has-def: Bool,
+  c-is-gen: Bool,
+  c-ttype: String,
+}
+
+data SnapConRow = {
+  k-schema: String,
+  k-table: String,
+  k-name: String,
+  k-type: String,
+  k-check: String,
+  k-enforced: Bool,
+}
+
+render-snap-type-json: SnapTypeRow -> String
+render-snap-type-json r =
+  "    {\"oid\": " <> show r.s-oid
+    <> ", \"array_oid\": " <> show r.s-arr-oid
+    <> ", \"base_oid\": " <> show r.s-base-oid
+    <> ", \"schema_name\": " <> json-str r.s-schema
+    <> ", \"type_name\": " <> json-str r.s-name
+    <> ", \"type_kind\": " <> json-str r.s-kind
+    <> ", \"category\": " <> json-str r.s-cat
+    <> ", \"type_len\": " <> show r.s-len
+    <> ", \"extension_name\": " <> json-str r.s-ext <> "}"
+
+render-snap-enum-json: SnapEnumRow -> String
+render-snap-enum-json r =
+  "    {\"type_oid\": " <> show r.e-type-oid
+    <> ", \"schema_name\": " <> json-str r.e-schema
+    <> ", \"type_name\": " <> json-str r.e-name
+    <> ", \"sort_order\": " <> show r.e-ord
+    <> ", \"label\": " <> json-str r.e-label <> "}"
+
+render-snap-col-json: SnapColRow -> String
+render-snap-col-json r =
+  "    {\"table_schema\": " <> json-str r.c-schema
+    <> ", \"table_name\": " <> json-str r.c-table
+    <> ", \"ordinal\": " <> show r.c-ord
+    <> ", \"column_name\": " <> json-str r.c-col
+    <> ", \"data_type\": " <> json-str r.c-dtype
+    <> ", \"udt_schema\": " <> json-str r.c-udt-schema
+    <> ", \"udt_name\": " <> json-str r.c-udt-name
+    <> ", \"type_oid\": " <> show r.c-type-oid
+    <> ", \"is_nullable\": " <> json-bool r.c-nullable
+    <> ", \"has_default\": " <> json-bool r.c-has-def
+    <> ", \"is_generated\": " <> json-bool r.c-is-gen
+    <> ", \"table_type\": " <> json-str r.c-ttype <> "}"
+
+render-snap-con-json: SnapConRow -> String
+render-snap-con-json r =
+  "    {\"table_schema\": " <> json-str r.k-schema
+    <> ", \"table_name\": " <> json-str r.k-table
+    <> ", \"constraint_name\": " <> json-str r.k-name
+    <> ", \"constraint_type\": " <> json-str r.k-type
+    <> ", \"check_clause\": " <> json-str r.k-check
+    <> ", \"is_enforced\": " <> json-bool r.k-enforced <> "}"
+
+-- | Pull all user & extension OIDs (`pg_catalog.pg_type` + `pg_extension`), enum labels
+-- (`pg_catalog.pg_enum`), table/view columns (`information_schema.columns` + `pg_attribute` OIDs),
+-- and constraints (`information_schema.table_constraints` + `pg_constraint`) from a live
+-- PostgreSQL 14..19 server into a deterministic JSON bundle ready for `snapshot db = "..."`.
+#[diverges]
+capture-pg-catalog-snapshot:
+  forall (r: Region) (ver: Nat) access.
+  PgReadable access =>
+  Conn r ver access ->
+  [IO, STM] Result (Error ServerError) String
+capture-pg-catalog-snapshot conn =
+  let
+    type-sql =
+      "SELECT DISTINCT ON (t.oid) t.oid::int4, t.typarray::int4, t.typbasetype::int4, "
+        <> "n.nspname::text, t.typname::text, t.typtype::text, t.typcategory::text, "
+        <> "t.typlen::int4, COALESCE(e.extname::text, '') "
+        <> "FROM pg_catalog.pg_type t "
+        <> "JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace "
+        <> "LEFT JOIN pg_catalog.pg_class rc ON rc.oid = t.typrelid "
+        <> "LEFT JOIN pg_catalog.pg_depend d ON d.classid = 'pg_catalog.pg_type'::regclass AND d.objid = t.oid AND d.deptype = 'e' "
+        <> "LEFT JOIN pg_catalog.pg_extension e ON e.oid = d.refobjid "
+        <> "WHERE n.nspname NOT IN ('pg_toast', 'information_schema') "
+        <> "AND (n.nspname <> 'pg_catalog' OR e.extname IS NOT NULL) "
+        <> "AND (t.typtype <> 'c' OR rc.relkind = 'c') "
+        <> "ORDER BY t.oid ASC"
+    type-dec =
+      ((\o ao bo sc nm kd ct ln ex -> SnapTypeRow {
+        s-oid = o, s-arr-oid = ao, s-base-oid = bo, s-schema = sc, s-name = nm,
+        s-kind = kd, s-cat = ct, s-len = ln, s-ext = ex,
+      })
+        <$> decode-col 0 <*> decode-col 1 <*> decode-col 2 <*> decode-col 3 <*> decode-col 4
+        <*> decode-col 5 <*> decode-col 6 <*> decode-col 7 <*> decode-col 8: RowDecoder Postgres SnapTypeRow)
+    enum-sql =
+      "SELECT t.oid::int4, n.nspname::text, t.typname::text, "
+        <> "ROW_NUMBER() OVER (PARTITION BY t.oid ORDER BY en.enumsortorder ASC)::int4, "
+        <> "en.enumlabel::text "
+        <> "FROM pg_catalog.pg_enum en "
+        <> "JOIN pg_catalog.pg_type t ON t.oid = en.enumtypid "
+        <> "JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace "
+        <> "WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') "
+        <> "ORDER BY t.oid ASC, en.enumsortorder ASC"
+    enum-dec =
+      ((\o sc nm ord lbl -> SnapEnumRow {
+        e-type-oid = o, e-schema = sc, e-name = nm, e-ord = ord, e-label = lbl,
+      })
+        <$> decode-col 0 <*> decode-col 1 <*> decode-col 2 <*> decode-col 3 <*> decode-col 4: RowDecoder Postgres SnapEnumRow)
+    col-sql =
+      "SELECT ic.table_schema::text, ic.table_name::text, ic.ordinal_position::int4, "
+        <> "ic.column_name::text, ic.data_type::text, ic.udt_schema::text, ic.udt_name::text, "
+        <> "a.atttypid::int4, (ic.is_nullable = 'YES'), a.atthasdef, (a.attgenerated <> ''), "
+        <> "it.table_type::text "
+        <> "FROM information_schema.columns ic "
+        <> "JOIN information_schema.tables it ON it.table_schema = ic.table_schema AND it.table_name = ic.table_name "
+        <> "JOIN pg_catalog.pg_namespace n ON n.nspname = ic.table_schema "
+        <> "JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = ic.table_name "
+        <> "JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid AND a.attname = ic.column_name "
+        <> "WHERE ic.table_schema NOT IN ('pg_catalog', 'information_schema') "
+        <> "AND ic.table_name <> 'spatial_ref_sys' "
+        <> "ORDER BY ic.table_schema ASC, ic.table_name ASC, ic.ordinal_position ASC"
+    col-dec =
+      ((\sc tb ord cn dt us un oid nul hd gn tt -> SnapColRow {
+        c-schema = sc, c-table = tb, c-ord = ord, c-col = cn, c-dtype = dt,
+        c-udt-schema = us, c-udt-name = un, c-type-oid = oid, c-nullable = nul,
+        c-has-def = hd, c-is-gen = gn, c-ttype = tt,
+      })
+        <$> decode-col 0 <*> decode-col 1 <*> decode-col 2 <*> decode-col 3
+        <*> decode-col 4 <*> decode-col 5 <*> decode-col 6 <*> decode-col 7
+        <*> decode-col 8 <*> decode-col 9 <*> decode-col 10 <*> decode-col 11: RowDecoder Postgres SnapColRow)
+    enf-expr = if actual-version conn >= 190000 then "COALESCE(con.conenforced, true)" else "true"
+    con-sql =
+      "SELECT tc.table_schema::text, tc.table_name::text, tc.constraint_name::text, "
+        <> "tc.constraint_type::text, COALESCE(cc.check_clause::text, ''), "
+        <> enf-expr <> " "
+        <> "FROM information_schema.table_constraints tc "
+        <> "JOIN pg_catalog.pg_namespace n ON n.nspname = tc.table_schema "
+        <> "JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid AND c.relname = tc.table_name "
+        <> "LEFT JOIN pg_catalog.pg_constraint con ON con.conrelid = c.oid AND con.conname = tc.constraint_name "
+        <> "LEFT JOIN information_schema.check_constraints cc ON cc.constraint_schema = tc.constraint_schema AND cc.constraint_name = tc.constraint_name "
+        <> "WHERE tc.table_schema NOT IN ('pg_catalog', 'information_schema') "
+        <> "AND tc.table_name <> 'spatial_ref_sys' "
+        <> "AND tc.constraint_type IN ('PRIMARY KEY', 'UNIQUE', 'FOREIGN KEY', 'CHECK') "
+        <> "ORDER BY tc.table_schema ASC, tc.table_name ASC, tc.constraint_name ASC"
+    con-dec =
+      ((\sc tb nm tp ck ef -> SnapConRow {
+        k-schema = sc, k-table = tb, k-name = nm, k-type = tp, k-check = ck, k-enforced = ef,
+      })
+        <$> decode-col 0 <*> decode-col 1 <*> decode-col 2 <*> decode-col 3 <*> decode-col 4 <*> decode-col 5: RowDecoder Postgres SnapConRow)
+  in case query conn type-sql Nil type-dec of
+    Err e -> Err e
+    Ok t-rows ->
+      case query conn enum-sql Nil enum-dec of
+        Err e -> Err e
+        Ok e-rows ->
+          case query conn col-sql Nil col-dec of
+            Err e -> Err e
+            Ok c-rows ->
+              case query conn con-sql Nil con-dec of
+                Err e -> Err e
+                Ok k-rows ->
+                  Ok (
+                    "{\n"
+                      <> "  \"server_version_num\": " <> show (actual-version conn) <> ",\n"
+                      <> "  \"PgTypeFact\": [\n" <> join-json-items (render-snap-type-json <$> t-rows) <> "\n  ],\n"
+                      <> "  \"PgEnumFact\": [\n" <> join-json-items (render-snap-enum-json <$> e-rows) <> "\n  ],\n"
+                      <> "  \"PgColumnFact\": [\n" <> join-json-items (render-snap-col-json <$> c-rows) <> "\n  ],\n"
+                      <> "  \"PgConstraintFact\": [\n" <> join-json-items (render-snap-con-json <$> k-rows) <> "\n  ]\n"
+                      <> "}\n"
+                  )

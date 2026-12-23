@@ -2,7 +2,7 @@
 
 - **Current verdict:** **Incomplete acceptance. Do not interpret historical passes as completion of the four accepted goals.**
 - **Evidence provenance:** The tables below preserve the earlier Antigravity report, not a fresh run against the recovered source. Its fixed point and limited Stage 3 targets do not establish full networking parity.
-- **Implementation Language:** 100% pure native Cinch (`seed/prelude/Crypto/Tls.cinch`, `seed/prelude/Net/**/*.cinch`, `seed/prelude/Effect/Net.cinch`) — zero Rust TLS implementation
+- **Implementation Language:** 100% pure native Cinch (`packages/stdlib/crypto/tls.cinch`, `packages/stdlib/Net/**/*.cinch`, `packages/stdlib/effect/net.cinch`) — zero Rust TLS implementation
 
 ---
 
@@ -32,7 +32,7 @@ The root continuation uses an independent copy of coherent source `d2eb6ff6f4afa
 | Composition, structural data and guards | The seed now moves its original Scheme/local-type/unifier tables with the same checked Program and captures actual renumbered ABI slots. Three real-prelude source consumers pass, including nominal impostor rejection and erased-argument closure-stage identity. Three float-literal tests distinguish physical Eq from numeric comparison. | This typed context is not a Bytes body interpreter or allocation/lifetime certificate. The independent selfhost frame/world source gate does not supply the missing general compare-zero observer laws or HKDF scalar/bitvector bridge. Full structural and proof-case parity still requires integrated kernel execution. |
 | Selfhost performance and networking parity | Focused seed and isolated seed-compiled selfhost component observations are retained separately. | No final full networking seed/Stage3 matrix, combined-source fixed point or measured scaled SAT improvement has been established by this continuation. |
 
-The live `tls-hkdf-expand-label` now calls the extracted inline `tls-hkdf-label-encode`, preserving its original byte order, allocations and copy behavior. Its full-content goals use actual `bytes-compare encoded1 encoded2 == 0`, not pointer equality of mutable Bytes. The standalone persistent byte-content domain has alias-sensitive epochs and memmove prestate tests, but remains unregistered and unattached to source proof execution.
+The live `tls/hkdf-expand-label` now calls the extracted inline `tls-hkdf-label-encode`, preserving its original byte order, allocations and copy behavior. Its full-content goals use actual `bytes/compare encoded1 encoded2 == 0`, not pointer equality of mutable Bytes. The standalone persistent byte-content domain has alias-sensitive epochs and memmove prestate tests, but remains unregistered and unattached to source proof execution.
 
 The sealed native source context exposes no mutable Program. Consuming it drops the context before returning a mutable Program; query types borrow the same checked tables rather than a copied interface or diagnostic parameter name. It retains the actual target profile and selected primitive payload. This does not yet authenticate a runtime ABI artifact, live allocation or writable permission. Runtime Bytes includes readonly static, mapped and view variants; only an owned mutable allocation is accepted by the actual mutation ABI.
 
@@ -49,9 +49,9 @@ This is a valid typed Source-input counterexample to an unconditional no-fault o
 | :--- | :--- | :--- | :---: | :---: |
 | **Gate 1 — Exhaustive TLA+ Model Checking & Stuttering Refinement** | M1–M15 + M6b (15 `Spec.cinch` files, 32 machines) | **32/32 `capped: false`**, **71/71 temporal contracts passed**, **16/16 concrete refinements passed with `has_measure: true`** (100% strictly decreasing stuttering measures) | **0** | **PASS** |
 | **Gate 2 — Strict JPL LRAT `KernelCert` Primitives** | `Prim.SimdExt`, `Prim.Wide`, `Text.Crc64` | **139/139 `TrustTier::KernelCert`** (`Prim.SimdExt` 27/27, `Prim.Wide` 104/104, `Text.Crc64` 8/8; `Prim.Wide.clmul-u64` & `Text.Crc64.crc64-clmul` removed from `tcb_allowlist.json`) | **0** | **PASS** |
-| **Gate 3 — Implementation-Attached ABI (`SizeOf`/`AlignOf`/`OffsetOf`), Function-Unfolding LRAT Rewrites, & Phase-Indexed GADTs** | `Engine.Ring.Spsc`, `Net.Tls.Ktls`, `Net.Tls.Fast`, `Net.Aeron.Protocol`, `Net.Quic.Varint`, `Net.Http.V2.Frame`, `Net.Http.WebSocket.Frame`, `Effect.Net` | **8/8 real prelude modules PASS** (`SizeOf`/`AlignOf`/`OffsetOf` reduced directly from compiler ABI layouts; 15 universal $2^8/2^{16}/2^{32}/2^{64}/2^{96}$ LRAT `KernelCert` laws unfolded directly from real function bodies; integrated `TlsTypedChannel` & `TypedSocket` GADTs) | **0** | **PASS** |
+| **Gate 3 — Implementation-Attached ABI (`SizeOf`/`AlignOf`/`OffsetOf`), Function-Unfolding LRAT Rewrites, & Phase-Indexed GADTs** | `Engine.Ring.Spsc`, `Net.Tls.Ktls`, `Net.Tls.Fast`, `Net.Aeron.Protocol`, `Net.Quic.Varint`, `Net.Http.V2.Frame`, `Net.Http.WebSocket.Frame`, `Effect.Net` | **8/8 real prelude modules PASS** (`SizeOf`/`AlignOf`/`OffsetOf` reduced directly from compiler ABI layouts; 15 universal $2^8/2^{16}/2^{32}/2^{64}/2^{96}$ LRAT `KernelCert` laws unfolded directly from real function bodies; integrated `fast/TypedChannel` & `TypedSocket` GADTs) | **0** | **PASS** |
 | **Gate 4 — Real-Module LLVM Translation Validation (`cinch verify-codegen --module=<Mod>`)** | `Net.Aeron.Protocol`, `Net.Quic.Varint`, `Net.Http.V2.Frame`, `Net.Http.WebSocket.Frame`, `Net.Tls.Fast` | **175 real prelude networking functions `[VERIFIED]`** (`SemGraph(Core) ⊑ SemGraph(LLVM)` via LRAT `KernelCert` + Perceus RC safety), **0 disproved** across all 5 modules | **0** | **PASS** |
-| **Gate 5 — 128B Cache-Line Separation (`--audit-cache-line`)** | `Engine.Ring.Spsc` | `structs=2`, `cursor_pairs=1` (128-byte producer/consumer cursor isolation, independently confirmed via native `OffsetOf SpscRingHeader` proof) | **0** | **PASS** |
+| **Gate 5 — 128B Cache-Line Separation (`--audit-cache-line`)** | `Engine.Ring.Spsc` | `structs=2`, `cursor_pairs=1` (128-byte producer/consumer cursor isolation, independently confirmed via native `OffsetOf spsc/RingHeader` proof) | **0** | **PASS** |
 | **Gate 6 — `mem_contract` v2 Unsafe Boundary Audit** | `Prim.Atomic` (30), `Prim.Sys.Io.Linux` (72 / 71 syscalls), `Prim.Sys.Io.Darwin` (1) | **0 violations**; 0 `unsafe llvm` primitives anywhere in `Engine.*`/`Net.*`/`Store.*`/`Stream.*`/`Consensus.*` | **0** | **PASS** |
 | **Gate 7 — Self-Hosted Compiler Parity & Stage 3 Fixed Point** | `compiler/` (`./tooling/bootstrap.sh check` + `run_stage_targets.py --stage 3`) | **Stage 2 == Stage 3 verified fixed point** (all smokes, interface self-check, changed-source probe PASS); Stage 3 passes `goal_tactics` (15/15 including native `SizeOf`/`AlignOf`/`OffsetOf`, function-unfolding LRAT `rewrite`, 10 proof combinators, 7 tactics), rigid-index GADT refinement (`dependent`), and temporal stuttering refinement measures (`temporal_machine`) | **0** | **PASS** |
 
@@ -126,11 +126,11 @@ All 15 `Spec.cinch` specifications (32 state machines) were exhaustively model-c
 The earlier report placed the following declarations in real implementation modules. Their presence does not establish every live computation: ABI layout laws, function-unfolding bitvector laws, descriptor arithmetic and modeled phase invariants have different attachment boundaries. Full codec and HKDF byte-content claims require their own actual-implementation evidence.
 
 1. **Native Compiler `SizeOf T`, `AlignOf T`, `OffsetOf T field` (in BOTH `seed/` and `compiler/`):**
-   - `Engine.Ring.Spsc`: `spsc-ring-header-cache-line-proof` (`SizeOf SpscRingHeader == 384`, `AlignOf == 128`, `OffsetOf head + 128 <= OffsetOf tail`, `OffsetOf tail + 128 <= OffsetOf ring-mask`).
+   - `Engine.Ring.Spsc`: `spsc-ring-header-cache-line-proof` (`SizeOf spsc/RingHeader == 384`, `AlignOf == 128`, `OffsetOf head + 128 <= OffsetOf tail`, `OffsetOf tail + 128 <= OffsetOf ring-mask`).
    - `Net.Tls.Ktls`: `ktls-aes128-abi-verified`, `ktls-aes256-abi-verified`, `ktls-chacha20-abi-verified` against all three `<linux/tls.h>` `#[repr(C)]` kernel structs.
-   - `Net.Tls.Fast`: `tls-fast-pod-abi` (`TlsAeadKey` & `TlsFastRecord` sizes, alignments, and field offsets).
-   - `Net.Aeron.Protocol`: `aeron-headers-abi-verified` (`AeronDataHeader` 32B, `AeronStatusHeader` 36B, `AeronNakHeader` 28B, `AeronSetupHeader` 32B + exact offsets).
-   - `Net.Quic.Varint`: `quic-varint-decoded-abi` (`VarintDecoded` 16B, align 8, offsets).
+   - `Net.Tls.Fast`: `tls-fast-pod-abi` (`fast/AeadKey` & `fast/Record` sizes, alignments, and field offsets).
+   - `Net.Aeron.Protocol`: `aeron-headers-abi-verified` (`protocol/DataHeader` 32B, `protocol/StatusHeader` 36B, `protocol/NakHeader` 28B, `protocol/SetupHeader` 32B + exact offsets).
+   - `Net.Quic.Varint`: `quic-varint-decoded-abi` (`varint/Decoded` 16B, align 8, offsets).
    - `Net.Http.V2.Frame`: `h2-frame-header-abi` (12B), `h2-payload-bounds-abi` (16B).
    - `Net.Http.WebSocket.Frame`: `ws-sha1-state-abi` (20B).
 2. **Function-Unfolding LRAT `KernelCert` `rewrite ... justify verify` (in BOTH `seed/` and `compiler/`):**
@@ -140,7 +140,7 @@ The earlier report placed the following declarations in real implementation modu
    - `Net.Http.V2.Frame`: `h2-stream-id-mask-clears-rbit` (universal over $2^{32}$).
    - `Net.Http.WebSocket.Frame`: `ws-opcode-control-data-disjoint`, `ws-opcode-valid-partition`, `ws-close-code-rejects-rfc6455-forbidden` (universal over $2^8$ opcodes and $2^{16}$ RFC 6455 close codes).
 3. **Integrated Rigid-Index Phase GADTs:**
-   - `Net.Tls.Fast.TlsTypedChannel (phase :: Nat)` wrapping real `TlsFastClientHandshake` / `TlsFastConn` so 1-RTT sealing/opening/rekeying on a handshaking or closed channel is a compile-time type error.
+   - `Net.Tls.Fast.TlsTypedChannel (phase :: Nat)` wrapping real `fast/ClientHandshake` / `fast/Conn` so 1-RTT sealing/opening/rekeying on a handshaking or closed channel is a compile-time type error.
    - `Effect.Net.TypedSocket (phase :: Nat)` wrapping real `Listener` / `Socket` so reading/writing/accepting on a closed or wrong-phase socket is a compile-time type error.
 
 ---
@@ -163,22 +163,22 @@ The historical run reported the following partial translation-validation coverag
 ## 6. SHA-256 Reproducibility Digest
 
 ```text
-7eb32107fb0d8dcb4c534e8c0faff88b9bc15cc970c281680fad7623c99e43c3  seed/prelude/Consensus/Vsr/Spec.cinch
-d9289e36fb4bdb7961efe35728a0611038f0a66a108a306ee9675821832b99fc  seed/prelude/Engine/Mem/Slab/Spec.cinch
-d922de704126321a04f54ed09adcdce4b51032b69c16a3deec83bb3e8c14fb29  seed/prelude/Engine/Reactor/Spec.cinch
-89bd4c6f670635d6ae4d7a393bbadabf92d86d1c2f877aa2ba9f826cfbfcb532  seed/prelude/Engine/Ring/Spec.cinch
-3795b2ba002e532093372c75683cf6692056ce921a8c9e390b982d7a1d380c79  seed/prelude/Engine/Timer/Spec.cinch
-854f3c1b058c7a874bdd5ba5c28cf73466bda0d5e6d5defab0ca15655cd0ffc4  seed/prelude/Net/Aeron/Spec.cinch
-ba486db5c98110b6d6bb51a3c411c90423cc83c38e2eba0ac788146691a613bc  seed/prelude/Net/Http/Proxy/Spec.cinch
-a43eacc9076aa44fbf691e1f1898b0212e1edb3b41fc2bda5d12e4a3b8443942  seed/prelude/Net/Http/V1/Spec.cinch
-fd1c28d1197d09223d91659ee67989332a2b92c5eefcb1472e2910de82d8d1c7  seed/prelude/Net/Http/V2/Spec.cinch
-8fc348246d1a1a20a9e5b641194a21ed7dd9cdea085f38a08453f53f8027cd41  seed/prelude/Net/Http/V3/Spec.cinch
-18d974fedde1fe302af030abe9ae80e8eeff5fe0adf8f82216aa90172c0c92d6  seed/prelude/Net/Http/WebSocket/Spec.cinch
-cbc4d7ad643f329e94bc214046e6543678d6fa0d9a3f715c36f5340b8fa64196  seed/prelude/Net/Quic/Spec.cinch
-6687573a033e6fd67ca6bb3f9fa701dc813ac17a0af0e2575f625abef3273a94  seed/prelude/Net/Tls/Fast/Spec.cinch
-645c42545853b57513130de62e92def95f33790f7fb5bbee68d757e7f1d456f1  seed/prelude/Store/Kv/Spec.cinch
-65bfc8a46fc43ee9b5684df5d6e14dedbe0f5248df819a71b4b467cf7c415358  seed/prelude/Store/Wal/Spec.cinch
+7eb32107fb0d8dcb4c534e8c0faff88b9bc15cc970c281680fad7623c99e43c3  packages/stdlib/consensus/vsr/spec.cinch
+d9289e36fb4bdb7961efe35728a0611038f0a66a108a306ee9675821832b99fc  packages/stdlib/engine/mem/slab/spec.cinch
+d922de704126321a04f54ed09adcdce4b51032b69c16a3deec83bb3e8c14fb29  packages/stdlib/engine/reactor/spec.cinch
+89bd4c6f670635d6ae4d7a393bbadabf92d86d1c2f877aa2ba9f826cfbfcb532  packages/stdlib/engine/ring/spec.cinch
+3795b2ba002e532093372c75683cf6692056ce921a8c9e390b982d7a1d380c79  packages/stdlib/engine/timer/spec.cinch
+854f3c1b058c7a874bdd5ba5c28cf73466bda0d5e6d5defab0ca15655cd0ffc4  packages/stdlib/net/aeron/spec.cinch
+ba486db5c98110b6d6bb51a3c411c90423cc83c38e2eba0ac788146691a613bc  packages/stdlib/net/http/proxy/spec.cinch
+a43eacc9076aa44fbf691e1f1898b0212e1edb3b41fc2bda5d12e4a3b8443942  packages/stdlib/net/http/v1/spec.cinch
+fd1c28d1197d09223d91659ee67989332a2b92c5eefcb1472e2910de82d8d1c7  packages/stdlib/net/http/v2/spec.cinch
+8fc348246d1a1a20a9e5b641194a21ed7dd9cdea085f38a08453f53f8027cd41  packages/stdlib/net/http/v3/spec.cinch
+18d974fedde1fe302af030abe9ae80e8eeff5fe0adf8f82216aa90172c0c92d6  packages/stdlib/net/http/web-socket/spec.cinch
+cbc4d7ad643f329e94bc214046e6543678d6fa0d9a3f715c36f5340b8fa64196  packages/stdlib/net/quic/spec.cinch
+6687573a033e6fd67ca6bb3f9fa701dc813ac17a0af0e2575f625abef3273a94  packages/stdlib/net/tls/fast/spec.cinch
+645c42545853b57513130de62e92def95f33790f7fb5bbee68d757e7f1d456f1  packages/stdlib/store/kv/spec.cinch
+65bfc8a46fc43ee9b5684df5d6e14dedbe0f5248df819a71b4b467cf7c415358  packages/stdlib/store/wal/spec.cinch
 c663bcfbfaf9b14a055bcdee3df4d7299e5d6e6a5326abfbef43f8c568eaa576  tooling/verification/tcb_allowlist.json
-867d262955bb0ab854ce592622d77ed1a90484373516d932651f3ed5ae40a436  seed/prelude/.cinchpkg
+867d262955bb0ab854ce592622d77ed1a90484373516d932651f3ed5ae40a436  packages/stdlib/.cinchpkg
 f80a9240eb4730e509a45fdebe9973dc5bdb545ed7f89a5e689865347289eb90  compiler/pins/stage0.lock.json
 ```

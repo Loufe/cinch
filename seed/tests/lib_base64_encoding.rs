@@ -34,11 +34,11 @@ fn hex_encode_bytes(bytes: &[u8]) -> String {
 
 fn b64_configuration(fixture: &Value) -> String {
     let mut entries = vec![
-        "base64-standard-encoding".to_owned(),
-        "(base64-strict base64-standard-encoding)".to_owned(),
-        "base64-url-encoding".to_owned(),
-        "base64-raw-standard-encoding".to_owned(),
-        "(base64-strict base64-raw-url-encoding)".to_owned(),
+        "standard-encoding".to_owned(),
+        "(encoding/strict encoding/standard-encoding)".to_owned(),
+        "url-encoding".to_owned(),
+        "raw-standard-encoding".to_owned(),
+        "(encoding/strict encoding/raw-url-encoding)".to_owned(),
     ];
     for scheme in &fixture["schemes"].as_array().unwrap()[5..] {
         let padding_num = scheme["padding"].as_i64().unwrap();
@@ -54,9 +54,9 @@ fn b64_configuration(fixture: &Value) -> String {
         ));
     }
     let mut lines = vec![
-        "  -- | Select each independent fixture's exact public encoding configuration.".to_owned(),
-        "  configuration :: Nat -> Base64Encoding".to_owned(),
-        "  configuration n =".to_owned(),
+        "-- | Select each independent fixture's exact public encoding configuration.".to_owned(),
+        common::cinch_corpus::source("lib_base64_encoding", "b64_configuration").to_owned(),
+        "configuration n =".to_owned(),
     ];
     for (i, entry) in entries[..entries.len() - 1].iter().enumerate() {
         let kw = if i == 0 { "if" } else { "else if" };
@@ -114,13 +114,13 @@ fn case_source(name: &str) -> String {
     } else if name == "strict" {
         for row in fixture["strict"].as_array().unwrap() {
             let encoding = if row["raw"].as_bool().unwrap() {
-                "base64-raw-standard-encoding"
+                "raw-standard-encoding"
             } else {
-                "base64-standard-encoding"
+                "standard-encoding"
             };
             let input_hex = hex_encode_bytes(row["input"].as_str().unwrap().as_bytes());
             checks.push(format!(
-                "malformed (base64-strict {encoding}) {} {} {}",
+                "malformed (encoding/strict {encoding}) {} {} {}",
                 b64_quoted(&input_hex),
                 b64_quoted(row["decoded"].as_str().unwrap()),
                 b64_flag(row["error"].as_bool().unwrap()),
@@ -133,24 +133,24 @@ fn case_source(name: &str) -> String {
             let input_str = row["input"].as_str().unwrap();
             let alphabet = hex_decode_bytes(input_str);
             let pattern = if alphabet.len() != 64 {
-                format!("Base64AlphabetLength {}", alphabet.len())
+                format!("encoding/AlphabetLength {}", alphabet.len())
             } else if row["reference_failure"]
                 .as_str()
                 .unwrap()
                 .contains("newline")
             {
                 let offset = alphabet.iter().position(|&v| v == 10 || v == 13).unwrap();
-                format!("Base64AlphabetNewline {offset}")
+                format!("encoding/AlphabetNewline {offset}")
             } else {
                 let offset = alphabet
                     .iter()
                     .enumerate()
                     .position(|(i, v)| alphabet[..i].contains(v))
                     .unwrap();
-                format!("Base64AlphabetDuplicate {offset}")
+                format!("encoding/AlphabetDuplicate {offset}")
             };
             checks.push(format!(
-                "(case base64-encoding (hex {}) of Err ({pattern}) -> True; other -> False)",
+                "(case encoding/encoding (hex {}) of Err ({pattern}) -> True; other -> False)",
                 b64_quoted(input_str)
             ));
         }
@@ -168,13 +168,7 @@ fn case_source(name: &str) -> String {
         panic!("unknown base64 case group: {name}");
     }
     let body = checks.join(",\n      ");
-    format!(
-        "{}\n{}\n  -- | Execute one complete independent fixture group under a single runtime identity.\n\
-         \x20 main :: Unit ->{{IO r}} Int\n\
-         \x20 main unit = with (io = newIO ()) in if all [\n      {body}\n    ] then 0 else 1\n",
-        include_str!("fixtures/base64-encoding-consumer.cinch"),
-        b64_configuration(&fixture),
-    )
+    common::cinch_corpus::fill(&common::cinch_corpus::source("lib_base64_encoding", "case_source"), &[("_p0", &(include_str!("fixtures/base64-encoding-consumer.cinch")).to_string()), ("_p1", &(b64_configuration(&fixture)).to_string()), ("_n_body", &(body).to_string())])
 }
 
 /// Compile the selected frontend explicitly and verify normal reclamation separately from poison quarantine.
@@ -183,20 +177,20 @@ fn run(name: &str) {
     for (module, source) in [
         (
             "Text.Base64.Encoding",
-            include_str!("../prelude/Text/Base64/Encoding.cinch"),
+            include_str!("../../packages/stdlib/text/base64/encoding.cinch"),
         ),
         (
             "Effect.Base64",
-            include_str!("../prelude/Effect/Base64.cinch"),
+            include_str!("../../packages/stdlib/effect/base64.cinch"),
         ),
         (
             "Effect.Stream",
-            include_str!("../prelude/Effect/Stream.cinch"),
+            include_str!("../../packages/stdlib/effect/stream.cinch"),
         ),
-        ("Text.Hex", include_str!("../prelude/Text/Hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{module}.cinch")), source).unwrap();
@@ -282,14 +276,14 @@ fn base64_encoding_declarations_have_canonical_documentation() {
     for (name, source) in [
         (
             "Text.Base64.Encoding",
-            include_str!("../prelude/Text/Base64/Encoding.cinch"),
+            include_str!("../../packages/stdlib/text/base64/encoding.cinch"),
         ),
         (
             "Effect.Base64",
-            include_str!("../prelude/Effect/Base64.cinch"),
+            include_str!("../../packages/stdlib/effect/base64.cinch"),
         ),
     ] {
-        let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+        let parsed = common::stage3_cli::doc_extract(source, Some(name), name).unwrap();
         assert!(parsed.doc.is_some());
         assert!(
             parsed.diagnostics.is_empty(),
@@ -298,7 +292,7 @@ fn base64_encoding_declarations_have_canonical_documentation() {
         );
         assert!(parsed.orphans.is_empty(), "{name}: {:?}", parsed.orphans);
         let mut declarations = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
         for declaration in declarations {
             let doc = declaration
                 .doc
@@ -336,13 +330,13 @@ fn base64_encoding_kernels_compile_for_wasm_arm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
-            project.join("Text.Base64.Encoding.cinch"),
-            include_str!("../prelude/Text/Base64/Encoding.cinch"),
+            project.join("text/base64/encoding.cinch"),
+            include_str!("../../packages/stdlib/text/base64/encoding.cinch"),
         )
         .unwrap();
         std::fs::write(
             project.join("Main.cinch"),
-            "-- | Reachable public Base64 fixed and custom codec paths for foreign targets.\nmodule Main where\n  import Text.Base64.Encoding\n  import Data.Bytes\n  import Data.Nat\n  import Data.Option\n  import Data.Result\n\n  -- | Exercise public 128-bit SIMD fixed encoding/decoding and custom table paths across targets.\n  main :: Int\n  main =\n    let input = bytes-new 48 in\n    let encoded = base64-encode-bytes base64-standard-encoding input in\n    let custom = (\n      case base64-encoding (base64-encoding-alphabet base64-url-encoding) of\n        Ok enc ->\n          case base64-decode-prefix enc (base64-encode-bytes enc input) of\n            (out, None) -> bytes-len out\n            (out, Some err) -> 0\n        Err err -> 0) in\n    case base64-decode-prefix base64-standard-encoding encoded of\n      (decoded, None) -> if bytes-len decoded == 48 && custom > 0 then 0 else 1\n      (decoded, Some err) -> 1\n",
+            common::cinch_corpus::source("lib_base64_encoding", "base64_encoding_kernels_compile_for_wasm_arm_and_big_endian_targets"),
         )
         .unwrap();
         let entry = project.join("Main.cinch");

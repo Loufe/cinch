@@ -80,7 +80,7 @@ fn failure_description(code: Option<i32>) -> String {
 fn cinch_source_array_payload_evidence_matches_the_independent_verdicts() {
     let inference = format!(
         "{}\n{}",
-        include_str!("../../compiler/Cinch.Infer.cinch"),
+        include_str!("../../compiler/cinch/infer.cinch"),
         include_str!("fixtures/nested-array-positivity-context.cinch")
     );
     let source = include_str!("../../compiler/programs/Run.NestedArrayPositivity.cinch");
@@ -95,18 +95,18 @@ fn cinch_source_array_payload_evidence_matches_the_independent_verdicts() {
         "nested_array_positivity",
         &[
             (
-                "Cinch.Check.cinch",
-                include_str!("../../compiler/Cinch.Check.cinch"),
+                "cinch/check.cinch",
+                include_str!("../../compiler/cinch/check.cinch"),
             ),
             (
-                "Cinch.Resolve.cinch",
-                include_str!("../../compiler/Cinch.Resolve.cinch"),
+                "cinch/resolve.cinch",
+                include_str!("../../compiler/cinch/resolve.cinch"),
             ),
             (
-                "Cinch.Inputs.cinch",
-                include_str!("../../compiler/Cinch.Inputs.cinch"),
+                "cinch/inputs.cinch",
+                include_str!("../../compiler/cinch/inputs.cinch"),
             ),
-            ("Cinch.Infer.cinch", &inference),
+            ("cinch/infer.cinch", &inference),
             ("Main.cinch", &checked_source),
         ],
     );
@@ -152,8 +152,8 @@ fn recursive_array_runtime_owners_survive_persistent_aliases() {
         "nested_array_runtime",
         &[
             (
-                "Data.Array.cinch",
-                include_str!("../prelude/Data/Array.cinch"),
+                "data/array.cinch",
+                include_str!("../../packages/stdlib/data/array.cinch"),
             ),
             (
                 "Main.cinch",
@@ -193,4 +193,48 @@ fn recursive_array_runtime_owners_survive_persistent_aliases() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("leaked=0"));
     }
     common::cleanup(&directory);
+}
+
+#[test]
+fn positivity_diagnostic_points_to_the_constructor_field_type() {
+    let bad_field = "(Tree -> Unit)";
+    for (constructor, field, ordinal) in [
+        ("BadFirst :: (Tree -> Unit) -> Tree", bad_field, 1),
+        ("BadSecond :: Int -> (Tree -> Unit) -> Tree", bad_field, 2),
+        (
+            "BadNamed :: Nat -> (callback :: (Tree -> Unit)) -> Tree",
+            bad_field,
+            2,
+        ),
+        (
+            "BadQuantified :: forall (n :: Nat). Int -> Nat -> (Tree -> Unit) -> Tree",
+            bad_field,
+            3,
+        ),
+        ("BadUsage :: Int %1 -> (Tree -> Unit) -> Tree", bad_field, 2),
+        ("BadNested :: Int -> Array (Tree -> Unit) -> Tree", "Array", 2),
+    ] {
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("nested_array_positivity", "positivity_diagnostic_points_to_the_constructor_field_type"), &[("_n_constructor", &(constructor).to_string())]);
+        let name = constructor.split_once(" :: ").unwrap().0;
+        // A parenthesized type can start at its opening parenthesis or at
+        // the first token inside it. Both locations select the same field.
+        let column = 5 + constructor.find(field).unwrap();
+        let wanted = format!("field {ordinal} of constructor `{name}`");
+        let error = check_sources(&source, "positivity-field.cinch").unwrap_err();
+        assert!(
+            error.lines().any(|line| {
+                line.contains(&wanted)
+                    && [column, column + 1]
+                        .iter()
+                        .any(|col| {
+                            line.starts_with(&format!("4:{col}:"))
+                                || line.contains(&format!("positivity-field.cinch:4:{col})"))
+                        })
+            }),
+            "expected {wanted} at line 4, column {column} or {}: {error}",
+            column + 1,
+        );
+        let positive = source.replace(bad_field, "(Unit -> Tree)");
+        check_sources(&positive, "positivity-field-control.cinch").unwrap();
+    }
 }

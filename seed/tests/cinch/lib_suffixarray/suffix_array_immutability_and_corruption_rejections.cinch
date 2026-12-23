@@ -1,0 +1,192 @@
+-- | Immutability, invalid UTF-8 regex safety, and binary corruption rejection checks.
+import data/suffix-array as suffix-array
+import data/nat as nat
+import data/bool
+import data/bytes
+import data/bytes/word
+import data/int
+import data/list
+import data/machine
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import data/suffix-array (
+  InvalidHeader, Truncated, CorruptIndex, error-message, bytes, find-all-regex, encode, decode)
+import text/regex (parse-regex)
+
+-- | Check equality of two List U64 values.
+eq-u64-list: List U64 -> List U64 -> Bool
+eq-u64-list xs ys = case xs of
+  Nil -> case ys of Nil -> True; Cons _ _ -> False
+  Cons x xrest -> case ys of
+    Nil -> False
+    Cons y yrest -> if eq-u64 x y then eq-u64-list xrest yrest else False
+
+-- | Copy a buffer and mutate one byte at pos to val.
+with-byte: Bytes -> Nat -> InRange 0 255 Nat -> Bytes
+with-byte src pos val =
+  let n = len src in
+  let out = new n in
+  let u1 = copy-range out src 0 0 n in
+  let u2 = (if pos < len out then set out pos val else ()) in
+  out
+
+-- | Copy the first len bytes of src.
+take-bytes: Bytes -> Nat -> Bytes
+take-bytes src count =
+  let n = (if count <= len src then count else len src) in
+  let out = new n in
+  let u = (if n <= len src then copy-range out src 0 0 n else ()) in
+  out
+
+-- | Append one zero byte to src.
+append-zero: Bytes -> Bytes
+append-zero src =
+  let n = len src in
+  let out = new (n + 1) in
+  let u = copy-range out src 0 0 n in
+  out
+
+-- | Write a 32-bit little-endian word into a copy of src at pos.
+with-le32: Bytes -> Nat -> U32 -> Bytes
+with-le32 src pos val =
+  let n = len src in
+  let out = new n in
+  let u1 = copy-range out src 0 0 n in
+  let u2 = (if pos + 4 <= len out then write-le32 out (nat/to-i64 pos) val else ()) in
+  out
+
+-- | Check that decoding fails with SuffixArrayInvalidHeader.
+expect-invalid-header: Bytes -> Bool
+expect-invalid-header b = case decode b of
+  Err InvalidHeader -> True
+  _ -> False
+
+-- | Check that decoding fails with SuffixArrayTruncated.
+expect-truncated: Bytes -> Bool
+expect-truncated b = case decode b of
+  Err Truncated -> True
+  _ -> False
+
+-- | Check that decoding fails with SuffixArrayCorruptIndex.
+expect-corrupt: Bytes -> Bool
+expect-corrupt b = case decode b of
+  Err CorruptIndex -> True
+  _ -> False
+
+-- | Verify mutating caller input or returned snapshot bytes never mutates the index.
+check-immutability: Bool
+check-immutability =
+  let src = to-bytes "banana" in
+  let idx = suffix-array/new src in
+  let u1 = (if 0 < len src then set src 0 120 else ()) in
+  let snap = bytes idx in
+  let u2 = (if 1 < len snap then set snap 1 121 else ()) in
+  bytes idx == to-bytes "banana" &&
+  eq-u64-list (suffix-array/lookup idx (to-bytes "ban") (-1)) [0] &&
+  eq-u64-list (suffix-array/lookup idx (to-bytes "xan") (-1)) []
+
+-- | Verify invalid UTF-8 bytes safely yield Nil for regex search.
+check-invalid-utf8-regex: Bool
+check-invalid-utf8-regex =
+  let idx = suffix-array/new (from-u8s [255, 254, 128, 129]) in
+  case parse-regex "a*" of
+    Err _ -> False
+    Ok re -> case find-all-regex idx re (-1) of
+      Nil -> True
+      Cons _ _ -> False
+
+-- | Build a valid 64-bit-width encoded index for "banana" (n = 6, width = 8).
+encode-wide-banana: Bytes
+encode-wide-banana =
+  let out = new (16 + 6 + 48) in
+  let u0 = (if 16 <= len out then
+    let a = set out 0 67 in
+    let b = set out 1 83 in
+    let c = set out 2 65 in
+    let d = set out 3 49 in
+    let e = set out 4 1 in
+    let f = set out 5 8 in
+    let g = set out 6 0 in
+    let h = set out 7 0 in
+    write-le64 out 8 6
+    else ()) in
+  let raw = to-bytes "banana" in
+  let u1 = (if 22 <= len out && 6 <= len raw then copy-range out raw 16 0 6 else ()) in
+  let u2 = (if 70 <= len out then
+    let a = write-le64 out 22 5 in
+    let b = write-le64 out 30 3 in
+    let c = write-le64 out 38 1 in
+    let d = write-le64 out 46 0 in
+    let e = write-le64 out 54 4 in
+    write-le64 out 62 2
+    else ()) in
+  out
+
+-- | Check that a 64-bit-width encoding of a small corpus decodes cleanly,
+-- and that setting bit 63 in a 64-bit offset is rejected as corrupt.
+check-wide-decode: Bool
+check-wide-decode =
+  let good = encode-wide-banana in
+  let bad = with-byte good 29 128 in
+  let ok-good = (case decode good of
+    Err _ -> False
+    Ok idx ->
+      bytes idx == to-bytes "banana" &&
+      eq-u64-list (suffix-array/lookup idx (to-bytes "an") (-1)) [3, 1]) in
+  ok-good && expect-corrupt bad
+
+-- | Verify error messages are non-empty and distinct.
+check-error-messages: Bool
+check-error-messages =
+  let m1 = error-message InvalidHeader in
+  let m2 = error-message Truncated in
+  let m3 = error-message CorruptIndex in
+  m1 /= "" && m2 /= "" && m3 /= "" && m1 /= m2 && m2 /= m3 && m1 /= m3
+
+-- | Index of first failing check, or 200 if all pass.
+first-fail: List Bool -> Int -> Int
+first-fail xs i = case xs of
+  Nil -> 200
+  Cons b rest -> if b then first-fail rest (i + 1) else i
+
+-- | Run all immutability and corruption checks.
+main: Int
+main =
+  let banana-enc = encode (suffix-array/new (to-bytes "banana")) in
+  let aaaa-enc = encode (suffix-array/new (to-bytes "aaaa")) in
+  -- banana: 16 header + 6 data = offset 22 for sa[0..5] = [5, 3, 1, 0, 4, 2]
+  -- aaaa:   16 header + 4 data = offset 20 for sa[0..3] = [3, 2, 1, 0]
+  let high-bit-len = with-byte banana-enc 15 128 in
+  let width4-too-big = with-byte banana-enc 12 1 in
+  let out-of-range-sa = with-le32 banana-enc 22 99 in
+  let dup-sa = with-le32 banana-enc 22 3 in
+  let swapped-first-sa = with-le32 (with-le32 banana-enc 22 3) 26 5 in
+  let swapped-same-byte-sa = with-le32 (with-le32 banana-enc 26 1) 30 3 in
+  let swapped-aaaa-sa = with-le32 (with-le32 aaaa-enc 24 1) 28 2 in
+  first-fail [
+    check-immutability,
+    check-invalid-utf8-regex,
+    check-wide-decode,
+    check-error-messages,
+    expect-truncated (new 0),
+    expect-truncated (take-bytes banana-enc 15),
+    expect-invalid-header (with-byte banana-enc 0 88),
+    expect-invalid-header (with-byte banana-enc 3 50),
+    expect-invalid-header (with-byte banana-enc 4 2),
+    expect-invalid-header (with-byte banana-enc 5 2),
+    expect-invalid-header (with-byte banana-enc 5 16),
+    expect-invalid-header (with-byte banana-enc 6 1),
+    expect-invalid-header (with-byte banana-enc 7 1),
+    expect-invalid-header high-bit-len,
+    expect-invalid-header width4-too-big,
+    expect-truncated (take-bytes banana-enc 18),
+    expect-truncated (take-bytes banana-enc 45),
+    expect-corrupt (append-zero banana-enc),
+    expect-corrupt out-of-range-sa,
+    expect-corrupt dup-sa,
+    expect-corrupt swapped-first-sa,
+    expect-corrupt swapped-same-byte-sa,
+    expect-corrupt swapped-aaaa-sa
+  ] 0

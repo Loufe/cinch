@@ -1,0 +1,121 @@
+-- | Pure Linux ELF64 executable header & `PT_LOAD` segment builder in
+-- self-hosted Cinch (supports both `EM_X86_64` = 62 and `EM_AARCH64` = 183).
+--
+-- Exact 128-byte header layout matching `tools/cinch-stage4/src/elf_link.rs`:
+--   - Bytes   0..64:  Elf64_Ehdr (`ET_EXEC`, entry = `0x400080`, `e_phoff = 64`, `e_phnum = 1`)
+--   - Bytes  64..120: Elf64_Phdr (`PT_LOAD`, `PF_R | PF_X`, `vaddr = 0x400000`, `align = 0x1000`)
+--   - Bytes 120..128: 8 bytes zero padding (16-byte aligned code entry at offset 128!)
+
+import cinch/soa/index (nat-to-u64-clamped)
+import data/bytes (
+  copy-range, len, new, set-u8, store-le32, store-le64
+)
+import data/machine (
+  bit-or-u64, wrapping-add-u64, wrapping-shl-u64, wrapping-shr-u16, wrapping-u16-to-u8
+)
+
+export elf-em-amd64, elf-em-aarch64, elf-base-vaddr, elf-text-off
+export elf-r-amd64-glob-dat, elf-r-aarch64-glob-dat
+export build-elf64-header, build-elf64-image, build-elf64-rela-glob-dat
+
+elf-em-amd64: U16
+elf-em-amd64 = 62
+
+elf-em-aarch64: U16
+elf-em-aarch64 = 183
+
+elf-base-vaddr: U64
+elf-base-vaddr = 4194304 -- 0x00400000
+
+elf-text-off: U64
+elf-text-off = 128
+
+elf-r-amd64-glob-dat: U64
+elf-r-amd64-glob-dat = 6
+
+elf-r-aarch64-glob-dat: U64
+elf-r-aarch64-glob-dat = 1025
+
+set-u8-safe: Bytes -> Nat -> U8 -> Unit
+set-u8-safe buf off v =
+  if off < len buf then set-u8 buf off v else ()
+
+set-u16-le: Bytes -> Nat -> U16 -> Unit
+set-u16-le buf off v =
+  let
+    _ = set-u8-safe buf off (wrapping-u16-to-u8 v)
+    _ = set-u8-safe buf (off + 1) (wrapping-u16-to-u8 (wrapping-shr-u16 v 8))
+  in ()
+
+set-u32-le: Bytes -> Nat -> U32 -> Unit
+set-u32-le buf off v =
+  if off + 4 <= len buf then store-le32 buf off v else ()
+
+set-u64-le: Bytes -> Nat -> U64 -> Unit
+set-u64-le buf off v =
+  if off + 8 <= len buf then store-le64 buf off v else ()
+
+-- | Build the 128-byte ELF64 header (`Ehdr` + `PT_LOAD Phdr`) for a payload
+-- of `code-len` bytes at file offset 128 (`vaddr = 0x400080`).
+build-elf64-header: U16 -> U64 -> Bytes
+build-elf64-header machine code-len =
+  let
+    buf = new 128
+    total-sz = wrapping-add-u64 elf-text-off code-len
+    entry = wrapping-add-u64 elf-base-vaddr elf-text-off
+    -- e_ident: \x7fELF, ELFCLASS64(2), ELFDATA2LSB(1), EV_CURRENT(1)
+    _ = set-u8-safe buf 0 127
+    _ = set-u8-safe buf 1 69
+    _ = set-u8-safe buf 2 76
+    _ = set-u8-safe buf 3 70
+    _ = set-u8-safe buf 4 2
+    _ = set-u8-safe buf 5 1
+    _ = set-u8-safe buf 6 1
+    -- Elf64_Ehdr fields
+    _ = set-u16-le buf 16 2 -- ET_EXEC
+    _ = set-u16-le buf 18 machine -- EM_X86_64 (62) or EM_AARCH64 (183)
+    _ = set-u32-le buf 20 1 -- EV_CURRENT
+    _ = set-u64-le buf 24 entry -- e_entry = 0x400080
+    _ = set-u64-le buf 32 64 -- e_phoff = 64
+    _ = set-u16-le buf 52 64 -- e_ehsize = 64
+    _ = set-u16-le buf 54 56 -- e_phentsize = 56
+    _ = set-u16-le buf 56 1 -- e_phnum = 1
+    _ = set-u16-le buf 58 64 -- e_shentsize = 64
+    -- Elf64_Phdr at offset 64: PT_LOAD (1), PF_R|PF_X (5)
+    _ = set-u32-le buf 64 1 -- p_type = PT_LOAD
+    _ = set-u32-le buf 68 5 -- p_flags = PF_R | PF_X
+    _ = set-u64-le buf 72 0 -- p_offset = 0
+    _ = set-u64-le buf 80 elf-base-vaddr
+    _ = set-u64-le buf 88 elf-base-vaddr
+    _ = set-u64-le buf 96 total-sz -- p_filesz
+    _ = set-u64-le buf 104 total-sz -- p_memsz
+    _ = set-u64-le buf 112 4096 -- p_align = 0x1000
+  in buf
+
+-- | Concatenate a 128-byte ELF64 header with a raw machine-code payload into
+-- one contiguous kernel-executable Linux ELF64 `Bytes` image.
+build-elf64-image: U16 -> Bytes -> Bytes
+build-elf64-image machine code-bytes =
+  let
+    code-n = len code-bytes
+    hdr = build-elf64-header machine (nat-to-u64-clamped code-n)
+    out = new (128 + code-n)
+    _ = if 128 <= len out && 128 <= len hdr then
+          copy-range out hdr 0 0 128
+        else ()
+    _ = if 128 + code-n <= len out && code-n <= len code-bytes then
+          copy-range out code-bytes 128 0 code-n
+        else ()
+  in out
+
+-- | Encode a 24-byte `Elf64_Rela` entry (`r_offset`, `r_info = (sym << 32) | type`, `r_addend = 0`)
+-- for dynamic `DT_RELA` GOT bindings (`R_X86_64_GLOB_DAT` / `R_AARCH64_GLOB_DAT`).
+build-elf64-rela-glob-dat: U64 -> U64 -> U64 -> Bytes
+build-elf64-rela-glob-dat got-vaddr sym-idx reloc-type =
+  let
+    buf = new 24
+    r-info = bit-or-u64 (wrapping-shl-u64 sym-idx 32) reloc-type
+    _ = set-u64-le buf 0 got-vaddr
+    _ = set-u64-le buf 8 r-info
+    _ = set-u64-le buf 16 0
+  in buf

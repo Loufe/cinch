@@ -1,0 +1,140 @@
+-- | On-demand polymorphic instantiation from `.cpk` `native_module` bodies.
+--
+-- When lowering against a prebuilt library/package `RuntimeObject`, a consumer
+-- may instantiate an imported polymorphic function (`sconcat`, `foldr`, etc.) or
+-- polymorphic dictionary factory (`Eq_List`, `Show_Option`, etc.) at a
+-- representation class vector `{O, R, T}` that the prebuilt `.o` did not
+-- pre-emit.
+--
+-- Rather than failing with an absent-variant error or requiring exhaustive
+-- `3^k` root whitelists in packages, this pass extracts the absent `i.*`
+-- symbols from the lowering diagnostics, attaches `#native-proof-roots` to the
+-- parsed `Program`, re-runs incremental `source-complete-native` checking over
+-- the loaded `.cpk` `native_module` tables, and retries lowering so the needed
+-- specializations are emitted as `internal` workers local to the consumer's `.o`
+-- while leaving the module's exported `.cpk` interface contract untouched.
+
+import cinch/ast (DSource, Decl, Module, Program, decl-spine, module-decls)
+import cinch/document (JArr, JArrEnd, JObj, JObjEnd, JStr, Json)
+import cinch/report (Diagnostic)
+import cinch/soa/index (nat-to-u64-clamped)
+import data/bool
+import data/list (all, any, elem, foldr)
+import data/list as list
+import data/option (None, Option, Some)
+import data/string (length)
+import text/lex/token (Span)
+import text/scan (string-drop, string-index-of, string-starts-with, string-take)
+
+export extract-absent-variant-symbols, merge-instantiation-roots, attach-instantiation-roots
+export emit-with-on-demand-instantiation, library-roots-requested, attach-specialization-roots
+
+absent-external-prefix: String
+absent-external-prefix = "checked external variant is absent from the runtime object: "
+
+absent-factory-prefix: String
+absent-factory-prefix = "checked factory variant is absent from the runtime object: "
+
+absent-method-prefix: String
+absent-method-prefix = "method representation has no planned declaring-class slot: "
+
+-- | Whether every refusal asks the library object for a variant, factory
+-- or method slot it does not carry. Such a module is otherwise complete:
+-- adding the requested roots to the library is all it needs, so a build
+-- can publish its interfaces and keep compiling the modules after it,
+-- gathering every module's requests before the library is rebuilt once.
+library-roots-requested: list/List Diagnostic -> Bool
+library-roots-requested errors = case errors of
+  [] -> False
+  other -> all (\d -> any (\prefix -> string-starts-with prefix (d: Diagnostic).message) [absent-external-prefix, absent-factory-prefix, absent-method-prefix]) errors
+
+-- | Parse the interface symbol `i.<mod>.<name>` from an absent-variant diagnostic.
+parse-absent-symbol: String -> Option String
+parse-absent-symbol msg =
+  let rest-opt =
+        if string-starts-with absent-external-prefix msg then
+          Some (string-drop (nat-to-u64-clamped (length absent-external-prefix)) msg)
+        else if string-starts-with absent-factory-prefix msg then
+          Some (string-drop (nat-to-u64-clamped (length absent-factory-prefix)) msg)
+        else None
+  in case rest-opt of
+    None -> None
+    Some rest ->
+      let sym = case string-index-of " [" rest of
+            Some idx -> string-take idx rest
+            None -> rest
+      in if string-starts-with "i." sym then Some sym else None
+
+add-unique-sym: String -> list/List String -> list/List String
+add-unique-sym s acc = if elem s acc then acc else s : acc
+
+-- | Collect every unique absent external/factory `i.*` symbol named in diagnostics.
+extract-absent-variant-symbols: list/List Diagnostic -> list/List String
+extract-absent-variant-symbols =
+  foldr (\d acc -> case parse-absent-symbol (d: Diagnostic).message of
+    Some sym -> add-unique-sym sym acc
+    None -> acc) []
+
+-- | Merge newly discovered absent symbols into the accumulated demand set.
+-- Returns `(merged, added-any)`.
+merge-instantiation-roots: list/List String -> list/List String -> (list/List String, Bool)
+merge-instantiation-roots existing incoming =
+  foldr (\sym (acc, changed) ->
+    if elem sym acc then (acc, changed)
+    else (sym : acc, True)) (existing, False) incoming
+
+-- | Attach `#native-proof-roots` to the first module of `prog` so incremental
+-- `source-complete-native` materializes only the demanded external symbols.
+attach-instantiation-roots: list/List String -> Program -> Program
+attach-instantiation-roots syms prog = attach-roots "symbols" syms prog
+
+-- Specialization needs the imported headers replaced before checking
+-- the caller. Missing ABI variants still use the late instantiation path.
+attach-specialization-roots: list/List String -> Program -> Program
+attach-specialization-roots syms prog = attach-roots "specialize" syms prog
+attach-roots: String -> list/List String -> Program -> Program
+attach-roots key syms prog = case prog of
+  Program pspan mods -> case mods of
+    [] -> prog
+    m : rest ->
+      let
+        sp = Span 0 0 1 1
+        marker = DSource sp "#native-proof-roots" (JObj key (foldr (\s acc -> JArr (JStr s) acc) JArrEnd syms) JObjEnd)
+        ds = module-decls m
+        m1 = Module m.span m.name (decl-spine m.span (marker : ds))
+      in Program pspan (m1 : rest)
+
+-- | Bounded on-demand instantiation retry loop (generic over `CheckedProgram`
+-- and emit result `a`). Zero overhead on the happy path: runs `emit` once and
+-- returns immediately unless an absent external/factory variant diagnostic fires.
+#[decreases(fuel)]
+emit-instantiation-loop: forall c a.
+  Nat ->
+  Program ->
+  list/List String ->
+  (Program -> Result String c) ->
+  (c -> Result (list/List Diagnostic) a) ->
+  c ->
+  Result (list/List Diagnostic) a
+emit-instantiation-loop fuel base-prog demanded recheck emit checked =
+  case emit checked of
+    Ok out -> Ok out
+    Err errors ->
+      if fuel == 0 then Err errors
+      else
+        let missing = extract-absent-variant-symbols errors
+        in case merge-instantiation-roots demanded missing of
+          (_, False) -> Err errors
+          (next-demanded, True) ->
+            case recheck (attach-instantiation-roots next-demanded base-prog) of
+              Err _ -> Err errors
+              Ok checked1 -> emit-instantiation-loop (fuel - 1) base-prog next-demanded recheck emit checked1
+
+emit-with-on-demand-instantiation: forall c a.
+  Program ->
+  (Program -> Result String c) ->
+  (c -> Result (list/List Diagnostic) a) ->
+  c ->
+  Result (list/List Diagnostic) a
+emit-with-on-demand-instantiation base-prog recheck emit checked =
+  emit-instantiation-loop 4 base-prog [] recheck emit checked

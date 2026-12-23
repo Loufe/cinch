@@ -25,7 +25,7 @@ Cinch already supports runtime negative tests via `#[should_fail]` and `#[should
 
 ```cinch
 #[compile_fail(proof, "disproved")]
-proof stale-epoch-allowed :: (p :: U8) -> Eq (kernel-ok (txn-kernel-step p 1 0 txn-evt-commit)) 1
+proof stale-epoch-allowed :: (p :: U8) -> Eq (kernel/ok (kernel/txn-step p 1 0 txn-evt-commit)) 1
 proof stale-epoch-allowed p = by bv_decide
 
 #[compile_fail(refinement)]
@@ -128,7 +128,7 @@ module Algebra.Mutators where
   export swap-unless-proved
 
   #[mutator]
-  swap-unless-proved :: MutateCtx -> CoreExpr -> List Mutant
+  swap-unless-proved :: mutate/Ctx -> CoreExpr -> List Mutant
   swap-unless-proved ctx expression = case expression of
     CCall ty fn [a, b] ->
       if ctx-has-law ctx Laws.commutative-law expression then []
@@ -162,7 +162,7 @@ The operand must be closed, and the intrinsic must be directly applied.
 Non-closed operands and unsupported runtime-dependent reflection are explicit
 errors; quoting does not capture plugin-local runtime values.
 
-`mutate-values decode encode` bridges a domain's existing `MutateValue a`
+`mutate/values decode encode` bridges a domain's existing `MutateValue a`
 instance to a plugin. `decode :: CoreExpr -> Option a` recognizes that domain's
 checked expressions; `encode :: a -> CoreExpr` constructs checked candidates.
 For a finite enumeration, the encoder can return `core-value Red` or
@@ -177,7 +177,7 @@ The default selector resolves the ordinary exported `default-mutators` native
 Cinch function. It composes operand swapping, reassociation, repeated
 application, type-compatible comparison alternatives, and Boolean branch
 mutations. Explicit plugins use the same evaluator and checked candidate path.
-`MutateCtx` supplies resolved comparison alternatives rather than asking plugins
+`mutate/Ctx` supplies resolved comparison alternatives rather than asking plugins
 to guess primitive names or manufacture string-based references.
 
 Algebraic references are ordinary `LawId` values: `commutative-law`,

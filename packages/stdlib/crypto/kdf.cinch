@@ -1,0 +1,142 @@
+import algebra/bits
+import data/bytes hiding (set)
+import data/bytes as bytes
+import data/bytes/build (concat)
+-- | HKDF (RFC 5869) and PBKDF2 (RFC 8018) over a fixed-width keyed PRF.
+-- The supplied default is HMAC-SHA-256. Passwords, keys, salt and info are
+-- arbitrary bytes. Intermediate and returned buffers use ordinary Bytes storage.
+import data/bytes/build as build
+import data/machine
+import data/nat
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import text/digest (hmac-sha256)
+
+export Prf, prf, hmac-sha256
+export Error, InvalidLength, InvalidIterations, ShortKey, DigestSize
+export hkdf-extract, hkdf-expand, hkdf-key, pbkdf2-key
+
+-- | A deterministic keyed function with a nonzero, fixed output width.
+data Prf
+  | Prf: Nat -> (Bytes -> Bytes -> Bytes) -> Prf
+
+-- | The callback takes key then message and must return a fresh digest while
+-- preserving its inputs. A zero output width is rejected at construction.
+prf: Nat -> (Bytes -> Bytes -> Bytes) -> Option Prf
+prf width mac = if width == 0 then None else Some (Prf width mac)
+
+-- | RFC 2104 HMAC with SHA-256.
+hmac-sha256: Prf
+hmac-sha256 = Prf 32 digest/hmac-sha256
+
+-- | Parameter and callback failures. No partially derived key is returned.
+data Error
+  | InvalidLength: Nat -> Error
+  | InvalidIterations: Error
+  | ShortKey: Nat -> Nat -> Error
+  | DigestSize: Nat -> Nat -> Error
+
+-- | Check every callback output before reading, copying or mixing its bytes.
+apply-prf: Prf -> Bytes -> Bytes -> Result Error Bytes
+apply-prf prf key message = case prf of
+  Prf width mac ->
+    let digest = mac key message in
+    if len digest == width then Ok digest else Err (DigestSize width (len digest))
+
+-- | Extract a pseudorandom key from secret input material. An empty salt
+-- selects the RFC default of one digest-width block of zero bytes.
+hkdf-extract: Prf -> Bytes -> Bytes -> Result Error Bytes
+hkdf-extract prf secret salt = case prf of
+  Prf width mac ->
+    apply-prf prf (if len salt == 0 then new width else salt) secret
+
+-- | Expand an extracted key using arbitrary context bytes. Output is limited
+-- to 255 digest blocks; a zero-byte request returns a fresh empty buffer.
+hkdf-expand: Prf -> Bytes -> Bytes -> Nat -> Result Error Bytes
+hkdf-expand prf key info size = case prf of
+  Prf width mac ->
+    if size > 255 * width then Err (InvalidLength size)
+    else if len key < width then Err (ShortKey width (len key))
+    else expand-from prf key info (new size) 0 1 (new 0)
+
+#[diverges]
+expand-from: (seq: ResultSequencing Error) => Prf -> Bytes -> Bytes -> Bytes -> Nat -> Nat -> Bytes -> Result Error Bytes
+expand-from prf key info out at block previous =
+  if at < len out then do
+    let counter = from-u8s [octet block]
+    digest <- apply-prf prf key (concat [previous, info, counter])
+    let next = copy-block out at digest
+    expand-from prf key info out next (block + 1) digest
+  else Ok out
+
+-- | Extract then expand. Reject excessive output before invoking the PRF.
+hkdf-key: Prf -> Bytes -> Bytes -> Bytes -> Nat -> Result Error Bytes
+hkdf-key prf secret salt info size = hkdf-key-go prf secret salt info size
+
+-- | Sequenced implementation of hkdf-key.
+hkdf-key-go: (seq: ResultSequencing Error) => Prf -> Bytes -> Bytes -> Bytes -> Nat -> Result Error Bytes
+hkdf-key-go prf secret salt info size = case prf of
+  Prf width mac ->
+    if size > 255 * width then Err (InvalidLength size)
+    else do
+      key <- hkdf-extract prf secret salt
+      hkdf-expand prf key info size
+
+-- | Derive a positive-length key with at least one iteration. At most
+-- 2^32-1 digest blocks can be numbered by PBKDF2's big-endian counter.
+pbkdf2-key: Prf -> Bytes -> Bytes -> Nat -> Nat -> Result Error Bytes
+pbkdf2-key prf password salt iterations size = case prf of
+  Prf width mac ->
+    if iterations == 0 then Err InvalidIterations
+    else if size == 0 || size > 4294967295 * width then Err (InvalidLength size)
+    else derive-from prf password salt iterations (new size) 0 1
+
+#[diverges]
+derive-from: (seq: ResultSequencing Error) => Prf -> Bytes -> Bytes -> Nat -> Bytes -> Nat -> Nat -> Result Error Bytes
+derive-from prf password salt iterations out at block =
+  if at < len out then do
+    first <- apply-prf prf password (concat [salt, block-number block])
+    digest <- iterate-block prf password iterations 1 first (build/clone first)
+    let next = copy-block out at digest
+    derive-from prf password salt iterations out next (block + 1)
+  else Ok out
+
+-- | Keep U(previous) separate from the running XOR of all iteration results.
+iterate-block: (seq: ResultSequencing Error) => Prf -> Bytes -> Nat -> Nat -> Bytes -> Bytes -> Result Error Bytes
+iterate-block prf password iterations done previous total =
+  if done < iterations then do
+    digest <- apply-prf prf password previous
+    let _ = mix total digest 0
+    iterate-block prf password iterations (done + 1) digest total
+  else Ok total
+
+mix: Bytes -> Bytes -> Nat -> Unit
+mix total digest at =
+  if at < len total && at < len digest then do
+    let
+      a = wrapping-i64-to-u8 (to-i64 (get total at))
+      b = wrapping-i64-to-u8 (to-i64 (get digest at))
+    bytes/set total at (u8-to-nat (a ^ b))
+    mix total digest (at + 1)
+  else ()
+
+-- | Encode the positive block index in network byte order.
+block-number: Nat -> Bytes
+block-number n = from-u8s [octet (div n 16777216), octet (div n 65536), octet (div n 256), octet n]
+
+octet: Nat -> U8
+octet value = wrapping-i64-to-u8 (to-i64 (rem value 256))
+
+-- | Copy only the prefix needed for the final block and return the next output offset.
+copy-block: Bytes -> Nat -> Bytes -> Nat
+copy-block out at digest =
+  if at < len out then
+    let remaining = len out - at in
+    if remaining <= len digest then do
+      copy-range out digest at 0 remaining
+      len out
+    else do
+      let n = len digest
+      copy-range out digest at 0 n
+      at + n
+  else at

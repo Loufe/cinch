@@ -1,0 +1,475 @@
+
+import net/tls/fast as fast
+import net/http/v2/conn as conn
+import crypto/tls as tls
+import net/http/client as client
+import data/mutable/var as var
+import data/bytes as bytes
+import data/string as string
+import crypto/tls (
+  load-x509-key-pair, config-with-roots, config-with-certificate, config-with-alpn, config-with-now)
+import crypto/x509 (cert-pool-new, cert-pool-append-pem)
+import data/bool
+import data/bytes hiding (len)
+import data/list
+import data/machine
+import data/mutable/var (Var, read, write)
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import engine/reactor/darwin (
+  ipv4-loopback, tcp-listen-reuseport, tcp-accept-nonblock, close-fd, recv-dma, send-dma)
+import engine/types
+import net/http/client (
+  proto-h2, tls-stats, TlsConn, tls-alpn-proto, tls-alpn-name, tls-connect-coop, tls-close,
+  tls-wrap-h2, h2-poll-tls, fetch-url-coop, config-with-ssrf, config-with-alpn-h2, stats, H2Conn,
+  h2-destroy, h2-send-request, h2-stream-result)
+import net/http/client/policy
+import net/http/hpack/codec (header-read-at)
+import net/http/types (method-code-get, hdr-path)
+import net/http/v2/conn (
+  role-server, feed-need-more, feed-headers-ready, feed-goaway, feed-error, decoded-hdrs-addr,
+  decoded-text-addr, decoded-hdr-count, write-initial-settings, feed, send-response)
+import net/tls/fast (
+  record-ok, fast-conn-destroy, fast-conn-is-valid, fast-conn-seal-in-place, fast-conn-open-in-place,
+  Handshake, fast-server-new, fast-server-feed, fast-server-handshake-complete, fast-server-handoff)
+import prim/atomic
+
+foreign import ccall "usleep" c-usleep: U32 -> [IO] I32
+
+-- TLS 1.3 + ALPN h2 + Net.Http.V2.Conn server connection state
+data TlsH2SrvConn
+  | H2SrvIdle: TlsH2SrvConn
+  | H2SrvHs: Fd -> Handshake -> TlsH2SrvConn
+  | H2SrvEst: Fd -> fast/Conn -> conn/Conn -> U32 -> U32 -> TlsH2SrvConn
+
+make-entropy: U8 -> Bytes
+make-entropy seed =
+  let b = new 64 in
+  let _ = fill-ent b 0 64 seed in
+  b
+
+fill-ent: Bytes -> Nat -> Nat -> U8 -> Unit
+fill-ent b i n seed =
+  if i >= n then ()
+  else if i < bytes/len b then
+    let _ = set-u8 b i (wrapping-add-u8 (wrapping-i64-to-u8 (to-i64 i)) seed) in
+    fill-ent b (i + 1) n seed
+  else ()
+
+copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
+copy-bytes-to-dma src i dst n =
+  if i >= n then ()
+  else if i < bytes/len src then do
+    _ <- raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 src i)
+    copy-bytes-to-dma src (i + 1) dst n
+  else ()
+
+copy-str-to-dma: String -> I64 -> [MVar] U32
+copy-str-to-dma s dst = do
+  let b = to-bytes s
+  let n = bytes/len b
+  _ <- copy-bytes-to-dma b 0 dst n
+  wrapping-i64-to-u32 (len-i64 b)
+
+dma-to-bytes: I64 -> U32 -> [MVar] Bytes
+dma-to-bytes src len = do
+  let n = u32-to-nat len
+  let b = new n
+  _ <- copy-dma-loop src b 0 n
+  b
+
+copy-dma-loop: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
+copy-dma-loop src dst i n =
+  if i >= n then ()
+  else if i < bytes/len dst then do
+    v <- raw-load-u8 (wrapping-add-i64 src (to-i64 i))
+    let _ = set-u8 dst i v
+    copy-dma-loop src dst (i + 1) n
+  else ()
+
+copy-dma-raw: I64 -> I64 -> U32 -> [MVar] Unit
+copy-dma-raw dst src n =
+  if eq-u32 n 0 then ()
+  else do
+    v <- raw-load-u8 src
+    _ <- raw-store-u8 dst v
+    copy-dma-raw (wrapping-add-i64 dst 1) (wrapping-add-i64 src 1) (wrapping-sub-u32 n 1)
+
+shift-left: I64 -> U32 -> U32 -> U32 -> [MVar] Unit
+shift-left buf i skip rem =
+  if ge-u32 i rem then ()
+  else do
+    v <- raw-load-u8 (wrapping-add-i64 buf (u32-to-i64 (wrapping-add-u32 skip i)))
+    _ <- raw-store-u8 (wrapping-add-i64 buf (u32-to-i64 i)) v
+    shift-left buf (wrapping-add-u32 i 1) skip rem
+
+send-all-nb: Fd -> I64 -> U32 -> U32 -> [IO, MVar] Unit
+send-all-nb fd addr off len =
+  if ge-u32 off len then ()
+  else do
+    nw <- send-dma fd (wrapping-add-i64 addr (u32-to-i64 off)) (wrapping-sub-u32 len off)
+    if gt-i32 nw 0 then send-all-nb fd addr (wrapping-add-u32 off (wrapping-i32-to-u32 nw)) len
+      else ()
+
+seal-and-send-h2: Fd -> fast/Conn -> I64 -> I64 -> U32 -> [IO, MVar] Unit
+seal-and-send-h2 fd fast tx-wire h2-tx h2-len =
+  if eq-u32 h2-len 0 then ()
+  else do
+    let take = if lt-u32 h2-len 16384 then h2-len else 16384
+    _ <- copy-dma-raw (wrapping-add-i64 tx-wire 5) h2-tx take
+    wlen <- fast-conn-seal-in-place fast tx-wire take 23
+    _ <- if gt-u32 wlen 0 then send-all-nb fd tx-wire 0 wlen else ()
+    if gt-u32 h2-len take then
+      seal-and-send-h2 fd fast tx-wire (wrapping-add-i64 h2-tx (u32-to-i64 take)) (wrapping-sub-u32 h2-len take)
+      else ()
+
+data SrvDecRes = {
+  sdr-wlen: U32,
+  sdr-plen: U32,
+  sdr-closed: Bool,
+  sdr-pad: U32,
+
+}
+data H2FeedRes = {
+  hfr-off: U32,
+  hfr-tx: U32,
+  hfr-p1: U32,
+  hfr-p2: U32,
+
+}
+srv-decrypt-loop: fast/Conn -> I64 -> I64 -> U32 -> U32 -> [MVar] SrvDecRes
+srv-decrypt-loop fast rx-wire rx-plain wlen plen =
+  if lt-u32 wlen 5 then SrvDecRes wlen plen False 0
+  else do
+    b3 <- raw-load-u8 (wrapping-add-i64 rx-wire 3)
+    b4 <- raw-load-u8 (wrapping-add-i64 rx-wire 4)
+    let rlen = bit-or-u32 (wrapping-shl-u32 (u8-to-u32 b3) 8) (u8-to-u32 b4)
+    let tot = wrapping-add-u32 rlen 5
+    case lt-u32 wlen tot of
+      True -> SrvDecRes wlen plen False 0
+      False -> do
+        rec <- fast-conn-open-in-place fast rx-wire tot
+        let rem = wrapping-sub-u32 wlen tot
+        if not (record-ok rec) then SrvDecRes 0 plen True 0
+          else if eq-u8 rec.inner-type 21 then SrvDecRes 0 plen True 0
+          else do
+            let pay-len = if eq-u8 rec.inner-type 23 then rec.payload-len else 0
+            _ <- copy-dma-raw (wrapping-add-i64 rx-plain (u32-to-i64 plen)) rec.addr pay-len
+            _ <- if gt-u32 rem 0 then shift-left rx-wire 0 tot rem else ()
+            srv-decrypt-loop fast rx-wire rx-plain rem (wrapping-add-u32 plen pay-len)
+
+-- Find `:path` header value in decoded H2 request headers and return its 2nd byte (e.g. 'a','b','c','h').
+find-path-tag: I64 -> I64 -> U32 -> U32 -> [MVar] U8
+find-path-tag hdrs-addr text-addr i cnt =
+  if ge-u32 i cnt then 0
+  else do
+    h <- header-read-at hdrs-addr i
+    if eq-u8 h.known hdr-path && ge-u32 h.val-len 2 then
+      raw-load-u8 (wrapping-add-i64 text-addr (u32-to-i64 (wrapping-add-u32 h.val-off 1)))
+      else find-path-tag hdrs-addr text-addr (wrapping-add-u32 i 1) cnt
+
+-- Feed all received decrypted H2 bytes into server `H2Conn`, emitting responses into `h2-tx`.
+h2-srv-feed-loop: conn/Conn -> I64 -> U32 -> U32 -> I64 -> U32 -> I64 -> [MVar] H2FeedRes
+h2-srv-feed-loop h2 rx-plain rx-off rx-len h2-tx tx-pos body-tmp =
+  if ge-u32 rx-off rx-len then H2FeedRes rx-off tx-pos 0 0
+  else do
+    fr <- feed h2 rx-plain rx-off rx-len h2-tx tx-pos 20480
+    if eq-u32 fr.fr-status feed-need-more then H2FeedRes rx-off fr.fr-tx-pos 0 0
+      else if eq-u32 fr.fr-status feed-error || eq-u32 fr.fr-status feed-goaway then H2FeedRes rx-len fr.fr-tx-pos 0 0
+      else do
+        let next-off = wrapping-add-u32 rx-off fr.fr-consumed
+        tx-after <- (
+          case eq-u32 fr.fr-status feed-headers-ready of
+            True -> do
+              cnt <- decoded-hdr-count h2
+              tag <- find-path-tag (decoded-hdrs-addr h2) (decoded-text-addr h2) 0 cnt
+              let body-s = (
+                if eq-u8 tag 97 then "stream-alpha"
+                else if eq-u8 tag 98 then "stream-beta"
+                else if eq-u8 tag 103 then "stream-gamma"
+                else "h2-over-tls-fast")
+              blen <- copy-str-to-dma body-s body-tmp
+              wr <- send-response h2 fr.fr-stream-id 200 body-tmp blen h2-tx fr.fr-tx-pos 20480
+              wr.tx-pos
+            False -> fr.fr-tx-pos)
+        if eq-u32 fr.fr-consumed 0 then H2FeedRes next-off tx-after 0 0
+          else h2-srv-feed-loop h2 rx-plain next-off rx-len h2-tx tx-after body-tmp
+
+-- `buf` layout (98304B):
+--   +0..+20479     : rx-wire (20480B)
+--   +20480..+40959 : rx-plain (20480B)
+--   +40960..+61439 : tx-wire (20480B)
+--   +61440..+81919 : h2-tx (20480B)
+--   +81920..+82431 : body-tmp (512B)
+h2-srv-tick: forall r. Fd -> tls/Config -> I64 -> Var r TlsH2SrvConn -> Var r U32 -> [IO, Mut r, MVar] Unit
+h2-srv-tick lfd srv-cfg buf v-conn v-acc = do
+  let rx-wire = buf
+  let rx-plain = wrapping-add-i64 buf 20480
+  let tx-wire = wrapping-add-i64 buf 40960
+  let h2-tx = wrapping-add-i64 buf 61440
+  let body-tmp = wrapping-add-i64 buf 81920
+  st <- read v-conn
+  case st of
+    H2SrvIdle -> do
+      acc-res <- tcp-accept-nonblock lfd
+      case acc-res of
+        Err _ -> ()
+        Ok cfd -> do
+          prev-acc <- read v-acc
+          let nacc = wrapping-add-u32 prev-acc 1
+          _ <- write v-acc nacc
+          case fast-server-new srv-cfg (make-entropy (wrapping-add-u8 88 (wrapping-u32-to-u8 nacc))) of
+            Err _ -> do
+              _ <- close-fd cfd
+              ()
+            Ok hs ->
+              write v-conn (H2SrvHs cfd hs)
+    H2SrvHs cfd hs -> do
+      nr <- recv-dma cfd rx-wire 16384
+      case gt-i32 nr 0 of
+        True -> do
+          chunk <- dma-to-bytes rx-wire (wrapping-i32-to-u32 nr)
+          case fast-server-feed hs chunk of
+            Err _ -> do
+              _ <- close-fd cfd
+              write v-conn H2SrvIdle
+            Ok (hs2, wire-out, app-out, _) -> do
+              let wlen = wrapping-i64-to-u32 (len-i64 wire-out)
+              _ <- if gt-u32 wlen 0 then send-all-nb cfd (bytes-data wire-out) 0 wlen else ()
+              let _kw = bytes/len wire-out
+              case fast-server-handshake-complete hs2 of
+                True -> do
+                  fast <- fast-server-handoff hs2
+                  h2 <- conn/new role-server 32
+                  case fast-conn-is-valid fast && conn/valid h2 of
+                    True -> do
+                      wr0 <- write-initial-settings h2 h2-tx 0 20480
+                      _ <- seal-and-send-h2 cfd fast tx-wire h2-tx wr0
+                      let alen = wrapping-i64-to-u32 (len-i64 app-out)
+                      _ <- if gt-u32 alen 0 then copy-bytes-to-dma app-out 0 rx-plain (u32-to-nat alen) else ()
+                      write v-conn (H2SrvEst cfd fast h2 0 alen)
+                    False -> do
+                      _ <- if conn/valid h2 then conn/destroy h2 else ()
+                      _ <- (case fast-conn-is-valid fast of
+                        True -> do
+                          _ <- fast-conn-destroy fast
+                          ()
+                        False -> ())
+                      _ <- close-fd cfd
+                      write v-conn H2SrvIdle
+                False ->
+                  write v-conn (H2SrvHs cfd hs2)
+        False ->
+          if eq-i32 nr 0 then do
+            _ <- close-fd cfd
+            write v-conn H2SrvIdle
+          else ()
+    H2SrvEst cfd fast h2 wlen0 plen0 -> do
+      nr <- recv-dma cfd (wrapping-add-i64 rx-wire (u32-to-i64 wlen0)) (saturating-sub-u32 20480 wlen0)
+      case eq-i32 nr 0 of
+        True -> do
+          _ <- conn/destroy h2
+          _ <- fast-conn-destroy fast
+          _ <- close-fd cfd
+          write v-conn H2SrvIdle
+        False -> do
+          let wlen1 = if gt-i32 nr 0 then wrapping-add-u32 wlen0 (wrapping-i32-to-u32 nr) else wlen0
+          dres <- srv-decrypt-loop fast rx-wire rx-plain wlen1 plen0
+          let wlen2 = dres.sdr-wlen
+          let plen2 = dres.sdr-plen
+          case dres.sdr-closed of
+            True -> do
+              _ <- conn/destroy h2
+              _ <- fast-conn-destroy fast
+              _ <- close-fd cfd
+              write v-conn H2SrvIdle
+            False ->
+              case gt-u32 plen2 0 of
+                True -> do
+                  fres <- h2-srv-feed-loop h2 rx-plain 0 plen2 h2-tx 0 body-tmp
+                  let consumed = fres.hfr-off
+                  let tx-len = fres.hfr-tx
+                  _ <- if gt-u32 tx-len 0 then seal-and-send-h2 cfd fast tx-wire h2-tx tx-len else ()
+                  let rem = saturating-sub-u32 plen2 consumed
+                  _ <- if gt-u32 consumed 0 && gt-u32 rem 0 then shift-left rx-plain 0 consumed rem else ()
+                  write v-conn (H2SrvEst cfd fast h2 wlen2 rem)
+                False ->
+                  write v-conn (H2SrvEst cfd fast h2 wlen2 plen2)
+
+cleanup-h2-srv: forall r. Var r TlsH2SrvConn -> [IO, Mut r, MVar] Unit
+cleanup-h2-srv v = do
+  st <- read v
+  case st of
+    H2SrvIdle -> ()
+    H2SrvHs fd _ -> do
+      _ <- close-fd fd
+      write v H2SrvIdle
+    H2SrvEst fd fast h2 _ _ -> do
+      _ <- conn/destroy h2
+      _ <- fast-conn-destroy fast
+      _ <- close-fd fd
+      write v H2SrvIdle
+
+bytes-to-str: Bytes -> String
+bytes-to-str b = case from-bytes b of Some s -> s; None -> ""
+
+str-eq: String -> String -> Bool
+str-eq a b = eq-i64 (string/compare a b) 0
+
+dma-eq-str: I64 -> U32 -> String -> [MVar] Bool
+dma-eq-str addr len s = do
+  b <- dma-to-bytes addr len
+  str-eq (bytes-to-str b) s
+
+run-auto-h2-loop: forall r. client/Client -> tls/Config -> String -> ( [IO, Mut r, MVar] Unit) -> U32 -> U32
+  -> [IO r, IO, Mut r, MVar] Bool
+run-auto-h2-loop hc cli-tls url tick i n =
+  if ge-u32 i n then True
+  else do
+    res <- fetch-url-coop hc (Some cli-tls) "GET" url Nil None tick True
+    case res of
+      Err _ -> False
+      Ok resp -> do
+        let expect-reused = gt-u32 i 0
+        if ne-u16 resp.cresp-status 200 then False
+          else if resp.cresp-reused-conn /= expect-reused then False
+          else if not (str-eq (bytes-to-str resp.cresp-body) "h2-over-tls-fast") then False
+          else run-auto-h2-loop hc cli-tls url tick (wrapping-add-u32 i 1) n
+
+pump-mux-four: forall r.
+     client/Client -> H2Conn -> TlsConn
+  -> ( [IO, Mut r, MVar] Unit) -> U32
+  -> [IO, Mut r, MVar] I32
+pump-mux-four hc h2c ctls tick tries = do
+  _ <- tick ()
+  done <- h2-poll-tls hc h2c ctls
+  if ge-i32 done 4 || eq-u32 tries 0 then done
+    else do
+      _ <- c-usleep 300
+      pump-mux-four hc h2c ctls tick (wrapping-sub-u32 tries 1)
+
+run-test: forall r. [IO r, IO, Mut r, MVar] Int
+run-test = do
+  let root-pem = to-bytes __ED_ROOT__
+  let chain-pem = to-bytes __ED_CHAIN__
+  let key-pem = to-bytes __ED_KEY__
+  case cert-pool-append-pem cert-pool-new root-pem of
+    (roots, _) -> case load-x509-key-pair chain-pem key-pem of
+      Err _ -> 10
+      Ok cert -> do
+        let srv-cfg = config-with-alpn ["h2", "http/1.1"] (config-with-certificate cert tls/config-default)
+        let cli-tls = config-with-now __VALID_NOW__ (config-with-roots roots tls/config-default)
+        l1 <- tcp-listen-reuseport 0 16
+        case l1 of
+          Err _ -> 11
+          Ok (lfd1, port1) -> do
+            l2 <- tcp-listen-reuseport 0 16
+            case l2 of
+              Err _ -> do
+                _ <- close-fd lfd1
+                12
+              Ok (lfd2, port2) -> do
+                let ccfg = config-with-alpn-h2 True
+                             (config-with-ssrf (ssrf-policy-allow-loopback ())
+                               (client/config-default ()))
+                hc-res <- client/new ccfg
+                case hc-res of
+                  Err _ -> do
+                    _ <- close-fd lfd1
+                    _ <- close-fd lfd2
+                    13
+                  Ok hc -> do
+                    sbuf1 <- engine-dma-alloc 98304 4096
+                    sbuf2 <- engine-dma-alloc 98304 4096
+                    v-c1 <- var/new H2SrvIdle
+                    v-a1 <- var/new (0: U32)
+                    v-c2 <- var/new H2SrvIdle
+                    v-a2 <- var/new (0: U32)
+                    let tick1 = (\_ -> h2-srv-tick lfd1 srv-cfg (wrapping-u64-to-i64 sbuf1) v-c1 v-a1)
+                    let tick2 = (\_ -> h2-srv-tick lfd2 srv-cfg (wrapping-u64-to-i64 sbuf2) v-c2 v-a2)
+
+                    -- Part A: Automatic ALPN `h2` upgrade + pooled reuse via `http-client-fetch-url-coop`
+                    let url1 = string/concat "https://127.0.0.1:" (string/concat (from-u64 (u16-to-u64 port1)) "/h2-auto")
+                    ok-auto <- run-auto-h2-loop hc cli-tls url1 tick1 0 4
+                    tst1 <- tls-stats hc
+                    cst1 <- stats hc
+
+                    -- Part B: Explicit 4-stream concurrent HTTP/2 multiplexing over ONE TLS 1.3 Net.Tls.Fast channel
+                    ok-mux <- (do
+                      conn-res <- tls-connect-coop hc (Some cli-tls) ipv4-loopback port2 "127.0.0.1" tick2 True
+                      case conn-res of
+                        Err _ -> False
+                        Ok ctls -> do
+                          alpn-name <- tls-alpn-name ctls
+                          let alpn-ok = eq-u8 (tls-alpn-proto ctls) proto-h2
+                                          && str-eq alpn-name "h2"
+                          wrap-res <- tls-wrap-h2 hc ctls
+                          case wrap-res of
+                            Err _ -> do
+                              _ <- tls-close ctls
+                              False
+                            Ok h2c -> do
+                              tmp <- engine-dma-alloc 4096 4096
+                              let tb = wrapping-u64-to-i64 tmp
+                              sch-len <- copy-str-to-dma "https" tb
+                              let auth-b = wrapping-add-i64 tb 64
+                              auth-len <- copy-str-to-dma "127.0.0.1" auth-b
+                              let p1 = wrapping-add-i64 tb 128
+                              p1-len <- copy-str-to-dma "/alpha" p1
+                              let p2 = wrapping-add-i64 tb 192
+                              p2-len <- copy-str-to-dma "/beta" p2
+                              let p3 = wrapping-add-i64 tb 256
+                              p3-len <- copy-str-to-dma "/gamma" p3
+                              let p4 = wrapping-add-i64 tb 320
+                              p4-len <- copy-str-to-dma "/h2" p4
+                              -- Queue all 4 streams concurrently (odd IDs 1, 3, 5, 7) BEFORE polling!
+                              s1 <- h2-send-request hc h2c method-code-get tb sch-len auth-b auth-len p1 p1-len 0 0 0 0 0 0
+                              s2 <- h2-send-request hc h2c method-code-get tb sch-len auth-b auth-len p2 p2-len 0 0 0 0 0 0
+                              s3 <- h2-send-request hc h2c method-code-get tb sch-len auth-b auth-len p3 p3-len 0 0 0 0 0 0
+                              s4 <- h2-send-request hc h2c method-code-get tb sch-len auth-b auth-len p4 p4-len 0 0 0 0 0 0
+                              done <- pump-mux-four hc h2c ctls tick2 200
+                              r1 <- h2-stream-result h2c s1
+                              r2 <- h2-stream-result h2c s2
+                              r3 <- h2-stream-result h2c s3
+                              r4 <- h2-stream-result h2c s4
+                              ok <- (
+                                alpn-ok
+                                  && eq-u32 s1 1 && eq-u32 s2 3 && eq-u32 s3 5 && eq-u32 s4 7
+                                  && ge-i32 done 4
+                                  && ne-u8 r1.h2sr-done 0 && eq-u16 r1.h2sr-status 200 && dma-eq-str r1.h2sr-body-addr r1.h2sr-body-len "stream-alpha"
+                                  && ne-u8 r2.h2sr-done 0 && eq-u16 r2.h2sr-status 200 && dma-eq-str r2.h2sr-body-addr r2.h2sr-body-len "stream-beta"
+                                  && ne-u8 r3.h2sr-done 0 && eq-u16 r3.h2sr-status 200 && dma-eq-str r3.h2sr-body-addr r3.h2sr-body-len "stream-gamma"
+                                  && ne-u8 r4.h2sr-done 0 && eq-u16 r4.h2sr-status 200 && dma-eq-str r4.h2sr-body-addr r4.h2sr-body-len "h2-over-tls-fast")
+                              _ <- engine-dma-free tmp 4096
+                              _ <- h2-destroy h2c False
+                              _ <- tls-close ctls
+                              ok)
+
+                    cst2 <- stats hc
+                    acc1 <- read v-a1
+                    acc2 <- read v-a2
+
+                    _ <- client/destroy hc
+                    _ <- cleanup-h2-srv v-c1
+                    _ <- cleanup-h2-srv v-c2
+                    _ <- engine-dma-free sbuf1 98304
+                    _ <- engine-dma-free sbuf2 98304
+                    _ <- close-fd lfd1
+                    _ <- close-fd lfd2
+
+                    if not ok-auto then 20
+                      else if ne-u64 tst1.ctls-stat-handshakes 1 then 21
+                      else if ne-u64 tst1.ctls-stat-h2-conns 1 then 22
+                      else if ne-u64 tst1.ctls-stat-pool-hits 3 then 23
+                      else if ne-u64 cst1.h2-requests 4 then 24
+                      else if ne-u64 cst1.h1-requests 0 then 25
+                      else if ne-u32 acc1 1 then 26
+                      else if not ok-mux then 27
+                      else if ne-u64 cst2.h2-requests 8 then 28
+                      else if ne-u32 acc2 1 then 29
+                      else 0
+
+main: [IO r, IO, Mut r, MVar] Int
+main = run-test

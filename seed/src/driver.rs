@@ -1,9 +1,11 @@
 //! Command driver: source file in, diagnostics or native binary out.
 
-use crate::parser::{parse_modules, FixityTable, ParsedModules};
+use crate::parser::{FixityTable, ParsedModules};
 use crate::{check, codegen, layout, lexer, Error, Result};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+pub(crate) mod installed_base;
 
 /// P29: Blaze-style incremental recompilation (the REAPER item graph,
 /// the INCR persistent session, and the LINK object cache). Declared
@@ -30,20 +32,31 @@ pub enum Mode {
     Run,
 }
 
-/// Locate the `cinch-base` prelude directory on disk (the directory containing
-/// `cinch-base.cinchpkg` and the base `.cinch` module tree).
+/// Locate the base prelude directory on disk (the directory containing
+/// `package.toml` and the prelude `.cinch` module tree).
 ///
 /// Search order:
-/// 1. `CINCH_BASE` environment variable when set and containing `cinch-base.cinchpkg`.
-/// 2. `CINCH_STDLIB` environment variable when set and containing `cinch-base.cinchpkg`.
+/// 1. `CINCH_BASE` environment variable when set and containing a non-empty `package.toml`.
+/// 2. `CINCH_STDLIB` environment variable when set and containing a non-empty `package.toml`.
 /// 3. Toolchain-adjacent sysroot (`<exe>/../share/cinch/base`, `<exe>/../share/cinch/stdlib`,
-///    `<exe>/base`, `<exe>/stdlib`, `<exe>/../prelude`).
-/// 4. Ancestor search from `current_exe()` and `current_dir()` for `seed/prelude/cinch-base.cinchpkg`
-///    or `prelude/cinch-base.cinchpkg`.
-/// 5. Source-tree fallback (`<CARGO_MANIFEST_DIR>/prelude`) for development builds.
+///    `<exe>/base`, `<exe>/stdlib`).
+/// 4. Ancestor search from `current_exe()` and `current_dir()` for `packages/stdlib/package.toml`.
+/// 5. Source-tree fallback (`<CARGO_MANIFEST_DIR>/../packages/stdlib`) for development builds.
 pub fn base_dir() -> Option<PathBuf> {
     fn has_base_manifest(dir: &Path) -> bool {
-        dir.join("cinch-base.cinchpkg").is_file()
+        let manifest_path = dir.join(crate::manifest::PACKAGE_MANIFEST);
+        if !manifest_path.is_file() {
+            return false;
+        }
+        if dir.join("prelude.cinch").is_file() {
+            return true;
+        }
+        let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+            return false;
+        };
+        Package::parse(&text)
+            .map(|pkg| !pkg.modules.is_empty())
+            .unwrap_or(false)
     }
     for var in ["CINCH_BASE", "CINCH_STDLIB"] {
         if let Some(env_dir) = std::env::var_os(var) {
@@ -60,14 +73,13 @@ pub fn base_dir() -> Option<PathBuf> {
                 exe_dir.join("../share/cinch/stdlib"),
                 exe_dir.join("base"),
                 exe_dir.join("stdlib"),
-                exe_dir.join("../prelude"),
             ] {
                 if has_base_manifest(&candidate) {
                     return Some(candidate);
                 }
             }
             for ancestor in exe_dir.ancestors() {
-                for rel in ["seed/prelude", "src/seed/prelude", "prelude"] {
+                for rel in ["packages/stdlib", "src/packages/stdlib"] {
                     let candidate = ancestor.join(rel);
                     if has_base_manifest(&candidate) {
                         return Some(candidate);
@@ -78,15 +90,13 @@ pub fn base_dir() -> Option<PathBuf> {
     }
     if let Ok(cwd) = std::env::current_dir() {
         for ancestor in cwd.ancestors() {
-            for rel in ["seed/prelude", "prelude"] {
-                let candidate = ancestor.join(rel);
-                if has_base_manifest(&candidate) {
-                    return Some(candidate);
-                }
+            let candidate = ancestor.join("packages/stdlib");
+            if has_base_manifest(&candidate) {
+                return Some(candidate);
             }
         }
     }
-    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     if has_base_manifest(&dev) {
         return Some(dev);
     }
@@ -109,20 +119,63 @@ fn loaded_base() -> &'static LoadedBase {
     static LOADED: std::sync::LazyLock<LoadedBase> = std::sync::LazyLock::new(|| {
         let dir = base_dir().unwrap_or_else(|| {
             panic!(
-                "could not locate cinch-base.cinchpkg on disk; set CINCH_BASE to the prelude directory"
+                "could not locate {} on disk; set CINCH_BASE to the prelude directory",
+                crate::manifest::PACKAGE_MANIFEST
             )
         });
-        let manifest_path = dir.join("cinch-base.cinchpkg");
+        let manifest_path = dir.join(crate::manifest::PACKAGE_MANIFEST);
         let manifest_text = leak_str(std::fs::read_to_string(&manifest_path).unwrap_or_else(|e| {
             panic!("failed to read {}: {e}", manifest_path.display())
         }));
-        let package = Package::parse(manifest_text).unwrap_or_else(|e| {
+        let mut package = Package::parse(manifest_text).unwrap_or_else(|e| {
             panic!("failed to parse {}: {e}", manifest_path.display())
         });
-        let mut sources = Vec::with_capacity(package.modules.len());
-        let mut by_path = HashMap::with_capacity(package.modules.len());
+        let facade_name = package
+            .modules
+            .iter()
+            .find(|m| m.facade)
+            .or_else(|| package.modules.iter().find(|m| m.name == "prelude"))
+            .or_else(|| (package.modules.len() == 1).then(|| &package.modules[0]))
+            .map(|m| m.name.clone())
+            .unwrap_or_else(|| {
+                panic!(
+                    "base package manifest {} has no facade or prelude module",
+                    manifest_path.display()
+                )
+            });
+        let by_name: HashMap<String, PackageModule> = package
+            .modules
+            .iter()
+            .map(|m| (m.name.clone(), m.clone()))
+            .collect();
+
+        let mut visiting: HashSet<String> = HashSet::new();
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut ordered_modules: Vec<PackageModule> = Vec::new();
+        let mut sources: Vec<(&'static str, &'static str)> = Vec::new();
+        let mut by_path: HashMap<&'static str, &'static str> = HashMap::new();
         let mut facade: Option<&'static str> = None;
-        for m in &package.modules {
+
+        #[allow(clippy::too_many_arguments)]
+        fn visit_base(
+            name: &str,
+            facade_name: &str,
+            dir: &Path,
+            by_name: &HashMap<String, PackageModule>,
+            visiting: &mut HashSet<String>,
+            visited: &mut HashSet<String>,
+            ordered_modules: &mut Vec<PackageModule>,
+            sources: &mut Vec<(&'static str, &'static str)>,
+            by_path: &mut HashMap<&'static str, &'static str>,
+            facade: &mut Option<&'static str>,
+        ) {
+            if visited.contains(name) || visiting.contains(name) {
+                return;
+            }
+            let Some(m) = by_name.get(name) else {
+                return;
+            };
+            visiting.insert(name.to_string());
             let file_path = dir.join(&m.path);
             let contents = leak_str(std::fs::read_to_string(&file_path).unwrap_or_else(|e| {
                 panic!(
@@ -131,19 +184,68 @@ fn loaded_base() -> &'static LoadedBase {
                     file_path.display()
                 )
             }));
-            let rel = leak_str(m.path.clone());
-            if m.facade {
-                facade = Some(contents);
+            let scanned = scan_file_all_imports_with_root(contents, &m.path, &m.name)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "failed to scan base package module `{}` at {}: {e}",
+                        m.name,
+                        file_path.display()
+                    )
+                });
+            for (_, imps) in &scanned.modules {
+                for (imp, _) in imps {
+                    if imp == "prelude/generated" {
+                        continue;
+                    }
+                    if by_name.contains_key(imp.as_str()) {
+                        visit_base(
+                            imp,
+                            facade_name,
+                            dir,
+                            by_name,
+                            visiting,
+                            visited,
+                            ordered_modules,
+                            sources,
+                            by_path,
+                            facade,
+                        );
+                    }
+                }
             }
+            visiting.remove(name);
+            visited.insert(name.to_string());
+            let rel = leak_str(m.path.clone());
+            let mut module_entry = m.clone();
+            if name == facade_name {
+                module_entry.facade = true;
+                *facade = Some(contents);
+            }
+            ordered_modules.push(module_entry);
             sources.push((rel, contents));
             by_path.entry(rel).or_insert(contents);
         }
+
+        visit_base(
+            &facade_name,
+            &facade_name,
+            &dir,
+            &by_name,
+            &mut visiting,
+            &mut visited,
+            &mut ordered_modules,
+            &mut sources,
+            &mut by_path,
+            &mut facade,
+        );
+
         let facade = facade.unwrap_or_else(|| {
-            let facade_path = dir.join("Prelude.cinch");
-            leak_str(std::fs::read_to_string(&facade_path).unwrap_or_else(|e| {
-                panic!("failed to read {}: {e}", facade_path.display())
-            }))
+            panic!(
+                "base package facade `{facade_name}` was not loaded from {}",
+                manifest_path.display()
+            )
         });
+        package.modules = ordered_modules;
         LoadedBase {
             manifest_text,
             package,
@@ -155,12 +257,12 @@ fn loaded_base() -> &'static LoadedBase {
     &LOADED
 }
 
-/// The base package manifest JSON loaded from `cinch-base.cinchpkg` on disk.
+/// The base package manifest TOML loaded from `package.toml` on disk.
 pub fn base_package_manifest() -> &'static str {
     loaded_base().manifest_text
 }
 
-/// The prelude facade source loaded from disk (`Prelude.cinch`).
+/// The prelude facade source loaded from disk (`prelude.cinch`).
 pub fn prelude_facade() -> &'static str {
     loaded_base().facade
 }
@@ -206,11 +308,21 @@ pub fn family_source_hashes() -> Vec<(String, String)> {
     HASHES.clone()
 }
 
-/// A parsed package manifest (`.cinchpkg`): the module list and the
-/// check ORDER a package ships as data, instead of the compiler
-/// holding either in code (design/base-library.md, "Packages and the
+/// How a diagnostic names a base module's file: `<package>/<path>`, the
+/// same form as every other dependency module's.
+pub fn base_module_display(name: &str) -> String {
+    let base = base_package();
+    match base.modules.iter().find(|m| m.name == name) {
+        Some(m) => format!("{}/{}", base.name, m.path),
+        None => format!("{}/{name}.cinch", base.name),
+    }
+}
+
+/// A parsed package manifest (`package.toml`): the module list and
+/// package metadata a package ships as data, instead of the compiler
+/// holding them in code (design/base-library.md, "Packages and the
 /// manifest").
-#[derive(Debug, Clone)]
+#[derive(Debug, crate::StackClone)]
 pub struct Package {
     pub name: String,
     pub version: String,
@@ -219,7 +331,6 @@ pub struct Package {
     /// a `link` block.
     pub schema: u64,
     pub modules: Vec<PackageModule>,
-    pub order: Vec<String>,
     /// The package's prelude setting (design/base-as-a-package.md
     /// section 3): the compiler's default, no prelude, or a named module
     /// injected as an implicit import into every module of this package.
@@ -238,22 +349,30 @@ pub struct Package {
     /// metadata. Applied last, excluded from the lock, and recorded in
     /// the build so a reproducibility check can refuse the artifact.
     pub local_link: LinkSpec,
+    /// The `[dependencies]` entries whose source is a path: the declared
+    /// package name and the directory holding it. The project loader
+    /// follows them, so a dependent's manifest is found where its package
+    /// lives, not only under a `vendor/` directory
+    /// (`design/package-management.md`, "Sources"), and the package found
+    /// there must be the one the entry names.
+    pub path_dependencies: Vec<(String, PathBuf)>,
     /// The manifest bytes' content hash, recorded by [`Package::parse`].
     /// The package store keys on it (see `crate::store::package_key`), so
-    /// an edit to the manifest that changes the module set, the paths or
-    /// the order moves the key even when every source is unchanged.
+    /// an edit to the manifest that changes the module set or paths moves
+    /// the key even when every source is unchanged.
     pub manifest_hash: String,
+    /// Explicit compile-time plugin capability grants (`"meta_plugins"`).
+    pub meta_plugins: Vec<crate::pkg::MetaPluginGrant>,
 }
 
 impl Package {
-    /// Parse a manifest: canonical JSON (design/stdlib-and-bootstrap.md),
-    /// read with the parser the `.cinchif` reader uses. The `Num`
-    /// variant is unsigned, so every field is a string, a boolean or an
-    /// array.
+    /// Parse a TOML package manifest (`package.toml`) into the compiler's
+    /// `Package` model.
+    #[crate::grows_stack]
     pub fn parse(text: &str) -> Result<Package> {
-        use crate::interface::{parse_json, JsonValue};
+        use crate::interface::JsonValue;
         let wrap = |e: crate::interface::ParseError| Error::plain(format!("package manifest: {e}"));
-        let doc = parse_json(text).map_err(wrap)?;
+        let doc = crate::manifest::parse_manifest_interface_json(text)?;
         let obj = doc.as_object().map_err(wrap)?;
         let field = |k: &str| -> Result<&JsonValue> {
             obj.get(k)
@@ -264,10 +383,6 @@ impl Package {
         let mut modules: Vec<PackageModule> = Vec::new();
         for m in field("modules")?.as_array().map_err(wrap)? {
             modules.push(parse_module(m)?);
-        }
-        let mut order: Vec<String> = Vec::new();
-        for n in field("order")?.as_array().map_err(wrap)? {
-            order.push(str_of(n, "an order entry")?);
         }
         let schema = match obj.get("schema") {
             None => 1,
@@ -329,68 +444,110 @@ impl Package {
                 }
             }
         }
+        let mut path_dependencies: Vec<(String, PathBuf)> = Vec::new();
+        if let Some(deps) = obj.get("dependencies") {
+            for dep in deps.as_array().map_err(wrap)? {
+                let dep = dep.as_object().map_err(wrap)?;
+                if dep.get("source").and_then(|s| s.as_str().ok()) != Some("path") {
+                    continue;
+                }
+                let declared = str_of(dep.get("name").ok_or_else(|| {
+                    Error::plain("package manifest: a dependency has no name")
+                })?, "a dependency `name`")?;
+                let path = dep
+                    .get("path")
+                    .and_then(|p| p.as_str().ok())
+                    .ok_or_else(|| {
+                        Error::plain("package manifest: a path dependency needs `path`")
+                    })?;
+                path_dependencies.push((declared, PathBuf::from(path)));
+            }
+        }
+        let mut meta_plugins: Vec<crate::pkg::MetaPluginGrant> = Vec::new();
+        if let Some(raw_plugins) = obj.get("meta_plugins") {
+            for (i, entry) in raw_plugins.as_array().map_err(wrap)?.iter().enumerate() {
+                let po = entry.as_object().map_err(wrap)?;
+                crate::pkg::validate_meta_plugin_keys(i, po.keys().map(String::as_str))?;
+                let module = match po.get("module") {
+                    Some(v) => str_of(v, "`meta_plugins` entry needs string `module`")?,
+                    None => {
+                        return Err(Error::plain(format!(
+                            "package manifest: `meta_plugins[{i}]` is missing `module`"
+                        )))
+                    }
+                };
+                let allow_arr = po.get("allow").ok_or_else(|| {
+                    Error::plain(format!(
+                        "package manifest: `meta_plugins[{i}]` is missing `allow`"
+                    ))
+                })?;
+                let mut allow_tokens = Vec::new();
+                for item in allow_arr.as_array().map_err(wrap)? {
+                    allow_tokens.push(str_of(item, "`meta_plugins` `allow` entries must be strings")?);
+                }
+                let allow_refs: Vec<&str> = allow_tokens.iter().map(String::as_str).collect();
+                meta_plugins.push(crate::pkg::build_meta_plugin_grant(i, &module, &allow_refs)?);
+            }
+        }
         Ok(Package {
             name,
             version,
             schema,
             modules,
-            order,
             prelude,
             select,
             link,
             raw_link,
             local_link,
+            path_dependencies,
             manifest_hash: crate::interface::content_hash(text),
+            meta_plugins,
         })
     }
 
-    /// The facade's position in the check order: the split between the
+    /// The facade's position in the module list: the split between the
     /// early homes (checked before it) and the late ones.
     pub fn facade_index(&self) -> usize {
-        let facades: HashSet<_> = self.modules.iter()
-            .filter(|module| module.facade)
-            .map(|module| module.name.as_str())
-            .collect();
-        self.order
+        self.modules
             .iter()
-            .position(|name| facades.contains(name.as_str()))
-            .unwrap_or(self.order.len())
+            .position(|module| module.facade)
+            .unwrap_or(self.modules.len())
     }
 
-    /// `(path, source)` for every embedded module, in manifest order.
-    pub fn ordered_sources(&self) -> Result<Vec<(&'static str, &'static str)>> {
-        let mut modules = HashMap::with_capacity(self.modules.len());
-        for module in &self.modules {
-            modules.entry(module.name.as_str()).or_insert(module);
-        }
-        self.order
+    /// `(&PackageModule, path, source)` for every base module, in module order.
+    pub fn ordered_module_entries(&self) -> Result<Vec<(&PackageModule, &'static str, &'static str)>> {
+        self.modules
             .iter()
-            .map(|name| {
-                let m = modules
-                    .get(name.as_str())
-                    .ok_or_else(|| {
-                        Error::plain(format!(
-                            "package manifest: `{name}` is in `order` but has no module entry"
-                        ))
-                    })?;
-                base_source(&m.path).ok_or_else(|| {
+            .map(|m| {
+                let (path, src) = base_source(&m.path).ok_or_else(|| {
                     Error::plain(format!(
                         "package manifest: no base source for `{}`",
                         m.path
                     ))
-                })
+                })?;
+                Ok((m, path, src))
             })
             .collect()
     }
 
-    /// Every module name, in check order.
+    /// `(path, source)` for every base module, in module order.
+    pub fn ordered_sources(&self) -> Result<Vec<(&'static str, &'static str)>> {
+        self.ordered_module_entries().map(|entries| {
+            entries
+                .into_iter()
+                .map(|(_, path, src)| (path, src))
+                .collect()
+        })
+    }
+
+    /// Every module name, in module order.
     pub fn module_names(&self) -> Vec<String> {
-        self.order.clone()
+        self.modules.iter().map(|m| m.name.clone()).collect()
     }
 }
 
 /// A package's prelude setting (design/base-as-a-package.md section 3).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, crate::StackClone, PartialEq, Eq)]
 pub enum PreludeSpec {
     /// No `prelude` field: the compiler's built-in prelude, which is the
     /// embedded facade today and `cinch/base`'s facade after the cut.
@@ -493,22 +650,22 @@ pub struct ResolvedPackage {
     pub name: String,
     pub version: String,
     pub modules: Vec<PackageModule>,
-    pub order: Vec<String>,
     pub link: LinkSpec,
     pub prelude: PreludeSpec,
     /// The indices of the `select` entries that applied, so a report can
     /// name what the target chose.
     pub matched: Vec<usize>,
+    pub meta_plugins: Vec<crate::pkg::MetaPluginGrant>,
 }
 
 impl LinkSpec {
     /// Parse a `link` object. Unknown keys are refused: a typo in a link
     /// field would otherwise silently drop a requirement.
-    pub fn parse(v: &crate::interface::JsonValue) -> Result<LinkSpec> {
+    pub(crate) fn parse(v: &crate::interface::JsonValue) -> Result<LinkSpec> {
         let wrap = |e: crate::interface::ParseError| Error::plain(format!("package manifest: link: {e}"));
         let obj = v.as_object().map_err(wrap)?;
         let mut none = LinkSpec::default();
-        let mut strings = |key: &str| -> Result<Vec<String>> {
+        let strings = |key: &str| -> Result<Vec<String>> {
             match obj.get(key) {
                 None => Ok(Vec::new()),
                 Some(v) => {
@@ -595,6 +752,7 @@ impl LinkSpec {
     }
 
     /// Whether this contribution is empty in every tier.
+    #[crate::grows_stack]
     pub fn is_empty(&self) -> bool {
         self.libs.is_empty()
             && self.frameworks.is_empty()
@@ -651,12 +809,12 @@ impl When {
     /// Parse a `when` object. An unknown key is an error: a misspelled
     /// condition would otherwise match everything and silently select a
     /// platform branch.
-    pub fn parse(v: &crate::interface::JsonValue) -> Result<When> {
+    pub(crate) fn parse(v: &crate::interface::JsonValue) -> Result<When> {
         let wrap = |e: crate::interface::ParseError| Error::plain(format!("package manifest: when: {e}"));
         let obj = v.as_object().map_err(wrap)?;
         let mut when = When::default();
         for (key, value) in obj {
-            let mut list = |value: &crate::interface::JsonValue| -> Result<Vec<String>> {
+            let list = |value: &crate::interface::JsonValue| -> Result<Vec<String>> {
                 match value.as_str() {
                     Ok(s) => Ok(vec![s.to_string()]),
                     Err(_) => {
@@ -860,16 +1018,15 @@ fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
 fn parse_module(m: &crate::interface::JsonValue) -> Result<PackageModule> {
     let wrap = |e: crate::interface::ParseError| Error::plain(format!("package manifest: {e}"));
     let o = m.as_object().map_err(wrap)?;
-    let name = match o.get("name") {
-        Some(v) => str_of(v, "a module entry needs `name`")?,
-        None => return Err(Error::plain("package manifest: a module entry needs `name`")),
-    };
     let path = match o.get("path") {
         Some(v) => str_of(v, "a module entry needs `path`")?,
         None => return Err(Error::plain("package manifest: a module entry needs `path`")),
     };
-    // `embedded` is recorded for a reader's benefit; the source table is
-    // what decides whether a path has bytes.
+    let explicit_name = match o.get("name") {
+        Some(v) => Some(str_of(v, "a module entry `name` must be a string")?),
+        None => None,
+    };
+    let name = crate::pkg::resolve_module_entry_name(explicit_name.as_deref(), &path)?;
     let facade = matches!(o.get("facade"), Some(crate::interface::JsonValue::Bool(true)));
     let exposed = match o.get("exposed") {
         None => true,
@@ -878,9 +1035,9 @@ fn parse_module(m: &crate::interface::JsonValue) -> Result<PackageModule> {
             .map_err(|_| Error::plain("package manifest: `exposed` takes true or false"))?,
     };
     for key in o.keys() {
-        if !matches!(key.as_str(), "name" | "path" | "embedded" | "facade" | "exposed") {
+        if !matches!(key.as_str(), "name" | "path" | "facade" | "exposed") {
             return Err(Error::plain(format!(
-                "package manifest: unknown module key `{key}` (allowed: name, path, embedded, facade, exposed)"
+                "package manifest: unknown module key `{key}` (allowed: name, path, facade, exposed)"
             )));
         }
     }
@@ -923,40 +1080,24 @@ impl Package {
             }
             link.merge(&entry.link);
         }
-        // The check order: the manifest's own order, filtered to what the
-        // target resolved, with any newly selected module appended in
-        // manifest order. An order entry that the target did not resolve
-        // is a manifest error, because it means the two lists disagree.
-        let mut order: Vec<String> = Vec::new();
-        for name in &self.order {
-            match modules.iter().find(|m| &m.name == name) {
-                Some(_) => order.push(name.clone()),
-                None => {
-                    return Err(Error::plain(format!(
-                        "{}: `order` names `{name}`, which the target {} does not resolve",
-                        self.name, facts.triple
-                    )))
-                }
-            }
-        }
-        for m in &modules {
-            if !order.contains(&m.name) {
-                order.push(m.name.clone());
-            }
-        }
         Ok(ResolvedPackage {
             name: self.name.clone(),
             version: self.version.clone(),
             modules,
-            order,
             link,
             prelude: self.prelude.clone(),
             matched,
+            meta_plugins: self.meta_plugins.clone(),
         })
     }
 }
 
 impl ResolvedPackage {
+    /// Every resolved module name, in module order.
+    pub fn module_names(&self) -> Vec<String> {
+        self.modules.iter().map(|m| m.name.clone()).collect()
+    }
+
     /// The module names another package may import.
     pub fn exposed_names(&self) -> Vec<String> {
         self.modules
@@ -1130,7 +1271,7 @@ fn str_of(v: &crate::interface::JsonValue, what: &str) -> Result<String> {
         .map_err(|e| Error::plain(format!("package manifest: {what}: {e}")))
 }
 
-/// The disk-loaded `(path, source)` entry for a `cinch-base` manifest path.
+/// The disk-loaded `(path, source)` entry for a base package manifest path.
 pub fn base_source(path: &str) -> Option<(&'static str, &'static str)> {
     loaded_base()
         .by_path
@@ -1138,81 +1279,124 @@ pub fn base_source(path: &str) -> Option<(&'static str, &'static str)> {
         .map(|(&path, &source)| (path, source))
 }
 
-/// The base package, parsed once from `cinch-base.cinchpkg` on disk.
+/// The base package, parsed once from `package.toml` on disk with its
+/// `modules` topologically ordered from the prelude facade's imports.
 pub fn base_package() -> &'static Package {
-    &loaded_base().package
+    match installed_base::selected() {
+        Ok(Some(base)) => &base.package,
+        Ok(None) => &loaded_base().package,
+        Err(e) => panic!("{e}"),
+    }
 }
 
-/// The embedded family's sources in manifest order. Infallible at the
-/// call sites: the manifest is embedded, and `tests/package_manifest.rs`
-/// pins it against the source table.
+/// The base prelude family's sources in derived dependency order.
 pub fn prelude_sources() -> Vec<(&'static str, &'static str)> {
     base_package()
         .ordered_sources()
-        .unwrap_or_else(|e| panic!("the embedded base package manifest is inconsistent: {e}"))
+        .unwrap_or_else(|e| panic!("the base package manifest is inconsistent: {e}"))
 }
 
-/// Every embedded prelude module name (the family's scheme names and
-/// the facade), in manifest order: imports of these resolve to the
-/// embedded sources, never to a file beside the entry unless an
+/// Every base prelude module name (the facade's transitive dependencies and
+/// the facade), in derived dependency order: imports of these resolve to the
+/// loaded prelude sources, never to a file beside the entry unless an
 /// explicit source module shadows the copy.
 pub fn prelude_module_names() -> Vec<String> {
     base_package().module_names()
 }
 
+/// Whether `name` is a module of the base prelude family.
+pub fn is_prelude_module(name: &str) -> bool {
+    base_package().modules.iter().any(|m| m.name == name)
+}
+
 /// Locate the installed `cinch/stdlib` package root (the directory containing
-/// its `.cinchpkg` manifest and module tree).
+/// its `package.toml` manifest and module tree).
 ///
 /// Search order:
-/// 1. `CINCH_STDLIB` environment variable when set and containing `.cinchpkg`.
-/// 2. Toolchain-adjacent sysroot (`<exe>/../share/cinch/stdlib` or `<exe>/stdlib`).
-/// 3. Source-tree fallback (`<CARGO_MANIFEST_DIR>/prelude`) for development builds.
+/// 1. `CINCH_STDLIB` environment variable when set and containing `package.toml`.
+/// 2. `CINCH_BASE` environment variable when set and containing `package.toml`.
+/// 3. Toolchain-adjacent sysroot (`<exe>/../share/cinch/stdlib`, `<exe>/../share/cinch/base`,
+///    `<exe>/stdlib`, `<exe>/base`).
+/// 4. Ancestor search from `current_exe()` and `current_dir()` for `packages/stdlib/package.toml`.
+/// 5. Source-tree fallback (`<CARGO_MANIFEST_DIR>/../packages/stdlib`) for development builds.
 pub fn stdlib_dir() -> Option<PathBuf> {
-    if let Some(env_dir) = std::env::var_os("CINCH_STDLIB") {
-        let path = PathBuf::from(env_dir);
-        if path.join(".cinchpkg").is_file() {
-            return Some(path);
+    // An installed base is not an invitation to discover a second
+    // prelude beside the compiler executable.
+    if let Some(object) = installed_base::requested() {
+        let explicit = PathBuf::from(std::env::var_os("CINCH_STDLIB")?);
+        return (Some(explicit.as_path()) != object.parent() && has_pkg_manifest(&explicit))
+            .then_some(explicit);
+    }
+    fn has_pkg_manifest(dir: &Path) -> bool {
+        dir.join(crate::manifest::PACKAGE_MANIFEST).is_file()
+    }
+    for var in ["CINCH_STDLIB", "CINCH_BASE"] {
+        if let Some(env_dir) = std::env::var_os(var) {
+            let path = PathBuf::from(env_dir);
+            if has_pkg_manifest(&path) {
+                return Some(path);
+            }
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             for candidate in [
                 exe_dir.join("../share/cinch/stdlib"),
+                exe_dir.join("../share/cinch/base"),
                 exe_dir.join("stdlib"),
+                exe_dir.join("base"),
             ] {
-                if candidate.join(".cinchpkg").is_file() {
+                if has_pkg_manifest(&candidate) {
                     return Some(candidate);
+                }
+            }
+            for ancestor in exe_dir.ancestors() {
+                for rel in ["packages/stdlib", "src/packages/stdlib"] {
+                    let candidate = ancestor.join(rel);
+                    if has_pkg_manifest(&candidate) {
+                        return Some(candidate);
+                    }
                 }
             }
         }
     }
-    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
-    if dev.join(".cinchpkg").is_file() {
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors() {
+            let candidate = ancestor.join("packages/stdlib");
+            if has_pkg_manifest(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
+    if has_pkg_manifest(&dev) {
         return Some(dev);
     }
     None
 }
 
 /// The default `cinch/stdlib` package manifest, parsed once from disk when
-/// `CINCH_STDLIB` is not overriding the sysroot.
+/// `CINCH_STDLIB` and `CINCH_BASE` are not overriding the sysroot.
 fn default_stdlib_package() -> &'static Option<(PathBuf, Package)> {
-    static STDLIB: std::sync::OnceLock<Option<(PathBuf, Package)>> = std::sync::OnceLock::new();
-    STDLIB.get_or_init(|| {
-        let dir = stdlib_dir()?;
-        let text = std::fs::read_to_string(dir.join(".cinchpkg")).ok()?;
-        let pkg = Package::parse(&text).ok()?;
-        Some((dir, pkg))
-    })
+    static STDLIB: std::sync::LazyLock<Option<(PathBuf, Package)>> =
+        std::sync::LazyLock::new(|| {
+            let dir = stdlib_dir()?;
+            let text =
+                std::fs::read_to_string(dir.join(crate::manifest::PACKAGE_MANIFEST)).ok()?;
+            let pkg = Package::parse(&text).ok()?;
+            Some((dir, pkg))
+        });
+    &STDLIB
 }
 
-/// The active `cinch/stdlib` package root and parsed `.cinchpkg` manifest, if
-/// present in the toolchain sysroot or `CINCH_STDLIB`.
+/// The active `cinch/stdlib` package root and parsed `package.toml` manifest, if
+/// present in the toolchain sysroot or `CINCH_STDLIB` / `CINCH_BASE`.
 pub fn stdlib_package() -> Result<Option<(PathBuf, Package)>> {
-    if std::env::var_os("CINCH_STDLIB").is_some() {
+    if std::env::var_os("CINCH_STDLIB").is_some() || std::env::var_os("CINCH_BASE").is_some() {
         let Some(dir) = stdlib_dir() else {
             return Ok(None);
         };
-        let manifest_path = dir.join(".cinchpkg");
+        let manifest_path = dir.join(crate::manifest::PACKAGE_MANIFEST);
         let text = std::fs::read_to_string(&manifest_path)
             .map_err(|e| Error::plain(format!("{}: {e}", manifest_path.display())))?;
         let pkg = Package::parse(&text)
@@ -1228,9 +1412,12 @@ pub fn stdlib_module_map(facts: &TargetFacts) -> Result<HashMap<String, PathBuf>
     let Some((dir, pkg)) = stdlib_package()? else {
         return Ok(HashMap::new());
     };
-    let resolved = pkg
-        .resolve(facts)
-        .map_err(|e| Error::plain(format!("{}: {e}", dir.join(".cinchpkg").display())))?;
+    let resolved = pkg.resolve(facts).map_err(|e| {
+        Error::plain(format!(
+            "{}: {e}",
+            dir.join(crate::manifest::PACKAGE_MANIFEST).display()
+        ))
+    })?;
     let mut map = HashMap::with_capacity(resolved.modules.len());
     for m in resolved.modules {
         if m.exposed {
@@ -1257,31 +1444,61 @@ pub struct PreludeSources {
 /// vocabulary appended to the facade's source file (the vocabulary
 /// declares inside the facade and joins its export list).
 pub fn parse_prelude(adapters: &[crate::interface::WitAdapter]) -> Result<PreludeSources> {
+    if installed_base::selected()?.is_some() {
+        return Err(Error::plain("the installed base has no source prelude; use the package driver"));
+    }
+    let pkg = base_package();
     let facade_src = prelude_source_with(adapters);
-    let mut files = Vec::new();
-    let facade_at = base_package().facade_index();
-    for (i, (path, source)) in prelude_sources().into_iter().enumerate() {
+    parse_prelude_package(pkg, |path| base_source(path).map(|(_, s)| s), Some(facade_src.as_str()))
+}
+
+fn parse_prelude_package<'a>(
+    pkg: &Package,
+    source_lookup: impl Fn(&str) -> Option<&'a str>,
+    facade_override: Option<&str>,
+) -> Result<PreludeSources> {
+    let facade_at = pkg.facade_index();
+    let facade_mod = pkg.modules.get(facade_at).filter(|m| m.facade);
+    let facade_name = facade_mod.map(|m| m.name.as_str()).unwrap_or("prelude");
+    let facade_path = facade_mod.map(|m| m.path.as_str()).unwrap_or("prelude.cinch");
+    let mut files = Vec::with_capacity(pkg.modules.len());
+    for (i, m) in pkg.modules.iter().enumerate() {
         let source = if i == facade_at {
-            facade_src.as_str()
+            if let Some(ov) = facade_override {
+                ov
+            } else {
+                source_lookup(&m.path).ok_or_else(|| {
+                    Error::plain(format!("package manifest: no base source for `{}`", m.path))
+                })?
+            }
         } else {
-            source
+            source_lookup(&m.path).ok_or_else(|| {
+                Error::plain(format!("package manifest: no base source for `{}`", m.path))
+            })?
         };
         let toks = layout::layout(lexer::lex(source)?)?;
-        let headers = crate::parser::fixity_headers(&toks)
-            .map_err(|e| Error::plain(format!("{path}: {e}")))?;
-        files.push((path, headers));
+        let headers = crate::parser::fixity_headers_with_root_opts(&toks, &m.name, false)
+            .map_err(|e| Error::plain(format!("{}: {e}", m.path)))?;
+        files.push((m.path.as_str(), headers));
     }
     let mut exported_fixities = crate::parser::export_fixity_headers(
         files.iter().flat_map(|(_, headers)| headers),
         &HashMap::new(),
     )?;
     let base = exported_fixities
-        .get("Prelude")
+        .get(facade_name)
         .cloned()
         .unwrap_or_default();
-    let facade = std::mem::take(&mut files[facade_at].1);
+    let facade = files
+        .get_mut(facade_at)
+        .map(|entry| std::mem::take(&mut entry.1))
+        .ok_or_else(|| {
+            Error::plain(format!(
+                "package manifest: prelude facade `{facade_name}` is missing from resolved modules"
+            ))
+        })?;
     let facade_parsed = crate::parser::resolve_fixity_headers(facade, &base, &exported_fixities)
-        .map_err(|e| Error::plain(format!("Prelude.cinch: {e}")))?;
+        .map_err(|e| Error::plain(format!("{facade_path}: {e}")))?;
     let mut fixities = facade_parsed.fixities.clone();
     let mut early: Vec<crate::ast::Module> = Vec::new();
     let mut late: Vec<crate::ast::Module> = Vec::new();
@@ -1314,7 +1531,7 @@ pub fn parse_prelude(adapters: &[crate::interface::WitAdapter]) -> Result<Prelud
         facade_parsed
             .modules
             .into_iter()
-            .filter(|m| m.name.text == "Prelude"),
+            .filter(|m| m.name.text == facade_name),
     );
     modules.append(&mut late);
     Ok(PreludeSources {
@@ -1331,6 +1548,70 @@ pub use crate::check::{StageInput, StageMode, StageReport, StagingCx};
 /// (the staging slice supersedes the one-module-per-file rule). `base` is
 /// the fixity table every module sees (the prelude); `tables` maps imported
 /// module names to their tables.
+/// Derive a default root module name from a source file path relative to
+/// `source_root` (or from the filename stem when outside `source_root`).
+pub(crate) fn derive_root_module_name(
+    file_path: &Path,
+    source_root: Option<&Path>,
+    manifest_paths: Option<&HashMap<PathBuf, String>>,
+) -> String {
+    if let Some(map) = manifest_paths {
+        if let Some(name) = map.get(file_path) {
+            return name.clone();
+        }
+        if let Ok(canon) = std::fs::canonicalize(file_path) {
+            if let Some(name) = map.get(&canon) {
+                return name.clone();
+            }
+        }
+    }
+    let rel = source_root
+        .and_then(|root| file_path.strip_prefix(root).ok())
+        .filter(|r| !r.as_os_str().is_empty())
+        .or_else(|| file_path.file_name().map(Path::new))
+        .unwrap_or(file_path);
+    let mut parts: Vec<String> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => Some(os.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    if let Some(last) = parts.last_mut() {
+        if let Some(stripped) = last.strip_suffix(".cinch") {
+            *last = stripped.trim_start_matches('.').to_string();
+        } else {
+            *last = last.trim_start_matches('.').to_string();
+        }
+        if last.is_empty() {
+            *last = "main".to_string();
+        }
+    }
+    let joined = parts.join("/");
+    if joined.is_empty() || joined.starts_with('<') {
+        "main".to_string()
+    } else {
+        joined
+    }
+}
+
+fn default_root_from_file_str(file: &str) -> String {
+    if file.is_empty() || file.starts_with('<') {
+        return "main".to_string();
+    }
+    let p = Path::new(file);
+    let stem = p
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("main")
+        .trim_start_matches('.');
+    if stem.is_empty() {
+        "main".to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
 pub fn parse_source(
     src: &str,
     file: &str,
@@ -1338,7 +1619,8 @@ pub fn parse_source(
     tables: &HashMap<String, FixityTable>,
 ) -> Result<ParsedModules> {
     let tokens = source_tokens(src, file)?;
-    parse_source_tokens(&tokens, file, base, tables)
+    let root = default_root_from_file_str(file);
+    parse_source_tokens_with_root(&tokens, file, &root, base, tables)
 }
 
 fn source_tokens(src: &str, file: &str) -> Result<Vec<lexer::Token>> {
@@ -1347,13 +1629,95 @@ fn source_tokens(src: &str, file: &str) -> Result<Vec<lexer::Token>> {
     layout::layout(tokens).map_err(ctx)
 }
 
-fn parse_source_tokens(
+fn parse_source_tokens_with_root(
     tokens: &[lexer::Token],
     file: &str,
+    default_root: &str,
     base: &FixityTable,
     tables: &HashMap<String, FixityTable>,
 ) -> Result<ParsedModules> {
-    parse_modules(tokens, base, tables).map_err(|e| Error::plain(format!("{file}: {e}")))
+    parse_source_tokens_with_root_opts(tokens, file, default_root, true, base, tables)
+}
+
+fn parse_source_tokens_with_root_opts(
+    tokens: &[lexer::Token],
+    file: &str,
+    default_root: &str,
+    allow_multi_wrapper: bool,
+    base: &FixityTable,
+    tables: &HashMap<String, FixityTable>,
+) -> Result<ParsedModules> {
+    crate::parser::parse_modules_with_root_opts(
+        tokens,
+        default_root,
+        allow_multi_wrapper,
+        base,
+        tables,
+    )
+    .map_err(|e| Error::plain(format!("{file}: {e}")))
+}
+
+/// The module a deriving clause for the class named `class` (its last
+/// path segment) loads: the deriver the base declares for it, the module
+/// `meta/derive/` and the class name in kebab case (`ToJSON` is
+/// `meta/derive/to-json`). A class with no deriver in the base (a user's
+/// own class, derived by the user's rule) loads nothing.
+fn deriver_module(class: &str) -> Option<String> {
+    let module = format!("meta/derive/{}", kebab_case(class));
+    base_declares_module(&module).then_some(module)
+}
+
+/// Whether `module` is a deriver the base declares (`meta/derive/eq`).
+/// It loads only for a deriving clause, written or generated, so its
+/// scoped rules run wherever it is loaded.
+pub(crate) fn is_base_deriver_module(module: &str) -> bool {
+    module.starts_with("meta/derive/") && base_declares_module(module)
+}
+
+/// `HttpServer_v2` as `http-server-v2`: words split at every character
+/// that is not an ASCII letter or digit and before an upper-case letter
+/// that follows a lower-case letter or digit, lowered, joined by `-`
+/// (`kebab-case` in `meta/compiler`).
+fn kebab_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    let mut prev_lower_or_digit = false;
+    for c in s.chars() {
+        if !c.is_ascii_alphanumeric() {
+            if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+            prev_lower_or_digit = false;
+            continue;
+        }
+        if c.is_ascii_uppercase() && prev_lower_or_digit && !out.ends_with('-') {
+            out.push('-');
+        }
+        prev_lower_or_digit = c.is_ascii_lowercase() || c.is_ascii_digit();
+        out.push(c.to_ascii_lowercase());
+    }
+    if out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Whether the base library's manifest declares the module `name`. The
+/// manifest is read once per base directory.
+fn base_declares_module(name: &str) -> bool {
+    static DECLARED: std::sync::Mutex<Option<(PathBuf, HashSet<String>)>> = std::sync::Mutex::new(None);
+    let Some(dir) = stdlib_dir() else {
+        return false;
+    };
+    let mut cache = DECLARED.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.as_ref().is_none_or(|(cached, _)| *cached != dir) {
+        let names = std::fs::read_to_string(dir.join(crate::manifest::PACKAGE_MANIFEST))
+            .ok()
+            .and_then(|text| Package::parse(&text).ok())
+            .map(|pkg| pkg.modules.into_iter().map(|m| m.name).collect())
+            .unwrap_or_default();
+        *cache = Some((dir, names));
+    }
+    cache.as_ref().is_some_and(|(_, names)| names.contains(name))
 }
 
 /// A source file's module headers and their imports, without full parsing.
@@ -1361,6 +1725,9 @@ pub struct ScannedFile {
     /// `(module name, imports)` in declaration order; an import is
     /// `(imported name, stage)`.
     pub modules: Vec<(String, Vec<(String, bool)>)>,
+    /// Modules declared via nested `module <child>` inside an enclosing module:
+    /// maps `full_name` -> `(enclosing_parent, relative_child_path)`.
+    pub nested: HashMap<String, (String, String)>,
 }
 
 /// Scan a source's `module` and `import` declarations: the module graph
@@ -1384,99 +1751,683 @@ pub fn scan_file_for(
     profile: &crate::core::TargetProfile,
 ) -> Result<ScannedFile> {
     let tokens = source_tokens(src, file)?;
-    Ok(scan_source_tokens(&tokens, profile))
+    let root = default_root_from_file_str(file);
+    Ok(scan_source_tokens(&tokens, &root, profile))
 }
 
-fn scan_source_tokens(tokens: &[lexer::Token], profile: &crate::core::TargetProfile) -> ScannedFile {
-    let mut modules: Vec<(String, Vec<(String, bool)>)> = Vec::new();
-    let mut i = 0;
-    // The module name is `con_id { "." con_id }`; an import contributes to
-    // the module declaration it follows.
-    let mut path_at = |i: &mut usize| -> Option<String> {
+pub fn scan_file_with_root(
+    src: &str,
+    file: &str,
+    default_root: &str,
+    profile: &crate::core::TargetProfile,
+) -> Result<ScannedFile> {
+    scan_file_with_root_opts(src, file, default_root, true, profile)
+}
+
+pub fn scan_file_with_root_opts(
+    src: &str,
+    file: &str,
+    default_root: &str,
+    allow_multi_wrapper: bool,
+    profile: &crate::core::TargetProfile,
+) -> Result<ScannedFile> {
+    let tokens = source_tokens(src, file)?;
+    Ok(scan_source_tokens_opts(
+        &tokens,
+        default_root,
+        allow_multi_wrapper,
+        profile,
+    ))
+}
+
+/// Scan every import in a manifest-declared module regardless of `#[when(...)]`
+/// target predicates, used to build the target-independent prelude closure.
+fn scan_file_all_imports_with_root(
+    src: &str,
+    file: &str,
+    default_root: &str,
+) -> Result<ScannedFile> {
+    let tokens = source_tokens(src, file)?;
+    Ok(scan_source_tokens_inner(&tokens, default_root, false, None))
+}
+
+fn scan_source_tokens(
+    tokens: &[lexer::Token],
+    default_root: &str,
+    profile: &crate::core::TargetProfile,
+) -> ScannedFile {
+    scan_source_tokens_opts(tokens, default_root, true, profile)
+}
+
+fn scan_source_tokens_opts(
+    tokens: &[lexer::Token],
+    default_root: &str,
+    allow_multi_wrapper: bool,
+    profile: &crate::core::TargetProfile,
+) -> ScannedFile {
+    scan_source_tokens_inner(tokens, default_root, allow_multi_wrapper, Some(profile))
+}
+
+fn scan_source_tokens_inner(
+    tokens: &[lexer::Token],
+    default_root: &str,
+    allow_multi_wrapper: bool,
+    profile: Option<&crate::core::TargetProfile>,
+) -> ScannedFile {
+    struct ScannedBlock {
+        local_path: String,
+        parent_block: Option<usize>,
+        imports: Vec<(String, bool)>,
+        /// The deriver and attribute modules its deriving clauses and
+        /// attributes load.
+        derive_imports: Vec<String>,
+    }
+
+    let path_at = |i: &mut usize| -> Option<String> {
         let mut segments = Vec::new();
         while let Some(t) = tokens.get(*i) {
-            match &t.tok {
-                lexer::Tok::ConId(s) => {
-                    segments.push(s.clone());
-                    *i += 1;
-                    if matches!(tokens.get(*i).map(|t| &t.tok), Some(lexer::Tok::Dot)) {
-                        *i += 1;
-                    } else {
-                        break;
-                    }
+            let seg = match &t.tok {
+                lexer::Tok::ConId(s) => Some(s.clone()),
+                lexer::Tok::VarId(s) if s != "_" => Some(s.clone()),
+                _ if !segments.is_empty()
+                    || matches!(tokens.get(*i + 1).map(|n| &n.tok), Some(lexer::Tok::QualSlash)) =>
+                {
+                    crate::parser::token_as_ident_segment(&t.tok)
                 }
-                _ => break,
+                _ => None,
+            };
+            if let Some(s) = seg {
+                segments.push(s);
+                *i += 1;
+                if matches!(tokens.get(*i).map(|t| &t.tok), Some(lexer::Tok::QualSlash)) {
+                    *i += 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
             }
         }
         if segments.is_empty() {
             None
         } else {
-            Some(segments.join("."))
+            Some(segments.join("/"))
         }
     };
+
+    let skip_parens = |i: &mut usize| {
+        if matches!(tokens.get(*i).map(|t| &t.tok), Some(lexer::Tok::LParen)) {
+            let mut depth = 0usize;
+            while *i < tokens.len() {
+                match tokens[*i].tok {
+                    lexer::Tok::LParen => depth += 1,
+                    lexer::Tok::RParen => {
+                        depth = depth.saturating_sub(1);
+                        *i += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                *i += 1;
+            }
+        }
+    };
+
+    let mut brace_depth = 0usize;
+    let mut in_export: Option<usize> = None;
+    let mut has_root_params = false;
+    let mut has_top_level_non_module = false;
+    let mut root_imports: Vec<(String, bool)> = Vec::new();
+    let mut root_derive_imports: Vec<String> = Vec::new();
+    let mut module_blocks: Vec<ScannedBlock> = Vec::new();
+    let mut block_stack: Vec<(usize, usize)> = Vec::new();
+    // The `#[when(...)]` conditions of the attributes immediately
+    // preceding the declaration at the cursor. A false one means the
+    // declaration is not part of this target's module, so an import it
+    // wraps loads no module and contributes no dependency (modules
+    // specification section 11; surface syntax v2 section 14 spells the
+    // condition as an attribute).
+    let mut pending_when: Option<bool> = None;
+    let mut i = 0usize;
+
     while i < tokens.len() {
+        let at_decl_boundary = i == 0
+            || matches!(
+                tokens[i - 1].tok,
+                lexer::Tok::LBrace
+                    | lexer::Tok::Semicolon
+                    | lexer::Tok::Attr { .. }
+                    | lexer::Tok::InnerAttr { .. }
+            );
         match &tokens[i].tok {
-            lexer::Tok::Module => {
+            lexer::Tok::LBrace => {
+                brace_depth += 1;
                 i += 1;
-                // `export module X` names a module to re-export; it does
-                // not declare one (surface grammar local amendments
-                // section 11).
-                let exported = i >= 2 && matches!(tokens[i - 2].tok, lexer::Tok::Export);
-                if exported {
+            }
+            lexer::Tok::RBrace => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if in_export.is_some_and(|d| brace_depth < d) {
+                    in_export = None;
+                }
+                while block_stack.last().is_some_and(|&(_, open_d)| brace_depth == open_d) {
+                    block_stack.pop();
+                }
+                i += 1;
+            }
+            lexer::Tok::Export => {
+                if at_decl_boundary && in_export.is_none() {
+                    in_export = Some(brace_depth);
+                }
+                if brace_depth == 1 && block_stack.is_empty() {
+                    has_top_level_non_module = true;
+                }
+                i += 1;
+            }
+            lexer::Tok::Module => {
+                if in_export.is_some() {
+                    i += 1;
                     let _ = path_at(&mut i);
                     continue;
                 }
-                let name = path_at(&mut i).unwrap_or_default();
-                modules.push((name, Vec::new()));
-            }
-            lexer::Tok::Import => {
+                if !at_decl_boundary {
+                    i += 1;
+                    continue;
+                }
                 i += 1;
-                let stage = matches!(tokens.get(i).map(|t| &t.tok), Some(lexer::Tok::Stage));
-                if stage {
+                if brace_depth == 1
+                    && block_stack.is_empty()
+                    && matches!(tokens.get(i).map(|t| &t.tok), Some(lexer::Tok::LParen))
+                {
+                    has_root_params = true;
+                    skip_parens(&mut i);
+                    continue;
+                }
+                let open_depth = brace_depth;
+                let Some(local_path) = path_at(&mut i) else {
+                    continue;
+                };
+                skip_parens(&mut i);
+                if matches!(tokens.get(i).map(|t| &t.tok), Some(lexer::Tok::Where)) {
                     i += 1;
                 }
-                let Some(name) = path_at(&mut i) else { continue };
-                // The import's `when` clauses run to the end of the
-                // declaration. A clause the scan cannot read is treated as
-                // live: the parser reports it in full when it reaches the
-                // declaration, and the checker prunes from that syntax.
-                let mut clauses: Vec<crate::ast::Term> = Vec::new();
-                let mut j = i;
-                while j < tokens.len() {
-                    match &tokens[j].tok {
-                        lexer::Tok::Semicolon | lexer::Tok::Eof => break,
-                        lexer::Tok::VarId(w) if w == "when" => {
-                            match crate::parser::parse_when_clause(tokens, j) {
-                                Some((term, end)) => {
-                                    clauses.push(term);
-                                    j = end;
-                                }
-                                None => {
-                                    clauses.clear();
+                let parent_block = block_stack.last().map(|&(idx, _)| idx);
+                let block_idx = module_blocks.len();
+                module_blocks.push(ScannedBlock {
+                    local_path,
+                    parent_block,
+                    imports: Vec::new(),
+                    derive_imports: Vec::new(),
+                });
+                if matches!(tokens.get(i).map(|t| &t.tok), Some(lexer::Tok::LBrace)) {
+                    block_stack.push((block_idx, open_depth));
+                    brace_depth += 1;
+                    i += 1;
+                }
+            }
+            lexer::Tok::VarId(s)
+                if s == "use"
+                    && at_decl_boundary
+                    && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(lexer::Tok::Meta)) =>
+            {
+                if brace_depth == 1 && block_stack.is_empty() {
+                    has_top_level_non_module = true;
+                }
+                i += 2;
+                let Some(name) = path_at(&mut i) else {
+                    continue;
+                };
+                let target_imps = if let Some(&(block_idx, _)) = block_stack.last() {
+                    &mut module_blocks[block_idx].imports
+                } else {
+                    &mut root_imports
+                };
+                if !target_imps.iter().any(|(n, _)| *n == name) {
+                    target_imps.push((name, true));
+                }
+            }
+            // Keep the lightweight dependency scan in sync with the
+            // witness helpers added by the full parser.
+            tok if (matches!(tok, lexer::Tok::Meta) || matches!(tok, lexer::Tok::VarId(s) if s == "throw"))
+                && matches!(tokens.get(i + 1).map(|t| &t.tok), Some(lexer::Tok::At))
+                && matches!(tokens.get(i + 2).map(|t| &t.tok), Some(lexer::Tok::LBrace))
+                && (matches!(tokens.get(i + 3).map(|t| &t.tok), Some(lexer::Tok::ConId(_)))
+                    || matches!(tokens.get(i + 4).map(|t| &t.tok), Some(lexer::Tok::QualSlash))) =>
+            {
+                let target = if let Some(&(block_idx, _)) = block_stack.last() {
+                    &mut module_blocks[block_idx].derive_imports
+                } else {
+                    &mut root_derive_imports
+                };
+                for name in ["effect/throw", "data/trace", "data/option", "data/list"] {
+                    if !target.iter().any(|m| m == name) {
+                        target.push(name.to_owned());
+                    }
+                }
+                i += 1;
+            }
+            lexer::Tok::Import => {
+                if brace_depth == 1 && block_stack.is_empty() {
+                    has_top_level_non_module = true;
+                }
+                let condition = pending_when.take().unwrap_or(true);
+                i += 1;
+                if !condition {
+                    let _ = path_at(&mut i);
+                    continue;
+                }
+                let Some(name) = path_at(&mut i) else {
+                    continue;
+                };
+                let target_imps = if let Some(&(block_idx, _)) = block_stack.last() {
+                    &mut module_blocks[block_idx].imports
+                } else {
+                    &mut root_imports
+                };
+                if !target_imps.iter().any(|(n, _)| *n == name) {
+                    target_imps.push((name, false));
+                }
+            }
+            // A deriving clause loads the deriver module the base declares
+            // for its class (`meta/derive/to-json` for `ToJSON`), like the
+            // module's own imports, so its rule runs.
+            lexer::Tok::VarId(s) if s == "deriving" => {
+                if brace_depth == 1 && block_stack.is_empty() {
+                    has_top_level_non_module = true;
+                }
+                i += 1;
+                let mut classes: Vec<String> = Vec::new();
+                if matches!(tokens.get(i).map(|t| &t.tok), Some(lexer::Tok::LParen)) {
+                    let mut depth = 0usize;
+                    while let Some(t) = tokens.get(i) {
+                        i += 1;
+                        match &t.tok {
+                            lexer::Tok::LParen => depth += 1,
+                            lexer::Tok::RParen => {
+                                depth -= 1;
+                                if depth == 0 {
                                     break;
                                 }
                             }
+                            lexer::Tok::ConId(c)
+                                if !matches!(tokens.get(i).map(|n| &n.tok), Some(lexer::Tok::QualSlash)) =>
+                            {
+                                classes.push(c.clone());
+                            }
+                            _ => {}
                         }
-                        _ => j += 1,
                     }
+                } else if let Some(path) = path_at(&mut i) {
+                    classes.push(path.rsplit('/').next().unwrap_or_default().to_string());
                 }
-                i = j;
-                let live = match crate::core::WhenCond::lower(&clauses) {
-                    Ok(cond) => cond.holds(profile),
-                    Err(_) => true,
+                let target = if let Some(&(block_idx, _)) = block_stack.last() {
+                    &mut module_blocks[block_idx].derive_imports
+                } else {
+                    &mut root_derive_imports
                 };
-                if live {
-                    if let Some((_, imps)) = modules.last_mut() {
-                        if !imps.iter().any(|(n, _)| *n == name) {
-                            imps.push((name, stage));
-                        }
+                for module in classes.iter().filter_map(|c| deriver_module(c)) {
+                    if !target.contains(&module) {
+                        target.push(module);
                     }
                 }
             }
-            _ => i += 1,
+            lexer::Tok::Attr { name, args } if name == "derive" => {
+                let target = if let Some(&(block_idx, _)) = block_stack.last() {
+                    &mut module_blocks[block_idx].derive_imports
+                } else {
+                    &mut root_derive_imports
+                };
+                let classes = args.as_deref().unwrap_or_default().split(|c: char| !c.is_alphanumeric());
+                for module in classes.filter_map(deriver_module) {
+                    if !target.contains(&module) {
+                        target.push(module);
+                    }
+                }
+                i += 1;
+            }
+            lexer::Tok::Semicolon => {
+                if in_export.is_some_and(|d| brace_depth == d) {
+                    in_export = None;
+                }
+                i += 1;
+            }
+            lexer::Tok::Attr { name, args } if name == "when" => {
+                let holds = match profile {
+                    Some(p) => args
+                        .as_deref()
+                        .map(|text| crate::core::when_clause_holds(text, p).unwrap_or(true))
+                        .unwrap_or(false),
+                    None => true,
+                };
+                pending_when = Some(pending_when.unwrap_or(true) && holds);
+                i += 1;
+            }
+            // An attribute the base declares with `meta attr` (in the module
+            // `meta/attr/` and its name) loads that module, like a deriving
+            // clause loads its deriver, so the attribute's rules run.
+            lexer::Tok::Attr { name, .. } | lexer::Tok::InnerAttr { name, .. } => {
+                let module = format!("meta/attr/{name}");
+                if base_declares_module(&module) {
+                    let target = if let Some(&(block_idx, _)) = block_stack.last() {
+                        &mut module_blocks[block_idx].derive_imports
+                    } else {
+                        &mut root_derive_imports
+                    };
+                    if !target.contains(&module) {
+                        target.push(module);
+                    }
+                }
+                i += 1;
+            }
+            lexer::Tok::Eof => {
+                i += 1;
+            }
+            _ => {
+                if brace_depth == 1 && block_stack.is_empty() {
+                    has_top_level_non_module = true;
+                }
+                i += 1;
+            }
         }
     }
-    ScannedFile { modules }
+
+    let is_multi_wrapper = allow_multi_wrapper
+        && !has_root_params
+        && !has_top_level_non_module
+        && !module_blocks.is_empty();
+    let mut modules: Vec<(String, Vec<(String, bool)>)> = Vec::new();
+    let mut nested: HashMap<String, (String, String)> = HashMap::new();
+    let mut full_names: Vec<String> = Vec::with_capacity(module_blocks.len());
+    let mut local_rels: Vec<String> = Vec::with_capacity(module_blocks.len());
+    let with_derived = |module: &str, mut imports: Vec<(String, bool)>, derived: Vec<String>| {
+        for name in derived {
+            if name != module && !imports.iter().any(|(n, _)| *n == name) {
+                imports.push((name, false));
+            }
+        }
+        imports
+    };
+
+    if is_multi_wrapper {
+        for block in module_blocks {
+            let (full, rel) = match block.parent_block {
+                None => (block.local_path.clone(), block.local_path),
+                Some(p) => {
+                    let parent_full = &full_names[p];
+                    let full = format!("{parent_full}/{}", block.local_path);
+                    let rel = if local_rels[p].is_empty() {
+                        block.local_path.clone()
+                    } else {
+                        format!("{}/{}", local_rels[p], block.local_path)
+                    };
+                    nested.insert(full.clone(), (parent_full.clone(), block.local_path));
+                    (full, rel)
+                }
+            };
+            full_names.push(full.clone());
+            local_rels.push(rel);
+            let imports = with_derived(&full, block.imports, block.derive_imports);
+            modules.push((full, imports));
+        }
+    } else {
+        if !default_root.is_empty() {
+            modules.push((default_root.to_string(), with_derived(default_root, root_imports, root_derive_imports)));
+        }
+        for block in module_blocks {
+            let (parent_full, rel) = match block.parent_block {
+                None => (default_root.to_string(), block.local_path.clone()),
+                Some(p) => {
+                    let parent_full = full_names[p].clone();
+                    let rel = format!("{}/{}", local_rels[p], block.local_path);
+                    (parent_full, rel)
+                }
+            };
+            let full = if parent_full.is_empty() {
+                block.local_path.clone()
+            } else {
+                format!("{parent_full}/{}", block.local_path)
+            };
+            if !parent_full.is_empty() {
+                nested.insert(full.clone(), (parent_full, rel.clone()));
+            }
+            full_names.push(full.clone());
+            local_rels.push(rel);
+            let imports = with_derived(&full, block.imports, block.derive_imports);
+            modules.push((full, imports));
+        }
+    }
+
+    ScannedFile { modules, nested }
+}
+
+/// The dependency modules a build checks against their packages' compiled
+/// interfaces: each module's interface and the header module it describes.
+#[derive(Default)]
+struct ImportedPackages {
+    /// Objects selected by an import rather than a command-line flag.
+    discovered: Vec<PathBuf>,
+    ifaces: HashMap<String, crate::interface::Iface>,
+    headers: HashMap<String, crate::ast::Module>,
+    // Link-only metadata in the archive, never a second copy of an
+    // admitted module. Even an empty entry means the archive was read.
+    companions: HashMap<PathBuf, Vec<crate::interface::Iface>>,
+    templates: HashMap<PathBuf, Vec<crate::core::FnDef>>,
+}
+
+impl ImportedPackages {
+    /// Admit the whole package at its first reachable module. A bad
+    /// installation is an error even if its sources remain on disk.
+    fn discover(
+        &mut self,
+        object: &Path,
+        package: &ResolvedPackage,
+        profile: &crate::core::TargetProfile,
+    ) -> Result<HashMap<String, (Vec<String>, Option<String>)>> {
+        let loaded = import_package_interfaces(&[object.to_owned()], profile)?;
+        if loaded.headers.len() != package.modules.len()
+            || !package.modules.iter().all(|m| loaded.headers.contains_key(&m.name))
+        {
+            return Err(Error::plain(format!(
+                "{}: installed object does not provide the modules of {}; run `cinch pkg install`",
+                object.display(), package.name
+            )));
+        }
+        if let Some(name) = loaded.headers.keys().find(|n| self.headers.contains_key(*n)) {
+            return Err(Error::plain(format!("multiple package objects provide module {name}")));
+        }
+        let imports = loaded.module_imports();
+        self.discovered.push(object.to_owned());
+        self.headers.extend(loaded.headers);
+        self.ifaces.extend(loaded.ifaces);
+        self.templates.extend(loaded.templates);
+        self.companions.extend(loaded.companions);
+        Ok(imports)
+    }
+
+    /// Each imported module's imports and enclosing module, as its
+    /// interface records them, with the deriver and `meta attr` modules
+    /// its deriving clauses and attributes load, as the source scan adds
+    /// them (`deriver_module`), so their rules run for it.
+    fn module_imports(&self) -> HashMap<String, (Vec<String>, Option<String>)> {
+        self.headers
+            .iter()
+            .map(|(name, module)| {
+                let mut imports: Vec<String> = module
+                    .imports
+                    .iter()
+                    .map(|import| import.path.segments.iter().map(|s| s.text.as_str()).collect::<Vec<_>>().join("/"))
+                    .collect();
+                let mut implicit = Vec::new();
+                for decl in &module.decls {
+                    implicit_rule_imports(decl, &mut implicit);
+                }
+                for derived in implicit {
+                    if derived != *name && !imports.contains(&derived) {
+                        imports.push(derived);
+                    }
+                }
+                (name.clone(), (imports, module.parent_module.clone()))
+            })
+            .collect()
+    }
+}
+
+/// The modules a declaration loads without an `import`, as the source scan
+/// finds them: the deriver of each class its deriving clause or
+/// `#[derive(..)]` names, and the `meta/attr/<name>` module of each
+/// attribute the base declares.
+#[crate::grows_stack]
+fn implicit_rule_imports(decl: &crate::ast::Decl, out: &mut Vec<String>) {
+    use crate::ast::Decl;
+    fn class_name(path: &crate::ast::ConPath) -> String {
+        let last = path.segments.last().map(|s| s.text.as_str()).unwrap_or_default();
+        last.rsplit(['/', '.']).next().unwrap_or_default().to_string()
+    }
+    let mut push = |module: Option<String>| {
+        if let Some(module) = module.filter(|m| !out.contains(m)) {
+            out.push(module);
+        }
+    };
+    match decl {
+        Decl::Data(data) => data.deriving.iter().for_each(|item| push(deriver_module(&class_name(&item.class)))),
+        Decl::Codata(codata) => codata.deriving.iter().for_each(|item| push(deriver_module(&class_name(&item.class)))),
+        Decl::OpenData(open) => open.deriving.iter().for_each(|item| push(deriver_module(&class_name(&item.class)))),
+        Decl::Attributed { attrs, inner } => {
+            for attr in attrs {
+                let name = attr.name();
+                if name == "derive" {
+                    for class in attr.args.as_deref().unwrap_or_default().split(|c: char| !c.is_alphanumeric()) {
+                        push(deriver_module(class));
+                    }
+                }
+                let module = format!("meta/attr/{name}");
+                push(base_declares_module(&module).then_some(module));
+            }
+            implicit_rule_imports(inner, out);
+        }
+        _ => {}
+    }
+}
+
+fn decode_imported_header(iface: &crate::interface::Iface) -> std::result::Result<Option<crate::ast::Module>, String> {
+    let (Some(table), Some(provenance)) = (iface.exports.extra.get("native_module"), iface.provenance.as_ref()) else {
+        return Ok(None);
+    };
+    let parent = match iface.exports.extra.get("parent_module") {
+        Some(crate::interface::JsonValue::Str(parent)) => Some(parent.clone()),
+        _ => None,
+    };
+    crate::native_wire::decode_module(table, provenance, parent).map(|header| Some(header.module))
+}
+
+/// Admit the package objects' interfaces for checking (design/
+/// interface-checking.md section 4.2) and rebuild each module's headers.
+/// A package this compiler did not build, one built for another target
+/// profile, or a module whose contract the importer cannot validate in
+/// full is refused: the build never falls back to the dependency's source.
+fn import_package_interfaces(objects: &[PathBuf], profile: &crate::core::TargetProfile) -> Result<ImportedPackages> {
+    let mut imported = ImportedPackages::default();
+    let expected_profile = checking_profile(profile);
+    for object in objects {
+        let cpk = package_execution_path(object);
+        let provided: HashSet<String> = package_object_modules(object)?.into_iter().collect();
+        let refuse = |message: String| Error::plain(format!("{}: cannot check against this package: {message}", cpk.display()));
+        let execution = read_package_execution(object)?;
+        if execution.get("checking_profile").and_then(serde_json::Value::as_str) != Some(expected_profile.as_str()) {
+            return Err(refuse(format!(
+                "it was built for another target profile than this build's {} ({}); rebuild it for this target",
+                profile.name, profile.triple
+            )));
+        }
+        let (interfaces, abi) = crate::package_interfaces::read_interfaces_with_abi(&cpk)?;
+        let table = crate::ifaceopt::from_verified_package(&cpk, &interfaces, abi.as_ref())?;
+        imported.templates.insert(cpk.clone(), table.templates);
+        let companions = imported.companions.entry(cpk.clone()).or_default();
+        for (iface, _) in interfaces {
+            if !provided.contains(&iface.module) {
+                companions.push(iface);
+                continue;
+            }
+            let compiler = env!("CARGO_PKG_VERSION");
+            if iface.compiler != compiler {
+                return Err(refuse(format!("module {} was built by cinch {}, and this is cinch {compiler}", iface.module, iface.compiler)));
+            }
+            // Every value's contract must carry its resolved scheme, or the
+            // replayed header could not be validated against it. The values
+            // without one are proofs (propositions as types), refinement-typed
+            // signatures and numeric preconditions, named evidence and
+            // value-indexed quantifiers: later slices of the importer.
+            if let Some(value) = iface.exports.values.iter().find(|value| value.resolved.is_none()) {
+                return Err(refuse(format!(
+                    "{}.{} : {} has no resolved scheme in its interface, and checking against interfaces \
+                     does not yet import proofs, refinements, named evidence or value-indexed types",
+                    iface.module, value.name, value.scheme
+                )));
+            }
+            let header = decode_imported_header(&iface).map_err(refuse)?.ok_or_else(|| {
+                refuse(format!("module {} carries no declaration table", iface.module))
+            })?;
+            iface.admit_seals().map_err(refuse)?;
+            imported.headers.insert(iface.module.clone(), header);
+            if let Some(first) = imported.ifaces.insert(iface.module.clone(), iface) {
+                return Err(refuse(format!("multiple package objects provide module {}", first.module)));
+            }
+        }
+    }
+    Ok(imported)
+}
+
+/// What a package's checked contracts depend on besides its sources and
+/// the compiler: the target profile and the build profiles derived from
+/// it, which select conditional declarations, `prim` bodies and the word
+/// size. A package records it, and checking against the package's
+/// interface requires the consumer's to be the same.
+pub(crate) fn checking_profile(profile: &crate::core::TargetProfile) -> String {
+    format!("target={profile:?}\nbuild={:?}", crate::core::BuildProfiles::of_target(profile))
+}
+
+/// The build's lowering scope. Linking package objects defaults to a
+/// whole-program build, which unfolds and specializes their templates and
+/// bodies; a narrower scope keeps the packages' exports opaque. Anything else
+/// is module-scoped unless `--lowering-scope` says otherwise.
+fn effective_lowering_scope(opts: &DriverOptions) -> Result<crate::interface::LoweringScope> {
+    use crate::interface::LoweringScope;
+    match opts.lowering_scope {
+        None if !opts.package_objects.is_empty() => Ok(LoweringScope::Whole),
+        None => Ok(LoweringScope::Module),
+        Some(scope) => Ok(scope),
+    }
+}
+
+/// The fixity table a module exports, as its interface records it.
+fn exported_fixity_table(iface: &crate::interface::Iface) -> Result<FixityTable> {
+    let mut table = FixityTable::default();
+    for fixity in &iface.exports.fixities {
+        let assoc = match fixity.assoc.as_str() {
+            "left" => crate::ast::Assoc::Left,
+            "right" => crate::ast::Assoc::Right,
+            _ => crate::ast::Assoc::None,
+        };
+        let prec = u8::try_from(fixity.prec).map_err(|_| Error::plain(format!("{}: invalid precedence for {}", iface.module, fixity.op)))?;
+        table.insert(&fixity.op, assoc, prec)?;
+    }
+    Ok(table)
+}
+
+/// The file each module's interface records as its provenance: the
+/// package name and the module's manifest path, so an artifact never
+/// carries a machine-local path. A module outside every manifest keeps the
+/// path the driver discovered.
+fn provenance_files(project: &Project) -> HashMap<String, String> {
+    let mut files = project.display.clone();
+    for (_, _, package) in &project.packages {
+        for m in &package.modules {
+            files.entry(m.name.clone()).or_insert_with(|| format!("{}/{}", package.name, m.path));
+        }
+    }
+    files
 }
 
 /// A resolved multi-file project: modules in dependency order (imports
@@ -1484,15 +2435,17 @@ fn scan_source_tokens(tokens: &[lexer::Token], profile: &crate::core::TargetProf
 struct Project {
     /// Module name to the file declaring it (a file may declare several).
     module_file: HashMap<String, PathBuf>,
+    /// Source file path (`key`) to its derived default root module name.
+    file_root: HashMap<String, String>,
+    /// Whether a file allows standalone multi-module wrapper collapsing.
+    file_allow_multi: HashMap<String, bool>,
     /// Every resolved package the project contains: the root project's
-    /// own `.cinchpkg` and each vendored dependency, resolved for the
+    /// own `package.toml` (or workspace `packages.toml`) and each vendored dependency, resolved for the
     /// target (design/base-as-a-package.md sections 4.1 to 4.4).
     packages: Vec<(PathBuf, Package, ResolvedPackage)>,
     /// Module to the package that declares it. A module outside every
     /// manifest has no owner, which keeps single-file projects working.
     owner: HashMap<String, String>,
-    /// Modules another package may import (section 4.2).
-    exposed: HashMap<String, bool>,
     /// Per-package preludes: a module whose package names one sees that
     /// module injected instead of the default facade (section 3).
     module_preludes: HashMap<String, String>,
@@ -1504,6 +2457,8 @@ struct Project {
     entry_modules: Vec<String>,
     /// Module names in dependency order.
     order: Vec<String>,
+    /// Condensed intra-package module SCCs in dependency-first order.
+    sccs: Vec<Vec<String>>,
     /// What each profile of the build resolves for this project
     /// (design/base-as-a-package.md, "Host and target are different
     /// questions"). The compilation uses the target's answer; the host's
@@ -1514,6 +2469,9 @@ struct Project {
     /// module graph, so which refusal they deserve is decided once the
     /// build knows which modules are compile-time code.
     host_only: Vec<HostOnlyImport>,
+    /// Dependency module to the file name diagnostics print for it
+    /// (`<package>/<package-relative path>`).
+    display: HashMap<String, String>,
 }
 
 /// An `import M` that names a module the host resolution contains and the
@@ -1536,6 +2494,10 @@ fn index_dir_modules(
     dir: &Path,
     loaded: &HashMap<String, String>,
     edits: Option<&BTreeMap<String, String>>,
+    manifest_paths: &HashMap<PathBuf, String>,
+    artifact_dirs: &HashSet<PathBuf>,
+    artifact_files: &HashSet<PathBuf>,
+    profile: &crate::core::TargetProfile,
 ) -> HashMap<String, Vec<PathBuf>> {
     let mut index: HashMap<String, Vec<PathBuf>> = HashMap::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -1551,12 +2513,13 @@ fn index_dir_modules(
                     path.file_name().and_then(|n| n.to_str()),
                     Some(".git" | "target" | "build" | "node_modules")
                 );
-                if !skip {
+                if !skip && !artifact_dirs.contains(&path) {
                     stack.push(path);
                 }
                 continue;
             }
             if path.extension().and_then(|s| s.to_str()) != Some("cinch")
+                || artifact_files.contains(&path)
                 || loaded.contains_key(path.to_string_lossy().as_ref())
             {
                 continue;
@@ -1564,7 +2527,16 @@ fn index_dir_modules(
             let Ok(src) = read_project_source(&path, edits) else {
                 continue;
             };
-            let Ok(scanned) = scan_file(&src, &path.display().to_string()) else {
+            let default_root = derive_root_module_name(&path, Some(dir), Some(manifest_paths));
+            let is_manifest = manifest_paths.contains_key(&path)
+                || std::fs::canonicalize(&path).is_ok_and(|c| manifest_paths.contains_key(&c));
+            let Ok(scanned) = scan_file_with_root_opts(
+                &src,
+                &path.display().to_string(),
+                &default_root,
+                !is_manifest,
+                profile,
+            ) else {
                 continue;
             };
             for (m, _) in &scanned.modules {
@@ -1689,7 +2661,7 @@ impl LinkPlan {
                 if !consent.iter().any(|c| c == &package.name) {
                     return Err(Error::plain(format!(
                         "{}: the manifest asks for raw link words ({}); this project has not \
-                         consented. Add \"raw_link\": [\"{}\"] to the root .cinchpkg, or pass \
+                         consented. Add raw_link = [\"{}\"] to the root package.toml, or pass \
                          --allow-raw-link {}",
                         package.name,
                         package.link.raw_ldflags.join(" "),
@@ -1868,57 +2840,295 @@ fn lock_native_words(
     out
 }
 
-/// Every package manifest a project contains: the project's own
-/// `.cinchpkg`, then each vendored dependency's. A manifest that sits
-/// under `vendor/` is a dependency; anything else is the project.
-fn discover_manifests(dir: &Path) -> Result<Vec<(PathBuf, String)>> {
-    let mut found: Vec<(PathBuf, String)> = Vec::new();
-    let root = dir.join(".cinchpkg");
-    if root.is_file() {
-        let text = std::fs::read_to_string(&root)
-            .map_err(|e| Error::plain(format!("{}: {e}", root.display())))?;
-        found.push((dir.to_path_buf(), text));
+struct DiscoveredManifest {
+    package_dir: PathBuf,
+    manifest_path: PathBuf,
+    text: String,
+    is_vendor: bool,
+}
+
+fn scan_vendor_manifests(vendor: &Path, out: &mut Vec<DiscoveredManifest>) -> Result<()> {
+    if !vendor.is_dir() {
+        return Ok(());
     }
-    let vendor = dir.join("vendor");
-    if vendor.is_dir() {
-        let mut stack = vec![vendor];
-        while let Some(current) = stack.pop() {
-            let entries = match std::fs::read_dir(&current) {
-                Ok(e) => e,
-                Err(_) => continue,
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.file_name().and_then(|n| n.to_str()) == Some(".cinchpkg") {
-                    let text = std::fs::read_to_string(&path)
-                        .map_err(|e| Error::plain(format!("{}: {e}", path.display())))?;
-                    let package_dir = path
-                        .parent()
-                        .map(|p| p.to_path_buf())
-                        .unwrap_or_else(|| current.clone());
-                    found.push((package_dir, text));
-                }
+    let mut stack = vec![vendor.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let entries = match std::fs::read_dir(&current) {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|n| n.to_str())
+                == Some(crate::manifest::PACKAGE_MANIFEST)
+            {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| Error::plain(format!("{}: {e}", path.display())))?;
+                let package_dir = path
+                    .parent()
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| current.clone());
+                out.push(DiscoveredManifest {
+                    package_dir,
+                    manifest_path: path,
+                    text,
+                    is_vendor: true,
+                });
             }
         }
     }
-    found.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(found)
+    Ok(())
+}
+
+fn same_dir(left: &Path, right: &Path) -> bool {
+    match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => left == right,
+    }
+}
+
+/// Every package manifest a project contains: the project's own
+/// `package.toml` (or workspace `packages.toml` members and inline packages),
+/// then each vendored dependency's `package.toml`. A manifest that sits
+/// under `vendor/` is a dependency; anything else is the project or workspace.
+fn discover_manifests(dir: &Path) -> Result<Vec<DiscoveredManifest>> {
+    let mut non_vendor: Vec<DiscoveredManifest> = Vec::new();
+    let mut vendor_found: Vec<DiscoveredManifest> = Vec::new();
+    let mut seen_non_vendor: Vec<PathBuf> = Vec::new();
+
+    let root = dir.join(crate::manifest::PACKAGE_MANIFEST);
+    if root.is_file() {
+        let text = std::fs::read_to_string(&root)
+            .map_err(|e| Error::plain(format!("{}: {e}", root.display())))?;
+        non_vendor.push(DiscoveredManifest {
+            package_dir: dir.to_path_buf(),
+            manifest_path: root,
+            text,
+            is_vendor: false,
+        });
+        seen_non_vendor.push(dir.to_path_buf());
+    }
+
+    let ws_path = dir.join(crate::manifest::WORKSPACE_MANIFEST);
+    if ws_path.is_file() {
+        let ws_text = std::fs::read_to_string(&ws_path)
+            .map_err(|e| Error::plain(format!("{}: {e}", ws_path.display())))?;
+        let ws = crate::manifest::WorkspaceManifest::parse(&ws_text)
+            .map_err(|e| Error::plain(format!("{}: {e}", ws_path.display())))?;
+        for member_dir in ws.expand_members(dir)? {
+            let member_manifest = member_dir.join(crate::manifest::PACKAGE_MANIFEST);
+            if member_manifest.is_file()
+                && !seen_non_vendor.iter().any(|prev| same_dir(prev, &member_dir))
+            {
+                let text = std::fs::read_to_string(&member_manifest)
+                    .map_err(|e| Error::plain(format!("{}: {e}", member_manifest.display())))?;
+                non_vendor.push(DiscoveredManifest {
+                    package_dir: member_dir.clone(),
+                    manifest_path: member_manifest,
+                    text,
+                    is_vendor: false,
+                });
+                seen_non_vendor.push(member_dir.clone());
+            }
+            scan_vendor_manifests(&member_dir.join("vendor"), &mut vendor_found)?;
+        }
+        for (rel_dir, inline_json) in &ws.inline_packages {
+            let pkg_dir = if rel_dir == Path::new(".") {
+                dir.to_path_buf()
+            } else {
+                dir.join(rel_dir)
+            };
+            let toml_text = crate::manifest::manifest_to_toml(inline_json)
+                .map_err(|e| Error::plain(format!("{}: {e}", ws_path.display())))?;
+            non_vendor.push(DiscoveredManifest {
+                package_dir: pkg_dir,
+                manifest_path: ws_path.clone(),
+                text: toml_text,
+                is_vendor: false,
+            });
+        }
+    }
+
+    scan_vendor_manifests(&dir.join("vendor"), &mut vendor_found)?;
+
+    non_vendor.sort_by(|a, b| a.package_dir.cmp(&b.package_dir));
+    vendor_found.sort_by(|a, b| a.package_dir.cmp(&b.package_dir));
+    non_vendor.extend(vendor_found);
+    Ok(non_vendor)
 }
 
 /// Every manifest a project contains, parsed once. Both profiles of the
 /// build resolve these, and a refusal reads the declarations they carry,
 /// so the discovery and the parse happen here rather than per profile.
-fn project_manifests(dir: &Path) -> Result<Vec<(PathBuf, Package)>> {
+/// Also returns the directories of the dependency manifests: the project's
+/// dependencies, as opposed to its own packages.
+///
+/// A `[dependencies]` entry with a path source names a package wherever it
+/// lives, so the loader follows it from the manifest that declares it, the
+/// way the source path does (`design/package-management.md`, "Sources"),
+/// instead of requiring the package to be vendored under the project. A
+/// followed package is a dependency of the whole project, so it joins the
+/// vendored set: its modules are dependency modules, and its sources are
+/// checked the way a vendored dependency's are.
+fn project_manifests(dir: &Path) -> Result<(Vec<(PathBuf, Package)>, HashSet<PathBuf>)> {
     let mut out: Vec<(PathBuf, Package)> = Vec::new();
-    for (package_dir, text) in discover_manifests(dir)? {
-        let pkg = Package::parse(&text).map_err(|e| {
-            Error::plain(format!("{}: {e}", package_dir.join(".cinchpkg").display()))
+    let mut vendored: HashSet<PathBuf> = HashSet::new();
+    let mut local_names: HashSet<String> = HashSet::new();
+    // Every package name the project already has, from its own manifests or
+    // an installed `vendor/` copy: a path dependency that names one of these
+    // is the copy already loaded, not a second one. Names reached by path
+    // are kept apart (`followed`) so that a second path for the same name is
+    // compared with the first instead of being taken for the installed copy.
+    let mut names: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut pending: Vec<PathDependency> = Vec::new();
+    for entry in discover_manifests(dir)? {
+        let canonical = std::fs::canonicalize(&entry.package_dir)
+            .unwrap_or_else(|_| entry.package_dir.clone());
+        if !seen.insert(canonical) {
+            continue;
+        }
+        let pkg = Package::parse(&entry.text).map_err(|e| {
+            Error::plain(format!("{}: {e}", entry.manifest_path.display()))
         })?;
-        out.push((package_dir, pkg));
+        if entry.is_vendor {
+            if local_names.contains(&pkg.name) {
+                continue;
+            }
+            vendored.insert(entry.package_dir.clone());
+        } else {
+            local_names.insert(pkg.name.clone());
+        }
+        names.insert(pkg.name.clone());
+        // The project's own manifests are the ones a build resolves from:
+        // their path dependencies must exist. A vendored manifest's paths
+        // describe the project it was installed from, so it contributes no
+        // directory of its own; the packages it names are reached from the
+        // project's manifests.
+        if !entry.is_vendor {
+            queue_path_dependencies(&entry, &pkg, true, &mut pending)?;
+        }
+        out.push((entry.package_dir, pkg));
     }
-    Ok(out)
+    // Then the packages those manifests reach by path, in directory order,
+    // so discovery does not depend on the order the declarations appear in.
+    let mut dependencies: Vec<(PathBuf, Package)> = Vec::new();
+    let mut pending = pending;
+    // The directory each followed name resolved to: one version per package
+    // name, as `pkg::LocalPlanner` enforces, so two paths that disagree are
+    // refused instead of the first one silently winning.
+    let mut followed: HashMap<String, PathBuf> = HashMap::new();
+    while let Some(dependency) = pending.pop() {
+        let declared = &dependency.declared;
+        let canonical = std::fs::canonicalize(&dependency.dir)
+            .unwrap_or_else(|_| dependency.dir.clone());
+        // The same name reached twice by path: one directory is one package,
+        // two are two contents for one name, which `pkg::LocalPlanner`
+        // refuses and so does this.
+        if let Some(previous) = followed.get(declared) {
+            if *previous == canonical {
+                continue;
+            }
+            return Err(Error::plain(format!(
+                "one version per package name: {declared} resolves to two different directories ({} and {}); keep one release of a package name in a closure",
+                previous.display(),
+                canonical.display()
+            )));
+        }
+        // An installed copy of the same package is already loaded: its
+        // manifest is the one `cinch pkg install` wrote, and the origin
+        // path it was installed from may not exist here any more. The name
+        // decides, before the path is touched.
+        if names.contains(declared) {
+            continue;
+        }
+        let manifest_path = dependency.dir.join(crate::manifest::PACKAGE_MANIFEST);
+        if !manifest_path.is_file() {
+            if dependency.strict {
+                return Err(Error::plain(format!(
+                    "{}: package {} declares path dependency `{}`, and {} has no {}",
+                    dependency.declared_by.0.display(),
+                    dependency.declared_by.1,
+                    dependency.path.display(),
+                    dependency.dir.display(),
+                    crate::manifest::PACKAGE_MANIFEST
+                )));
+            }
+            continue;
+        }
+        if !seen.insert(canonical.clone()) {
+            continue;
+        }
+        let text = std::fs::read_to_string(&manifest_path)
+            .map_err(|e| Error::plain(format!("{}: {e}", manifest_path.display())))?;
+        let pkg = Package::parse(&text).map_err(|e| {
+            Error::plain(format!("{}: {e}", manifest_path.display()))
+        })?;
+        // The package found at the path must be the one the entry names,
+        // which is the check the source resolver makes too
+        // (`pkg::Planner::check_dependency`).
+        if &pkg.name != declared {
+            return Err(Error::plain(format!(
+                "{}: declares a dependency on {declared}, but {} provides package {}",
+                manifest_path.display(),
+                dependency.dir.display(),
+                pkg.name
+            )));
+        }
+        let entry = DiscoveredManifest {
+            package_dir: dependency.dir,
+            manifest_path,
+            text,
+            is_vendor: true,
+        };
+        queue_path_dependencies(&entry, &pkg, false, &mut pending)?;
+        followed.insert(pkg.name.clone(), canonical);
+        vendored.insert(entry.package_dir.clone());
+        dependencies.push((entry.package_dir, pkg));
+    }
+    dependencies.sort_by(|a, b| a.0.cmp(&b.0));
+    out.extend(dependencies);
+    Ok((out, vendored))
+}
+
+/// A `[dependencies]` path entry the loader has yet to resolve: the name it
+/// declares, the directory the declaring manifest points at, the path as
+/// written (for a diagnostic), whether the declaring manifest is one of the
+/// project's own, and the manifest that declared it.
+struct PathDependency {
+    declared: String,
+    dir: PathBuf,
+    path: PathBuf,
+    strict: bool,
+    declared_by: (PathBuf, String),
+}
+
+/// Queue the package directories `pkg` names as path dependencies, resolved
+/// from the manifest that declares them. With `strict` a declared path that
+/// is not a package is an error; otherwise a dependency this project already
+/// has another way is simply not followed from here.
+fn queue_path_dependencies(
+    entry: &DiscoveredManifest,
+    pkg: &Package,
+    strict: bool,
+    pending: &mut Vec<PathDependency>,
+) -> Result<()> {
+    for (declared, path) in &pkg.path_dependencies {
+        let dir = crate::pkg::resolve_dependency_dir(
+            &entry.package_dir,
+            &path.to_string_lossy(),
+        );
+        pending.push(PathDependency {
+            declared: declared.clone(),
+            dir,
+            path: path.clone(),
+            strict,
+            declared_by: (entry.manifest_path.clone(), pkg.name.clone()),
+        });
+    }
+    Ok(())
 }
 
 /// Resolve every package in a project for one profile, and refuse two
@@ -1931,7 +3141,10 @@ fn resolve_project_packages(
     let mut resolved: Vec<(PathBuf, Package, ResolvedPackage)> = Vec::new();
     for (package_dir, pkg) in manifests {
         let package = pkg.resolve(facts).map_err(|e| {
-            Error::plain(format!("{}: {e}", package_dir.join(".cinchpkg").display()))
+            Error::plain(format!(
+                "{}: {e}",
+                package_dir.join(crate::manifest::PACKAGE_MANIFEST).display()
+            ))
         })?;
         for m in &package.modules {
             if let Some((other_dir, _, other)) = resolved
@@ -2001,20 +3214,43 @@ fn read_project_source(
 fn load_project_for(
     entry_path: &Path,
     build: &crate::core::BuildProfiles,
+    parse_tokens: Option<&mut HashMap<String, Vec<lexer::Token>>>,
+    edits: Option<&BTreeMap<String, String>>,
+    no_stdlib_discovery: bool,
+) -> Result<Project> {
+    load_project_importing(entry_path, build, parse_tokens, edits, no_stdlib_discovery, None, &[])
+}
+
+/// In interface mode the manifest identifies installed modules. Only
+/// packages reached from the entry join the build and its cache keys.
+/// `building` names the modules being produced by a package install.
+fn load_project_importing(
+    entry_path: &Path,
+    build: &crate::core::BuildProfiles,
     mut parse_tokens: Option<&mut HashMap<String, Vec<lexer::Token>>>,
     edits: Option<&BTreeMap<String, String>>,
     no_stdlib_discovery: bool,
+    mut artifacts: Option<&mut ImportedPackages>,
+    building: &[String],
 ) -> Result<Project> {
     // Emitted code and its modules are the target: the compilation this
     // project describes is the target's.
     let profile = crate::core::condition_context(build, crate::core::BuildContext::Emitted);
     let target_facts = TargetFacts::of(profile);
-    let dir = entry_path
+    let entry_dir = entry_path
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_default();
+    let dir = crate::manifest::find_project_root(&entry_dir)
+        .unwrap_or_else(|| entry_dir.clone());
+    let manifest_root = crate::manifest::find_enclosing_workspace(&dir)
+        .unwrap_or_else(|| dir.clone());
     let mut sources: HashMap<String, String> = HashMap::new();
     let mut module_file: HashMap<String, PathBuf> = HashMap::new();
+    let mut file_root: HashMap<String, String> = HashMap::new();
+    let mut file_allow_multi: HashMap<String, bool> = HashMap::new();
+    let mut parent_of_all: HashMap<String, String> = HashMap::new();
+    let mut nested_ancestor_targets: HashSet<PathBuf> = HashSet::new();
     let mut imports: HashMap<String, Vec<String>> = HashMap::new();
     let mut entry_modules: Vec<String> = Vec::new();
     let mut host_only: Vec<HostOnlyImport> = Vec::new();
@@ -2026,20 +3262,11 @@ fn load_project_for(
     } else {
         stdlib_module_map(&target_facts)?
     };
-    // Packages: the root project's manifest plus every vendored
-    // dependency, resolved for this target, and resolved once more for
-    // the host so availability is a per-profile fact rather than a guess
-    // (design/base-as-a-package.md sections 2, 4.1 and 4.2). A project
-    // with no manifest resolves none, which keeps single-file programs
-    // and the test fixtures unchanged.
-    let manifests = project_manifests(&dir)?;
+    let (manifests, vendored_dirs) = project_manifests(&manifest_root)?;
     let packages = resolve_project_packages(&manifests, &target_facts)?;
     let (host, host_os_version_from_target) = host_facts(build);
     let (host_packages, host_unresolved) = match resolve_project_packages(&manifests, &host) {
         Ok(packages) => (packages, None),
-        // The host's resolution is a fact used for diagnostics, never the
-        // compilation, so its failure cannot fail a build: the build
-        // records that it had no host evidence instead.
         Err(e) => (Vec::new(), Some(e.to_string())),
     };
     let mut availability = ModuleAvailability::from_resolutions(&host_packages, &packages, &manifests);
@@ -2048,24 +3275,31 @@ fn load_project_for(
     let mut owner: HashMap<String, String> = HashMap::new();
     let mut exposed: HashMap<String, bool> = HashMap::new();
     let mut module_preludes: HashMap<String, String> = HashMap::new();
+    let mut manifest_paths: HashMap<PathBuf, String> = HashMap::new();
+    let mut manifest_mod_paths: HashMap<String, PathBuf> = HashMap::new();
+    for (m_name, stdlib_path) in &stdlib_modules {
+        manifest_paths.insert(stdlib_path.clone(), m_name.clone());
+        if let Ok(canon) = std::fs::canonicalize(stdlib_path) {
+            manifest_paths.insert(canon, m_name.clone());
+        }
+    }
     for (package_dir, _declared, package) in &packages {
         for m in &package.modules {
+            let mod_path = package_dir.join(&m.path);
+            manifest_paths.insert(mod_path.clone(), m.name.clone());
+            if let Ok(canon) = std::fs::canonicalize(&mod_path) {
+                manifest_paths.insert(canon, m.name.clone());
+            }
+            manifest_mod_paths.entry(m.name.clone()).or_insert(mod_path);
             owner.insert(m.name.clone(), package.name.clone());
             exposed.insert(m.name.clone(), m.exposed);
         }
         if matches!(package.prelude, PreludeSpec::None) {
-            // `prelude: none` is a decision per module, not the absence of
-            // one: recording it keeps the interface from claiming the
-            // default facade was imported when it was not.
             for m in &package.modules {
                 module_preludes.insert(m.name.clone(), String::new());
             }
         }
         if let PreludeSpec::Module(prelude) = &package.prelude {
-            // The injected module has to exist somewhere in the closure:
-            // a package naming a prelude nobody declares would otherwise
-            // fail much later as an unknown name in every module of the
-            // package.
             let declared_here = package.modules.iter().any(|m| &m.name == prelude);
             if !declared_here {
                 let elsewhere = packages
@@ -2082,9 +3316,6 @@ fn load_project_for(
             for m in &package.modules {
                 module_preludes.insert(m.name.clone(), prelude.clone());
             }
-            // The injected module has to be part of the compilation: a
-            // prelude the target resolves but nothing imports would
-            // otherwise never load.
             if let Some(m) = package.modules.iter().find(|m| &m.name == prelude) {
                 let path = package_dir.join(&m.path);
                 if path.exists() {
@@ -2093,21 +3324,201 @@ fn load_project_for(
             }
         }
     }
+    // How a diagnostic names a dependency module's file:
+    // `<package>/<package-relative path>`, whichever directory the package
+    // was installed in, so a check from source and a check from the
+    // package's interface print the same location.
+    let mut display: HashMap<String, String> = HashMap::new();
+    for (package_dir, _, package) in &packages {
+        if vendored_dirs.contains(package_dir) {
+            for m in &package.modules {
+                display.insert(m.name.clone(), format!("{}/{}", package.name, m.path));
+            }
+        }
+    }
+    if !stdlib_modules.is_empty() {
+        if let Some((dir, stdlib)) = stdlib_package()? {
+            for (name, path) in &stdlib_modules {
+                if let Ok(relative) = path.strip_prefix(&dir) {
+                    display
+                        .entry(name.clone())
+                        .or_insert_with(|| format!("{}/{}", stdlib.name, relative.display()));
+                }
+            }
+        }
+    }
+    let mut imported = artifacts.as_deref().map(ImportedPackages::module_imports).unwrap_or_default();
+    let mut installed = HashMap::new();
+    let mut artifact_dirs = HashSet::new();
+    let mut artifact_files = HashSet::new();
+    if artifacts.is_some() {
+        // A loose object can also supply a sibling module outside a manifest.
+        for (name, (_, parent)) in &imported {
+            if parent.is_some() { continue; }
+            let file = manifest_mod_paths.entry(name.clone()).or_insert_with(|| dir.join(format!("{name}.cinch")));
+            if file == entry_path {
+                return Err(Error::plain(format!("package object also provides entry module {name}")));
+            }
+            manifest_paths.insert(file.clone(), name.clone());
+            artifact_files.insert(file.clone());
+        }
+        let mut locks = HashMap::new();
+        for (package_dir, _, package) in &packages {
+            if !vendored_dirs.contains(package_dir) { continue; }
+            let provided = package.modules.iter().filter(|m| imported.contains_key(&m.name)).count();
+            if provided != 0 {
+                if provided != package.modules.len() {
+                    return Err(Error::plain(format!("package objects provide only part of {}", package.name)));
+                }
+                artifact_dirs.insert(package_dir.clone());
+                continue;
+            }
+            if package.modules.iter().all(|m| building.contains(&m.name)) { continue; }
+            let Some(root) = package_dir.ancestors().find(|dir| dir.ends_with("vendor")).and_then(Path::parent) else {
+                continue;
+            };
+            if !locks.contains_key(root) {
+                locks.insert(root, crate::pkg::read_lock(root)?);
+            }
+            let mut object = package_dir.join("package.o");
+            if let Some(row) = locks[root].get(&package.name) {
+                let matches = |field: &str, expected: &Path| row.get(field)
+                    .and_then(serde_json::Value::as_str).is_some_and(|rel| root.join(rel) == expected);
+                if row.get("version").and_then(serde_json::Value::as_str) != Some(package.version.as_str())
+                    || !matches("source_dir", package_dir) || !matches("object", &object)
+                {
+                    return Err(Error::plain(format!("{}: installed package disagrees with .cinchlock", package.name)));
+                }
+            } else if !object.is_file() && !package_execution_path(&object).is_file() {
+                // Editable source dependencies have no installed artifact.
+                continue;
+            } else if !object.is_file() {
+                if let Ok(abi) = crate::package_interfaces::read_abi(&package_execution_path(&object)) {
+                    if let Some(file_name) = abi.as_object().ok()
+                        .and_then(|map| map.get("object"))
+                        .and_then(|val| val.as_str().ok())
+                    {
+                        if Path::new(file_name).file_name().and_then(|s| s.to_str()) == Some(file_name) {
+                            let candidate = package_dir.join(file_name);
+                            if candidate.is_file() {
+                                object = candidate;
+                            }
+                        }
+                    }
+                }
+            }
+            artifact_dirs.insert(package_dir.clone());
+            for m in &package.modules {
+                installed.insert(m.name.as_str(), (package, object.clone()));
+            }
+        }
+    }
+    let source_exists = |p: &Path| -> bool {
+        p.exists() || edits.is_some_and(|e| e.contains_key(p.to_string_lossy().as_ref()))
+    };
+    let mut loaded: HashSet<String> = HashSet::new();
     while let Some(path) = queue.pop() {
         let key = path.display().to_string();
-        if sources.contains_key(&key) {
+        if !loaded.insert(key.clone()) {
             continue;
         }
-        let src = read_project_source(&path, edits)
-            .map_err(|e| Error::plain(format!("{}: {e}", path.display())))?;
-        let tokens = source_tokens(&src, &key)?;
-        let scanned = scan_source_tokens(&tokens, profile);
+        if let Some(name) = manifest_paths.get(&path) {
+            if let Some((package, object)) = installed.get(name.as_str()) {
+                if !imported.contains_key(name) {
+                    let importer = artifacts.as_deref_mut().expect("installed packages require interface checking");
+                    imported.extend(importer.discover(object, package, profile)?);
+                }
+            }
+        }
+        let imported_module = manifest_paths.get(&path).filter(|m| imported.contains_key(*m)).cloned();
+        let (scanned, src, tokens, default_root) = if let Some(name) = imported_module {
+            // The file's root module and the modules nested in it, in
+            // declaration order, each with its interface's imports.
+            let mut modules = Vec::new();
+            let mut nested = HashMap::new();
+            let mut stack = vec![name.clone()];
+            while let Some(module) = stack.pop() {
+                let (imports, _) = &imported[&module];
+                modules.push((module.clone(), imports.iter().map(|m| (m.clone(), false)).collect()));
+                let mut children: Vec<&String> = imported
+                    .iter()
+                    .filter(|(_, (_, parent))| parent.as_deref() == Some(module.as_str()))
+                    .map(|(child, _)| child)
+                    .collect();
+                children.sort();
+                for child in children.into_iter().rev() {
+                    let relative = child.strip_prefix(&format!("{module}/")).unwrap_or(child).to_string();
+                    nested.insert(child.clone(), (module.clone(), relative));
+                    stack.push(child.clone());
+                }
+            }
+            (ScannedFile { modules, nested }, None, None, name)
+        } else {
+            let src = read_project_source(&path, edits)
+                .map_err(|e| Error::plain(format!("{}: {e}", path.display())))?;
+            let tokens = source_tokens(&src, &key)?;
+            let default_root = derive_root_module_name(&path, Some(&dir), Some(&manifest_paths));
+            let is_manifest = manifest_paths.contains_key(&path)
+                || std::fs::canonicalize(&path).is_ok_and(|c| manifest_paths.contains_key(&c));
+            let allow_multi_wrapper = !is_manifest && !nested_ancestor_targets.contains(&path);
+            let scanned = scan_source_tokens_opts(&tokens, &default_root, allow_multi_wrapper, profile);
+            file_root.insert(key.clone(), default_root.clone());
+            file_allow_multi.insert(key.clone(), allow_multi_wrapper);
+            (scanned, Some(src), Some(tokens), default_root)
+        };
         if scanned.modules.is_empty() {
             return Err(Error::plain(format!("{key}: no `module` declaration")));
+        }
+        // Sibling collision checks for nested modules (`parent.cinch` defining
+        // `module child` when `parent/child.cinch` exists, and vice versa).
+        for (nested_full, (_parent_full, local_rel)) in &scanned.nested {
+            let sibling_at_root = dir.join(format!("{nested_full}.cinch"));
+            let sibling_beside = path.with_extension("").join(format!("{local_rel}.cinch"));
+            for sibling in [&sibling_at_root, &sibling_beside] {
+                if source_exists(sibling) && sibling != &path {
+                    return Err(Error::plain(format!(
+                        "module `{nested_full}` is defined both as a nested module in {} and as a sibling file at {}",
+                        path.display(),
+                        sibling.display()
+                    )));
+                }
+            }
+        }
+        for (idx, _) in default_root.match_indices('/').filter(|_| src.is_some()) {
+            let parent_prefix = &default_root[..idx];
+            let child_leaf = &default_root[idx + 1..];
+            let parent_file = dir.join(format!("{parent_prefix}.cinch"));
+            if !artifact_files.contains(&parent_file) && source_exists(&parent_file) && parent_file != path {
+                if let Ok(parent_src) = read_project_source(&parent_file, edits) {
+                    let parent_root = derive_root_module_name(&parent_file, Some(&dir), Some(&manifest_paths));
+                    if let Ok(parent_scan) = scan_file_with_root_opts(
+                        &parent_src,
+                        &parent_file.display().to_string(),
+                        &parent_root,
+                        false,
+                        profile,
+                    ) {
+                        if parent_scan.nested.contains_key(&default_root) {
+                            return Err(Error::plain(format!(
+                                "module `{default_root}` is defined both as a nested module `{child_leaf}` in {} and as a sibling file at {}",
+                                parent_file.display(),
+                                path.display()
+                            )));
+                        }
+                    }
+                }
+            }
         }
         if path == entry_path {
             entry_modules = scanned.modules.iter().map(|(m, _)| m.clone()).collect();
         }
+        let mut parent_of_in_file: HashMap<String, String> = HashMap::new();
+        for (full, (parent_full, _)) in &scanned.nested {
+            parent_of_in_file.insert(full.clone(), parent_full.clone());
+            parent_of_all.insert(full.clone(), parent_full.clone());
+        }
+        let file_module_set: HashSet<&str> =
+            scanned.modules.iter().map(|(m, _)| m.as_str()).collect();
         for (m, imps) in &scanned.modules {
             if m.is_empty() {
                 return Err(Error::plain(format!("{key}: a module needs a name")));
@@ -2121,18 +3532,51 @@ fn load_project_for(
                 }
             }
             module_file.insert(m.clone(), path.clone());
-            imports.insert(m.clone(), imps.iter().map(|(n, _)| n.clone()).collect());
+            let mut resolved_imps = Vec::with_capacity(imps.len());
+            for (imp, _) in imps {
+                if matches!(imp.as_str(), "meta/taint" | "meta/dataflow") {
+                    continue;
+                }
+                let mut cur = Some(m.as_str());
+                let mut resolved = imp.clone();
+                while let Some(anc) = cur {
+                    let cand = format!("{anc}/{imp}");
+                    if file_module_set.contains(cand.as_str()) || module_file.contains_key(&cand) {
+                        resolved = cand;
+                        break;
+                    }
+                    cur = parent_of_in_file.get(anc).map(String::as_str);
+                }
+                resolved_imps.push(resolved);
+            }
+            imports.insert(m.clone(), resolved_imps);
         }
-        if let Some(retained) = parse_tokens.as_deref_mut() {
+        if let (Some(retained), Some(tokens)) = (parse_tokens.as_deref_mut(), tokens) {
             retained.insert(key.clone(), tokens);
         }
-        sources.insert(key, src);
+        if let Some(src) = src {
+            sources.insert(key, src);
+        }
         for (owner_module, imps) in &scanned.modules {
-            for (imp, stage) in imps {
-                // A module another package owns is importable only when
-                // that package exposed it (section 4.2): an internal
-                // module is compiled as part of its package and is not
-                // part of the surface.
+            for (raw_imp, stage) in imps {
+                if matches!(raw_imp.as_str(), "meta/taint" | "meta/dataflow") {
+                    continue;
+                }
+                let imp = imports
+                    .get(owner_module)
+                    .and_then(|list| {
+                        let mut cur = Some(owner_module.as_str());
+                        while let Some(anc) = cur {
+                            let cand = format!("{anc}/{raw_imp}");
+                            if list.iter().any(|x| x == &cand) {
+                                return Some(cand);
+                            }
+                            cur = parent_of_in_file.get(anc).map(String::as_str);
+                        }
+                        None
+                    })
+                    .unwrap_or_else(|| raw_imp.clone());
+                let imp = &imp;
                 if let (Some(declarer), Some(package_is_exposed)) =
                     (owner.get(imp), exposed.get(imp))
                 {
@@ -2148,11 +3592,6 @@ fn load_project_for(
                 if module_file.contains_key(imp) {
                     continue;
                 }
-                // Availability is a per-profile fact (design/base-as-a-package.md,
-                // "Host and target are different questions"): a module a
-                // manifest declares but this profile's resolution leaves
-                // out is not importable here, whatever file the directory
-                // happens to hold for it.
                 if let Some(declarer) = availability.owner(imp) {
                     let emittable = availability
                         .modules(crate::core::BuildContext::Emitted)
@@ -2161,10 +3600,6 @@ fn load_project_for(
                         let host_answer = availability
                             .available_for(crate::core::BuildContext::CompileTime, imp);
                         if host_answer == Some(true) {
-                            // It resolves for the host only. The target's
-                            // module graph has no place for it, so the edge
-                            // is recorded and the context that reached it
-                            // decides the refusal.
                             host_only.push(HostOnlyImport {
                                 importer: owner_module.clone(),
                                 module: imp.clone(),
@@ -2190,20 +3625,43 @@ fn load_project_for(
                         )));
                     }
                 }
-                // A source module beside the entry shadows the embedded
-                // prelude copy of the same name (the implicit base layer
-                // loses to explicit source), so the disk is searched
-                // first; only an unresolved family name falls back to
-                // the embedded sources.
+                if let Some(mpath) = manifest_mod_paths.get(imp) {
+                    if imported.contains_key(imp) || installed.contains_key(imp.as_str()) || source_exists(mpath) {
+                        queue.push(mpath.clone());
+                        continue;
+                    }
+                }
                 let direct = dir.join(format!("{imp}.cinch"));
-                if direct.exists()
-                    || edits
-                        .is_some_and(|sources| sources.contains_key(direct.to_string_lossy().as_ref()))
-                {
+                if source_exists(&direct) {
                     queue.push(direct);
                     continue;
                 }
-                let index = dir_index.get_or_insert_with(|| index_dir_modules(&dir, &sources, edits));
+                if entry_dir != dir {
+                    let entry_direct = entry_dir.join(format!("{imp}.cinch"));
+                    if source_exists(&entry_direct) {
+                        queue.push(entry_direct);
+                        continue;
+                    }
+                }
+                // Check if `imp` names a nested submodule inside an ancestor `.cinch` file.
+                let mut found_in_ancestor = None;
+                let mut prefix_scan = imp.as_str();
+                while let Some((anc, _)) = prefix_scan.rsplit_once('/') {
+                    let cand = dir.join(format!("{anc}.cinch"));
+                    if source_exists(&cand) {
+                        found_in_ancestor = Some(cand);
+                        break;
+                    }
+                    prefix_scan = anc;
+                }
+                if let Some(anc_file) = found_in_ancestor {
+                    nested_ancestor_targets.insert(anc_file.clone());
+                    queue.push(anc_file);
+                    continue;
+                }
+                let index = dir_index.get_or_insert_with(|| {
+                    index_dir_modules(&dir, &sources, edits, &manifest_paths, &artifact_dirs, &artifact_files, profile)
+                });
                 let candidates = index.get(imp).cloned().unwrap_or_default();
                 let not_loaded: Vec<PathBuf> = candidates
                     .into_iter()
@@ -2242,6 +3700,22 @@ fn load_project_for(
             }
         }
     }
+    for (owner_module, imps) in &imports {
+        for imp in imps {
+            if !module_file.contains_key(imp)
+                && !prelude_names.contains(imp)
+                && !host_only
+                    .iter()
+                    .any(|h| &h.importer == owner_module && &h.module == imp)
+            {
+                let expected = dir.join(format!("{imp}.cinch"));
+                return Err(Error::plain(format!(
+                    "module {imp} is imported by {owner_module}, but {} does not exist and no loaded source file declares `module {imp}`",
+                    expected.display()
+                )));
+            }
+        }
+    }
     // The injected prelude is a real dependency (design/base-as-a-package.md
     // section 3): it belongs in the module's import set, so the check
     // order and the interface closure see it. Without the edge a module
@@ -2257,39 +3731,81 @@ fn load_project_for(
             }
         }
     }
-    // Keep dependency order within a file too: its first module may
-    // import one declared later in the same file. Entry membership is
-    // recorded separately and must not undo the graph's ordering.
+    fn family_root_of<'a>(parent_of_all: &'a HashMap<String, String>, mut m: &'a str) -> String {
+        let mut steps = 0usize;
+        while let Some(p) = parent_of_all.get(m) {
+            m = p.as_str();
+            steps += 1;
+            if steps > parent_of_all.len() {
+                break;
+            }
+        }
+        m.to_string()
+    }
+    // Keep dependency order across distinct files and distinct top-level
+    // modules; intra-family mutual parent<->child dependencies are ordered
+    // as a single unit inside `check_decls`.
     let graph: std::collections::BTreeMap<String, Vec<crate::interface::IfaceRef>> = imports
         .iter()
         .map(|(m, imps)| {
+            let m_root = family_root_of(&parent_of_all, m);
             (
                 m.clone(),
                 imps.iter()
-                    .filter(|i| *i != m && module_file.contains_key(*i))
+                    .filter(|i| {
+                        *i != m
+                            && module_file.contains_key(*i)
+                            && family_root_of(&parent_of_all, i) != m_root
+                    })
                     .map(|i| crate::interface::IfaceRef {
                         module: i.clone(),
+                        in_scc: false,
                         iface_hash: String::new(),
                     })
                     .collect(),
             )
         })
         .collect();
-    let mut order =
-        crate::interface::topo_order(&graph).map_err(|e| Error::plain(e.to_string()))?;
-    order.retain(|m| module_file.contains_key(m));
+    let mut owners_for_scc: HashMap<String, String> = HashMap::new();
+    for m in module_file.keys() {
+        let pkg_owner = owner
+            .get(m)
+            .cloned()
+            .unwrap_or_else(|| "__root__".to_string());
+        owners_for_scc.insert(m.clone(), pkg_owner);
+    }
+    let scc_list = crate::interface::scc_order(&graph, &owners_for_scc, |a, b| {
+        family_root_of(&parent_of_all, a) == family_root_of(&parent_of_all, b)
+    })
+    .map_err(|e| Error::plain(e.to_string()))?;
+    let mut order = Vec::new();
+    let mut sccs = Vec::new();
+    for scc in scc_list {
+        let mods: Vec<String> = scc
+            .modules
+            .into_iter()
+            .filter(|m| module_file.contains_key(m))
+            .collect();
+        if !mods.is_empty() {
+            order.extend(mods.iter().cloned());
+            sccs.push(mods);
+        }
+    }
     Ok(Project {
         module_file,
+        file_root,
+        file_allow_multi,
         sources,
         imports,
         entry_modules,
         order,
+        sccs,
         packages,
         owner,
-        exposed,
         module_preludes,
         availability,
         host_only,
+        display,
     })
 }
 
@@ -2309,16 +3825,10 @@ fn compile_time_roots(
     // A `stage` or `macro` definition, wherever conditions wrap it. A
     // conditional definition counts where its condition holds for the
     // target, because that is the program this build compiles.
-    fn staged(d: &crate::ast::Decl, profile: &crate::core::TargetProfile) -> bool {
+    #[crate::grows_stack]
+    fn staged(d: &crate::ast::Decl, _profile: &crate::core::TargetProfile) -> bool {
         match d {
-            crate::ast::Decl::Conditional { when, inner } => {
-                crate::core::WhenCond::lower(when)
-                    .map(|c| c.holds(profile))
-                    .unwrap_or(false)
-                    && staged(inner, profile)
-            }
-            crate::ast::Decl::Attributed { inner, .. }
-            | crate::ast::Decl::NameSpliced { inner, .. } => staged(inner, profile),
+            crate::ast::Decl::Attributed { inner, .. } => staged(inner, _profile),
             crate::ast::Decl::ValueSig { modifier: Some(m), .. }
             | crate::ast::Decl::Equation { modifier: Some(m), .. } => {
                 matches!(m.text.as_str(), "stage" | "macro")
@@ -2333,16 +3843,8 @@ fn compile_time_roots(
             roots.push(name);
             continue;
         }
-        // `import stage M` puts the importing module in the compile-time
-        // path, because only a staged definition can see such a name.
-        if let Some(imported) = imports.get(&name) {
-            if m.imports.iter().any(|i| {
-                i.stage && imported.iter().any(|n| *n == i.path.parts().join("."))
-            }) {
-                roots.push(name);
-            }
-        }
     }
+    let _ = imports;
     roots
 }
 
@@ -2362,37 +3864,39 @@ fn compile_time_roots(
 /// this target must not root them: their units name that target's
 /// symbols (Darwin's `__error`), which this target's linker cannot
 /// resolve, and no code this target runs can reach them.
-fn unselected_backends<'a>(modules: impl Iterator<Item = &'a crate::ast::Module>, build: &crate::core::BuildProfiles) -> HashSet<String> {
+fn unselected_backends<'a>(
+    modules: impl Iterator<Item = &'a crate::ast::Module>,
+    build: &crate::core::BuildProfiles,
+) -> Result<HashSet<String>> {
     let profile = crate::core::condition_context(build, crate::core::BuildContext::Emitted);
-    fn walk(d: &crate::ast::Decl, holds: bool, profile: &crate::core::TargetProfile,
-            selected: &mut HashSet<String>, gated: &mut HashSet<String>) {
+    #[crate::grows_stack]
+    fn imports(d: &crate::ast::Decl, out: &mut HashSet<String>) {
         match d {
-            crate::ast::Decl::Conditional { when, inner } => {
-                // An undecidable condition keeps the import: never drop a
-                // module some build of this target might need.
-                let here = crate::core::WhenCond::lower(when).map(|c| c.holds(profile)).unwrap_or(true);
-                walk(inner, holds && here, profile, selected, gated)
-            }
-            crate::ast::Decl::Attributed { inner, .. } => walk(inner, holds, profile, selected, gated),
+            crate::ast::Decl::Attributed { inner, .. } => imports(inner, out),
             crate::ast::Decl::Import(i) => {
-                // `import X when <clause> ...`: the clauses the checker reads
-                // to drop the import (`check_decls::prune_module`).
-                let here = i.when.is_empty()
-                    || crate::core::WhenCond::lower(&i.when).map(|c| c.holds(profile)).unwrap_or(true);
-                let name = i.path.parts().join(".");
-                if holds && here { selected.insert(name); } else { gated.insert(name); }
+                out.insert(i.path.parts().join("/"));
             }
             _ => {}
         }
     }
     let (mut selected, mut gated) = (HashSet::new(), HashSet::new());
     for m in modules {
+        if !crate::check::module_has_conditions(m) {
+            for d in &m.decls {
+                imports(d, &mut selected);
+            }
+            continue;
+        }
         for d in &m.decls {
-            walk(d, true, profile, &mut selected, &mut gated);
+            imports(d, &mut gated);
+        }
+        // The target's view keeps exactly the imports whose `when` holds.
+        for d in &crate::check::target_view(m, profile)?.decls {
+            imports(d, &mut selected);
         }
     }
     gated.retain(|module| !selected.contains(module));
-    gated
+    Ok(gated)
 }
 
 fn refuse_unavailable_modules(
@@ -2625,6 +4129,8 @@ fn write_artifacts<'a>(
     link_plan: &LinkPlan,
     mode: Mode,
     contract_hashes: &std::collections::BTreeMap<&str, String>,
+    early_iface_assumptions: Option<(Vec<String>, Vec<String>, Vec<String>)>,
+    lowered_against: &[(String, String, Option<String>)],
 ) -> Result<std::collections::BTreeMap<&'a str, crate::interface::JsonValue>> {
     use crate::interface::JsonValue as J;
 
@@ -2635,7 +4141,7 @@ fn write_artifacts<'a>(
     // below. The class pass and the encoding are only paid for when this
     // compile is a library producer (or the caller asked), so a check of a
     // user program does not run them.
-    let write_optimisations = opts.emit_interface_optimisations || mode == Mode::EmitObject;
+    let write_optimisations = mode == Mode::EmitObject;
     let body_index = if write_optimisations && !opts.interface_package_only {
         Some(crate::ifaceopt::ModuleBodyIndex::new_with_templates(
             checked_templates,
@@ -2648,14 +4154,26 @@ fn write_artifacts<'a>(
     let mut optimisation_metadata = std::collections::BTreeMap::new();
     if let Some(index) = &body_index {
         for iface in ifaces {
-            let contract_hash = contract_hashes[iface.module.as_str()].clone();
-            let optimisation = index.for_contract(&iface.module, contract_hash);
+            // A package object's own polymorphic units travel as templates,
+            // or a consumer could not use them at a class vector the object
+            // does not define (design/interface-checking.md section 4.9).
+            if mode == Mode::EmitObject && opts.emit_modules.iter().any(|m| *m == iface.module) {
+                if let Some((unit, reason)) = index.template_refusals(&iface.module).into_iter().next() {
+                    return Err(Error::plain(format!(
+                        "{unit} is polymorphic and its package must carry its body as a template, but {reason}"
+                    )));
+                }
+            }
+            // Unfoldings are bodies: the artifact is pinned to the
+            // implementation, not the contract alone.
+            let pin = iface.implementation_key(&contract_hashes[iface.module.as_str()]);
+            let optimisation = index.for_contract(&iface.module, pin);
             if !optimisation.bodies.is_empty() || !optimisation.templates.is_empty() {
                 optimisation_metadata.insert(iface.module.as_str(), optimisation.document());
             }
         }
     }
-    if mode != Mode::EmitObject {
+    if mode != Mode::EmitObject && early_iface_assumptions.is_none() {
         let path = out_dir.join(format!("{entry}.cpk"));
         let rows: Vec<_> = ifaces.iter().map(|iface| (iface, contract_hashes[iface.module.as_str()].as_str())).collect();
         if optimisation_metadata.is_empty() {
@@ -2666,14 +4184,20 @@ fn write_artifacts<'a>(
             crate::package_interfaces::publish(&path, &rows, &J::obj([("optimisations", optimisations)]))?;
         }
     }
-    let mut prims: Vec<String> = Vec::new();
-    let mut foreign: Vec<String> = Vec::new();
-    let mut declared: Vec<String> = Vec::new();
-    for i in ifaces {
-        prims.extend(i.assumptions.primitives.iter().cloned());
-        foreign.extend(i.assumptions.foreign.iter().cloned());
-        declared.extend(i.assumptions.declared.iter().cloned());
-    }
+    let (mut prims, mut foreign, mut declared) = match early_iface_assumptions {
+        Some(assumptions) => assumptions,
+        None => {
+            let mut prims: Vec<String> = Vec::new();
+            let mut foreign: Vec<String> = Vec::new();
+            let mut declared: Vec<String> = Vec::new();
+            for i in ifaces {
+                prims.extend(i.assumptions.primitives.iter().cloned());
+                foreign.extend(i.assumptions.foreign.iter().cloned());
+                declared.extend(i.assumptions.declared.iter().cloned());
+            }
+            (prims, foreign, declared)
+        }
+    };
     // A rewrite's justification identities are declared assumptions when
     // no instance discharges them (decision D55).
     for r in &program.rewrites {
@@ -2783,14 +4307,31 @@ fn write_artifacts<'a>(
     // compilation specification section 13: target conditions are
     // preserved in the manifest).
     let conditions = J::arr(program.rewrites.iter().filter(|r| r.target), |r| {
-        let condition = match &r.cond {
-            crate::core::RequireCond::CapabilityInScope { class, .. } => {
-                format!("capability {class} valid in the firing region's validity scope")
+        fn fmt_cond(c: &crate::core::RequireCond) -> String {
+            match c {
+                crate::core::RequireCond::CapabilityInScope { class, .. } => {
+                    format!("capability {class} valid in the firing region's validity scope")
+                }
+                crate::core::RequireCond::All(cs) => cs
+                    .iter()
+                    .map(fmt_cond)
+                    .collect::<Vec<_>>()
+                    .join(" && "),
+                crate::core::RequireCond::GuardDominated { cond_fn, sense, .. } => {
+                    format!("guard `{cond_fn}` ({sense}) dominates match site")
+                }
+                crate::core::RequireCond::RefinementCmp { op, lhs, rhs } => {
+                    format!("refinement `{lhs:?} {op:?} {rhs:?}` holds for literal operands")
+                }
+                crate::core::RequireCond::EffectDisjoint { .. } => {
+                    "effect-disjoint / pure holes".to_string()
+                }
+                crate::core::RequireCond::Always => "always".to_string(),
+                crate::core::RequireCond::Never => "never".to_string(),
+                crate::core::RequireCond::Unknown => "decided at the match site".to_string(),
             }
-            crate::core::RequireCond::Always => "always".to_string(),
-            crate::core::RequireCond::Never => "never".to_string(),
-            crate::core::RequireCond::Unknown => "decided at the match site".to_string(),
-        };
+        }
+        let condition = fmt_cond(&r.cond);
         J::obj([
             ("rule", (&r.name).into()),
             ("condition", condition.into()),
@@ -3038,6 +4579,22 @@ fn write_artifacts<'a>(
     // section 10): the cap it was given, the passes it ran, and the tick
     // count per rule, so a change in the pass's work is visible in the
     // artifact rather than inferred from IR size.
+    let lss = J::obj([
+        ("devirtualized_calls", (opt.simplify.lss.devirtualized_calls as u64).into()),
+        ("guarded_devirt_calls", (opt.simplify.lss.guarded_devirt_calls as u64).into()),
+        ("poly_clones", (opt.simplify.lss.poly_clones as u64).into()),
+        ("factory_clones", (opt.simplify.lss.factory_clones as u64).into()),
+        ("dicts_concretized", (opt.simplify.lss.dicts_concretized as u64).into()),
+        ("webs_obj", (opt.simplify.lss.webs_obj as u64).into()),
+        ("webs_raw", (opt.simplify.lss.webs_raw as u64).into()),
+        ("webs_enum", (opt.simplify.lss.webs_enum as u64).into()),
+        ("webs_adt", (opt.simplify.lss.webs_adt as u64).into()),
+        ("pruned_slots", (opt.simplify.lss.pruned_slots as u64).into()),
+        ("deduped_slots", (opt.simplify.lss.deduped_slots as u64).into()),
+        ("flattened_slots", (opt.simplify.lss.flattened_slots as u64).into()),
+        ("contified_webs", (opt.simplify.lss.contified_webs as u64).into()),
+        ("remaining_indirect_apply", (opt.simplify.lss.remaining_indirect_apply as u64).into()),
+    ]);
     let simplifier = J::obj([
         ("max_iterations", (opt.simplify.max_iterations as u64).into()),
         ("iterations", (opt.simplify.iterations as u64).into()),
@@ -3060,6 +4617,7 @@ fn write_artifacts<'a>(
         ("inlined_nodes", (opt.simplify.inlined_nodes as u64).into()),
         ("pruned", (opt.simplify.pruned as u64).into()),
         ("pruned_nodes", (opt.simplify.pruned_nodes as u64).into()),
+        ("lss", lss),
     ]);
     // The inlining decision's own verdict (crate::simplify, benefit model):
     // which model ran, the sites it inlined, and the sites it refused per
@@ -3247,6 +4805,7 @@ fn write_artifacts<'a>(
         let bytes = std::fs::read(path).map_err(|e| Error::plain(format!("{}: {e}", path.display())))?;
         Ok(J::obj([("path", path.display().to_string().into()), ("hash", crate::interface::content_hash_bytes(&bytes).into())]))
     }).collect::<Result<Vec<_>>>()?;
+    let lowering_scope = effective_lowering_scope(opts)?;
     let doc = J::obj([
         ("entry", entry.into()),
         ("runtime_abi", crate::interface::RUNTIME_ABI_VERSION.into()),
@@ -3254,6 +4813,19 @@ fn write_artifacts<'a>(
             "modules",
             J::arr(contract_hashes, |(m, h)| {
                 J::obj([("module", (*m).into()), ("iface_hash", h.into())])
+            }),
+        ),
+        // What a consumer keys on per scope (decision 3): the contract
+        // hash of every module, and under `whole` its body hash too.
+        ("lowering_scope", format!("{lowering_scope:?}").to_lowercase().into()),
+        (
+            "lowered_against",
+            J::arr(lowered_against, |(module, contract, body)| {
+                let mut row = BTreeMap::from([("module".to_string(), J::from(module.as_str())), ("iface_hash".to_string(), J::from(contract.as_str()))]);
+                if let Some(body) = body {
+                    row.insert("body_hash".to_string(), J::from(body.as_str()));
+                }
+                J::Obj(row)
             }),
         ),
         (
@@ -3326,7 +4898,7 @@ fn write_artifacts<'a>(
     // embedded sources, so it cannot happen, and silently ignoring it
     // would hide a real inconsistency.
     let store = crate::store::Store::user();
-    if mode != Mode::EmitObject && store.ensure_root().is_ok() {
+    if mode != Mode::EmitObject && installed_base::selected()?.is_none() && store.ensure_root().is_ok() {
         if let Err(e) = store.write_with_hashes(base_package(), profile, wit, ifaces, &[], opts.rebuild_store, contract_hashes) {
             if matches!(&e, crate::store::StoreError::Package { .. }) {
                 return Err(Error::plain(e.to_string()));
@@ -3464,7 +5036,7 @@ pub fn admit_artifact(
 ) -> Result<()> {
     for a in adapters {
         for b in &a.bindings {
-            if b.export && !program.fns.iter().any(|f| f.id.0 == b.impl_unit) {
+            if b.export && !program.fns.iter().any(|f| f.id.symbol() == b.impl_unit) {
                 return Err(Error::plain(format!(
                     "the world exports {} but the program defines no implementation `{}` (WebAssembly and WASI specification section 9)",
                     b.symbol, b.impl_unit
@@ -3522,10 +5094,11 @@ pub fn wit_for_source(file: &Path) -> Result<Vec<crate::interface::WitAdapter>> 
 }
 
 /// The facade source with the adapters' generated vocabulary appended
-/// inside the prelude module and named in the facade's export list
-/// (the WIT adapter vocabulary is the prelude's worked vocabulary,
-/// like the sketch types of earlier chapters; the surface rule names
-/// every one of its declarations).
+/// as top-level declarations of the prelude root module and named in the
+/// facade's export list (the WIT adapter vocabulary is the prelude's
+/// worked vocabulary, like the sketch types of earlier chapters; the
+/// surface rule names every one of its declarations). The facade's
+/// declarations sit at column 1, so the vocabulary and its export do too.
 fn prelude_source_with(adapters: &[crate::interface::WitAdapter]) -> String {
     let mut src = prelude_facade().to_string();
     for a in adapters {
@@ -3543,7 +5116,7 @@ fn prelude_source_with(adapters: &[crate::interface::WitAdapter]) -> String {
             }
         }
     }
-    src.push_str(&format!("\n  export {}\n", names.join(", ")));
+    src.push_str(&format!("\nexport {}\n", names.join(", ")));
     src
 }
 
@@ -3559,20 +5132,51 @@ pub fn check_project_for_codegen_verify(
             adapters, profile, module_preludes).map(|(program, _, _, _)| program))
 }
 
-/// One original project resolver/parser for ordinary and retained-source checks.
-/// The callback selects capture before checking; neither path rechecks a body.
-fn check_project_with<T>(
+/// The parsed sources one project checks: the base package family, the
+/// project's modules in dependency order, their source hashes, the
+/// staging context, the generated WIT adapters, the per-package prelude
+/// map, and the target profile the project resolved against.
+///
+/// `cinch check` and every front end that checks the same program more
+/// than once (`cinch mutate` re-checks mutants and schemata, `cinch meta`
+/// inspects the checked result) load through [`load_project_sources`], so
+/// they resolve imports exactly the way the ordinary driver does: from
+/// the project's manifests, the toolchain's `cinch/stdlib` package, and
+/// the files beside the entry, never from a second resolution rule.
+pub struct LoadedProjectSources {
+    pub prelude: PreludeSources,
+    pub modules: Vec<crate::ast::Module>,
+    pub hashes: HashMap<String, String>,
+    pub adapters: Vec<crate::interface::WitAdapter>,
+    pub scx: StagingCx,
+    pub module_preludes: HashMap<String, String>,
+    pub profile: crate::core::TargetProfile,
+    /// The entry's own module closure in dependency order: what the project
+    /// declares and imports, without the toolchain's `cinch/stdlib` modules
+    /// those imports pulled in. A front end that rewrites the user's program
+    /// (`cinch mutate`) works on this set; the stdlib closure is checked with
+    /// it but is the toolchain's code, not the project's.
+    pub project_modules: Vec<String>,
+}
+
+/// Resolve and parse `path`'s project for `profile`, without checking it.
+pub fn load_project_sources(
     path: &Path,
     profile: &crate::core::TargetProfile,
-    edits: Option<&BTreeMap<String, String>>,
-    check: impl FnOnce(&[crate::ast::Module], &[crate::ast::Module],
-        &HashMap<String, String>, &StagingCx, &[crate::interface::WitAdapter],
-        &crate::core::TargetProfile, &HashMap<String, String>) -> Result<T>,
-) -> Result<T> {
+) -> Result<LoadedProjectSources> {
     let build = crate::core::BuildProfiles::of_target(profile);
+    load_project_sources_for(path, &build, None, false)
+}
+
+fn load_project_sources_for(
+    path: &Path,
+    build: &crate::core::BuildProfiles,
+    edits: Option<&BTreeMap<String, String>>,
+    no_stdlib_discovery: bool,
+) -> Result<LoadedProjectSources> {
     let profile = &build.target;
     let mut parse_tokens = HashMap::new();
-    let project = load_project_for(path, &build, Some(&mut parse_tokens), edits, false)?;
+    let project = load_project_for(path, build, Some(&mut parse_tokens), edits, no_stdlib_discovery)?;
     let adapters = wit_for_source(path)?;
     let prelude = parse_prelude(&adapters)?;
     let prelude_fixities = prelude.base.clone();
@@ -3602,7 +5206,24 @@ fn check_project_with<T>(
                 let tokens = parse_tokens.remove(key).ok_or_else(|| {
                     Error::plain(format!("{key}: missing token stream for loaded source"))
                 })?;
-                let parsed = parse_source_tokens(&tokens, key, base, &exported_fixities)?;
+                let root_name = project
+                    .file_root
+                    .get(key.as_str())
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let allow_multi = project
+                    .file_allow_multi
+                    .get(key.as_str())
+                    .copied()
+                    .unwrap_or(true);
+                let parsed = parse_source_tokens_with_root_opts(
+                    &tokens,
+                    key,
+                    root_name,
+                    allow_multi,
+                    base,
+                    &exported_fixities,
+                )?;
                 module_fixities.extend(parsed.fixities);
                 exported_fixities.extend(parsed.exported_fixities);
                 let mut by_name = HashMap::new();
@@ -3626,14 +5247,22 @@ fn check_project_with<T>(
         files.insert(name.clone(), key);
     }
     for (name, hash) in family_source_hashes() {
-        let file = format!("prelude/{name}.cinch");
+        let file = base_module_display(&name);
         hashes.entry(name.clone()).or_insert(hash);
         files.entry(name).or_insert(file);
     }
     let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let (meta_plugins, root_package) = project
+        .packages
+        .first()
+        .map(|(_, pkg, _)| (pkg.meta_plugins.clone(), pkg.name.clone()))
+        .unwrap_or_default();
     let scx = StagingCx {
         fixities: module_fixities,
         files,
+        display_files: project.display.clone(),
+        provenance_files: provenance_files(&project),
+        imported: HashMap::new(),
         prior_inputs: Vec::new(),
         mode: StageMode::Refresh,
         workdir: dir,
@@ -3641,44 +5270,388 @@ fn check_project_with<T>(
         schema_tool: std::env::var("CINCH_SCHEMA_TOOL").ok(),
         machine_inspect_only: false,
         machine_trace_query: None,
+        meta_plugins,
+        root_package: root_package.clone(),
+        module_owners: project.owner.clone(),
+        is_root_target: true,
+        active_meta_uses: HashMap::new(),
+        run_meta_tests: false,
+        linked_only: Default::default(),
+        captured_meta_diagnostics: None,
+        demand_elab_info: false,
+        demand_core_tables: Default::default(),
     };
-    check(&prelude.modules, &modules, &hashes, &scx, &adapters, profile,
-        &project.module_preludes)
+    // The root project's own modules, in the same dependency order: the
+    // modules it declares, without the toolchain `cinch/stdlib` and vendored
+    // dependency modules its imports pulled in. A module outside every
+    // manifest has no owner and is the project's too (single-file projects).
+    let project_modules: Vec<String> = project
+        .order
+        .iter()
+        .filter(|name| {
+            project
+                .owner
+                .get(*name)
+                .is_none_or(|owner| *owner == root_package)
+        })
+        .cloned()
+        .collect();
+    Ok(LoadedProjectSources {
+        prelude,
+        modules,
+        hashes,
+        adapters,
+        scx,
+        module_preludes: project.module_preludes,
+        profile: profile.clone(),
+        project_modules,
+    })
+}
+
+/// One original project resolver/parser for ordinary and retained-source checks.
+/// The callback selects capture before checking; neither path rechecks a body.
+fn check_project_with<T>(
+    path: &Path,
+    profile: &crate::core::TargetProfile,
+    edits: Option<&BTreeMap<String, String>>,
+    check: impl FnOnce(&[crate::ast::Module], &[crate::ast::Module],
+        &HashMap<String, String>, &StagingCx, &[crate::interface::WitAdapter],
+        &crate::core::TargetProfile, &HashMap<String, String>) -> Result<T>,
+) -> Result<T> {
+    let build = crate::core::BuildProfiles::of_target(profile);
+    let LoadedProjectSources {
+        prelude, modules, hashes, adapters, scx, module_preludes, profile, ..
+    } = load_project_sources_for(path, &build, edits, false)?;
+    check(&prelude.modules, &modules, &hashes, &scx, &adapters, &profile, &module_preludes)
 }
 
 pub fn check_sources(user_src: &str, user_file: &str) -> Result<crate::core::Program> {
     check_sources_with(user_src, user_file, &mut StagingCx::default())
 }
 
-/// The embedded prelude family and one user source parsed against it:
-/// the family's modules in check order (the facade last), the user
-/// source's modules, and the user modules' staging facts.
+/// Run inline `meta test` declarations in a single source string in-memory.
+pub fn run_meta_tests_from_source(
+    user_src: &str,
+    user_file: &str,
+) -> Result<Vec<crate::check::MetaTestResult>> {
+    let adapters = wit_for_source(Path::new(user_file))?;
+    let mut scx = StagingCx::default();
+    scx.run_meta_tests = true;
+    let (prelude, user, hashes) = parse_family_and_user(
+        &adapters,
+        user_src,
+        user_file,
+        &mut scx,
+        &crate::core::TargetProfile::native(),
+    )?;
+    let (_program, _ifaces, report, _) = check::check_program_multi_full(
+        &prelude.modules,
+        &user.modules,
+        &hashes,
+        &scx,
+        &adapters,
+        &crate::core::TargetProfile::native(),
+    )?;
+    Ok(report.meta_tests)
+}
+
+/// Run inline `meta test` declarations across a project entry file.
+pub fn run_meta_tests_for_file(
+    path: &Path,
+    source_edits: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<crate::check::MetaTestResult>> {
+    let build = crate::core::BuildProfiles::of_target(&crate::core::TargetProfile::native());
+    let profile = &build.target;
+    let mut parse_tokens = HashMap::new();
+    let project = load_project_for(path, &build, Some(&mut parse_tokens), source_edits, false)?;
+    let adapters = wit_for_source(path)?;
+    let prelude = parse_prelude(&adapters)?;
+    let prelude_fixities = prelude.base.clone();
+    let mut module_fixities: HashMap<String, FixityTable> = prelude.fixities.clone();
+    let mut exported_fixities = prelude.exported_fixities.clone();
+    let files_using_prelude: HashSet<String> = project
+        .module_file
+        .iter()
+        .filter(|(name, _)| !project.module_preludes.get(*name).is_some_and(String::is_empty))
+        .map(|(_, path)| path.display().to_string())
+        .collect();
+    let mut parsed_by_file: HashMap<String, HashMap<String, crate::ast::Module>> = HashMap::new();
+    let empty_fixities = FixityTable::default();
+    let mut modules: Vec<crate::ast::Module> = Vec::new();
+    for name in &project.order {
+        let file = &project.module_file[name];
+        let key = file.display().to_string();
+        let parsed = match parsed_by_file.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let key = entry.key();
+                let base = if files_using_prelude.contains(key) {
+                    &prelude_fixities
+                } else {
+                    &empty_fixities
+                };
+                let tokens = parse_tokens.remove(key).ok_or_else(|| {
+                    Error::plain(format!("{key}: missing token stream for loaded source"))
+                })?;
+                let root_name = project
+                    .file_root
+                    .get(key.as_str())
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let allow_multi = project
+                    .file_allow_multi
+                    .get(key.as_str())
+                    .copied()
+                    .unwrap_or(true);
+                let parsed = parse_source_tokens_with_root_opts(
+                    &tokens,
+                    key,
+                    root_name,
+                    allow_multi,
+                    base,
+                    &exported_fixities,
+                )?;
+                module_fixities.extend(parsed.fixities);
+                exported_fixities.extend(parsed.exported_fixities);
+                let mut by_name = HashMap::new();
+                for module in parsed.modules {
+                    by_name.entry(module.name.text.clone()).or_insert(module);
+                }
+                entry.insert(by_name)
+            }
+        };
+        let m = parsed
+            .remove(name)
+            .ok_or_else(|| Error::plain(format!("{file:?}: no module {name}")))?;
+        modules.push(m);
+    }
+    let mut hashes: HashMap<String, String> = HashMap::new();
+    let mut files: HashMap<String, String> = HashMap::new();
+    for name in &project.order {
+        let key = project.module_file[name].display().to_string();
+        let digest = crate::interface::content_hash(&project.sources[&key]);
+        hashes.insert(name.clone(), digest);
+        files.insert(name.clone(), key);
+    }
+    for (name, hash) in family_source_hashes() {
+        let file = base_module_display(&name);
+        hashes.entry(name.clone()).or_insert(hash);
+        files.entry(name).or_insert(file);
+    }
+    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let (meta_plugins, root_package) = project
+        .packages
+        .first()
+        .map(|(_, pkg, _)| (pkg.meta_plugins.clone(), pkg.name.clone()))
+        .unwrap_or_default();
+    let scx = StagingCx {
+        fixities: module_fixities,
+        files,
+        display_files: project.display.clone(),
+        provenance_files: provenance_files(&project),
+        imported: HashMap::new(),
+        prior_inputs: Vec::new(),
+        mode: StageMode::Refresh,
+        workdir: dir,
+        entry_modules: project.entry_modules.clone(),
+        schema_tool: std::env::var("CINCH_SCHEMA_TOOL").ok(),
+        machine_inspect_only: false,
+        machine_trace_query: None,
+        meta_plugins,
+        root_package,
+        module_owners: project.owner.clone(),
+        is_root_target: true,
+        active_meta_uses: HashMap::new(),
+        run_meta_tests: true,
+        linked_only: Default::default(),
+        captured_meta_diagnostics: None,
+        demand_elab_info: false,
+        demand_core_tables: Default::default(),
+    };
+    let (_program, _ifaces, report, _) = check::check_program_multi_full_with_preludes(
+        &prelude.modules,
+        &modules,
+        &hashes,
+        &scx,
+        &adapters,
+        profile,
+        &project.module_preludes,
+    )?;
+    Ok(report.meta_tests)
+}
+
+/// The base prelude family and one user source parsed against it:
+/// the prelude modules in dependency order (the facade last), any
+/// on-demand stdlib modules imported by `user_src`, the user source's
+/// modules, and the user modules' staging facts.
 fn parse_family_and_user(
     adapters: &[crate::interface::WitAdapter],
     user_src: &str,
     user_file: &str,
     scx: &mut StagingCx,
+    profile: &crate::core::TargetProfile,
 ) -> Result<(
     PreludeSources,
     crate::parser::ParsedModules,
     HashMap<String, String>,
 )> {
     let prelude = parse_prelude(adapters)?;
+    let mut fixities = prelude.fixities.clone();
+    let mut exported_fixities = prelude.exported_fixities.clone();
+    let mut hashes = HashMap::new();
+    let mut files = HashMap::new();
+    let mut extra_stdlib_modules: Vec<crate::ast::Module> = Vec::new();
+
+    // A caller of check_sources_with can supply already checked packages.
+    // Reconstruct their headers just as the project driver does. Interface
+    // metadata alone cannot supply ordinary import bindings.
+    let mut supplied = scx.imported.values().collect::<Vec<_>>();
+    supplied.sort_by_key(|iface| &iface.module);
+    for iface in supplied {
+        let Some(header) = decode_imported_header(iface).map_err(Error::plain)? else { continue };
+        let table = exported_fixity_table(iface)?;
+        fixities.insert(iface.module.clone(), table.clone());
+        exported_fixities.insert(iface.module.clone(), table);
+        hashes.insert(iface.module.clone(), iface.source_hash.clone());
+        files.insert(iface.module.clone(), iface.module.clone());
+        extra_stdlib_modules.push(header);
+    }
+
+    // Load any non-prelude `cinch/stdlib` modules imported by `user_src`
+    // (and their transitive non-prelude stdlib closure) on demand in
+    // deterministic topological order.
+    let user_root = derive_root_module_name(Path::new(user_file), None, None);
+    if let Ok(scanned) = scan_file_with_root(user_src, user_file, &user_root, profile) {
+        let user_declared: HashSet<&str> = scanned
+            .modules
+            .iter()
+            .map(|(m, _)| m.as_str())
+            .collect();
+        let prelude_names: HashSet<&str> = prelude
+            .modules
+            .iter()
+            .map(|m| m.name.text.as_str())
+            .collect();
+        let mut needed: Vec<String> = Vec::new();
+        for (_, imps) in &scanned.modules {
+            for (imp, _) in imps {
+                if !prelude_names.contains(imp.as_str())
+                    && !user_declared.contains(imp.as_str())
+                    && !needed.contains(imp)
+                {
+                    needed.push(imp.clone());
+                }
+            }
+        }
+        if !needed.is_empty() {
+            let stdlib_map = stdlib_module_map(&TargetFacts::of(profile))?;
+            if !stdlib_map.is_empty() {
+                let mut visiting: HashSet<String> = HashSet::new();
+                let mut visited: HashSet<String> = HashSet::new();
+                let mut ordered: Vec<(String, String, String, Vec<lexer::Token>)> = Vec::new();
+
+                #[allow(clippy::too_many_arguments)]
+                fn visit_stdlib(
+                    name: &str,
+                    stdlib_map: &HashMap<String, PathBuf>,
+                    prelude_names: &HashSet<&str>,
+                    user_declared: &HashSet<&str>,
+                    profile: &crate::core::TargetProfile,
+                    visiting: &mut HashSet<String>,
+                    visited: &mut HashSet<String>,
+                    ordered: &mut Vec<(String, String, String, Vec<lexer::Token>)>,
+                ) -> Result<()> {
+                    if visited.contains(name)
+                        || visiting.contains(name)
+                        || prelude_names.contains(name)
+                        || user_declared.contains(name)
+                    {
+                        return Ok(());
+                    }
+                    let Some(path) = stdlib_map.get(name) else {
+                        return Ok(());
+                    };
+                    visiting.insert(name.to_string());
+                    let file_key = path.display().to_string();
+                    let src = std::fs::read_to_string(path)
+                        .map_err(|e| Error::plain(format!("{file_key}: {e}")))?;
+                    let tokens = source_tokens(&src, &file_key)?;
+                    let scanned = scan_source_tokens_opts(&tokens, name, false, profile);
+                    for (_, imps) in &scanned.modules {
+                        for (imp, _) in imps {
+                            visit_stdlib(
+                                imp,
+                                stdlib_map,
+                                prelude_names,
+                                user_declared,
+                                profile,
+                                visiting,
+                                visited,
+                                ordered,
+                            )?;
+                        }
+                    }
+                    visiting.remove(name);
+                    visited.insert(name.to_string());
+                    ordered.push((name.to_string(), file_key, src, tokens));
+                    Ok(())
+                }
+
+                for imp in &needed {
+                    visit_stdlib(
+                        imp,
+                        &stdlib_map,
+                        &prelude_names,
+                        &user_declared,
+                        profile,
+                        &mut visiting,
+                        &mut visited,
+                        &mut ordered,
+                    )?;
+                }
+
+                for (mod_name, file_key, src, tokens) in ordered {
+                    let parsed = parse_source_tokens_with_root_opts(
+                        &tokens,
+                        &file_key,
+                        &mod_name,
+                        false,
+                        &prelude.base,
+                        &exported_fixities,
+                    )?;
+                    let digest = crate::interface::content_hash(&src);
+                    for (m, f) in parsed.fixities {
+                        fixities.insert(m, f);
+                    }
+                    for (m, f) in parsed.exported_fixities {
+                        exported_fixities.insert(m, f);
+                    }
+                    for m in &parsed.modules {
+                        hashes.insert(m.name.text.clone(), digest.clone());
+                        files.insert(m.name.text.clone(), file_key.clone());
+                        // A toolchain stdlib module is a dependency: its
+                        // diagnostics and provenance name its place in the
+                        // base package, not this machine's install path.
+                        let display = base_module_display(&m.name.text);
+                        scx.display_files.insert(m.name.text.clone(), display.clone());
+                        scx.provenance_files.insert(m.name.text.clone(), display);
+                    }
+                    extra_stdlib_modules.extend(parsed.modules);
+                }
+            }
+        }
+    }
+
     // The user source parses against the facade's base table plus every
-    // embedded family module's own fixity table: an operator's fixity is
-    // part of the module that declares it (the interface fact of
-    // `design/compiled-interface-metadata.md` section 2.1, rule 3), so
-    // `import Algebra.Semigroup` supplies `<>`'s fixity exactly as it
-    // supplies the name, and no consumer redeclares it.
-    let user = parse_source(
+    // loaded prelude and stdlib module's own fixity table: an operator's
+    // fixity is part of the module that declares it, so importing a module
+    // supplies its fixities exactly as it supplies its names.
+    let mut user = parse_source(
         user_src,
         user_file,
         &prelude.base,
-        &prelude.exported_fixities,
+        &exported_fixities,
     )?;
-    let mut hashes = HashMap::new();
-    let mut files = HashMap::new();
-    let mut fixities = prelude.fixities.clone();
     for (m, f) in &user.fixities {
         fixities.insert(m.clone(), f.clone());
     }
@@ -3687,15 +5660,19 @@ fn parse_family_and_user(
         hashes.insert(m.name.text.clone(), user_hash.clone());
         files.insert(m.name.text.clone(), user_file.to_string());
     }
-    // The embedded family witnesses its own sources as well.
+    // The base prelude witnesses its own sources as well.
     for (name, hash) in family_source_hashes() {
-        let file = format!("prelude/{name}.cinch");
+        let file = base_module_display(&name);
         hashes.entry(name.clone()).or_insert(hash);
         files.entry(name).or_insert(file);
     }
     scx.fixities = fixities;
     scx.files = files;
     scx.entry_modules = user.modules.iter().map(|m| m.name.text.clone()).collect();
+    if !extra_stdlib_modules.is_empty() {
+        extra_stdlib_modules.append(&mut user.modules);
+        user.modules = extra_stdlib_modules;
+    }
     Ok((prelude, user, hashes))
 }
 
@@ -3710,7 +5687,7 @@ pub fn check_sources_profile(
 ) -> Result<crate::core::Program> {
     let adapters = wit_for_source(Path::new(user_file))?;
     let mut scx = StagingCx::default();
-    let (prelude, user, hashes) = parse_family_and_user(&adapters, user_src, user_file, &mut scx)?;
+    let (prelude, user, hashes) = parse_family_and_user(&adapters, user_src, user_file, &mut scx, profile)?;
     let (program, _ifaces, _report, _) = check::check_program_multi_full(
         &prelude.modules,
         &user.modules,
@@ -3782,7 +5759,13 @@ pub fn check_sources_with(
     scx: &mut StagingCx,
 ) -> Result<crate::core::Program> {
     let adapters = wit_for_source(Path::new(user_file))?;
-    let (prelude, user, hashes) = parse_family_and_user(&adapters, user_src, user_file, scx)?;
+    let (prelude, user, hashes) = parse_family_and_user(
+        &adapters,
+        user_src,
+        user_file,
+        scx,
+        &crate::core::TargetProfile::native(),
+    )?;
     let (program, _ifaces, _report, _) = check::check_program_multi_full(
         &prelude.modules,
         &user.modules,
@@ -3804,7 +5787,13 @@ pub fn check_sources_ifaces(
 ) -> Result<(crate::core::Program, Vec<crate::interface::Iface>)> {
     let adapters = wit_for_source(Path::new(user_file))?;
     let mut scx = StagingCx::default();
-    let (prelude, user, hashes) = parse_family_and_user(&adapters, user_src, user_file, &mut scx)?;
+    let (prelude, user, hashes) = parse_family_and_user(
+        &adapters,
+        user_src,
+        user_file,
+        &mut scx,
+        &crate::core::TargetProfile::native(),
+    )?;
     let (program, ifaces, _report, _) = check::check_program_multi_full(
         &prelude.modules,
         &user.modules,
@@ -3814,6 +5803,42 @@ pub fn check_sources_ifaces(
         &crate::core::TargetProfile::native(),
     )?;
     Ok((program, ifaces))
+}
+
+/// Like [`check_sources_ifaces`] but also returns [`crate::check::StageReport`].
+pub fn check_sources_full_report(
+    user_src: &str,
+    user_file: &str,
+) -> Result<(
+    crate::core::Program,
+    Vec<crate::interface::Iface>,
+    crate::check::StageReport,
+)> {
+    let adapters = wit_for_source(Path::new(user_file))?;
+    let mut scx = StagingCx::default();
+    let (prelude, user, hashes) = parse_family_and_user(
+        &adapters,
+        user_src,
+        user_file,
+        &mut scx,
+        &crate::core::TargetProfile::native(),
+    )?;
+    let (program, ifaces, report, _) = check::check_program_multi_full(
+        &prelude.modules,
+        &user.modules,
+        &hashes,
+        &scx,
+        &adapters,
+        &crate::core::TargetProfile::native(),
+    )?;
+    Ok((program, ifaces, report))
+}
+
+/// Read binary `CINCHPK1` `.cpk` interfaces from disk.
+pub fn read_package_interfaces(
+    cpk_path: &Path,
+) -> Result<Vec<(crate::interface::Iface, String)>> {
+    crate::package_interfaces::read_interfaces(cpk_path)
 }
 
 /// [`check_sources_ifaces`] for one compile target: the interfaces record
@@ -3827,7 +5852,7 @@ pub fn check_sources_profile_ifaces(
 ) -> Result<(crate::core::Program, Vec<crate::interface::Iface>)> {
     let adapters = wit_for_source(Path::new(user_file))?;
     let mut scx = StagingCx::default();
-    let (prelude, user, hashes) = parse_family_and_user(&adapters, user_src, user_file, &mut scx)?;
+    let (prelude, user, hashes) = parse_family_and_user(&adapters, user_src, user_file, &mut scx, profile)?;
     let (program, ifaces, _report, _) = check::check_program_multi_full(
         &prelude.modules,
         &user.modules,
@@ -3958,10 +5983,6 @@ pub(crate) fn ensure_runtime() -> Result<std::path::PathBuf> {
     }
 }
 
-fn link(ir_path: &Path, out: &Path) -> Result<()> {
-    link_with(ir_path, out, &[], &LinkPlan::default())
-}
-
 /// How a link reaches a runnable artifact, which is decided by what the
 /// target provides underneath the program.
 #[derive(Clone, Copy, Default)]
@@ -3994,6 +6015,10 @@ struct LinkTarget<'a> {
     /// `-O<n>` for clang; 0 is clang's own default and is not spelled.
     opt_level: u8,
     shared: bool,
+    /// Drop the unreferenced code of linked objects even when the program
+    /// is not optimized: set when the base artifact's object is linked, so
+    /// an executable keeps only the base units it reaches.
+    dead_strip: bool,
 }
 
 /// Does this target have a C library and start files under it? A target
@@ -4024,6 +6049,7 @@ fn link_target<'a>(
         archive: opts.runtime_archive.as_deref(),
         opt_level,
         shared: opts.shared,
+        dead_strip: false,
     }
 }
 
@@ -4108,6 +6134,8 @@ fn link_for(
 
     if target.opt_level > 0 {
         cmd.arg(format!("-O{}", target.opt_level));
+    }
+    if target.opt_level > 0 || target.dead_strip {
         if !target.shared {
             let darwin = match target.flavor {
                 LinkFlavor::Cross(triple) => triple.contains("darwin"),
@@ -4656,7 +6684,7 @@ fn link_with(ir_path: &Path, out: &Path, objects: &[&str], plan: &LinkPlan) -> R
 }
 
 /// Create a fresh directory for one compiled test or run.
-fn scratch_dir(tag: &str) -> Result<std::path::PathBuf> {
+pub(crate) fn scratch_dir(tag: &str) -> Result<std::path::PathBuf> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let root = std::env::temp_dir();
@@ -4680,6 +6708,25 @@ pub fn env_model_fail_on_capped() -> bool {
         std::env::var("CINCH_MODEL_FAIL_ON_CAPPED").ok().as_deref(),
         Some("1" | "true" | "TRUE" | "yes" | "YES")
     )
+}
+
+/// Diagnostic output format selected via `--format text|sarif`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutputFormat {
+    #[default]
+    Text,
+    Sarif,
+}
+
+/// How a build checks the dependencies it links as package objects
+/// (design/interface-checking.md section 5.1). `Source` parses and checks
+/// their sources; `Interface` checks the program against the packages'
+/// compiled interfaces and never reads the dependencies' source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DependencyChecking {
+    Source,
+    #[default]
+    Interface,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -4708,6 +6755,13 @@ pub struct DriverOptions {
     /// recorded modules are excluded from emitted IR and resolved from the
     /// object at link time.
     pub package_objects: Vec<PathBuf>,
+    /// Whether `package_objects` are checked from source or from their
+    /// compiled interfaces.
+    pub dependency_checking: DependencyChecking,
+    /// `--lowering-scope`: how far lowering crosses module boundaries.
+    /// Unset, a build that links `--package-object` artifacts defaults to
+    /// `Whole` and every other build defaults to `Module`.
+    pub lowering_scope: Option<crate::interface::LoweringScope>,
     /// Objects this build calls into but does not link (a package object's
     /// already-built dependencies): only their published lent conventions
     /// are read (`package_lent_modes`), and the object records the ones it
@@ -4776,6 +6830,10 @@ pub struct DriverOptions {
     /// constructor application. Off by default (the rule's documentation
     /// carries the measurement that keeps it off).
     pub known_ctor_computed: bool,
+    /// `--no-late-known-ctor`: skip the sweep that runs the same fold after
+    /// the last inlining decision (on by default; the measurement's other
+    /// arm).
+    pub no_late_known_ctor: bool,
     /// `--no-projection`: keep a record field projection of a constructor
     /// application instead of replacing it by the field.
     pub no_projection: bool,
@@ -4796,12 +6854,6 @@ pub struct DriverOptions {
     /// `--inline-model <threshold|benefit>`: which site test the inliner
     /// uses (`crate::simplify::InlineModel`). Default `benefit`.
     pub inline_model: Option<String>,
-    /// Checked package with optional unfoldings for cross-object call sites.
-    /// The caller links the object that supplies units left after inlining.
-    pub interface_optimisations: Option<PathBuf>,
-    /// Include unfoldings in the checked package. Object production enables
-    /// this by default.
-    pub emit_interface_optimisations: bool,
     /// `--case-of-case`: run the case-of-case rule (off by default; the join
     /// node, its introduction and its printing stay on either way).
     pub case_of_case: bool,
@@ -4856,17 +6908,22 @@ pub struct DriverOptions {
     /// `--no-runtime-dispatch`: disable runtime ISA feature detection and Core
     /// multi-versioning (pure static baseline).
     pub no_runtime_dispatch: bool,
-    /// The words the CLI forwards to the program `Mode::Run` executes:
-    /// every argument after the entry file (`cinch run f.cinch a b`, or
-    /// everything after `--` verbatim). They land on the built program's
-    /// own command line, so the program reads them with
-    /// `Effect.Process`'s `process-args` (`word 0` of that capture is
-    /// the program itself, not one of these). Empty for a library
-    /// caller, which is every test: only the CLI has words to forward.
     /// `--per-module` (for `emit-ir`): emit one `<Module>.ll` file per Cinch
     /// module plus a `modules.json` index inside `-o <dir>` instead of a single
     /// monolithic `.ll` file.
     pub per_module: bool,
+    /// `--no-query-cache`: disable the persisted Salsa-style build query cache
+    /// (`<ir>.query-cache.json`) for `cinch build`.
+    pub no_query_cache: bool,
+    /// `--format text|sarif`: output format for compiler/meta diagnostics.
+    pub format: OutputFormat,
+    /// The words the CLI forwards to the program `Mode::Run` executes:
+    /// every argument after the entry file (`cinch run f.cinch a b`, or
+    /// everything after `--` verbatim). They land on the built program's
+    /// own command line, so the program reads them with
+    /// `effect/process`'s `process-args` (`word 0` of that capture is
+    /// the program itself, not one of these). Empty for a library
+    /// caller, which is every test: only the CLI has words to forward.
     pub program_args: Vec<String>,
 }
 
@@ -4918,6 +6975,7 @@ impl DriverOptions {
             max_iterations: self.max_simplifier_iterations.unwrap_or(4),
             direct_dict_calls: !self.no_direct_dict_calls,
             known_constructor_computed: self.known_ctor_computed,
+            late_known_constructor: !self.no_late_known_ctor,
             projection: !self.no_projection,
             saturate_partial: !self.no_saturate_partial,
             inline: !self.no_inline,
@@ -4936,7 +6994,7 @@ impl DriverOptions {
 
 /// The compile-time I/O mode from `CINCH_STAGE_MODE` (`refresh`,
 /// `replay`, or `live`; default `refresh`).
-fn stage_mode_from_env() -> StageMode {
+pub(crate) fn stage_mode_from_env() -> StageMode {
     match std::env::var("CINCH_STAGE_MODE").as_deref() {
         Ok("replay") => StageMode::Replay,
         Ok("live") => StageMode::Live,
@@ -5050,6 +7108,7 @@ impl<'a> CoreDump<'a> {
         )
     }
 
+    #[crate::grows_stack]
     fn write(
         &self,
         program: &crate::core::Program,
@@ -5089,6 +7148,7 @@ impl<'a> CoreDump<'a> {
         self.save(&text, crate::coretext::Stage::Lowered, rows)
     }
 
+    #[crate::grows_stack]
     fn save(
         &self,
         text: &str,
@@ -5244,223 +7304,6 @@ struct CoreRow {
     target: String,
     digest: String,
     path: String,
-}
-
-/// `cinch core ...`: the Core text tools (design/core-output.md section 2).
-///
-/// `emit` runs the compile pipeline through the dump (no IR, no link),
-/// `verify` parses and re-checks a Core file, and `diff` reports the first
-/// structural divergence between two files. The return value is the process
-/// exit code, so `main` can hand it straight to `exit`.
-pub fn core_cli(args: &[String]) -> i32 {
-    match args.first().map(String::as_str) {
-        Some("emit") => core_emit(&args[1..]),
-        Some("verify") => core_verify(&args[1..]),
-        Some("diff") => core_diff(&args[1..]),
-        _ => {
-            eprintln!("{}", core_usage());
-            2
-        }
-    }
-}
-
-fn core_usage() -> &'static str {
-    "\
-cinch core: the annotated Core dump (design/core-output.md)
-
-usage:
-  cinch core emit <file.cinch> [--stage=<name>] [--target <triple>] [-o <out.core>]
-                     [--max-simplifier-iterations <n>] [--no-direct-dict-calls]
-                     [--case-of-case] [--no-inline] [--no-contify] [--no-specialise-arguments] [--inline-model <threshold|benefit>] [--no-stack-alloc]
-                     [--stack-frame-limit <bytes>] [--no-reclaim]
-  cinch core verify <file.core>
-  cinch core diff <a.core> <b.core>
-
-stages: checked, solved, elaborated (aliases), owned, lowered (the default)
-"
-}
-
-fn core_emit(args: &[String]) -> i32 {
-    let mut file: Option<&str> = None;
-    let mut out: Option<&str> = None;
-    let mut stage = crate::coretext::Stage::Lowered;
-    let mut opts = DriverOptions::default();
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" => {
-                i += 1;
-                match args.get(i) {
-                    Some(path) => out = Some(path),
-                    None => {
-                        eprintln!("cinch core emit: -o needs a path");
-                        return 2;
-                    }
-                }
-            }
-            "--target" => {
-                i += 1;
-                match args.get(i) {
-                    Some(triple) => opts.target = Some(triple.clone()),
-                    None => {
-                        eprintln!("cinch core emit: --target needs a triple such as aarch64-apple-darwin");
-                        return 2;
-                    }
-                }
-            }
-            "--target-version" => {
-                i += 1;
-                match args.get(i) {
-                    Some(version) => opts.target_version = Some(version.clone()),
-                    None => {
-                        eprintln!("cinch core emit: --target-version needs a version such as 14.0");
-                        return 2;
-                    }
-                }
-            }
-            "--max-simplifier-iterations" => {
-                i += 1;
-                match args.get(i).and_then(|n| n.parse::<u32>().ok()) {
-                    Some(n) => opts.max_simplifier_iterations = Some(n),
-                    None => {
-                        eprintln!("cinch core emit: --max-simplifier-iterations needs a non-negative count");
-                        return 2;
-                    }
-                }
-            }
-            "--no-direct-dict-calls" => opts.no_direct_dict_calls = true,
-            "--known-ctor-computed" => opts.known_ctor_computed = true,
-            "--no-projection" => opts.no_projection = true,
-            "--no-saturate-partial" => opts.no_saturate_partial = true,
-            "--no-inline" => opts.no_inline = true,
-            "--no-contify" => opts.no_contify = true,
-            "--no-specialise-arguments" => opts.no_specialise_arguments = true,
-            "--inline-model" => {
-                i += 1;
-                match args.get(i) {
-                    Some(v) if v == "threshold" || v == "benefit" => opts.inline_model = Some(v.clone()),
-                    _ => {
-                        eprintln!("cinch: --inline-model needs `threshold` or `benefit`");
-                        return 2;
-                    }
-                }
-            }
-            "--case-of-case" => opts.case_of_case = true,
-            "--no-stack-alloc" => opts.no_stack_alloc = true,
-            "--no-reclaim" => opts.no_reclaim = true,
-            "--no-runtime-dispatch" => opts.no_runtime_dispatch = true,
-            "--target-cpu=native" => opts.target_cpu_native = true,
-            "--escape-report" => opts.escape_report = true,
-            "--stack-frame-limit" => {
-                i += 1;
-                match args.get(i).and_then(|n| n.parse::<u64>().ok()) {
-                    Some(n) => opts.stack_frame_limit = Some(n),
-                    None => {
-                        eprintln!("cinch core emit: --stack-frame-limit needs a byte count");
-                        return 2;
-                    }
-                }
-            }
-            other if other.starts_with("--stage=") => {
-                let name = &other["--stage=".len()..];
-                match crate::coretext::Stage::parse(name) {
-                    Some(parsed) => stage = parsed,
-                    None => {
-                        eprintln!(
-                            "cinch core emit: unknown stage `{name}`: one of {}",
-                            crate::coretext::Stage::spellings().join(", ")
-                        );
-                        return 2;
-                    }
-                }
-            }
-            other if other.starts_with("--") => {
-                eprintln!("cinch core emit: unknown flag {other}");
-                return 2;
-            }
-            other => {
-                if file.is_some() {
-                    eprintln!("cinch core emit: takes one source file");
-                    return 2;
-                }
-                file = Some(other);
-            }
-        }
-        i += 1;
-    }
-    let Some(file) = file else {
-        eprintln!("cinch core emit: needs a source file\n{}", core_usage());
-        return 2;
-    };
-    opts.dump_core = Some(stage);
-    opts.core_out = out.map(PathBuf::from);
-    opts.core_only = true;
-    // `EmitIr` is the cheapest mode that runs specialization and reference
-    // counting; with `core_only` the compile stops at the dump, so no IR and
-    // no binary are produced.
-    match driver_opts(Mode::EmitIr, Path::new(file), None, &opts) {
-        Ok(code) => code,
-        Err(error) => {
-            eprintln!("cinch: {error}");
-            1
-        }
-    }
-}
-
-fn core_verify(args: &[String]) -> i32 {
-    let Some(file) = args.iter().find(|arg| !arg.starts_with("--")) else {
-        eprintln!("cinch core verify: needs a `.core` file\n{}", core_usage());
-        return 2;
-    };
-    let text = match std::fs::read_to_string(file) {
-        Ok(text) => text,
-        Err(error) => {
-            eprintln!("cinch core verify: {file}: {error}");
-            return 1;
-        }
-    };
-    match crate::coretext::verify(&text) {
-        Ok(report) => {
-            println!("{report}");
-            0
-        }
-        Err(errors) => {
-            for error in &errors {
-                eprintln!("{file}: {error}");
-            }
-            eprintln!(
-                "cinch core verify: {} error{}",
-                errors.len(),
-                if errors.len() == 1 { "" } else { "s" }
-            );
-            1
-        }
-    }
-}
-
-fn core_diff(args: &[String]) -> i32 {
-    let files: Vec<&String> = args.iter().filter(|arg| !arg.starts_with("--")).collect();
-    let (Some(left), Some(right)) = (files.first(), files.get(1)) else {
-        eprintln!("cinch core diff: needs two `.core` files\n{}", core_usage());
-        return 2;
-    };
-    let mut texts = Vec::new();
-    for file in [left, right] {
-        match std::fs::read_to_string(file) {
-            Ok(text) => texts.push(text),
-            Err(error) => {
-                eprintln!("cinch core diff: {file}: {error}");
-                return 1;
-            }
-        }
-    }
-    match crate::coretext::diff(&texts[0], &texts[1]) {
-        None => 0,
-        Some(divergence) => {
-            println!("{divergence}");
-            1
-        }
-    }
 }
 
 /// The triples this compiler emits for. `check` and `emit-ir` work for
@@ -5754,6 +7597,7 @@ impl<'a> CountedProgramView<'a> {
     }
     /// Map an actual original positional binder to its unique retained ABI slot.
     /// Formal types and coincident slot numbers cannot supply a missing edge.
+    #[crate::grows_stack]
     pub fn source_parameter(&self, identity: &crate::core::GlobalId, index: usize)
         -> std::result::Result<Option<(crate::core::LocalId, usize)>, String> {
         let input = self.original_unit(identity)?;
@@ -5785,12 +7629,14 @@ impl<'a> CountedProgramView<'a> {
         crate::runtime_abi::RuntimeAbi::from_counted_program(self)?.physical_runtime()?;
         Ok(crate::codegen::native_big_literal_emission(caller, site, self.profile)?.immediate_word())
     }
+    #[crate::grows_stack]
     pub(crate) fn native_primitive_body_emission(&self, primitive: &crate::core::PrimPlan,
         body_index: usize, required_isa: u64, runtime_variant: bool)
         -> std::result::Result<crate::codegen::NativePrimitiveBodyEmission, String> {
         crate::codegen::native_primitive_body_emission(self.program, primitive,
             body_index, required_isa, runtime_variant, self.profile).map_err(|error| error.to_string())
     }
+    #[crate::grows_stack]
     pub fn is_dead_scalar_parameter(&self, definition: &crate::core::FnDef, slot: usize)
         -> std::result::Result<bool, String> {
         if !std::ptr::eq(self.definition(&definition.id)?, definition)
@@ -5810,7 +7656,7 @@ impl<'a> CountedProgramView<'a> {
             return Err("checked call does not borrow its actual counted caller".into());
         }
         let result = crate::codegen::emitted_application_result(caller, site)?
-            .ok_or_else(|| format!("checked call has no retained result identity: caller={} site={site:?}", caller.id.0))?;
+            .ok_or_else(|| format!("checked call has no retained result identity: caller={} site={site:?}", caller.id.symbol()))?;
         Ok((self.checked_call_result(&caller.id, result)?, result))
     }
     pub(crate) fn checked_call_result(&self, caller: &crate::core::GlobalId, result: crate::core::LocalId)
@@ -5853,7 +7699,7 @@ impl<'a> CountedProgramView<'a> {
                 let original = self.source_header.checked_closure_value_origin(original_worker)?;
                 let expected_origin = checked.canonical_argument_origin(slot)?;
                 if original != expected_origin {
-                    return Err(format!("actual lambda creator differs from its ordered Source argument: worker={} actual={original:?} expected={expected_origin:?}", worker.0));
+                    return Err(format!("actual lambda creator differs from its ordered Source argument: worker={} actual={original:?} expected={expected_origin:?}", worker.symbol()));
                 }
                 let actual = self.source_header.checked_closure_type(original_worker)?;
                 if !self.source_header.unifier().conv_eq(actual, checked.parameter_type(slot)?) {
@@ -5861,13 +7707,13 @@ impl<'a> CountedProgramView<'a> {
                 }
                 return Ok(());
             }
-            return Err(format!("call argument has no retained actual source-local identity: caller={} slot={slot} argument={argument:?}", caller.id.0));
+            return Err(format!("call argument has no retained actual source-local identity: caller={} slot={slot} argument={argument:?}", caller.id.symbol()));
         };
         let (input, lowered) = self.origins.projection().source_local(&caller.id, *local)?;
         let original = self.source_header.checked_local_value_origin(input, lowered)?;
         let expected_origin = checked.canonical_argument_origin(slot)?;
         if expected_origin != original {
-            return Err(format!("actual ordered argument origin differs: caller={} runtime-slot={slot} actual={original:?} expected={expected_origin:?}", caller.id.0));
+            return Err(format!("actual ordered argument origin differs: caller={} runtime-slot={slot} actual={original:?} expected={expected_origin:?}", caller.id.symbol()));
         }
         let actual = self.source_header.checked_local_type(input, lowered)?;
         let expected = checked.parameter_type(slot)?;
@@ -5894,7 +7740,7 @@ impl<'a> CountedProgramView<'a> {
         if arguments.len() != callee.arity() && arguments.len() != checked.runtime_arity()
             && arguments.len().checked_add(checked.implicit_prefix()) != Some(checked.runtime_arity()) {
             return Err(format!("ordinary emitted argument telescope differs from its actual checked call: caller={} callee={} result={:?} emitted={} callee-arity={} checked-runtime={} implicit-prefix={} original-callee={:?} selected={:?}",
-                caller.id.0, callee.id.0, checked.original_result(), arguments.len(), callee.arity(),
+                caller.id.symbol(), callee.id.symbol(), checked.original_result(), arguments.len(), callee.arity(),
                 checked.runtime_arity(), checked.implicit_prefix(), checked.original_callee(),
                 checked.selected_method()));
         }
@@ -5928,12 +7774,14 @@ impl<'a> CountedProgramView<'a> {
         let (input, lowered) = self.origins.projection().source_local(identity, local)?;
         self.source_header.checked_local_type(input, lowered)
     }
+    #[crate::grows_stack]
     pub fn original_unit(&self, identity: &crate::core::GlobalId)
         -> std::result::Result<&'a crate::core::GlobalId, String> {
         self.definition(identity)?;
         self.origins.projection().original_unit(identity)
             .ok_or("actual residual unit has no checked input-unit origin".into())
     }
+    #[crate::grows_stack]
     pub fn scheme(&self, identity: &crate::core::GlobalId)
         -> std::result::Result<&'a crate::types::Scheme, String> {
         self.source_header.scheme(self.original_unit(identity)?)
@@ -5950,10 +7798,10 @@ impl<'a> CountedProgramView<'a> {
     /// `None` is the actual closed-executable branch of `count_program`.
     pub fn boundary(&self) -> Option<&'a crate::rc::Boundary<'a>> { self.boundary }
     pub fn borrowed_parameters(&self, unit: &crate::core::GlobalId) -> Option<&'a [bool]> {
-        self.program.borrowed.get(&unit.0).map(Vec::as_slice)
+        self.program.borrowed.get(unit.as_str()).map(Vec::as_slice)
     }
     pub fn lent_entry(&self, unit: &crate::core::GlobalId) -> Option<&'a crate::core::LentEntry> {
-        self.program.lent_entries.get(&unit.0)
+        self.program.lent_entries.get(unit.as_str())
     }
 }
 
@@ -5965,6 +7813,133 @@ pub trait ProductionProofAttachment {
         source: &crate::source_carriers::CheckedCoreAssertionContext<'_>,
     ) -> Result<Option<crate::runtime_abi::SelectedRuntimeArtifact>>;
     fn after_count(&mut self, view: CountedProgramView<'_>) -> Result<()>;
+}
+
+/// Whether this compile links the base library from its artifact
+/// (`crate::base_artifact`) instead of emitting the base units it reaches.
+/// That is a native build or run of an ordinary program, with or without
+/// package objects, that installs no WIT adapters into the prelude,
+/// shadows no base module, and asks for no inspection output (core dumps,
+/// per-module IR, proof attachments) that reads
+/// the whole closed program. `CINCH_BASE_ARTIFACT=0` (or `no`, `off`,
+/// `false`) switches it off.
+#[allow(clippy::too_many_arguments)]
+fn base_artifact_eligible(
+    mode: Mode,
+    opts: &DriverOptions,
+    profile: &crate::core::TargetProfile,
+    adapters: &[crate::interface::WitAdapter],
+    order: &[String],
+    module_preludes: &HashMap<String, String>,
+    proof_attachment: bool,
+) -> bool {
+    let switched_off = std::env::var("CINCH_BASE_ARTIFACT").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "no" | "off" | "false")
+    });
+    if switched_off
+        || !matches!(mode, Mode::Check | Mode::EmitIr | Mode::Build | Mode::Run)
+        || proof_attachment
+        || opts.shared
+        || !opts.emit_modules.is_empty()
+        || !opts.lent_objects.is_empty()
+        || opts.dump_core.is_some()
+        || opts.per_module
+        || !adapters.is_empty()
+        || profile.artifact != crate::core::ArtifactProfile::Native
+        || is_foreign(profile)
+    {
+        return false;
+    }
+    let base: HashSet<&str> = base_package().modules.iter().map(|m| m.name.as_str()).collect();
+    !order.iter().any(|m| base.contains(m.as_str()))
+        && !module_preludes.keys().any(|m| base.contains(m.as_str()))
+}
+
+/// The units a program linking objects defines itself, as private copies
+/// (`Program::private_modules` takes symbols as well as modules): every
+/// unit `foreign` claims that no linked object defines. Those are the
+/// program's own specialisations (by type, `name@OO`, or by value,
+/// `name.sp121`) and representations of the linked code, the units
+/// whole-program passes generate (lambda-set constructors such as
+/// `#Defunc$0$0`), and the compiler's own `Tuple.N` and `<builtin>`
+/// units. A copy keeps its dependency-derived name with internal linkage,
+/// so every pass that decides how it is called (ownership's lent entries,
+/// code generation's emission) sees one program-owned unit, and nothing
+/// refers to an entry point only the dependency could define.
+fn linked_private_units(program: &crate::core::Program, foreign: impl Fn(&str) -> bool) -> Vec<String> {
+    let provided = |symbol: &str| program.imported_units.contains_key(symbol);
+    let owned = |symbol: &str| foreign(symbol) && !provided(symbol);
+    let mut private = vec!["Tuple".to_string(), "<builtin>".to_string()];
+    for f in &program.fns {
+        if owned(&f.id.symbol()) {
+            private.push(f.id.to_string());
+        }
+    }
+    for instance in &program.instances {
+        if foreign(&instance.id.symbol()) && !provided(&format!("{}.mk", instance.id.symbol())) {
+            private.push(instance.id.to_string());
+        }
+    }
+    for plan in &program.prims {
+        if owned(&plan.unit) {
+            private.push(plan.unit.clone());
+        }
+    }
+    private.extend(statically_named_units(program, &foreign, &private));
+    private
+}
+
+/// The provided units this module must still define itself, because its
+/// constant data names their static storage, which is local to the object
+/// that defines it (`U.clo#h`, `U.blk#h` and a static dictionary's block
+/// are `internal`): an object exports a unit's entries and its
+/// `object-closure` accessor, never its storage. Two places name storage
+/// in constant data rather than through an accessor or a call:
+///
+/// - a quotation's reified body (`eval [| .. |]`) holds the closure of
+///   every unit it names, including an instance's `.mk` factory;
+/// - a dictionary factory defined here (the program's own, or a private
+///   copy) builds its methods' closures from their static storage.
+///
+/// Calls, `#tail` workers and first-class values in code reach a provided
+/// unit through its symbol or its accessor and need no copy.
+fn statically_named_units(
+    program: &crate::core::Program,
+    foreign: &impl Fn(&str) -> bool,
+    private: &[String],
+) -> Vec<String> {
+    let defined: HashSet<&str> = program.fns.iter().map(|f| f.id.as_str()).collect();
+    let mut quoted = Vec::new();
+    for f in &program.fns {
+        crate::simplify::units_quoted(&f.body, &mut quoted);
+    }
+    let mut out: Vec<String> = quoted
+        .into_iter()
+        .filter(|unit| foreign(unit) && defined.contains(unit.as_str()))
+        .collect();
+    let copied: HashSet<&str> = private.iter().chain(out.iter()).map(String::as_str).collect();
+    let mut methods = Vec::new();
+    for instance in &program.instances {
+        let local_copy = !foreign(&instance.id.symbol()) || crate::core::symbol_in_modules(&instance.id.symbol(), &copied);
+        if local_copy
+            && instance
+                .methods
+                .iter()
+                .all(|m| !foreign(&m.symbol()) || defined.contains(m.as_str()))
+        {
+            methods.extend(
+                instance
+                    .methods
+                    .iter()
+                    .filter(|m| foreign(&m.symbol()))
+                    .map(|m| m.to_string()),
+            );
+        }
+    }
+    out.extend(methods);
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// Apply the same ownership boundary to dumps and code generation.
@@ -6003,20 +7978,194 @@ fn count_program_impl(
     } else {
         let sources: Vec<PathBuf> = opts.package_objects.iter().chain(&opts.lent_objects).cloned().collect();
         let imported = package_lent_modes(&sources)?;
+        let imported_non_escape = package_non_escape_modes(&sources)?;
         check_lent_imports(&opts.package_objects, &imported)?;
         let boundary = crate::rc::Boundary { modules, imported: &imported, closed: false };
         match attachment {
             Some((origins, source_header, attachment)) => {
-                let program = crate::rc::insert_open_with_projection(
+                let mut program = crate::rc::insert_open_with_projection(
                     program, profile, &boundary, origins.projection_mut())?;
+                program.imported_non_escape = imported_non_escape;
                 attachment.after_count(CountedProgramView {
                     program: &program, profile, origins, boundary: Some(&boundary), source_header, emit_modules: &opts.emit_modules,
                 })?;
                 Ok(program)
             }
-            None => crate::rc::insert_open(program, profile, &boundary),
+            None => {
+                let mut program = crate::rc::insert_open(program, profile, &boundary)?;
+                program.imported_non_escape = imported_non_escape;
+                Ok(program)
+            }
         }
     }
+}
+
+/// Optional per-unit non-escape parameter summaries published by package objects
+/// (`"non_escape": [bool, ...]`). Missing summaries default to absent so older/
+/// pinned prebuilt base `.cpk` artifacts remain readable without lockfile churn.
+fn package_non_escape_modes(objects: &[PathBuf]) -> Result<std::collections::BTreeMap<String, Vec<bool>>> {
+    let mut out = std::collections::BTreeMap::new();
+    for object in objects {
+        let abi = read_package_execution_shared(object)?;
+        for unit in abi.get("units").and_then(serde_json::Value::as_array).into_iter().flatten() {
+            let (Some(symbol), Some(non_esc)) = (
+                unit.get("symbol").and_then(serde_json::Value::as_str),
+                unit.get("non_escape").and_then(serde_json::Value::as_array),
+            ) else {
+                continue;
+            };
+            let modes: Option<Vec<bool>> = non_esc.iter().map(serde_json::Value::as_bool).collect();
+            let Some(modes) = modes else {
+                return Err(Error::plain(format!("{}: malformed non_escape modes for {symbol}", object.display())));
+            };
+            out.insert(symbol.to_string(), modes);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_abi_class(val: &serde_json::Value) -> Option<crate::core::Class> {
+    let classes = crate::repr::parse_classes(val.as_str()?, false)?;
+    (classes.len() == 1).then(|| classes[0])
+}
+
+/// Optional per-unit higher-order / lambda-set summaries (`"lss"`) and
+/// physical unit signatures published by `.cpk` package objects.
+fn package_lss_and_units(
+    objects: &[PathBuf],
+) -> Result<(
+    std::collections::BTreeMap<String, crate::core::ImportedLssSummary>,
+    std::collections::BTreeMap<String, crate::core::ImportedUnitAbi>,
+)> {
+    let mut lss_out = std::collections::BTreeMap::new();
+    let mut unit_out = std::collections::BTreeMap::new();
+    for object in objects {
+        let abi = read_package_execution_shared(object)?;
+        for unit in abi.get("units").and_then(serde_json::Value::as_array).into_iter().flatten() {
+            let Some(symbol) = unit.get("symbol").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if let Some(params_arr) = unit.get("params").and_then(serde_json::Value::as_array) {
+                let params = params_arr
+                    .iter()
+                    .map(parse_abi_class)
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| Error::plain(format!("{}: malformed params class for {symbol}", object.display())))?;
+                let result = match unit.get("result") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(v) => Some(parse_abi_class(v).ok_or_else(|| {
+                        Error::plain(format!("{}: malformed result class for {symbol}", object.display()))
+                    })?),
+                };
+                let result_niche = unit.get("result_niche").and_then(|row| {
+                    let [empty, payload, tag, negative, magnitude] = row.as_array()?.as_slice() else { return None };
+                    let tag = tag.as_u64()?;
+                    if tag > 1 || result != Some(crate::repr::Class::Obj)
+                        || !params.iter().all(|c| matches!(c, crate::repr::Class::Raw | crate::repr::Class::Obj | crate::repr::Class::TObj))
+                    {
+                        return None;
+                    }
+                    let n = i128::from(magnitude.as_u64()?);
+                    let word = i64::try_from(if negative.as_bool()? { -n } else { n }).ok()?;
+                    Some((empty.as_str()?.to_owned(), payload.as_str()?.to_owned(), tag as usize, word))
+                });
+                unit_out.insert(symbol.to_string(), crate::core::ImportedUnitAbi { params, result, result_niche });
+            }
+            let Some(lss) = unit.get("lss").and_then(serde_json::Value::as_object) else {
+                continue;
+            };
+            let ret_closed = lss
+                .get("ret_closed")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let ret_params = lss
+                .get("ret_params")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|v| v.as_u64().map(|n| n as usize))
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| Error::plain(format!("{}: malformed lss.ret_params for {symbol}", object.display())))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let ret_targets = lss
+                .get("ret_targets")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(|row| {
+                            let items = row.as_array()?;
+                            let sym = items.first()?.as_str()?.to_string();
+                            let env_len = items.get(1)?.as_u64()? as usize;
+                            let arity = items.get(2)?.as_u64()? as usize;
+                            Some((sym, env_len, arity))
+                        })
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| Error::plain(format!("{}: malformed lss.ret_targets for {symbol}", object.display())))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let called_params = lss
+                .get("called_params")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .map(serde_json::Value::as_bool)
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| Error::plain(format!("{}: malformed lss.called_params for {symbol}", object.display())))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            lss_out.insert(
+                symbol.to_string(),
+                crate::core::ImportedLssSummary {
+                    ret_closed,
+                    ret_params,
+                    ret_targets,
+                    called_params,
+                },
+            );
+        }
+    }
+    Ok((lss_out, unit_out))
+}
+
+/// The instance dictionaries the package objects define (`"dictionaries"`
+/// in each ABI): for an instance a program checked against a package's
+/// interface, code generation has its header but not its method units.
+fn package_dictionaries(
+    objects: &[PathBuf],
+) -> Result<std::collections::BTreeMap<String, crate::core::ImportedDictionaryAbi>> {
+    let mut out = std::collections::BTreeMap::new();
+    for object in objects {
+        let abi = read_package_execution_shared(object)?;
+        let Some(rows) = abi.get("dictionaries").and_then(serde_json::Value::as_object) else { continue };
+        for (symbol, row) in rows {
+            let malformed = || Error::plain(format!("{}: malformed dictionary row for {symbol}", object.display()));
+            let numbers = |value: &serde_json::Value| -> Option<Vec<usize>> {
+                value.as_array()?.iter().map(|n| n.as_u64().map(|n| n as usize)).collect()
+            };
+            let names = row.get("methods").and_then(serde_json::Value::as_array).ok_or_else(malformed)?;
+            let arities = row.get("arities").and_then(numbers).ok_or_else(malformed)?;
+            let fields = row.get("fields").and_then(serde_json::Value::as_array)
+                .and_then(|fields| fields.iter().map(parse_abi_class).collect::<Option<Vec<_>>>())
+                .ok_or_else(malformed)?;
+            let values = row.get("values").and_then(serde_json::Value::as_array)
+                .and_then(|values| values.iter().map(numbers).collect::<Option<Vec<_>>>())
+                .ok_or_else(malformed)?;
+            let context_arity = row.get("context_arity").and_then(serde_json::Value::as_u64).ok_or_else(malformed)? as usize;
+            if names.len() != arities.len() || values.len() != arities.len() || fields.len() != arities.len() {
+                return Err(malformed());
+            }
+            let methods = names.iter().zip(arities)
+                .map(|(name, arity)| name.as_str().map(|name| (name.to_string(), arity)))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(malformed)?;
+            out.insert(symbol.clone(), crate::core::ImportedDictionaryAbi { context_arity, methods, fields, values });
+        }
+    }
+    Ok(out)
 }
 
 /// The lent conventions the package objects publish: each unit row with a
@@ -6026,7 +8175,7 @@ fn count_program_impl(
 fn package_lent_modes(objects: &[PathBuf]) -> Result<std::collections::BTreeMap<String, (Vec<bool>, usize)>> {
     let mut out = std::collections::BTreeMap::new();
     for object in objects {
-        let abi = read_package_execution(object)?;
+        let abi = read_package_execution_shared(object)?;
         for unit in abi.get("units").and_then(serde_json::Value::as_array).into_iter().flatten() {
             let (Some(symbol), Some(lent), Some(width)) = (
                 unit.get("symbol").and_then(serde_json::Value::as_str),
@@ -6056,7 +8205,7 @@ fn check_lent_imports(
     published: &std::collections::BTreeMap<String, (Vec<bool>, usize)>,
 ) -> Result<()> {
     for object in objects {
-        let abi = read_package_execution(object)?;
+        let abi = read_package_execution_shared(object)?;
         for row in abi.get("lent_imports").and_then(serde_json::Value::as_array).into_iter().flatten() {
             let symbol = row.get("symbol").and_then(serde_json::Value::as_str).unwrap_or("");
             let modes: Option<Vec<bool>> = row
@@ -6080,9 +8229,32 @@ fn check_lent_imports(
 }
 
 pub(crate) fn read_package_execution(path: &Path) -> Result<serde_json::Value> {
+    read_package_execution_shared(path).map(|abi| (*abi).clone())
+}
+
+/// [`read_package_execution`], read once per process: one build consults a
+/// package object's execution interface several times (unit ABI, lent
+/// modes, escape summaries, lent imports), and the base artifact's is large.
+/// An entry is reused while the interface file keeps its length and
+/// modification time.
+fn read_package_execution_shared(path: &Path) -> Result<std::sync::Arc<serde_json::Value>> {
+    type Memo = HashMap<PathBuf, (u64, Option<std::time::SystemTime>, std::sync::Arc<serde_json::Value>)>;
+    static MEMO: std::sync::LazyLock<std::sync::Mutex<Memo>> = std::sync::LazyLock::new(Default::default);
     let abi_path = package_execution_path(path);
+    let stamp = std::fs::metadata(&abi_path).ok().map(|meta| (meta.len(), meta.modified().ok()));
+    if let Some((len, modified)) = stamp {
+        if let Some((l, m, abi)) = MEMO.lock().unwrap_or_else(|e| e.into_inner()).get(path) {
+            if *l == len && *m == modified {
+                return Ok(abi.clone());
+            }
+        }
+    }
     let document = crate::package_interfaces::read_abi(&abi_path)?;
-    checked_package_execution(path, &abi_path, document)
+    let abi = std::sync::Arc::new(checked_package_execution(path, &abi_path, document)?);
+    if let Some((len, modified)) = stamp {
+        MEMO.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_path_buf(), (len, modified, abi.clone()));
+    }
+    Ok(abi)
 }
 
 fn checked_package_execution(
@@ -6093,6 +8265,7 @@ fn checked_package_execution(
     use crate::interface::JsonValue as Contract;
     use serde_json::Value;
 
+    #[crate::grows_stack]
     fn metadata(value: Contract) -> Result<Value> {
         Ok(match value {
             Contract::Null => Value::Null,
@@ -6107,6 +8280,15 @@ fn checked_package_execution(
         })
     }
 
+    // The optimisation templates are read by `ifaceopt::load_package`; no
+    // reader of this form uses them, and they are most of a large package.
+    let document = match document {
+        Contract::Obj(mut fields) => {
+            fields.remove("optimisations");
+            Contract::Obj(fields)
+        }
+        other => other,
+    };
     let abi = metadata(document)?;
     let object = path.file_name().and_then(|name| name.to_str());
     if abi.get("schema").and_then(serde_json::Value::as_u64) != Some(1)
@@ -6202,16 +8384,63 @@ fn object_paths(objects: &[PathBuf]) -> Vec<String> {
 
 /// Write an optional monotonic driver-phase timestamp without changing compilation results.
 ///
+pub(crate) fn read_proc_mem_mib() -> Option<(f64, f64)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let mut rss = None;
+    let mut hwm = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            rss = rest.split_whitespace().next()?.parse::<f64>().ok().map(|kb| kb / 1024.0);
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            hwm = rest.split_whitespace().next()?.parse::<f64>().ok().map(|kb| kb / 1024.0);
+        }
+    }
+    Some((rss?, hwm?))
+}
+
+/// Ask the system allocator to return unused free heap pages to the OS.
+/// On Linux glibc, dropping gigabytes of AST/checker data structures otherwise
+/// leaves pages resident in allocator arenas and inflates peak RSS across phases.
+pub(crate) fn trim_allocator() {
+    #[cfg(not(target_os = "wasi"))]
+    unsafe {
+        let _ = mimalloc::MiMalloc;
+        extern "C" {
+            fn mi_collect(force: bool);
+        }
+        mi_collect(true);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        extern "C" {
+            fn malloc_trim(pad: libc::size_t) -> libc::c_int;
+        }
+        let _ = malloc_trim(0);
+    }
+}
+
 /// A caller creates the clock only when `CINCH_TRACE_DRIVER_PHASES` is present.
 /// Trace output uses stderr and ignores write errors; no timestamp enters an artifact.
 fn trace_driver_phase(started: Option<std::time::Instant>, phase: &str) {
-    if let Some(started) = started {
+    let mem_profile = std::env::var_os("CINCH_MEM_PROFILE").is_some();
+    if started.is_some() || mem_profile {
         use std::io::Write;
-        let _ = writeln!(
-            std::io::stderr().lock(),
-            "cinch.driver.phase {phase} elapsed_seconds={:.6}",
-            started.elapsed().as_secs_f64()
-        );
+        static MEM_START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let elapsed = started
+            .unwrap_or_else(|| *MEM_START.get_or_init(std::time::Instant::now))
+            .elapsed()
+            .as_secs_f64();
+        if let Some((rss, hwm)) = mem_profile.then(read_proc_mem_mib).flatten() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cinch.driver.phase {phase} elapsed_seconds={elapsed:.6} rss_mib={rss:.1} hwm_mib={hwm:.1}"
+            );
+        } else if started.is_some() {
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "cinch.driver.phase {phase} elapsed_seconds={elapsed:.6}"
+            );
+        }
     }
 }
 
@@ -6274,9 +8503,6 @@ fn driver_with_profile_opts_impl(
     {
         return Err(Error::plain("--interface-package-only requires a packed standalone object"));
     }
-    if mode != Mode::EmitObject && !opts.package_objects.is_empty() && mode == Mode::EmitIr {
-        return Err(Error::plain("package objects require build or run mode"));
-    }
     check_execution_target(mode, profile, &opts.program_args)?;
     let mut emit_modules = opts.emit_modules.clone();
     // One build, two profiles (design/base-as-a-package.md, "Host and
@@ -6300,16 +8526,54 @@ fn driver_with_profile_opts_impl(
         return Err(Error::plain("--native-object applies to build and run"));
     }
     let mut parse_tokens = HashMap::new();
-    let project = load_project_for(path, &build, Some(&mut parse_tokens), None, opts.no_stdlib_discovery)?;
+    // Interface checking admits the linked packages before the project
+    // loads, so their modules' files are never opened.
+    let mut imported = match opts.dependency_checking {
+        DependencyChecking::Interface => import_package_interfaces(&opts.package_objects, profile)?,
+        DependencyChecking::Source => ImportedPackages::default(),
+    };
+    let installed = installed_base::selected()?;
+    if installed.is_some() && (proof_attachment.is_some() || opts.shared || opts.per_module) {
+        return Err(Error::plain("the requested output requires a source base, not a compiled base"));
+    }
+    // Refuse a lowering scope the build's inputs contradict before any work.
+    effective_lowering_scope(opts)?;
+    let project = load_project_importing(
+        path,
+        &build,
+        Some(&mut parse_tokens),
+        None,
+        opts.no_stdlib_discovery,
+        (opts.dependency_checking == DependencyChecking::Interface).then_some(&mut imported),
+        &opts.emit_modules,
+    )?;
+    // Pass precisely the objects that provided the checked headers to
+    // lowering, cache lookup, relinking and execution.
+    let discovered_opts;
+    let opts = if imported.discovered.is_empty() {
+        opts
+    } else {
+        if opts.shared || opts.interface_package_only {
+            return Err(Error::plain("this output mode does not support installed package objects"));
+        }
+        let mut selected = opts.clone();
+        selected.package_objects.append(&mut imported.discovered);
+        discovered_opts = selected;
+        &discovered_opts
+    };
     // The final link is built from the closure, not from a string: every
     // contribution is tagged with the package that asked for it, raw
     // words need the root project's consent, and machine-local overrides
     // are applied last and recorded (section 4.3).
     let root_dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let project_root = crate::manifest::find_project_root(&root_dir)
+        .unwrap_or_else(|| root_dir.clone());
+    let workspace_root = crate::manifest::find_enclosing_workspace(&project_root)
+        .unwrap_or_else(|| project_root.clone());
     let root_manifest = project
         .packages
         .iter()
-        .find(|(dir, _, _)| dir == &root_dir)
+        .find(|(dir, _, _)| dir == &project_root || dir == &root_dir)
         .map(|(_, declared, _)| declared);
     let mut consent: Vec<String> = root_manifest
         .map(|declared| declared.raw_link.clone())
@@ -6332,7 +8596,13 @@ fn driver_with_profile_opts_impl(
         &consent,
         &local_link,
         &{
-            let mut words = lock_native_words(&root_dir);
+            let mut words = lock_native_words(&workspace_root);
+            if words.is_empty() && project_root != workspace_root {
+                words = lock_native_words(&project_root);
+            }
+            if words.is_empty() && root_dir != project_root {
+                words = lock_native_words(&root_dir);
+            }
             for (name, resolved) in &opts.native_words {
                 words.insert(name.clone(), resolved.clone());
             }
@@ -6343,7 +8613,7 @@ fn driver_with_profile_opts_impl(
     if opts.print_link_plan {
         eprint!("{}", link_plan.describe());
     }
-    if !opts.package_objects.is_empty() {
+    if !opts.package_objects.is_empty() && emit_modules.is_empty() {
         let mut excluded = HashSet::new();
         for object in &opts.package_objects {
             excluded.extend(package_object_modules(object)?);
@@ -6356,7 +8626,202 @@ fn driver_with_profile_opts_impl(
             .collect();
     }
     let adapters = wit_for_source(path)?;
-    let prelude = parse_prelude(&adapters)?;
+    // A native build or run links the base library from its artifact
+    // (`crate::base_artifact`): the program's own modules are the ones this
+    // compile defines, and the base units the artifact's object defines are
+    // declared and linked from it instead of being emitted again.
+    if let Some(base) = installed {
+        base.check_inputs(profile, &project.order, &adapters)?;
+    }
+    let use_base_artifact = installed.is_some() || base_artifact_eligible(
+        mode,
+        opts,
+        profile,
+        &adapters,
+        &project.order,
+        &project.module_preludes,
+        proof_attachment.is_some(),
+    );
+    if use_base_artifact && opts.package_objects.is_empty() && emit_modules.is_empty() {
+        // Package selection above has already excluded linked modules.
+        emit_modules = project.order.clone();
+    }
+    let query_cache_eligible = matches!(mode, Mode::Build | Mode::EmitIr)
+        && (mode == Mode::Build || (out.is_some() && !opts.per_module))
+        && !opts.no_query_cache
+        && !opts.rebuild_store
+        && std::env::var_os("CINCH_NO_QUERY_CACHE").is_none()
+        && proof_attachment.is_none()
+        && opts.dump_core.is_none()
+        && !opts.array_report
+        && !opts.array_report_json
+        && opts.array_report_out.is_none()
+        && opts.array_kernels_out.is_none()
+        && !opts.escape_report
+        && !opts
+            .array_target
+            .as_deref()
+            .is_some_and(|t| t.contains("webgpu"));
+    let query_cache_ctx: Option<(PathBuf, String, String, String)> = if query_cache_eligible {
+        let (build_out, ir_path) = if mode == Mode::EmitIr {
+            let p = out.expect("checked above").to_path_buf();
+            (p.clone(), p)
+        } else {
+            let build_out = out.map(|p| p.to_path_buf()).unwrap_or_else(|| {
+                path.with_extension(if opts.shared {
+                    if profile.os == "darwin" { "dylib" } else { "so" }
+                } else {
+                    ""
+                })
+            });
+            let ir_path = build_out.with_extension("ll");
+            (build_out, ir_path)
+        };
+        let cache_path = crate::query_cache::cache_path_for_ir(&ir_path);
+        // A module checked against its package's interface has no source
+        // tokens here; the package's bytes key it instead (the epoch key
+        // hashes every linked object and its interface package).
+        let source_order: Vec<String> = project.order.iter().filter(|m| !imported.ifaces.contains_key(*m)).cloned().collect();
+        if let Some(tokens_hash) = crate::query_cache::compute_tokens_hash(
+            &source_order,
+            &project.module_file,
+            &project.module_preludes,
+            &parse_tokens,
+        ) {
+            let mut epoch_key = crate::query_cache::compute_epoch_key(
+                profile,
+                stage_mode,
+                opts,
+                &emit_modules,
+                &adapters,
+            );
+            // With package objects the module selection alone no longer
+            // distinguishes IR which references the base from inline IR.
+            if use_base_artifact {
+                epoch_key.push_str(":base:");
+                epoch_key.push_str(&crate::base_artifact::key(profile));
+            }
+            let link_plan_desc = link_plan.describe();
+            if mode == Mode::EmitIr {
+                if crate::query_cache::lookup_emit_ir(
+                    &cache_path,
+                    &ir_path,
+                    &epoch_key,
+                    &tokens_hash,
+                ) {
+                    if std::env::var_os("CINCH_DEBUG_QUERY_CACHE").is_some() {
+                        eprintln!("cinch: query-cache hit (emit-ir)");
+                    }
+                    return Ok(0);
+                }
+                if std::env::var_os("CINCH_DEBUG_QUERY_CACHE").is_some() {
+                    eprintln!("cinch: query-cache miss (emit-ir)");
+                }
+                Some((cache_path, epoch_key, tokens_hash, link_plan_desc))
+            } else {
+                // A build that linked instantiation objects records them
+                // beside its entry; reusing its IR links them again, and
+                // one gone from the cache sends the build back to source.
+                let instantiated = crate::instantiate::recorded_for_cache(&cache_path);
+                match crate::query_cache::lookup_build(
+                    &cache_path,
+                    &ir_path,
+                    &build_out,
+                    &epoch_key,
+                    &tokens_hash,
+                    &link_plan_desc,
+                    profile,
+                    opts,
+                ) {
+                    crate::query_cache::CacheLookup::UpToDate => {
+                        if std::env::var_os("CINCH_DEBUG_QUERY_CACHE").is_some() {
+                            eprintln!("cinch: query-cache hit (up-to-date)");
+                        }
+                        // The recorded objects are this build's inputs, and
+                        // a reused build is a use of them: `cache gc` keeps
+                        // them as long as a consumer keeps building.
+                        crate::instantiate::touch_objects(&instantiated.unwrap_or_default());
+                        return Ok(0);
+                    }
+                    crate::query_cache::CacheLookup::IrHit { ir_sha256 } if instantiated.is_some() => {
+                        if std::env::var_os("CINCH_DEBUG_QUERY_CACHE").is_some() {
+                            eprintln!("cinch: query-cache hit (ir-only)");
+                        }
+                        // The build reuses objects it linked before: that
+                        // is a use of them, so `cache gc` does not age out
+                        // an instantiation a consumer keeps asking for.
+                        let instantiated = instantiated.unwrap_or_default();
+                        crate::instantiate::touch_objects(&instantiated);
+                        let mut objects = object_paths(&opts.package_objects);
+                        objects.extend(object_paths(&instantiated));
+                        if use_base_artifact {
+                            let artifact = installed_base::artifact(profile)?;
+                            objects.push(artifact.object.display().to_string());
+                        }
+                        objects.extend(
+                            opts.native_objects
+                                .iter()
+                                .map(|p| p.to_string_lossy().into_owned()),
+                        );
+                        let refs: Vec<&str> = objects.iter().map(String::as_str).collect();
+                        link_for(
+                            &ir_path,
+                            &build_out,
+                            &refs,
+                            &link_plan,
+                            &LinkTarget { dead_strip: use_base_artifact, ..link_target(profile, opts) },
+                        )?;
+                        let link_key = crate::query_cache::compute_link_key(
+                            &ir_sha256,
+                            &link_plan_desc,
+                            profile,
+                            opts,
+                        );
+                        let out_sha256 = std::fs::read(&build_out)
+                            .map(|b| crate::query_cache::sha256_bytes(&b))
+                            .unwrap_or_default();
+                        crate::query_cache::save_build(
+                            &cache_path,
+                            &crate::query_cache::BuildCacheEntry {
+                                epoch: epoch_key,
+                                tokens_hash,
+                                ir_sha256,
+                                link_key,
+                                out_sha256,
+                            },
+                        );
+                        return Ok(0);
+                    }
+                    crate::query_cache::CacheLookup::Miss | crate::query_cache::CacheLookup::IrHit { .. } => {
+                        if std::env::var_os("CINCH_DEBUG_QUERY_CACHE").is_some() {
+                            eprintln!("cinch: query-cache miss");
+                        }
+                        Some((cache_path, epoch_key, tokens_hash, link_plan_desc))
+                    }
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let base_artifact = if use_base_artifact {
+        Some(installed_base::artifact(profile)?)
+    } else {
+        None
+    };
+    let artifact_base = match (installed, &base_artifact, opts.dependency_checking) {
+        (None, Some(artifact), DependencyChecking::Interface) => {
+            Some(installed_base::from_artifact(artifact)?)
+        }
+        _ => None,
+    };
+    let active_base = installed.or(artifact_base.as_ref());
+    let prelude = match active_base {
+        Some(base) => base.import(&mut imported, profile)?,
+        None => parse_prelude(&adapters)?,
+    };
     let prelude_fixities = prelude.base.clone();
     let mut module_fixities: HashMap<String, FixityTable> = prelude.fixities.clone();
     let mut exported_fixities = prelude.exported_fixities.clone();
@@ -6369,10 +8834,20 @@ fn driver_with_profile_opts_impl(
     let mut parsed_by_file: HashMap<String, HashMap<String, crate::ast::Module>> = HashMap::new();
     let empty_fixities = FixityTable::default();
     let mut modules: Vec<crate::ast::Module> = Vec::new();
+    // Interface checking (design/interface-checking.md section 4.6): a
+    // module a linked package provides is the header module its interface
+    // describes, and its exported fixities come from that interface.
     // Each file parses once, at the position of its last module in
     // dependency order: every module of the file has its dependencies'
     // fixity tables by then.
     for name in &project.order {
+        if let Some(header) = imported.headers.remove(name) {
+            let table = exported_fixity_table(&imported.ifaces[name])?;
+            module_fixities.insert(name.clone(), table.clone());
+            exported_fixities.insert(name.clone(), table);
+            modules.push(header);
+            continue;
+        }
         let file = &project.module_file[name];
         let key = file.display().to_string();
         let parsed = match parsed_by_file.entry(key) {
@@ -6388,7 +8863,24 @@ fn driver_with_profile_opts_impl(
                 let tokens = parse_tokens.remove(key).ok_or_else(|| {
                     Error::plain(format!("{key}: missing token stream for loaded source"))
                 })?;
-                let parsed = parse_source_tokens(&tokens, key, base, &exported_fixities)?;
+                let root_name = project
+                    .file_root
+                    .get(key.as_str())
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let allow_multi = project
+                    .file_allow_multi
+                    .get(key.as_str())
+                    .copied()
+                    .unwrap_or(true);
+                let parsed = parse_source_tokens_with_root_opts(
+                    &tokens,
+                    key,
+                    root_name,
+                    allow_multi,
+                    base,
+                    &exported_fixities,
+                )?;
                 module_fixities.extend(parsed.fixities);
                 exported_fixities.extend(parsed.exported_fixities);
                 let mut by_name = HashMap::new();
@@ -6404,6 +8896,11 @@ fn driver_with_profile_opts_impl(
             .ok_or_else(|| Error::plain(format!("{file:?}: no module {name}")))?;
         modules.push(m);
     }
+    drop(parse_tokens);
+    drop(parsed_by_file);
+    drop(exported_fixities);
+    drop(prelude_fixities);
+    drop(files_using_prelude);
     // Compile-time reachability (design/base-as-a-package.md, "Host and
     // target are different questions"): a module the build-time path
     // reaches has to resolve for the host, and the build compiles the
@@ -6416,7 +8913,7 @@ fn driver_with_profile_opts_impl(
     // The embedded family is parsed apart from the project's modules, and
     // its `Prim.Sys` facade is where the target-conditional imports live.
     let unselected = if mode == Mode::EmitObject {
-        unselected_backends(prelude.modules.iter().chain(modules.iter()), &build)
+        unselected_backends(prelude.modules.iter().chain(modules.iter()), &build)?
     } else {
         HashSet::new()
     };
@@ -6425,19 +8922,31 @@ fn driver_with_profile_opts_impl(
     let mut source_hashes = HashMap::new();
     for name in &project.order {
         let key = project.module_file[name].display().to_string();
-        let digest = source_hashes
-            .entry(key.clone())
-            .or_insert_with(|| crate::interface::content_hash(&project.sources[&key]));
-        hashes.insert(name.clone(), digest.clone());
+        let digest = match imported.ifaces.get(name) {
+            Some(iface) => iface.source_hash.clone(),
+            None => source_hashes
+                .entry(key.clone())
+                .or_insert_with(|| crate::interface::content_hash(&project.sources[&key]))
+                .clone(),
+        };
+        hashes.insert(name.clone(), digest);
         files.insert(name.clone(), key);
     }
-    // The embedded family is hashed too, so its interfaces witness their
-    // sources. A source module beside the entry shadows a family copy of
-    // the same name and keeps its own hash (the insert above).
-    for (name, hash) in family_source_hashes() {
-        let file = format!("prelude/{name}.cinch");
-        hashes.entry(name.clone()).or_insert(hash);
-        files.entry(name).or_insert(file);
+    drop(source_hashes);
+    // A source module beside the entry can shadow a source family copy.
+    // Installed modules already carry the producer's source witnesses.
+    if let Some(base) = active_base {
+        for module in &base.package.modules {
+            let name = &module.name;
+            hashes.insert(name.clone(), imported.ifaces[name].source_hash.clone());
+            files.insert(name.clone(), base_module_display(name));
+        }
+    } else {
+        for (name, hash) in family_source_hashes() {
+            let file = base_module_display(&name);
+            hashes.entry(name.clone()).or_insert(hash);
+            files.entry(name).or_insert(file);
+        }
     }
     let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
     let entry_stem = path
@@ -6447,9 +8956,62 @@ fn driver_with_profile_opts_impl(
     let out_dir = dir.join("build");
     let manifest_path = out_dir.join(format!("{entry_stem}.manifest.json"));
     let prior_inputs = read_stage_snap(&out_dir.join(format!("{entry_stem}.stage.snap")));
+    let (meta_plugins, root_package) = project
+        .packages
+        .first()
+        .map(|(_, pkg, _)| (pkg.meta_plugins.clone(), pkg.name.clone()))
+        .unwrap_or_default();
+    let mut linked_only = std::collections::BTreeMap::new();
+    let mut push_world_cpk = |cpk_path: &Path| {
+        let loaded = if let Some(ifaces) = imported.companions.remove(cpk_path) {
+            ifaces
+        } else if cpk_path.is_file() {
+            let Ok(rows) = crate::package_interfaces::read_interfaces(cpk_path) else { return };
+            rows.into_iter().map(|(iface, _)| iface).collect()
+        } else {
+            return;
+        };
+        for iface in loaded {
+            if !imported.ifaces.contains_key(&iface.module) {
+                linked_only.entry(iface.module.clone()).or_insert(iface);
+            }
+        }
+    };
+    for obj in opts.package_objects.iter().chain(opts.lent_objects.iter()) {
+        push_world_cpk(&package_execution_path(obj));
+        push_world_cpk(&obj.with_extension("cpk"));
+    }
+    // A source-checked base only lends its ABI. An installed base supplies
+    // instantiation templates and dictionaries like any other package.
+    // Neither is a second copy of the program's world meta facts.
+    // Query lookup used the caller's options. The epoch already includes
+    // the base artifact key; its derived lent object is not a second input.
+    let query_opts = opts;
+    let base_object_opts;
+    let opts = match &base_artifact {
+        Some(artifact) => {
+            let mut with_base = opts.clone();
+            if active_base.is_some() {
+                with_base.package_objects.push(artifact.object.clone());
+                with_base.lowering_scope = Some(effective_lowering_scope(opts)?);
+            } else {
+                with_base.lent_objects.push(artifact.object.clone());
+            }
+            base_object_opts = with_base;
+            &base_object_opts
+        }
+        None => opts,
+    };
+    let sarif_files = files.clone();
+    let sarif_cap = Some(std::sync::Arc::new(std::sync::Mutex::new(Vec::<
+        crate::meta_driver::MetaDiagnosticRecord,
+    >::new())));
     let scx = StagingCx {
-        fixities: module_fixities.clone(),
+        fixities: module_fixities,
         files,
+        display_files: project.display.clone(),
+        provenance_files: provenance_files(&project),
+        imported: imported.ifaces,
         prior_inputs,
         mode: stage_mode,
         workdir: dir.clone(),
@@ -6457,24 +9019,268 @@ fn driver_with_profile_opts_impl(
         schema_tool: std::env::var("CINCH_SCHEMA_TOOL").ok(),
         machine_inspect_only: false,
         machine_trace_query: None,
+        meta_plugins,
+        root_package,
+        module_owners: project.owner.clone(),
+        is_root_target: mode != Mode::EmitObject && !opts.shared,
+        active_meta_uses: HashMap::new(),
+        run_meta_tests: false,
+        linked_only,
+        captured_meta_diagnostics: sarif_cap.clone(),
+        demand_elab_info: false,
+        demand_core_tables: Default::default(),
     };
+    let prelude_module_names: Vec<String> = prelude
+        .modules
+        .iter()
+        .map(|m| m.name.text.clone())
+        .collect();
+    let mut query_engine = query::Engine::<query::Value>::new();
+    for pname in &prelude_module_names {
+        let h = hashes.get(pname).cloned().unwrap_or_default();
+        query_engine.set_input_with_durability(
+            &format!("source:{pname}"),
+            query::Value::Text(h),
+            query::Durability::High,
+        );
+    }
+    for name in &project.order {
+        let h = hashes.get(name).cloned().unwrap_or_default();
+        query_engine.set_input_with_durability(
+            &format!("source:{name}"),
+            query::Value::Text(h),
+            query::Durability::Low,
+        );
+    }
     trace_driver_phase(phase_trace, "check.begin");
-    let (program, ifaces, hashes, report, source_header) =
-        if let Some(attachment) = proof_attachment.as_deref_mut() {
-            let (mut checked, ifaces, hashes, report) =
-                check::check_program_with_interface_hashes_source(&prelude.modules, &modules,
-                    &hashes, &scx, &adapters, profile, &project.module_preludes)?;
+    let check_res = if let Some(attachment) = proof_attachment.as_deref_mut() {
+        check::check_program_with_interface_hashes_source(
+            &prelude.modules,
+            &modules,
+            &hashes,
+            &scx,
+            &adapters,
+            profile,
+            &project.module_preludes,
+        )
+        .and_then(|(mut checked, ifaces, hashes, report)| {
             if let Some(artifact) = attachment.runtime_artifact(&checked.context())? {
                 checked = checked.with_runtime_artifact(artifact).map_err(Error::plain)?;
             }
             let (program, header) = checked.into_production_parts();
-            (program, ifaces, hashes, report, Some(header))
-        } else {
-            let (program, ifaces, hashes, report) =
-                check::check_program_with_interface_hashes(&prelude.modules, &modules,
-                    &hashes, &scx, &adapters, profile, &project.module_preludes)?;
-            (program, ifaces, hashes, report, None)
-        };
+            Ok((program, ifaces, hashes, report, Some(header)))
+        })
+    } else {
+        let prelude_modules = prelude.modules;
+        check::with_compact_native_tables(|| {
+            check::check_program_with_interface_hashes_owned(
+                prelude_modules,
+                modules,
+                &hashes,
+                &scx,
+                &adapters,
+                profile,
+                &project.module_preludes,
+            )
+        })
+        .map(|(program, ifaces, hashes, report)| (program, ifaces, hashes, report, None))
+    };
+    let (program, ifaces, iface_hashes, report, source_header) = match check_res {
+        Ok(ok) => ok,
+        Err(err) => {
+            if opts.format == OutputFormat::Sarif {
+                let mut diags = sarif_cap
+                    .as_ref()
+                    .and_then(|c| c.lock().ok())
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if diags.is_empty() {
+                    let code = err
+                        .message
+                        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                        .find(|tok| tok.starts_with("E-"))
+                        .unwrap_or("E-CHECK")
+                        .to_string();
+                    diags.push(crate::meta_driver::MetaDiagnosticRecord {
+                        severity: "Error".into(),
+                        code,
+                        module: project.entry_modules.first().cloned().unwrap_or_default(),
+                        span: err.span.unwrap_or_else(|| crate::lexer::Span::new(1, 1)),
+                        message: err.message.clone(),
+                        notes: Vec::new(),
+                        target: None,
+                        derivation: None,
+                        code_flow: Vec::new(),
+                        suggest_edit: None,
+                    });
+                }
+                let sarif = crate::sarif::render_sarif_report(&diags, &sarif_files);
+                println!("{sarif}");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            } else if let Some(diags) = sarif_cap
+                .as_ref()
+                .and_then(|c| c.lock().ok())
+                .map(|g| g.clone())
+            {
+                let mut skipped_primary = false;
+                for rec in &diags {
+                    if !skipped_primary
+                        && rec.severity == "Error"
+                        && err
+                            .message
+                            .contains(&format!("E-META-DIAGNOSTIC [{}]: {}", rec.code, rec.message))
+                    {
+                        skipped_primary = true;
+                        continue;
+                    }
+                    eprintln!(
+                        "cinch: {}:{}: {} [{}]: {}",
+                        rec.module,
+                        rec.span.line(),
+                        rec.severity.to_lowercase(),
+                        rec.code,
+                        rec.message
+                    );
+                }
+            }
+            return Err(err);
+        }
+    };
+    let project_entry_modules = project.entry_modules;
+    let project_order = project.order;
+    let project_sccs = project.sccs;
+    let project_availability = project.availability;
+    let workdir = scx.workdir.clone();
+    let source_hashes_for_query = hashes;
+    drop(project.sources);
+    drop(project.module_file);
+    drop(project.module_preludes);
+    drop(project.packages);
+    // Keep only the names needed to enforce the lowering boundary. The
+    // checked world documents can be released with the staging context.
+    let mut package_exports = HashSet::new();
+    if !opts.package_objects.is_empty() && effective_lowering_scope(opts)? != crate::interface::LoweringScope::Whole {
+        let mut packages = HashSet::new();
+        for object in &opts.package_objects {
+            packages.extend(package_object_modules(object)?);
+        }
+        for iface in scx.world_interfaces().filter(|i| packages.contains(&i.module)) {
+            package_exports.extend(iface.exports.values.iter().map(|value| value.symbol.clone()));
+            for class in &iface.exports.signatures {
+                package_exports.extend(class.methods.iter().map(|method| format!("{}.{}.{}.default", iface.module, class.name, method.name)));
+            }
+        }
+    }
+    drop(scx);
+    trim_allocator();
+    let hashes = iface_hashes;
+    for (iface, h) in ifaces.iter().zip(hashes.iter()) {
+        if let Some(scc_h) = &iface.scc_hash {
+            query_engine.set_input_with_durability(
+                &format!("scc_hash:{}", iface.module),
+                query::Value::Text(scc_h.clone()),
+                query::Durability::Low,
+            );
+        }
+        query_engine.set_input_with_durability(
+            &format!("iface_hash:{}", iface.module),
+            query::Value::Text(h.clone()),
+            query::Durability::Low,
+        );
+    }
+    {
+        let mut qmodules: std::collections::BTreeMap<String, query::ModuleView<'_>> =
+            std::collections::BTreeMap::new();
+        for iface in &ifaces {
+            let sh = source_hashes_for_query
+                .get(&iface.module)
+                .map(String::as_str)
+                .unwrap_or("");
+            qmodules.insert(
+                iface.module.clone(),
+                query::ModuleView {
+                    source_hash: sh,
+                    iface,
+                    fns: &[],
+                },
+            );
+        }
+        let mut qstate = query::QueryState::of(
+            qmodules,
+            &program,
+            std::collections::BTreeMap::new(),
+            std::collections::BTreeMap::new(),
+        );
+        qstate.high_durability_modules = prelude_module_names.iter().cloned().collect();
+        for iface in &ifaces {
+            qstate
+                .items
+                .insert(iface.module.clone(), vec![format!("m:{}.", iface.module)]);
+            if !iface.call_summary.summary_digest.is_empty() {
+                qstate.core_analysis_facts.insert(
+                    (iface.module.clone(), query::CoreFactKind::CallSummary),
+                    iface.call_summary.summary_digest.clone(),
+                );
+            }
+        }
+        let reg = crate::meta_tables::TableRegistry::with_builtins();
+        for (tname, rows) in &report.meta_tables {
+            if rows.is_empty() {
+                continue;
+            }
+            if let Some(schema) = reg.lookup(tname) {
+                let scope = match schema.step {
+                    crate::meta_tables::TableStep::Step4World => crate::meta_tables::MetaScope::World,
+                    _ => crate::meta_tables::MetaScope::Package,
+                };
+                qstate.meta_tables.insert(
+                    (scope, schema.id),
+                    crate::meta_tables::CanonicalRows::from_meta_rows(
+                        schema.id,
+                        scope,
+                        schema.lattice.is_some(),
+                        schema.columns.len() as u16,
+                        rows.clone(),
+                    ),
+                );
+                qstate.demanded_tables.insert((scope, schema.id));
+            }
+        }
+        for (m, names) in &report.generated {
+            if !names.is_empty() {
+                qstate.generated_decls.insert(m.clone(), names.join("\n"));
+            }
+        }
+        for f in &program.fns {
+            qstate.core_analysis_facts.insert(
+                (f.id.to_string(), query::CoreFactKind::Usage),
+                format!("params={}", f.params.len()),
+            );
+        }
+        let _ = query::analyze(&mut query_engine, &mut qstate);
+    }
+    drop(source_hashes_for_query);
+    if opts.format == OutputFormat::Sarif {
+        let sarif = crate::sarif::render_sarif_report(&report.meta_diagnostics, &sarif_files);
+        println!("{sarif}");
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    } else if !report.meta_diagnostics.is_empty() {
+        for rec in &report.meta_diagnostics {
+            eprintln!(
+                "cinch: {}:{}: {} [{}]: {}",
+                rec.module,
+                rec.span.line(),
+                rec.severity.to_lowercase(),
+                rec.code,
+                rec.message
+            );
+        }
+    }
+    if !report.meta_artifacts.is_empty() {
+        for art in &report.meta_artifacts {
+            crate::pkg::write_confined_artifact(&workdir, &art.rel_path, art.content.as_bytes())?;
+        }
+    }
     if opts.model_fail_on_capped() {
         if let Some(m) = report.machines.iter().find(|m| m.capped) {
             return Err(Error::at(
@@ -6494,9 +9300,55 @@ fn driver_with_profile_opts_impl(
     // Metadata boundary checks (design note, section 3).
     // Each interface's contract hash, rendered once for this compile: the
     // chain check and the artifacts written below both read it.
-    let contract_hashes = ifaces.iter().map(|iface| iface.module.as_str()).zip(hashes).collect();
-    crate::interface::verify_chain_with(&ifaces, &contract_hashes).map_err(|e| Error::plain(e.to_string()))?;
-    crate::interface::check_coherence(&ifaces).map_err(|e| Error::plain(e.to_string()))?;
+    let dump = CoreDump::new(opts, profile, &project_entry_modules, &out_dir, &entry_stem);
+    // What this build lowered against (design/interface-checking.md
+    // decision 3): each module's contract hash, and in a whole-program
+    // build its body hash too. Recorded before the interfaces are released.
+    let lowering_scope = effective_lowering_scope(opts)?;
+    let lowered_against: Vec<(String, String, Option<String>)> = ifaces
+        .iter()
+        .zip(&hashes)
+        .map(|(iface, hash)| {
+            let body = (lowering_scope == crate::interface::LoweringScope::Whole).then(|| iface.body_hash());
+            (iface.module.clone(), hash.clone(), body)
+        })
+        .collect();
+    // Key by the module names retained for lowering. Executable builds
+    // release their interfaces before the manifest is written.
+    let contract_hashes: std::collections::BTreeMap<&str, String> =
+        lowered_against.iter().map(|(name, _, _)| name.as_str()).zip(hashes).collect();
+    let (ifaces, early_iface_assumptions) = {
+        crate::interface::verify_chain_with(&ifaces, &contract_hashes)
+            .map_err(|e| Error::plain(e.to_string()))?;
+        crate::interface::check_coherence(&ifaces)
+            .map_err(|e| Error::plain(e.to_string()))?;
+        if mode != Mode::Check
+            && mode != Mode::EmitObject
+            && dump.stage().is_none()
+        {
+            std::fs::create_dir_all(&out_dir)
+                .map_err(|e| Error::plain(format!("{}: {e}", out_dir.display())))?;
+            let path = out_dir.join(format!("{entry_stem}.cpk"));
+            let rows: Vec<_> = ifaces
+                .iter()
+                .map(|iface| (iface, contract_hashes[iface.module.as_str()].as_str()))
+                .collect();
+            crate::package_interfaces::publish_interfaces(&path, &rows)?;
+            let mut prims: Vec<String> = Vec::new();
+            let mut foreign: Vec<String> = Vec::new();
+            let mut declared: Vec<String> = Vec::new();
+            for i in &ifaces {
+                prims.extend(i.assumptions.primitives.iter().cloned());
+                foreign.extend(i.assumptions.foreign.iter().cloned());
+                declared.extend(i.assumptions.declared.iter().cloned());
+            }
+            drop(ifaces);
+            trim_allocator();
+            (Vec::new(), Some((prims, foreign, declared)))
+        } else {
+            (ifaces, None)
+        }
+    };
     trace_driver_phase(phase_trace, "contracts.end");
     trace_driver_phase(phase_trace, "interface_bodies.begin");
     // Interface optimisations (design/inline-unfolding-policy.md section
@@ -6508,73 +9360,187 @@ fn driver_with_profile_opts_impl(
     // for. A unit of a module this compilation defines keeps its own body:
     // a source module shadows the external one.
     let mut program = program;
-    if !opts.package_objects.is_empty() {
-        let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.0.clone()).collect();
+    // The templates the linked packages carry for their polymorphic units.
+    // A reference to one at a class vector no linked object defines is
+    // instantiated from them into an instantiation object, never copied
+    // into this program (design/interface-checking.md section 4.9). Only a
+    // dependency checked from source at `whole` scope has its own bodies in
+    // this program, and copies them itself.
+    let package_templates: Vec<crate::core::FnDef> = if opts.package_objects.is_empty() {
+        Vec::new()
+    } else {
+        let mut packages = HashSet::new();
         for object in &opts.package_objects {
-            let pkg_cpk = package_execution_path(object);
-            if let Ok(table) = crate::ifaceopt::load_package(&pkg_cpk) {
-                for tpl in table.templates {
-                    if present.insert(tpl.id.0.clone()) {
-                        program.fns.push(tpl);
+            packages.extend(package_object_modules(object)?);
+        }
+        let mut seen = HashSet::new();
+        let mut templates = Vec::new();
+        for object in &opts.package_objects {
+            let path = package_execution_path(object);
+            let units = match imported.templates.remove(&path) {
+                Some(units) => units,
+                None => crate::ifaceopt::load_package(&path)?.templates,
+            };
+            templates.extend(units.into_iter().filter(|t| {
+                crate::core::symbol_has_module_prefix(&t.id.symbol(), &packages) && seen.insert(t.id.to_string())
+            }));
+        }
+        templates
+    };
+    if !opts.package_objects.is_empty() && lowering_scope != crate::interface::LoweringScope::Whole {
+        // At `local` and `module` scope a linked package's exports are
+        // opaque: no body of its crosses into this program, and a
+        // dependency checked from source gives up the checked bodies of its
+        // own definitions here, after every check has run: every unit its
+        // object defines, every value it exports and every class default it
+        // declares, with their lifted parts. A copy made for this program
+        // under the package's name stays: the object cannot define it, and
+        // it is the program's private unit. The program then lowers against
+        // the package's object, and its instantiation objects, exactly as it
+        // does checked from the interface.
+        let (_, provided) = package_lss_and_units(&opts.package_objects)?;
+        let mut packages = HashSet::new();
+        let mut own = package_exports;
+        own.extend(provided.into_keys());
+        for object in &opts.package_objects {
+            packages.extend(package_object_modules(object)?);
+        }
+        program.fns.retain(|f| {
+            // Constructor rows describe layout even when the linked
+            // object owns the callable entry. A string literal, for
+            // example, needs its descriptor without calling the unit.
+            let unit = f.id.as_str();
+            f.ctor.is_some() || !crate::core::symbol_in_modules(unit, &packages)
+                || !crate::core::symbol_in_modules(unit.strip_suffix("#tail").unwrap_or(unit), &own)
+        });
+    }
+    let mut foreign: Vec<crate::core::FnDef> = Vec::new();
+    trace_driver_phase(phase_trace, "interface_bodies.end");
+    if !opts.package_objects.is_empty() || !opts.lent_objects.is_empty() {
+        let sources: Vec<PathBuf> = opts
+            .package_objects
+            .iter()
+            .chain(&opts.lent_objects)
+            .cloned()
+            .collect();
+        let (imported_lss, imported_units) = package_lss_and_units(&sources)?;
+        let mut ext_mods = HashSet::new();
+        for object in &opts.package_objects {
+            ext_mods.extend(package_object_modules(object)?);
+        }
+        let mut ext_list: Vec<String> = ext_mods.into_iter().collect();
+        ext_list.sort();
+        program.imported_lss = imported_lss;
+        program.imported_units = imported_units;
+        program.imported_dictionaries = package_dictionaries(&opts.package_objects)?;
+        for object in &opts.package_objects {
+            let abi = read_package_execution_shared(object)?;
+            if let Some(rows) = abi.get("method_families") {
+                crate::specialize::import_families(&mut program, rows)?;
+            }
+        }
+        program.external_modules = ext_list;
+        if lowering_scope == crate::interface::LoweringScope::Whole
+            && mode != Mode::EmitObject
+        {
+            let mut present_fns: HashSet<String> = program
+                .fns
+                .iter()
+                .chain(&foreign)
+                .map(|f| f.id.to_string())
+                .collect();
+            let mut present_prims: HashSet<String> = program
+                .prims
+                .iter()
+                .chain(&program.imported_prims)
+                .map(|p| p.unit.clone())
+                .collect();
+            for object in &opts.package_objects {
+                let cpk_path = package_execution_path(object);
+                if cpk_path.exists() {
+                    if let Ok(table) = crate::ifaceopt::load_package(&cpk_path) {
+                        for b in table.bodies {
+                            if present_fns.insert(b.id.to_string()) {
+                                foreign.push(b);
+                            }
+                        }
+                        for p in table.prims {
+                            if present_prims.insert(p.unit.clone()) {
+                                program.imported_prims.push(p);
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    let (mut program, foreign) = if let Some(package) = &opts.interface_optimisations {
-        let table = crate::ifaceopt::load_package(package)?;
-        if !table.templates.is_empty() {
-            let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.0.clone()).collect();
-            for tpl in table.templates {
-                if present.insert(tpl.id.0.clone()) {
-                    program.fns.push(tpl);
+    // The instantiations the linked package objects demand: copies of
+    // another package's polymorphic units they call at a class vector no
+    // object defines. A package records them and never embeds them; the
+    // final link instantiates each once, with the program's own.
+    let mut package_demands: std::collections::BTreeSet<crate::instantiate::Demand> = std::collections::BTreeSet::new();
+    if matches!(mode, Mode::Build | Mode::Run) {
+        for object in &opts.package_objects {
+            let abi = read_package_execution_shared(object)?;
+            for row in abi.get("instantiation_demands").and_then(serde_json::Value::as_array).into_iter().flatten() {
+                let demand = row.as_array().and_then(|row| {
+                    let unit = row.first()?.as_str()?.to_string();
+                    let classes = crate::repr::parse_classes(row.get(1)?.as_str()?, false)?;
+                    Some((unit, classes))
+                });
+                package_demands.insert(demand.ok_or_else(|| {
+                    Error::plain(format!("{}: malformed instantiation demand", object.display()))
+                })?);
+            }
+        }
+    }
+    // What this build instantiates from: its checked program without its
+    // own modules, and the packages' templates and contracts. Only a build
+    // that can demand an instantiation keeps it: one checking dependencies
+    // from their interfaces, one lowering below `whole` scope, and a final
+    // link whose packages demand some.
+    let mut instantiator = (!package_templates.is_empty()
+        && mode != Mode::Check
+        && (active_base.is_some() || opts.dependency_checking == DependencyChecking::Interface
+            || lowering_scope != crate::interface::LoweringScope::Whole
+            || !package_demands.is_empty()))
+    .then(|| -> Result<crate::instantiate::Instantiator> {
+        let own: HashSet<&str> = emit_modules.iter().map(String::as_str).collect();
+        let mut source = program.clone();
+        source.fns.retain(|f| !crate::core::symbol_in_modules(&f.id.symbol(), &own));
+        source.instances.retain(|i| !crate::core::symbol_in_modules(&i.id.symbol(), &own));
+        source.main = None;
+        let mut contracts = Vec::new();
+        for object in &opts.package_objects {
+            let abi = read_package_execution_shared(object)?;
+            for row in abi.get("interface_refs").and_then(serde_json::Value::as_array).into_iter().flatten() {
+                if let (Some(module), Some(hash)) = (
+                    row.get("module").and_then(serde_json::Value::as_str),
+                    row.get("iface_hash").and_then(serde_json::Value::as_str),
+                ) {
+                    contracts.push((module.to_string(), hash.to_string()));
                 }
             }
         }
-        if table.bodies.is_empty() || mode == Mode::EmitObject {
-            (program, table.bodies)
-        } else {
-            // Specialization runs first, with the library's own bodies still
-            // present: a dictionary projection becomes a direct call to the
-            // method unit, and the method's definition is what the artifact
-            // describes. Only then do the external units leave this program.
-            let mut no_simplify = opts.simplifier();
-            no_simplify.max_iterations = 0;
-            let (specialized, _) =
-                crate::specialize::optimize_with(&program, profile, &no_simplify)?;
-            let mut program = specialized;
-            let local: std::collections::BTreeSet<&str> =
-                ifaces.iter().map(|i| i.module.as_str()).collect();
-            let module_of = |unit: &str| -> Option<String> {
-                let mut best: Option<&str> = None;
-                for m in table.modules.iter() {
-                    if unit.starts_with(m.as_str())
-                        && unit.as_bytes().get(m.len()) == Some(&b'.')
-                        && best.map_or(true, |b: &str| m.len() > b.len())
-                    {
-                        best = Some(m);
-                    }
-                }
-                best.map(str::to_string)
-            };
-            program.fns.retain(|f| match module_of(&f.id.0) {
-                Some(m) => local.contains(m.as_str()) || crate::repr::is_val_specialization(&f.id.0),
-                None => true,
-            });
-            program.instances.retain(|i| match module_of(&i.id.0) {
-                Some(m) => local.contains(m.as_str()),
-                None => true,
-            });
-            (program, table.bodies)
+        contracts.sort();
+        contracts.dedup();
+        Ok(crate::instantiate::Instantiator::new(source, package_templates, contracts))
+    })
+    .transpose()?;
+    if let Some(inst) = &mut instantiator {
+        crate::specialize::plan_linked_families(&mut program, &inst.templates, &package_demands);
+        inst.source.imported_families = program.imported_families.clone();
+        if lowering_scope == crate::interface::LoweringScope::Whole
+            && matches!(mode, Mode::Build | Mode::Run | Mode::EmitIr)
+            && proof_attachment.is_none()
+        {
+            inst.expose_callbacks(&mut program);
         }
-    } else {
-        (program, Vec::new())
-    };
-    trace_driver_phase(phase_trace, "interface_bodies.end");
+        crate::instantiate::bind_dictionary_slots(&mut program, &inst.templates);
+    }
     // Core dumps (design/core-output.md section 2): the checked program
     // prints here, and the ownership stage prints the count pass applied to
     // that same program, which is why the two are target independent.
-    let dump = CoreDump::new(opts, profile, &project.entry_modules, &out_dir, &entry_stem);
     let mut core_rows: Vec<CoreRow> = Vec::new();
     if dump.wants(crate::coretext::Stage::Checked)
         || (mode == Mode::Check && dump.stage().is_some())
@@ -6594,6 +9560,7 @@ fn driver_with_profile_opts_impl(
     if let Some(owned) = &owned_program {
         dump.write(owned, crate::coretext::Stage::Owned, &ifaces, &mut core_rows)?;
     }
+    drop(owned_program);
     // A closed program is pruned by reach before it is optimised: the
     // embedded prelude is checked whole, but driving, specialisation, the
     // simplifier and code generation only see what the program reaches, so
@@ -6604,9 +9571,8 @@ fn driver_with_profile_opts_impl(
     // root, since driving may introduce what it names. The sweep after
     // inlining still runs, with the full rules.
     let closed_build = matches!(mode, Mode::Build | Mode::Run | Mode::EmitIr)
-        && emit_modules.is_empty()
-        && opts.package_objects.is_empty()
-        && opts.interface_optimisations.is_none();
+        && (emit_modules.is_empty() || base_artifact.is_some())
+        && opts.package_objects.is_empty();
     if closed_build && std::env::var_os("CINCH_NO_PRUNE").is_none() {
         let mut roots: Vec<String> = Vec::new();
         let mut mentioned: Vec<String> = Vec::new();
@@ -6624,32 +9590,112 @@ fn driver_with_profile_opts_impl(
                 }
             }
         }
-        let prelude_modules: std::collections::HashSet<String> = prelude
-            .modules
+        let prelude_modules: std::collections::HashSet<String> = prelude_module_names
             .iter()
-            .map(|m| m.name.text.clone())
-            .filter(|m| !project.order.contains(m))
+            .filter(|m| !project_order.contains(m))
+            .cloned()
             .collect();
         crate::simplify::prune_excluding(&mut program, &roots, &prelude_modules);
+        trim_allocator();
     }
+    drop(project_order);
     // Specialization (supercompilation and JIT specification sections
     // 2-5): every residual program is rechecked before installation, and
     // the report records where specialization stopped.
     trace_driver_phase(phase_trace, "optimization.begin");
-    let checked_templates = if (opts.emit_interface_optimisations || mode == Mode::EmitObject)
-        && !opts.interface_package_only
-    {
+    if std::env::var_os("CINCH_MEM_PROFILE").is_some() {
+        let mut core_nodes = 0usize;
+        let mut app_args = 0usize;
+        let mut calts = 0usize;
+        let mut cpat_fields = 0usize;
+        let mut str_bytes = 0usize;
+        #[crate::grows_stack]
+        fn walk_stats(e: &crate::core::Core, cn: &mut usize, aa: &mut usize, ca: &mut usize, cf: &mut usize, sb: &mut usize) {
+            *cn += 1;
+            match e {
+                crate::core::Core::App(h, args) => {
+                    *aa += args.capacity();
+                    walk_stats(h, cn, aa, ca, cf, sb);
+                    for a in args { walk_stats(a, cn, aa, ca, cf, sb); }
+                }
+                crate::core::Core::Case { scrut, alts } => {
+                    *ca += alts.capacity();
+                    walk_stats(scrut, cn, aa, ca, cf, sb);
+                    for a in alts {
+                        if let crate::core::CPat::Con { fields, classes, .. } = &a.pat {
+                            *cf += fields.len() + classes.len();
+                        }
+                        walk_stats(&a.body, cn, aa, ca, cf, sb);
+                    }
+                }
+                crate::core::Core::Let(_, _, v, b) => {
+                    walk_stats(v, cn, aa, ca, cf, sb);
+                    walk_stats(b, cn, aa, ca, cf, sb);
+                }
+                crate::core::Core::If(c, t, f) => {
+                    walk_stats(c, cn, aa, ca, cf, sb);
+                    walk_stats(&t.body, cn, aa, ca, cf, sb);
+                    walk_stats(&f.body, cn, aa, ca, cf, sb);
+                }
+                crate::core::Core::Join { body, rest, .. } => {
+                    walk_stats(body, cn, aa, ca, cf, sb);
+                    walk_stats(rest, cn, aa, ca, cf, sb);
+                }
+                crate::core::Core::Jump { args, .. } => {
+                    *aa += args.capacity();
+                    for a in args { walk_stats(a, cn, aa, ca, cf, sb); }
+                }
+                crate::core::Core::ConstString { bytes, .. } | crate::core::Core::ConstBytes(bytes) => {
+                    *sb += bytes.capacity();
+                }
+                crate::core::Core::DictProj(x, ..) | crate::core::Core::Proj(x, _)
+                | crate::core::Core::ClosureIs { closure: x, .. } | crate::core::Core::ClosureEnv { closure: x, .. }
+                | crate::core::Core::Demand(x, _) | crate::core::Core::LazyInit(_, x)
+                | crate::core::Core::BoxInit(_, x, _) | crate::core::Core::BoxGet(x, _)
+                | crate::core::Core::BoxClear(x, _) | crate::core::Core::RefSet(_, x, _)
+                | crate::core::Core::Dup(_, _, x) | crate::core::Core::Drop(_, _, x) => {
+                    walk_stats(x, cn, aa, ca, cf, sb);
+                }
+                crate::core::Core::Release(r) => walk_stats(&r.body, cn, aa, ca, cf, sb),
+                crate::core::Core::InstDict(_, args, _) | crate::core::Core::Lam { env: args, .. }
+                | crate::core::Core::Reuse { args, .. } => {
+                    for a in args { walk_stats(a, cn, aa, ca, cf, sb); }
+                }
+                crate::core::Core::Quote { holes, body, .. } => {
+                    for h in holes { walk_stats(h, cn, aa, ca, cf, sb); }
+                    if let Some(b) = body { walk_stats(b, cn, aa, ca, cf, sb); }
+                }
+                _ => {}
+            }
+        }
+        for f in &program.fns {
+            walk_stats(&f.body, &mut core_nodes, &mut app_args, &mut calts, &mut cpat_fields, &mut str_bytes);
+        }
+        eprintln!(
+            "cinch.mem.program fns={} core_nodes={} app_args={} calts={} cpat_fields={} str_kib={} rewrites={} prims={} laws={} plans={} foreigns={} sizeof_core={} sizeof_calt={}",
+            program.fns.len(),
+            core_nodes,
+            app_args,
+            calts,
+            cpat_fields,
+            str_bytes / 1024,
+            program.rewrites.len(),
+            program.prims.len(),
+            program.laws.len(),
+            program.plans.len(),
+            program.foreigns.len(),
+            std::mem::size_of::<crate::core::Core>(),
+            std::mem::size_of::<crate::core::CAlt<crate::core::Core>>(),
+        );
+    }
+    let checked_templates = if mode == Mode::EmitObject && !opts.interface_package_only {
         Some(program.clone())
     } else {
         None
     };
     let mut collector_origins = None;
-    let (mut program, mut opt, method_families) = if mode == Mode::Check
-        && !opts.emit_interface_optimisations
-        && opts.interface_optimisations.is_none()
-    {
-        // Contract and checked-Core output use the checked program. Only
-        // a request to publish or consume unfoldings needs residual IR.
+    let (mut program, mut opt, method_families) = if mode == Mode::Check {
+        // Contract and checked-Core output use the checked program.
         (program, crate::core::OptReport::default(), Vec::new())
     } else if mode == Mode::EmitObject {
         if proof_attachment.is_some() {
@@ -6667,20 +9713,6 @@ fn driver_with_profile_opts_impl(
             &opts.simplifier(),
         )?
         }
-    } else if !foreign.is_empty() {
-        if proof_attachment.is_some() {
-            return Err(Error::plain("production proof provenance for interface-specialized units is unavailable"));
-        }
-        // The split above already specialized and removed the external
-        // units, so this step is the simplifier only.
-        let mut opt = crate::core::OptReport::default();
-        crate::simplify::simplify_with_foreign(
-            &mut program,
-            &foreign,
-            &opts.simplifier(),
-            &mut opt.simplify,
-        );
-        (program, opt, Vec::new())
     } else {
         if proof_attachment.is_some() {
             let (program, report, origins) =
@@ -6689,12 +9721,73 @@ fn driver_with_profile_opts_impl(
             collector_origins = Some(origins);
             (program, report, Vec::new())
         } else {
-        let (program, opt) =
-            crate::specialize::optimize_with_foreign(&program, profile, &foreign, &opts.simplifier())?;
-        (program, opt, Vec::new())
+            let (program, opt) =
+                crate::specialize::optimize_with_foreign_owned(program, profile, &foreign, &opts.simplifier())?;
+            (program, opt, Vec::new())
         }
     };
+    trim_allocator();
     trace_driver_phase(phase_trace, "optimization.end");
+    // A linked package's polymorphic unit called at a class vector no
+    // linked object defines is instantiated from its package's template
+    // into an instantiation object (design/interface-checking.md section
+    // 4.9): this program only references the copy by name, and the final
+    // link instantiates each copy once, its packages' demands with its own.
+    // A unit whose package carries no template is refused, naming it,
+    // rather than left for the linker to report as a missing symbol. A
+    // check has not specialised the program, so its references still name
+    // the polymorphic units themselves.
+    let unbound = if mode == Mode::Check { Vec::new() } else { crate::specialize::unbound_imported_copies(&program) };
+    let mut demands: std::collections::BTreeSet<crate::instantiate::Demand> = std::collections::BTreeSet::new();
+    for (unit, classes) in unbound {
+        if !instantiator.as_ref().is_some_and(|inst| inst.has_template(&unit)) {
+            return Err(Error::plain(format!(
+                "{unit} is called at representation classes `{}`; its package object defines no copy at those classes \
+                 and its package carries no template to instantiate it from",
+                crate::repr::spec_name("", &classes).trim_start_matches('@'),
+            )));
+        }
+        demands.insert((unit, classes));
+    }
+    let mut instantiations: Vec<PathBuf> = Vec::new();
+    if let Some(inst) = &instantiator {
+        // A copy a linked object defines is canonical for its key: a package
+        // that demanded it before that object was built is not served twice.
+        let linked: std::collections::BTreeSet<&crate::instantiate::Demand> = demands
+            .iter()
+            .chain(package_demands.iter().filter(|(unit, classes)| {
+                !program.imported_units.contains_key(&crate::repr::spec_name(unit, classes))
+            }))
+            .collect();
+        for demand in linked {
+            instantiations.push(inst.ensure(demand, profile, opts)?);
+        }
+        if !instantiations.is_empty() {
+            let (lss, units) = package_lss_and_units(&instantiations)?;
+            program.imported_lss.extend(lss);
+            program.imported_units.extend(units);
+            crate::specialize::bind_imported_copies(&mut program);
+            if let Some((unit, classes)) = crate::specialize::unbound_imported_copies(&program).into_iter().next() {
+                return Err(Error::plain(format!(
+                    "the instantiation object of {} does not define it",
+                    crate::repr::spec_name(&unit, &classes)
+                )));
+            }
+        }
+    }
+    drop(instantiator);
+    // Reference counting reads the lent conventions of every object this
+    // program calls into, its instantiation objects among them.
+    let instantiation_opts;
+    let count_opts = if instantiations.is_empty() {
+        opts
+    } else {
+        instantiation_opts = DriverOptions {
+            lent_objects: opts.lent_objects.iter().chain(&instantiations).cloned().collect(),
+            ..opts.clone()
+        };
+        &instantiation_opts
+    };
     // Core-IR forward-mode (JVP) and reverse-mode (VJP) automatic differentiation
     // (`seed/src/ad.rs`). Runs before Typed Array IR optimization so differentiated
     // array programs participate in fusion, scheduling, and storage planning.
@@ -6722,7 +9815,7 @@ fn driver_with_profile_opts_impl(
         // These are the array producer's actual fusion records, not a body
         // diff or a name-based inference that an unchanged ID preserved locals.
         for fusion in &array_report.fusions {
-            let identity = crate::core::GlobalId(fusion.unit.clone());
+            let identity = crate::core::GlobalId::from_interned(fusion.unit.clone().into());
             let definition = program.fns.iter().find(|definition| definition.id == identity)
                 .ok_or_else(|| Error::plain("array fusion report lost its actual rewritten unit"))?;
             origins.projection_mut().invalidate_body_locals(&identity, definition.arity());
@@ -6762,16 +9855,40 @@ fn driver_with_profile_opts_impl(
     // artifact needs nothing from another one for it, and two artifacts'
     // copies never meet at link time (`Program::private_modules`). A
     // prelude module this project shadows with its own source is an
-    // ordinary emitted module.
+    // ordinary emitted module. The compiler's own units (`Tuple.N`
+    // constructors and `<builtin>` helpers, in each representation this
+    // artifact uses) are private copies too: no package defines them, so
+    // an object that only declared them would need every consumer to reach
+    // the same representations.
+    //
+    // A program linking the base artifact keeps the closed program's
+    // shape and splits the base by unit instead: a unit the artifact's
+    // object defines is declared and linked from it, and any other base
+    // unit (a specialisation or representation this program made) is a
+    // private copy.
+    let base_modules: HashSet<String> = if base_artifact.is_some() {
+        prelude_module_names.iter().cloned().collect()
+    } else {
+        HashSet::new()
+    };
     program.private_modules = if emit_modules.is_empty() {
         Vec::new()
+    } else if base_artifact.is_some() {
+        let shipped: HashSet<&str> = emit_modules.iter().map(String::as_str).collect();
+        linked_private_units(&program, |symbol| !crate::core::symbol_in_modules(symbol, &shipped))
     } else {
-        prelude
-            .modules
-            .iter()
-            .map(|m| m.name.text.clone())
+        let mut private: Vec<String> = prelude_module_names
+            .into_iter()
             .filter(|m| !emit_modules.contains(m))
-            .collect()
+            .chain(["Tuple".to_string(), "<builtin>".to_string()])
+            .collect();
+        // A linked package's units the program copied (a specialisation by
+        // type or value) are the program's own, as with the base artifact.
+        let packages: HashSet<&str> = program.external_modules.iter().map(String::as_str).collect();
+        if !packages.is_empty() {
+            private.extend(linked_private_units(&program, |symbol| crate::core::symbol_in_modules(symbol, &packages)));
+        }
+        private
     };
     if mode != Mode::Check && std::env::var_os("CINCH_NO_PRUNE").is_none() {
         let mut roots: Vec<String> = if mode == Mode::EmitObject {
@@ -6833,6 +9950,13 @@ fn driver_with_profile_opts_impl(
         let pruned = if mode == Mode::EmitObject || !program.private_modules.is_empty() {
             let mut excluded = unselected.clone();
             excluded.extend(program.private_modules.iter().cloned());
+            // The base artifact's and the linked packages' own units are no
+            // roots here either: their objects define what they export. A
+            // dependency checked from source otherwise keeps its instances,
+            // constructors and the primitives their bodies use, which its
+            // interface leaves out.
+            excluded.extend(base_modules.iter().cloned());
+            excluded.extend(program.external_modules.iter().cloned());
             crate::simplify::prune_excluding(&mut program, &roots, &excluded)
         } else {
             crate::simplify::prune(&mut program, &roots)
@@ -6845,8 +9969,20 @@ fn driver_with_profile_opts_impl(
         if !unselected.is_empty() {
             let owned_by_unselected = |unit: &str| crate::core::symbol_has_module_prefix(unit, &unselected);
             program.foreigns.retain(|unit, _| !owned_by_unselected(unit));
-            program.fns.retain(|f| !owned_by_unselected(&f.id.0));
+            program.fns.retain(|f| !owned_by_unselected(&f.id.symbol()));
         }
+    }
+    // The base object's ABI rows the pruned program still names. The rest
+    // would only become declarations of units nothing here calls.
+    if base_artifact.is_some() {
+        let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.to_string()).collect();
+        present.extend(program.instances.iter().map(|i| format!("{}.mk", i.id.symbol())));
+        present.extend(program.prims.iter().map(|p| p.unit.clone()));
+        // A package or instantiation can be referenced without a local
+        // definition. Only prune base declarations by local reachability.
+        let external: HashSet<&str> = program.external_modules.iter().map(String::as_str).collect();
+        program.imported_units.retain(|symbol, _| present.contains(symbol)
+            || crate::core::symbol_in_modules(symbol, &external));
     }
     trace_driver_phase(phase_trace, "artifacts.begin");
     let optimisation_metadata = write_artifacts(
@@ -6860,13 +9996,18 @@ fn driver_with_profile_opts_impl(
         &opt,
         profile,
         &build,
-        &project.availability,
+        &project_availability,
         &adapters,
         opts,
         &link_plan,
         mode,
         &contract_hashes,
+        early_iface_assumptions,
+        &lowered_against,
     )?;
+    drop(report);
+    drop(checked_templates);
+    drop(project_availability);
     trace_driver_phase(phase_trace, "artifacts.end");
     if mode == Mode::Check {
         // A check reaches no later stage, so `--dump-core=owned` and
@@ -6890,16 +10031,18 @@ fn driver_with_profile_opts_impl(
     // a link against package objects keeps every parameter owned.
     // Open objects and libraries infer modes too, keeping an owned public
     // symbol over each lent worker (`insert_open`, `package_lent_modes`).
+    trace_driver_phase(phase_trace, "rc.begin");
     let program = if let Some(attachment) = proof_attachment {
         let origins = collector_origins.as_mut()
             .ok_or_else(|| Error::plain("the actual collector did not produce proof provenance"))?;
         let header = source_header.as_ref()
             .ok_or_else(|| Error::plain("the ordinary check did not retain its original source header"))?;
-        count_program_impl(program, profile, opts, mode, &emit_modules,
+        count_program_impl(program, profile, count_opts, mode, &emit_modules,
             Some((origins, header, attachment)))?
     } else {
-        count_program(program, profile, opts, mode, &emit_modules)?
+        count_program(program, profile, count_opts, mode, &emit_modules)?
     };
+    trace_driver_phase(phase_trace, "rc.end");
     // Coalescing comes after counting and after the reuse insertion inside
     // it, which reads the dups where counting put them (Lean's order:
     // `expandResetReuse` then `coalesceRC`, `CoalesceRC.lean`). It moves
@@ -6907,11 +10050,13 @@ fn driver_with_profile_opts_impl(
     // last, which shortens the live ranges the backend carries.
     let mut program = program;
     crate::coalesce::coalesce(&mut program, profile)?;
+    trace_driver_phase(phase_trace, "coalesce.end");
     // Frame allocation comes after counting, where every allocation and
     // every reference is explicit (design/stack-allocation.md): the pass
     // turns a block whose references all die in its activation into a
     // 16-byte-aligned stack slot and elides its count operations.
     let program = stack_alloc(program, profile, opts);
+    trace_driver_phase(phase_trace, "stack.end");
     // The lowered stage is the exact code-generation input, so it prints
     // here, after specialization, reference counting and frame allocation.
     if dump.wants(crate::coretext::Stage::Lowered) && mode != Mode::Check {
@@ -6931,7 +10076,26 @@ fn driver_with_profile_opts_impl(
     }
     dump.record(&manifest_path, &core_rows, Some(&program.stack))?;
     if mode == Mode::EmitObject {
-        return write_object(
+        if opts.per_module && !project_sccs.is_empty() {
+            if let Some(out_path) = out {
+                let obj_dir = if out_path.is_dir() || out_path.extension().is_none() {
+                    out_path.to_path_buf()
+                } else {
+                    out_path
+                        .parent()
+                        .unwrap_or_else(|| Path::new("."))
+                        .to_path_buf()
+                };
+                let _ = emit_scc_objects_parallel(
+                    profile,
+                    std::sync::Arc::new(program.clone()),
+                    &project_sccs,
+                    &obj_dir,
+                    opts.opt_level.unwrap_or(2),
+                )?;
+            }
+        }
+        let code = write_object(
             profile,
             &program,
             &ifaces,
@@ -6942,15 +10106,128 @@ fn driver_with_profile_opts_impl(
             opts,
             &contract_hashes,
             optimisation_metadata,
-        );
+            &demands,
+        )?;
+        query_engine.reclaim_core_analysis_after_emit();
+        return Ok(code);
+    }
+    query_engine.reclaim_core_analysis_after_emit();
+    drop(contract_hashes);
+    drop(ifaces);
+    trim_allocator();
+    trace_driver_phase(phase_trace, "codegen.begin");
+    if mode == Mode::EmitIr && !opts.shared && (opts.per_module || out.is_some()) {
+        if opts.per_module {
+            let dir = out.ok_or_else(|| {
+                Error::plain("emit-ir --per-module requires `-o <out-dir>`")
+            })?;
+            std::fs::create_dir_all(dir)
+                .map_err(|e| Error::plain(format!("{}: {e}", dir.display())))?;
+            let tmp_path = dir.join(".cinch-emit-ir.tmp");
+            {
+                let file = std::fs::File::create(&tmp_path)
+                    .map_err(|e| Error::plain(format!("{}: {e}", tmp_path.display())))?;
+                let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
+                if emit_modules.is_empty() {
+                    codegen::emit_for_owned_to_writer(profile, program, &mut writer)?;
+                } else {
+                    codegen::emit_for_modules_owned_to_writer(profile, program, &emit_modules, &mut writer)?;
+                }
+            }
+            trim_allocator();
+            trace_driver_phase(phase_trace, "codegen.end");
+            let written = cinch_bootstrap::shard_ir::write_per_module_streaming_hashed(&tmp_path, dir)
+                .map_err(Error::plain)?;
+            let _ = std::fs::remove_file(&tmp_path);
+            let mut modules_json = Vec::with_capacity(written.len());
+            for (name, ll_path, sha) in written {
+                let file_name = ll_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                modules_json.push(cinch_bootstrap::json::obj([
+                    ("name", cinch_bootstrap::json::Json::Str(name)),
+                    ("ir", cinch_bootstrap::json::Json::Str(file_name)),
+                    ("sha256", cinch_bootstrap::json::Json::Str(sha)),
+                ]));
+            }
+            let index = cinch_bootstrap::json::obj([
+                ("schema", cinch_bootstrap::json::Json::Int(1)),
+                ("modules", cinch_bootstrap::json::Json::Array(modules_json)),
+            ]);
+            let index_path = dir.join("modules.json");
+            std::fs::write(&index_path, format!("{}\n", index.to_pretty()))
+                .map_err(|e| Error::plain(format!("{}: {e}", index_path.display())))?;
+            return Ok(0);
+        }
+        if let Some(out) = out {
+            use std::io::Write as _;
+            struct HashingWriter<W> {
+                inner: W,
+                hasher: sha2::Sha256,
+            }
+            impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
+                #[crate::grows_stack]
+                fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                    let n = self.inner.write(buf)?;
+                    sha2::Digest::update(&mut self.hasher, &buf[..n]);
+                    Ok(n)
+                }
+                #[crate::grows_stack]
+                fn flush(&mut self) -> std::io::Result<()> {
+                    self.inner.flush()
+                }
+            }
+            let file = std::fs::File::create(out)
+                .map_err(|e| Error::plain(format!("{}: {e}", out.display())))?;
+            let buf_writer = std::io::BufWriter::with_capacity(1 << 20, file);
+            if let Some((cache_path, epoch, tokens_hash, _)) = query_cache_ctx {
+                let mut writer = HashingWriter {
+                    inner: buf_writer,
+                    hasher: <sha2::Sha256 as sha2::Digest>::new(),
+                };
+                if emit_modules.is_empty() {
+                    codegen::emit_for_owned_to_writer(profile, program, &mut writer)?;
+                } else {
+                    codegen::emit_for_modules_owned_to_writer(profile, program, &emit_modules, &mut writer)?;
+                }
+                writer.flush().map_err(|e| Error::plain(format!("{}: {e}", out.display())))?;
+                let ir_sha256 = format!("{:x}", sha2::Digest::finalize(writer.hasher));
+                crate::query_cache::save_build(
+                    &cache_path,
+                    &crate::query_cache::BuildCacheEntry {
+                        epoch,
+                        tokens_hash,
+                        ir_sha256,
+                        link_key: String::new(),
+                        out_sha256: String::new(),
+                    },
+                );
+            } else {
+                let mut writer = buf_writer;
+                if emit_modules.is_empty() {
+                    codegen::emit_for_owned_to_writer(profile, program, &mut writer)?;
+                } else {
+                    codegen::emit_for_modules_owned_to_writer(profile, program, &emit_modules, &mut writer)?;
+                }
+            }
+            trim_allocator();
+            trace_driver_phase(phase_trace, "codegen.end");
+            return Ok(0);
+        }
     }
     let ir = if opts.shared {
-        codegen::emit_shared_for_modules(profile, &program, &emit_modules)?
+        let ir = codegen::emit_shared_for_modules(profile, &program, &emit_modules)?;
+        drop(program);
+        ir
     } else if emit_modules.is_empty() {
-        codegen::emit_for(profile, &program)?
+        codegen::emit_for_owned(profile, program)?
     } else {
-        codegen::emit_for_modules(profile, &program, &emit_modules)?
+        codegen::emit_for_modules_owned(profile, program, &emit_modules)?
     };
+    trim_allocator();
+    trace_driver_phase(phase_trace, "codegen.end");
     match mode {
         Mode::Check | Mode::EmitObject => unreachable!(),
         Mode::EmitIr => {
@@ -6958,7 +10235,7 @@ fn driver_with_profile_opts_impl(
                 let dir = out.ok_or_else(|| {
                     Error::plain("emit-ir --per-module requires `-o <out-dir>`")
                 })?;
-                let written = cinch_bootstrap::shard_ir::write_per_module_text(&ir, dir, None)
+                let written = cinch_bootstrap::shard_ir::write_per_module_owned(ir, dir, None)
                     .map_err(Error::plain)?;
                 let mut modules_json = Vec::with_capacity(written.len());
                 for (name, ll_path) in &written {
@@ -6988,6 +10265,19 @@ fn driver_with_profile_opts_impl(
                 Some(out) => {
                     std::fs::write(out, &ir)
                         .map_err(|e| Error::plain(format!("{}: {e}", out.display())))?;
+                    if let Some((cache_path, epoch, tokens_hash, _)) = query_cache_ctx {
+                        let ir_sha256 = crate::query_cache::sha256_bytes(ir.as_bytes());
+                        crate::query_cache::save_build(
+                            &cache_path,
+                            &crate::query_cache::BuildCacheEntry {
+                                epoch,
+                                tokens_hash,
+                                ir_sha256,
+                                link_key: String::new(),
+                                out_sha256: String::new(),
+                            },
+                        );
+                    }
                 }
                 None => print!("{ir}"),
             }
@@ -7003,9 +10293,14 @@ fn driver_with_profile_opts_impl(
             std::fs::write(&ir_path, &ir)
                 .map_err(|e| Error::plain(format!("{}: {e}", ir_path.display())))?;
             let mut objects = object_paths(&opts.package_objects);
+            objects.extend(object_paths(&instantiations));
+            if active_base.is_none() {
+                objects.extend(base_artifact.iter().map(|a| a.object.display().to_string()));
+            }
             objects.extend(opts.native_objects.iter().map(|p| p.to_string_lossy().into_owned()));
             let refs: Vec<&str> = objects.iter().map(String::as_str).collect();
-            link_for(&ir_path, &out, &refs, &link_plan, &link_target(profile, opts))?;
+            let target = LinkTarget { dead_strip: base_artifact.is_some(), ..link_target(profile, opts) };
+            link_for(&ir_path, &out, &refs, &link_plan, &target)?;
             if array_target.is_webgpu()
                 && (is_freestanding(profile)
                     || out.extension().and_then(|e| e.to_str()) == Some("wasm"))
@@ -7013,6 +10308,29 @@ fn driver_with_profile_opts_impl(
                 let bridge_path = out.with_extension("webgpu.mjs");
                 std::fs::write(&bridge_path, array_report.format_webgpu_js_bridge())
                     .map_err(|e| Error::plain(format!("{}: {e}", bridge_path.display())))?;
+            }
+            if let Some((cache_path, epoch, tokens_hash, link_plan_desc)) = query_cache_ctx {
+                let ir_sha256 = crate::query_cache::sha256_bytes(ir.as_bytes());
+                let link_key = crate::query_cache::compute_link_key(
+                    &ir_sha256,
+                    &link_plan_desc,
+                    profile,
+                    query_opts,
+                );
+                let out_sha256 = std::fs::read(&out)
+                    .map(|b| crate::query_cache::sha256_bytes(&b))
+                    .unwrap_or_default();
+                crate::query_cache::save_build(
+                    &cache_path,
+                    &crate::query_cache::BuildCacheEntry {
+                        epoch,
+                        tokens_hash,
+                        ir_sha256,
+                        link_key,
+                        out_sha256,
+                    },
+                );
+                crate::instantiate::record_for_cache(&cache_path, &instantiations);
             }
             Ok(0)
         }
@@ -7026,6 +10344,10 @@ fn driver_with_profile_opts_impl(
             std::fs::write(&ir_path, ir)
                 .map_err(|e| Error::plain(format!("{}: {e}", ir_path.display())))?;
             let mut objects = object_paths(&opts.package_objects);
+            objects.extend(object_paths(&instantiations));
+            if active_base.is_none() {
+                objects.extend(base_artifact.iter().map(|a| a.object.display().to_string()));
+            }
             objects.extend(opts.native_objects.iter().map(|p| p.to_string_lossy().into_owned()));
             let refs: Vec<&str> = objects.iter().map(String::as_str).collect();
             if is_freestanding(profile) {
@@ -7034,7 +10356,11 @@ fn driver_with_profile_opts_impl(
                 let _ = std::fs::remove_dir_all(&tmp);
                 return Ok(code);
             }
-            link_for(&ir_path, &exe, &refs, &link_plan, &LinkTarget { opt_level: opts.opt_level.unwrap_or(0), ..LinkTarget::default() })?;
+            link_for(&ir_path, &exe, &refs, &link_plan, &LinkTarget {
+                opt_level: opts.opt_level.unwrap_or(0),
+                dead_strip: base_artifact.is_some(),
+                ..LinkTarget::default()
+            })?;
             // The program's own command line (the CLI's forwarded
             // words): the entry glue captures them, so the built
             // program reads them with `process-args`.
@@ -7046,6 +10372,121 @@ fn driver_with_profile_opts_impl(
             Ok(status.code().unwrap_or(1))
         }
     }
+}
+
+/// Build the instantiation object for `demand` at `out`, with its
+/// execution ABI beside it as a package object's is (section 4.9 of
+/// design/interface-checking.md). The program is the instantiator's source
+/// with the linked packages' templates, cut to what the demanded unit
+/// reaches before anything is optimised, so the object depends on nothing
+/// of the program that demanded it: two demanders build the same bytes.
+/// The copies of templates it makes are its own units, defined with
+/// weak-ODR linkage; a unit a linked object defines is declared, and any
+/// other unit it reaches (the base's) is a private copy, as in a package
+/// object.
+pub(crate) fn build_instantiation(
+    inst: &crate::instantiate::Instantiator,
+    demand: &crate::instantiate::Demand,
+    profile: &crate::core::TargetProfile,
+    opts: &DriverOptions,
+    out: &Path,
+) -> Result<()> {
+    use crate::interface::JsonValue as J;
+    let (unit, classes) = demand;
+    let name = crate::repr::spec_name(unit, classes);
+    let mut program = inst.source.clone();
+    let mut present: HashSet<String> = program.fns.iter().map(|f| f.id.to_string()).collect();
+    for template in &inst.templates {
+        if present.insert(template.id.to_string()) {
+            program.fns.push(template.clone());
+        }
+    }
+    // Every module is excluded from the blanket roots: only what the
+    // demanded unit reaches is kept.
+    let mut modules: HashSet<String> = ["Tuple".to_string(), "<builtin>".to_string()].into_iter().collect();
+    let mut owner_of = |symbol: &str| {
+        if let Some((module, _)) = symbol.rsplit_once('.') {
+            modules.insert(module.to_string());
+        }
+    };
+    program.fns.iter().for_each(|f| owner_of(&f.id.symbol()));
+    program.instances.iter().for_each(|i| owner_of(&i.id.symbol()));
+    program.prims.iter().for_each(|p| owner_of(&p.unit));
+    program.foreigns.values().for_each(|p| owner_of(&p.unit));
+    crate::simplify::prune_excluding(&mut program, &[unit.clone()], &modules);
+    let roots = [crate::specialize::ObjectRoot::Unit { symbol: unit.clone(), classes: classes.clone() }];
+    let (mut program, _, families) =
+        crate::specialize::optimize_object_with_foreign(&program, profile, &roots, &[], &opts.simplifier())?;
+    let mut emit: Vec<String> = program.fns.iter().filter(|f| inst.defines(&f.id.symbol())).map(|f| f.id.to_string()).collect();
+    emit.sort();
+    if !emit.contains(&name) {
+        return Err(Error::plain(format!("instantiating {name} from its template made no copy of it")));
+    }
+    let own: HashSet<&str> = emit.iter().map(String::as_str).collect();
+    program.private_modules = linked_private_units(&program, |symbol| {
+        !crate::core::symbol_in_modules(symbol.strip_suffix("#tail").unwrap_or(symbol), &own)
+    });
+    program.odr_units = emit.clone();
+    let mut excluded = modules;
+    excluded.extend(program.private_modules.iter().cloned());
+    crate::simplify::prune_excluding(&mut program, &emit, &excluded);
+    // An instantiation object is cached by its templates and contracts alone,
+    // independent of whichever demander triggered it: do not read lent modes
+    // from or validate lent_imports of the demander's package objects here.
+    let inst_count_opts = DriverOptions {
+        package_objects: Vec::new(),
+        lent_objects: Vec::new(),
+        ..opts.clone()
+    };
+    let program = count_program(program, profile, &inst_count_opts, Mode::EmitObject, &emit)?;
+    let mut program = program;
+    crate::coalesce::coalesce(&mut program, profile)?;
+    let program = stack_alloc(program, profile, opts);
+    let object = codegen::emit_packed_object(profile, &program, &emit)?;
+    let ir_path = out.with_extension("ll");
+    std::fs::write(&ir_path, &object.ir).map_err(|e| Error::plain(format!("{}: {e}", ir_path.display())))?;
+    let mut assemble = std::process::Command::new(clang());
+    assemble.arg(format!("-O{}", opts.opt_level.unwrap_or(2))).arg("-c").arg(&ir_path).arg("-o").arg(out);
+    if profile.os != "darwin" && profile.artifact == crate::core::ArtifactProfile::Native {
+        assemble.args(["-ffunction-sections", "-fdata-sections"]);
+    }
+    if is_foreign(profile) {
+        assemble.arg("-target").arg(&profile.triple);
+    }
+    let output = assemble.output().map_err(|e| Error::plain(format!("compile instantiation object: {e}")))?;
+    if !output.status.success() {
+        return Err(Error::plain(format!(
+            "compile the instantiation object of {name} failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    let J::Obj(mut fields) = object.abi else { unreachable!() };
+    fields.insert("kind".into(), "package-execution".into());
+    fields.insert("checking_profile".into(), checking_profile(profile).into());
+    fields.insert("modules".into(), J::Arr(Vec::new()));
+    let file = out.file_name().and_then(|name| name.to_str())
+        .ok_or_else(|| Error::plain("an instantiation object needs a UTF-8 file name"))?;
+    fields.insert("object".into(), file.into());
+    fields.insert("instantiation".into(), J::Arr(vec![unit.as_str().into(), crate::repr::letters(classes).into()]));
+    fields.insert(
+        "method_families".into(),
+        J::Arr(families.iter().map(|family| J::obj([
+            ("class", family.class.as_str().into()),
+            ("declared_methods", (family.declared_methods as u64).into()),
+            ("slots", J::Arr(family.slots.iter().map(|slot| J::obj([
+                ("logical", (slot.logical as u64).into()),
+                ("physical", (slot.physical as u64).into()),
+                ("own", crate::repr::letters(&slot.own).into()),
+            ])).collect())),
+        ])).collect()),
+    );
+    let bytes = std::fs::read(out).map_err(|e| Error::plain(format!("{}: {e}", out.display())))?;
+    fields.insert("object_content_hash".into(), crate::interface::content_hash_bytes(&bytes).into());
+    fields.insert("interface_refs".into(), J::Arr(Vec::new()));
+    let package_path = package_execution_path(out);
+    let directory = package_path.parent().expect("package execution interface directory");
+    std::fs::create_dir_all(directory).map_err(|e| Error::plain(format!("{}: {e}", directory.display())))?;
+    crate::package_interfaces::publish(&package_path, &[], &J::Obj(fields))
 }
 
 /// Emit a closed library dependency object. Its physical manifest records the
@@ -7062,6 +10503,7 @@ fn write_object(
     opts: &DriverOptions,
     contract_hashes: &std::collections::BTreeMap<&str, String>,
     optimisation_metadata: std::collections::BTreeMap<&str, crate::interface::JsonValue>,
+    demands: &std::collections::BTreeSet<crate::instantiate::Demand>,
 ) -> Result<i32> {
     use crate::interface::JsonValue as J;
     let object = codegen::emit_packed_object(profile, program, emit_modules)?;
@@ -7101,6 +10543,12 @@ fn write_object(
     // out of line.
     let opt_level = opts.opt_level.unwrap_or(2);
     assemble.arg(format!("-O{opt_level}")).arg("-c").arg(&ir_path).arg("-o").arg(&out);
+    // Each unit in its own section on ELF, so a consumer's
+    // `--gc-sections` keeps only what it reaches (Mach-O's subsections do
+    // the same by default).
+    if profile.os != "darwin" && profile.artifact == crate::core::ArtifactProfile::Native {
+        assemble.args(["-ffunction-sections", "-fdata-sections"]);
+    }
     // An object for a foreign target is assembled for that target: the
     // triple decides which instruction set the body's `asm` is, and the
     // emitted module says so in its own header.
@@ -7121,7 +10569,14 @@ fn write_object(
     };
     if package_execution {
         fields.insert("kind".into(), "package-execution".into());
+        fields.insert("checking_profile".into(), checking_profile(profile).into());
         fields.insert("modules".into(), J::arr(emit_modules, |name| name.as_str().into()));
+        if path.file_stem().and_then(|s| s.to_str()) == Some(crate::base_artifact::ENTRY_MODULE)
+            && emit_modules == crate::base_artifact::base_module_names()
+        {
+            fields.insert("base_manifest".into(), base_package_manifest().into());
+            fields.insert("base_compiler".into(), crate::base_artifact::COMPILER_IDENTITY.as_str().into());
+        }
         let name = out.file_name().and_then(|name| name.to_str())
             .ok_or_else(|| Error::plain("package object needs a UTF-8 file name"))?;
         fields.insert("object".into(), name.into());
@@ -7184,12 +10639,189 @@ fn write_object(
         ]));
     }
     fields.insert("interface_refs".into(), J::Arr(references));
+    // The copies of another package's polymorphic units this object calls
+    // and does not define: the final link instantiates them (section 4.9
+    // of design/interface-checking.md).
+    if !demands.is_empty() {
+        fields.insert(
+            "instantiation_demands".into(),
+            J::Arr(demands.iter().map(|(unit, classes)| {
+                J::Arr(vec![unit.as_str().into(), crate::repr::letters(classes).into()])
+            }).collect()),
+        );
+    }
+    let mut meta_unit_entries: Vec<J> = Vec::new();
+    let meta_unit_targets: HashSet<&str> = ifaces
+        .iter()
+        .flat_map(|iface| iface.units.iter().filter(|u| u.meta_reachable).map(|u| u.target.as_str()))
+        .collect();
+    for f in &program.fns {
+        if meta_unit_targets.contains(f.id.as_str()) {
+            let mut unit_fields: std::collections::BTreeMap<String, J> =
+                std::collections::BTreeMap::new();
+            unit_fields.insert("unit".into(), f.id.as_str().into());
+            unit_fields.insert("symbol".into(), f.id.as_str().into());
+            unit_fields.insert("params".into(), J::arr(&f.params, |p| p.as_str().into()));
+            if let Ok(graph) = program.total_bodies.closure([f.id.as_str()]) {
+                unit_fields.insert("total_body".into(), J::PackedGraph(graph));
+            }
+            if let Some(core_body) = crate::ifaceopt::encode_core_with(&f.body, true) {
+                unit_fields.insert("core_body".into(), core_body);
+            }
+            meta_unit_entries.push(J::Obj(unit_fields));
+        }
+    }
+    if !meta_unit_entries.is_empty() {
+        fields.insert("meta_units".into(), J::Arr(meta_unit_entries));
+    }
     if !optimisation_metadata.is_empty() {
         fields.insert("optimisations".into(), J::Obj(optimisation_metadata.into_iter()
             .map(|(module, doc)| (module.to_owned(), doc)).collect()));
     }
     crate::package_interfaces::publish(&package_path, &entries, &J::Obj(fields))?;
     Ok(0)
+}
+
+/// Emit per-module `.o` files across SCC members in parallel via `rayon` and
+/// zero-copy `Arc<Program>` (`codegen::emit_packed_object_shared`).
+pub fn emit_scc_objects_parallel(
+    profile: &crate::core::TargetProfile,
+    program: std::sync::Arc<crate::core::Program>,
+    sccs: &[Vec<String>],
+    out_dir: &Path,
+    opt_level: u8,
+) -> Result<Vec<PathBuf>> {
+    use rayon::prelude::*;
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| Error::plain(format!("{}: {e}", out_dir.display())))?;
+    let all_mods: Vec<String> = sccs.iter().flat_map(|c| c.iter().cloned()).collect();
+    let results: Vec<Result<PathBuf>> = all_mods
+        .par_iter()
+        .map(|module_name| {
+            let single = [module_name.clone()];
+            let obj = codegen::emit_packed_object_shared(profile, std::sync::Arc::clone(&program), &single)?;
+            let safe_stem = module_name.replace('/', "_");
+            let ll_path = out_dir.join(format!("{safe_stem}.ll"));
+            let o_path = out_dir.join(format!("{safe_stem}.o"));
+            std::fs::write(&ll_path, &obj.ir)
+                .map_err(|e| Error::plain(format!("{}: {e}", ll_path.display())))?;
+            let mut cmd = std::process::Command::new(clang());
+            cmd.arg(format!("-O{opt_level}"))
+                .arg("-c")
+                .arg(&ll_path)
+                .arg("-o")
+                .arg(&o_path);
+            if is_foreign(profile) {
+                cmd.arg("-target").arg(&profile.triple);
+            }
+            let out = cmd
+                .output()
+                .map_err(|e| Error::plain(format!("assemble {module_name}: {e}")))?;
+            if !out.status.success() {
+                return Err(Error::plain(format!(
+                    "assemble {module_name} failed:\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                )));
+            }
+            Ok(o_path)
+        })
+        .collect();
+    let mut out_paths = Vec::with_capacity(results.len());
+    for r in results {
+        out_paths.push(r?);
+    }
+    Ok(out_paths)
+}
+
+/// Compare two `CINCHPK1` `.cpk` artifacts for metadata/contract changes (`cinch meta diff`).
+pub fn run_meta_diff(old_cpk: &Path, new_cpk: &Path) -> Result<String> {
+    let old_pairs = crate::package_interfaces::read_interfaces(old_cpk)?;
+    let new_pairs = crate::package_interfaces::read_interfaces(new_cpk)?;
+    let old_map: std::collections::BTreeMap<&str, &crate::interface::Iface> =
+        old_pairs.iter().map(|(i, _)| (i.module.as_str(), i)).collect();
+    let new_map: std::collections::BTreeMap<&str, &crate::interface::Iface> =
+        new_pairs.iter().map(|(i, _)| (i.module.as_str(), i)).collect();
+    let mut diffs = Vec::new();
+    for (&m, oi) in &old_map {
+        match new_map.get(m) {
+            None => diffs.push(format!("- module {m} removed")),
+            Some(ni) => {
+                if oi.iface_hash() != ni.iface_hash() {
+                    diffs.push(format!("~ module {m}: iface_hash {} -> {}", oi.iface_hash(), ni.iface_hash()));
+                }
+                if oi.scc_hash != ni.scc_hash {
+                    diffs.push(format!("~ module {m}: scc_hash {:?} -> {:?}", oi.scc_hash, ni.scc_hash));
+                }
+                if oi.meta_schemas != ni.meta_schemas {
+                    diffs.push(format!("~ module {m}: meta_schemas {} -> {}", oi.meta_schemas.len(), ni.meta_schemas.len()));
+                }
+                if oi.meta_facts != ni.meta_facts {
+                    diffs.push(format!("~ module {m}: meta_facts {} -> {}", oi.meta_facts.len(), ni.meta_facts.len()));
+                }
+                if oi.meta_rules != ni.meta_rules {
+                    diffs.push(format!("~ module {m}: meta_rules {} -> {}", oi.meta_rules.len(), ni.meta_rules.len()));
+                }
+                if oi.open_variants != ni.open_variants {
+                    diffs.push(format!("~ module {m}: open_variants {} -> {}", oi.open_variants.len(), ni.open_variants.len()));
+                }
+                if oi.call_summary.summary_digest != ni.call_summary.summary_digest {
+                    diffs.push(format!(
+                        "~ module {m}: call_summary {} -> {}",
+                        oi.call_summary.summary_digest, ni.call_summary.summary_digest
+                    ));
+                }
+                instance_diffs(m, oi, ni, &mut diffs);
+            }
+        }
+    }
+    for &m in new_map.keys() {
+        if !old_map.contains_key(m) {
+            diffs.push(format!("+ module {m} added"));
+        }
+    }
+    if diffs.is_empty() {
+        Ok("no metadata differences".to_string())
+    } else {
+        Ok(diffs.join("\n"))
+    }
+}
+
+/// The instance exports two interfaces of module `m` disagree on, keyed
+/// by class and head rather than by the instance's generated name: one
+/// line per instance added, removed, or changed in context, methods or
+/// implicitness.
+fn instance_diffs(m: &str, old: &crate::interface::Iface, new: &crate::interface::Iface, diffs: &mut Vec<String>) {
+    type Row<'a> = (Vec<&'a str>, Vec<&'a str>, bool);
+    fn rows(iface: &crate::interface::Iface) -> std::collections::BTreeMap<(String, String), Row<'_>> {
+        iface
+            .exports
+            .instances
+            .iter()
+            .map(|inst| {
+                let mut ctx: Vec<&str> = inst.ctx.iter().map(String::as_str).collect();
+                ctx.sort_unstable();
+                let mut methods: Vec<&str> = inst.methods.iter().map(String::as_str).collect();
+                methods.sort_unstable();
+                ((inst.class.clone(), inst.target.clone()), (ctx, methods, inst.implicit))
+            })
+            .collect()
+    }
+    let (old_rows, new_rows) = (rows(old), rows(new));
+    for ((class, target), before) in &old_rows {
+        match new_rows.get(&(class.clone(), target.clone())) {
+            None => diffs.push(format!("- module {m}: instance {class} {target} removed")),
+            Some(after) if after != before => diffs.push(format!(
+                "~ module {m}: instance {class} {target}: context {:?} -> {:?}, methods {:?} -> {:?}, implicit {} -> {}",
+                before.0, after.0, before.1, after.1, before.2, after.2
+            )),
+            Some(_) => {}
+        }
+    }
+    for ((class, target), after) in &new_rows {
+        if !old_rows.contains_key(&(class.clone(), target.clone())) {
+            diffs.push(format!("+ module {m}: instance {class} {target} added, context {:?}", after.0));
+        }
+    }
 }
 
 /// Compile and run a source string; used by tests. Returns the exit code.
@@ -7278,6 +10910,7 @@ pub fn jit_file(path: &Path) -> Result<i32> {
     // optimal hardware implementations inline directly with zero dispatch.
     let mut opts = DriverOptions::default();
     opts.target_cpu_native = true;
+    opts.dependency_checking = DependencyChecking::Source;
     driver_opts(
         Mode::EmitIr,
         path,
@@ -7392,4 +11025,1348 @@ pub fn run_program_io(
         out.status.code().unwrap_or(1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
     ))
+}
+
+#[cfg(test)]
+mod m1_2a_module_tests {
+    use super::*;
+
+    #[test]
+    fn project_loader_derives_root_resolves_multi_segment_slash_and_nested_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(
+            root.join("package.toml"),
+            r#"
+schema = 2
+name = "acme/m1-2a"
+version = "0.1.0"
+prelude = "none"
+
+[[modules]]
+path = "data/list.cinch"
+
+[[modules]]
+path = "data/bytes.cinch"
+
+[[modules]]
+path = "app/main.cinch"
+
+[[meta_plugins]]
+module = "data/list"
+allow = ["diagnostics", "wrap-observe-pure"]
+"#,
+        )
+        .unwrap();
+        // Omitted root `module` header derives `data/list` from file path.
+        std::fs::write(
+            root.join("data/list.cinch"),
+            crate::cinch_corpus::source("src_driver", "project_loader_derives_root_resolves_multi_segment_slash_and_nested_imports"),
+        )
+        .unwrap();
+        // Nested submodules `data/bytes/word` and `data/bytes/word/le` inside `data/bytes.cinch`.
+        std::fs::write(
+            root.join("data/bytes.cinch"),
+            crate::cinch_corpus::source("src_driver", "project_loader_derives_root_resolves_multi_segment_slash_and_nested_imports_2"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("app/main.cinch"),
+            crate::cinch_corpus::source("src_driver", "project_loader_derives_root_resolves_multi_segment_slash_and_nested_imports_3"),
+        )
+        .unwrap();
+
+        let loaded = load_project_for(
+            &root.join("app/main.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(loaded.entry_modules, vec!["app/main".to_string()]);
+        assert!(loaded.order.contains(&"data/list".to_string()));
+        assert!(loaded.order.contains(&"data/bytes/word".to_string()));
+        assert!(loaded.order.contains(&"data/bytes/word/le".to_string()));
+        assert_eq!(loaded.packages.len(), 1);
+        assert_eq!(loaded.packages[0].2.meta_plugins.len(), 1);
+        assert_eq!(loaded.packages[0].2.meta_plugins[0].module, "data/list");
+    }
+
+    #[test]
+    fn sibling_file_and_nested_submodule_collision_fails_while_disjoint_sibling_succeeds() {
+        // Colliding case: `parent.cinch` defines `module child`, AND `parent/child.cinch` exists.
+        let bad_dir = tempfile::tempdir().unwrap();
+        let bad_root = bad_dir.path();
+        std::fs::create_dir_all(bad_root.join("parent")).unwrap();
+        std::fs::write(
+            bad_root.join("package.toml"),
+            r#"
+schema = 2
+name = "acme/collision"
+version = "0.1.0"
+prelude = "none"
+modules = [
+  { path = "entry.cinch" },
+  { path = "parent.cinch" },
+  { path = "parent/child.cinch" },
+]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            bad_root.join("parent.cinch"),
+            crate::cinch_corpus::source("src_driver", "sibling_file_and_nested_submodule_collision_fails_while_disjoint_sibling_succeeds"),
+        )
+        .unwrap();
+        std::fs::write(bad_root.join("parent/child.cinch"), crate::cinch_corpus::source("src_driver", "sibling_file_and_nested_submodule_collision_fails_while_disjoint_sibling_succeeds_2")).unwrap();
+        std::fs::write(
+            bad_root.join("entry.cinch"),
+            crate::cinch_corpus::source("src_driver", "sibling_file_and_nested_submodule_collision_fails_while_disjoint_sibling_succeeds_3"),
+        )
+        .unwrap();
+        let err = match load_project_for(
+            &bad_root.join("entry.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        ) {
+            Ok(_) => panic!("sibling file + nested submodule collision must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("defined both as a nested module")
+                && err.to_string().contains("parent/child"),
+            "unexpected error: {err}"
+        );
+
+        // Non-colliding case: `parent.cinch` defines `module child`, sibling is `parent/other.cinch`.
+        let ok_dir = tempfile::tempdir().unwrap();
+        let ok_root = ok_dir.path();
+        std::fs::create_dir_all(ok_root.join("parent")).unwrap();
+        std::fs::write(
+            ok_root.join("package.toml"),
+            r#"
+schema = 2
+name = "acme/disjoint"
+version = "0.1.0"
+prelude = "none"
+modules = [
+  { path = "entry.cinch" },
+  { path = "parent.cinch" },
+  { path = "parent/other.cinch" },
+]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ok_root.join("parent.cinch"),
+            crate::cinch_corpus::source("src_driver", "sibling_file_and_nested_submodule_collision_fails_while_disjoint_sibling_succeeds_4"),
+        )
+        .unwrap();
+        std::fs::write(ok_root.join("parent/other.cinch"), crate::cinch_corpus::source("src_driver", "sibling_file_and_nested_submodule_collision_fails_while_disjoint_sibling_succeeds_5")).unwrap();
+        std::fs::write(
+            ok_root.join("entry.cinch"),
+            crate::cinch_corpus::source("src_driver", "sibling_file_and_nested_submodule_collision_fails_while_disjoint_sibling_succeeds_6"),
+        )
+        .unwrap();
+        let loaded = load_project_for(
+            &ok_root.join("entry.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(loaded.order.contains(&"parent/child".to_string()));
+        assert!(loaded.order.contains(&"parent/other".to_string()));
+    }
+
+    #[test]
+    fn m1_2a_parse_prelude_handles_omitted_order_and_headerless_custom_facade() {
+        let pkg = Package::parse(
+            r#"
+schema = 2
+name = "cinch/base"
+version = "0.1.0"
+prelude = "none"
+
+[[modules]]
+path = "data/core.cinch"
+
+[[modules]]
+name = "prelude-alt"
+path = "prelude_alt.cinch"
+facade = true
+"#,
+        )
+        .unwrap();
+        assert_eq!(pkg.module_names(), vec!["data/core", "prelude-alt"]);
+        assert_eq!(pkg.facade_index(), 1);
+        let core_src = crate::cinch_corpus::source("src_driver", "m1_2a_parse_prelude_handles_omitted_order_and_headerless_custom_facade");
+        let facade_src = crate::cinch_corpus::source("src_driver", "m1_2a_parse_prelude_handles_omitted_order_and_headerless_custom_facade_2");
+        let parsed = parse_prelude_package(
+            &pkg,
+            |path| match path {
+                "data/core.cinch" => Some(core_src),
+                "prelude_alt.cinch" => Some(facade_src),
+                _ => None,
+            },
+            None,
+        )
+        .unwrap();
+        let names: Vec<&str> = parsed.modules.iter().map(|m| m.name.text.as_str()).collect();
+        assert_eq!(names, vec!["data/core", "prelude-alt"]);
+        assert!(parsed.exported_fixities["prelude-alt"].get("+").is_some());
+        assert!(parsed.base.get("+").is_some());
+    }
+
+    #[test]
+    fn m1_2a_export_comma_module_and_nested_only_manifest_file_resolve_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join("package.toml"),
+            r#"
+schema = 2
+name = "acme/nested-only"
+version = "0.1.0"
+prelude = "none"
+modules = [
+  { path = "parent.cinch" },
+  { path = "main.cinch" },
+]
+"#,
+        )
+        .unwrap();
+        // Nested-only `parent.cinch` plus `export x, module word` inside a module.
+        std::fs::write(
+            root.join("parent.cinch"),
+            crate::cinch_corpus::source("src_driver", "m1_2a_export_comma_module_and_nested_only_manifest_file_resolve_cleanly"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("main.cinch"),
+            crate::cinch_corpus::source("src_driver", "m1_2a_export_comma_module_and_nested_only_manifest_file_resolve_cleanly_2"),
+        )
+        .unwrap();
+        let loaded = load_project_for(
+            &root.join("main.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(loaded.order.contains(&"parent".to_string()));
+        assert!(loaded.order.contains(&"parent/child".to_string()));
+        assert!(loaded.order.contains(&"parent/child/word".to_string()));
+        // Must NOT create a phantom `parent/child/word` duplicate or `child/word`.
+        assert!(!loaded.order.contains(&"child".to_string()));
+
+        // Verify `scan_source_tokens` does not treat `export x, module word` as a nested module.
+        let tokens = source_tokens(
+            crate::cinch_corpus::source("src_driver", "m1_2a_export_comma_module_and_nested_only_manifest_file_resolve_cleanly_3"),
+            "parent.cinch",
+        )
+        .unwrap();
+        let scanned = scan_source_tokens_opts(&tokens, "parent", false, &crate::core::TargetProfile::native());
+        let mod_names: Vec<&str> = scanned.modules.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(mod_names, vec!["parent", "parent/word"]);
+        assert_eq!(scanned.nested.len(), 1);
+
+        // Missing nested submodule inside existing `parent.cinch` must fail cleanly.
+        let dir_miss = tempfile::tempdir().unwrap();
+        let root_miss = dir_miss.path();
+        std::fs::write(root_miss.join("parent.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_export_comma_module_and_nested_only_manifest_file_resolve_cleanly_4")).unwrap();
+        std::fs::write(root_miss.join("main.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_export_comma_module_and_nested_only_manifest_file_resolve_cleanly_5")).unwrap();
+        let miss_err = match load_project_for(
+            &root_miss.join("main.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        ) {
+            Ok(_) => panic!("missing nested module must fail"),
+            Err(e) => e,
+        };
+        assert!(miss_err.to_string().contains("parent/missing"), "{miss_err}");
+    }
+
+    #[test]
+    fn m1_2a_reverse_sibling_collision_catches_nested_child_and_multi_segment_ancestors() {
+        // Case A: `parent/child.cinch` itself declares `module deep`, while `parent.cinch` declares `module child`.
+        let dir_a = tempfile::tempdir().unwrap();
+        let root_a = dir_a.path();
+        std::fs::create_dir_all(root_a.join("parent")).unwrap();
+        std::fs::write(
+            root_a.join("package.toml"),
+            r#"
+schema = 2
+name = "acme/rev-col-a"
+version = "0.1.0"
+prelude = "none"
+modules = [
+  { path = "entry.cinch" },
+  { path = "parent.cinch" },
+  { path = "parent/child.cinch" },
+]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root_a.join("parent.cinch"),
+            crate::cinch_corpus::source("src_driver", "m1_2a_reverse_sibling_collision_catches_nested_child_and_multi_segment_ancestors"),
+        )
+        .unwrap();
+        std::fs::write(
+            root_a.join("parent/child.cinch"),
+            crate::cinch_corpus::source("src_driver", "m1_2a_reverse_sibling_collision_catches_nested_child_and_multi_segment_ancestors_2"),
+        )
+        .unwrap();
+        std::fs::write(
+            root_a.join("entry.cinch"),
+            crate::cinch_corpus::source("src_driver", "m1_2a_reverse_sibling_collision_catches_nested_child_and_multi_segment_ancestors_3"),
+        )
+        .unwrap();
+        let err_a = match load_project_for(
+            &root_a.join("entry.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        ) {
+            Ok(_) => panic!("reverse sibling collision must fail even when child has nested modules"),
+            Err(e) => e,
+        };
+        assert!(err_a.to_string().contains("defined both as a nested module"), "{err_a}");
+
+        // Case B: `a/b/c.cinch` collides with `a.cinch` declaring `module b/c`.
+        let dir_b = tempfile::tempdir().unwrap();
+        let root_b = dir_b.path();
+        std::fs::create_dir_all(root_b.join("a/b")).unwrap();
+        std::fs::write(
+            root_b.join("package.toml"),
+            r#"
+schema = 2
+name = "acme/rev-col-b"
+version = "0.1.0"
+prelude = "none"
+modules = [
+  { path = "entry.cinch" },
+  { path = "a.cinch" },
+  { path = "a/b/c.cinch" },
+]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root_b.join("a.cinch"),
+            crate::cinch_corpus::source("src_driver", "m1_2a_reverse_sibling_collision_catches_nested_child_and_multi_segment_ancestors_4"),
+        )
+        .unwrap();
+        std::fs::write(root_b.join("a/b/c.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_reverse_sibling_collision_catches_nested_child_and_multi_segment_ancestors_5")).unwrap();
+        std::fs::write(root_b.join("entry.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_reverse_sibling_collision_catches_nested_child_and_multi_segment_ancestors_6")).unwrap();
+        let err_b = match load_project_for(
+            &root_b.join("entry.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        ) {
+            Ok(_) => panic!("multi-segment ancestor collision must fail"),
+            Err(e) => e,
+        };
+        assert!(err_b.to_string().contains("defined both as a nested module"), "{err_b}");
+    }
+
+    #[test]
+    fn m1_2a_package_parse_rejects_empty_allow_and_topo_rejects_cross_file_cycles_only() {
+        let err = Package::parse(
+            r#"
+schema = 2
+name = "acme/meta-empty"
+version = "0.1.0"
+modules = [{ path = "main.cinch" }]
+meta_plugins = [{ module = "meta/plugin", allow = [] }]
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must not be empty"), "{err}");
+
+        // Intra-package cycle (same package owner) succeeds as a 2-module SCC.
+        let dir_scc = tempfile::tempdir().unwrap();
+        let root_scc = dir_scc.path();
+        std::fs::write(root_scc.join("a.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_package_parse_rejects_empty_allow_and_topo_rejects_cross_file_cycles_only")).unwrap();
+        std::fs::write(root_scc.join("b.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_package_parse_rejects_empty_allow_and_topo_rejects_cross_file_cycles_only_2")).unwrap();
+        let scc_proj = load_project_for(
+            &root_scc.join("a.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        )
+        .expect("intra-package a<->b cycle must condense into an SCC");
+        assert!(
+            scc_proj.sccs.iter().any(|scc| scc.len() == 2 && scc.contains(&"a".to_string()) && scc.contains(&"b".to_string())),
+            "expected [a, b] SCC, got {:?}",
+            scc_proj.sccs
+        );
+
+        // Cross-package cycle (root package `a` <-> vendored `pkg-b` `b`) must still be rejected.
+        let dir_cyc = tempfile::tempdir().unwrap();
+        let root_cyc = dir_cyc.path();
+        std::fs::create_dir_all(root_cyc.join("vendor/pkg-b")).unwrap();
+        std::fs::write(
+            root_cyc.join("package.toml"),
+            "schema = 2\nname = \"acme/root-pkg\"\nversion = \"0.1.0\"\nmodules = [{ path = \"a.cinch\", name = \"a\" }]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root_cyc.join("vendor/pkg-b/package.toml"),
+            "schema = 2\nname = \"acme/pkg-b\"\nversion = \"0.1.0\"\nmodules = [{ path = \"b.cinch\", name = \"b\" }]\n",
+        )
+        .unwrap();
+        std::fs::write(root_cyc.join("a.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_package_parse_rejects_empty_allow_and_topo_rejects_cross_file_cycles_only_3")).unwrap();
+        std::fs::write(root_cyc.join("vendor/pkg-b/b.cinch"), crate::cinch_corpus::source("src_driver", "m1_2a_package_parse_rejects_empty_allow_and_topo_rejects_cross_file_cycles_only_4")).unwrap();
+        let cyc_err = match load_project_for(
+            &root_cyc.join("a.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        ) {
+            Ok(_) => panic!("cross-package cycle must be rejected"),
+            Err(e) => e,
+        };
+        assert!(cyc_err.to_string().contains("cycle"), "{cyc_err}");
+
+        // Distinct top-level multi-wrapper modules in one file (same owner) condense into an SCC.
+        let dir_wrap = tempfile::tempdir().unwrap();
+        let root_wrap = dir_wrap.path();
+        std::fs::write(
+            root_wrap.join("entry.cinch"),
+            crate::cinch_corpus::source("src_driver", "m1_2a_package_parse_rejects_empty_allow_and_topo_rejects_cross_file_cycles_only_5"),
+        )
+        .unwrap();
+        let wrap_proj = load_project_for(
+            &root_wrap.join("entry.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        )
+        .expect("intra-package sibling multi-wrapper cycle condenses into an SCC");
+        assert!(
+            wrap_proj.sccs.iter().any(|scc| scc.len() == 2 && scc.contains(&"m1".to_string()) && scc.contains(&"m2".to_string())),
+            "expected [m1, m2] SCC, got {:?}",
+            wrap_proj.sccs
+        );
+
+        // Intra-family mutual parent<->child import in one file succeeds.
+        let dir_ok = tempfile::tempdir().unwrap();
+        let root_ok = dir_ok.path();
+        std::fs::write(
+            root_ok.join("parent.cinch"),
+            crate::cinch_corpus::source("src_driver", "m1_2a_package_parse_rejects_empty_allow_and_topo_rejects_cross_file_cycles_only_6"),
+        )
+        .unwrap();
+        let ok = load_project_for(
+            &root_ok.join("parent.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(ok.order.contains(&"parent".to_string()));
+        assert!(ok.order.contains(&"parent/word".to_string()));
+    }
+
+    #[test]
+    fn packages_toml_workspace_discovery_and_dependencies_shorthand() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("packages/lib")).unwrap();
+        std::fs::create_dir_all(root.join("packages/app")).unwrap();
+        std::fs::create_dir_all(root.join("packages/ignored")).unwrap();
+        std::fs::write(
+            root.join("packages.toml"),
+            r#"
+[workspace]
+members = ["packages/*"]
+exclude = ["packages/ignored"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/lib/package.toml"),
+            r#"
+schema = 2
+name = "acme/lib"
+version = "0.1.0"
+prelude = "none"
+
+[[modules]]
+path = "util.cinch"
+exposed = true
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/lib/util.cinch"),
+            crate::cinch_corpus::source("src_driver", "packages_toml_workspace_discovery_and_dependencies_shorthand"),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/package.toml"),
+            r#"
+schema = 2
+name = "acme/app"
+version = "0.1.0"
+prelude = "none"
+
+[[modules]]
+path = "main.cinch"
+
+[dependencies]
+"acme/lib" = { path = "../lib" }
+"reg/extra" = "^1.0"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/app/main.cinch"),
+            crate::cinch_corpus::source("src_driver", "packages_toml_workspace_discovery_and_dependencies_shorthand_2"),
+        )
+        .unwrap();
+        // Excluded member with colliding module name must not be loaded.
+        std::fs::write(
+            root.join("packages/ignored/package.toml"),
+            "schema = 2\nname = \"acme/ignored\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"util.cinch\" }]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("packages/ignored/util.cinch"),
+            crate::cinch_corpus::source("src_driver", "packages_toml_workspace_discovery_and_dependencies_shorthand_3"),
+        )
+        .unwrap();
+
+        let loaded = load_project_for(
+            &root.join("packages/app/main.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(loaded.order.contains(&"util".to_string()));
+        assert!(loaded.order.contains(&"main".to_string()));
+        assert_eq!(loaded.packages.len(), 2);
+
+        // `[dependencies]` shorthand also parses cleanly through `Package::parse`.
+        let pkg = Package::parse(
+            r#"
+schema = 2
+name = "acme/shorthand"
+version = "0.1.0"
+modules = [{ path = "main.cinch" }]
+
+[dependencies]
+"ns/one" = "^1.0"
+"ns/two" = { version = "^2.0" }
+"ns/local" = { path = "../local" }
+"ns/git" = { git = "https://example.com/repo.git", rev = "deadbeef" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(pkg.name, "acme/shorthand");
+        assert_eq!(
+            pkg.path_dependencies,
+            vec![("ns/local".to_string(), PathBuf::from("../local"))],
+            "only the path entry is a directory to follow, with the name it declares"
+        );
+    }
+
+    /// A package declares its dependency by path: the loader follows it from
+    /// that manifest, so the dependency's modules are in the project without
+    /// being vendored under it (`design/package-management.md`, "Sources").
+    #[test]
+    fn path_dependencies_are_followed_from_the_declaring_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::create_dir_all(root.join("libs/util")).unwrap();
+        std::fs::write(
+            root.join("libs/util/package.toml"),
+            "schema = 2\nname = \"acme/util\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"util.cinch\", exposed = true }]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("libs/util/util.cinch"), crate::cinch_corpus::source("src_driver", "path_dependencies_are_followed_from_the_declaring_manifest")).unwrap();
+        std::fs::write(
+            root.join("app/package.toml"),
+            "schema = 2\nname = \"acme/app\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"main.cinch\" }]\n\n[dependencies]\n\"acme/util\" = { path = \"../libs/util\" }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("app/main.cinch"), crate::cinch_corpus::source("src_driver", "path_dependencies_are_followed_from_the_declaring_manifest_2")).unwrap();
+        let loaded = load_project_for(
+            &root.join("app/main.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(loaded.order.contains(&"util".to_string()), "the dependency's module is in the project: {:?}", loaded.order);
+        assert!(loaded.order.contains(&"main".to_string()));
+        assert_eq!(loaded.packages.len(), 2, "the project and its dependency");
+        // The dependency is a dependency, not a project package: a
+        // diagnostic names it `<package>/<path>`.
+        assert_eq!(loaded.display.get("util").map(String::as_str), Some("acme/util/util.cinch"));
+
+        // A path that names no package is refused, not silently skipped.
+        std::fs::write(
+            root.join("app/package.toml"),
+            "schema = 2\nname = \"acme/app\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"main.cinch\" }]\n\n[dependencies]\n\"acme/util\" = { path = \"../libs/absent\" }\n",
+        )
+        .unwrap();
+        let err = match load_project_for(
+            &root.join("app/main.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        ) {
+            Ok(_) => panic!("a path dependency without a manifest must be refused"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("libs/absent"), "{err}");
+    }
+
+    /// `cinch pkg install` materialises a path dependency under `vendor/`,
+    /// and the project manifest keeps the `path` entry that names it. The
+    /// installed copy is the package the project has; following the origin
+    /// path would load a second copy of the same name and collide on its
+    /// modules. The name decides before the path is touched, so a project
+    /// installed from a path that is gone still builds.
+    #[test]
+    fn an_installed_vendor_copy_supersedes_the_path_dependency_that_named_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(
+            root.join("app/package.toml"),
+            "schema = 2\nname = \"acme/app\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"main.cinch\" }]\n\n[dependencies]\n\"acme/util\" = { path = \"../libs/util\" }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("app/main.cinch"), crate::cinch_corpus::source("src_driver", "an_installed_vendor_copy_supersedes_the_path_dependency_that_named_it")).unwrap();
+        // What the installer wrote, at the path the project declares (which
+        // does not exist here: the origin was removed after installing).
+        std::fs::create_dir_all(root.join("app/vendor/acme/util/0.1.0")).unwrap();
+        std::fs::write(
+            root.join("app/vendor/acme/util/0.1.0/package.toml"),
+            "schema = 2\nname = \"acme/util\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"util.cinch\", exposed = true }]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("app/vendor/acme/util/0.1.0/util.cinch"), crate::cinch_corpus::source("src_driver", "an_installed_vendor_copy_supersedes_the_path_dependency_that_named_it_2")).unwrap();
+        let loaded = load_project_for(
+            &root.join("app/main.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(loaded.order.contains(&"util".to_string()));
+        assert_eq!(loaded.packages.len(), 2, "the project and one copy of its dependency");
+        assert!(
+            loaded.packages.iter().any(|(dir, _, _)| dir.ends_with("vendor/acme/util/0.1.0")),
+            "the installed copy is the one loaded: {:?}",
+            loaded.packages.iter().map(|(dir, _, _)| dir.display().to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    /// The package at a declared path must be the one the entry names: the
+    /// source resolver refuses a mismatch, and so does the loader rather
+    /// than admitting whatever package sits there.
+    #[test]
+    fn a_path_dependency_whose_manifest_declares_another_name_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::create_dir_all(root.join("libs/util")).unwrap();
+        std::fs::write(
+            root.join("libs/util/package.toml"),
+            "schema = 2\nname = \"acme/other\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"util.cinch\", exposed = true }]\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("libs/util/util.cinch"), crate::cinch_corpus::source("src_driver", "a_path_dependency_whose_manifest_declares_another_name_is_refused")).unwrap();
+        std::fs::write(
+            root.join("app/package.toml"),
+            "schema = 2\nname = \"acme/app\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"main.cinch\" }]\n\n[dependencies]\n\"acme/util\" = { path = \"../libs/util\" }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("app/main.cinch"), crate::cinch_corpus::source("src_driver", "a_path_dependency_whose_manifest_declares_another_name_is_refused_2")).unwrap();
+        let err = match load_project_for(
+            &root.join("app/main.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        ) {
+            Ok(_) => panic!("a dependency that declares another name must be refused"),
+            Err(e) => e,
+        };
+        let text = err.to_string();
+        assert!(text.contains("acme/util") && text.contains("acme/other"), "{text}");
+    }
+
+    /// One version per package name: two traversed paths that name the same
+    /// package but resolve to different directories are refused, as
+    /// `pkg::LocalPlanner` refuses two contents for one name, instead of
+    /// whichever the traversal reached first winning.
+    #[test]
+    fn two_paths_naming_one_package_in_different_directories_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        std::fs::write(
+            root.join("app/package.toml"),
+            "schema = 2\nname = \"acme/app\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"main.cinch\" }]\n\n[dependencies]\n\"acme/a\" = { path = \"../libs/a\" }\n\"acme/b\" = { path = \"../libs/b\" }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("app/main.cinch"), crate::cinch_corpus::source("src_driver", "two_paths_naming_one_package_in_different_directories_are_refused")).unwrap();
+        // `a` and `b` both depend on `acme/util`, at two different packages.
+        for (name, other) in [("a", "util-one"), ("b", "util-two")] {
+            std::fs::create_dir_all(root.join(format!("libs/{name}"))).unwrap();
+            std::fs::write(
+                root.join(format!("libs/{name}/package.toml")),
+                format!("schema = 2\nname = \"acme/{name}\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{{ path = \"{name}.cinch\", exposed = true }}]\n\n[dependencies]\n\"acme/util\" = {{ path = \"../{other}\" }}\n"),
+            )
+            .unwrap();
+            std::fs::write(root.join(format!("libs/{name}/{name}.cinch")), crate::cinch_corpus::fill(&crate::cinch_corpus::source("src_driver", "two_paths_naming_one_package_in_different_directories_are_refused_2"), &[])).unwrap();
+        }
+        for other in ["util-one", "util-two"] {
+            std::fs::create_dir_all(root.join(format!("libs/{other}"))).unwrap();
+            std::fs::write(
+                root.join(format!("libs/{other}/package.toml")),
+                "schema = 2\nname = \"acme/util\"\nversion = \"0.1.0\"\nprelude = \"none\"\nmodules = [{ path = \"util.cinch\", exposed = true }]\n",
+            )
+            .unwrap();
+            std::fs::write(root.join(format!("libs/{other}/util.cinch")), crate::cinch_corpus::source("src_driver", "two_paths_naming_one_package_in_different_directories_are_refused_3")).unwrap();
+        }
+        let err = match load_project_for(
+            &root.join("app/main.cinch"),
+            &crate::core::BuildProfiles::native(),
+            None,
+            None,
+            true,
+        ) {
+            Ok(_) => panic!("two directories for one package name must be refused"),
+            Err(e) => e,
+        };
+        let text = err.to_string();
+        assert!(text.contains("one version per package name") && text.contains("acme/util"), "{text}");
+        assert!(text.contains("util-one") && text.contains("util-two"), "both directories are named: {text}");
+    }
+}
+
+#[cfg(test)]
+mod draft_03_m1_2c_exec_tests {
+    use super::*;
+
+    fn compile_and_run_d03_with_ir(
+        src: &str,
+        c_src: Option<&str>,
+        threads_list: &[&str],
+    ) -> String {
+        let tmp = scratch_dir("d03-m12c-exec").unwrap();
+        let profile = crate::core::TargetProfile::native();
+        let core_src = crate::cinch_corpus::source("src_driver", "compile_and_run_d03_with_ir");
+        let prelude_src = crate::cinch_corpus::source("src_driver", "compile_and_run_d03_with_ir_2");
+        let common_c = r#"
+#include <stdint.h>
+int64_t cinch_test_add(int64_t a, int64_t b) { return a + b; }
+int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
+"#;
+        let base_fix = crate::parser::FixityTable::new();
+        let core_toks = crate::layout::layout(crate::lexer::lex(core_src).unwrap()).unwrap();
+        let core_parsed = crate::parser::parse_modules_with_root(
+            &core_toks,
+            "data/core",
+            &base_fix,
+            &HashMap::new(),
+        )
+        .expect("parse core");
+        let prelude_toks = crate::layout::layout(crate::lexer::lex(prelude_src).unwrap()).unwrap();
+        let prelude_parsed = crate::parser::parse_modules_with_root(
+            &prelude_toks,
+            "prelude",
+            &base_fix,
+            &HashMap::new(),
+        )
+        .expect("parse prelude");
+        let main_toks = crate::layout::layout(crate::lexer::lex(src).unwrap()).unwrap();
+        let main_parsed = crate::parser::parse_modules_with_root(
+            &main_toks,
+            "Main",
+            &base_fix,
+            &prelude_parsed.exported_fixities,
+        )
+        .expect("parse main");
+
+        let mut prelude_mods = core_parsed.modules;
+        prelude_mods.extend(prelude_parsed.modules);
+        let mut scx = StagingCx::default();
+        scx.entry_modules = vec!["Main".to_string()];
+        let hashes = HashMap::new();
+        let (program, _ifaces, _report, _) = crate::check::check_program_multi_full(
+            &prelude_mods,
+            &main_parsed.modules,
+            &hashes,
+            &scx,
+            &[],
+            &profile,
+        )
+        .expect("typecheck Draft 0.3 exec test");
+
+        let (mut program, _opt) = crate::specialize::optimize(&program, &profile)
+            .expect("specialize");
+        crate::ad::lower_program(&mut program).expect("ad lower");
+        let pre_rc_dump = program
+            .fns
+            .iter()
+            .filter(|f| f.id.as_str().contains("optic") || f.id.as_str().starts_with("Main."))
+            .map(|f| format!("fn {} ({:?}) = {:?}", f.id.symbol(), f.params, f.body))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let program = crate::rc::insert_closed(program, &profile)
+            .unwrap_or_else(|e| panic!("rc insert: {e:?}\n--- PRE-RC DUMP ---\n{pre_rc_dump}"));
+        let program = stack_alloc(program, &profile, &DriverOptions::default());
+        let ir = crate::codegen::emit_for(&profile, &program).expect("codegen");
+
+        let ir_path = tmp.join("program.ll");
+        let exe_path = tmp.join("program");
+        std::fs::write(&ir_path, &ir).unwrap();
+
+        let mut obj_paths: Vec<String> = Vec::new();
+        if let Some(extra) = c_src {
+            let full_c = format!("{common_c}\n{extra}");
+            let c_path = tmp.join("fixture.c");
+            let o_path = tmp.join("fixture.o");
+            std::fs::write(&c_path, full_c).unwrap();
+            let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+            let status = std::process::Command::new(cc)
+                .args(["-O2", "-c", "-pthread"])
+                .arg(&c_path)
+                .arg("-o")
+                .arg(&o_path)
+                .status()
+                .expect("invoke C compiler for fixture");
+            assert!(status.success(), "fixture C compilation failed");
+            obj_paths.push(o_path.to_string_lossy().into_owned());
+        }
+        let obj_refs: Vec<&str> = obj_paths.iter().map(String::as_str).collect();
+        link_with(&ir_path, &exe_path, &obj_refs, &LinkPlan::default())
+            .expect("link compiled binary");
+
+        for &threads in threads_list {
+            let out = std::process::Command::new(&exe_path)
+                .env("CINCH_LEAK_CHECK", "1")
+                .env("CINCH_RC_DEBUG", "1")
+                .env("CINCH_THREADS", threads)
+                .output()
+                .expect("run compiled binary");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.code() == Some(42),
+                "threads={threads} failed: status={:?}, stdout={}, stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+                stderr
+            );
+            assert!(
+                stderr.contains("cinch-leak:") && stderr.contains("leaked=0") && !stderr.contains("LEAK"),
+                "threads={threads} leaked under CINCH_LEAK_CHECK=1: {stderr}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+        ir
+    }
+
+    fn compile_and_run_d03(
+        src: &str,
+        c_src: Option<&str>,
+        threads_list: &[&str],
+    ) {
+        let _ = compile_and_run_d03_with_ir(src, c_src, threads_list);
+    }
+
+    #[test]
+    fn m1_2c_exec_timeout_race_and_app_auto_thunk() {
+        let src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_timeout_race_and_app_auto_thunk");
+        compile_and_run_d03(src, None, &["1", "4"]);
+    }
+
+    #[test]
+    fn m1_2c_exec_with_background_cancels_loop() {
+        let src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_with_background_cancels_loop");
+        compile_and_run_d03(src, None, &["1", "4"]);
+    }
+
+    #[test]
+    fn m1_2c_exec_recv_or_cancel_ready_and_cancelled() {
+        let src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_recv_or_cancel_ready_and_cancelled");
+        compile_and_run_d03(src, None, &["1", "4"]);
+    }
+
+    #[test]
+    fn m1_2c_exec_run_blocking_with_cancel_and_fast_drop() {
+        let c_src = r#"
+#include <pthread.h>
+#include <stdint.h>
+
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
+static int g_cancelled = 0;
+static int64_t g_hook_calls = 0;
+
+void test_reset_cancel(void) {
+    pthread_mutex_lock(&g_mu);
+    g_cancelled = 0;
+    g_hook_calls = 0;
+    pthread_mutex_unlock(&g_mu);
+}
+
+void test_trigger_cancel(void) {
+    pthread_mutex_lock(&g_mu);
+    g_cancelled = 1;
+    g_hook_calls += 1;
+    pthread_cond_broadcast(&g_cv);
+    pthread_mutex_unlock(&g_mu);
+}
+
+int64_t test_wait_until_cancelled(void) {
+    pthread_mutex_lock(&g_mu);
+    while (!g_cancelled) {
+        pthread_cond_wait(&g_cv, &g_mu);
+    }
+    pthread_mutex_unlock(&g_mu);
+    return 99;
+}
+
+int64_t test_fast_ok(int64_t v) {
+    return v;
+}
+
+int64_t test_hook_calls(void) {
+    pthread_mutex_lock(&g_mu);
+    int64_t c = g_hook_calls;
+    pthread_mutex_unlock(&g_mu);
+    return c;
+}
+"#;
+        let src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_run_blocking_with_cancel_and_fast_drop");
+        compile_and_run_d03(src, Some(c_src), &["1", "4"]);
+    }
+
+    #[test]
+    fn m1_2c_exec_run_blocking_without_foreign_and_abandon() {
+        // 1. Standalone `run-blocking-with-cancel` + `run-blocking-or-abandon` with NO `foreign` imports in Main.
+        let no_foreign_src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_run_blocking_without_foreign_and_abandon");
+        compile_and_run_d03(no_foreign_src, None, &["1", "4"]);
+
+        // 2. Real timed-out `run-blocking-or-abandon` abandons slow blocking call immediately without leak.
+        let c_src = r#"
+#include <stdint.h>
+#include <unistd.h>
+
+int64_t test_slow_block(int64_t ms) {
+    usleep((useconds_t)(ms * 1000));
+    return 77;
+}
+
+int64_t test_fast_block(int64_t v) {
+    return v;
+}
+"#;
+        let abandon_src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_run_blocking_without_foreign_and_abandon_2");
+        compile_and_run_d03(abandon_src, Some(c_src), &["1", "4"]);
+    }
+
+    #[test]
+    fn m1_2c_exec_auto_thunk_no_double_thunk_ir_and_run() {
+        let var_src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_auto_thunk_no_double_thunk_ir_and_run");
+        let ir1 = compile_and_run_d03_with_ir(var_src, None, &["1", "4"]);
+        let delay_calls1 = ir1.matches("call i64 @\"cinch.prim.delay\"(").count();
+        assert_eq!(
+            delay_calls1, 1,
+            "expected only 1 cinch.prim.delay call in IR for `(42: [] Int)`, got {delay_calls1}"
+        );
+
+        let app_src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_auto_thunk_no_double_thunk_ir_and_run_2");
+        let ir2 = compile_and_run_d03_with_ir(app_src, None, &["1", "4"]);
+        let delay_calls2 = ir2.matches("call i64 @\"cinch.prim.delay\"(").count();
+        assert_eq!(
+            delay_calls2, 1,
+            "expected only 1 cinch.prim.delay call in IR for `wrap-thunk 42`, got {delay_calls2}"
+        );
+    }
+
+    #[test]
+    fn m1_2c_exec_race_alloc_spin_vs_sleep_single_thread() {
+        let src = crate::cinch_corpus::source("src_driver", "m1_2c_exec_race_alloc_spin_vs_sleep_single_thread");
+        compile_and_run_d03(src, None, &["1", "4"]);
+    }
+}
+
+#[cfg(test)]
+mod draft_03_m1_2d_exec_tests {
+    use super::*;
+
+    fn compile_and_run_d03_m12d(src: &str) -> (String, String) {
+        let tmp = scratch_dir("d03-m12d-exec").unwrap();
+        let profile = crate::core::TargetProfile::native();
+        let core_src = crate::cinch_corpus::source("src_driver", "compile_and_run_d03_m12d");
+        let prelude_src = crate::cinch_corpus::source("src_driver", "compile_and_run_d03_m12d_2");
+        let common_c = r#"
+#include <stdint.h>
+int64_t cinch_test_eq(int64_t a, int64_t b) { return a == b ? 1 : 0; }
+"#;
+        let base_fix = crate::parser::FixityTable::new();
+        let core_toks = crate::layout::layout(crate::lexer::lex(core_src).unwrap()).unwrap();
+        let core_parsed = crate::parser::parse_modules_with_root(
+            &core_toks,
+            "data/core",
+            &base_fix,
+            &HashMap::new(),
+        )
+        .expect("parse core");
+        let prelude_toks = crate::layout::layout(crate::lexer::lex(prelude_src).unwrap()).unwrap();
+        let prelude_parsed = crate::parser::parse_modules_with_root(
+            &prelude_toks,
+            "prelude",
+            &base_fix,
+            &HashMap::new(),
+        )
+        .expect("parse prelude");
+        let main_toks = crate::layout::layout(crate::lexer::lex(src).unwrap()).unwrap();
+        let main_parsed = crate::parser::parse_modules_with_root(
+            &main_toks,
+            "Main",
+            &base_fix,
+            &prelude_parsed.exported_fixities,
+        )
+        .expect("parse main");
+
+        let mut prelude_mods = core_parsed.modules;
+        prelude_mods.extend(prelude_parsed.modules);
+        let mut scx = StagingCx::default();
+        scx.entry_modules = vec!["Main".to_string()];
+        let hashes = HashMap::new();
+        let (program, _ifaces, _report, _) = crate::check::check_program_multi_full(
+            &prelude_mods,
+            &main_parsed.modules,
+            &hashes,
+            &scx,
+            &[],
+            &profile,
+        )
+        .expect("typecheck Draft 0.3 m12d exec test");
+
+        let (mut program, _opt) = crate::specialize::optimize(&program, &profile)
+            .expect("specialize");
+        crate::ad::lower_program(&mut program).expect("ad lower");
+        let pre_rc_dump = program
+            .fns
+            .iter()
+            .filter(|f| f.id.as_str().contains("optic") || f.id.as_str().starts_with("Main."))
+            .map(|f| format!("fn {} ({:?}) = {:?}", f.id.symbol(), f.params, f.body))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let program = crate::rc::insert_closed(program, &profile)
+            .unwrap_or_else(|e| panic!("rc insert: {e:?}\n--- PRE-RC DUMP ---\n{pre_rc_dump}"));
+        let core_dump = program
+            .fns
+            .iter()
+            .filter(|f| f.id.as_str().starts_with("Main."))
+            .map(|f| format!("fn {} = {:?}", f.id.symbol(), f.body))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let program = stack_alloc(program, &profile, &DriverOptions::default());
+        let ir = crate::codegen::emit_for(&profile, &program).expect("codegen");
+
+        let ir_path = tmp.join("program.ll");
+        let exe_path = tmp.join("program");
+        std::fs::write(&ir_path, &ir).unwrap();
+
+        let c_path = tmp.join("fixture.c");
+        let o_path = tmp.join("fixture.o");
+        std::fs::write(&c_path, common_c).unwrap();
+        let cc = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
+        let status = std::process::Command::new(cc)
+            .args(["-O2", "-c", "-pthread"])
+            .arg(&c_path)
+            .arg("-o")
+            .arg(&o_path)
+            .status()
+            .expect("invoke C compiler");
+        assert!(status.success(), "C compilation failed");
+        let o_str = o_path.to_string_lossy().into_owned();
+        link_with(&ir_path, &exe_path, &[o_str.as_str()], &LinkPlan::default())
+            .expect("link compiled binary");
+
+        let out = std::process::Command::new(&exe_path)
+            .env("CINCH_LEAK_CHECK", "1")
+            .env("CINCH_RC_DEBUG", "1")
+            .output()
+            .expect("run compiled binary");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.code() == Some(42),
+            "failed: status={:?}, stdout={}, stderr={}\n--- RC CORE ---\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            stderr,
+            core_dump
+        );
+        assert!(
+            stderr.contains("cinch-leak:") && stderr.contains("leaked=0") && !stderr.contains("LEAK"),
+            "leaked under CINCH_LEAK_CHECK=1: {stderr}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+        (core_dump, ir)
+    }
+
+    #[test]
+    fn m1_2d_exec_flat_try_plain_do_local_do_and_handle() {
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_flat_try_plain_do_local_do_and_handle");
+        // a = 10 + 2 + 1 = 13
+        // b = 4 + 2 + 3 = 9
+        // c = 5
+        // d = (3 + 1) * 2 = 8
+        // e = 1 + 1 + 1 = 3
+        // f = 2 + 1 = 3
+        // wait: 13 + 9 + 5 + 8 + 3 + 3 = 41 -> adjust one +1 so sum == 42!
+        let src_42 = src.replace("let a = handle (step-ask 2)", "let a = handle (step-ask 3)");
+        let (_core, _ir) = compile_and_run_d03_m12d(&src_42);
+    }
+
+    #[test]
+    fn m1_2d_exec_records_punning_deep_update_and_perceus_reuse() {
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_records_punning_deep_update_and_perceus_reuse");
+        // city=12 + zip=5 + bv=10 + ms=(1+1=2) + extra=11 = 40; let zip = 7 -> 42!
+        let src_42 = src.replace("user.addr.zip = 5", "user.addr.zip = 7");
+        let (core_dump, _ir) = compile_and_run_d03_m12d(&src_42);
+        assert!(
+            core_dump.contains("Reuse"),
+            "expected Perceus in-place `Reuse` in Main.bump-box / deep update Core IR, got:\n{core_dump}"
+        );
+    }
+
+    #[test]
+    fn m1_2d_exec_optic_lattice_runtime_and_first_class() {
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_optic_lattice_runtime_and_first_class");
+        // a=10, b=4, c=5, d=3, e=2+4=6, f=20 -> too big! Adjust:
+        // Wait: 10+4+5+3+6+20 = 48. Let's replace city=20 with city=5 -> 10+4+5+3+6+5 + g(1) + h((0+2)+(1+3)=6) + k((0+1)+(1+0)=2) + m(1) = 43.
+        // Replace d: `if ok then 2 else 0` -> 42!
+        let src_42 = src
+            .replace("city = 20", "city = 5")
+            .replace("if ok then 3 else 0", "if ok then 2 else 0");
+        let (_core, _ir) = compile_and_run_d03_m12d(&src_42);
+    }
+
+    #[test]
+    fn m1_2d_exec_type_aliases_hkt_and_codata_getter() {
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_type_aliases_hkt_and_codata_getter");
+        // v = 22, o = 20 -> 42!
+        let (_core, _ir) = compile_and_run_d03_m12d(src);
+    }
+
+    #[test]
+    fn m1_2d_exec_r2_optics_deep_ix_aliases_reindexed_and_nullary_ctors() {
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r2_optics_deep_ix_aliases_reindexed_and_nullary_ctors");
+        // a = 5 + 2 = 7
+        // b = 3 + 4 = 7
+        // c = 3
+        // d = 3 + 4 = 7
+        // e = 4 + 5 = 9
+        // f = 1
+        // g = (0 + 1) + (1 + 2) = 4
+        // h = 22 -> replace with `2` so h = 4 => 7+7+3+7+9+1+4+4 = 42!
+        let src_42 = src.replace("pure (\\z -> z + y) 20", "pure (\\z -> z + y) 2");
+        let (_core, _ir) = compile_and_run_d03_m12d(&src_42);
+    }
+
+    #[test]
+    fn m1_2d_exec_r2_resume_underscore_and_emit_k_across_abort() {
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r2_resume_underscore_and_emit_k_across_abort");
+        // Wait: h-ind had `if x == 0 then throw 5 else Ok 0` -> branch types mismatch (`throw 5` vs `Ok 0` in `return v -> Ok v`!). Fix `else 0`.
+        // Sum: r1=5 + r2=6 + r3=15 + r4=16 = 42!
+        let src_42 = src.replace("else Ok 0", "else 0");
+        let (_core, _ir) = compile_and_run_d03_m12d(&src_42);
+    }
+
+    #[test]
+    fn m1_2d_exec_r3_compose_effects_and_meta_target_chains() {
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r3_compose_effects_and_meta_target_chains");
+        // r1 = 1 + 3 + 1 = 5
+        // r2 = 1 + 4 + 1 = 6
+        // r3 = 1 + 2 = 3
+        // r4 = 0 + 4 + 2 = 6
+        // r5 = 7
+        // r6 = 5
+        // r7 = 6
+        // r8 = 4
+        // r9 = 2
+        // Sum: 5 + 6 + 3 + 6 + 7 + 5 + 6 + 4 + 2 = 44 -> replace `score = 4` with `score = 2` so r4 = 4 => total 42!
+        let src_42 = src.replace("Member { score = 4 }", "Member { score = 2 }");
+        let (_core, _ir) = compile_and_run_d03_m12d(&src_42);
+    }
+
+    #[test]
+    fn m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build() {
+        // 1. Combined native execution via `compile_and_run_d03_m12d` covering all 5 previously
+        //    hanging `PendingOptic` `.[k]` forms + `p13_meta_dyn_ix` + `p14_tail_args` +
+        //    `comp user-name` + `to-list (.members.[] >>> .addr.city >>> fn)`.
+        let src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build");
+        // r1 = 1 + 2 = 3
+        // r2 = 1 + 2 = 3
+        // r3 = 5
+        // r4 = 0 + 2 + 2 = 4
+        // r5 = 6
+        // r6 = 7
+        // r7 = 8
+        // r8 = 5 + 1 = 6
+        // Sum: 3 + 3 + 5 + 4 + 6 + 7 + 8 + 6 = 42
+        let (_core, _ir) = compile_and_run_d03_m12d(src);
+
+        // 2. Individual standalone builds + native executions (plus `count_program` / `rc::insert`
+        //    audit) for each previously hanging `PendingOptic` `.[k]` / `Ty::Meta` / trailing-arg case.
+        let preamble = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_2");
+        let standalone_cases = [
+            (
+                "first_class_ix_set",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_3"),
+            ),
+            (
+                "p3_reindexed_iover",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_4"),
+            ),
+            (
+                "meta_ix_preview_after_mapped",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_5"),
+            ),
+            (
+                "meta_ix_nested_set_after_noix",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_6"),
+            ),
+            (
+                "meta_nonvar_ix_expr",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_7"),
+            ),
+            (
+                "p13_meta_dyn_ix",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_8"),
+            ),
+            (
+                "p14_tail_args",
+                crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_9"),
+            ),
+        ];
+        for (label, body) in standalone_cases {
+            let full_src = format!("{preamble}\n{body}");
+            let t0 = std::time::Instant::now();
+            let (_c, _i) = compile_and_run_d03_m12d(&full_src);
+            assert!(
+                t0.elapsed() < std::time::Duration::from_secs(15),
+                "standalone case `{label}` took too long ({:?})",
+                t0.elapsed()
+            );
+        }
+        // Also exercise `count_program` (`rc::insert`) directly on `p3_reindexed_iover`
+        // + `let l = .members.[0].score in set l 42 g` (mirroring `Mode::Build` / `--dump-core owned`).
+        let core_src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_10");
+        let prelude_src = crate::cinch_corpus::source("src_driver", "m1_2d_exec_r4_pending_ix_meta_chains_trailing_args_and_mode_build_11");
+        let main_src = format!("{preamble}\n{}", standalone_cases[1].1);
+        let base_fix = crate::parser::FixityTable::new();
+        let core_parsed = crate::parser::parse_modules_with_root(
+            &crate::layout::layout(crate::lexer::lex(core_src).unwrap()).unwrap(),
+            "data/core",
+            &base_fix,
+            &HashMap::new(),
+        )
+        .unwrap();
+        let prelude_parsed = crate::parser::parse_modules_with_root(
+            &crate::layout::layout(crate::lexer::lex(prelude_src).unwrap()).unwrap(),
+            "prelude",
+            &base_fix,
+            &HashMap::new(),
+        )
+        .unwrap();
+        let main_parsed = crate::parser::parse_modules_with_root(
+            &crate::layout::layout(crate::lexer::lex(&main_src).unwrap()).unwrap(),
+            "Main",
+            &base_fix,
+            &prelude_parsed.exported_fixities,
+        )
+        .unwrap();
+        let mut prelude_mods = core_parsed.modules;
+        prelude_mods.extend(prelude_parsed.modules);
+        let mut scx = StagingCx::default();
+        scx.entry_modules = vec!["Main".to_string()];
+        let profile = crate::core::TargetProfile::native();
+        let (program, _, _, _) = crate::check::check_program_multi_full(
+            &prelude_mods,
+            &main_parsed.modules,
+            &HashMap::new(),
+            &scx,
+            &[],
+            &profile,
+        )
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        let _counted = count_program(program, &profile, &DriverOptions::default(), Mode::Build, &[])
+            .expect("count_program must complete cleanly");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(5),
+            "count_program took too long ({:?})",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn r5_exec_pure_builtin_methods_compose_and_ix_preview() {
+        let cases = [
+            (
+                "direct_pure_fn_compose",
+                crate::cinch_corpus::source("src_driver", "r5_exec_pure_builtin_methods_compose_and_ix_preview"),
+            ),
+            (
+                "let_bound_compose_pure",
+                crate::cinch_corpus::source("src_driver", "r5_exec_pure_builtin_methods_compose_and_ix_preview_2"),
+            ),
+            (
+                "pure_ix_preview",
+                crate::cinch_corpus::source("src_driver", "r5_exec_pure_builtin_methods_compose_and_ix_preview_3"),
+            ),
+        ];
+        for (_label, src) in cases {
+            let (_core, _ir) = crate::check::with_compact_native_tables(|| compile_and_run_d03_m12d(src));
+        }
+    }
+
+    #[test]
+    fn m1_3a_scan_file_detects_use_meta_imports() {
+        let src = crate::cinch_corpus::source("src_driver", "m1_3a_scan_file_detects_use_meta_imports");
+        let scanned = scan_file(src, "app.cinch").expect("scan_file should succeed");
+        assert_eq!(scanned.modules.len(), 1);
+        let (mod_name, imps) = &scanned.modules[0];
+        assert_eq!(mod_name, "app");
+        assert!(imps.contains(&("security/taint".to_string(), true)), "imps={imps:?}");
+        assert!(imps.contains(&("data/list".to_string(), false)), "imps={imps:?}");
+    }
 }

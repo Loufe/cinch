@@ -75,6 +75,18 @@ pub fn coalesce(program: &mut Program, profile: &crate::core::TargetProfile) -> 
     if !profile.reclaim {
         return Ok(());
     }
+    #[cfg(not(target_os = "wasi"))]
+    {
+        use rayon::prelude::*;
+        program.fns.par_iter_mut().for_each(|f| {
+            if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
+                return;
+            }
+            let body = std::mem::replace(&mut f.body, Core::Unit);
+            f.body = run(&body);
+        });
+    }
+    #[cfg(target_os = "wasi")]
     for f in &mut program.fns {
         if f.prim.is_some() || f.ctor.is_some() || f.meta.prim_body {
             continue;
@@ -111,6 +123,7 @@ struct Run {
 }
 
 /// Rewrite `e`'s runs.
+#[crate::grows_stack]
 fn run(e: &Core) -> Core {
     let Run { steps, tail } = split(e);
     rebuild(&steps, tail)
@@ -123,6 +136,7 @@ fn has_bubble(e: &Core) -> bool {
     crate::core::child_slots_imm(e).into_iter().any(has_bubble)
 }
 
+#[crate::grows_stack]
 fn split(e: &Core) -> Run {
     let mut steps = Vec::new();
     let mut cur = e;
@@ -146,13 +160,14 @@ fn split(e: &Core) -> Run {
 }
 
 /// The node that ends a run, with every run nested inside it rewritten.
+#[crate::grows_stack]
 fn nested(e: &Core) -> Core {
     match e {
         Core::Let(x, c, v, b) => Core::Let(*x, *c, Box::new(run(v)), Box::new(run(b))),
         Core::If(c, t, f) => Core::If(
             Box::new(run(c)),
-            CBranch { weight: t.weight, body: Box::new(run(&t.body)) },
-            CBranch { weight: f.weight, body: Box::new(run(&f.body)) },
+            CBranch(Box::new(crate::core::CBranchInner { weight: t.weight, body: Box::new(run(&t.body)) })),
+            CBranch(Box::new(crate::core::CBranchInner { weight: f.weight, body: Box::new(run(&f.body)) })),
         ),
         Core::Case { scrut, alts } => Core::Case {
             scrut: Box::new(run(scrut)),
@@ -167,13 +182,13 @@ fn nested(e: &Core) -> Core {
             body: Box::new(run(body)),
             rest: Box::new(run(rest)),
         },
-        Core::Release { block, moved, rest, token, body } => Core::Release {
-            block: *block,
-            moved: moved.clone(),
-            rest: rest.clone(),
-            token: *token,
-            body: Box::new(run(body)),
-        },
+        Core::Release(r) => Core::Release(Box::new(crate::core::CoreRelease {
+            block: r.block,
+            moved: r.moved.clone(),
+            rest: r.rest.clone(),
+            token: r.token,
+            body: Box::new(run(&r.body)),
+        })),
         Core::Quote { template, holes, body } => Core::Quote {
             template: template.clone(),
             holes: holes.iter().map(run).collect(),
@@ -185,6 +200,7 @@ fn nested(e: &Core) -> Core {
 
 /// Rewrite the runs inside a node that is not itself a run spine: every
 /// subexpression is a value of its own, so each is a run.
+#[crate::grows_stack]
 fn rewrite_children(e: &Core) -> Core {
     let mut out = e.clone();
     for slot in crate::core::child_slots(&mut out) {
@@ -341,6 +357,7 @@ pub fn count_operations(program: &Program) -> (usize, usize) {
     (dups, drops)
 }
 
+#[crate::grows_stack]
 fn walk(e: &Core, dups: &mut usize, drops: &mut usize) {
     match e {
         Core::Dup(_, _, b) => {
@@ -377,10 +394,11 @@ mod tests {
     }
 
     fn app(name: &str, args: Vec<Core>) -> Core {
-        Core::App(Box::new(Core::Global(GlobalId(name.to_string()), Vec::new())), args)
+        Core::App(Box::new(Core::Global(GlobalId::from_interned(name.into()), Vec::new())), args)
     }
 
     /// The order of a run's count operations, as `(dup|drop, local)`.
+    #[crate::grows_stack]
     fn order(e: &Core, out: &mut Vec<(char, usize)>) {
         match e {
             Core::Dup(x, _, b) => {
@@ -461,13 +479,13 @@ mod tests {
             Core::Let(
                 LocalId(10),
                 Class::Raw,
-                Box::new(Core::Release {
+                Box::new(Core::Release(Box::new(crate::core::CoreRelease {
                     block: LocalId(0),
-                    moved: vec![(LocalId(2), Class::Obj)],
-                    rest: Vec::new(),
+                    moved: vec![(LocalId(2), Class::Obj)].into(),
+                    rest: Default::default(),
                     token: None,
                     body: Box::new(app("f", vec![var(2)])),
-                }),
+                }))),
                 Box::new(Core::Let(
                     LocalId(11),
                     Class::Raw,

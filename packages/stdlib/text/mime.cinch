@@ -1,0 +1,1222 @@
+import data/bool
+import data/bytes
+import data/bytes/utf8 (
+  Invalid, decode-at, encode-rune, first-invalid, last-before, rune-error, step-char, step-status,
+  step-width
+)
+import data/char
+import data/hash
+import data/hash-map (HashMap)
+-- | Media type values, raw encoded words and explicit immutable extension contexts.
+-- Wire values and parameter values preserve arbitrary bytes. String conveniences
+-- validate UTF-8 explicitly. Returned buffers and context observations are fresh;
+-- input mutation cannot change retained parameters or registered associations.
+import data/hash-map as hash-map
+import data/list hiding (concat)
+import data/machine
+import data/nat hiding (sub)
+import data/option hiding (from-list, map)
+import data/ordering
+import data/result hiding (from, map)
+import data/string (String, concat, empty, from-bytes, to-bytes)
+import data/unicode/kernel (equal-fold, is-print, is-space, to-lower)
+import data/wide
+import relation/eq
+import text/base64/encoding (decode-bytes, encode-bytes, input-error-offset, standard-encoding)
+import text/show (nat-to-string)
+
+export Error, NoMediaType, ExpectedSlash, ExpectedSubtype, UnexpectedContent
+export InvalidMediaParameter, DuplicateParameter, InvalidExtension
+export InvalidWord, InvalidHexByte, Base64Corruption, UnhandledCharset, InvalidUtf8
+export error-message
+export Parameters, parameters-empty, parameters, parameter-set, parameter-find, parameter-pairs
+export MediaResult, parse-media-type, media-base, media-parameters, media-error
+export format-media-type
+export WordEncoder (..), b-encoding, q-encoding, word-encoder-byte
+export word-encode-bytes, word-encode-text
+export WordToken, word-token, word-token-charset, word-token-content
+export convert-known-charset, charset-name, quote-bytes
+export HeaderPart, HeaderEnd, HeaderWord, header-step
+export Registry, registry-empty, registry-default, registry-add
+export mime-registry-type, registry-extensions, registry-associations
+
+-- | A precise syntax, registration or encoded-word failure without mutable payloads.
+data Error
+  -- | No initial media type token was found.
+  | NoMediaType: Error
+  -- | Content after the first token did not begin with a slash.
+  | ExpectedSlash: Error
+  -- | A slash was not followed by a subtype token.
+  | ExpectedSubtype: Error
+  -- | Extra bytes followed a complete media subtype.
+  | UnexpectedContent: Error
+  -- | Parameter syntax failed after a valid normalized base was found.
+  | InvalidMediaParameter: Error
+  -- | Equal normalized parameter names had unequal raw values.
+  | DuplicateParameter: Error
+  -- | A registration key lacked a leading dot; its quoted spelling is immutable.
+  | InvalidExtension: String -> Error
+  -- | An encoded word or Q body has invalid structure.
+  | InvalidWord: Error
+  -- | The exact invalid hexadecimal byte in a Q body.
+  | InvalidHexByte: InRange 0 255 Nat -> Error
+  -- | Original Base64 body offset of corruption, including ignored line endings.
+  | Base64Corruption: Nat -> Error
+  -- | Original unsupported charset label, retained as an immutable quoted spelling.
+  | UnhandledCharset: String -> Error
+  -- | A checked String convenience found a non-UTF-8 output byte.
+  | InvalidUtf8: Nat -> Error
+
+-- | Render one nibble as lowercase diagnostic hexadecimal.
+lower-digit: Nat -> InRange 0 255 Nat
+lower-digit n = if n < 10 then n + 48 else if n < 16 then n + 87 else 48
+
+-- | Render one nibble as uppercase wire hexadecimal.
+upper-digit: Nat -> InRange 0 255 Nat
+upper-digit n = if n < 10 then n + 48 else if n < 16 then n + 55 else 48
+
+-- | Render one byte as two lowercase diagnostic digits.
+byte-hex: InRange 0 255 Nat -> String
+byte-hex value = let out = new 2 in
+  let high = set out 0 (lower-digit (div value 16)) in
+  let low = set out 1 (lower-digit (rem value 16)) in
+  case from-bytes out of Some text -> text; None -> empty
+
+-- | Render exact familiar wire diagnostics without discarding their error kind.
+error-message: Error -> String
+error-message error = case error of
+  NoMediaType -> "mime: no media type"
+  ExpectedSlash -> "mime: expected slash after first token"
+  ExpectedSubtype -> "mime: expected token after slash"
+  UnexpectedContent -> "mime: unexpected content after media subtype"
+  InvalidMediaParameter -> "mime: invalid media parameter"
+  DuplicateParameter -> "mime: duplicate parameter name"
+  InvalidExtension quoted -> concat "mime: extension " (concat quoted " missing leading dot")
+  InvalidWord -> "mime: invalid RFC 2047 encoded-word"
+  InvalidHexByte byte -> concat "mime: invalid hex byte 0x" (byte-hex byte)
+  Base64Corruption at -> concat "illegal base64 data at input byte " (nat-to-string at)
+  UnhandledCharset quoted -> concat "mime: unhandled charset " quoted
+  InvalidUtf8 at -> concat "mime: output is not valid UTF-8 at byte " (nat-to-string at)
+
+-- | Copy only a proved byte interval into fresh mutable storage.
+part: Bytes -> Nat -> Nat -> Bytes
+part input at count = if at + count <= len input then
+  let out = new count in let copied = copy-range out input 0 at count in out
+  else new 0
+
+-- | Snapshot a complete caller-owned buffer before retaining it.
+snap-bytes: Bytes -> Bytes
+snap-bytes input = part input 0 (len input)
+
+-- | Total the sizes of already independent output pieces.
+total-size: List Bytes -> Nat -> Nat
+total-size pieces count = case pieces of
+  Nil -> count
+  Cons bytes rest -> total-size rest (count + len bytes)
+
+-- | Copy complete output pieces once into an exactly sized aggregate.
+fill-pieces: Bytes -> Nat -> List Bytes -> Unit
+fill-pieces out at pieces = case pieces of
+  Nil -> ()
+  Cons bytes rest -> if at + len bytes <= len out then
+    let copied = copy-range out bytes at 0 (len bytes) in
+    fill-pieces out (at + len bytes) rest
+    else ()
+
+-- | Flatten independent pieces without exposing any retained context buffer.
+join-pieces: List Bytes -> Bytes
+join-pieces pieces = let out = new (total-size pieces 0) in
+  let copied = fill-pieces out 0 pieces in out
+
+-- | Join two independent spans into fresh storage.
+join: Bytes -> Bytes -> Bytes
+join first last = join-pieces (Cons first (Cons last Nil))
+
+-- | An internally owned immutable key; the constructor never escapes the module.
+data MimeKey
+  -- | Private copied key bytes, never returned by a public observation.
+  | Key: Bytes -> MimeKey
+
+-- | Compare only private immutable key contents, without changing buffer equality policies.
+instance Eq_MimeKey: Eq MimeKey
+  -- Equal private byte sequences identify the same exact parameter key.
+  (==) x y = case x of Key a -> case y of Key b -> content-eq a b
+  -- Distinct private byte sequences identify distinct exact parameter keys.
+  (/=) x y = case x of Key a -> case y of Key b -> not (content-eq a b)
+
+-- | Reuse stable byte hashing only over immutable privately owned snapshots.
+instance Hash_MimeKey: Hash MimeKey
+  -- Equal private byte keys always share the same digest.
+  hash key = case key of Key bytes -> hash bytes
+
+-- | Persistent exact-key parameter map with privately copied values.
+data Parameters
+  -- | Private hash-indexed storage; original spelling is retained until formatting.
+  | Parameters: HashMap MimeKey Bytes -> Parameters
+
+-- | Begin with an empty, non-null parameter context.
+parameters-empty: Parameters
+parameters-empty = Parameters hash-map/empty
+
+-- | Insert one exact key/value snap-bytes; later equal exact keys replace earlier values.
+parameter-set: Bytes -> Bytes -> Parameters -> Parameters
+parameter-set key value params = case params of
+  Parameters entries -> Parameters (hash-map/insert (Key (snap-bytes key)) (snap-bytes value) entries)
+
+-- | Construct a context in source order, so the last equal exact key wins.
+parameters: List (Bytes, Bytes) -> Parameters
+parameters pairs = parameters-from pairs parameters-empty
+
+-- | Insert an ordered sequence without exposing the private map representation.
+parameters-from: List (Bytes, Bytes) -> Parameters -> Parameters
+parameters-from pairs params = case pairs of
+  Nil -> params
+  Cons pair rest -> case pair of
+    (key, value) -> parameters-from rest (parameter-set key value params)
+
+-- | Observe one value through a fresh copy; absence remains distinct from an empty value.
+parameter-find: Bytes -> Parameters -> Option Bytes
+parameter-find key params = case params of
+  Parameters entries -> case hash-map/lookup (Key (snap-bytes key)) entries of
+    None -> None
+    Some value -> Some (snap-bytes value)
+
+-- | Compare original raw keys in lexicographic wire order.
+compare-entry: (MimeKey, Bytes) -> (MimeKey, Bytes) -> Ordering
+compare-entry x y = case x of
+  (Key a, valueA) -> case y of
+    (Key b, valueB) -> let order = compare a b in
+      if lt-i64 order 0 then LT else if gt-i64 order 0 then GT else EQ
+
+-- | Copy sorted key/value observations so caller mutation cannot alter a context.
+copy-pairs: List (MimeKey, Bytes) -> List (Bytes, Bytes)
+copy-pairs entries = case entries of
+  Nil -> Nil
+  Cons entry rest -> case entry of
+    (Key key, value) -> Cons (snap-bytes key, snap-bytes value) (copy-pairs rest)
+
+-- | Return fresh key/value buffers in original raw-key order, before case folding.
+parameter-pairs: Parameters -> List (Bytes, Bytes)
+parameter-pairs params = case params of
+  Parameters entries -> copy-pairs (sort-by compare-entry (hash-map/to-list entries))
+
+-- | Media parsing observations preserve a valid base but no parameter map on parameter errors.
+data MediaResult
+  -- | Private normalized base, nullable parameter context and precise first failure.
+  | MediaResult: String -> Option Parameters -> Option Error -> MediaResult
+
+-- | Observe the normalized base, or empty when the base/duplicate policy failed.
+media-base: MediaResult -> String
+media-base result = case result of MediaResult base params error -> base
+
+-- | Observe a non-null successful parameter context, including an empty context.
+media-parameters: MediaResult -> Option Parameters
+media-parameters result = case result of MediaResult base params error -> params
+
+-- | Observe the exact parse failure without flattening it to text.
+media-error: MediaResult -> Option Error
+media-error result = case result of MediaResult base params error -> error
+
+-- | Recognize the transport punctuation excluded from media tokens.
+special-byte: Nat -> Bool
+special-byte byte = byte == 40 || byte == 41 || byte == 60 || byte == 62 || byte == 64 || byte == 44 || byte == 59 || byte == 58 || byte == 92 || byte == 34 || byte == 47 || byte == 91 || byte == 93 || byte == 63 || byte == 61
+
+-- | Recognize a non-space ASCII token byte.
+token-byte: Nat -> Bool
+token-byte byte = byte > 32 && byte < 127 && not (special-byte byte)
+
+-- | Recognize one byte that needs no content transfer encoding.
+plain-byte: Nat -> Bool
+plain-byte byte = byte == 9 || (byte >= 32 && byte <= 126)
+
+-- | Scan proved complete windows with portable 128-bit SIMD and retain exact scalar fringe behavior.
+scan-end: (at <= limit, limit <= len input) => U8 -> (input: Bytes) -> (at: Nat) -> (limit: Nat) -> { r: Nat | at <= r && r <= limit }
+scan-end kind input at limit =
+  let start = to-i64 at in
+  let bound = to-i64 limit in
+  let found = (
+    if eq-u8 kind 1 then scan-plain-at input start bound
+    else if eq-u8 kind 2 then scan-q-at input start bound
+    else if eq-u8 kind 3 then scan-attr-at input start bound
+    else if eq-u8 kind 4 then scan-quoted-at input start bound
+    else if eq-u8 kind 5 then scan-ascii-at input start bound
+    else scan-token-at input start bound) in
+  if 0 <= found then
+    let pos = from-i64 found in
+    if at <= pos && pos <= limit then pos else at
+  else at
+
+-- | Lower one ASCII machine byte without altering any other byte.
+lower-ascii-u8: U8 -> U8
+lower-ascii-u8 byte = if ge-u8 byte 65 && le-u8 byte 90 then wrapping-add-u8 byte 32 else byte
+
+-- | Lowercase sixteen packed ASCII bytes in parallel without altering any other byte.
+lower-sixteen: U128 -> U128
+lower-sixteen v =
+  let ge-a = simd-u8x16-cmpgt v (simd-u8x16-splat 64) in
+  let le-z = simd-u8x16-cmplt v (simd-u8x16-splat 91) in
+  let upper = bit-and-u128 ge-a le-z in
+  bit-or-u128 v (bit-and-u128 upper (simd-u8x16-splat 32))
+
+-- | Lowercase proved sixteen-byte windows with portable 128-bit SIMD and exact scalar tails.
+lower-ascii-loop: Bytes -> I64 -> Bytes -> I64 -> Unit
+lower-ascii-loop input src out dst =
+  let in-len = len-i64 input in
+  let out-len = len-i64 out in
+  if 16 <= in-len && 16 <= out-len && 0 <= src && src <= wrapping-sub-i64 in-len 16 && 0 <= dst && dst <= wrapping-sub-i64 out-len 16 then
+    let inn = from-i64 in-len in
+    let outn = from-i64 out-len in
+    if 16 <= inn && 16 <= outn then
+      let ns = from-i64 src in
+      let nd = from-i64 dst in
+      if ns <= inn - 16 && nd <= outn - 16 then
+        let stored = store-u128-at out dst (lower-sixteen (load-u128-at input src)) in
+        lower-ascii-loop input (wrapping-add-i64 src 16) out (wrapping-add-i64 dst 16)
+      else lower-ascii-tail input src out dst
+    else lower-ascii-tail input src out dst
+  else lower-ascii-tail input src out dst
+
+-- | Lowercase remaining tail bytes one byte at a time within both buffer bounds.
+lower-ascii-tail: Bytes -> I64 -> Bytes -> I64 -> Unit
+lower-ascii-tail input src out dst =
+  if 0 <= src && src < len-i64 input && 0 <= dst && dst < len-i64 out then
+    let stored = set-u8-at out dst (lower-ascii-u8 (get-u8-at input src)) in
+    lower-ascii-tail input (wrapping-add-i64 src 1) out (wrapping-add-i64 dst 1)
+  else ()
+
+-- | Return an independent lowercase ASCII span without scalar-sized temporary buffers.
+lower-ascii: Bytes -> Nat -> Nat -> Bytes
+lower-ascii input start count =
+  let out = new count in
+  if start <= len input then
+    let copied = lower-ascii-loop input (to-i64 start) out 0 in out
+  else out
+
+-- | Scan a complete token without inspecting bytes beyond the supplied buffer.
+token-end: Bytes -> Nat -> Nat
+token-end input at = if at <= len input then scan-end 0 input at (len input) else at
+
+-- | Test the complete nonempty ASCII token grammar.
+is-token: Bytes -> Bool
+is-token input = len input > 0 && token-end input 0 == len input
+
+-- | Find the next exact delimiter, or the length when it is absent.
+find-byte: Nat -> Bytes -> Nat -> Nat
+find-byte byte input at = if at < len input then
+  if get input at == byte then at else find-byte byte input (at + 1)
+  else at
+
+-- | Copy one scalar's shortest UTF-8 encoding into independent storage.
+scalar-bytes: Char -> Bytes
+scalar-bytes scalar = encode-rune (wrapping-u32-to-i32 (to-u32 scalar))
+
+-- | Lowercase every decoded scalar; each malformed byte becomes U+FFFD separately.
+#[diverges]
+lower-pieces: Bytes -> Nat -> List Bytes -> Bytes
+lower-pieces input at reversed = if at < len input then
+  let end = scan-end 5 input at (len input) in
+  if end > at then lower-pieces input end (Cons (lower-ascii input at (end - at)) reversed)
+  else
+    let step = decode-at input at in
+    let width = step-width step in
+    let piece = scalar-bytes (to-lower (step-char step)) in
+    if width > 0 && at + width <= len input then lower-pieces input (at + width) (Cons piece reversed)
+    else lower-pieces input (at + 1) (Cons (scalar-bytes rune-error) reversed)
+  else join-pieces (reverse reversed)
+
+-- | Apply simple Unicode lowercase with explicit malformed-byte replacement.
+lower-bytes: Bytes -> Bytes
+lower-bytes input = lower-pieces input 0 Nil
+
+-- | Skip leading Unicode whitespace while retaining original byte offsets.
+skip-space: Bytes -> Nat -> Nat
+skip-space input at = if at < len input then
+  let step = decode-at input at in
+  let width = step-width step in
+  if width > 0 && at + width <= len input && is-space (step-char step) then skip-space input (at + width)
+  else at
+  else at
+
+-- | Drop trailing Unicode whitespace, decoding malformed suffixes one byte at a time.
+trim-end: Bytes -> Nat -> Nat
+trim-end input end = if end > 0 && end <= len input then
+  let step = last-before input end in
+  let width = step-width step in
+  if width > 0 && width <= end && is-space (step-char step) then trim-end input (end - width)
+  else end
+  else end
+
+-- | Copy the Unicode-trimmed interval without normalizing internal bytes.
+trim-bytes: Bytes -> Bytes
+trim-bytes input = let start = skip-space input 0 in let end = trim-end input (len input) in
+  if start <= end then part input start (end - start) else new 0
+
+-- | Recognize a complete exact byte spelling without adding global buffer equality.
+same-bytes: Bytes -> Bytes -> Bool
+same-bytes first last = content-eq first last
+
+-- | Allocate one explicitly bounded byte for a generated delimiter or decoded escape.
+one-byte: InRange 0 255 Nat -> Bytes
+one-byte byte = let out = new 1 in let stored = set out 0 byte in out
+
+-- | Test whether the remaining input consists only of one trailing semicolon and whitespace.
+trailing-semicolon: Bytes -> Nat -> Bool
+trailing-semicolon input at = if at < len input && get input at == 59 then skip-space input (at + 1) == len input else False
+
+-- | A quoted or token parameter value and the original next byte offset.
+data ParsedValue
+  -- | Successfully decoded independent value bytes and the unconsumed suffix offset.
+  | ValueParsed: Bytes -> Nat -> ParsedValue
+  -- | Missing token or unterminated/line-broken quoted value.
+  | ValueMissing: ParsedValue
+
+-- | Decode quoted transport punctuation escapes while retaining other backslashes literally.
+quoted-value: Bytes -> Nat -> List Bytes -> ParsedValue
+quoted-value input at pieces = if at < len input then
+  let byte = get input at in
+  if byte == 34 then ValueParsed (join-pieces (reverse pieces)) (at + 1)
+  else if byte == 92 && at + 1 < len input && special-byte (get input (at + 1)) then
+    quoted-value input (at + 2) (Cons (one-byte (get input (at + 1))) pieces)
+  else if byte == 13 || byte == 10 then ValueMissing
+  else let end = scan-end 4 input at (len input) in
+    if end > at then quoted-value input end (Cons (part input at (end - at)) pieces)
+    else quoted-value input (at + 1) (Cons (one-byte byte) pieces)
+  else ValueMissing
+
+-- | Parse a token or a quoted value; an explicitly empty quoted value is successful.
+consume-value: Bytes -> Nat -> ParsedValue
+consume-value input at = if at < len input then
+  if get input at == 34 then quoted-value input (at + 1) Nil
+  else let end = token-end input at in
+    if end > at then ValueParsed (part input at (end - at)) end else ValueMissing
+  else ValueMissing
+
+-- | A complete parameter with its lowercase exact key and next original byte offset.
+data ParsedParameter
+  -- | Private fresh key/value bytes and advanced position.
+  | ParameterParsed: Bytes -> Bytes -> Nat -> ParsedParameter
+  -- | A parameter prefix did not satisfy the wire grammar.
+  | ParameterMissing: ParsedParameter
+
+-- | Consume one semicolon-delimited parameter with Unicode whitespace around separators.
+consume-parameter: Bytes -> Nat -> ParsedParameter
+consume-parameter input at = if at < len input && get input at == 59 then
+  let start = skip-space input (at + 1) in
+  let end = token-end input start in
+  if start < end then
+    let equal = skip-space input end in
+    if equal < len input && get input equal == 61 then
+      case consume-value input (skip-space input (equal + 1)) of
+        ValueMissing -> ParameterMissing
+        ValueParsed value next -> ParameterParsed (lower-bytes (part input start (end - start))) value next
+    else ParameterMissing
+  else ParameterMissing
+  else ParameterMissing
+
+-- | Read a private stored value during a pure operation without exposing it to a caller.
+find-owned: Bytes -> Parameters -> Option Bytes
+find-owned key params = case params of Parameters entries -> hash-map/lookup (Key key) entries
+
+-- | Insert already private parser-owned bytes without introducing external aliases.
+insert-owned: Bytes -> Bytes -> Parameters -> Parameters
+insert-owned key value params = case params of Parameters entries -> Parameters (hash-map/insert (Key key) value entries)
+
+-- | Decode one hexadecimal digit without consuming malformed input.
+hex-value: Nat -> Option (InRange 0 15 Nat)
+hex-value byte = if byte >= 48 && byte <= 57 then Some ((byte - 48): Nat)
+  else if byte >= 65 && byte <= 70 then Some ((byte - 55): Nat)
+  else if byte >= 97 && byte <= 102 then Some ((byte - 87): Nat)
+  else None
+
+-- | Decode a percent-escaped segment, rejecting the whole segment on its first malformed escape.
+percent-pieces: Bytes -> Nat -> List Bytes -> Option Bytes
+percent-pieces input at pieces = if at < len input then
+  let byte = get input at in
+  if byte == 37 then
+    if at + 2 < len input then case hex-value (get input (at + 1)) of
+      None -> None
+      Some high -> case hex-value (get input (at + 2)) of
+        None -> None
+        Some low -> percent-pieces input (at + 3) (Cons (one-byte (((high: Nat) * 16 + (low: Nat)): Nat)) pieces)
+    else None
+  else let end = find-byte 37 input at in
+    if end > at then percent-pieces input end (Cons (part input at (end - at)) pieces)
+    else percent-pieces input (at + 1) (Cons (one-byte byte) pieces)
+  else Some (join-pieces (reverse pieces))
+
+-- | Decode an RFC 2231 extended segment; language tags are deliberately not interpreted.
+decode-extended: Bytes -> Option Bytes
+decode-extended input = let first = find-byte 39 input 0 in
+  if first < len input then
+    let second = find-byte 39 input (first + 1) in
+    if second < len input then
+      let charset = lower-bytes (part input 0 first) in
+      if same-bytes charset (to-bytes "utf-8") || same-bytes charset (to-bytes "us-ascii") then
+        percent-pieces (part input (second + 1) (len input - (second + 1))) 0 Nil
+      else None
+    else None
+  else None
+
+-- | Retain parsed primary values and a private map of extended-value buckets.
+data ParameterStore
+  -- | Updated primary and continuation maps after a non-conflicting insertion.
+  | ParameterStored: Parameters -> HashMap MimeKey Parameters -> ParameterStore
+  -- | A repeated normalized exact key carried a different raw value.
+  | ParameterDuplicate: ParameterStore
+
+-- | Check duplicates before storing, preserving distinct simple and encoded continuation keys.
+store-parameter: Bytes -> Bytes -> Parameters -> HashMap MimeKey Parameters -> ParameterStore
+store-parameter key value primary continuations =
+  let star = find-byte 42 key 0 in
+  if star < len key then
+    let base = part key 0 star in
+    let bucket = case hash-map/lookup (Key base) continuations of None -> parameters-empty; Some params -> params in
+    case find-owned key bucket of
+      Some old -> if same-bytes old value then ParameterStored primary continuations else ParameterDuplicate
+      None -> ParameterStored primary (hash-map/insert (Key base) (insert-owned key value bucket) continuations)
+  else case find-owned key primary of
+    Some old -> if same-bytes old value then ParameterStored primary continuations else ParameterDuplicate
+    None -> ParameterStored (insert-owned key value primary) continuations
+
+-- | Form one numbered continuation key without narrowing the segment number.
+numbered-key: Bytes -> Nat -> Bytes
+numbered-key base number = join-pieces (Cons base (Cons (to-bytes "*") (Cons (to-bytes (nat-to-string number)) Nil)))
+
+-- | Stitch contiguous segments, preferring a simple segment over its encoded spelling.
+-- Malformed encoded pieces contribute empty bytes; a missing first segment changes no primary value.
+#[diverges]
+stitch-pieces: Bytes -> Parameters -> Nat -> Bool -> List Bytes -> Option Bytes
+stitch-pieces base bucket number valid pieces =
+  let simple = numbered-key base number in
+  case find-owned simple bucket of
+    Some value -> stitch-pieces base bucket (number + 1) True (Cons value pieces)
+    None -> case find-owned (join simple (to-bytes "*")) bucket of
+      None -> if valid then Some (join-pieces (reverse pieces)) else None
+      Some value ->
+        let decoded = if number == 0 then decode-extended value else percent-pieces value 0 Nil in
+        case decoded of
+          None -> stitch-pieces base bucket (number + 1) True pieces
+          Some bytes -> stitch-pieces base bucket (number + 1) True (Cons bytes pieces)
+
+-- | Resolve single extended parameters before numbered segments, independent of bucket iteration order.
+finish-continuations: List (MimeKey, Parameters) -> Parameters -> Parameters
+finish-continuations entries primary = case entries of
+  Nil -> primary
+  Cons entry rest -> case entry of
+    (Key base, bucket) -> case find-owned (join base (to-bytes "*")) bucket of
+      Some value -> case decode-extended value of
+        None -> finish-continuations rest primary
+        Some bytes -> finish-continuations rest (insert-owned base bytes primary)
+      None -> case stitch-pieces base bucket 0 False Nil of
+        None -> finish-continuations rest primary
+        Some bytes -> finish-continuations rest (insert-owned base bytes primary)
+
+-- | Parse all parameters, retaining only a normalized base on ordinary parameter syntax failure.
+#[diverges]
+parse-parameters: Bytes -> Nat -> String -> Parameters -> HashMap MimeKey Parameters -> MediaResult
+parse-parameters input at base primary continuations =
+  let start = skip-space input at in
+  if start == len input then MediaResult base (Some (finish-continuations (hash-map/to-list continuations) primary)) None
+  else case consume-parameter input start of
+    ParameterMissing -> if trailing-semicolon input start then MediaResult base (Some (finish-continuations (hash-map/to-list continuations) primary)) None
+      else MediaResult base None (Some InvalidMediaParameter)
+    ParameterParsed key value next -> case store-parameter key value primary continuations of
+      ParameterDuplicate -> MediaResult empty None (Some DuplicateParameter)
+      ParameterStored updated buckets -> parse-parameters input next base updated buckets
+
+-- | Validate a normalized base token or one major/subtype pair before parsing parameters.
+base-error: Bytes -> Option Error
+base-error base = let end = token-end base 0 in
+  if end == 0 then Some NoMediaType
+  else if end == len base then None
+  else if end < len base && get base end == 47 then
+    let sub = token-end base (end + 1) in
+    if sub == end + 1 then Some ExpectedSubtype
+    else if sub /= len base then Some UnexpectedContent else None
+  else Some ExpectedSlash
+
+-- | Parse media syntax and RFC 2231 continuations. Successful parameters are non-null;
+-- parameter errors retain the valid base, while conflicting duplicates clear it.
+parse-media-type: Bytes -> MediaResult
+parse-media-type input =
+  let semicolon = find-byte 59 input 0 in
+  let base = trim-bytes (lower-bytes (part input 0 semicolon)) in
+  case base-error base of
+    Some error -> MediaResult empty None (Some error)
+    None -> case from-bytes base of
+      None -> MediaResult empty None (Some NoMediaType)
+      Some text -> parse-parameters input semicolon text parameters-empty hash-map/empty
+
+-- | Decide whether any byte requires transfer encoding; horizontal tab remains plain.
+needs-encoding-from: Bytes -> Nat -> Bool
+needs-encoding-from input at = if at <= len input then scan-end 1 input at (len input) < len input else False
+
+-- | Recognize one unescaped extended-parameter attribute byte.
+attribute-byte: Nat -> Bool
+attribute-byte byte = token-byte byte && byte /= 42 && byte /= 39 && byte /= 37
+
+-- | Produce one uppercase hexadecimal escape with its explicit marker.
+escaped-byte: InRange 0 255 Nat -> InRange 0 255 Nat -> Bytes
+escaped-byte marker byte = let out = new 3 in
+  let mark = set out 0 marker in
+  let high = set out 1 (upper-digit (div byte 16)) in
+  let low = set out 2 (upper-digit (rem byte 16)) in out
+
+-- | Encode extended parameter bytes without UTF-8 repair or implicit transcoding.
+percent-encode: Bytes -> Nat -> List Bytes -> Bytes
+percent-encode input at pieces = if at < len input then
+  let end = scan-end 3 input at (len input) in
+  if end > at then percent-encode input end (Cons (part input at (end - at)) pieces)
+  else percent-encode input (at + 1) (Cons (escaped-byte 37 (get input at)) pieces)
+  else join-pieces (reverse pieces)
+
+-- | Quote one ordinary parameter value, escaping only quote and backslash.
+quote-value-pieces: Bytes -> Nat -> List Bytes -> Bytes
+quote-value-pieces input at pieces = if at < len input then
+  let byte = get input at in
+  let next = if byte == 34 || byte == 92 then Cons (one-byte byte) (Cons (one-byte 92) pieces) else Cons (one-byte byte) pieces in
+  quote-value-pieces input (at + 1) next
+  else join-pieces (Cons (one-byte 34) (reverse (Cons (one-byte 34) pieces)))
+
+-- | Serialize sorted exact keys, folding names only after their original ordering is fixed.
+format-entries: List (MimeKey, Bytes) -> List Bytes -> Option (List Bytes)
+format-entries entries pieces = case entries of
+  Nil -> Some (reverse pieces)
+  Cons entry rest -> case entry of
+    (Key key, value) -> if is-token key then
+      let name = lower-bytes key in
+      let encoded = needs-encoding-from value 0 in
+      let separator = to-bytes (if encoded then "*=utf-8''" else "=") in
+      let body = if encoded then percent-encode value 0 Nil else if is-token value then value else quote-value-pieces value 0 Nil in
+      format-entries rest (Cons body (Cons separator (Cons name (Cons (to-bytes "; ") pieces))))
+      else None
+
+-- | Serialize a valid token or major/subtype pair with sorted parameter names.
+-- Invalid type/name arguments return empty; arbitrary value bytes are preserved
+-- through quoted or extended encoding, and all successful output is UTF-8 ASCII.
+format-media-type: Bytes -> Parameters -> String
+format-media-type base params =
+  let slash = find-byte 47 base 0 in
+  let valid = if slash < len base then is-token (part base 0 slash) && is-token (part base (slash + 1) (len base - (slash + 1))) else is-token base in
+  if valid then case params of
+    Parameters entries -> case format-entries (sort-by compare-entry (hash-map/to-list entries)) (Cons (lower-bytes base) Nil) of
+      None -> empty
+      Some pieces -> case from-bytes (join-pieces pieces) of Some text -> text; None -> empty
+  else empty
+
+-- | Compute the sixteen-lane invalid-byte mask for RFC media tokens.
+token-invalid-lanes: U128 -> U128
+token-invalid-lanes v =
+  let low = simd-u8x16-cmplt v (simd-u8x16-splat 33) in
+  let hi = simd-u8x16-cmpgt v (simd-u8x16-splat 126) in
+  let s0 = bit-or-u128 (simd-u8x16-cmpeq v (simd-u8x16-splat 40)) (simd-u8x16-cmpeq v (simd-u8x16-splat 41)) in
+  let s1 = bit-or-u128 (simd-u8x16-cmpeq v (simd-u8x16-splat 60)) (simd-u8x16-cmpeq v (simd-u8x16-splat 62)) in
+  let s2 = bit-or-u128 (simd-u8x16-cmpeq v (simd-u8x16-splat 64)) (simd-u8x16-cmpeq v (simd-u8x16-splat 44)) in
+  let s3 = bit-or-u128 (simd-u8x16-cmpeq v (simd-u8x16-splat 59)) (simd-u8x16-cmpeq v (simd-u8x16-splat 58)) in
+  let s4 = bit-or-u128 (simd-u8x16-cmpeq v (simd-u8x16-splat 92)) (simd-u8x16-cmpeq v (simd-u8x16-splat 34)) in
+  let s5 = bit-or-u128 (simd-u8x16-cmpeq v (simd-u8x16-splat 47)) (simd-u8x16-cmpeq v (simd-u8x16-splat 91)) in
+  let s6 = bit-or-u128 (simd-u8x16-cmpeq v (simd-u8x16-splat 93)) (simd-u8x16-cmpeq v (simd-u8x16-splat 63)) in
+  let s7 = simd-u8x16-cmpeq v (simd-u8x16-splat 61) in
+  let sp-a = bit-or-u128 (bit-or-u128 s0 s1) (bit-or-u128 s2 s3) in
+  let sp-b = bit-or-u128 (bit-or-u128 s4 s5) (bit-or-u128 s6 s7) in
+  bit-or-u128 (bit-or-u128 low hi) (bit-or-u128 sp-a sp-b)
+
+-- | Recognize one valid ASCII media token byte in machine form.
+token-u8: U8 -> Bool
+token-u8 b =
+  gt-u8 b 32 && lt-u8 b 127 && ne-u8 b 40 && ne-u8 b 41 && ne-u8 b 60 && ne-u8 b 62 && ne-u8 b 64 &&
+  ne-u8 b 44 && ne-u8 b 59 && ne-u8 b 58 && ne-u8 b 92 && ne-u8 b 34 && ne-u8 b 47 && ne-u8 b 91 &&
+  ne-u8 b 93 && ne-u8 b 63 && ne-u8 b 61
+
+-- | Scan a media token run sixteen bytes at a time, then finish the scalar tail.
+scan-token-at: Bytes -> I64 -> I64 -> I64
+scan-token-at input i limit =
+  let n = len-i64 input in
+  let bound = if lt-i64 limit n then limit else n in
+  if 16 <= n && 16 <= bound && 0 <= i && i <= wrapping-sub-i64 bound 16 && i <= wrapping-sub-i64 n 16 then
+    let nn = from-i64 n in
+    if 16 <= nn then
+      let lim = nn - 16 in
+      let ni = from-i64 i in
+      if ni <= lim then
+        let mask = simd-u8x16-movemask (token-invalid-lanes (load-u128-at input i)) in
+        if eq-u32 mask 0 then scan-token-at input (wrapping-add-i64 i 16) limit
+        else wrapping-add-i64 i (u32-to-i64 (trailing-zeros-u32 mask))
+      else scan-token-tail input i bound
+    else scan-token-tail input i bound
+  else scan-token-tail input i bound
+
+-- | Scalar tail for media token runs.
+scan-token-tail: Bytes -> I64 -> I64 -> I64
+scan-token-tail input i bound =
+  if 0 <= i && i < bound && i < len-i64 input then
+    if token-u8 (get-u8-at input i) then scan-token-tail input (wrapping-add-i64 i 1) bound else i
+  else i
+
+-- | Compute the sixteen-lane invalid-byte mask for plain transfer-encoding-free bytes (tab and 32..126).
+plain-invalid-lanes: U128 -> U128
+plain-invalid-lanes v =
+  let low = bit-and-u128 (simd-u8x16-cmplt v (simd-u8x16-splat 32)) (bit-not-u128 (simd-u8x16-cmpeq v (simd-u8x16-splat 9))) in
+  let hi = simd-u8x16-cmpgt v (simd-u8x16-splat 126) in
+  bit-or-u128 low hi
+
+-- | Compute the sixteen-lane invalid-byte mask for unescaped Q-encoding literal bytes.
+q-invalid-lanes: U128 -> U128
+q-invalid-lanes v =
+  let low = simd-u8x16-cmplt v (simd-u8x16-splat 33) in
+  let hi = simd-u8x16-cmpgt v (simd-u8x16-splat 126) in
+  let eq-b = simd-u8x16-cmpeq v (simd-u8x16-splat 61) in
+  let qm-b = simd-u8x16-cmpeq v (simd-u8x16-splat 63) in
+  let us-b = simd-u8x16-cmpeq v (simd-u8x16-splat 95) in
+  bit-or-u128 (bit-or-u128 low hi) (bit-or-u128 (bit-or-u128 eq-b qm-b) us-b)
+
+-- | Compute the sixteen-lane invalid-byte mask for RFC 2231 extended-parameter attribute bytes.
+attr-invalid-lanes: U128 -> U128
+attr-invalid-lanes v =
+  let tok = token-invalid-lanes v in
+  let star = simd-u8x16-cmpeq v (simd-u8x16-splat 42) in
+  let sq = simd-u8x16-cmpeq v (simd-u8x16-splat 39) in
+  let pct = simd-u8x16-cmpeq v (simd-u8x16-splat 37) in
+  bit-or-u128 tok (bit-or-u128 (bit-or-u128 star sq) pct)
+
+-- | Compute the sixteen-lane invalid-byte mask for plain quoted-value bytes.
+quoted-invalid-lanes: U128 -> U128
+quoted-invalid-lanes v =
+  let dq = simd-u8x16-cmpeq v (simd-u8x16-splat 34) in
+  let bs = simd-u8x16-cmpeq v (simd-u8x16-splat 92) in
+  let cr = simd-u8x16-cmpeq v (simd-u8x16-splat 13) in
+  let lf = simd-u8x16-cmpeq v (simd-u8x16-splat 10) in
+  bit-or-u128 (bit-or-u128 dq bs) (bit-or-u128 cr lf)
+
+-- | Classify sixteen packed bytes under the selected MIME mode, returning the 16-bit invalid-lane bitmask.
+classify-sixteen-mask: U128 -> U8 -> U32
+classify-sixteen-mask v mode =
+  if eq-u8 mode 1 then simd-u8x16-movemask (plain-invalid-lanes v)
+  else if eq-u8 mode 2 then simd-u8x16-movemask (q-invalid-lanes v)
+  else if eq-u8 mode 3 then simd-u8x16-movemask (attr-invalid-lanes v)
+  else if eq-u8 mode 4 then simd-u8x16-movemask (quoted-invalid-lanes v)
+  else if eq-u8 mode 5 then simd-u8x16-movemask v
+  else simd-u8x16-movemask (token-invalid-lanes v)
+
+-- | Scan plain transfer-encoding-free bytes (tab and 32..126) sixteen bytes at a time.
+scan-plain-at: Bytes -> I64 -> I64 -> I64
+scan-plain-at input i limit =
+  let n = len-i64 input in
+  let bound = if lt-i64 limit n then limit else n in
+  if 16 <= n && 16 <= bound && 0 <= i && i <= wrapping-sub-i64 bound 16 && i <= wrapping-sub-i64 n 16 then
+    let nn = from-i64 n in
+    if 16 <= nn then
+      let lim = nn - 16 in
+      let ni = from-i64 i in
+      if ni <= lim then
+        let mask = simd-u8x16-movemask (plain-invalid-lanes (load-u128-at input i)) in
+        if eq-u32 mask 0 then scan-plain-at input (wrapping-add-i64 i 16) limit
+        else wrapping-add-i64 i (u32-to-i64 (trailing-zeros-u32 mask))
+      else scan-plain-tail input i bound
+    else scan-plain-tail input i bound
+  else scan-plain-tail input i bound
+
+-- | Scalar tail for plain transfer-encoding-free bytes.
+scan-plain-tail: Bytes -> I64 -> I64 -> I64
+scan-plain-tail input i bound =
+  if 0 <= i && i < bound && i < len-i64 input then
+    let b = get-u8-at input i in
+    if eq-u8 b 9 || (ge-u8 b 32 && le-u8 b 126) then scan-plain-tail input (wrapping-add-i64 i 1) bound else i
+  else i
+
+-- | Scan unescaped Q-encoding literal bytes sixteen bytes at a time.
+scan-q-at: Bytes -> I64 -> I64 -> I64
+scan-q-at input i limit =
+  let n = len-i64 input in
+  let bound = if lt-i64 limit n then limit else n in
+  if 16 <= n && 16 <= bound && 0 <= i && i <= wrapping-sub-i64 bound 16 && i <= wrapping-sub-i64 n 16 then
+    let nn = from-i64 n in
+    if 16 <= nn then
+      let lim = nn - 16 in
+      let ni = from-i64 i in
+      if ni <= lim then
+        let mask = simd-u8x16-movemask (q-invalid-lanes (load-u128-at input i)) in
+        if eq-u32 mask 0 then scan-q-at input (wrapping-add-i64 i 16) limit
+        else wrapping-add-i64 i (u32-to-i64 (trailing-zeros-u32 mask))
+      else scan-q-tail input i bound
+    else scan-q-tail input i bound
+  else scan-q-tail input i bound
+
+-- | Scalar tail for unescaped Q-encoding literal bytes.
+scan-q-tail: Bytes -> I64 -> I64 -> I64
+scan-q-tail input i bound =
+  if 0 <= i && i < bound && i < len-i64 input then
+    let b = get-u8-at input i in
+    if ge-u8 b 33 && le-u8 b 126 && ne-u8 b 61 && ne-u8 b 63 && ne-u8 b 95 then scan-q-tail input (wrapping-add-i64 i 1) bound else i
+  else i
+
+-- | Scan unescaped RFC 2231 extended-parameter attribute bytes sixteen bytes at a time.
+scan-attr-at: Bytes -> I64 -> I64 -> I64
+scan-attr-at input i limit =
+  let n = len-i64 input in
+  let bound = if lt-i64 limit n then limit else n in
+  if 16 <= n && 16 <= bound && 0 <= i && i <= wrapping-sub-i64 bound 16 && i <= wrapping-sub-i64 n 16 then
+    let nn = from-i64 n in
+    if 16 <= nn then
+      let lim = nn - 16 in
+      let ni = from-i64 i in
+      if ni <= lim then
+        let mask = simd-u8x16-movemask (attr-invalid-lanes (load-u128-at input i)) in
+        if eq-u32 mask 0 then scan-attr-at input (wrapping-add-i64 i 16) limit
+        else wrapping-add-i64 i (u32-to-i64 (trailing-zeros-u32 mask))
+      else scan-attr-tail input i bound
+    else scan-attr-tail input i bound
+  else scan-attr-tail input i bound
+
+-- | Scalar tail for unescaped extended-parameter attribute bytes.
+scan-attr-tail: Bytes -> I64 -> I64 -> I64
+scan-attr-tail input i bound =
+  if 0 <= i && i < bound && i < len-i64 input then
+    let b = get-u8-at input i in
+    if token-u8 b && ne-u8 b 42 && ne-u8 b 39 && ne-u8 b 37 then scan-attr-tail input (wrapping-add-i64 i 1) bound else i
+  else i
+
+-- | Scan plain quoted-value bytes (excluding quote, backslash, CR and LF) sixteen bytes at a time.
+scan-quoted-at: Bytes -> I64 -> I64 -> I64
+scan-quoted-at input i limit =
+  let n = len-i64 input in
+  let bound = if lt-i64 limit n then limit else n in
+  if 16 <= n && 16 <= bound && 0 <= i && i <= wrapping-sub-i64 bound 16 && i <= wrapping-sub-i64 n 16 then
+    let nn = from-i64 n in
+    if 16 <= nn then
+      let lim = nn - 16 in
+      let ni = from-i64 i in
+      if ni <= lim then
+        let mask = simd-u8x16-movemask (quoted-invalid-lanes (load-u128-at input i)) in
+        if eq-u32 mask 0 then scan-quoted-at input (wrapping-add-i64 i 16) limit
+        else wrapping-add-i64 i (u32-to-i64 (trailing-zeros-u32 mask))
+      else scan-quoted-tail input i bound
+    else scan-quoted-tail input i bound
+  else scan-quoted-tail input i bound
+
+-- | Scalar tail for plain quoted-value bytes.
+scan-quoted-tail: Bytes -> I64 -> I64 -> I64
+scan-quoted-tail input i bound =
+  if 0 <= i && i < bound && i < len-i64 input then
+    let b = get-u8-at input i in
+    if ne-u8 b 34 && ne-u8 b 92 && ne-u8 b 13 && ne-u8 b 10 then scan-quoted-tail input (wrapping-add-i64 i 1) bound else i
+  else i
+
+-- | Scan ASCII bytes (below 128) sixteen bytes at a time via high-bit lane masks.
+scan-ascii-at: Bytes -> I64 -> I64 -> I64
+scan-ascii-at input i limit =
+  let n = len-i64 input in
+  let bound = if lt-i64 limit n then limit else n in
+  if 16 <= n && 16 <= bound && 0 <= i && i <= wrapping-sub-i64 bound 16 && i <= wrapping-sub-i64 n 16 then
+    let nn = from-i64 n in
+    if 16 <= nn then
+      let lim = nn - 16 in
+      let ni = from-i64 i in
+      if ni <= lim then
+        let mask = simd-u8x16-movemask (load-u128-at input i) in
+        if eq-u32 mask 0 then scan-ascii-at input (wrapping-add-i64 i 16) limit
+        else wrapping-add-i64 i (u32-to-i64 (trailing-zeros-u32 mask))
+      else scan-ascii-tail input i bound
+    else scan-ascii-tail input i bound
+  else scan-ascii-tail input i bound
+
+-- | Scalar tail for ASCII bytes below 128.
+scan-ascii-tail: Bytes -> I64 -> I64 -> I64
+scan-ascii-tail input i bound =
+  if 0 <= i && i < bound && i < len-i64 input then
+    if lt-u8 (get-u8-at input i) 128 then scan-ascii-tail input (wrapping-add-i64 i 1) bound else i
+  else i
+
+-- | Complete byte-valued encoded-word selector. Byte 98 selects Base64;
+-- other values select a Q body while retaining the exact supplied header byte.
+data WordEncoder
+  -- | Preserve any U8 selector, including nonstandard values, without silently restricting it.
+  | WordEncoder: U8 -> WordEncoder
+
+-- | Standard Base64 encoded-word selector, with canonical byte value 98.
+b-encoding: WordEncoder
+b-encoding = WordEncoder 98
+
+-- | Standard Q encoded-word selector, with canonical byte value 113.
+q-encoding: WordEncoder
+q-encoding = WordEncoder 113
+
+-- | Observe the exact byte-valued selector used in an encoded-word header.
+word-encoder-byte: WordEncoder -> U8
+word-encoder-byte encoder = case encoder of WordEncoder byte -> byte
+
+-- | Compare complete charset labels through Unicode simple-fold equivalence.
+#[diverges]
+equal-fold-from: Bytes -> Nat -> Bytes -> Nat -> Bool
+equal-fold-from first a last b =
+  if a == len first then b == len last
+  else if a < len first && b < len last then
+    let one = decode-at first a in
+    let two = decode-at last b in
+    let wa = step-width one in
+    let wb = step-width two in
+    if wa > 0 && wb > 0 && a + wa <= len first && b + wb <= len last && equal-fold (step-char one) (step-char two) then
+      equal-fold-from first (a + wa) last (b + wb)
+    else False
+  else False
+
+-- | Test one complete case-insensitive charset label without locale dependence.
+charset-is: Bytes -> String -> Bool
+charset-is label canonical = equal-fold-from label 0 (to-bytes canonical) 0
+
+-- | Construct a fresh encoded-word header using its exact unvalidated charset and selector byte.
+open-word: WordEncoder -> Bytes -> Bytes
+open-word encoder charset = join-pieces (Cons (to-bytes "=?") (Cons charset (Cons (to-bytes "?") (Cons (one-byte (u8-to-nat (word-encoder-byte encoder))) (Cons (to-bytes "?") Nil)))))
+
+-- | Encode one complete Q body with underscores for spaces and uppercase hexadecimal escapes.
+q-body: Bytes -> Nat -> List Bytes -> Bytes
+q-body input at pieces = if at < len input then
+  let end = scan-end 2 input at (len input) in
+  if end > at then q-body input end (Cons (part input at (end - at)) pieces)
+  else let byte = get input at in
+    q-body input (at + 1) (Cons (if byte == 32 then one-byte 95 else escaped-byte 61 byte) pieces)
+  else join-pieces (reverse pieces)
+
+-- | Encode a complete independent body with the selector's exact byte semantics.
+encoded-body: WordEncoder -> Bytes -> Bytes
+encoded-body encoder input = if eq-u8 (word-encoder-byte encoder) 98 then encode-bytes standard-encoding input else q-body input 0 Nil
+
+-- | Return one full independent encoded word, including the exact charset spelling.
+complete-word: WordEncoder -> Bytes -> Bytes -> Bytes
+complete-word encoder charset input = join-pieces (Cons (open-word encoder charset) (Cons (encoded-body encoder input) (Cons (to-bytes "?=") Nil)))
+
+-- | Obtain one scalar boundary while preserving each invalid source byte separately.
+scalar-width: Bytes -> Nat -> Nat
+scalar-width input at = if at < len input then
+  let width = step-width (decode-at input at) in
+  if width > 0 && at + width <= len input then width else 1
+  else 0
+
+-- | Measure a scalar's exact Q body width without treating byte sequences as transcoded text.
+q-scalar-size: Bytes -> Nat -> Nat -> Nat
+q-scalar-size input at width = if at < len input then
+  let byte = get input at in
+  if byte >= 32 && byte <= 126 && byte /= 61 && byte /= 63 && byte /= 95 then 1 else 3 * width
+  else 0
+
+-- | Split UTF-8-labelled words only at decoded scalar boundaries; malformed bytes remain one-byte units.
+-- Base64 pieces use at most 45 source bytes; Q pieces use at most 63 encoded bytes.
+#[diverges]
+split-words: WordEncoder -> Bytes -> Bytes -> Nat -> Nat -> Nat -> List Bytes -> Bytes
+split-words encoder charset input start at used reversed =
+  if at < len input then
+    let width = scalar-width input at in
+    let base64 = eq-u8 (word-encoder-byte encoder) 98 in
+    let size = if base64 then width else q-scalar-size input at width in
+    let limit = if base64 then (45: Nat) else 63 in
+    if used + size > limit && start <= at then
+      let finished = complete-word encoder charset (part input start (at - start)) in
+      split-words encoder charset input at at 0 (Cons (to-bytes " ") (Cons finished reversed))
+    else split-words encoder charset input start (at + width) (used + size) reversed
+  else if start <= len input then
+    join-pieces (reverse (Cons (complete-word encoder charset (part input start (len input - start))) reversed))
+  else new 0
+
+-- | Encode arbitrary source bytes. Plain ASCII including tab is returned freshly
+-- unchanged. Only UTF-8-labelled encoded words split at scalar boundaries;
+-- other labels remain unvalidated and unsplit, with no implicit transcoding.
+word-encode-bytes: WordEncoder -> Bytes -> Bytes -> Bytes
+word-encode-bytes encoder charset input =
+  if not (needs-encoding-from input 0) then snap-bytes input
+  else if charset-is charset "UTF-8" then split-words encoder charset input 0 0 0 Nil
+  else complete-word encoder charset input
+
+-- | Checked String convenience retaining exact byte-valued selector behavior.
+-- Use the byte API when a nonstandard selector creates non-UTF-8 header bytes.
+word-encode-text: WordEncoder -> String -> String -> Result Error String
+word-encode-text encoder charset input =
+  let out = word-encode-bytes encoder (to-bytes charset) (to-bytes input) in
+  case from-bytes out of
+    Some text -> Ok text
+    None -> case first-invalid out of Some at -> Err (InvalidUtf8 at); None -> Err (InvalidUtf8 0)
+
+-- | A parsed encoded-word charset label and decoded transfer body.
+data WordToken
+  -- | Private independent byte snapshots; getters always return new buffers.
+  | WordToken: Bytes -> Bytes -> WordToken
+
+-- | Observe an independent copy of the exact unnormalized charset label.
+word-token-charset: WordToken -> Bytes
+word-token-charset token = case token of WordToken charset content -> snap-bytes charset
+
+-- | Observe independent decoded transfer bytes before any charset conversion.
+word-token-content: WordToken -> Bytes
+word-token-content token = case token of WordToken charset content -> snap-bytes content
+
+-- | Test a standard Base64 alphabet digit, excluding padding and ignored line endings.
+base64-digit: Nat -> Bool
+base64-digit byte = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 43 || byte == 47
+
+-- | Skip only the line endings ignored by Base64 body decoding.
+skip-base64-lines: Bytes -> Nat -> Nat
+skip-base64-lines input at = if at < len input then
+  let byte = get input at in
+  if byte == 13 || byte == 10 then skip-base64-lines input (at + 1) else at
+  else at
+
+-- | Validate the terminal padding pair and retain its original diagnostic offset.
+base64-padding-error: Bytes -> Nat -> Nat -> Option Nat
+base64-padding-error input at digits =
+  if digits == 2 then
+    let second = skip-base64-lines input (at + 1) in
+    if second == len input then Some second
+    else if second < len input && get input second == 61 then
+      let rest = skip-base64-lines input (second + 1) in
+      if rest < len input then Some rest else None
+    else if second > 0 then Some (second - 1) else Some 0
+  else if digits == 3 then
+    let rest = skip-base64-lines input (at + 1) in
+    if rest < len input then Some rest else None
+  else Some at
+
+-- | Preserve wire error positions even when ignored line endings interrupt a final quantum.
+base64-body-error: Bytes -> Nat -> Nat -> Option Nat
+base64-body-error input at digits = if at < len input then
+  let byte = get input at in
+  if base64-digit byte then base64-body-error input (at + 1) (if digits == 3 then 0 else digits + 1)
+  else if byte == 13 || byte == 10 then base64-body-error input (at + 1) digits
+  else if byte == 61 then base64-padding-error input at digits
+  else Some at
+  else if digits == 0 then None else if digits <= at then Some (at - digits) else Some 0
+
+-- | Decode complete Q content. Underscores become spaces, literal CR/LF/tab are
+-- accepted, and malformed escapes reject the complete body rather than a prefix.
+decode-q-pieces: Bytes -> Nat -> List Bytes -> Result Error Bytes
+decode-q-pieces input at pieces = if at < len input then
+  let byte = get input at in
+  if byte == 95 then decode-q-pieces input (at + 1) (Cons (one-byte 32) pieces)
+  else if byte == 61 then
+    if at + 2 < len input then case hex-value (get input (at + 1)) of
+      None -> Err (InvalidHexByte (get input (at + 1)))
+      Some high -> case hex-value (get input (at + 2)) of
+        None -> Err (InvalidHexByte (get input (at + 2)))
+        Some low -> decode-q-pieces input (at + 3) (Cons (one-byte (((high: Nat) * 16 + (low: Nat)): Nat)) pieces)
+    else Err InvalidWord
+  else if (byte >= 32 && byte <= 126) || byte == 13 || byte == 10 || byte == 9 then
+    decode-q-pieces input (at + 1) (Cons (one-byte byte) pieces)
+  else Err InvalidWord
+  else Ok (join-pieces (reverse pieces))
+
+-- | Decode one exact transfer body; header callers can retain malformed bodies literally.
+decode-word-body: Nat -> Bytes -> Result Error Bytes
+decode-word-body encoding body =
+  if encoding == 66 || encoding == 98 then case base64-body-error body 0 0 of
+    Some at -> Err (Base64Corruption at)
+    None -> case decode-bytes standard-encoding body of
+      Ok bytes -> Ok bytes
+      Err failure -> Err (Base64Corruption (input-error-offset failure))
+  else if encoding == 81 || encoding == 113 then decode-q-pieces body 0 Nil
+  else Err InvalidWord
+
+-- | Count exact syntax delimiters without Unicode normalization.
+count-byte: Nat -> Bytes -> Nat -> Nat -> Nat
+count-byte byte input at count = if at < len input then
+  count-byte byte input (at + 1) (if get input at == byte then count + 1 else count)
+  else count
+
+-- | Parse a complete single encoded word with exactly four question delimiters.
+-- Empty transfer bodies are accepted; charset labels remain unvalidated bytes.
+word-token: Bytes -> Result Error WordToken
+word-token input = if len input >= 8 then
+  let end = len input - 2 in
+  if get input 0 == 61 && get input 1 == 63 && get input end == 63 && get input (end + 1) == 61 && count-byte 63 input 0 0 == 4 then
+    let first = find-byte 63 input 2 in
+    if first > 2 && first + 3 <= end && first + 2 < len input && get input (first + 2) == 63 then
+      case decode-word-body (get input (first + 1)) (part input (first + 3) (end - (first + 3))) of
+        Err error -> Err error
+        Ok content -> Ok (WordToken (part input 2 (first - 2)) content)
+    else Err InvalidWord
+  else Err InvalidWord
+  else Err InvalidWord
+
+-- | Convert each single-byte Latin-1 scalar without treating input as UTF-8 first.
+latin1-pieces: Bytes -> Nat -> List Bytes -> Bytes
+latin1-pieces input at pieces = if at < len input then
+  let byte = get input at in
+  latin1-pieces input (at + 1) (Cons (encode-rune (wrapping-u32-to-i32 (wrapping-i64-to-u32 (to-i64 byte)))) pieces)
+  else join-pieces (reverse pieces)
+
+-- | Replace each high ASCII byte separately while preserving lower bytes exactly.
+ascii-pieces: Bytes -> Nat -> List Bytes -> Bytes
+ascii-pieces input at pieces = if at < len input then
+  let byte = get input at in
+  ascii-pieces input (at + 1) (Cons (if byte < 128 then one-byte byte else scalar-bytes rune-error) pieces)
+  else join-pieces (reverse pieces)
+
+-- | Convert the built-in UTF-8, Latin-1 and US-ASCII charsets. UTF-8-labelled
+-- payload bytes pass through without validation; an unknown label returns None.
+convert-known-charset: Bytes -> Bytes -> Option Bytes
+convert-known-charset charset content =
+  if charset-is charset "utf-8" then Some (snap-bytes content)
+  else if charset-is charset "iso-8859-1" then Some (latin1-pieces content 0 Nil)
+  else if charset-is charset "us-ascii" then Some (ascii-pieces content 0 Nil)
+  else None
+
+-- | Produce the lowercase callback label, repairing each malformed source byte separately.
+charset-name: Bytes -> String
+charset-name label = case from-bytes (lower-bytes label) of Some text -> text; None -> empty
+
+-- | Emit a fixed-width lowercase Unicode escape without truncating scalar values.
+unicode-escape: Nat -> Nat -> String
+unicode-escape number digits =
+  if digits == 0 then empty
+  else concat (unicode-escape (div number 16) (digits - 1)) (case from-bytes (one-byte (lower-digit (rem number 16))) of Some digit -> digit; None -> empty)
+
+-- | Render one valid scalar with the familiar quoted diagnostic escapes.
+quote-scalar: Char -> String
+quote-scalar scalar = let code = code scalar in
+  if code == 34 then "\\\"" else if code == 92 then "\\\\"
+  else if code == 7 then "\\a" else if code == 8 then "\\b" else if code == 9 then "\\t"
+  else if code == 10 then "\\n" else if code == 11 then "\\v" else if code == 12 then "\\f" else if code == 13 then "\\r"
+  else if code < 32 || code == 127 then concat "\\x" (unicode-escape code 2)
+  else if is-print scalar then case from-bytes (scalar-bytes scalar) of Some text -> text; None -> empty
+  else if code < 65536 then concat "\\u" (unicode-escape code 4)
+  else concat "\\U" (unicode-escape code 8)
+
+-- | Quote arbitrary bytes without collapsing distinct malformed byte sequences.
+quote-pieces: Bytes -> Nat -> List Bytes -> Bytes
+quote-pieces input at pieces = if at < len input then
+  let step = decode-at input at in
+  let width = step-width step in
+  let piece = case step-status step of Invalid -> concat "\\x" (byte-hex (get input at)); _ -> quote-scalar (step-char step) in
+  if width > 0 && at + width <= len input then quote-pieces input (at + width) (Cons (to-bytes piece) pieces)
+  else quote-pieces input (at + 1) (Cons (to-bytes (concat "\\x" (byte-hex (get input at)))) pieces)
+  else join-pieces (Cons (one-byte 34) (reverse (Cons (one-byte 34) pieces)))
+
+-- | Return an immutable quoted diagnostic spelling of arbitrary bytes.
+quote-bytes: Bytes -> String
+quote-bytes input = case from-bytes (quote-pieces input 0 Nil) of Some text -> text; None -> empty
+
+-- | A single header scan observation, preserving literal prefixes and candidate spelling.
+data HeaderPart
+  -- | A fresh literal suffix; no further candidate is parsed after structural failure.
+  | HeaderEnd: Bytes -> HeaderPart
+  -- | Fresh prefix, exact candidate bytes, next original offset and parsed transfer result.
+  | HeaderWord: Bytes -> Bytes -> Nat -> Result Error WordToken -> HeaderPart
+
+-- | Find one two-byte marker without reading beyond the complete input.
+find-pair: Nat -> Nat -> Bytes -> Nat -> Nat
+find-pair first last input at = if at + 1 < len input then
+  if get input at == first && get input (at + 1) == last then at else find-pair first last input (at + 1)
+  else len input
+
+-- | Parse one header candidate using permissive header rules, which differ from
+-- full-word rules: empty charsets and literal question marks in Q bodies remain observable.
+header-step: Bytes -> Nat -> HeaderPart
+header-step input at = if at <= len input then
+  let start = find-pair 61 63 input at in
+  if start + 2 <= len input then
+    let question = find-byte 63 input (start + 2) in
+    let encoding = question + 1 in
+    if start + 2 <= question && encoding + 4 <= len input && get input (encoding + 1) == 63 then
+      let body = encoding + 2 in
+      let end = find-pair 63 61 input body in
+      if body <= end && end + 2 <= len input && at <= start then
+        let next = end + 2 in
+        let result = case decode-word-body (get input encoding) (part input body (end - body)) of Err error -> Err error; Ok content -> Ok (WordToken (part input (start + 2) (question - (start + 2))) content) in
+        HeaderWord (part input at (start - at)) (part input start (next - start)) next result
+      else HeaderEnd (part input at (len input - at))
+    else HeaderEnd (part input at (len input - at))
+  else HeaderEnd (part input at (len input - at))
+  else HeaderEnd (new 0)
+
+-- | Explicit persistent association context. Exact spellings and lowercase
+-- fallbacks are distinct; inverse lists preserve historical registered types.
+data Registry
+  -- | Private exact lookup, lowercase fallback and normalized-type inverse index.
+  | Registry: HashMap MimeKey Bytes -> HashMap MimeKey Bytes -> HashMap MimeKey (List Bytes) -> Registry
+
+-- | Begin with no hidden host or process-wide registry state.
+registry-empty: Registry
+registry-empty = Registry hash-map/empty hash-map/empty hash-map/empty
+
+-- | Test an exact leading byte sequence without coercing arbitrary bytes to String.
+starts-with: Bytes -> Bytes -> Bool
+starts-with prefix input = len prefix <= len input && same-bytes prefix (part input 0 (len prefix))
+
+-- | Keep inverse lists append-only while omitting repeated lowercase extension values.
+contains-bytes: Bytes -> List Bytes -> Bool
+contains-bytes wanted values = case values of
+  Nil -> False
+  Cons value rest -> same-bytes wanted value || contains-bytes wanted rest
+
+-- | Register one exact association atomically. Text defaults apply only to a
+-- literal lowercase text/ prefix, and missing or empty charsets become utf-8.
+registry-add: Bytes -> Bytes -> Registry -> Result Error Registry
+registry-add extension supplied registry =
+  if len extension > 0 && get extension 0 == 46 then
+    let parsed = parse-media-type supplied in
+    case media-error parsed of
+      Some error -> Err error
+      None -> case media-parameters parsed of
+        None -> Err InvalidMediaParameter
+        Some params ->
+          let inject = starts-with (to-bytes "text/") supplied && (case find-owned (to-bytes "charset") params of None -> True; Some value -> len value == 0) in
+          let media = if inject then to-bytes (format-media-type (to-bytes (media-base parsed)) (parameter-set (to-bytes "charset") (to-bytes "utf-8") params)) else snap-bytes supplied in
+          let exact = snap-bytes extension in
+          let lower = lower-bytes extension in
+          let kind = to-bytes (media-base parsed) in
+          case registry of
+            Registry names fallback inverse ->
+              let old = case hash-map/lookup (Key kind) inverse of None -> Nil; Some values -> values in
+              let updated = if contains-bytes lower old then old else Cons lower old in
+              Ok (Registry (hash-map/insert (Key exact) media names) (hash-map/insert (Key lower) media fallback) (hash-map/insert (Key kind) updated inverse))
+  else Err (InvalidExtension (quote-bytes extension))
+
+-- | Resolve the exact spelling first, then its Unicode lowercase fallback.
+-- Unknown extensions return a fresh empty buffer. Observations never alias a context.
+mime-registry-type: Bytes -> Registry -> Bytes
+mime-registry-type extension registry = case registry of
+  Registry exact lower inverse -> case hash-map/lookup (Key extension) exact of
+    Some value -> snap-bytes value
+    None -> case hash-map/lookup (Key (lower-bytes extension)) lower of
+      Some value -> snap-bytes value
+      None -> new 0
+
+-- | Compare extension snapshots in exact byte order, independent of hash iteration.
+compare-bytes: Bytes -> Bytes -> Ordering
+compare-bytes first last = let order = compare first last in
+  if lt-i64 order 0 then LT else if gt-i64 order 0 then GT else EQ
+
+-- | Copy every element before exposing a stored extension list.
+snapshot-list: List Bytes -> List Bytes
+snapshot-list values = case values of Nil -> Nil; Cons value rest -> Cons (snap-bytes value) (snapshot-list rest)
+
+-- | Return sorted historical lowercase extensions after full media-type validation.
+-- Parameters do not affect the inverse lookup, but parameter errors remain visible.
+registry-extensions: Bytes -> Registry -> Result Error (List Bytes)
+registry-extensions supplied registry =
+  let parsed = parse-media-type supplied in
+  case media-error parsed of
+    Some error -> Err error
+    None -> case registry of
+      Registry exact lower inverse -> case hash-map/lookup (Key (to-bytes (media-base parsed))) inverse of
+        None -> Ok Nil
+        Some values -> Ok (snapshot-list (sort-by compare-bytes values))
+
+-- | Import associations explicitly in order, returning the first registration
+-- error without modifying the supplied context. Host-specific data is supplied
+-- as ordinary associations rather than read through ambient initialization.
+registry-associations: List (Bytes, Bytes) -> Registry -> Result Error Registry
+registry-associations associations registry = case associations of
+  Nil -> Ok registry
+  Cons pair rest -> case pair of
+    (extension, media) -> case registry-add extension media registry of
+      Err error -> Err error
+      Ok next -> registry-associations rest next
+
+-- | Stable built-in associations. Additional host-specific records are imported
+-- through mime-registry-associations, keeping configuration explicit and reproducible.
+registry-default: Registry
+registry-default = case registry-associations builtin-associations registry-empty of
+  Ok registry -> registry
+  Err error -> registry-empty
+
+-- | Canonical built-in extension facts, each represented by fresh byte literals.
+builtin-associations: List (Bytes, Bytes)
+builtin-associations = (Cons ((to-bytes ".ai"), (to-bytes "application/postscript")) (Cons ((to-bytes ".apk"), (to-bytes "application/vnd.android.package-archive")) (Cons ((to-bytes ".apng"), (to-bytes "image/apng")) (Cons ((to-bytes ".avif"), (to-bytes "image/avif")) (Cons ((to-bytes ".bin"), (to-bytes "application/octet-stream")) (Cons ((to-bytes ".bmp"), (to-bytes "image/bmp")) (Cons ((to-bytes ".com"), (to-bytes "application/octet-stream")) (Cons ((to-bytes ".css"), (to-bytes "text/css; charset=utf-8")) (Cons ((to-bytes ".csv"), (to-bytes "text/csv; charset=utf-8")) (Cons ((to-bytes ".doc"), (to-bytes "application/msword")) (Cons ((to-bytes ".docx"), (to-bytes "application/vnd.openxmlformats-officedocument.wordprocessingml.document")) (Cons ((to-bytes ".ehtml"), (to-bytes "text/html; charset=utf-8")) (Cons ((to-bytes ".eml"), (to-bytes "message/rfc822")) (Cons ((to-bytes ".eps"), (to-bytes "application/postscript")) (Cons ((to-bytes ".exe"), (to-bytes "application/octet-stream")) (Cons ((to-bytes ".flac"), (to-bytes "audio/flac")) (Cons ((to-bytes ".gif"), (to-bytes "image/gif")) (Cons ((to-bytes ".gz"), (to-bytes "application/gzip")) (Cons ((to-bytes ".htm"), (to-bytes "text/html; charset=utf-8")) (Cons ((to-bytes ".html"), (to-bytes "text/html; charset=utf-8")) (Cons ((to-bytes ".ico"), (to-bytes "image/vnd.microsoft.icon")) (Cons ((to-bytes ".ics"), (to-bytes "text/calendar; charset=utf-8")) (Cons ((to-bytes ".jfif"), (to-bytes "image/jpeg")) (Cons ((to-bytes ".jpeg"), (to-bytes "image/jpeg")) (Cons ((to-bytes ".jpg"), (to-bytes "image/jpeg")) (Cons ((to-bytes ".js"), (to-bytes "text/javascript; charset=utf-8")) (Cons ((to-bytes ".json"), (to-bytes "application/json")) (Cons ((to-bytes ".m4a"), (to-bytes "audio/mp4")) (Cons ((to-bytes ".mjs"), (to-bytes "text/javascript; charset=utf-8")) (Cons ((to-bytes ".mp3"), (to-bytes "audio/mpeg")) (Cons ((to-bytes ".mp4"), (to-bytes "video/mp4")) (Cons ((to-bytes ".oga"), (to-bytes "audio/ogg")) (Cons ((to-bytes ".ogg"), (to-bytes "audio/ogg")) (Cons ((to-bytes ".ogv"), (to-bytes "video/ogg")) (Cons ((to-bytes ".opus"), (to-bytes "audio/ogg")) (Cons ((to-bytes ".pdf"), (to-bytes "application/pdf")) (Cons ((to-bytes ".pjp"), (to-bytes "image/jpeg")) (Cons ((to-bytes ".pjpeg"), (to-bytes "image/jpeg")) (Cons ((to-bytes ".png"), (to-bytes "image/png")) (Cons ((to-bytes ".ppt"), (to-bytes "application/vnd.ms-powerpoint")) (Cons ((to-bytes ".pptx"), (to-bytes "application/vnd.openxmlformats-officedocument.presentationml.presentation")) (Cons ((to-bytes ".ps"), (to-bytes "application/postscript")) (Cons ((to-bytes ".rdf"), (to-bytes "application/rdf+xml")) (Cons ((to-bytes ".rtf"), (to-bytes "application/rtf")) (Cons ((to-bytes ".shtml"), (to-bytes "text/html; charset=utf-8")) (Cons ((to-bytes ".svg"), (to-bytes "image/svg+xml")) (Cons ((to-bytes ".text"), (to-bytes "text/plain; charset=utf-8")) (Cons ((to-bytes ".tif"), (to-bytes "image/tiff")) (Cons ((to-bytes ".tiff"), (to-bytes "image/tiff")) (Cons ((to-bytes ".txt"), (to-bytes "text/plain; charset=utf-8")) (Cons ((to-bytes ".vtt"), (to-bytes "text/vtt; charset=utf-8")) (Cons ((to-bytes ".wasm"), (to-bytes "application/wasm")) (Cons ((to-bytes ".wav"), (to-bytes "audio/wav")) (Cons ((to-bytes ".weba"), (to-bytes "audio/webm")) (Cons ((to-bytes ".webm"), (to-bytes "video/webm")) (Cons ((to-bytes ".webp"), (to-bytes "image/webp")) (Cons ((to-bytes ".xbl"), (to-bytes "text/xml; charset=utf-8")) (Cons ((to-bytes ".xbm"), (to-bytes "image/x-xbitmap")) (Cons ((to-bytes ".xht"), (to-bytes "application/xhtml+xml")) (Cons ((to-bytes ".xhtml"), (to-bytes "application/xhtml+xml")) (Cons ((to-bytes ".xls"), (to-bytes "application/vnd.ms-excel")) (Cons ((to-bytes ".xlsx"), (to-bytes "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")) (Cons ((to-bytes ".xml"), (to-bytes "text/xml; charset=utf-8")) (Cons ((to-bytes ".xsl"), (to-bytes "text/xml; charset=utf-8")) (Cons ((to-bytes ".zip"), (to-bytes "application/zip")) Nil)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))

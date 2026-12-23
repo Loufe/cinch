@@ -27,7 +27,16 @@ impl Checker {
             Some(items) if !items.is_empty() => items.iter().any(|item| match item {
                 ast::ExportItem::Name(n) => n.text == name,
                 ast::ExportItem::Member(p) => p.parts().last().copied() == Some(name),
-                _ => false,
+                // `T (..)` exports `T` and every constructor `T` declares,
+                // wherever `T` is declared: a `(..)` item may name an
+                // imported type.
+                ast::ExportItem::Full(p) => p.parts().last().is_some_and(|type_name| {
+                    type_name == &name
+                        || self.declared_type_ctors.iter().any(|((_, declared), ctors)| {
+                            declared == type_name && ctors.iter().any(|ctor| ctor == name)
+                        })
+                }),
+                ast::ExportItem::Module(_) => false,
             }),
             _ => true,
         }
@@ -101,7 +110,7 @@ impl Checker {
 
     fn compute_unpack_plans(&mut self) -> Result<()> {
         for (record, requested) in self.unpack_requests.clone() {
-            let (module, name) = record.0.rsplit_once('.').expect("qualified constructor");
+            let (module, name) = record.parts().expect("qualified constructor");
             let info = &self.qualified[&(module.to_string(), name.to_string())];
             let ValueKind::Ctor { field_binders, field_tys, field_erased, .. } = &info.kind else { unreachable!() };
             let mut fields = Vec::new();
@@ -170,6 +179,11 @@ impl Checker {
         let invalid = || Error::at(span, format!("unpack on {field} requires a monomorphic single-constructor native product"));
         let Ty::Adt(n, args) = ty else { return Err(invalid()); };
         let kind = self.lookup_known_type(n)?;
+        // Flattening removes the tag. A single visible constructor does
+        // not establish a closed product for an extensible declaration.
+        if self.open_type_scopes.contains_key(&kind.identity) {
+            return Err(Error::at(span, format!("cannot unpack open type `{}` in field `{field}`", kind.identity)));
+        }
         let [(name, _)] = kind.ctors.as_slice() else { return Err(invalid()); };
         let key = (kind.module.clone(), kind.name.clone());
         let ctor = fn_id(&kind.module, name);
@@ -231,7 +245,7 @@ impl UnpackedRecord {
     }
 
     fn storage_unit(id: &GlobalId) -> GlobalId {
-        GlobalId(format!("{}$unpacked", id.0))
+        GlobalId::from_interned(format!("{}$unpacked", id.symbol()).into())
     }
 
     fn units(&self, id: GlobalId, params: Vec<Class>, ck: &Checker) -> (FnDef, FnDef) {
@@ -241,7 +255,18 @@ impl UnpackedRecord {
         let mut cases = Vec::new();
         let mut next = params.len();
         for (i, field) in self.fields.iter().enumerate() {
-            if field.ctor.is_some() {
+            if let Some(ECore::Ctor(ctor, _)) = &field.ctor {
+                // A packed product arrives as a word, not an ADT block.
+                // Use the same field extraction as a source pattern.
+                if let Some((_, NicheCtorPlan::Packed { fields, .. })) = ck.niche_ctors.get(ctor) {
+                    let own = HashSet::new();
+                    let cx = LowerCx::new(ck, &[], &own);
+                    for packed in fields {
+                        classes.push(Class::Raw);
+                        args.push(lower(&decode_packed_field_ecore(packed, LocalId(i)), &cx));
+                    }
+                    continue;
+                }
                 let mut locals = Vec::new();
                 let mut inner = Vec::new();
                 for ty in &field.slots {
@@ -253,7 +278,7 @@ impl UnpackedRecord {
                     args.push(Core::Var(local));
                     locals.push(local);
                 }
-                cases.push((LocalId(i), CPat::Con { tag: 0, fields: locals, classes: inner }));
+                cases.push((LocalId(i), CPat::Con { tag: 0, fields: (locals).into(), classes: (inner).into() }));
             } else {
                 classes.push(params[i]);
                 args.push(Core::Var(LocalId(i)));
@@ -274,7 +299,7 @@ impl UnpackedRecord {
             repr: crate::core::UnitRepr {
                 params: classes.clone(),
                 fields: classes,
-                data: Some(id.0.clone()),
+                data: Some(id.to_string()),
                 result: Some(Class::Obj),
                 ..Default::default()
             },

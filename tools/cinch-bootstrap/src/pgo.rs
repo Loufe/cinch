@@ -10,15 +10,16 @@ use crate::json::{self, Json};
 use crate::sha256;
 use crate::sys;
 
-pub const SCHEMA: i64 = 2;
+// Private LLVM function names now use the logical source_filename.
+// A path-qualified profile would silently miss them on a new build.
+pub const SCHEMA: i64 = 3;
 pub const TOOLKIT: &[&str] = &[
-    "Text.Lex",
-    "Text.Scan",
-    "Text.Parse",
-    "Text.Json",
-    "Text.Builder",
-    "Text.StringBuilder",
-    "Data.Bytes.Word",
+    "text/lex",
+    "text/scan",
+    "text/parse",
+    "text/builder",
+    "text/string-builder",
+    "data/bytes/word",
 ];
 pub const GENERATE: &str = "-fprofile-generate";
 pub const USE_FLAGS: &[&str] = &[
@@ -36,33 +37,20 @@ pub fn file_digest(path: &Path) -> Result<String, String> {
     sha256::file_hash(path).map_err(|e| format!("hash {}: {e}", path.display()))
 }
 
-pub fn workload_source(root: &Path) -> Result<Vec<u8>, String> {
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+/// Keep the training manifest lane-local but make its identity independent
+/// of the checkout path (including Nix's randomized build directory).
+pub fn workload_source(root: &Path) -> Result<(Vec<u8>, String), String> {
+    let mut manifest = String::from("# cinch-pgo-paths\n");
+    let mut identity = String::from("# cinch-pgo-paths\n");
+    let library = crate::bootstrap::base_library_root(root);
     for &name in TOOLKIT {
-        let rel = format!("seed/prelude/{}.cinch", name.replace('.', "/"));
-        let p = root.join(&rel);
-        let data = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
-        files.insert(format!("{name}.cinch"), data);
+        let relative = format!("packages/stdlib/{name}.cinch");
+        let p = library.join(format!("{name}.cinch"));
+        let digest = file_digest(&p)?;
+        manifest.push_str(&format!("{}\t{digest}\n", p.display()));
+        identity.push_str(&format!("{relative}\t{digest}\n"));
     }
-    let mut main_src = String::from("module Main where\n");
-    for (index, &name) in TOOLKIT.iter().enumerate() {
-        main_src.push_str(&format!("  import {name} as ToolkitModule{index}\n"));
-    }
-    main_src.push_str("\n  main :: Int\n  main = 0\n");
-    files.insert("Main.cinch".into(), main_src.into_bytes());
-
-    let mut out = Vec::new();
-    for (i, (name, data)) in files.iter().enumerate() {
-        if i > 0 {
-            out.extend_from_slice(b"\n\n");
-        }
-        out.extend_from_slice(b"-- source: ");
-        out.extend_from_slice(name.as_bytes());
-        out.push(b'\n');
-        out.extend_from_slice(data);
-    }
-    out.push(b'\n');
-    Ok(out)
+    Ok((manifest.into_bytes(), sha256::digest(identity.as_bytes())))
 }
 
 pub fn workload_modules() -> Vec<String> {
@@ -107,8 +95,9 @@ pub fn profdata_tool() -> Result<(String, String), String> {
         if let Ok(banner) = Command::new(&candidate).arg("--version").output() {
             if banner.status.success() {
                 let text = String::from_utf8_lossy(&banner.stdout);
-                if let Some(first_line) = text.trim().lines().next() {
-                    let result = (candidate, first_line.to_string());
+                // Upstream LLVM prints its version below a generic heading.
+                if !text.trim().is_empty() {
+                    let result = (candidate, text.trim().to_owned());
                     let mut guard = TOOL_CACHE.lock().unwrap();
                     *guard = Some(result.clone());
                     return Ok(result);
@@ -231,8 +220,8 @@ pub fn train_measured(
         let _ = fs::remove_dir_all(&raw);
     }
     fs::create_dir_all(&raw).map_err(|e| format!("create {}: {e}", raw.display()))?;
-    let diagnostics = work.join("workload.diagnostics");
-    let _ = fs::remove_file(&diagnostics);
+    let output = work.join("workload.out");
+    let diagnostics = work.join("workload.out.diagnostics");
 
     let mut process_env = env.clone();
     process_env.insert(
@@ -240,22 +229,52 @@ pub fn train_measured(
         raw.join("%p-%m.profraw").to_string_lossy().into_owned(),
     );
 
-    let mut cmd = Command::new(compiler);
-    cmd.args([
-        "--check",
-        "--interfaces",
-        &package.to_string_lossy(),
-        &workload.to_string_lossy(),
-        &diagnostics.to_string_lossy(),
-    ])
-    .current_dir(work)
-    .env_clear()
-    .envs(&process_env);
-    let (train_usage, mut combined, err_buf) = sys::run_command_output_measured(&mut cmd)
-        .map_err(|e| format!("run trainer {}: {e}", compiler.display()))?;
+    let workload_text = fs::read_to_string(workload).unwrap_or_default();
+    let targets: Vec<PathBuf> = if let Some(rest) = workload_text.strip_prefix("# cinch-pgo-paths\n") {
+        rest.lines()
+            .filter_map(|line| line.split('\t').next())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    } else {
+        vec![workload.to_path_buf()]
+    };
+
+    let mut train_usage = sys::ProcUsage::default();
+    let mut failure = None;
+    let mut code = 0;
+    let mut combined = Vec::new();
+    for target in &targets {
+        let _ = fs::remove_file(&diagnostics);
+        let _ = fs::remove_file(&output);
+        let mut cmd = Command::new(compiler);
+        cmd.args([
+            "--check",
+            "--interfaces",
+            &package.to_string_lossy(),
+            &target.to_string_lossy(),
+            &output.to_string_lossy(),
+        ])
+        .current_dir(work)
+        .env_clear()
+        .envs(&process_env);
+        let (usage, out_buf, err_buf) = sys::run_command_output_measured(&mut cmd)
+            .map_err(|e| format!("run trainer {}: {e}", compiler.display()))?;
+        train_usage.wall_ms = train_usage.wall_ms.saturating_add(usage.wall_ms);
+        train_usage.user_cpu_ms = train_usage.user_cpu_ms.saturating_add(usage.user_cpu_ms);
+        train_usage.sys_cpu_ms = train_usage.sys_cpu_ms.saturating_add(usage.sys_cpu_ms);
+        train_usage.max_rss_bytes = train_usage.max_rss_bytes.max(usage.max_rss_bytes);
+        combined.extend_from_slice(&out_buf);
+        combined.extend_from_slice(&err_buf);
+        code = usage.exit_code;
+        let report = fs::read_to_string(&diagnostics).unwrap_or_default();
+        if code != 0 || !report.trim().is_empty() {
+            combined.extend_from_slice(report.as_bytes());
+            failure = Some(target);
+            break;
+        }
+    }
     let seconds = train_usage.wall_ms as f64 / 1000.0;
-    let code = train_usage.exit_code;
-    combined.extend_from_slice(&err_buf);
     let output_text = String::from_utf8_lossy(&combined);
 
     if let Some(parent) = log.parent() {
@@ -267,21 +286,14 @@ pub fn train_measured(
             let _ = writeln!(stream, "{output_text}");
         }
     }
-    if code != 0 {
+    if let Some(target) = failure {
+        // Keep the full log and include the failing module and its diagnostics
+        // in CI even when the sandbox discards the build directory.
         let trimmed = output_text.trim();
-        let tail = if trimmed.len() > 2000 {
-            &trimmed[trimmed.len() - 2000..]
-        } else {
-            trimmed
-        };
+        let start = trimmed.char_indices().rev().nth(1999).map_or(0, |(i, _)| i);
         return Err(format!(
-            "the instrumented compiler failed the training workload (exit {code}): {tail}"
-        ));
-    }
-    if diagnostics.is_file() && fs::metadata(&diagnostics).map(|m| m.len() > 0).unwrap_or(false) {
-        return Err(format!(
-            "the training workload produced diagnostics: {}",
-            diagnostics.display()
+            "the instrumented compiler failed the training workload {} (exit {code}): {}",
+            target.display(), &trimmed[start..]
         ));
     }
     let mut raws: Vec<PathBuf> = fs::read_dir(&raw)

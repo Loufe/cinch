@@ -53,13 +53,7 @@ fn a_narrow_scalar_crosses_at_its_own_width() {
     // of the rule in a single signature.
     let ir = emit(
         "<test>",
-        r#"
-module Main where
-  down :: U8 -> Nat -> Nat
-  down limit n = if n == 0 then 0 else 1 + down limit (n - 1)
-  main :: Int
-  main = if down 9 3 == 3 then 0 else 1
-"#,
+        common::cinch_corpus::source("narrow_boundary", "a_narrow_scalar_crosses_at_its_own_width"),
     );
     let line = define_of(&ir, "Main.down");
     assert!(
@@ -92,15 +86,7 @@ fn a_narrowed_position_extends_the_way_its_type_stores_its_word() {
     for (ty, ext) in [("I8", "sext"), ("I16", "sext"), ("I32", "sext")] {
         let ir = emit(
             "<test>",
-            &format!(
-                r#"
-module Main where
-  f :: {ty} -> Nat -> Nat
-  f x n = if n == 0 then 0 else 1 + f x (n - 1)
-  main :: Int
-  main = if f (-1) 3 == 3 then 0 else 1
-"#
-            ),
+            &common::cinch_corpus::fill(&common::cinch_corpus::source("narrow_boundary", "a_narrowed_position_extends_the_way_its_type_stores_its_word"), &[("ty", &(ty).to_string())]),
         );
         let body = body_of(&ir, "Main.f")
             .unwrap_or_else(|| panic!("Main.f's body for {ty}"));
@@ -117,15 +103,7 @@ module Main where
     for (ty, ext) in [("U8", "zext"), ("U16", "zext"), ("U32", "zext")] {
         let ir = emit(
             "<test>",
-            &format!(
-                r#"
-module Main where
-  f :: {ty} -> Nat -> Nat
-  f x n = if n == 0 then 0 else 1 + f x (n - 1)
-  main :: Int
-  main = if f 1 3 == 3 then 0 else 1
-"#
-            ),
+            &common::cinch_corpus::fill(&common::cinch_corpus::source("narrow_boundary", "a_narrowed_position_extends_the_way_its_type_stores_its_word_2"), &[("ty", &(ty).to_string())]),
         );
         let body = body_of(&ir, "Main.f")
             .unwrap_or_else(|| panic!("Main.f's body for {ty}"));
@@ -155,15 +133,7 @@ fn the_widths_that_narrow_are_exactly_the_sub_word_scalars() {
         // inspect.
         let ir = emit(
             "<test>",
-            &format!(
-                r#"
-module Main where
-  f :: {ty} -> Nat -> Nat
-  f x n = if n == 0 then 0 else 1 + f x (n - 1)
-  main :: Int
-  main = if f 1 3 == 3 then 0 else 1
-"#
-            ),
+            &common::cinch_corpus::fill(&common::cinch_corpus::source("narrow_boundary", "the_widths_that_narrow_are_exactly_the_sub_word_scalars"), &[("ty", &(ty).to_string())]),
         );
         let line = define_of(&ir, "Main.f");
         assert!(
@@ -186,13 +156,7 @@ fn everything_unproved_keeps_the_word() {
     // not narrow, because the parameter is one word for every instance.
     let poly = emit(
         "<test>",
-        r#"
-module Main where
-  use :: forall a. (a -> a) -> a -> Nat -> a
-  use f x n = if n == 0 then f x else use f x (n - 1)
-  main :: Int
-  main = if use (\x -> x) 5 0 == 5 then 0 else 1
-"#,
+        common::cinch_corpus::source("narrow_boundary", "everything_unproved_keeps_the_word"),
     );
     let line = define_of(&poly, "Main.use");
     assert!(
@@ -216,15 +180,7 @@ module Main where
     ] {
         let ir = emit(
             "<test>",
-            &format!(
-                r#"
-module Main where
-  g :: {ty} -> Nat -> Nat
-  g x n = if n == 0 then 0 else 1 + g x (n - 1)
-  main :: Int
-  main = if g {lit} 3 == 3 then 0 else 1
-"#
-            ),
+            &common::cinch_corpus::fill(&common::cinch_corpus::source("narrow_boundary", "everything_unproved_keeps_the_word_2"), &[("ty", &(ty).to_string()), ("lit", &(lit).to_string())]),
         );
         let line = define_of(&ir, "Main.g");
         // `noundef` may sit between the type and the name, so match the
@@ -250,18 +206,7 @@ module Main where
 fn a_narrowed_unit_reached_through_its_stub_converts() {
     let ir = emit(
         "<test>",
-        r#"
-module Main where
-  import Data.List
-  tag :: U8 -> U8
-  tag x = if x == 1 then 2 else if x == 2 then 3 else if x == 3 then 4 else if x == 4 then 5 else if x == 5 then 6 else if x == 6 then 7 else if x == 7 then 8 else x
-  fs :: List (U8 -> U8)
-  fs = Cons tag Nil
-  main :: Int
-  main = case fs of
-    Nil -> 1
-    Cons f _ -> if f 7 == 8 then 0 else 1
-"#,
+        common::cinch_corpus::source("narrow_boundary", "a_narrowed_unit_reached_through_its_stub_converts"),
     );
     let unit = define_of(&ir, "Main.tag");
     assert!(
@@ -306,23 +251,7 @@ fn emit_wasm32(name: &str, src: &str) -> String {
 /// wasm32 and still an immediate natively.
 #[test]
 fn a_csize_position_narrows_only_where_the_pointer_is_smaller() {
-    let src = r#"
-module Main where
-  import Data.List
-  import Data.Machine
-  walk :: List Nat -> Nat -> Int -> I64 -> Nat
-  walk xs k d w = case xs of
-    Nil -> k
-    Cons x rest -> walk rest (k + x) (d - 1) (wrapping-sub-i64 w 1)
-  walkers :: List (List Nat -> Nat -> Int -> I64 -> Nat)
-  walkers = Cons walk Nil
-  use :: forall a. (a -> a) -> a -> Nat -> a
-  use f x n = if n == 0 then f x else use f x (n - 1)
-  main :: Int
-  main = case walkers of
-    Nil -> 3
-    Cons g _ -> if g (Cons 2147483648 (Cons 5 Nil)) 0 0 7 == 2147483653 then (if use (\x -> x) (2147483647 :: Nat) 0 == 2147483647 then 0 else 2) else 1
-"#;
+    let src = common::cinch_corpus::source("narrow_boundary", "a_csize_position_narrows_only_where_the_pointer_is_smaller");
     // `walk` is held in a list so it is a real unit rather than a body
     // the simplifier folded into `main`.
     let w32 = emit_wasm32("<test>", src);

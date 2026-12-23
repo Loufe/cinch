@@ -1,0 +1,82 @@
+-- | Kafka SASL/SCRAM-SHA-256 and SCRAM-SHA-512 wrapper delegating to stdlib
+-- `Crypto.Sasl.Scram`.
+
+import crypto/sasl/scram as S
+import data/bytes
+import data/core
+import data/nat
+import data/result
+import data/string hiding (
+  compare, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, load-le64-at,
+  load-u128-at, sb-len, sb-new
+)
+
+export Algo, Sha256, Sha512, mechanism-name
+export Session (..), ServerFirst (..), Verifier (..)
+export hash, hmac, salted-password, xor-bytes
+export new-session, client-first, parse-server-first
+export client-final, verify-server-final
+
+data Algo
+  | Sha256: Algo
+  | Sha512: Algo
+
+to-std-algo: Algo -> S/Algo
+to-std-algo a = case a of
+  Sha256 -> S/Sha256
+  Sha512 -> S/Sha512
+
+mechanism-name: Algo -> String
+mechanism-name algo = S/mechanism-name (to-std-algo algo) S/CbNone
+
+hash: Algo -> Bytes -> Bytes
+hash algo bs = S/hash (to-std-algo algo) bs
+
+hmac: Algo -> Bytes -> Bytes -> Bytes
+hmac algo key msg = S/hmac (to-std-algo algo) key msg
+
+salted-password: Algo -> Bytes -> Bytes -> Nat -> Result String Bytes
+salted-password algo pw salt iters = S/salted-password (to-std-algo algo) pw salt iters
+
+xor-bytes: Bytes -> Bytes -> Bytes
+xor-bytes a b = S/xor-bytes a b
+
+data Session = {
+  algo: Algo,
+  username: String,
+  password: String,
+  client-nonce: String,
+}
+data ServerFirst = {
+  full-nonce: String,
+  salt: Bytes,
+  iterations: Nat,
+}
+data Verifier = {
+  expected-server-sig: Bytes,
+}
+to-std-client: Session -> S/Client
+to-std-client sess = S/client-new (to-std-algo sess.algo) sess.username sess.password sess.client-nonce
+
+new-session: Algo -> String -> String -> String -> Session
+new-session a u p nonce =
+  Session { algo = a, username = u, password = p, client-nonce = nonce }
+
+client-first: Session -> Bytes
+client-first sess = S/client-first (to-std-client sess)
+
+parse-server-first: String -> Result String ServerFirst
+parse-server-first msg =
+  case S/parse-server-first msg of
+    Err e -> Err e
+    Ok sf -> Ok (ServerFirst { full-nonce = sf.full-nonce, salt = sf.salt, iterations = sf.iterations })
+
+client-final: Session -> Bytes -> Result String (Bytes, Verifier)
+client-final sess sf-bytes =
+  case S/client-final (to-std-client sess) sf-bytes of
+    Err e -> Err e
+    Ok (cf, v) -> Ok (cf, Verifier { expected-server-sig = v.expected-server-sig })
+
+verify-server-final: Verifier -> Bytes -> Result String Unit
+verify-server-final verifier sf-bytes =
+  S/client-verify-server (S/Verifier { expected-server-sig = verifier.expected-server-sig }) sf-bytes

@@ -5,9 +5,9 @@ Type-safe WebGL2 bindings and portable JavaScript host bridge for Cinch programs
 ## Modules
 
 - `WebGL` — top-level facade re-exporting all submodules.
-- `WebGL.Types` — strict value records (`GlColor4`, `GlViewport`, `GlVec2`, `GlVec3`, `GlVec4`).
+- `WebGL.Types` — strict value records (`GlColor4`, `GlViewport`, `types/Vec2`, `types/Vec3`, `types/Vec4`).
 - `WebGL.Enums` — WebGL2 / OpenGL ES 3.0 constants.
-- `WebGL.Handles` — region-scoped phantom handles (`WebGlProgram r`, `WebGlBuffer r tgt`, `WebGlUniform ty`).
+- `WebGL.Handles` — region-scoped phantom handles (`handles/Program r`, `handles/Buffer r tgt`, `handles/Uniform ty`).
 - `WebGL.Raw` — `foreign import ccall "cinch_webgl_*"` Wasm host imports.
 - `WebGL.Draw` — ergonomic shader compilation, uniform setters, zero-copy `Bytes` VBO uploads, and draw calls.
 

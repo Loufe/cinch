@@ -1,0 +1,156 @@
+-- | Exercise Effect.Flate streaming writer and reader adapters and offset/dict-limit helpers.
+import effect/stream as stream
+import effect/flate as effect-flate
+import data/bytes
+import data/bytes/build as build
+import data/list
+import data/machine
+import data/nat hiding (rem)
+import data/option hiding (from-list, map)
+import data/path (from-string)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/flate (writer-dict, flush, finish, writer-sink, writer-reset, reader-dict)
+import effect/fs as fs
+import effect/stream (
+  ByteReader, EncodingError, Closed, reader-from-bytes, writer-buffer, writer-bytes, read-all)
+import text/flate (
+  DefaultCompression, BestCompression, OutputLimitExceeded, decompress-at, decompress-dict-limit)
+
+-- | Load a file from disk.
+load: forall r. String -> [IO r] Bytes
+load p = case fs/read (from-string p) of
+  Ok b -> b
+  Err _ -> new 0
+
+-- | A fragmented source yielding at most 7 bytes per stream-read call.
+trickle-reader: Bytes -> Nat -> ByteReader
+trickle-reader buf pos = stream/reader (\n ->
+  if pos >= len buf then (Ok (new 0), trickle-reader buf pos)
+  else
+    let rem = len buf - pos in
+    let cap = (case checked-u64-to-i64 n of
+      Some n64 -> if n64 < 7 then (if 0 <= n64 then from-i64 n64 else 0) else 7
+      None -> 7) in
+    let take = if cap < rem then cap else rem in
+    let out = new take in
+    let u = if pos + take <= len buf then copy-range out buf 0 pos take else () in
+    (Ok out, trickle-reader buf (pos + take)))
+
+-- | Test chunked streaming write + sync flush + finish + incremental small-chunk read + reset.
+test-sync-stream: forall r. String -> [IO r] Bool
+test-sync-stream out-p =
+  let c1 = to-bytes "First streaming chunk with repeated words words words!\n" in
+  let c2 = to-bytes "Second streaming chunk referencing repeated words after sync flush!\n" in
+  let c3 = to-bytes "Third final chunk completing the raw DEFLATE stream." in
+  let full = to-bytes "First streaming chunk with repeated words words words!\nSecond streaming chunk referencing repeated words after sync flush!\nThird final chunk completing the raw DEFLATE stream." in
+  case effect-flate/writer DefaultCompression writer-buffer of
+    Err _ -> False
+    Ok w0 -> case effect-flate/write w0 c1 of
+      (Err _, _) -> False
+      (Ok n1, w1) -> case flush w1 of
+        (Err _, _) -> False
+        (Ok _, w2) -> case effect-flate/write w2 c2 of
+          (Err _, _) -> False
+          (Ok n2, w3) -> case flush w3 of
+            (Err _, _) -> False
+            (Ok _, w4) -> case effect-flate/write w4 c3 of
+              (Err _, _) -> False
+              (Ok n3, w5) -> case finish w5 of
+                (Err _, _) -> False
+                (Ok _, w6) ->
+                  -- Idempotent second finish, and write after finish yields StreamClosed.
+                  case finish w6 of
+                    (Err _, _) -> False
+                    (Ok _, w7) -> case effect-flate/write w7 c1 of
+                      (Err (Closed _), _) ->
+                        case writer-bytes (writer-sink w7) of
+                          None -> False
+                          Some packed -> case fs/write (from-string out-p) packed of
+                            Err _ -> False
+                            Ok _ ->
+                              -- Read back incrementally in tiny 13-byte chunks from a 7-byte fragmented source with trailing bytes!
+                              let with-trail = build/concat [packed, to-bytes "TRAILING"] in
+                              case read-all 13 (effect-flate/reader (trickle-reader with-trail 0)) of
+                                (Err _, _) -> False
+                                (Ok got, _) ->
+                                  -- Also verify flate-decompress-at with leading prefix + trailing bytes!
+                                  let framed = build/concat [to-bytes "HDR:", packed, to-bytes ":END"] in
+                                  let at-ok = (case decompress-at framed 4 of
+                                    Ok (dec, next) -> dec == full && next == 4 + len packed
+                                    Err _ -> False) in
+                                  -- Also verify flate-writer-reset on a fresh sink!
+                                  let w-reset = writer-reset w7 writer-buffer in
+                                  case effect-flate/write w-reset c1 of
+                                    (Err _, _) -> False
+                                    (Ok _, wr1) -> case finish wr1 of
+                                      (Err _, _) -> False
+                                      (Ok _, wr2) -> case writer-bytes (writer-sink wr2) of
+                                        None -> False
+                                        Some p2 -> case read-all 7 (effect-flate/reader (reader-from-bytes p2)) of
+                                          (Ok g2, _) -> got == full && at-ok && g2 == c1 && n1 == len c1 && n2 == len c2 && n3 == len c3
+                                          _ -> False
+                      _ -> False
+
+-- | Test preset dictionary streaming writer + reader and bounded dict decompression.
+test-dict-stream: forall r. [IO r] Bool
+test-dict-stream =
+  let dict = to-bytes "PRESET-DICTIONARY-CONTENT-FOR-STREAMING-DEFLATE-ADAPTERS-1234567890" in
+  let msg = to-bytes "prefix PRESET-DICTIONARY-CONTENT-FOR-STREAMING-DEFLATE-ADAPTERS-1234567890 suffix" in
+  case writer-dict BestCompression dict writer-buffer of
+    Err _ -> False
+    Ok w0 -> case effect-flate/write w0 msg of
+      (Err _, _) -> False
+      (Ok _, w1) -> case finish w1 of
+        (Err _, _) -> False
+        (Ok _, w2) -> case writer-bytes (writer-sink w2) of
+          None -> False
+          Some packed ->
+            let lim-over = (case decompress-dict-limit 10 dict packed of Err OutputLimitExceeded -> True; _ -> False) in
+            let lim-ok = (case decompress-dict-limit (len msg) dict packed of Ok (d, _) -> d == msg; _ -> False) in
+            case read-all 11 (reader-dict dict (trickle-reader packed 0)) of
+              (Ok got, _) -> got == msg && lim-over && lim-ok
+              _ -> False
+
+-- | Test multi-block >64 KiB streaming roundtrip, output limit, and corrupt/truncated stream errors.
+test-large-and-errors: forall r. String -> String -> [IO r] Bool
+test-large-and-errors in-p out-p =
+  let big = load in-p in
+  case effect-flate/writer DefaultCompression writer-buffer of
+    Err _ -> False
+    Ok w0 -> case effect-flate/write w0 big of
+      (Err _, _) -> False
+      (Ok _, w1) -> case finish w1 of
+        (Err _, _) -> False
+        (Ok _, w2) -> case writer-bytes (writer-sink w2) of
+          None -> False
+          Some packed -> case fs/write (from-string out-p) packed of
+            Err _ -> False
+            Ok _ ->
+              let full-ok = (case read-all 4096 (effect-flate/reader (reader-from-bytes packed)) of
+                (Ok got, _) -> got == big
+                _ -> False) in
+              let limit-err = (case read-all 4096 (effect-flate/reader-limit 1000 (new 0) (reader-from-bytes packed)) of
+                (Err (EncodingError _ _ _), _) -> True
+                _ -> False) in
+              let trunc-err = (case read-all 64 (effect-flate/reader (reader-from-bytes (from-u8s [1, 4]))) of
+                (Err (EncodingError _ _ _), _) -> True
+                _ -> False) in
+              let corrupt-err = (case read-all 64 (effect-flate/reader (reader-from-bytes (from-u8s [7, 0]))) of
+                (Err (EncodingError _ _ _), _) -> True
+                _ -> False) in
+              full-ok && limit-err && trunc-err && corrupt-err
+
+-- | Return first failing index, or 200 when all pass.
+run-all: forall r. List ( [IO r] Bool) -> Int -> [IO r] Int
+run-all xs i = case xs of
+  Nil -> 200
+  Cons f rest -> if f () then run-all rest (i + 1) else i
+
+-- | Run all streaming checks.
+main: [IO r] Int
+main = run-all [
+    (\x -> test-sync-stream {{sync_out}}),
+    (\x -> test-dict-stream),
+    (\x -> test-large-and-errors {{big_in}} {{big_out}})
+  ] 0

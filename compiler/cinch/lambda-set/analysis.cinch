@@ -1,0 +1,1496 @@
+import algebra/monoid (Monoid, mempty)
+import algebra/semigroup
+import category/foldable (all, elem)
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (
+  CAlternative, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar, CDischarge,
+  CEArgumentsEnd, CEGiven, CEInstance
+)
+import cinch/core/syntax (
+  CErasedApply, CForget, CGuard, CHandle, CHandler, CHandlerOperation, CIf, CInt, CJoin, CLambda,
+  CLet, CLocal
+)
+import cinch/core/syntax (
+  CMemoScope, CMethod, CPAs, CPChar, CPConstructor, CPErasedValue, CPField, CPInt, CPProof,
+  CPString, CPSymbol, CPTuple
+)
+import cinch/core/syntax (
+  CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProved, CQualElim, CQualIntro, CQualifiedUse,
+  CRecursiveBinding, CRecursiveFunctions, CRecursiveValues
+)
+import cinch/core/syntax (
+  CRefine, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith, CoreEvidence,
+  CorePattern
+)
+import cinch/core/syntax (CoreTerm, core-type, handler-abort-mask, handler-capture-mask)
+import cinch/instance (CoreDictionaryField, CoreInstance)
+import cinch/nominal (GlobalSymbol)
+import cinch/nominal (interface-global)
+import cinch/object (
+  LssTarget, LssUnitSummary, RuntimeObject, RuntimeUnit, object-exported-unit,
+  object-exported-units, object-lss-summaries
+)
+import cinch/partial-eval/domain (
+  pe-arg-list, pe-base, pe-bool-ty, pe-has-usage-arrow, pe-method-op, pe-named, pe-parse-int,
+  pe-rebuild-spine, pe-spine, pe-unit-ty
+)
+import cinch/partial-eval/online (pe-pat-fields-list)
+import cinch/partial-eval/spec (
+  pe-all-var-or-wild, pe-all-word-types, pe-in-string-set, pe-is-word-type, pe-nat-in
+)
+import cinch/type (mono, scheme-body, scheme-params, scheme-requirements)
+import cinch/type/syntax (KType, UApp, UCon, UFun, UFunEff, UPi, UType)
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list (drop, is-empty, length-nat, map, replicate, take)
+import data/list as list
+import data/nat (from-int)
+import data/string (concat-all)
+import data/string as string
+import relation/eq (Eq, (/=), (==))
+import text/lex/token (Span)
+import text/scan (string-starts-with)
+import text/show (nat-to-string)
+
+export LssCtorKnown, LssCtorSet, LssCtorTop, LssCtx (..), LssDefInfo (..), LssDictKnown, LssDictSet,
+  LssDictTop
+export LssLam (..), LssLamKnown, LssLamOpen, LssLamSet, LssLamTop, LssSingleCtor (..),
+  LssState (..), LssStats (..)
+export LssVal (..), lss-all-in-closed-web, lss-apply-lams, lss-bind-all-top, lss-bind-args-lr,
+  lss-bind-pat, lss-bind-pat-list
+export lss-build-closure-cond, lss-bot, lss-build-cascade, lss-classify-fields,
+  lss-clauses-have-indirect, lss-closure-env-info, lss-closure-is-info, lss-ctor-top-val
+export lss-empty-stats, lss-env-set, lss-eval-closure-env, lss-eval-defs, lss-eval-dict-use,
+  lss-eval-method, lss-ext-defs-info, lss-ext-supported, lss-imported-summary
+export lss-ext-overapply-ok, lss-extract-trivial-partial, lss-filter-excluded, lss-fixpoint,
+  lss-fun-chain, lss-index-defs-info, lss-index-instances, lss-init-state
+export lss-is-fun-ty, lss-is-pure-spine, lss-is-scalar-prim-op, lss-is-trivial-arg, lss-join,
+  lss-join-matching-sites, lss-narrow-closure-is
+export lss-parse-slot-idx, lss-program-has-indirect, lss-provider-lss, lss-rebuild-curried-call,
+  lss-rec-env, lss-ro-imported-summary, lss-stats-add
+export lss-stats-summary, lss-targets-distinct-names, lss-targets-valid, lss-tkey, lss-top
+export lss-ty-has-arrow
+
+data LssLam = {
+  fn-name: String,
+  env-len: Nat,
+}
+data LssLamSet
+  | LssLamKnown: list/List LssLam -> LssLamSet
+  | LssLamOpen: list/List LssLam -> LssLamSet
+  | LssLamTop: LssLamSet
+
+data LssCtorSet
+  | LssCtorTop: LssCtorSet
+  | LssCtorKnown: list/List Nat -> LssCtorSet
+
+data LssDictSet
+  | LssDictTop: LssDictSet
+  | LssDictKnown: list/List String -> LssDictSet
+
+data LssVal = {
+  lams: LssLamSet,
+  ctors: LssCtorSet,
+  dicts: LssDictSet,
+}
+data LssDefInfo = {
+  def-name: String,
+  def-ty: UType,
+  arity: Nat,
+  param-tys: list/List UType,
+  ret-ty: UType,
+  eligible-target: Bool,
+  is-mono-plain: Bool,
+  is-external: Bool,
+  forwarding-head: Option CoreTerm,
+}
+data LssStats = {
+  st-devirt-calls: Nat,
+  st-guarded-calls: Nat,
+  st-poly-clones: Nat,
+  st-factory-clones: Nat,
+  st-dicts-concretized: Nat,
+  st-webs-obj: Nat,
+  st-webs-raw: Nat,
+  st-webs-enum: Nat,
+  st-webs-adt: Nat,
+  st-pruned-slots: Nat,
+  st-deduped-slots: Nat,
+  st-flattened-slots: Nat,
+  st-contified: Nat,
+  st-remaining-apply: Nat,
+  st-loss: Option String,
+}
+lss-empty-stats: LssStats
+lss-empty-stats = LssStats 0 0 0 0 0 0 0 0 0 0 0 0 0 0 None
+
+lss-stats-add: LssStats -> LssStats -> LssStats
+lss-stats-add a b = LssStats
+  (a.st-devirt-calls + b.st-devirt-calls)
+  (a.st-guarded-calls + b.st-guarded-calls)
+  (a.st-poly-clones + b.st-poly-clones)
+  (a.st-factory-clones + b.st-factory-clones)
+  (a.st-dicts-concretized + b.st-dicts-concretized)
+  (a.st-webs-obj + b.st-webs-obj)
+  (a.st-webs-raw + b.st-webs-raw)
+  (a.st-webs-enum + b.st-webs-enum)
+  (a.st-webs-adt + b.st-webs-adt)
+  (a.st-pruned-slots + b.st-pruned-slots)
+  (a.st-deduped-slots + b.st-deduped-slots)
+  (a.st-flattened-slots + b.st-flattened-slots)
+  (a.st-contified + b.st-contified)
+  (a.st-remaining-apply + b.st-remaining-apply)
+  (case a.st-loss of None -> b.st-loss; Some loss -> Some loss)
+
+instance Semigroup_LssStats: Semigroup LssStats
+  (<>) a b = lss-stats-add a b
+
+instance Monoid_LssStats: Monoid LssStats
+  mempty = lss-empty-stats
+
+lss-stats-summary: LssStats -> String
+lss-stats-summary st = concat-all
+  ["lss stats: devirt=", nat-to-string (st.st-devirt-calls)
+  , " guarded=", nat-to-string (st.st-guarded-calls)
+  , " poly=", nat-to-string (st.st-poly-clones)
+  , " factory=", nat-to-string (st.st-factory-clones)
+  , " dicts=", nat-to-string (st.st-dicts-concretized)
+  , " webs(obj=", nat-to-string (st.st-webs-obj)
+  , ",raw=", nat-to-string (st.st-webs-raw)
+  , ",enum=", nat-to-string (st.st-webs-enum)
+  , ",adt=", nat-to-string (st.st-webs-adt)
+  , ") slots(pruned=", nat-to-string (st.st-pruned-slots)
+  , ",dedup=", nat-to-string (st.st-deduped-slots)
+  , ",flat=", nat-to-string (st.st-flattened-slots)
+  , ") contified=", nat-to-string (st.st-contified)
+  , " remaining_apply=", nat-to-string (st.st-remaining-apply)
+  , (case st.st-loss of None -> ""; Some loss -> "\nlss first-loss: " <> loss)
+  ]
+
+data LssSingleCtor = {
+  sc-ctor: String,
+  sc-tys: list/List UType,
+  sc-data: String,
+}
+data LssCtx = {
+  ctors: HashMap String Nat,
+  defs-info: HashMap String LssDefInfo,
+  non-words: HashMap String Bool,
+  inst-methods: HashMap String (list/List (Nat, String)),
+  nullary-ctors: HashMap String Bool,
+  single-ctors: HashMap String LssSingleCtor,
+  closed-web-keys: HashMap String Bool,
+  imported-lss: HashMap String LssUnitSummary,
+}
+data LssState = {
+  fn-params: HashMap String (list/List LssVal),
+  fn-ret: HashMap String LssVal,
+  ctor-tag: HashMap Nat String,
+  ctor-fields: HashMap Nat (list/List LssVal),
+  escaped-sites: HashMap Nat Nat,
+  escaped-lams: HashMap String Bool,
+  changed: Bool,
+  owner: String,
+  first-loss: Option String,
+}
+lss-bot: LssVal
+lss-bot = LssVal (LssLamKnown []) (LssCtorKnown []) (LssDictKnown [])
+
+lss-top: LssVal
+lss-top = LssVal (LssLamOpen []) LssCtorTop LssDictTop
+
+lss-ctor-top-val: LssVal
+lss-ctor-top-val = LssVal (LssLamKnown []) LssCtorTop LssDictTop
+
+lss-is-bot: LssVal -> Bool
+lss-is-bot v = case (v.lams, v.ctors, v.dicts) of
+  (LssLamKnown [], LssCtorKnown [], LssDictKnown []) -> True
+  other -> False
+
+lss-has-known: LssVal -> Bool
+lss-has-known v =
+  let hl = case v.lams of LssLamKnown (_ : _) -> True; LssLamOpen (_ : _) -> True; other -> False in
+  let hc = case v.ctors of LssCtorKnown (_ : _) -> True; other -> False in
+  let hd = case v.dicts of LssDictKnown (_ : _) -> True; other -> False in
+  hl || hc || hd
+
+-- 0 = all bot (no closures), 1 = only bot/Top (over-approximate as CtorTop),
+-- 2 = at least one field holds a known non-empty lambda or ctor site.
+lss-classify-fields: list/List LssVal -> Nat
+lss-classify-fields xs = case xs of
+  [] -> 0
+  first : rest ->
+    if lss-has-known first then 2
+    else
+      let r = lss-classify-fields rest in
+      if r == 2 then 2
+      else if lss-is-bot first then r
+      else 1
+
+lss-env-set: Nat -> LssVal -> HashMap Nat LssVal -> HashMap Nat LssVal
+lss-env-set id val env =
+  if lss-is-bot val then
+    (case hash-map/lookup id env of
+      Some _ -> hash-map/insert id lss-bot env
+      None -> env)
+  else hash-map/insert id val env
+
+lss-lam-eq: LssLam -> LssLam -> Bool
+lss-lam-eq a b = a.fn-name == b.fn-name && a.env-len == b.env-len
+
+instance Eq_LssLam: Eq LssLam
+  (==) a b = lss-lam-eq a b
+  (/=) a b = not (lss-lam-eq a b)
+
+lss-lamset-eq: LssLamSet -> LssLamSet -> Bool
+lss-lamset-eq a b = case (a, b) of
+  (LssLamTop, LssLamTop) -> True
+  (LssLamKnown xs, LssLamKnown ys) -> xs == ys
+  (LssLamOpen xs, LssLamOpen ys) -> xs == ys
+  _ -> False
+
+instance Eq_LssLamSet: Eq LssLamSet
+  (==) a b = lss-lamset-eq a b
+  (/=) a b = not (lss-lamset-eq a b)
+
+lss-ctorset-eq: LssCtorSet -> LssCtorSet -> Bool
+lss-ctorset-eq a b = case (a, b) of
+  (LssCtorTop, LssCtorTop) -> True
+  (LssCtorKnown xs, LssCtorKnown ys) -> xs == ys
+  _ -> False
+
+instance Eq_LssCtorSet: Eq LssCtorSet
+  (==) a b = lss-ctorset-eq a b
+  (/=) a b = not (lss-ctorset-eq a b)
+
+lss-dictset-eq: LssDictSet -> LssDictSet -> Bool
+lss-dictset-eq a b = case (a, b) of
+  (LssDictTop, LssDictTop) -> True
+  (LssDictKnown xs, LssDictKnown ys) -> xs == ys
+  _ -> False
+
+instance Eq_LssDictSet: Eq LssDictSet
+  (==) a b = lss-dictset-eq a b
+  (/=) a b = not (lss-dictset-eq a b)
+
+lss-val-eq: LssVal -> LssVal -> Bool
+lss-val-eq a b = a.lams == b.lams && a.ctors == b.ctors && a.dicts == b.dicts
+
+instance Eq_LssVal: Eq LssVal
+  (==) a b = lss-val-eq a b
+  (/=) a b = not (lss-val-eq a b)
+
+lss-merge-strs: list/List String -> list/List String -> Option (list/List String)
+lss-merge-strs acc xs = case xs of
+  [] -> Some acc
+  first : rest ->
+    if elem first acc then lss-merge-strs acc rest
+    else if length-nat acc >= 8 then None
+    else lss-merge-strs (acc <> [first]) rest
+
+lss-join-dicts: LssDictSet -> LssDictSet -> LssDictSet
+lss-join-dicts a b = case (a, b) of
+  (LssDictTop, _) -> LssDictTop
+  (_, LssDictTop) -> LssDictTop
+  (LssDictKnown [], _) -> b
+  (_, LssDictKnown []) -> a
+  (LssDictKnown xs, LssDictKnown ys) -> case lss-merge-strs xs ys of
+    Some merged -> LssDictKnown merged
+    None -> LssDictTop
+
+lss-merge-lams: list/List LssLam -> list/List LssLam -> Option (list/List LssLam)
+lss-merge-lams acc xs = case xs of
+  [] -> Some acc
+  first : rest ->
+    if elem first acc then lss-merge-lams acc rest
+    else if length-nat acc >= 16 then None
+    else lss-merge-lams (acc <> [first]) rest
+
+lss-merge-nats: list/List Nat -> list/List Nat -> Option (list/List Nat)
+lss-merge-nats acc xs = case xs of
+  [] -> Some acc
+  first : rest ->
+    if pe-nat-in first acc then lss-merge-nats acc rest
+    else if length-nat acc >= 16 then None
+    else lss-merge-nats (acc <> [first]) rest
+
+lss-join-lams: LssLamSet -> LssLamSet -> LssLamSet
+lss-join-lams a b = case (a, b) of
+  (LssLamTop, _) -> LssLamTop
+  (_, LssLamTop) -> LssLamTop
+  (LssLamKnown [], _) -> b
+  (_, LssLamKnown []) -> a
+  (LssLamKnown xs, LssLamKnown ys) -> case lss-merge-lams xs ys of
+    Some merged -> LssLamKnown merged
+    None -> LssLamTop
+  (LssLamOpen xs, LssLamOpen ys) -> case lss-merge-lams xs ys of
+    Some merged -> LssLamOpen merged
+    None -> LssLamTop
+  (LssLamOpen xs, LssLamKnown ys) -> case lss-merge-lams xs ys of
+    Some merged -> LssLamOpen merged
+    None -> LssLamTop
+  (LssLamKnown xs, LssLamOpen ys) -> case lss-merge-lams xs ys of
+    Some merged -> LssLamOpen merged
+    None -> LssLamTop
+
+lss-join-ctors: LssCtorSet -> LssCtorSet -> LssCtorSet
+lss-join-ctors a b = case (a, b) of
+  (LssCtorTop, _) -> LssCtorTop
+  (_, LssCtorTop) -> LssCtorTop
+  (LssCtorKnown [], _) -> b
+  (_, LssCtorKnown []) -> a
+  (LssCtorKnown xs, LssCtorKnown ys) -> case lss-merge-nats xs ys of
+    Some merged -> LssCtorKnown merged
+    None -> LssCtorTop
+
+lss-join: LssVal -> LssVal -> LssVal
+lss-join a b =
+  if lss-is-bot a then b
+  else if lss-is-bot b then a
+  else LssVal (lss-join-lams (a.lams) (b.lams)) (lss-join-ctors (a.ctors) (b.ctors)) (lss-join-dicts (a.dicts) (b.dicts))
+
+instance Semigroup_LssLamSet: Semigroup LssLamSet
+  (<>) a b = lss-join-lams a b
+
+instance Monoid_LssLamSet: Monoid LssLamSet
+  mempty = LssLamKnown []
+
+instance Semigroup_LssCtorSet: Semigroup LssCtorSet
+  (<>) a b = lss-join-ctors a b
+
+instance Monoid_LssCtorSet: Monoid LssCtorSet
+  mempty = LssCtorKnown []
+
+instance Semigroup_LssDictSet: Semigroup LssDictSet
+  (<>) a b = lss-join-dicts a b
+
+instance Monoid_LssDictSet: Monoid LssDictSet
+  mempty = LssDictKnown []
+
+instance Semigroup_LssVal: Semigroup LssVal
+  (<>) a b = lss-join a b
+
+instance Monoid_LssVal: Monoid LssVal
+  mempty = lss-bot
+
+lss-join-lists: list/List LssVal -> list/List LssVal -> list/List LssVal
+lss-join-lists xs ys = case (xs, ys) of
+  (a : arest, b : brest) -> (lss-join a b) : (lss-join-lists arest brest)
+  ([], rest) -> rest
+  (rest, []) -> rest
+
+lss-join-slice: Nat -> list/List LssVal -> list/List LssVal -> list/List LssVal
+lss-join-slice offset incoming existing = case existing of
+  [] -> []
+  cur : rest ->
+    if offset > 0 then cur : (lss-join-slice (offset - 1) incoming rest)
+    else case incoming of
+      [] -> existing
+      v : vs -> (lss-join cur v) : (lss-join-slice 0 vs rest)
+
+lss-pat-type: CorePattern -> UType
+lss-pat-type p = case p of
+  CPWild _ ty -> ty
+  CPVar _ ty _ _ -> ty
+  CPAs _ ty _ _ _ -> ty
+  CPConstructor _ ty _ _ _ _ -> ty
+  CPTuple _ ty _ -> ty
+  CPInt _ ty _ -> ty
+  CPString _ ty _ -> ty
+  CPChar _ ty _ -> ty
+  CPSymbol _ ty _ -> ty
+  CPProof _ ty _ _ -> ty
+  CPErasedValue _ ty _ _ -> ty
+  other -> pe-unit-ty
+
+lss-dict-field-slots: list/List CoreDictionaryField -> list/List (Nat, String)
+lss-dict-field-slots fields = map (\f -> let ff = (f: CoreDictionaryField) in (ff.field-slot, (ff.field-definition).name)) fields
+
+lss-add-inst-method-set: list/List (Nat, String) -> HashMap String Bool -> HashMap String Bool
+lss-add-inst-method-set slots acc = foldl (\a (_, fname) -> hash-map/insert fname True a) acc slots
+
+lss-index-instances: list/List CoreInstance -> (HashMap String (list/List (Nat, String)), HashMap String Bool) -> (HashMap String (list/List (Nat, String)), HashMap String Bool)
+lss-index-instances instances (methods-map, method-set) = case instances of
+  [] -> (methods-map, method-set)
+  inst : rest ->
+    let sc = inst.scheme in
+    let mono = case (scheme-params sc, scheme-requirements sc) of ([], []) -> True; other -> False in
+    let next = if mono then (
+          let slots = lss-dict-field-slots (inst.fields) in
+          (hash-map/insert (inst.name) slots methods-map, lss-add-inst-method-set slots method-set)
+        ) else (methods-map, method-set) in
+    lss-index-instances rest next
+
+-- Only positional forwarding is transparent. A local head consumes the
+-- first formal, while a global head consumes no formals itself.
+positional: list/List CorePattern -> list/List CoreTerm -> Bool
+positional pats args = case (pats, args) of
+  ([], []) -> True
+  ((CPVar _ _ id _) : ps, (CLocal _ _ key _ []) : xs) -> id == key && positional ps xs
+  _ -> False
+
+detect-forwarder: list/List CorePattern -> CoreTerm -> Option CoreTerm
+detect-forwarder pats body = case pe-spine body [] of
+  (head, args) -> case head of
+    CLocal _ _ _ _ [] | positional pats (head : args) -> Some head
+    CUse _ _ _ _ [] | positional pats args -> Some head
+    _ -> None
+
+lss-index-defs-info: HashMap String Bool -> HashMap String Bool -> HashMap String Bool -> list/List CoreDefinition -> HashMap String LssDefInfo -> HashMap String LssDefInfo
+lss-index-defs-info non-words opaque-set inst-method-set defs acc = case defs of
+  [] -> acc
+  d : rest ->
+    let is-mono-plain =
+          (case (scheme-params (d.scheme), scheme-requirements (d.scheme), d.givens, d.openings, d.private-types) of
+            ([], [], [], [], []) -> True
+            other -> False) in
+    let is-mono-inst-method =
+          pe-in-string-set (d.name) inst-method-set
+            && (case (scheme-params (d.scheme), scheme-requirements (d.scheme), d.givens, d.openings, d.private-types) of
+                  ([], [_], [_], [], []) -> True
+                  ([], [], [], [], []) -> True
+                  other -> False) in
+    let next = case d.clauses of
+          [] -> acc
+          (CoreClause _ pats body) : more ->
+            let ar = length-nat pats in
+            let ptys = map lss-pat-type pats in
+            let rty = core-type body in
+            let single-clause = (case more of [] -> True; other -> False) in
+            let elig = (is-mono-plain || is-mono-inst-method)
+                  && single-clause
+                  && ar > 0
+                  && (not (pe-in-string-set (d.name) opaque-set) || pe-in-string-set (d.name) inst-method-set)
+                  && not (pe-has-usage-arrow (scheme-body (d.scheme)))
+                  && pe-all-var-or-wild pats
+                  && pe-all-word-types non-words ptys
+                  && pe-is-word-type non-words rty in
+            let forward = if elig && is-mono-plain && lss-is-fun-ty rty && lss-is-pure-spine body
+                  then detect-forwarder pats body else None
+                info = LssDefInfo (d.name) (scheme-body (d.scheme)) ar ptys rty elig is-mono-plain False forward in
+            hash-map/insert (d.name) info acc in
+    lss-index-defs-info non-words opaque-set inst-method-set rest next
+
+lss-ext-single-word-code: Nat -> Bool
+lss-ext-single-word-code code = code == 0 || code == 1 || code == 2
+
+lss-ext-synth-param-ty: Nat -> UType
+lss-ext-synth-param-ty code =
+  if code == 0 then UCon "I64" KType
+  else if code == 1 then UCon "String" KType
+  else UCon "Int" KType
+
+lss-ext-synth-ret-ty: Option Nat -> UType
+lss-ext-synth-ret-ty res-opt = case res-opt of
+  Some 0 -> UCon "I64" KType
+  Some 2 -> UCon "Int" KType
+  other -> UFun (UCon "I64" KType) (UCon "I64" KType)
+
+lss-ext-supported: RuntimeUnit -> Bool
+lss-ext-supported u =
+  let ok-res = case u.result of Some c -> lss-ext-single-word-code c; None -> True in
+  ok-res && all lss-ext-single-word-code (u.params)
+
+-- A summary consumer needs only the matching ABI, never the synthesized
+-- function types used by the full flow analysis.
+lss-imported-summary: Option RuntimeObject -> String -> Nat -> Option LssUnitSummary
+lss-imported-summary provider name arity = case provider of
+  None -> None
+  Some obj -> case hash-map/lookup name (object-lss-summaries obj) of
+    None -> None
+    Some summary -> case object-exported-unit name obj of
+      Some u | length-nat (u.params) == arity && lss-ext-supported u -> Some summary
+      other -> None
+
+lss-index-ext-units: list/List RuntimeUnit -> HashMap String LssDefInfo -> HashMap String LssDefInfo
+lss-index-ext-units units acc = case units of
+  [] -> acc
+  u : rest ->
+    let i-name = interface-global (u.symbol) in
+    let next = case hash-map/lookup i-name acc of
+          Some _ -> acc
+          None ->
+            if lss-ext-supported u then
+              let ptys = map lss-ext-synth-param-ty (u.params)
+                  rty = lss-ext-synth-ret-ty (u.result)
+                  fty = lss-fun-chain ptys rty
+              in hash-map/insert i-name (LssDefInfo i-name fty (length-nat (u.params)) ptys rty True False True None) acc
+            else acc in
+    lss-index-ext-units rest next
+
+lss-ext-defs-info: Option RuntimeObject -> HashMap String LssDefInfo -> HashMap String LssDefInfo
+lss-ext-defs-info provider defs-info = case provider of
+  None -> defs-info
+  Some obj -> lss-index-ext-units (object-exported-units obj) defs-info
+
+lss-provider-lss: Option RuntimeObject -> HashMap String LssUnitSummary
+lss-provider-lss provider = case provider of
+  None -> empty
+  Some obj -> object-lss-summaries obj
+
+-- Fast pre-check: skip 0-CFA entirely if no monomorphic def has any indirect `CApply`.
+lss-is-pure-spine: CoreTerm -> Bool
+lss-is-pure-spine term = case term of
+  CApply _ _ f _ -> lss-is-pure-spine f
+  CApplyEff _ _ _ _ _ -> False
+  other -> True
+
+lss-is-indirect-head: HashMap String Nat -> HashMap String LssDefInfo -> CoreTerm -> Nat -> Bool
+lss-is-indirect-head ctors defs-info head nargs = case head of
+  CUse _ _ _ "constructor" _ -> False
+  CUse _ _ (GlobalSymbol gname) "value" _ ->
+    if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then False
+    else case hash-map/lookup gname defs-info of
+      Some info -> nargs > info.arity
+      None -> False
+  CUse _ _ _ _ _ -> False
+  CMethod _ _ _ _ _ _ [CEGiven _ _ _] -> True
+  CMethod _ _ _ _ _ _ _ -> False
+  CQualifiedUse _ _ _ _ _ _ -> False
+  CLambda _ _ _ _ -> False
+  other -> True
+
+#[diverges]
+lss-term-has-indirect: HashMap String Nat -> HashMap String LssDefInfo -> CoreTerm -> Bool
+lss-term-has-indirect ctors defs-info term = case term of
+  CApply _ _ _ _ ->
+    case pe-spine term [] of
+      (head, args) ->
+        lss-is-indirect-head ctors defs-info head (length-nat args)
+          || lss-term-has-indirect ctors defs-info head
+          || lss-list-has-indirect ctors defs-info args
+  CApplyEff _ _ _ f x -> lss-term-has-indirect ctors defs-info f || lss-term-has-indirect ctors defs-info x
+  CLet _ _ _ _ _ r b -> lss-term-has-indirect ctors defs-info r || lss-term-has-indirect ctors defs-info b
+  CLambda _ _ _ b -> lss-term-has-indirect ctors defs-info b
+  CIf _ _ c y n -> lss-term-has-indirect ctors defs-info c || lss-term-has-indirect ctors defs-info y || lss-term-has-indirect ctors defs-info n
+  CCase _ _ s alts -> lss-term-has-indirect ctors defs-info s || lss-term-has-indirect ctors defs-info alts
+  CAlternative _ _ b r -> lss-term-has-indirect ctors defs-info b || lss-term-has-indirect ctors defs-info r
+  CGuard _ _ g b -> lss-term-has-indirect ctors defs-info g || lss-term-has-indirect ctors defs-info b
+  CTuple _ _ fs -> lss-term-has-indirect ctors defs-info fs
+  CPrimitive _ _ _ args -> lss-term-has-indirect ctors defs-info args
+  CArgument _ a r -> lss-term-has-indirect ctors defs-info a || lss-term-has-indirect ctors defs-info r
+  CProved _ _ _ b -> lss-term-has-indirect ctors defs-info b
+  CRefine _ _ _ b -> lss-term-has-indirect ctors defs-info b
+  CForget _ _ b -> lss-term-has-indirect ctors defs-info b
+  CCast _ _ b -> lss-term-has-indirect ctors defs-info b
+  CRequire _ _ b -> lss-term-has-indirect ctors defs-info b
+  CDischarge _ _ _ _ b -> lss-term-has-indirect ctors defs-info b
+  CWith _ _ _ v b -> lss-term-has-indirect ctors defs-info v || lss-term-has-indirect ctors defs-info b
+  CRecursiveFunctions _ _ ms b -> lss-term-has-indirect ctors defs-info ms || lss-term-has-indirect ctors defs-info b
+  CRecursiveValues _ _ _ ms b -> lss-term-has-indirect ctors defs-info ms || lss-term-has-indirect ctors defs-info b
+  CRecursiveBinding _ _ val rest -> lss-term-has-indirect ctors defs-info val || lss-term-has-indirect ctors defs-info rest
+  CHandle _ _ _ _ b h -> lss-term-has-indirect ctors defs-info b || lss-term-has-indirect ctors defs-info h
+  CHandler _ _ r ops -> lss-term-has-indirect ctors defs-info r || lss-term-has-indirect ctors defs-info ops
+  CHandlerOperation _ _ _ _ cl rest -> lss-term-has-indirect ctors defs-info cl || lss-term-has-indirect ctors defs-info rest
+  CScope _ _ _ _ cb -> lss-term-has-indirect ctors defs-info cb
+  CMemoScope _ _ _ b -> lss-term-has-indirect ctors defs-info b
+  CSpawn _ _ _ b -> lss-term-has-indirect ctors defs-info b
+  CJoin _ _ _ h -> lss-term-has-indirect ctors defs-info h
+  CErasedApply _ _ _ f w -> lss-term-has-indirect ctors defs-info f || lss-term-has-indirect ctors defs-info w
+  other -> False
+
+#[diverges]
+lss-list-has-indirect: HashMap String Nat -> HashMap String LssDefInfo -> list/List CoreTerm -> Bool
+lss-list-has-indirect ctors defs-info xs = any (\first -> lss-term-has-indirect ctors defs-info first) xs
+
+lss-clauses-have-indirect: HashMap String Nat -> HashMap String LssDefInfo -> list/List CoreClause -> Bool
+lss-clauses-have-indirect ctors defs-info cls = any (\c -> case c of CoreClause _ _ b -> lss-term-has-indirect ctors defs-info b) cls
+
+lss-program-has-indirect: HashMap String Nat -> HashMap String LssDefInfo -> list/List CoreDefinition -> Bool
+lss-program-has-indirect ctors defs-info defs = any (\d ->
+  let dd = (d: CoreDefinition) in
+  case hash-map/lookup (dd.name) defs-info of
+    Some info -> info.is-mono-plain && lss-clauses-have-indirect ctors defs-info (dd.clauses)
+    None -> False) defs
+
+-- State update helpers (sparse: bot values skip HashMap allocations)
+lss-init-state: HashMap String Bool -> HashMap String LssDefInfo -> list/List CoreDefinition -> LssState -> LssState
+lss-init-state opaque-set defs-info defs st = case defs of
+  [] -> st
+  d : rest ->
+    let next = case hash-map/lookup (d.name) defs-info of
+          None -> st
+          Some info ->
+            let is-entry = d.name == "main" || d.name == "Main.main"
+                  || pe-in-string-set (d.name) opaque-set
+                  || not (info.is-mono-plain) in
+            let init-p = replicate (info.arity) (if is-entry then lss-top else lss-bot) in
+            LssState
+              (hash-map/insert (d.name) init-p (st.fn-params))
+              (st.fn-ret)
+              (st.ctor-tag)
+              (st.ctor-fields)
+              (st.escaped-sites)
+              (st.escaped-lams)
+              (st.changed) (st.owner) (st.first-loss) in
+    lss-init-state opaque-set defs-info rest next
+
+lss-join-fn-params: String -> Nat -> list/List LssVal -> LssState -> LssState
+lss-join-fn-params fname offset incoming st =
+  if all lss-is-bot incoming then st
+  else case hash-map/lookup fname (st.fn-params) of
+    None -> st
+    Some old ->
+      let updated = lss-join-slice offset incoming old in
+      if old == updated then st
+      else LssState (hash-map/insert fname updated (st.fn-params)) (st.fn-ret) (st.ctor-tag) (st.ctor-fields) (st.escaped-sites) (st.escaped-lams) True (st.owner) (st.first-loss)
+
+lss-join-fn-ret: String -> LssVal -> LssState -> LssState
+lss-join-fn-ret fname val st =
+  if lss-is-bot val then st
+  else
+    let old = case hash-map/lookup fname (st.fn-ret) of Some v -> v; None -> lss-bot in
+    let updated = lss-join old val in
+    if lss-val-eq old updated then st
+    else LssState (st.fn-params) (hash-map/insert fname updated (st.fn-ret)) (st.ctor-tag) (st.ctor-fields) (st.escaped-sites) (st.escaped-lams) True (st.owner) (st.first-loss)
+
+lss-record-ctor: Nat -> String -> list/List LssVal -> LssState -> LssState
+lss-record-ctor sid tag fields st =
+  let tags2 = case hash-map/lookup sid (st.ctor-tag) of
+        Some _ -> st.ctor-tag
+        None -> hash-map/insert sid tag (st.ctor-tag) in
+  case hash-map/lookup sid (st.ctor-fields) of
+    None -> LssState (st.fn-params) (st.fn-ret) tags2 (hash-map/insert sid fields (st.ctor-fields)) (st.escaped-sites) (st.escaped-lams) True (st.owner) (st.first-loss)
+    Some old ->
+      let updated = lss-join-lists old fields in
+      if old == updated then LssState (st.fn-params) (st.fn-ret) tags2 (st.ctor-fields) (st.escaped-sites) (st.escaped-lams) (st.changed) (st.owner) (st.first-loss)
+      else LssState (st.fn-params) (st.fn-ret) tags2 (hash-map/insert sid updated (st.ctor-fields)) (st.escaped-sites) (st.escaped-lams) True (st.owner) (st.first-loss)
+
+-- Transitive escape with O(1) per-iteration memoization in LssState.
+lss-escape-dict-slots: LssCtx -> list/List (Nat, String) -> LssState -> LssState
+lss-escape-dict-slots ctx slots st = case slots of
+  [] -> st
+  (_, fname) : rest -> lss-escape-dict-slots ctx rest (lss-escape-lams ctx [LssLam fname 0] st)
+
+lss-escape-dicts: LssCtx -> list/List String -> LssState -> LssState
+lss-escape-dicts ctx insts st = case insts of
+  [] -> st
+  inst : rest ->
+    let st1 = case hash-map/lookup inst (ctx.inst-methods) of
+          None -> st
+          Some slots -> lss-escape-dict-slots ctx slots st in
+    lss-escape-dicts ctx rest st1
+
+lss-mark-escape: LssCtx -> LssVal -> LssState -> LssState
+lss-mark-escape ctx val st =
+  if lss-is-bot val then st
+  else
+    let st1 = case val.lams of
+          LssLamTop -> st
+          LssLamKnown lams -> lss-escape-lams ctx lams st
+          LssLamOpen lams -> lss-escape-lams ctx lams st in
+    let st2 = case val.dicts of
+          LssDictTop -> st1
+          LssDictKnown insts -> lss-escape-dicts ctx insts st1 in
+    case val.ctors of
+      LssCtorTop -> st2
+      LssCtorKnown sites -> lss-escape-sites ctx sites st2
+
+#[diverges]
+lss-escape-lams: LssCtx -> list/List LssLam -> LssState -> LssState
+lss-escape-lams ctx lams st = case lams of
+  [] -> st
+  (LssLam fname env-len) : rest ->
+    let lkey = fname <> "/" <> nat-to-string env-len in
+    if pe-in-string-set lkey (st.escaped-lams) then lss-escape-lams ctx rest st
+    else
+      let st-m = LssState (st.fn-params) (st.fn-ret) (st.ctor-tag) (st.ctor-fields) (st.escaped-sites) (hash-map/insert lkey True (st.escaped-lams)) (st.changed) (st.owner) (st.first-loss) in
+      let st1 = case hash-map/lookup fname (ctx.defs-info) of
+            None -> st-m
+            Some info ->
+              let ar = info.arity in
+              let rem = if ar >= env-len then ar - env-len else 0 in
+              let st-p = lss-join-fn-params fname env-len (replicate rem lss-top) st-m in
+              let ret-v = case hash-map/lookup fname (st-p.fn-ret) of Some v -> v; None -> lss-bot in
+              lss-mark-escape ctx ret-v st-p in
+      lss-escape-lams ctx rest st1
+
+lss-escape-sites: LssCtx -> list/List Nat -> LssState -> LssState
+lss-escape-sites ctx sites st = case sites of
+  [] -> st
+  sid : rest ->
+    case hash-map/lookup sid (st.escaped-sites) of
+      Some _ -> lss-escape-sites ctx rest st
+      None ->
+        let st-m = LssState (st.fn-params) (st.fn-ret) (st.ctor-tag) (st.ctor-fields) (hash-map/insert sid 1 (st.escaped-sites)) (st.escaped-lams) (st.changed) (st.owner) (st.first-loss) in
+        let st1 = case hash-map/lookup sid (st-m.ctor-fields) of
+              None -> st-m
+              Some fvals -> lss-escape-list ctx fvals st-m in
+        lss-escape-sites ctx rest st1
+
+lss-escape-list: LssCtx -> list/List LssVal -> LssState -> LssState
+lss-escape-list ctx xs st = case xs of
+  [] -> st
+  first : rest -> lss-escape-list ctx rest (lss-mark-escape ctx first st)
+
+-- Pattern binding in abstract environment
+lss-bind-all-top: CorePattern -> HashMap Nat LssVal -> HashMap Nat LssVal
+lss-bind-all-top pat env = case pat of
+  CPVar _ _ id _ -> hash-map/insert id lss-top env
+  CPAs _ _ id _ inner -> lss-bind-all-top inner (hash-map/insert id lss-top env)
+  CPConstructor _ _ _ _ _ fields -> lss-bind-all-top fields env
+  CPTuple _ _ fields -> lss-bind-all-top fields env
+  CPField _ first rest -> lss-bind-all-top rest (lss-bind-all-top first env)
+  other -> env
+
+lss-join-matching-sites: String -> list/List Nat -> LssState -> list/List LssVal -> list/List LssVal
+lss-join-matching-sites tag sites st acc = case sites of
+  [] -> acc
+  sid : rest ->
+    let next = case hash-map/lookup sid (st.ctor-tag) of
+          Some stag | stag == tag ->
+            (case hash-map/lookup sid (st.ctor-fields) of
+              Some fvals -> lss-join-lists acc fvals
+              None -> acc)
+          other -> acc in
+    lss-join-matching-sites tag rest st next
+
+#[diverges]
+lss-bind-pat-list: list/List CorePattern -> list/List LssVal -> LssState -> HashMap Nat LssVal -> HashMap Nat LssVal
+lss-bind-pat-list pats vals st env = case pats of
+  [] -> env
+  p : ps -> case vals of
+    [] -> lss-bind-pat-list ps [] st (lss-bind-pat p lss-bot st env)
+    v : vs -> lss-bind-pat-list ps vs st (lss-bind-pat p v st env)
+
+#[diverges]
+lss-bind-pat: CorePattern -> LssVal -> LssState -> HashMap Nat LssVal -> HashMap Nat LssVal
+lss-bind-pat pat scrut st env = case pat of
+  CPWild _ _ -> env
+  CPVar _ _ id _ -> lss-env-set id scrut env
+  CPAs _ _ id _ inner -> lss-bind-pat inner scrut st (lss-env-set id scrut env)
+  CPConstructor _ _ cname _ _ pfields ->
+    case scrut.ctors of
+      LssCtorTop -> lss-bind-all-top pfields env
+      LssCtorKnown [] -> env
+      LssCtorKnown sites ->
+        (case pe-pat-fields-list pfields of
+          Some ps ->
+            let fvals = lss-join-matching-sites cname sites st [] in
+            lss-bind-pat-list ps fvals st env
+          None -> lss-bind-all-top pfields env)
+  CPTuple _ _ pfields ->
+    case scrut.ctors of
+      LssCtorTop -> lss-bind-all-top pfields env
+      LssCtorKnown [] -> env
+      LssCtorKnown sites ->
+        (case pe-pat-fields-list pfields of
+          Some ps ->
+            let fvals = lss-join-matching-sites "#tuple" sites st [] in
+            lss-bind-pat-list ps fvals st env
+          None -> lss-bind-all-top pfields env)
+  other -> env
+
+lss-is-scalar-prim-op: String -> Bool
+lss-is-scalar-prim-op op =
+  op == "+" || op == "-" || op == "*" || op == "/" || op == "%"
+    || op == "==" || op == "/=" || op == "<" || op == "<=" || op == ">" || op == ">="
+    || op == "not" || op == "and" || op == "or"
+    || op == "length" || op == "len"
+    || string-starts-with "cinch.prim." op
+    || string-starts-with "cinch.runtime." op
+
+lss-escape-uncalled-args: LssCtx -> list/List LssVal -> list/List Bool -> LssState -> LssState
+lss-escape-uncalled-args ctx avals called-mask st = case avals of
+  [] -> st
+  av : arest -> case called-mask of
+    [] -> lss-escape-list ctx avals st
+    is-called : mrest ->
+      let st1 = if is-called then lss-mark-escape ctx av st else st in
+      lss-escape-uncalled-args ctx arest mrest st1
+
+lss-summary-targets-to-lams: list/List LssTarget -> LssLamSet
+lss-summary-targets-to-lams ts = foldr (\t acc ->
+  let tt = (t: LssTarget) in
+  -- A legacy triple alone cannot certify the layout of a captured callback.
+  if length-nat tt.capture-params /= tt.env-len then LssLamTop
+  else lss-join-lams (LssLamKnown [LssLam (interface-global (tt.fn-symbol)) (tt.env-len)]) acc) (LssLamKnown []) ts
+
+lss-summary-params-lams: list/List Nat -> list/List LssVal -> LssLamSet -> LssLamSet
+lss-summary-params-lams idxs avals acc = case idxs of
+  [] -> acc
+  idx : rest ->
+    let next = case nth idx avals of
+          Some av -> lss-join-lams acc (av.lams)
+          None -> LssLamTop in
+    lss-summary-params-lams rest avals next
+
+lss-ro-imported-summary: LssUnitSummary -> list/List LssVal -> LssVal
+lss-ro-imported-summary sum avals =
+  if not (sum.ret-closed) then lss-top
+  else
+    let base-lams = lss-summary-targets-to-lams (sum.ret-targets)
+        joined-lams = lss-summary-params-lams (sum.ret-params) avals base-lams
+    in LssVal joined-lams LssCtorTop LssDictTop
+
+lss-eval-imported-summary: LssCtx -> LssUnitSummary -> list/List LssVal -> LssState -> (LssState, LssVal)
+lss-eval-imported-summary ctx sum avals st =
+  let st1 = lss-escape-uncalled-args ctx avals (sum.called-params) st in
+  (st1, lss-ro-imported-summary sum avals)
+
+-- Left-biased evidence from the first analysis, independent of changed.
+-- A later specialization may recover precision. Never infer budget loss
+-- merely from Top: both branch inputs must still be closed.
+with-trace: LssState -> String -> Option String -> LssState
+with-trace st owner loss = LssState (st.fn-params) (st.fn-ret) (st.ctor-tag) (st.ctor-fields)
+  (st.escaped-sites) (st.escaped-lams) (st.changed) owner loss
+
+record-loss: LssState -> String -> LssState
+record-loss st detail = with-trace st (st.owner) (Some (detail <> " in=" <> st.owner))
+
+escape-args: LssCtx -> LssState -> list/List LssVal -> String -> LssState
+escape-args ctx st args reason =
+  let next = case st.first-loss of
+        Some _ -> st
+        None -> first-callback st reason 0 args
+  in lss-escape-list ctx args next
+
+first-callback: LssState -> String -> Nat -> list/List LssVal -> LssState
+first-callback st reason i args = case args of
+  [] -> st
+  v : rest -> case v.lams of
+    LssLamKnown (target : _) -> record-loss st (reason <> " arg=" <> nat-to-string i <> " target=" <> target.fn-name)
+    _ -> first-callback st reason (i + 1) rest
+
+branch-result: LssState -> Nat -> LssVal -> LssVal -> (LssState, Nat, LssVal)
+branch-result st sid yes no =
+  let joined = lss-join yes no
+      next = case (st.first-loss, joined.lams, yes.lams, no.lams) of
+        (None, LssLamTop, LssLamKnown _, LssLamKnown _) -> record-loss st "budget at=if"
+        _ -> st
+  in (next, sid, joined)
+
+-- Abstract indirect call transfer
+lss-apply-indirect: LssCtx -> LssVal -> list/List LssVal -> LssState -> (LssState, LssVal)
+lss-apply-indirect ctx hval avals st =
+  case hval.lams of
+    LssLamTop -> (escape-args ctx st avals "escape at=indirect", lss-top)
+    LssLamKnown [] -> (st, lss-bot)
+    LssLamKnown lams -> lss-apply-lams ctx lams avals (length-nat avals) st lss-bot
+    LssLamOpen lams -> case lss-apply-lams ctx lams avals (length-nat avals) (escape-args ctx st avals "escape at=indirect") lss-top of
+      (st1, res) -> (st1, lss-join res lss-top)
+
+lss-apply-lams: LssCtx -> list/List LssLam -> list/List LssVal -> Nat -> LssState -> LssVal -> (LssState, LssVal)
+lss-apply-lams ctx lams avals k st acc = case lams of
+  [] -> (st, acc)
+  (LssLam fname env-len) : rest ->
+    case hash-map/lookup fname (ctx.defs-info) of
+      None -> lss-apply-lams ctx rest avals k (lss-escape-list ctx avals st) lss-top
+      Some info ->
+        let ar = info.arity in
+        if info.is-external then
+          if env-len == 0 && k >= ar then
+            (case hash-map/lookup fname (ctx.imported-lss) of
+              Some sum ->
+                let (st1, ret-v) = lss-eval-imported-summary ctx sum (take ar avals) st in
+                if k == ar then lss-apply-lams ctx rest avals k st1 (lss-join acc ret-v)
+                else
+                  let st2 = lss-escape-list ctx (drop ar avals) st1 in
+                  lss-apply-lams ctx rest avals k st2 lss-top
+              None -> lss-apply-lams ctx rest avals k (lss-escape-list ctx avals st) lss-top)
+          else lss-apply-lams ctx rest avals k (lss-escape-list ctx avals st) lss-top
+        else if ar < env-len then
+          lss-apply-lams ctx rest avals k (lss-escape-list ctx avals st) lss-top
+        else
+          let rem = ar - env-len in
+          if k == rem then
+            let st1 = lss-join-fn-params fname env-len avals st in
+            let ret-v = case hash-map/lookup fname (st1.fn-ret) of Some v -> v; None -> lss-bot in
+            lss-apply-lams ctx rest avals k st1 (lss-join acc ret-v)
+          else if k < rem then
+            let st1 = lss-join-fn-params fname env-len avals st
+                partial = LssVal (LssLamKnown [LssLam fname (env-len + k)]) (LssCtorKnown []) (LssDictKnown [])
+            in lss-apply-lams ctx rest avals k st1 (lss-join acc partial)
+          else
+            let st1 = lss-join-fn-params fname env-len (take rem avals) st
+                st2 = lss-escape-list ctx (drop rem avals) st1
+            in lss-apply-lams ctx rest avals k st2 lss-top
+
+lss-eval-dict-use: LssCtx -> HashMap String LssDictSet -> String -> LssVal
+lss-eval-dict-use ctx gdicts name = case hash-map/lookup name (ctx.inst-methods) of
+  Some _ -> LssVal (LssLamKnown []) (LssCtorKnown []) (LssDictKnown [name])
+  None -> case hash-map/lookup name gdicts of
+    Some LssDictTop -> lss-top
+    Some (LssDictKnown xs) -> LssVal (LssLamKnown []) (LssCtorKnown []) (LssDictKnown xs)
+    None -> lss-top
+
+lss-eval-evidence: LssCtx -> HashMap String LssDictSet -> CoreEvidence -> LssDictSet
+lss-eval-evidence ctx gdicts ev = case ev of
+  CEInstance _ _ inst-name _ (CEArgumentsEnd _) ->
+    (case hash-map/lookup inst-name (ctx.inst-methods) of
+      Some _ -> LssDictKnown [inst-name]
+      None -> LssDictTop)
+  CEGiven _ _ gname ->
+    (case hash-map/lookup gname (ctx.inst-methods) of
+      Some _ -> LssDictKnown [gname]
+      None -> case hash-map/lookup gname gdicts of
+        Some ds -> ds
+        None -> LssDictTop)
+  other -> LssDictTop
+
+lss-method-lams: LssCtx -> list/List String -> Nat -> list/List LssLam -> Option (list/List LssLam)
+lss-method-lams ctx insts slot acc = case insts of
+  [] -> Some acc
+  inst : rest ->
+    case hash-map/lookup inst (ctx.inst-methods) of
+      None -> None
+      Some slots -> case list/lookup slot slots of
+        None -> None
+        Some fname -> case hash-map/lookup fname (ctx.defs-info) of
+          None -> None
+          Some info ->
+            if info.eligible-target && info.arity > 0 && length-nat acc < 8 then
+              lss-method-lams ctx rest slot (acc <> [LssLam fname 0])
+            else None
+
+lss-eval-method: LssCtx -> HashMap String LssDictSet -> Nat -> CoreEvidence -> LssVal
+lss-eval-method ctx gdicts slot ev = case lss-eval-evidence ctx gdicts ev of
+  LssDictTop -> lss-top
+  LssDictKnown [] -> lss-bot
+  LssDictKnown insts -> case lss-method-lams ctx insts slot [] of
+    Some lams -> LssVal (LssLamKnown lams) (LssCtorKnown []) (LssDictKnown [])
+    None -> lss-top
+
+-- Abstract evaluation (fixpoint pass)
+lss-eval-list: LssCtx -> HashMap Nat LssVal -> HashMap String LssDictSet -> LssState -> Nat -> list/List CoreTerm -> (LssState, Nat, list/List LssVal)
+lss-eval-list ctx env gdicts st sid xs = case xs of
+  [] -> (st, sid, [])
+  first : rest ->
+    case lss-eval ctx env gdicts st sid first of
+      (st1, sid1, v1) -> case lss-eval-list ctx env gdicts st1 sid1 rest of
+        (st2, sid2, vs) -> (st2, sid2, v1 : vs)
+
+lss-ty-has-arrow: UType -> Bool
+lss-ty-has-arrow ty = case ty of
+  UFun _ _ -> True
+  UFunEff _ _ _ -> True
+  UPi _ _ _ _ _ -> True
+  UApp a b -> lss-ty-has-arrow a || lss-ty-has-arrow b
+  other -> False
+
+lss-eval-closure-env-list: LssCtx -> LssState -> list/List LssLam -> Nat -> LssVal -> LssVal
+lss-eval-closure-env-list ctx st lams idx acc = case lams of
+  [] -> acc
+  (LssLam fname elen) : rest ->
+    case hash-map/lookup fname (ctx.defs-info) of
+      None -> lss-top
+      Some info ->
+        if info.is-external || idx >= elen || idx >= info.arity then lss-top
+        else
+          let pvals = case hash-map/lookup fname (st.fn-params) of Some vs -> vs; None -> [] in
+          let pv = case nth idx pvals of Some v -> v; None -> lss-bot in
+          lss-eval-closure-env-list ctx st rest idx (lss-join acc pv)
+
+lss-eval-closure-env: LssCtx -> LssState -> LssLamSet -> Nat -> LssVal
+lss-eval-closure-env ctx st lams idx = case lams of
+  LssLamKnown [] -> lss-bot
+  LssLamKnown ts -> lss-eval-closure-env-list ctx st ts idx lss-bot
+  other -> lss-top
+
+lss-filter-lams-eq: String -> list/List LssLam -> list/List LssLam
+lss-filter-lams-eq fname ts = list/filter (\first -> (first: LssLam).fn-name == fname) ts
+
+lss-filter-lams-neq: String -> Option Nat -> list/List LssLam -> list/List LssLam
+lss-filter-lams-neq fname elen-opt ts = list/filter (\first ->
+  let ff = (first: LssLam) in
+  not (ff.fn-name == fname && (case elen-opt of Some elen -> ff.env-len == elen; None -> True))) ts
+
+lss-narrow-closure-is: HashMap Nat LssVal -> Nat -> String -> Option Nat -> (HashMap Nat LssVal, HashMap Nat LssVal)
+lss-narrow-closure-is env cid fname elen-opt =
+  let cur = case hash-map/lookup cid env of Some hit -> hit; None -> lss-bot in
+  let yes-lams = case elen-opt of
+        Some elen -> LssLamKnown [LssLam fname elen]
+        None -> case cur.lams of
+          LssLamKnown ts -> LssLamKnown (lss-filter-lams-eq fname ts)
+          other -> cur.lams in
+  let no-lams = case cur.lams of
+        LssLamKnown ts -> LssLamKnown (lss-filter-lams-neq fname elen-opt ts)
+        other -> cur.lams in
+  let yes-env = hash-map/insert cid (LssVal yes-lams (cur.ctors) (cur.dicts)) env
+      no-env = hash-map/insert cid (LssVal no-lams (cur.ctors) (cur.dicts)) env
+  in (yes-env, no-env)
+
+#[diverges]
+lss-eval: LssCtx -> HashMap Nat LssVal -> HashMap String LssDictSet -> LssState -> Nat -> CoreTerm -> (LssState, Nat, LssVal)
+lss-eval ctx env gdicts st sid term = case term of
+  CLocal _ _ id _ [] ->
+    let v = case hash-map/lookup id env of Some hit -> hit; None -> lss-bot in
+    (st, sid, v)
+  CLocal _ _ _ _ _ -> (st, sid, lss-top)
+  CInt _ _ _ -> (st, sid, lss-bot)
+  CString _ _ _ -> (st, sid, lss-bot)
+  CChar _ _ _ -> (st, sid, lss-bot)
+  CSymbol _ _ _ -> (st, sid, lss-bot)
+  CUnit _ _ -> (st, sid, lss-bot)
+  CUse _ _ (GlobalSymbol gname) "value" [] ->
+    case hash-map/lookup gname (ctx.defs-info) of
+      Some info ->
+        if info.is-external then
+          (if info.arity == 0 then
+            (case hash-map/lookup gname (ctx.imported-lss) of
+              Some sum -> (st, sid, lss-ro-imported-summary sum [])
+              None -> (st, sid, lss-top))
+          else if info.eligible-target then
+            (st, sid, LssVal (LssLamKnown [LssLam gname 0]) (LssCtorKnown []) (LssDictKnown []))
+          else (st, sid, lss-top))
+        else if info.arity == 0 then
+          let rv = case hash-map/lookup gname (st.fn-ret) of Some v -> v; None -> lss-bot in
+          (st, sid, rv)
+        else if info.eligible-target then
+          (st, sid, LssVal (LssLamKnown [LssLam gname 0]) (LssCtorKnown []) (LssDictKnown []))
+        else (st, sid, lss-top)
+      None ->
+        if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then (st, sid, lss-bot)
+        else (st, sid, lss-top)
+  CUse _ ty (GlobalSymbol cname) "constructor" actuals ->
+    case hash-map/lookup cname (ctx.ctors) of
+      Some 0 ->
+        if lss-ty-has-arrow ty || any lss-ty-has-arrow actuals then
+          let st1 = lss-record-ctor sid cname [] st in
+          (st1, sid + 1, LssVal (LssLamKnown []) (LssCtorKnown [sid]) (LssDictKnown []))
+        else (st, sid, lss-bot)
+      other -> (st, sid, lss-top)
+  CUse _ _ (GlobalSymbol dname) "dictionary" [] -> (st, sid, lss-eval-dict-use ctx gdicts dname)
+  CUse _ _ _ _ _ -> (st, sid, lss-top)
+  CMethod _ _ _ _ slot _ [ev] -> (st, sid, lss-eval-method ctx gdicts slot ev)
+  CLambda _ _ p body ->
+    let env2 = lss-bind-all-top p env in
+    case lss-eval ctx env2 gdicts st sid body of
+      (st1, sid1, bv) -> (lss-mark-escape ctx bv st1, sid1, LssVal (LssLamOpen []) (LssCtorKnown []) (LssDictKnown []))
+  CLet _ _ id _ sc rhs body ->
+    case lss-eval ctx env gdicts st sid rhs of
+      (st1, sid1, rv) ->
+        let is-mono = (case (scheme-params sc, scheme-requirements sc) of ([], []) -> True; other -> False) in
+        let env2 = lss-env-set id (if is-mono then rv else lss-top) env in
+        lss-eval ctx env2 gdicts st1 sid1 body
+  CIf _ _ c y n ->
+    case lss-eval ctx env gdicts st sid c of
+      (st1, sid1, _) -> case lss-closure-is-info c of
+        Some (cid, fname, elen-opt) ->
+          case lss-narrow-closure-is env cid fname elen-opt of
+            (yes-env, no-env) ->
+              case lss-eval ctx yes-env gdicts st1 sid1 y of
+                (st2, sid2, yv) -> case lss-eval ctx no-env gdicts st2 sid2 n of
+                  (st3, sid3, nv) -> branch-result st3 sid3 yv nv
+        None ->
+          case lss-eval ctx env gdicts st1 sid1 y of
+            (st2, sid2, yv) -> case lss-eval ctx env gdicts st2 sid2 n of
+              (st3, sid3, nv) -> branch-result st3 sid3 yv nv
+  CCase _ _ s alts ->
+    case lss-eval ctx env gdicts st sid s of
+      (st1, sid1, sv) -> lss-eval-alts ctx env gdicts sv st1 sid1 alts lss-bot
+  CTuple _ _ fields ->
+    case pe-arg-list fields of
+      Some fs ->
+        case lss-eval-list ctx env gdicts st sid fs of
+          (st1, sid1, fvals) ->
+            let cls = lss-classify-fields fvals in
+            if cls == 0 then (st1, sid1 + 1, lss-bot)
+            else if cls == 1 then (st1, sid1 + 1, lss-ctor-top-val)
+            else
+              let st2 = lss-record-ctor sid1 "#tuple" fvals st1 in
+              (st2, sid1 + 1, LssVal (LssLamKnown []) (LssCtorKnown [sid1]) (LssDictKnown []))
+      None -> (st, sid, lss-top)
+  CApply _ _ _ _ -> lss-eval-app ctx env gdicts st sid term
+  CApplyEff _ _ _ _ _ -> lss-eval-app ctx env gdicts st sid term
+  CPrimitive _ _ op args ->
+    case pe-arg-list args of
+      Some xs ->
+        case lss-eval-list ctx env gdicts st sid xs of
+          (st1, sid1, avals) ->
+            if lss-is-scalar-prim-op op || op == "#closure-is" || op == "#closure-is-fn" then (st1, sid1, lss-bot)
+            else if op == "#closure-env" then
+              (case lss-closure-env-info term of
+                Some (cid, idx) ->
+                  let cv = case hash-map/lookup cid env of Some v -> v; None -> lss-bot in
+                  (st1, sid1, lss-eval-closure-env ctx st1 (cv.lams) idx)
+                None -> (st1, sid1, lss-top))
+            else (lss-escape-list ctx avals st1, sid1, lss-top)
+      None -> (st, sid, lss-top)
+  CProved _ _ _ b -> lss-eval ctx env gdicts st sid b
+  CRefine _ _ _ b -> lss-eval ctx env gdicts st sid b
+  CForget _ _ b -> lss-eval ctx env gdicts st sid b
+  CCast _ _ b -> lss-eval ctx env gdicts st sid b
+  CRequire _ _ b -> lss-eval ctx env gdicts st sid b
+  CDischarge _ _ _ _ b -> lss-eval ctx env gdicts st sid b
+  CWith _ _ g v b ->
+    case lss-eval ctx env gdicts st sid v of
+      (st1, sid1, vv) ->
+        let gdicts2 = hash-map/insert (g.symbol) (vv.dicts) gdicts in
+        lss-eval ctx env gdicts2 (lss-mark-escape ctx vv st1) sid1 b
+  CRecursiveFunctions _ _ ms b ->
+    let env2 = lss-rec-env ms env in
+    case lss-eval-recs ctx env2 gdicts st sid ms of
+      (st1, sid1) -> lss-eval ctx env2 gdicts st1 sid1 b
+  CRecursiveValues _ _ _ ms b ->
+    let env2 = lss-rec-env ms env in
+    case lss-eval-recs ctx env2 gdicts st sid ms of
+      (st1, sid1) -> lss-eval ctx env2 gdicts st1 sid1 b
+  CPolyIntro _ _ _ b -> lss-eval ctx env gdicts st sid b
+  CPolyElim _ _ b _ ->
+    case lss-eval ctx env gdicts st sid b of
+      (st1, sid1, bv) -> (lss-mark-escape ctx bv st1, sid1, lss-top)
+  CQualIntro _ _ _ b -> lss-eval ctx env gdicts st sid b
+  CQualElim _ _ b _ ->
+    case lss-eval ctx env gdicts st sid b of
+      (st1, sid1, bv) -> (lss-mark-escape ctx bv st1, sid1, lss-top)
+  CHandle _ _ _ _ b h ->
+    case lss-eval ctx env gdicts st sid b of
+      (st1, sid1, bv) ->
+        case h of
+          CHandler _ _ (CLambda _ _ pat rbody) ops | handler-abort-mask h == 0 && handler-capture-mask h == 0 ->
+            let arm-env = lss-bind-pat pat bv st1 env in
+            (case lss-eval ctx arm-env gdicts st1 sid1 rbody of
+              (st2, sid2, rv) -> case lss-eval-handler-ops ctx env gdicts st2 sid2 ops of
+                (st3, sid3) -> (st3, sid3, rv))
+          other -> case lss-eval ctx env gdicts (lss-mark-escape ctx bv st1) sid1 h of
+            (st2, sid2, hv) -> (lss-mark-escape ctx hv st2, sid2, lss-top)
+  CHandler _ _ ret ops ->
+    case lss-eval ctx env gdicts st sid ret of
+      (st1, sid1, rv) -> case lss-eval-handler-ops ctx env gdicts (lss-mark-escape ctx rv st1) sid1 ops of
+        (st2, sid2) -> (st2, sid2, lss-top)
+  CScope _ _ _ _ cb ->
+    case lss-eval ctx env gdicts st sid cb of
+      (st1, sid1, cv) -> (lss-mark-escape ctx cv st1, sid1, lss-top)
+  CMemoScope _ _ _ b -> lss-eval ctx env gdicts st sid b
+  CSpawn _ _ _ b ->
+    case lss-eval ctx env gdicts st sid b of
+      (st1, sid1, bv) -> (lss-mark-escape ctx bv st1, sid1, lss-top)
+  CJoin _ _ _ h ->
+    case lss-eval ctx env gdicts st sid h of
+      (st1, sid1, hv) -> (lss-mark-escape ctx hv st1, sid1, lss-top)
+  CErasedApply _ _ _ f w ->
+    case lss-eval ctx env gdicts st sid f of
+      (st1, sid1, fv) -> case lss-eval ctx env gdicts st1 sid1 w of
+        (st2, sid2, wv) -> (lss-mark-escape ctx wv (lss-mark-escape ctx fv st2), sid2, lss-top)
+  other -> (st, sid, lss-top)
+
+lss-eval-app: LssCtx -> HashMap Nat LssVal -> HashMap String LssDictSet -> LssState -> Nat -> CoreTerm -> (LssState, Nat, LssVal)
+lss-eval-app ctx env gdicts st sid term = case pe-spine term [] of
+  (CUse _ _ (GlobalSymbol cname) "constructor" _, args) ->
+    case lss-eval-list ctx env gdicts st sid args of
+      (st1, sid1, avals) ->
+        (case hash-map/lookup cname (ctx.ctors) of
+          Some ar | length-nat args == ar ->
+            if ar == 0 then (st1, sid1, lss-bot)
+            else
+              let cls = lss-classify-fields avals in
+              if cls == 0 then (st1, sid1 + 1, lss-bot)
+              else if cls == 1 then (st1, sid1 + 1, lss-ctor-top-val)
+              else
+                let st2 = lss-record-ctor sid1 cname avals st1 in
+                (st2, sid1 + 1, LssVal (LssLamKnown []) (LssCtorKnown [sid1]) (LssDictKnown []))
+          other -> (lss-escape-list ctx avals st1, sid1, lss-top))
+  (CUse _ _ (GlobalSymbol gname) role gactuals, args) | role == "value" || (role == "external" && is-empty gactuals) ->
+    case lss-eval-list ctx env gdicts st sid args of
+      (st1, sid1, avals) ->
+        if string-starts-with "cinch.prim." gname || string-starts-with "cinch.runtime." gname then
+          (st1, sid1, lss-bot)
+        else case hash-map/lookup gname (ctx.defs-info) of
+          None -> (lss-escape-list ctx avals st1, sid1, lss-top)
+          Some info ->
+            let n = length-nat args
+                ar = info.arity
+            in if info.is-external && n < ar && info.eligible-target && is-empty gactuals then
+              -- An imported prefix packs arguments without entering the worker.
+              -- Its slots can escape even though the target and length are known.
+              (lss-escape-list ctx avals st1, sid1, LssVal (LssLamKnown [LssLam gname n]) (LssCtorKnown []) (LssDictKnown []))
+            else if info.is-external then
+              (case hash-map/lookup gname (ctx.imported-lss) of
+                Some sum ->
+                  if n == ar then
+                    case lss-eval-imported-summary ctx sum avals st1 of
+                      (st2, rv) -> (st2, sid1, rv)
+                  else if n > ar then
+                    case lss-eval-imported-summary ctx sum (take ar avals) st1 of
+                      (st2, rv) ->
+                        case lss-apply-indirect ctx rv (drop ar avals) st2 of
+                          (st3, res) -> (st3, sid1, res)
+                  else (lss-escape-list ctx avals st1, sid1, lss-top)
+                None -> (escape-args ctx st1 avals ("missing-summary at=" <> gname), sid1, lss-top))
+            else if n == ar then
+              let st2 = lss-join-fn-params gname 0 avals st1 in
+              let rv = case hash-map/lookup gname (st2.fn-ret) of Some v -> v; None -> lss-bot in
+              (st2, sid1, rv)
+            else if n < ar then
+              let is-mono-use = (case gactuals of [] -> True; other -> False) in
+              if is-mono-use && info.eligible-target then
+                let st2 = lss-join-fn-params gname 0 avals st1 in
+                (st2, sid1, LssVal (LssLamKnown [LssLam gname n]) (LssCtorKnown []) (LssDictKnown []))
+              else
+                (lss-escape-list ctx avals st1, sid1, lss-top)
+            else
+              let st2 = lss-join-fn-params gname 0 (take ar avals) st1 in
+              let rv = case hash-map/lookup gname (st2.fn-ret) of Some v -> v; None -> lss-bot in
+              case lss-apply-indirect ctx rv (drop ar avals) st2 of
+                (st3, res) -> (st3, sid1, res)
+  (head, args) ->
+    case head of
+      CMethod _ _ _ _ slot _ [ev] ->
+        case lss-eval-list ctx env gdicts st sid args of
+          (st1, sid1, avals) ->
+            (case pe-method-op head of
+              Some _ -> (st1, sid1, lss-bot)
+              None ->
+                let hv = lss-eval-method ctx gdicts slot ev in
+                case lss-apply-indirect ctx hv avals st1 of
+                  (st2, res) -> (st2, sid1, res))
+      CMethod _ _ _ _ _ _ _ ->
+        case lss-eval-list ctx env gdicts st sid args of
+          (st1, sid1, avals) ->
+            (case pe-method-op head of
+              Some _ -> (st1, sid1, lss-bot)
+              None -> (lss-escape-list ctx avals st1, sid1, lss-top))
+      CQualifiedUse _ _ _ _ _ _ ->
+        case lss-eval-list ctx env gdicts st sid args of
+          (st1, sid1, avals) -> (lss-escape-list ctx avals st1, sid1, lss-top)
+      other ->
+        case lss-eval ctx env gdicts st sid head of
+          (st1, sid1, hval) -> case lss-eval-list ctx env gdicts st1 sid1 args of
+            (st2, sid2, avals) -> case lss-apply-indirect ctx hval avals st2 of
+              (st3, res) -> (st3, sid2, res)
+
+lss-eval-alts: LssCtx -> HashMap Nat LssVal -> HashMap String LssDictSet -> LssVal -> LssState -> Nat -> CoreTerm -> LssVal -> (LssState, Nat, LssVal)
+lss-eval-alts ctx env gdicts scrut st sid alts acc = case alts of
+  CAlternative _ pat body rest ->
+    let arm-env = lss-bind-pat pat scrut st env in
+    let next = case body of
+          CGuard _ _ g inner ->
+            case lss-eval ctx arm-env gdicts st sid g of
+              (st1, sid1, _) -> lss-eval ctx arm-env gdicts st1 sid1 inner
+          other -> lss-eval ctx arm-env gdicts st sid body in
+    case next of
+      (st1, sid1, bv) -> lss-eval-alts ctx env gdicts scrut st1 sid1 rest (lss-join acc bv)
+  other -> (st, sid, acc)
+
+lss-rec-env: CoreTerm -> HashMap Nat LssVal -> HashMap Nat LssVal
+lss-rec-env ms env = case ms of
+  CRecursiveBinding id _ _ rest -> lss-rec-env rest (hash-map/insert id lss-top env)
+  other -> env
+
+lss-eval-recs: LssCtx -> HashMap Nat LssVal -> HashMap String LssDictSet -> LssState -> Nat -> CoreTerm -> (LssState, Nat)
+lss-eval-recs ctx env gdicts st sid ms = case ms of
+  CRecursiveBinding _ _ val rest ->
+    case lss-eval ctx env gdicts st sid val of
+      (st1, sid1, v) -> lss-eval-recs ctx env gdicts (lss-mark-escape ctx v st1) sid1 rest
+  other -> (st, sid)
+
+lss-eval-handler-ops: LssCtx -> HashMap Nat LssVal -> HashMap String LssDictSet -> LssState -> Nat -> CoreTerm -> (LssState, Nat)
+lss-eval-handler-ops ctx env gdicts st sid ops = case ops of
+  CHandlerOperation _ _ _ _ cl rest ->
+    case lss-eval ctx env gdicts st sid cl of
+      (st1, sid1, v) -> lss-eval-handler-ops ctx env gdicts (lss-mark-escape ctx v st1) sid1 rest
+  other -> (st, sid)
+
+lss-eval-clauses: LssCtx -> String -> list/List LssVal -> list/List CoreClause -> LssState -> Nat -> (LssState, Nat)
+lss-eval-clauses ctx fname pvals clauses st sid = case clauses of
+  [] -> (st, sid)
+  (CoreClause _ pats body) : rest ->
+    let env = lss-bind-pat-list pats pvals st empty in
+    case lss-eval ctx env empty st sid body of
+      (st1, sid1, rv) ->
+        let st2 = lss-join-fn-ret fname rv st1 in
+        lss-eval-clauses ctx fname pvals rest st2 sid1
+
+lss-eval-defs: LssCtx -> list/List CoreDefinition -> LssState -> Nat -> (LssState, Nat)
+lss-eval-defs ctx defs st sid = case defs of
+  [] -> (st, sid)
+  d : rest ->
+    let pvals = case hash-map/lookup (d.name) (st.fn-params) of Some vs -> vs; None -> [] in
+    case lss-eval-clauses ctx (d.name) pvals (d.clauses) (with-trace st (d.name) (st.first-loss)) sid of
+      (st1, sid1) -> lss-eval-defs ctx rest st1 sid1
+
+#[diverges]
+lss-fixpoint: LssCtx -> list/List CoreDefinition -> LssState -> Nat -> LssState
+lss-fixpoint ctx defs st fuel =
+  if fuel == 0 then st
+  else
+    let reset = LssState (st.fn-params) (st.fn-ret) (st.ctor-tag) (st.ctor-fields) empty empty False "" (st.first-loss) in
+    case lss-eval-defs ctx defs reset 0 of
+      (st1, _) ->
+        if not (st1.changed) then st1
+        else lss-fixpoint ctx defs st1 (fuel - 1)
+
+-- Devirtualization rewrite pass (lockstep with fixpoint `sid` traversal)
+
+lss-is-fun-ty: UType -> Bool
+lss-is-fun-ty ty = case pe-base ty of
+  UFun _ _ -> True
+  UFunEff _ _ _ -> True
+  other -> False
+
+lss-rebuild-curried-call: Span -> CoreTerm -> Nat -> list/List CoreTerm -> Option CoreTerm
+lss-rebuild-curried-call sp head-use total-arity call-args =
+  if length-nat call-args <= total-arity then
+    pe-rebuild-spine sp head-use call-args
+  else
+    case pe-rebuild-spine sp head-use (take total-arity call-args) of
+      Some sat -> pe-rebuild-spine sp sat (drop total-arity call-args)
+      None -> None
+
+lss-ext-overapply-ok: LssDefInfo -> Bool
+lss-ext-overapply-ok info = lss-is-fun-ty (info.ret-ty) || (info.is-external && pe-named (info.ret-ty) "Int")
+
+lss-targets-valid: LssCtx -> list/List LssLam -> Nat -> Nat -> Bool -> Bool
+lss-targets-valid ctx targets nargs ntargets exhaustive = all (\lam -> case lam of
+  LssLam fname env-len ->
+    (case hash-map/lookup fname (ctx.defs-info) of
+      Some info ->
+        info.eligible-target
+          && env-len < info.arity
+          -- Read only this arm's prefix from the evaluated closure. Captured
+          -- imports require a closed join and a saturated single-word ABI.
+          && (if not info.is-external then True
+              else if env-len == 0 then nargs >= info.arity
+              else exhaustive && env-len + nargs == info.arity)
+          && (let total = env-len + nargs in
+              total == info.arity
+                || (exhaustive && ntargets == 1 && total < info.arity)
+                || (exhaustive && total > info.arity && lss-ext-overapply-ok info))
+      None -> False)) targets
+
+#[diverges]
+lss-env-reads: Span -> CoreTerm -> list/List UType -> Nat -> Nat -> Option (list/List CoreTerm)
+lss-env-reads sp clo-var param-tys idx env-len =
+  if idx >= env-len then Some []
+  else case nth idx param-tys of
+    None -> None
+    Some ety ->
+      let slot-lit = CInt sp (UCon "I64" KType) (nat-to-string (3 + idx))
+          read-term = CPrimitive sp ety "#closure-env" (CArgument sp clo-var (CArgument sp slot-lit (CArgumentsEnd sp)))
+      in case lss-env-reads sp clo-var param-tys (idx + 1) env-len of
+        Some more -> Some (read-term : more)
+        None -> None
+
+lss-build-target-call: LssCtx -> HashMap Nat (String, list/List CoreTerm) -> Span -> CoreTerm -> list/List CoreTerm -> LssLam -> Option CoreTerm
+lss-build-target-call ctx known-envs sp clo-var arg-vars lam =
+  case hash-map/lookup (lam.fn-name) (ctx.defs-info) of
+    None -> None
+    Some info ->
+      let direct-env = case clo-var of
+            CLocal _ _ cid _ [] ->
+              (case hash-map/lookup cid known-envs of
+                Some (kfn, kenv) ->
+                  if kfn == lam.fn-name && length-nat kenv == lam.env-len then Some kenv else None
+                None -> None)
+            other -> None in
+      let env-opt = case direct-env of
+            Some ke -> Some ke
+            None -> lss-env-reads sp clo-var (info.param-tys) 0 (lam.env-len) in
+      (case env-opt of
+        None -> None
+        Some env-args ->
+          let role = if info.is-external && lam.env-len + length-nat arg-vars == info.arity then "object-target" else "value"
+              head-use = CUse sp (info.def-ty) (GlobalSymbol (lam.fn-name)) role [] in
+          lss-rebuild-curried-call sp head-use (info.arity) (env-args <> arg-vars))
+
+lss-targets-distinct-names: list/List LssLam -> list/List String -> Bool
+lss-targets-distinct-names targets seen = case targets of
+  [] -> True
+  (LssLam fname _) : rest ->
+    if elem fname seen then False else lss-targets-distinct-names rest (fname : seen)
+
+lss-build-closure-cond: Span -> CoreTerm -> CoreTerm -> LssLam -> Bool -> CoreTerm
+lss-build-closure-cond sp clo-var fn-use lam distinct-names =
+  if distinct-names then
+    CPrimitive sp pe-bool-ty "#closure-is-fn" (CArgument sp clo-var (CArgument sp fn-use (CArgumentsEnd sp)))
+  else
+    let env-lit = CInt sp (UCon "I64" KType) (nat-to-string (lam.env-len)) in
+    CPrimitive sp pe-bool-ty "#closure-is" (CArgument sp clo-var (CArgument sp fn-use (CArgument sp env-lit (CArgumentsEnd sp))))
+
+lss-build-cascade: LssCtx -> HashMap Nat (String, list/List CoreTerm) -> Span -> UType -> CoreTerm -> list/List CoreTerm -> list/List LssLam -> Bool -> Bool -> Option CoreTerm
+lss-build-cascade ctx known-envs sp res-ty clo-var arg-vars targets exhaustive distinct-names = case targets of
+  [] -> None
+  [last-t] ->
+    if exhaustive then lss-build-target-call ctx known-envs sp clo-var arg-vars last-t
+    else case (hash-map/lookup (last-t.fn-name) (ctx.defs-info), lss-build-target-call ctx known-envs sp clo-var arg-vars last-t, pe-rebuild-spine sp clo-var arg-vars) of
+      (Some info, Some yes-call, Some fallback) ->
+        let fn-use = CUse sp (info.def-ty) (GlobalSymbol (last-t.fn-name)) "value" []
+            cond = lss-build-closure-cond sp clo-var fn-use last-t distinct-names
+        in Some (CIf sp res-ty cond yes-call fallback)
+      other -> None
+  first : rest ->
+    case (hash-map/lookup (first.fn-name) (ctx.defs-info), lss-build-target-call ctx known-envs sp clo-var arg-vars first, lss-build-cascade ctx known-envs sp res-ty clo-var arg-vars rest exhaustive distinct-names) of
+      (Some info, Some yes-call, Some no-call) ->
+        let fn-use = CUse sp (info.def-ty) (GlobalSymbol (first.fn-name)) "value" []
+            cond = lss-build-closure-cond sp clo-var fn-use first distinct-names
+        in Some (CIf sp res-ty cond yes-call no-call)
+      other -> None
+
+lss-is-trivial-arg: CoreTerm -> Bool
+lss-is-trivial-arg term = case term of
+  CLocal _ _ _ _ [] -> True
+  CInt _ _ _ -> True
+  CChar _ _ _ -> True
+  CUnit _ _ -> True
+  CUse _ ty (GlobalSymbol name) _ _ -> pe-named ty "Bool" && (name == "True" || name == "False")
+  other -> False
+
+lss-extract-trivial-partial: LssCtx -> CoreTerm -> Option (String, list/List CoreTerm)
+lss-extract-trivial-partial ctx term = case pe-spine term [] of
+  (CUse _ _ (GlobalSymbol gname) "value" [], args) ->
+    (case hash-map/lookup gname (ctx.defs-info) of
+      Some info | info.eligible-target ->
+        let n = length-nat args in
+        if n > 0 && n < info.arity && all lss-is-trivial-arg args then Some (gname, args)
+        else None
+      other -> None)
+  other -> None
+
+lss-bind-args-lr: Span -> Nat -> list/List CoreTerm -> (list/List (Nat, String, UType, CoreTerm), list/List CoreTerm, Nat)
+lss-bind-args-lr sp nid args = case args of
+  [] -> ([], [], nid)
+  first : rest ->
+    if lss-is-trivial-arg first then
+      case lss-bind-args-lr sp nid rest of
+        (bs, vs, nid2) -> (bs, first : vs, nid2)
+    else
+      let ty = core-type first
+          lid = nid
+          v = CLocal sp ty lid "#lss-arg" []
+      in case lss-bind-args-lr sp (nid + 1) rest of
+        (bs, vs, nid2) -> ((lid, "#lss-arg", ty, first) : bs, v : vs, nid2)
+
+lss-lam-excluded: LssLam -> list/List (String, Option String) -> Bool
+lss-lam-excluded lam ex = any (\(fname, env-opt) ->
+  fname == lam.fn-name && (case env-opt of Some txt -> txt == nat-to-string (lam.env-len); None -> True)) ex
+
+lss-filter-excluded: list/List LssLam -> list/List (String, Option String) -> list/List LssLam
+lss-filter-excluded targets ex = list/filter (\first -> not (lss-lam-excluded first ex)) targets
+
+lss-all-in-closed-web: HashMap String Bool -> list/List LssLam -> Bool
+lss-all-in-closed-web keys = all (\lam -> pe-in-string-set (lss-tkey (lam: LssLam).fn-name (lam: LssLam).env-len) keys)
+
+lss-tkey: String -> Nat -> String
+lss-tkey fname elen = string/concat fname (string/concat "|" (nat-to-string elen))
+
+lss-parse-slot-idx: String -> Option Nat
+lss-parse-slot-idx slot-text = case pe-parse-int slot-text of
+  Some iv ->
+    if iv >= 3 then Some (from-int (iv - 3))
+    else None
+  None -> None
+
+lss-closure-env-info: CoreTerm -> Option (Nat, Nat)
+lss-closure-env-info term = case term of
+  CPrimitive _ _ "#closure-env" (CArgument _ (CLocal _ _ cid _ []) (CArgument _ (CInt _ _ slot-text) (CArgumentsEnd _))) ->
+    (case lss-parse-slot-idx slot-text of
+      Some idx -> Some (cid, idx)
+      None -> None)
+  other -> None
+
+lss-closure-is-info: CoreTerm -> Option (Nat, String, Option Nat)
+lss-closure-is-info cond = case cond of
+  CPrimitive _ _ op (CArgument _ (CLocal _ _ cid _ []) (CArgument _ (CUse _ _ (GlobalSymbol fname) "value" []) rest)) ->
+    if op == "#closure-is-fn" then Some (cid, fname, None)
+    else if op == "#closure-is" then case rest of
+      CArgument _ (CInt _ _ env-text) (CArgumentsEnd _) ->
+        (case pe-parse-int env-text of
+          Some iv | iv >= 0 -> Some (cid, fname, Some (from-int iv))
+          other -> None)
+      other -> None
+    else None
+  other -> None
+
+lss-fun-chain: list/List UType -> UType -> UType
+lss-fun-chain ftys ret = foldr UFun ret ftys

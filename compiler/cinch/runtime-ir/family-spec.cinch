@@ -1,0 +1,1240 @@
+-- Monomorphic / partial layout specialization for definitions and instances
+-- whose representation depends on unreduced type families or promoted functions.
+-- Mirrors `seed/src/check_family_layout.rs` before worker emission so heap
+-- constructors, pattern field extraction, and dictionary slots observe
+-- reduced concrete word classes (`Col ctx a -> I32`, etc.).
+
+import algebra/semigroup
+import category/foldable (any, elem)
+import cinch/core/ops (CoreClause, CoreDefinition, map-pattern-types, map-term-types)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar,
+  CDecision, CDischarge, CEArgument, CEArgumentsEnd, CEBoxed, CECopy, CEGiven, CEInstance, CEKernel,
+  CENeeded, CENonempty, CEProperty, CEShare, CErasedApply, CError, CForget, CGuard, CHandle,
+  CHandler, CHandlerEnd, CHandlerOperation, CIf, CInt, CJoin, CLambda, CLet, CLocal, CMemoScope,
+  CMethod, CPAs, CPChar, CPConstructor, CPDone, CPErasedValue, CPField, CPInt, CPProof, CPString,
+  CPSymbol, CPTuple, CPVar, CPWild, CPolyElim, CPolyIntro, CPrimitive, CProofComb, CProofRef,
+  CProofRefl, CProofSearch, CProofTodo, CProved, CQualElim, CQualIntro, CQualifiedUse,
+  CRecursiveBinding, CRecursiveBindingsEnd, CRecursiveFunctions, CRecursiveValues, CRefine,
+  CRefineProof, CRequire, CScope, CSpawn, CString, CSymbol, CTuple, CUnit, CUse, CWith,
+  CoreConstructor, CoreData, CoreEvidence, CoreGiven, CorePattern, CoreTerm,
+  core-constructor-fields, core-data-constructors, core-data-name, core-type, map-evidences,
+  term-children
+)
+import cinch/index (
+  IAdd, IApply, IBound, ICodata, ICodataField, IDelay, IForce, ILambda, IMeta, IMultiply, IProj,
+  IRigid, ISubtract, IndexTerm
+)
+import cinch/instance (
+  CoreClass, CoreClassMethod, CoreDictionaryField, CoreInstance, class-method-name,
+  class-method-slot, find-class
+)
+import cinch/nominal (GlobalSymbol)
+import cinch/promote (PromotedFn, is-promoted-fn-name)
+import cinch/runtime-ir/plan (
+  cat, display-global-name, erased-kind, ev-string-hash, list-non-empty, list-null
+)
+import cinch/soa/table (lookup-or)
+import cinch/type (
+  Requirement, Scheme, map-kind-types, map-requirements, map-scheme-types, qualified, scheme-body,
+  scheme-params, scheme-requirements, substitute-bound, with-families-and-promoted
+)
+import cinch/type/pretty (empty-store, lookup-type-family)
+import cinch/type/subst (normalize, substitute-rigid-types)
+import cinch/type/syntax (
+  KFun, KValue, Kind, Quant, Store, TypeFamilyRuleSet, UApp, UArg, UBound, UCompare, UCon, UEnd,
+  UError, UForall, UFun, UFunEff, UIndex, UIndexBorrowRead, UIndexByteLength, UIndexCall,
+  UIndexConstructor, UIndexForget, UIndexList, UIndexMath, UIndexMeasure, UIndexPromote,
+  UIndexStringLength, UIndexStructural, UIndexTuple, UMeta, UPi, UProofFun, UPropAnd, UPropApp,
+  UPropAscii, UPropExists, UPropFinite, UPropForall, UPropIff, UPropImplies, UPropLit,
+  UPropNonNegative, UPropNonZero, UPropNonZeroPending, UPropNot, UPropNotNaN, UPropNotNull, UPropOr,
+  UPropOrdered, UPropPositive, UQCons, UQEnd, UQual, UQuals, URefine, URefineFormer, URequire,
+  URigid, URow, URowJoin, USigma, UTuple, UType, UUsageArrow, UVia, quants-list, type-free-bound,
+  type-text
+)
+import data/hash-map (HashMap, empty)
+import data/hash-map as hash-map
+import data/list (drop, take)
+import data/list as list
+import data/option as option
+import data/string (byte-length, slice)
+import text/lex/token (Span)
+import text/scan (string-split-on, string-starts-with)
+
+export family-layout-errors, specialize-family-layout, type-is-closed
+
+-- ------------------------------------------------------------------
+-- Small list and map helpers
+-- ------------------------------------------------------------------
+
+take-n: forall a. Nat -> list/List a -> list/List a
+take-n = take
+
+drop-n: forall a. Nat -> list/List a -> list/List a
+drop-n = drop
+
+list-any-fn: forall a. (a -> Bool) -> list/List a -> Bool
+list-any-fn = any
+
+map-lookup-bool: String -> HashMap String Bool -> Bool
+map-lookup-bool = lookup-or False
+
+nat-in-list: Nat -> list/List Nat -> Bool
+nat-in-list = elem
+
+-- ------------------------------------------------------------------
+-- Closedness & family / family-data reachability
+-- ------------------------------------------------------------------
+
+#[diverges]
+index-has-rigid-or-meta: IndexTerm -> Bool
+index-has-rigid-or-meta term = case term of
+  IRigid _ _ _ -> True
+  IMeta _ -> True
+  ILambda _ _ body -> index-has-rigid-or-meta body
+  IApply f x -> index-has-rigid-or-meta f || index-has-rigid-or-meta x
+  IAdd a b -> index-has-rigid-or-meta a || index-has-rigid-or-meta b
+  ISubtract a b -> index-has-rigid-or-meta a || index-has-rigid-or-meta b
+  IMultiply a b -> index-has-rigid-or-meta a || index-has-rigid-or-meta b
+  IProj base _ -> index-has-rigid-or-meta base
+  IForce inner -> index-has-rigid-or-meta inner
+  IDelay inner -> index-has-rigid-or-meta inner
+  ICodata _ fields -> index-has-rigid-or-meta fields
+  ICodataField _ value rest -> index-has-rigid-or-meta value || index-has-rigid-or-meta rest
+  other -> False
+
+#[diverges]
+kind-has-rigid-or-meta: Kind -> Bool
+kind-has-rigid-or-meta kind = case kind of
+  KValue carrier -> type-has-rigid-or-meta carrier
+  KFun a b -> kind-has-rigid-or-meta a || kind-has-rigid-or-meta b
+  other -> False
+
+#[diverges]
+uquals-has-rigid-or-meta: UQuals -> Bool
+uquals-has-rigid-or-meta qs = case qs of
+  UQEnd -> False
+  UQCons _ ty rest -> type-has-rigid-or-meta ty || uquals-has-rigid-or-meta rest
+
+#[diverges]
+type-has-rigid-or-meta: UType -> Bool
+type-has-rigid-or-meta ty = case ty of
+  URigid _ _ _ _ -> True
+  UMeta _ _ -> True
+  UError -> True
+  UCon _ k -> kind-has-rigid-or-meta k
+  UBound _ _ k -> kind-has-rigid-or-meta k
+  UIndex carrier value -> type-has-rigid-or-meta carrier || index-has-rigid-or-meta value
+  UCompare _ left right -> type-has-rigid-or-meta left || type-has-rigid-or-meta right
+  UPropAnd left right -> type-has-rigid-or-meta left || type-has-rigid-or-meta right
+  UPropOr left right -> type-has-rigid-or-meta left || type-has-rigid-or-meta right
+  UPropImplies left right -> type-has-rigid-or-meta left || type-has-rigid-or-meta right
+  UPropIff left right -> type-has-rigid-or-meta left || type-has-rigid-or-meta right
+  UPropForall _ dom body -> type-has-rigid-or-meta dom || type-has-rigid-or-meta body
+  UPropExists _ dom body -> type-has-rigid-or-meta dom || type-has-rigid-or-meta body
+  UPropApp _ args -> type-has-rigid-or-meta args
+  UPropNot body -> type-has-rigid-or-meta body
+  UPropNonZero body -> type-has-rigid-or-meta body
+  UPropNotNull body -> type-has-rigid-or-meta body
+  UPropAscii body -> type-has-rigid-or-meta body
+  UPropOrdered body -> type-has-rigid-or-meta body
+  UPropNotNaN body -> type-has-rigid-or-meta body
+  UPropFinite body -> type-has-rigid-or-meta body
+  UPropPositive body -> type-has-rigid-or-meta body
+  UPropNonNegative body -> type-has-rigid-or-meta body
+  UPropNonZeroPending body -> type-has-rigid-or-meta body
+  URequire preds body -> type-has-rigid-or-meta preds || type-has-rigid-or-meta body
+  URefine _ _ carrier pred -> type-has-rigid-or-meta carrier || type-has-rigid-or-meta pred
+  URefineFormer _ _ body -> type-has-rigid-or-meta body
+  UIndexForget value -> type-has-rigid-or-meta value
+  UIndexByteLength value -> type-has-rigid-or-meta value
+  UIndexMeasure _ value -> type-has-rigid-or-meta value
+  UIndexStringLength value -> type-has-rigid-or-meta value
+  UIndexBorrowRead value -> type-has-rigid-or-meta value
+  UIndexConstructor _ arrow input -> type-has-rigid-or-meta arrow || type-has-rigid-or-meta input
+  UIndexList element fields -> type-has-rigid-or-meta element || type-has-rigid-or-meta fields
+  UIndexTuple element fields -> type-has-rigid-or-meta element || type-has-rigid-or-meta fields
+  UIndexCall _ args -> type-has-rigid-or-meta args
+  UIndexStructural _ actuals args -> type-has-rigid-or-meta actuals || type-has-rigid-or-meta args
+  UIndexPromote value -> type-has-rigid-or-meta value
+  UIndexMath _ left right -> type-has-rigid-or-meta left || type-has-rigid-or-meta right
+  UPi _ _ domain row result -> type-has-rigid-or-meta domain || type-has-rigid-or-meta row || type-has-rigid-or-meta result
+  UApp a b -> type-has-rigid-or-meta a || type-has-rigid-or-meta b
+  UFun a b -> type-has-rigid-or-meta a || type-has-rigid-or-meta b
+  UFunEff a row b -> type-has-rigid-or-meta a || type-has-rigid-or-meta row || type-has-rigid-or-meta b
+  UUsageArrow _ arrow -> type-has-rigid-or-meta arrow
+  UProofFun a row b -> type-has-rigid-or-meta a || type-has-rigid-or-meta row || type-has-rigid-or-meta b
+  URow labels -> type-has-rigid-or-meta labels
+  URowJoin a b -> type-has-rigid-or-meta a || type-has-rigid-or-meta b
+  UTuple fields -> type-has-rigid-or-meta fields
+  USigma _ _ domain body -> type-has-rigid-or-meta domain || type-has-rigid-or-meta body
+  UForall qs body -> any quant-has-rigid-or-meta (quants-list qs) || type-has-rigid-or-meta body
+  UQual qs body -> uquals-has-rigid-or-meta qs || type-has-rigid-or-meta body
+  UVia inner _ -> type-has-rigid-or-meta inner
+  UArg a rest -> type-has-rigid-or-meta a || type-has-rigid-or-meta rest
+  other -> False
+
+#[diverges]
+quant-has-rigid-or-meta: Quant -> Bool
+quant-has-rigid-or-meta q = kind-has-rigid-or-meta (q.kind)
+
+type-is-closed: UType -> Bool
+type-is-closed ty = list-null (type-free-bound ty) && not (type-has-rigid-or-meta ty)
+
+#[diverges]
+kind-mentions: (String -> Bool) -> Kind -> Bool
+kind-mentions pred kind = case kind of
+  KValue carrier -> type-mentions pred carrier
+  KFun a b -> kind-mentions pred a || kind-mentions pred b
+  other -> False
+
+#[diverges]
+quant-kind-mentions: (String -> Bool) -> Quant -> Bool
+quant-kind-mentions pred q = kind-mentions pred (q.kind)
+
+#[diverges]
+quants-mention: (String -> Bool) -> list/List Quant -> Bool
+quants-mention pred qs = any (quant-kind-mentions pred) qs
+
+#[diverges]
+uquals-mention: (String -> Bool) -> UQuals -> Bool
+uquals-mention pred qs = case qs of
+  UQEnd -> False
+  UQCons _ ty rest -> type-mentions pred ty || uquals-mention pred rest
+
+#[diverges]
+type-mentions: (String -> Bool) -> UType -> Bool
+type-mentions pred ty = case ty of
+  UCon name k -> pred name || kind-mentions pred k
+  UBound _ _ k -> kind-mentions pred k
+  URigid _ _ _ k -> kind-mentions pred k
+  UMeta _ k -> kind-mentions pred k
+  UCompare _ left right -> type-mentions pred left || type-mentions pred right
+  UPropAnd left right -> type-mentions pred left || type-mentions pred right
+  UPropOr left right -> type-mentions pred left || type-mentions pred right
+  UPropImplies left right -> type-mentions pred left || type-mentions pred right
+  UPropIff left right -> type-mentions pred left || type-mentions pred right
+  UPropForall _ dom body -> type-mentions pred dom || type-mentions pred body
+  UPropExists _ dom body -> type-mentions pred dom || type-mentions pred body
+  UPropApp _ args -> type-mentions pred args
+  UPropNot body -> type-mentions pred body
+  UPropNonZero body -> type-mentions pred body
+  UPropNotNull body -> type-mentions pred body
+  UPropAscii body -> type-mentions pred body
+  UPropOrdered body -> type-mentions pred body
+  UPropNotNaN body -> type-mentions pred body
+  UPropFinite body -> type-mentions pred body
+  UPropPositive body -> type-mentions pred body
+  UPropNonNegative body -> type-mentions pred body
+  UPropNonZeroPending body -> type-mentions pred body
+  URequire preds body -> type-mentions pred preds || type-mentions pred body
+  URefine _ _ carrier body -> type-mentions pred carrier || type-mentions pred body
+  URefineFormer _ _ body -> type-mentions pred body
+  UIndexForget value -> type-mentions pred value
+  UIndexByteLength value -> type-mentions pred value
+  UIndexMeasure _ value -> type-mentions pred value
+  UIndexStringLength value -> type-mentions pred value
+  UIndexBorrowRead value -> type-mentions pred value
+  UIndexConstructor _ arrow input -> type-mentions pred arrow || type-mentions pred input
+  UIndexList element fields -> type-mentions pred element || type-mentions pred fields
+  UIndexTuple element fields -> type-mentions pred element || type-mentions pred fields
+  UIndexCall _ args -> type-mentions pred args
+  UIndexStructural _ actuals args -> type-mentions pred actuals || type-mentions pred args
+  UIndexPromote value -> type-mentions pred value
+  UIndexMath _ left right -> type-mentions pred left || type-mentions pred right
+  UIndex carrier _ -> type-mentions pred carrier
+  UPi _ _ domain row result -> type-mentions pred domain || type-mentions pred row || type-mentions pred result
+  UApp a b -> type-mentions pred a || type-mentions pred b
+  UFun a b -> type-mentions pred a || type-mentions pred b
+  UFunEff a row b -> type-mentions pred a || type-mentions pred row || type-mentions pred b
+  UUsageArrow _ arrow -> type-mentions pred arrow
+  UProofFun a row b -> type-mentions pred a || type-mentions pred row || type-mentions pred b
+  URow labels -> type-mentions pred labels
+  URowJoin a b -> type-mentions pred a || type-mentions pred b
+  UTuple fields -> type-mentions pred fields
+  USigma _ _ domain body -> type-mentions pred domain || type-mentions pred body
+  UForall qs body -> quants-mention pred (quants-list qs) || type-mentions pred body
+  UQual qs body -> uquals-mention pred qs || type-mentions pred body
+  UVia inner _ -> type-mentions pred inner
+  UArg a rest -> type-mentions pred a || type-mentions pred rest
+  other -> False
+
+requirement-mentions: (String -> Bool) -> Requirement -> Bool
+requirement-mentions pred r = case r of Requirement _ ty -> type-mentions pred ty
+
+requirements-mention: (String -> Bool) -> list/List Requirement -> Bool
+requirements-mention pred rs = any (requirement-mentions pred) rs
+
+scheme-mentions: (String -> Bool) -> Scheme -> Bool
+scheme-mentions pred sc =
+  quants-mention pred (scheme-params sc)
+  || requirements-mention pred (scheme-requirements sc)
+  || type-mentions pred (scheme-body sc)
+
+ctor-mentions-type: (String -> Bool) -> CoreConstructor -> Bool
+ctor-mentions-type pred c = any (type-mentions pred) (core-constructor-fields c)
+
+ctors-mention-type: (String -> Bool) -> list/List CoreConstructor -> Bool
+ctors-mention-type pred ctors = any (ctor-mentions-type pred) ctors
+
+compute-fam-datas-step: (String -> Bool) -> list/List CoreData -> HashMap String Bool -> (HashMap String Bool, Bool)
+compute-fam-datas-step is-fam datas acc = case datas of
+  [] -> (acc, False)
+  d : rest ->
+    let name = core-data-name d in
+    let (acc1, changed1) = compute-fam-datas-step is-fam rest acc in
+    if map-lookup-bool name acc1 then (acc1, changed1)
+    else if ctors-mention-type (\n -> is-fam n || map-lookup-bool n acc1) (core-data-constructors d)
+      then (hash-map/insert name True acc1, True)
+      else (acc1, changed1)
+
+#[diverges]
+compute-fam-datas-loop: Nat -> (String -> Bool) -> list/List CoreData -> HashMap String Bool -> HashMap String Bool
+compute-fam-datas-loop fuel is-fam datas acc =
+  if fuel == 0 then acc
+  else case compute-fam-datas-step is-fam datas acc of
+    (next, True) -> compute-fam-datas-loop (fuel - 1) is-fam datas next
+    (next, False) -> next
+
+compute-fam-datas: list/List TypeFamilyRuleSet -> list/List CoreData -> HashMap String Bool
+compute-fam-datas families datas =
+  let is-fam = (\n -> is-promoted-fn-name n || (case lookup-type-family n families of Some _ -> True; None -> False)) in
+  compute-fam-datas-loop (length-nat datas + 1) is-fam datas empty
+
+-- ------------------------------------------------------------------
+-- AST dependency scanning for definitions and instances
+-- ------------------------------------------------------------------
+
+given-mentions: (String -> Bool) -> CoreGiven -> Bool
+given-mentions pred g = case g of CoreGiven _ _ ty -> type-mentions pred ty
+
+givens-mention: (String -> Bool) -> list/List CoreGiven -> Bool
+givens-mention pred gs = any (given-mentions pred) gs
+
+#[diverges]
+pattern-mentions: (String -> Bool) -> CorePattern -> Bool
+pattern-mentions pred p = case p of
+  CPWild _ ty -> type-mentions pred ty
+  CPVar _ ty _ _ -> type-mentions pred ty
+  CPProof _ ty _ _ -> type-mentions pred ty
+  CPErasedValue _ ty _ _ -> type-mentions pred ty
+  CPAs _ ty _ _ inner -> type-mentions pred ty || pattern-mentions pred inner
+  CPConstructor _ ty _ actuals ctor fields ->
+    type-mentions pred ty
+    || list-any-fn (type-mentions pred) actuals
+    || type-mentions pred ctor
+    || pattern-mentions pred fields
+  CPInt _ ty _ -> type-mentions pred ty
+  CPString _ ty _ -> type-mentions pred ty
+  CPChar _ ty _ -> type-mentions pred ty
+  CPSymbol _ ty _ -> type-mentions pred ty
+  CPTuple _ ty fields -> type-mentions pred ty || pattern-mentions pred fields
+  CPField _ x rest -> pattern-mentions pred x || pattern-mentions pred rest
+  CPDone _ -> False
+
+#[diverges]
+patterns-mention: (String -> Bool) -> list/List CorePattern -> Bool
+patterns-mention pred ps = any (pattern-mentions pred) ps
+
+#[diverges]
+evidence-mentions: (String -> Bool) -> (String -> Bool) -> CoreEvidence -> Bool
+evidence-mentions ty-pred inst-pred ev = case ev of
+  CENeeded _ ty scope -> type-mentions ty-pred ty || givens-mention ty-pred scope
+  CEGiven _ ty _ -> type-mentions ty-pred ty
+  CECopy _ carrier -> type-mentions ty-pred carrier
+  CEKernel _ carrier -> type-mentions ty-pred carrier
+  CEBoxed _ carrier -> type-mentions ty-pred carrier
+  CENonempty _ carrier -> type-mentions ty-pred carrier
+  CEShare _ carrier -> type-mentions ty-pred carrier
+  CEProperty _ ty -> type-mentions ty-pred ty
+  CEInstance _ ty name actuals args ->
+    inst-pred name
+    || type-mentions ty-pred ty
+    || list-any-fn (type-mentions ty-pred) actuals
+    || evidence-mentions ty-pred inst-pred args
+  CEArgument _ arg rest -> evidence-mentions ty-pred inst-pred arg || evidence-mentions ty-pred inst-pred rest
+  CEArgumentsEnd _ -> False
+
+evidences-mention: (String -> Bool) -> (String -> Bool) -> list/List CoreEvidence -> Bool
+evidences-mention ty-pred inst-pred evs = any (evidence-mentions ty-pred inst-pred) evs
+
+#[diverges]
+openings-mention: (String -> Bool) -> list/List (Nat, UType) -> Bool
+openings-mention pred xs = any (\(_, ty) -> type-mentions pred ty) xs
+
+#[diverges]
+term-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreTerm -> Bool
+term-mentions ty-pred inst-pred def-pred term = case term of
+  CUse _ ty (GlobalSymbol name) _ actuals -> def-pred name || type-mentions ty-pred ty || list-any-fn (type-mentions ty-pred) actuals
+  CLocal _ ty _ _ actuals -> type-mentions ty-pred ty || list-any-fn (type-mentions ty-pred) actuals
+  CProofRef _ ty _ _ -> type-mentions ty-pred ty
+  CProofRefl _ ty -> type-mentions ty-pred ty
+  CProofSearch _ ty _ _ -> type-mentions ty-pred ty
+  CProofComb _ ty _ args -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred args
+  CProofTodo _ ty _ -> type-mentions ty-pred ty
+  CQualifiedUse _ ty (GlobalSymbol name) _ actuals ev ->
+    def-pred name
+    || type-mentions ty-pred ty
+    || list-any-fn (type-mentions ty-pred) actuals
+    || evidences-mention ty-pred inst-pred ev
+  CMethod _ ty _ _ _ actuals ev ->
+    type-mentions ty-pred ty
+    || list-any-fn (type-mentions ty-pred) actuals
+    || evidences-mention ty-pred inst-pred ev
+  CInt _ ty _ -> type-mentions ty-pred ty
+  CString _ ty _ -> type-mentions ty-pred ty
+  CChar _ ty _ -> type-mentions ty-pred ty
+  CSymbol _ ty _ -> type-mentions ty-pred ty
+  CUnit _ ty -> type-mentions ty-pred ty
+  CApply _ ty f x -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred f || term-mentions ty-pred inst-pred def-pred x
+  CApplyEff _ ty row f x -> type-mentions ty-pred ty || type-mentions ty-pred row || term-mentions ty-pred inst-pred def-pred f || term-mentions ty-pred inst-pred def-pred x
+  CErasedApply _ ty row f w -> type-mentions ty-pred ty || type-mentions ty-pred row || term-mentions ty-pred inst-pred def-pred f || term-mentions ty-pred inst-pred def-pred w
+  CDecision _ ty p rhs -> type-mentions ty-pred ty || type-mentions ty-pred p || term-mentions ty-pred inst-pred def-pred rhs
+  CScope _ ty r ev body -> type-mentions ty-pred ty || type-mentions ty-pred r || evidence-mentions ty-pred inst-pred ev || term-mentions ty-pred inst-pred def-pred body
+  CMemoScope _ ty r body -> type-mentions ty-pred ty || type-mentions ty-pred r || term-mentions ty-pred inst-pred def-pred body
+  CSpawn _ ty tok body -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred tok || term-mentions ty-pred inst-pred def-pred body
+  CJoin _ ty tok body -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred tok || term-mentions ty-pred inst-pred def-pred body
+  CWith _ ty given val body -> type-mentions ty-pred ty || type-mentions ty-pred (given.ty) || term-mentions ty-pred inst-pred def-pred val || term-mentions ty-pred inst-pred def-pred body
+  CHandler _ ty ops body -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred ops || term-mentions ty-pred inst-pred def-pred body
+  CHandle _ ty r0 r1 h body -> type-mentions ty-pred ty || type-mentions ty-pred r0 || type-mentions ty-pred r1 || term-mentions ty-pred inst-pred def-pred h || term-mentions ty-pred inst-pred def-pred body
+  CHandlerOperation _ _ op-qs rty body rest ->
+    openings-mention ty-pred op-qs
+    || type-mentions ty-pred rty
+    || term-mentions ty-pred inst-pred def-pred body
+    || term-mentions ty-pred inst-pred def-pred rest
+  CHandlerEnd _ -> False
+  CLambda _ ty pat body -> type-mentions ty-pred ty || pattern-mentions ty-pred pat || term-mentions ty-pred inst-pred def-pred body
+  CLet _ ty _ _ sc rhs body -> type-mentions ty-pred ty || scheme-mentions ty-pred sc || term-mentions ty-pred inst-pred def-pred rhs || term-mentions ty-pred inst-pred def-pred body
+  CRecursiveFunctions _ ty bindings body -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred bindings || term-mentions ty-pred inst-pred def-pred body
+  CRecursiveValues _ ty r bindings body -> type-mentions ty-pred ty || type-mentions ty-pred r || term-mentions ty-pred inst-pred def-pred bindings || term-mentions ty-pred inst-pred def-pred body
+  CRecursiveBinding _ _ val rest -> term-mentions ty-pred inst-pred def-pred val || term-mentions ty-pred inst-pred def-pred rest
+  CRecursiveBindingsEnd -> False
+  CIf _ ty cond yes no -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred cond || term-mentions ty-pred inst-pred def-pred yes || term-mentions ty-pred inst-pred def-pred no
+  CCase _ ty val alts -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred val || term-mentions ty-pred inst-pred def-pred alts
+  CTuple _ ty fields -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred fields
+  CPolyElim _ ty val actuals -> type-mentions ty-pred ty || list-any-fn (type-mentions ty-pred) actuals || term-mentions ty-pred inst-pred def-pred val
+  CPolyIntro _ ty _ body -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred body
+  CQualIntro _ ty gs body -> type-mentions ty-pred ty || givens-mention ty-pred gs || term-mentions ty-pred inst-pred def-pred body
+  CQualElim _ ty val ev -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred val || evidences-mention ty-pred inst-pred ev
+  CPrimitive _ ty _ args -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred args
+  CProved _ ty _ body -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred body
+  CRefine _ ty _ body -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred body
+  CRefineProof _ ty witness body -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred witness || term-mentions ty-pred inst-pred def-pred body
+  CForget _ ty body -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred body
+  CCast _ ty body -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred body
+  CRequire _ ty body -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred body
+  CDischarge _ ty _ _ body -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred body
+  CGuard _ ty guard rhs -> type-mentions ty-pred ty || term-mentions ty-pred inst-pred def-pred guard || term-mentions ty-pred inst-pred def-pred rhs
+  CArgument _ x rest -> term-mentions ty-pred inst-pred def-pred x || term-mentions ty-pred inst-pred def-pred rest
+  CArgumentsEnd _ -> False
+  CAlternative _ pat body rest -> pattern-mentions ty-pred pat || term-mentions ty-pred inst-pred def-pred body || term-mentions ty-pred inst-pred def-pred rest
+  CAlternativesEnd _ -> False
+  CError _ -> False
+
+clause-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreClause -> Bool
+clause-mentions ty-pred inst-pred def-pred clause = case clause of
+  CoreClause _ pats body -> patterns-mention ty-pred pats || term-mentions ty-pred inst-pred def-pred body
+
+clauses-mention: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> list/List CoreClause -> Bool
+clauses-mention ty-pred inst-pred def-pred clauses = any (clause-mentions ty-pred inst-pred def-pred) clauses
+
+definition-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreDefinition -> Bool
+definition-mentions ty-pred inst-pred def-pred d =
+  scheme-mentions ty-pred (d.scheme)
+  || openings-mention ty-pred (d.openings)
+  || givens-mention ty-pred (d.givens)
+  || clauses-mention ty-pred inst-pred def-pred (d.clauses)
+
+field-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreDictionaryField -> Bool
+field-mentions ty-pred inst-pred def-pred f = definition-mentions ty-pred inst-pred def-pred (f.field-definition)
+
+fields-mention: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> list/List CoreDictionaryField -> Bool
+fields-mention ty-pred inst-pred def-pred fields = any (field-mentions ty-pred inst-pred def-pred) fields
+
+instance-mentions: (String -> Bool) -> (String -> Bool) -> (String -> Bool) -> CoreInstance -> Bool
+instance-mentions ty-pred inst-pred def-pred inst =
+  scheme-mentions ty-pred (inst.scheme) || fields-mention ty-pred inst-pred def-pred (inst.fields)
+
+mark-generic-instance: CoreInstance -> Bool
+mark-generic-instance inst = list-non-empty (scheme-params (inst.scheme))
+
+mark-generic-def: CoreDefinition -> Bool
+mark-generic-def d = list-non-empty (scheme-params (d.scheme)) || list-non-empty (d.openings)
+
+mark-step-instances: (String -> Bool) -> list/List CoreInstance -> HashMap String CoreInstance -> HashMap String CoreDefinition -> (HashMap String CoreInstance, Bool)
+mark-step-instances ty-pred insts mi md = case insts of
+  [] -> (mi, False)
+  inst : rest ->
+    let (mi1, changed1) = mark-step-instances ty-pred rest mi md in
+    if not (mark-generic-instance inst) || (case hash-map/lookup (inst.name) mi1 of Some _ -> True; None -> False) then (mi1, changed1)
+    else if instance-mentions ty-pred (\n -> case hash-map/lookup n mi1 of Some _ -> True; None -> False) (\n -> case hash-map/lookup n md of Some _ -> True; None -> False) inst
+      then (hash-map/insert (inst.name) inst mi1, True)
+      else (mi1, changed1)
+
+mark-step-defs: (String -> Bool) -> list/List CoreDefinition -> HashMap String CoreInstance -> HashMap String CoreDefinition -> (HashMap String CoreDefinition, Bool)
+mark-step-defs ty-pred defs mi md = case defs of
+  [] -> (md, False)
+  d : rest ->
+    let (md1, changed1) = mark-step-defs ty-pred rest mi md in
+    if not (mark-generic-def d) || (case hash-map/lookup (d.name) md1 of Some _ -> True; None -> False) then (md1, changed1)
+    else if definition-mentions ty-pred (\n -> case hash-map/lookup n mi of Some _ -> True; None -> False) (\n -> case hash-map/lookup n md1 of Some _ -> True; None -> False) d
+      then (hash-map/insert (d.name) d md1, True)
+      else (md1, changed1)
+
+#[diverges]
+mark-loop: Nat -> (String -> Bool) -> list/List CoreInstance -> list/List CoreDefinition -> HashMap String CoreInstance -> HashMap String CoreDefinition -> (HashMap String CoreInstance, HashMap String CoreDefinition)
+mark-loop fuel ty-pred insts defs mi md =
+  if fuel == 0 then (mi, md)
+  else case mark-step-instances ty-pred insts mi md of
+    (mi1, c1) -> case mark-step-defs ty-pred defs mi1 md of
+      (md1, c2) -> if c1 || c2 then mark-loop (fuel - 1) ty-pred insts defs mi1 md1 else (mi1, md1)
+
+-- ------------------------------------------------------------------
+-- Specialization queue and type substitution
+-- ------------------------------------------------------------------
+
+data InstSpecTask = {
+  spec-name: String,
+  suffix: String,
+  orig-inst: CoreInstance,
+  actuals-opt: list/List (Option UType),
+}
+
+data DefSpecTask = {
+  spec-def-name: String,
+  orig-def: CoreDefinition,
+  actuals-opt: list/List (Option UType),
+}
+
+data SpecState = {
+  fam-store: Store,
+  is-fam-fn: String -> Bool,
+  marked-insts: HashMap String CoreInstance,
+  marked-defs: HashMap String CoreDefinition,
+  seen: HashMap String Bool,
+  inst-queue: list/List InstSpecTask,
+  def-queue: list/List DefSpecTask,
+}
+
+closed-actuals-opt: Store -> list/List UType -> (list/List (Option UType), Bool)
+closed-actuals-opt st actuals = case actuals of
+  [] -> ([], False)
+  ty : rest ->
+    let (more, any-closed) = closed-actuals-opt st rest in
+    if type-is-closed ty then (Some (normalize st ty) : more, True)
+    else (None : more, any-closed)
+
+actual-key-part: Option UType -> String
+actual-key-part opt = case opt of None -> "_"; Some ty -> type-text ty
+
+join-key-parts: list/List String -> String
+join-key-parts parts = join parts ","
+
+fl-suffix: list/List (Option UType) -> String
+fl-suffix opts = cat ["$fl_", ev-string-hash (join-key-parts (list/map actual-key-part opts))]
+
+remaining-actuals: list/List UType -> list/List (Option UType) -> list/List UType
+remaining-actuals actuals opts = case (actuals, opts) of
+  (a : arest, None : orest) -> a : remaining-actuals arest orest
+  (_ : arest, (Some _) : orest) -> remaining-actuals arest orest
+  (arest, _) -> arest
+
+remaining-quants: list/List Quant -> list/List (Option UType) -> list/List Quant
+remaining-quants qs opts = case (qs, opts) of
+  (q : qrest, None : orest) -> q : remaining-quants qrest orest
+  (_ : qrest, (Some _) : orest) -> remaining-quants qrest orest
+  (qrest, _) -> qrest
+
+pair-closed-bound: list/List Quant -> list/List (Option UType) -> list/List (Nat, UType)
+pair-closed-bound qs opts = case (qs, opts) of
+  (q : qrest, (Some ty) : orest) -> (q.id, ty) : pair-closed-bound qrest orest
+  (_ : qrest, None : orest) -> pair-closed-bound qrest orest
+  other -> []
+
+lookup-opening-ty: Nat -> list/List (Nat, UType) -> Option UType
+lookup-opening-ty target openings = list/lookup target openings
+
+pair-closed-rigids: list/List Quant -> list/List (Nat, UType) -> list/List (Option UType) -> list/List (Nat, UType)
+pair-closed-rigids qs openings opts = case (qs, opts) of
+  (q : qrest, (Some actual) : orest) ->
+    let more = pair-closed-rigids qrest openings orest in
+    case lookup-opening-ty (q.id) openings of
+      Some (URigid rid _ _ _) -> (rid, actual) : more
+      other -> more
+  (_ : qrest, None : orest) -> pair-closed-rigids qrest openings orest
+  other -> []
+
+substituted-quant-ids: list/List Quant -> list/List (Option UType) -> list/List Nat
+substituted-quant-ids qs opts = case (qs, opts) of
+  (q : qrest, (Some _) : orest) -> (q.id) : substituted-quant-ids qrest orest
+  (_ : qrest, None : orest) -> substituted-quant-ids qrest orest
+  other -> []
+
+transform-openings: (UType -> UType) -> list/List Nat -> list/List (Nat, UType) -> list/List (Nat, UType)
+transform-openings subst drop-ids openings = case openings of
+  [] -> []
+  (key, ty) : rest ->
+    let more = transform-openings subst drop-ids rest in
+    if nat-in-list key drop-ids then more else (key, subst ty) : more
+
+specialize-scheme-prefix: (UType -> UType) -> list/List (Option UType) -> Scheme -> Scheme
+specialize-scheme-prefix subst opts sc =
+  let kept = remaining-quants (scheme-params sc) opts
+      mapped-qs = list/map (\q -> Quant (q.id) (q.name) (map-kind-types subst (q.kind)) (q.only)) kept
+  in qualified mapped-qs (map-requirements subst (scheme-requirements sc)) (subst (scheme-body sc))
+
+specialize-def-with: Store -> list/List Quant -> list/List (Option UType) -> String -> CoreDefinition -> CoreDefinition
+specialize-def-with st outer-qs opts new-name d =
+  let k = length-nat opts in
+  let def-qs = take k (scheme-params (d.scheme)) in
+  let bpairs = pair-closed-bound def-qs opts <> pair-closed-bound outer-qs opts in
+  let rpairs = pair-closed-rigids def-qs (d.openings) opts <> pair-closed-rigids outer-qs (d.openings) opts in
+  let subst = (\ty -> normalize st (substitute-rigid-types rpairs (substitute-bound bpairs ty))) in
+  let drop-ids = substituted-quant-ids def-qs opts <> substituted-quant-ids outer-qs opts in
+  let new-sc = specialize-scheme-prefix subst opts (d.scheme) in
+  let new-openings = transform-openings subst drop-ids (d.openings) in
+  let new-givens = list/map (\g -> case g of CoreGiven sp sym gty -> CoreGiven sp sym (subst gty)) (d.givens) in
+  let new-clauses = list/map (\cl -> case cl of CoreClause sp pats body -> CoreClause sp (list/map (map-pattern-types subst) pats) (map-term-types subst body)) (d.clauses) in
+  CoreDefinition (d.s) new-name new-sc new-openings new-givens (d.private-types) new-clauses
+
+enqueue-inst: SpecState -> String -> CoreInstance -> list/List (Option UType) -> (SpecState, String)
+enqueue-inst st spec-name orig-inst opts =
+  let s = fl-suffix opts
+      full-name = cat [spec-name, s]
+  in if map-lookup-bool full-name (st.seen) then (st, full-name)
+  else
+    let next-seen = hash-map/insert full-name True (st.seen)
+        task = InstSpecTask full-name s orig-inst opts
+    in (SpecState (st.fam-store) (st.is-fam-fn) (st.marked-insts) (st.marked-defs) next-seen (task : (st.inst-queue)) (st.def-queue), full-name)
+
+enqueue-def: SpecState -> String -> CoreDefinition -> list/List (Option UType) -> (SpecState, String)
+enqueue-def st def-name orig-d opts =
+  let s = fl-suffix opts
+      full-name = cat [def-name, s]
+  in if map-lookup-bool full-name (st.seen) then (st, full-name)
+  else
+    let next-seen = hash-map/insert full-name True (st.seen)
+        task = DefSpecTask full-name orig-d opts
+    in (SpecState (st.fam-store) (st.is-fam-fn) (st.marked-insts) (st.marked-defs) next-seen (st.inst-queue) (task : (st.def-queue)), full-name)
+
+normalize-def-types: Store -> (String -> Bool) -> CoreDefinition -> CoreDefinition
+normalize-def-types st is-fam d =
+  if not (definition-mentions is-fam (\_ -> False) (\_ -> False) d) then d
+  else
+    let norm = (\ty -> if type-mentions is-fam ty then normalize st ty else ty) in
+    let sc1 = map-scheme-types norm (d.scheme) in
+    let ops1 = list/map (\pair -> case pair of (k, ty) -> (k, norm ty)) (d.openings) in
+    let givs1 = list/map (\g -> case g of CoreGiven sp sym gty -> CoreGiven sp sym (norm gty)) (d.givens) in
+    let cls1 = list/map (\cl -> case cl of CoreClause sp pats body -> CoreClause sp (list/map (map-pattern-types norm) pats) (map-term-types norm body)) (d.clauses) in
+    CoreDefinition (d.s) (d.name) sc1 ops1 givs1 (d.private-types) cls1
+
+-- ------------------------------------------------------------------
+-- AST rewriting of specialized call & evidence sites
+-- ------------------------------------------------------------------
+
+#[diverges]
+rewrite-evidence: HashMap String (String, list/List (Option UType)) -> SpecState -> CoreEvidence -> (SpecState, CoreEvidence)
+rewrite-evidence local-renames st ev = case ev of
+  CEArgument sp first rest ->
+    let (st1, first1) = rewrite-evidence local-renames st first in
+    let (st2, rest1) = rewrite-evidence local-renames st1 rest in
+    (st2, CEArgument sp first1 rest1)
+  CEInstance sp ty name actuals args ->
+    let (st1, args1) = rewrite-evidence local-renames st args in
+    if list-null actuals then (st1, CEInstance sp ty name actuals args1)
+    else case hash-map/lookup name (st1.marked-insts) of
+      None -> (st1, CEInstance sp ty name actuals args1)
+      Some orig-inst ->
+        if length-nat actuals /= length-nat (scheme-params (orig-inst.scheme)) then (st1, CEInstance sp ty name actuals args1)
+        else case closed-actuals-opt (st1.fam-store) actuals of
+          (opts, False) -> (st1, CEInstance sp ty name actuals args1)
+          (opts, True) ->
+            let (st2, spec-name) = enqueue-inst st1 name orig-inst opts in
+            (st2, CEInstance sp ty spec-name (remaining-actuals actuals opts) args1)
+  other -> (st, ev)
+
+rewrite-evidences: HashMap String (String, list/List (Option UType)) -> SpecState -> list/List CoreEvidence -> (SpecState, list/List CoreEvidence)
+rewrite-evidences local-renames st evs = case evs of
+  [] -> (st, [])
+  e : rest ->
+    let (st1, e1) = rewrite-evidence local-renames st e in
+    let (st2, rest1) = rewrite-evidences local-renames st1 rest in
+    (st2, e1 : rest1)
+
+rewrite-def-call: HashMap String (String, list/List (Option UType)) -> SpecState -> String -> list/List UType -> (SpecState, String, list/List UType)
+rewrite-def-call local-renames st name actuals =
+  case hash-map/lookup name local-renames of
+    Some (renamed, opts) ->
+      if length-nat actuals >= length-nat opts then (st, renamed, remaining-actuals actuals opts)
+      else (st, renamed, actuals)
+    None -> if list-null actuals then (st, name, actuals)
+      else case hash-map/lookup name (st.marked-defs) of
+        None -> (st, name, actuals)
+        Some orig-d ->
+          if length-nat actuals > length-nat (scheme-params (orig-d.scheme)) then (st, name, actuals)
+          else case closed-actuals-opt (st.fam-store) actuals of
+            (opts, False) -> (st, name, actuals)
+            (opts, True) ->
+              let (st1, spec-name) = enqueue-def st name orig-d opts in
+              (st1, spec-name, remaining-actuals actuals opts)
+
+#[diverges]
+rewrite-term: HashMap String (String, list/List (Option UType)) -> SpecState -> CoreTerm -> (SpecState, CoreTerm)
+rewrite-term local-renames st term = case term of
+  CUse sp ty (GlobalSymbol name) role actuals ->
+    let (st1, name1, actuals1) = rewrite-def-call local-renames st name actuals in
+    (st1, CUse sp ty (GlobalSymbol name1) role actuals1)
+  CQualifiedUse sp ty (GlobalSymbol name) role actuals ev ->
+    let (st1, ev1) = rewrite-evidences local-renames st ev in
+    let (st2, name1, actuals1) = rewrite-def-call local-renames st1 name actuals in
+    (st2, CQualifiedUse sp ty (GlobalSymbol name1) role actuals1 ev1)
+  CMethod sp ty name owner slot actuals ev ->
+    let (st1, ev1) = rewrite-evidences local-renames st ev in
+    (st1, CMethod sp ty name owner slot actuals ev1)
+  CProofComb sp ty rule args ->
+    let (st1, args1) = rewrite-term local-renames st args in
+    (st1, CProofComb sp ty rule args1)
+  CApply sp ty f x ->
+    let (st1, f1) = rewrite-term local-renames st f in
+    let (st2, x1) = rewrite-term local-renames st1 x in
+    (st2, CApply sp ty f1 x1)
+  CApplyEff sp ty row f x ->
+    let (st1, f1) = rewrite-term local-renames st f in
+    let (st2, x1) = rewrite-term local-renames st1 x in
+    (st2, CApplyEff sp ty row f1 x1)
+  CErasedApply sp ty row f w ->
+    let (st1, f1) = rewrite-term local-renames st f in
+    let (st2, w1) = rewrite-term local-renames st1 w in
+    (st2, CErasedApply sp ty row f1 w1)
+  CDecision sp ty p rhs ->
+    let (st1, rhs1) = rewrite-term local-renames st rhs in
+    (st1, CDecision sp ty p rhs1)
+  CScope sp ty r ev body ->
+    let (st1, ev1) = rewrite-evidence local-renames st ev in
+    let (st2, body1) = rewrite-term local-renames st1 body in
+    (st2, CScope sp ty r ev1 body1)
+  CMemoScope sp ty r body ->
+    let (st1, body1) = rewrite-term local-renames st body in
+    (st1, CMemoScope sp ty r body1)
+  CSpawn sp ty tok body ->
+    let (st1, tok1) = rewrite-term local-renames st tok in
+    let (st2, body1) = rewrite-term local-renames st1 body in
+    (st2, CSpawn sp ty tok1 body1)
+  CJoin sp ty tok body ->
+    let (st1, tok1) = rewrite-term local-renames st tok in
+    let (st2, body1) = rewrite-term local-renames st1 body in
+    (st2, CJoin sp ty tok1 body1)
+  CWith sp ty given val body ->
+    let (st1, val1) = rewrite-term local-renames st val in
+    let (st2, body1) = rewrite-term local-renames st1 body in
+    (st2, CWith sp ty given val1 body1)
+  CHandler sp ty ops body ->
+    let (st1, ops1) = rewrite-term local-renames st ops in
+    let (st2, body1) = rewrite-term local-renames st1 body in
+    (st2, CHandler sp ty ops1 body1)
+  CHandle sp ty r0 r1 h body ->
+    let (st1, h1) = rewrite-term local-renames st h in
+    let (st2, body1) = rewrite-term local-renames st1 body in
+    (st2, CHandle sp ty r0 r1 h1 body1)
+  CHandlerOperation sp slot op-qs rty body rest ->
+    let (st1, body1) = rewrite-term local-renames st body in
+    let (st2, rest1) = rewrite-term local-renames st1 rest in
+    (st2, CHandlerOperation sp slot op-qs rty body1 rest1)
+  CLambda sp ty pat body ->
+    let (st1, body1) = rewrite-term local-renames st body in
+    (st1, CLambda sp ty pat body1)
+  CLet sp ty id name sc rhs body ->
+    let (st1, rhs1) = rewrite-term local-renames st rhs in
+    let (st2, body1) = rewrite-term local-renames st1 body in
+    (st2, CLet sp ty id name sc rhs1 body1)
+  CRecursiveFunctions sp ty bindings body ->
+    let (st1, bindings1) = rewrite-term local-renames st bindings in
+    let (st2, body1) = rewrite-term local-renames st1 body in
+    (st2, CRecursiveFunctions sp ty bindings1 body1)
+  CRecursiveValues sp ty r bindings body ->
+    let (st1, bindings1) = rewrite-term local-renames st bindings in
+    let (st2, body1) = rewrite-term local-renames st1 body in
+    (st2, CRecursiveValues sp ty r bindings1 body1)
+  CRecursiveBinding id name val rest ->
+    let (st1, val1) = rewrite-term local-renames st val in
+    let (st2, rest1) = rewrite-term local-renames st1 rest in
+    (st2, CRecursiveBinding id name val1 rest1)
+  CIf sp ty cond yes no ->
+    let (st1, cond1) = rewrite-term local-renames st cond in
+    let (st2, yes1) = rewrite-term local-renames st1 yes in
+    let (st3, no1) = rewrite-term local-renames st2 no in
+    (st3, CIf sp ty cond1 yes1 no1)
+  CCase sp ty val alts ->
+    let (st1, val1) = rewrite-term local-renames st val in
+    let (st2, alts1) = rewrite-term local-renames st1 alts in
+    (st2, CCase sp ty val1 alts1)
+  CTuple sp ty fields ->
+    let (st1, fields1) = rewrite-term local-renames st fields in
+    (st1, CTuple sp ty fields1)
+  CPolyIntro sp ty ids body ->
+    let (st1, body1) = rewrite-term local-renames st body in
+    (st1, CPolyIntro sp ty ids body1)
+  CPolyElim sp ty val args ->
+    let (st1, val1) = rewrite-term local-renames st val in
+    (st1, CPolyElim sp ty val1 args)
+  CQualIntro sp ty gs body ->
+    let (st1, body1) = rewrite-term local-renames st body in
+    (st1, CQualIntro sp ty gs body1)
+  CQualElim sp ty val ev ->
+    let (st1, val1) = rewrite-term local-renames st val in
+    let (st2, ev1) = rewrite-evidences local-renames st1 ev in
+    (st2, CQualElim sp ty val1 ev1)
+  CPrimitive sp ty op args ->
+    let (st1, args1) = rewrite-term local-renames st args in
+    (st1, CPrimitive sp ty op args1)
+  CProved sp ty ev body ->
+    let (st1, body1) = rewrite-term local-renames st body in
+    (st1, CProved sp ty ev body1)
+  CRefine sp ty ev body ->
+    let (st1, body1) = rewrite-term local-renames st body in
+    (st1, CRefine sp ty ev body1)
+  CRefineProof sp ty witness body ->
+    let (st1, witness1) = rewrite-term local-renames st witness in
+    let (st2, body1) = rewrite-term local-renames st1 body in
+    (st2, CRefineProof sp ty witness1 body1)
+  CForget sp ty body ->
+    let (st1, body1) = rewrite-term local-renames st body in
+    (st1, CForget sp ty body1)
+  CCast sp ty body ->
+    let (st1, body1) = rewrite-term local-renames st body in
+    (st1, CCast sp ty body1)
+  CRequire sp ty body ->
+    let (st1, body1) = rewrite-term local-renames st body in
+    (st1, CRequire sp ty body1)
+  CDischarge sp ty ev df body ->
+    let (st1, body1) = rewrite-term local-renames st body in
+    (st1, CDischarge sp ty ev df body1)
+  CGuard sp ty guard rhs ->
+    let (st1, guard1) = rewrite-term local-renames st guard in
+    let (st2, rhs1) = rewrite-term local-renames st1 rhs in
+    (st2, CGuard sp ty guard1 rhs1)
+  CArgument sp x rest ->
+    let (st1, x1) = rewrite-term local-renames st x in
+    let (st2, rest1) = rewrite-term local-renames st1 rest in
+    (st2, CArgument sp x1 rest1)
+  CAlternative sp pat body rest ->
+    let (st1, body1) = rewrite-term local-renames st body in
+    let (st2, rest1) = rewrite-term local-renames st1 rest in
+    (st2, CAlternative sp pat body1 rest1)
+  other -> (st, term)
+
+rewrite-clauses: HashMap String (String, list/List (Option UType)) -> SpecState -> list/List CoreClause -> (SpecState, list/List CoreClause)
+rewrite-clauses local-renames st clauses = case clauses of
+  [] -> (st, [])
+  (CoreClause sp pats body) : rest ->
+    let (st1, body1) = rewrite-term local-renames st body in
+    let (st2, rest1) = rewrite-clauses local-renames st1 rest in
+    (st2, (CoreClause sp pats body1) : rest1)
+
+rewrite-definition: HashMap String (String, list/List (Option UType)) -> SpecState -> CoreDefinition -> (SpecState, CoreDefinition)
+rewrite-definition local-renames st d =
+  let d0 = normalize-def-types (st.fam-store) (st.is-fam-fn) d in
+  let (st1, clauses1) = rewrite-clauses local-renames st (d0.clauses) in
+  (st1, CoreDefinition (d0.s) (d0.name) (d0.scheme) (d0.openings) (d0.givens) (d0.private-types) clauses1)
+
+rewrite-definitions: SpecState -> list/List CoreDefinition -> (SpecState, list/List CoreDefinition)
+rewrite-definitions st defs = case defs of
+  [] -> (st, [])
+  d : rest ->
+    let (st1, d1) = rewrite-definition empty st d in
+    let (st2, rest1) = rewrite-definitions st1 rest in
+    (st2, d1 : rest1)
+
+rewrite-fields: HashMap String (String, list/List (Option UType)) -> SpecState -> list/List CoreDictionaryField -> (SpecState, list/List CoreDictionaryField)
+rewrite-fields local-renames st fields = case fields of
+  [] -> (st, [])
+  f : rest ->
+    let (st1, d1) = rewrite-definition local-renames st (f.field-definition) in
+    let (st2, rest1) = rewrite-fields local-renames st1 rest in
+    (st2, (CoreDictionaryField (f.s) (f.field-slot) d1) : rest1)
+
+rewrite-instance: SpecState -> CoreInstance -> (SpecState, CoreInstance)
+rewrite-instance st inst =
+  let inst-norm = (\ty -> if type-mentions (st.is-fam-fn) ty then normalize (st.fam-store) ty else ty) in
+  let sc1 = if scheme-mentions (st.is-fam-fn) (inst.scheme) then map-scheme-types inst-norm (inst.scheme) else inst.scheme in
+  let (st1, fields1) = rewrite-fields empty st (inst.fields) in
+  (st1, CoreInstance (inst.s) (inst.name) (inst.flag) sc1 fields1)
+
+rewrite-instances: SpecState -> list/List CoreInstance -> (SpecState, list/List CoreInstance)
+rewrite-instances st insts = case insts of
+  [] -> (st, [])
+  inst : rest ->
+    let (st1, inst1) = rewrite-instance st inst in
+    let (st2, rest1) = rewrite-instances st1 rest in
+    (st2, inst1 : rest1)
+
+sibling-renames: String -> list/List (Option UType) -> list/List CoreDictionaryField -> HashMap String (String, list/List (Option UType)) -> HashMap String (String, list/List (Option UType))
+sibling-renames suffix opts fields acc = case fields of
+  [] -> acc
+  f : rest ->
+    let dname = (f.field-definition).name in
+    sibling-renames suffix opts rest (hash-map/insert dname (cat [dname, suffix], opts) acc)
+
+build-spec-inst: SpecState -> InstSpecTask -> (SpecState, CoreInstance)
+build-spec-inst st task =
+  let fam-st = st.fam-store in
+  let inst = task.orig-inst in
+  let opts = task.actuals-opt in
+  let suffix = task.suffix in
+  let inst-qs = scheme-params (inst.scheme) in
+  let inst-bpairs = pair-closed-bound inst-qs opts in
+  let inst-subst = (\ty -> normalize fam-st (substitute-bound inst-bpairs ty)) in
+  let new-inst-scheme = specialize-scheme-prefix inst-subst opts (inst.scheme) in
+  let renames = sibling-renames suffix opts (inst.fields) empty in
+  let spec-fields = list/map (\f ->
+        let d = f.field-definition
+            d1 = specialize-def-with fam-st inst-qs opts (cat [d.name, suffix]) d
+        in CoreDictionaryField (f.s) (f.field-slot) d1) (inst.fields) in
+  let (st1, final-fields) = rewrite-fields renames st spec-fields in
+  (st1, CoreInstance (inst.s) (task.spec-name) (inst.flag) new-inst-scheme final-fields)
+
+build-spec-def: SpecState -> DefSpecTask -> (SpecState, CoreDefinition)
+build-spec-def st task =
+  let d1 = specialize-def-with (st.fam-store) [] (task.actuals-opt) (task.spec-def-name) (task.orig-def) in
+  rewrite-definition empty st d1
+
+#[diverges]
+drain-worklist: Nat -> SpecState -> list/List CoreInstance -> list/List CoreDefinition -> (list/List CoreInstance, list/List CoreDefinition)
+drain-worklist fuel st acc-insts acc-defs =
+  if fuel == 0 then (acc-insts, acc-defs)
+  else case st.inst-queue of
+    task : rest ->
+      let st0 = SpecState (st.fam-store) (st.is-fam-fn) (st.marked-insts) (st.marked-defs) (st.seen) rest (st.def-queue) in
+      let (st1, spec-inst) = build-spec-inst st0 task in
+      drain-worklist (fuel - 1) st1 (spec-inst : acc-insts) acc-defs
+    [] -> case st.def-queue of
+      task : rest ->
+        let st0 = SpecState (st.fam-store) (st.is-fam-fn) (st.marked-insts) (st.marked-defs) (st.seen) [] rest in
+        let (st1, spec-def) = build-spec-def st0 task in
+        drain-worklist (fuel - 1) st1 acc-insts (spec-def : acc-defs)
+      [] -> (acc-insts, acc-defs)
+
+specialize-family-layout: list/List CoreData -> list/List TypeFamilyRuleSet -> list/List PromotedFn -> list/List CoreInstance -> list/List CoreDefinition -> (list/List CoreInstance, list/List CoreDefinition)
+specialize-family-layout datas families promoted instances definitions =
+  case (families, promoted) of
+    ([], []) -> (instances, definitions)
+    other ->
+      let fam-datas = compute-fam-datas families datas in
+      let is-fam-fn = (\n -> is-promoted-fn-name n
+            || (case lookup-type-family n families of Some _ -> True; None -> False)) in
+      let is-fam-or-data = (\n -> is-fam-fn n || map-lookup-bool n fam-datas) in
+      let (marked-insts, marked-defs) = mark-loop (length-nat instances + length-nat definitions + 2) is-fam-or-data instances definitions empty empty in
+      let fam-st = with-families-and-promoted families promoted (empty-store "type-family") in
+      let st0 = SpecState fam-st is-fam-fn marked-insts marked-defs empty [] [] in
+      let (st1, rewritten-insts) = rewrite-instances st0 instances in
+      let (st2, rewritten-defs) = rewrite-definitions st1 definitions in
+      let (extra-insts, extra-defs) = drain-worklist 2048 st2 [] [] in
+      (rewritten-insts <> reverse extra-insts, rewritten-defs <> reverse extra-defs)
+
+-- ------------------------------------------------------------------
+-- Unspecialized family-layout refusals (E-FAMILY-LAYOUT)
+-- ------------------------------------------------------------------
+
+first-some: forall a b. (a -> Option b) -> list/List a -> Option b
+first-some f xs = case xs of
+  [] -> None
+  x : rest -> case f x of
+    Some y -> Some y
+    None -> first-some f rest
+
+flat-map: forall a b. (a -> list/List b) -> list/List a -> list/List b
+flat-map f xs = concat-map f xs
+
+last-dot-part: String -> list/List String -> String
+last-dot-part cur xs = option/from cur (last xs)
+
+short-symbol-name: String -> String
+short-symbol-name name = last-dot-part name (string-split-on "." name)
+
+method-display-name: list/List CoreClass -> CoreInstance -> CoreDictionaryField -> String
+method-display-name classes inst f =
+  let inst-disp = display-global-name (inst.name)
+      fallback = (f.field-definition).name
+  in case peel-uapp (scheme-body (inst.scheme)) [] of
+    Some (cname, _) -> (case find-class cname classes of
+      Some cls -> (case find (\m -> class-method-slot m == f.field-slot) (cls.methods) of
+        Some m -> cat [inst-disp, ".", short-symbol-name (class-method-name m)]
+        None -> fallback)
+      None -> fallback)
+    None -> fallback
+
+opening-rigids-for-bounds: list/List Nat -> list/List (Nat, UType) -> list/List Nat
+opening-rigids-for-bounds bound-ids openings = case openings of
+  [] -> []
+  (qid, ty) : rest ->
+    let more = opening-rigids-for-bounds bound-ids rest in
+    if not (nat-in-list qid bound-ids) then more
+    else case ty of
+      URigid rid _ _ _ -> rid : more
+      other -> more
+
+index-has-any-id: list/List Nat -> list/List Nat -> IndexTerm -> Bool
+index-has-any-id bound-ids rigid-ids term = case term of
+  IBound id _ -> nat-in-list id bound-ids
+  IRigid id _ _ -> nat-in-list id rigid-ids
+  IApply f x -> index-has-any-id bound-ids rigid-ids f || index-has-any-id bound-ids rigid-ids x
+  ILambda _ _ body -> index-has-any-id bound-ids rigid-ids body
+  IAdd a b -> index-has-any-id bound-ids rigid-ids a || index-has-any-id bound-ids rigid-ids b
+  ISubtract a b -> index-has-any-id bound-ids rigid-ids a || index-has-any-id bound-ids rigid-ids b
+  IMultiply a b -> index-has-any-id bound-ids rigid-ids a || index-has-any-id bound-ids rigid-ids b
+  IProj x _ -> index-has-any-id bound-ids rigid-ids x
+  IForce x -> index-has-any-id bound-ids rigid-ids x
+  IDelay x -> index-has-any-id bound-ids rigid-ids x
+  ICodata _ x -> index-has-any-id bound-ids rigid-ids x
+  ICodataField _ a b -> index-has-any-id bound-ids rigid-ids a || index-has-any-id bound-ids rigid-ids b
+  other -> False
+
+uquals-have-any-id: list/List Nat -> list/List Nat -> UQuals -> Bool
+uquals-have-any-id bound-ids rigid-ids qs = case qs of
+  UQEnd -> False
+  UQCons _ ty rest -> type-has-any-id bound-ids rigid-ids ty || uquals-have-any-id bound-ids rigid-ids rest
+
+type-has-any-id: list/List Nat -> list/List Nat -> UType -> Bool
+type-has-any-id bound-ids rigid-ids ty = case ty of
+  UBound id _ _ -> nat-in-list id bound-ids
+  URigid id _ _ _ -> nat-in-list id rigid-ids
+  UApp f x -> type-has-any-id bound-ids rigid-ids f || type-has-any-id bound-ids rigid-ids x
+  UFun a b -> type-has-any-id bound-ids rigid-ids a || type-has-any-id bound-ids rigid-ids b
+  UFunEff r a b -> type-has-any-id bound-ids rigid-ids r || type-has-any-id bound-ids rigid-ids a || type-has-any-id bound-ids rigid-ids b
+  UUsageArrow _ b -> type-has-any-id bound-ids rigid-ids b
+  UPi _ _ d b e -> type-has-any-id bound-ids rigid-ids d || type-has-any-id bound-ids rigid-ids b || type-has-any-id bound-ids rigid-ids e
+  USigma _ _ d b -> type-has-any-id bound-ids rigid-ids d || type-has-any-id bound-ids rigid-ids b
+  UTuple a -> type-has-any-id bound-ids rigid-ids a
+  UForall _ b -> type-has-any-id bound-ids rigid-ids b
+  UQual qs b -> uquals-have-any-id bound-ids rigid-ids qs || type-has-any-id bound-ids rigid-ids b
+  URequire a b -> type-has-any-id bound-ids rigid-ids a || type-has-any-id bound-ids rigid-ids b
+  URefine _ _ t p -> type-has-any-id bound-ids rigid-ids t || type-has-any-id bound-ids rigid-ids p
+  URefineFormer _ _ a -> type-has-any-id bound-ids rigid-ids a
+  UVia a _ -> type-has-any-id bound-ids rigid-ids a
+  URow a -> type-has-any-id bound-ids rigid-ids a
+  URowJoin a b -> type-has-any-id bound-ids rigid-ids a || type-has-any-id bound-ids rigid-ids b
+  UArg a b -> type-has-any-id bound-ids rigid-ids a || type-has-any-id bound-ids rigid-ids b
+  UIndex t idx -> type-has-any-id bound-ids rigid-ids t || index-has-any-id bound-ids rigid-ids idx
+  UCompare _ a b -> type-has-any-id bound-ids rigid-ids a || type-has-any-id bound-ids rigid-ids b
+  UPropAnd a b -> type-has-any-id bound-ids rigid-ids a || type-has-any-id bound-ids rigid-ids b
+  UPropOr a b -> type-has-any-id bound-ids rigid-ids a || type-has-any-id bound-ids rigid-ids b
+  UPropNot a -> type-has-any-id bound-ids rigid-ids a
+  UPropImplies a b -> type-has-any-id bound-ids rigid-ids a || type-has-any-id bound-ids rigid-ids b
+  UPropIff a b -> type-has-any-id bound-ids rigid-ids a || type-has-any-id bound-ids rigid-ids b
+  UPropForall _ a b -> type-has-any-id bound-ids rigid-ids a || type-has-any-id bound-ids rigid-ids b
+  UPropExists _ a b -> type-has-any-id bound-ids rigid-ids a || type-has-any-id bound-ids rigid-ids b
+  UPropApp _ a -> type-has-any-id bound-ids rigid-ids a
+  UPropNonZero a -> type-has-any-id bound-ids rigid-ids a
+  UPropNonZeroPending a -> type-has-any-id bound-ids rigid-ids a
+  UPropNotNull a -> type-has-any-id bound-ids rigid-ids a
+  UPropAscii a -> type-has-any-id bound-ids rigid-ids a
+  UPropOrdered a -> type-has-any-id bound-ids rigid-ids a
+  UPropNotNaN a -> type-has-any-id bound-ids rigid-ids a
+  UPropFinite a -> type-has-any-id bound-ids rigid-ids a
+  UPropPositive a -> type-has-any-id bound-ids rigid-ids a
+  UPropNonNegative a -> type-has-any-id bound-ids rigid-ids a
+  other -> False
+
+peel-uapp: UType -> list/List UType -> Option (String, list/List UType)
+peel-uapp ty acc = case ty of
+  UApp f x -> peel-uapp f (x : acc)
+  UCon n _ -> Some (n, acc)
+  other -> None
+
+#[diverges]
+find-unreduced-in-quals: (String -> Bool) -> list/List Nat -> list/List Nat -> UQuals -> Option (String, String)
+find-unreduced-in-quals is-fam-fn bound-ids rigid-ids qs = case qs of
+  UQEnd -> None
+  UQCons _ ty rest -> case find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids ty of
+    Some r -> Some r
+    None -> find-unreduced-in-quals is-fam-fn bound-ids rigid-ids rest
+
+#[diverges]
+find-unreduced-in-norm-type: (String -> Bool) -> list/List Nat -> list/List Nat -> UType -> Option (String, String)
+find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids ty =
+  let here = case peel-uapp ty [] of
+        Some (head, args) ->
+          if is-fam-fn head && list-any-fn (type-has-any-id bound-ids rigid-ids) args
+            then Some (short-symbol-name head, type-text ty)
+            else None
+        None -> None in
+  case here of
+    Some r -> Some r
+    None -> case ty of
+      UApp f x -> first-some (find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids) [f, x]
+      UFun a b -> first-some (find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids) [a, b]
+      UFunEff r a b -> first-some (find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids) [r, a, b]
+      UUsageArrow _ b -> find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids b
+      UPi _ _ d b e -> first-some (find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids) [d, b, e]
+      USigma _ _ d b -> first-some (find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids) [d, b]
+      UTuple a -> find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids a
+      UForall _ b -> find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids b
+      UQual qs b -> (case find-unreduced-in-quals is-fam-fn bound-ids rigid-ids qs of
+        Some r -> Some r
+        None -> find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids b)
+      URequire a b -> first-some (find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids) [a, b]
+      URefine _ _ t p -> first-some (find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids) [t, p]
+      URefineFormer _ _ a -> find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids a
+      UVia a _ -> find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids a
+      URow a -> find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids a
+      URowJoin a b -> first-some (find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids) [a, b]
+      UArg a b -> first-some (find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids) [a, b]
+      other -> None
+
+find-unreduced-family: Store -> (String -> Bool) -> list/List Nat -> list/List Nat -> UType -> Option (String, String)
+find-unreduced-family fam-st is-fam-fn bound-ids rigid-ids ty =
+  if not (type-mentions is-fam-fn ty) then None
+  else find-unreduced-in-norm-type is-fam-fn bound-ids rigid-ids (normalize fam-st ty)
+
+reason-for-type: Store -> (String -> Bool) -> list/List Nat -> list/List Nat -> UType -> Option String
+reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty =
+  case find-unreduced-family fam-st is-fam-fn bound-ids rigid-ids ty of
+    None -> None
+    Some (fam, ty-str) -> Some (cat ["has a value of type `", ty-str, "`, an application of the type family `", fam, "` that its type parameters leave unreduced"])
+
+find-unreduced-in-pattern: Store -> (String -> Bool) -> list/List Nat -> list/List Nat -> Option UType -> CorePattern -> Option String
+find-unreduced-in-pattern fam-st is-fam-fn bound-ids rigid-ids scrut-opt pat = case pat of
+  CPVar _ pty _ vname ->
+    if string-starts-with "#record-field:" vname
+      then case find-unreduced-family fam-st is-fam-fn bound-ids rigid-ids pty of
+        Some (fam, ty-str) ->
+          let field-name = slice vname 14 (byte-length vname) in
+          let of-part = case scrut-opt of
+                Some st-ty -> cat [" of `", type-text (normalize fam-st st-ty), "`"]
+                None -> "" in
+          Some (cat ["reads field `", field-name, "`", of-part, ", whose type `", ty-str, "` is an application of the type family `", fam, "` that its type parameters leave unreduced"])
+        None -> None
+      else reason-for-type fam-st is-fam-fn bound-ids rigid-ids pty
+  CPField _ first rest ->
+    case find-unreduced-in-pattern fam-st is-fam-fn bound-ids rigid-ids scrut-opt first of
+      Some r -> Some r
+      None -> find-unreduced-in-pattern fam-st is-fam-fn bound-ids rigid-ids scrut-opt rest
+  CPConstructor _ ty _ _ _ fields ->
+    case find-unreduced-in-pattern fam-st is-fam-fn bound-ids rigid-ids scrut-opt fields of
+      Some r -> Some r
+      None -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+  CPAs _ ty _ _ inner ->
+    case find-unreduced-in-pattern fam-st is-fam-fn bound-ids rigid-ids scrut-opt inner of
+      Some r -> Some r
+      None -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+  CPTuple _ ty fields ->
+    case find-unreduced-in-pattern fam-st is-fam-fn bound-ids rigid-ids scrut-opt fields of
+      Some r -> Some r
+      None -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+  CPWild _ ty -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+  CPProof _ ty _ _ -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+  CPErasedValue _ ty _ _ -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+  CPInt _ ty _ -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+  CPString _ ty _ -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+  CPChar _ ty _ -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+  CPSymbol _ ty _ -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+  CPDone _ -> None
+
+#[diverges]
+find-unreduced-in-alts: Store -> (String -> Bool) -> list/List Nat -> list/List Nat -> UType -> CoreTerm -> Option String
+find-unreduced-in-alts fam-st is-fam-fn bound-ids rigid-ids scrut-ty alts = case alts of
+  CAlternative _ pat body rest ->
+    case find-unreduced-in-pattern fam-st is-fam-fn bound-ids rigid-ids (Some scrut-ty) pat of
+      Some r -> Some r
+      None -> case find-unreduced-in-term fam-st is-fam-fn bound-ids rigid-ids body of
+        Some r -> Some r
+        None -> find-unreduced-in-alts fam-st is-fam-fn bound-ids rigid-ids scrut-ty rest
+  other -> None
+
+#[diverges]
+find-unreduced-in-term: Store -> (String -> Bool) -> list/List Nat -> list/List Nat -> CoreTerm -> Option String
+find-unreduced-in-term fam-st is-fam-fn bound-ids rigid-ids term = case term of
+  CCase _ ty scrut alts ->
+    case find-unreduced-in-alts fam-st is-fam-fn bound-ids rigid-ids (core-type scrut) alts of
+      Some r -> Some r
+      None -> case find-unreduced-in-term fam-st is-fam-fn bound-ids rigid-ids scrut of
+        Some r -> Some r
+        None -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+  CPrimitive _ ty op args ->
+    if op == "val-place-load"
+      then case args of
+        CArgument _ root (CArgument _ (CString _ _ label) _) ->
+          (case find-unreduced-family fam-st is-fam-fn bound-ids rigid-ids ty of
+            Some (fam, ty-str) ->
+              Some (cat ["reads field `", label, "` of `", type-text (normalize fam-st (core-type root)), "`, whose type `", ty-str, "` is an application of the type family `", fam, "` that its type parameters leave unreduced"])
+            None -> first-some (find-unreduced-in-term fam-st is-fam-fn bound-ids rigid-ids) (term-children term))
+        other -> case first-some (find-unreduced-in-term fam-st is-fam-fn bound-ids rigid-ids) (term-children term) of
+          Some r -> Some r
+          None -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+      else case first-some (find-unreduced-in-term fam-st is-fam-fn bound-ids rigid-ids) (term-children term) of
+        Some r -> Some r
+        None -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+  CLambda _ ty pat body ->
+    case find-unreduced-in-pattern fam-st is-fam-fn bound-ids rigid-ids None pat of
+      Some r -> Some r
+      None -> case find-unreduced-in-term fam-st is-fam-fn bound-ids rigid-ids body of
+        Some r -> Some r
+        None -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids ty
+  other ->
+    case first-some (find-unreduced-in-term fam-st is-fam-fn bound-ids rigid-ids) (term-children term) of
+      Some r -> Some r
+      None -> reason-for-type fam-st is-fam-fn bound-ids rigid-ids (core-type term)
+
+find-unreduced-in-clauses: Store -> (String -> Bool) -> list/List Nat -> list/List Nat -> list/List CoreClause -> Option String
+find-unreduced-in-clauses fam-st is-fam-fn bound-ids rigid-ids clauses = case clauses of
+  [] -> None
+  (CoreClause _ pats body) : rest ->
+    case first-some (find-unreduced-in-pattern fam-st is-fam-fn bound-ids rigid-ids None) pats of
+      Some r -> Some r
+      None -> case find-unreduced-in-term fam-st is-fam-fn bound-ids rigid-ids body of
+        Some r -> Some r
+        None -> find-unreduced-in-clauses fam-st is-fam-fn bound-ids rigid-ids rest
+
+check-instance-field-layout: Store -> (String -> Bool) -> list/List CoreClass -> CoreInstance -> Nat -> CoreDictionaryField -> list/List (Span, String)
+check-instance-field-layout fam-st is-fam-fn classes inst inst-param-count f =
+  let d = f.field-definition
+      own-quants = drop inst-param-count (scheme-params (d.scheme))
+  in if list-null own-quants then []
+  else
+    let bound-ids = list/map (\q -> q.id) own-quants
+        rigid-ids = opening-rigids-for-bounds bound-ids (d.openings)
+    in case find-unreduced-in-clauses fam-st is-fam-fn bound-ids rigid-ids (d.clauses) of
+      None -> []
+      Some reason ->
+        let mname = method-display-name classes inst f in
+        [(d.s, cat ["E-FAMILY-LAYOUT: method `", mname, "` of instance `", display-global-name (inst.name), "` ", reason, ", where the type parameters left open are the method's own (or a rank-n argument's), which each call through the dictionary chooses anew, so no copy of the method can be specialized to one layout. Make the family's index a type parameter of the instance, so building the dictionary at a concrete instantiation fixes it"])]
+
+check-instance-layout-errors: Store -> (String -> Bool) -> list/List CoreClass -> list/List CoreInstance -> list/List (Span, String)
+check-instance-layout-errors fam-st is-fam-fn classes instances = case instances of
+  [] -> []
+  inst : rest ->
+    let inst-param-count = length-nat (scheme-params (inst.scheme))
+        errs = flat-map (check-instance-field-layout fam-st is-fam-fn classes inst inst-param-count) (inst.fields)
+    in errs <> check-instance-layout-errors fam-st is-fam-fn classes rest
+
+#[diverges]
+check-term-poly-intros: Store -> (String -> Bool) -> String -> CoreTerm -> list/List (Span, String)
+check-term-poly-intros fam-st is-fam-fn def-name term =
+  let child-errs = flat-map (check-term-poly-intros fam-st is-fam-fn def-name) (term-children term) in
+  case term of
+    CPolyIntro sp _ poly-rids body ->
+      (case find-unreduced-in-term fam-st is-fam-fn [] poly-rids body of
+        None -> child-errs
+        Some reason ->
+          (sp, cat ["E-FAMILY-LAYOUT: `", def-name, "` ", reason, ", where the type parameters left open are those of a rank-n argument (a `forall` inside a type), which each call of the argument chooses anew, so no copy of its code can be specialized to one layout. Take the family's index as an ordinary type parameter of a function (one argument per instantiation, or a definition generic over the index), so each use fixes it"]) : child-errs)
+    other -> child-errs
+
+check-def-rank-n-errors: Store -> (String -> Bool) -> list/List CoreDefinition -> list/List (Span, String)
+check-def-rank-n-errors fam-st is-fam-fn defs = case defs of
+  [] -> []
+  d : rest ->
+    let dname = display-global-name (d.name) in
+    let clause-errs = flat-map (\cl -> case cl of CoreClause _ _ body -> check-term-poly-intros fam-st is-fam-fn dname body) (d.clauses) in
+    clause-errs <> check-def-rank-n-errors fam-st is-fam-fn rest
+
+family-layout-errors: list/List CoreClass -> list/List TypeFamilyRuleSet -> list/List PromotedFn -> list/List CoreInstance -> list/List CoreDefinition -> list/List (Span, String)
+family-layout-errors classes families promoted instances definitions =
+  case (families, promoted) of
+    ([], []) -> []
+    other ->
+      let is-fam-fn = (\n -> is-promoted-fn-name n
+            || (case lookup-type-family n families of Some _ -> True; None -> False)) in
+      let fam-st = with-families-and-promoted families promoted (empty-store "type-family")
+          method-defs = flat-map (\inst -> list/map (\f -> f.field-definition) (inst.fields)) instances
+      in check-instance-layout-errors fam-st is-fam-fn classes instances
+        <> check-def-rank-n-errors fam-st is-fam-fn (definitions <> method-defs)

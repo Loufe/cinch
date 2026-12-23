@@ -1,0 +1,88 @@
+import data/list
+import data/option (None, Some)
+import data/reflect hiding (List, module-path-name)
+import data/serde
+import data/symbol
+import data/trace
+import effect/throw hiding (throwable-attachment)
+import meta/ast as ast
+-- | Build a typed registry from paired codec instances declared in a
+-- module. The importing module owns the two rules and the names they emit.
+--
+--   meta rule derive-payloads = do
+--     i <- codecs current-module
+--     insert compiler/OpenVariant (variant i)
+--     insert compiler/InstanceDecl (decl/here (writer i))
+--     insert compiler/InstanceDecl (decl/here (reader i))
+--
+--   meta rule register = do
+--     xs <- sort-by (.symbol) (codecs current-module)
+--     insert compiler/ValueDecl (decl/here (registry-decl 'registry xs))
+--
+-- Import meta/compiler (decl) alongside this module. The wire key selects
+-- a decoder. Only the matching constructor exposes its typed contents.
+import meta/compiler (decl)
+import meta/derive (derived-instance-name)
+
+export codecs, variant, writer, reader, registry-decl
+
+-- A constrained instance still needs a dictionary from the caller. Leave
+-- those and types with handwritten attachment policies to register-type.
+meta codecs: ModulePath -> Query MetaInstances
+meta codecs home = do
+  i <- meta/instances { signature = 'data/serde/Deserialize, module = home }
+  guard (is-empty i.constraints)
+  t <- meta/types { symbol = i.head_ctor, module = home }
+  s <- meta/instances { signature = 'data/serde/Serialize, head_ctor = t.symbol }
+  guard (is-empty s.constraints)
+  guard (type-expr-text i.head_type == type-expr-text s.head_type)
+  guard (none? (meta/source-instances { signature = 'effect/throw/Throwable, head_ctor = t.symbol }))
+  guard (none? (meta/source-instances { signature = 'data/trace/FromAttachment, head_ctor = t.symbol }))
+  pure i
+
+meta carrier-name: MetaInstances -> Symbol
+meta carrier-name i = derived-instance-name "Payload" (type-expr-text i.head_type)
+
+meta entries: List MetaInstances -> ExprAst
+meta entries xs = case xs of
+  Nil -> quote-value { empty-registry }
+  Cons i rest ->
+    let key = ast/string-lit (type-expr-text i.head_type)
+        ctor = sym-to-name (carrier-name i)
+    in quote-value { register-type $(key) $(ctor) $(entries rest) }
+
+meta emit-registry: Name -> ExprAst -> ValueDeclAst
+meta emit-registry nm rhs = quote-value
+  $(nm): TypeRegistry
+  $(nm) = $(rhs)
+
+meta writer: MetaInstances -> InstanceDeclAst
+meta writer i =
+  let nm = sym-to-name (derived-instance-name "TraceWrite" (type-expr-text i.head_type))
+      key = ast/string-lit (type-expr-text i.head_type)
+      carrier = sym-to-name (carrier-name i)
+  in quote-instance
+    instance $(nm): Throwable $(i.head_type)
+      throwable-attachment x = attachment $(key) $(carrier) x
+
+meta reader: MetaInstances -> InstanceDeclAst
+meta reader i =
+  let nm = sym-to-name (derived-instance-name "TraceRead" (type-expr-text i.head_type))
+      carrier = sym-to-name (carrier-name i)
+  in quote-instance
+    instance $(nm): FromAttachment $(i.head_type)
+      from-attachment x = case x of
+        $(carrier) y -> Some y
+        _ -> None
+
+meta registry-decl: Symbol -> List MetaInstances -> ValueDeclAst
+meta registry-decl name xs = emit-registry (sym-to-name name) (entries xs)
+
+meta variant: MetaInstances -> CompilerOpenVariant
+meta variant i = CompilerOpenVariant {
+  open_type = 'effect/throw/AttachmentValue,
+  ctor_name = sym-name (carrier-name i),
+  arg_types = [i.head_type],
+  owner_module = i.module,
+  span = i.span
+}

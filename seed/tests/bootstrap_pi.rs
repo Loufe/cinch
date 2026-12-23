@@ -7,20 +7,20 @@ fn dependent_functions_preserve_binding_scope_effects_and_application() {
         "pi",
         &[
             (
-                "Cinch.Ast.cinch",
-                include_str!("../../compiler/Cinch.Ast.cinch"),
+                "cinch/ast.cinch",
+                include_str!("../../compiler/cinch/ast.cinch"),
             ),
             (
-                "Cinch.Report.cinch",
-                include_str!("../../compiler/Cinch.Report.cinch"),
+                "cinch/report.cinch",
+                include_str!("../../compiler/cinch/report.cinch"),
             ),
             (
-                "Cinch.Type.cinch",
-                include_str!("../../compiler/Cinch.Type.cinch"),
+                "cinch/type.cinch",
+                include_str!("../../compiler/cinch/type.cinch"),
             ),
             (
-                "Cinch.Core.cinch",
-                include_str!("../../compiler/Cinch.Core.cinch"),
+                "cinch/core.cinch",
+                include_str!("../../compiler/cinch/core.cinch"),
             ),
             (
                 "Main.cinch",
@@ -59,7 +59,7 @@ fn dependent_functions_preserve_binding_scope_effects_and_application() {
         ("ordinary arrow reverse equivalence", r#"{"mode":"unify","left":["fun",["con","Nat","Type"],["con","Nat","Type"]],"right":["pi",1,"n",["con","Nat","Type"],["row","end"],["con","Nat","Type"]]}"#, 0),
         ("constant arrow cannot replace dependent one", r#"{"mode":"unify","left":["pi",1,"n",["con","Nat","Type"],["row","end"],["app",["con","At",["kind-fun",["value",["con","Nat","Type"]],"Type"]],["index",["con","Nat","Type"],["bound",1,"n"]]]],"right":["fun",["con","Nat","Type"],["app",["con","At",["kind-fun",["value",["con","Nat","Type"]],"Type"]],["index",["con","Nat","Type"],["int",3]]]]}"#, 4),
         ("domain mismatch", r#"{"mode":"unify","left":["pi",1,"n",["con","Nat","Type"],["row","end"],["con","Nat","Type"]],"right":["pi",2,"n",["con","Int","Type"],["row","end"],["con","Nat","Type"]]}"#, 4),
-        ("effect mismatch", r#"{"mode":"unify","left":["pi",1,"n",["con","Nat","Type"],["row","end"],["con","Nat","Type"]],"right":["pi",2,"n",["con","Nat","Type"],["row",["arg",["app",["con","Trace",["kind-fun",["value",["con","Nat","Type"]],"Effect"]],["index",["con","Nat","Type"],["bound",2,"n"]]],"end"]],["con","Nat","Type"]]}"#, 4),
+        (common::cinch_corpus::source("bootstrap_pi", "dependent_functions_preserve_binding_scope_effects_and_application"), r#"{"mode":"unify","left":["pi",1,"n",["con","Nat","Type"],["row","end"],["con","Nat","Type"]],"right":["pi",2,"n",["con","Nat","Type"],["row",["arg",["app",["con","Trace",["kind-fun",["value",["con","Nat","Type"]],"Effect"]],["index",["con","Nat","Type"],["bound",2,"n"]]],"end"]],["con","Nat","Type"]]}"#, 4),
         ("dependent row alpha", r#"{"mode":"unify","left":["pi",1,"n",["con","Nat","Type"],["row",["arg",["app",["con","Trace",["kind-fun",["value",["con","Nat","Type"]],"Effect"]],["index",["con","Nat","Type"],["bound",1,"n"]]],"end"]],["con","Nat","Type"]],"right":["pi",2,"n",["con","Nat","Type"],["row",["arg",["app",["con","Trace",["kind-fun",["value",["con","Nat","Type"]],"Effect"]],["index",["con","Nat","Type"],["bound",2,"n"]]],"end"]],["con","Nat","Type"]]}"#, 0),
         ("invalid effect row", r#"{"mode":"unify","left":["pi",1,"n",["con","Nat","Type"],["con","Nat","Type"],["con","Nat","Type"]],"right":["pi",2,"n",["con","Nat","Type"],["row","end"],["con","Nat","Type"]]}"#, 4),
         ("recovery type is no equality proof", r#"{"mode":"unify","left":"error","right":["pi",1,"n",["con","Nat","Type"],["row","end"],["con","Nat","Type"]]}"#, 4),

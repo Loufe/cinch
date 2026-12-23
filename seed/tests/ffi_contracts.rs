@@ -66,29 +66,7 @@ uint32_t fix_port_double(uint32_t p) { return p * 2u; }
 int64_t fix_pos_inc(int64_t x) { return x + 1; }
 "#,
     );
-    let src = r#"
-module Main where
-  foreign import ccall "fix_div_i64" c-div
-    :: I64 -> NonZero I64 ->{Foreign Fix, Diverge} I64
-
-  foreign import ccall "fix_port_double" c-port
-    :: InRange 1 65535 U32 ->{Foreign Fix, Diverge} U32
-
-  foreign import ccall "fix_pos_inc" c-pos
-    :: refined (x > 0) I64 ->{Foreign Fix, Diverge} I64
-
-  safe-div :: I64 -> I64 ->{Foreign Fix, Diverge} I64
-  safe-div a b = case decide (NonZero b) of
-    Yes w -> c-div a (NonZero b w)
-    No _ -> 0
-
-  main :: Unit ->{Foreign Fix, Diverge} Int
-  main _ =
-    let q = safe-div 84 2 in
-    let p = c-port 80 in
-    let r = c-pos 9 in
-    if q == 42 && p == 160 && r == 10 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("ffi_contracts", "refined_params_on_foreign_import_compile_and_run_with_zero_trust_cost");
     expect_ok("refined-params-run", src, &[&o], 0);
 
     // Preconditions are proved by Cinch callers: zero entries in assumptions.declared.
@@ -106,39 +84,21 @@ fn refined_params_on_foreign_import_reject_invalid_calls_and_non_c_abi() {
     // Statically disproved refined parameter call is rejected.
     expect_err(
         "disproved-nonzero-param",
-        r#"
-module Main where
-  foreign import ccall "fix_div_i64" c-div
-    :: I64 -> NonZero I64 ->{Foreign Fix, Diverge} I64
-
-  main :: Unit ->{Foreign Fix, Diverge} Int
-  main _ = if c-div 10 (NonZero (0 :: I64) (decide (NonZero (0 :: I64)))) == 0 then 0 else 1
-"#,
+        common::cinch_corpus::source("ffi_contracts", "refined_params_on_foreign_import_reject_invalid_calls_and_non_c_abi"),
         "NonZero 0",
     );
 
     // Unchecked refined parameter call is rejected.
     expect_err(
         "unchecked-refined-param",
-        r#"
-module Main where
-  foreign import ccall "fix_pos_inc" c-pos
-    :: refined (x > 0) I64 ->{Foreign Fix, Diverge} I64
-
-  bad :: I64 ->{Foreign Fix, Diverge} I64
-  bad x = c-pos x
-"#,
+        common::cinch_corpus::source("ffi_contracts", "refined_params_on_foreign_import_reject_invalid_calls_and_non_c_abi_2"),
         "x > 0",
     );
 
     // Non-C-ABI base type inside a refinement must still be rejected.
     expect_err(
         "non-c-abi-refined-nat",
-        r#"
-module Main where
-  foreign import ccall "fix_bad_nat" c-bad
-    :: NonZero Nat ->{Foreign Fix, Diverge} I64
-"#,
+        common::cinch_corpus::source("ffi_contracts", "refined_params_on_foreign_import_reject_invalid_calls_and_non_c_abi_3"),
         "no C representation",
     );
 }
@@ -153,23 +113,7 @@ int64_t fix_div_using(int64_t a, int64_t b) { return a / b; }
 int64_t fix_span(int64_t lo, int64_t hi) { return hi - lo; }
 "#,
     );
-    let src = r#"
-module Main where
-  foreign import ccall "fix_div_using" c-div
-    :: using (d /= 0) => (n :: I64) -> (d :: I64) ->{Foreign Fix, Diverge} I64
-
-  foreign import ccall "fix_span" c-span
-    :: using (lo <= hi) => (lo :: I64) -> (hi :: I64) ->{Foreign Fix, Diverge} I64
-
-  guarded-div :: I64 -> I64 ->{Foreign Fix, Diverge} I64
-  guarded-div a b = if b /= 0 then c-div a b else 0
-
-  main :: Unit ->{Foreign Fix, Diverge} Int
-  main _ =
-    let q = guarded-div 84 2 in
-    let s = c-span 10 52 in
-    if q == 42 && s == 42 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("ffi_contracts", "using_preconditions_on_foreign_import_check_and_erase_cleanly");
     expect_ok("using-preconds-run", src, &[&o], 0);
 
     // Zero trust cost in assumptions.declared.
@@ -184,28 +128,14 @@ module Main where
     // Violated `using` precondition is statically rejected.
     expect_err(
         "using-precond-violated",
-        r#"
-module Main where
-  foreign import ccall "fix_div_using" c-div
-    :: using (d /= 0) => (n :: I64) -> (d :: I64) ->{Foreign Fix, Diverge} I64
-
-  main :: Unit ->{Foreign Fix, Diverge} Int
-  main _ = if c-div 10 0 == 0 then 0 else 1
-"#,
+        common::cinch_corpus::source("ffi_contracts", "using_preconditions_on_foreign_import_check_and_erase_cleanly_2"),
         "/= 0",
     );
 
     // Unproved `using` precondition on variable is statically rejected.
     expect_err(
         "using-precond-unproved",
-        r#"
-module Main where
-  foreign import ccall "fix_span" c-span
-    :: using (lo <= hi) => (lo :: I64) -> (hi :: I64) ->{Foreign Fix, Diverge} I64
-
-  bad :: I64 -> I64 ->{Foreign Fix, Diverge} I64
-  bad a b = c-span a b
-"#,
+        common::cinch_corpus::source("ffi_contracts", "using_preconditions_on_foreign_import_check_and_erase_cleanly_3"),
         "<=",
     );
 }
@@ -224,44 +154,7 @@ int64_t fix_clamp_at(int64_t n) { return n > 0 ? n - 1 : n; }
 int64_t fix_nonneg(int64_t x) { return x < 0 ? -x : x; }
 "#,
     );
-    let src = r#"
-module Main where
-  #[trust-contract]
-  foreign import ccall "fix_make_nz" c-make-nz
-    :: I64 ->{Foreign Fix, Diverge} NonZero I64
-
-  #[trust-contract("returns valid TCP port 1..=65535")]
-  foreign import ccall "fix_make_port" c-make-port
-    :: I64 ->{Foreign Fix, Diverge} InRange 1 65535 I64
-
-  #[trust-contract="clamps result to at most n"]
-  foreign import ccall "fix_clamp_at" c-clamp-at
-    :: (n :: I64) ->{Foreign Fix, Diverge} refined (r <= n) I64
-
-  #[trust-contract "returns non-negative I64"]
-  foreign import ccall "fix_nonneg" c-nonneg
-    :: I64 ->{Foreign Fix, Diverge} refined (r >= 0) I64
-
-  consume-nz :: NonZero I64 -> I64
-  consume-nz x = unrefine x
-
-  consume-port :: using (1 <= p, p <= 65535) => (p :: I64) -> I64
-  consume-port p = p
-
-  consume-le :: using (r <= n) => (n :: I64) -> (r :: I64) -> I64
-  consume-le n r = n
-
-  consume-nonneg :: using (x >= 0) => (x :: I64) -> I64
-  consume-nonneg x = x
-
-  main :: Unit ->{Foreign Fix, Diverge} Int
-  main _ =
-    let a = consume-nz (c-make-nz 7) in
-    let b = consume-port (c-make-port 443) in
-    let c = consume-le 10 (c-clamp-at 10) in
-    let d = consume-nonneg (c-nonneg (-5)) in
-    if a == 7 && b == 443 && c == 10 && d == 5 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("ffi_contracts", "trust_contract_enables_refined_foreign_results_and_records_assumptions");
     expect_ok("trust-contract-all-spellings-run", src, &[&o], 0);
 
     let ifaces = check_source_interfaces(src, "Main.cinch").expect("interfaces");
@@ -296,27 +189,11 @@ fn trust_contract_is_recorded_transitively_in_manifest() {
         &[
             (
                 "NativeLib.cinch",
-                r#"
-module NativeLib where
-  export read-count
-
-  #[trust-contract("POSIX read returns -1..=count")]
-  foreign import ccall "fix_read_count" read-count
-    :: (count :: I64) ->{Foreign Posix, Diverge} refined (r <= count) I64
-"#,
+                common::cinch_corpus::source("ffi_contracts", "trust_contract_is_recorded_transitively_in_manifest_2"),
             ),
             (
                 "Main.cinch",
-                r#"
-module Main where
-  import NativeLib (read-count)
-
-  check-bound :: using (got <= limit) => (limit :: I64) -> (got :: I64) -> I64
-  check-bound limit got = got
-
-  main :: Unit ->{Foreign Posix, Diverge} Int
-  main _ = if check-bound 64 (read-count 64) == 0 then 0 else 1
-"#,
+                common::cinch_corpus::source("ffi_contracts", "trust_contract_is_recorded_transitively_in_manifest"),
             ),
         ],
     );
@@ -343,23 +220,12 @@ module Main where
 fn refined_foreign_result_without_trust_contract_is_rejected_helpfully() {
     expect_err(
         "missing-trust-contract",
-        r#"
-module Main where
-  foreign import ccall "external_port" ext-port
-    :: I64 ->{Foreign Lib, Diverge} InRange 1 65535 I64
-"#,
-        "#[trust-contract]",
+        common::cinch_corpus::source("ffi_contracts", "refined_foreign_result_without_trust_contract_is_rejected_helpfully_2"),
+        common::cinch_corpus::source("ffi_contracts", "refined_foreign_result_without_trust_contract_is_rejected_helpfully_3"),
     );
 
     // Existing Cinch runtime `cinch_*` externs remain allowed without `#[trust-contract]`.
-    let runtime_ok = r#"
-module Main where
-  foreign import ccall "cinch_clock_monotonic_ns" mono-ns
-    :: () ->{Foreign Lib, Diverge} InRange 0 9223372036854775807 I64
-
-  main :: Unit ->{Foreign Lib, Diverge} Int
-  main _ = if unrefine (mono-ns ()) >= 0 then 0 else 1
-"#;
+    let runtime_ok = common::cinch_corpus::source("ffi_contracts", "refined_foreign_result_without_trust_contract_is_rejected_helpfully");
     check_sources(runtime_ok, "<test>").expect("cinch_* runtime extern with refined result must keep working");
 }
 
@@ -368,108 +234,61 @@ fn trust_contract_invalid_placements_and_arguments_are_rejected() {
     // Non-refined return type on foreign import.
     expect_err(
         "trust-contract-plain-return",
-        r#"
-module Main where
-  #[trust-contract]
-  foreign import ccall "fix_plain" c-plain
-    :: NonZero I64 ->{Foreign Fix, Diverge} I64
-"#,
+        common::cinch_corpus::source("ffi_contracts", "trust_contract_invalid_placements_and_arguments_are_rejected_4"),
         "requires a refined return type",
     );
 
     // Non-C-ABI refined return type even with #[trust-contract].
     expect_err(
         "trust-contract-non-c-abi-return",
-        r#"
-module Main where
-  #[trust-contract]
-  foreign import ccall "fix_nat" c-nat
-    :: I64 ->{Foreign Fix, Diverge} NonZero Nat
-"#,
+        common::cinch_corpus::source("ffi_contracts", "trust_contract_invalid_placements_and_arguments_are_rejected_5"),
         "no C representation",
     );
 
     // Ordinary function declaration.
     expect_err(
         "trust-contract-on-fn",
-        r#"
-module Main where
-  #[trust-contract]
-  f :: I64 -> I64
-  f x = x
-"#,
-        "foreign import",
+        common::cinch_corpus::source("ffi_contracts", "trust_contract_invalid_placements_and_arguments_are_rejected"),
+        common::cinch_corpus::source("ffi_contracts", "trust_contract_invalid_placements_and_arguments_are_rejected_6"),
     );
 
     // Data declaration.
     expect_err(
         "trust-contract-on-data",
-        r#"
-module Main where
-  #[trust-contract]
-  data Foo where
-    MkFoo :: Foo
-"#,
-        "foreign import",
+        common::cinch_corpus::source("ffi_contracts", "trust_contract_invalid_placements_and_arguments_are_rejected_2"),
+        common::cinch_corpus::source("ffi_contracts", "trust_contract_invalid_placements_and_arguments_are_rejected_7"),
     );
 
     // Foreign export.
     expect_err(
         "trust-contract-on-export",
-        r#"
-module Main where
-  f :: I64 -> NonZero I64
-  f x = NonZero (1 :: I64) (decide (NonZero (1 :: I64)))
-
-  #[trust-contract]
-  foreign export ccall "fix_f" f :: I64 -> NonZero I64
-"#,
+        common::cinch_corpus::source("ffi_contracts", "trust_contract_invalid_placements_and_arguments_are_rejected_3"),
         "foreign export",
     );
 
     // Compiler intrinsic.
     expect_err(
         "trust-contract-on-intrinsic",
-        r#"
-module Main where
-  #[trust-contract]
-  foreign import ccall "cinch.prim.eqBool" my-eq :: Bool -> Bool -> Bool
-"#,
+        common::cinch_corpus::source("ffi_contracts", "trust_contract_invalid_placements_and_arguments_are_rejected_8"),
         "compiler intrinsic",
     );
 
     // Duplicate #[trust-contract].
     expect_err(
         "trust-contract-duplicate",
-        r#"
-module Main where
-  #[trust-contract]
-  #[trust-contract("second")]
-  foreign import ccall "fix_dup" c-dup
-    :: I64 ->{Foreign Fix, Diverge} NonZero I64
-"#,
+        common::cinch_corpus::source("ffi_contracts", "trust_contract_invalid_placements_and_arguments_are_rejected_9"),
         "two `trust-contract` attributes",
     );
 
     // Empty / non-string argument.
     expect_err(
         "trust-contract-empty-reason",
-        r#"
-module Main where
-  #[trust-contract("")]
-  foreign import ccall "fix_empty" c-empty
-    :: I64 ->{Foreign Fix, Diverge} NonZero I64
-"#,
+        common::cinch_corpus::source("ffi_contracts", "trust_contract_invalid_placements_and_arguments_are_rejected_10"),
         "non-empty quoted audit reason",
     );
     expect_err(
         "trust-contract-unquoted-reason",
-        r#"
-module Main where
-  #[trust-contract(123)]
-  foreign import ccall "fix_num" c-num
-    :: I64 ->{Foreign Fix, Diverge} NonZero I64
-"#,
+        common::cinch_corpus::source("ffi_contracts", "trust_contract_invalid_placements_and_arguments_are_rejected_11"),
         "non-empty quoted audit reason",
     );
 }
@@ -479,29 +298,13 @@ fn jpl_profile_rejects_trust_contract_but_allows_checked_preconditions() {
     // Under #[profile("jpl")], #[trust-contract] is rejected.
     expect_err(
         "jpl-rejects-trust-contract",
-        r#"
-#[profile("jpl")]
-module Main where
-  #[trust-contract("external promise")]
-  foreign import ccall "fix_nz" c-nz
-    :: I64 ->{Foreign Fix, Diverge} NonZero I64
-
-  main :: Unit ->{Foreign Fix, Diverge} Int
-  main _ = if unrefine (c-nz 1) == 1 then 0 else 1
-"#,
+        common::cinch_corpus::source("ffi_contracts", "jpl_profile_rejects_trust_contract_but_allows_checked_preconditions"),
         "jpl",
     );
 
     // Under #[profile("jpl")], a foreign import with ONLY parameter preconditions
     // has zero trust cost and checks cleanly!
-    let jpl_precond_ok = r#"
-#[profile("jpl")]
-module Main where
-  export c-div
-
-  foreign import ccall "fix_div_i64" c-div
-    :: I64 -> NonZero I64 ->{Foreign Fix, Diverge} I64
-"#;
+    let jpl_precond_ok = common::cinch_corpus::source("ffi_contracts", "jpl_profile_rejects_trust_contract_but_allows_checked_preconditions_2");
     check_sources(jpl_precond_ok, "<test>")
         .expect("parameter-only preconditions on foreign import should check under #[profile(\"jpl\")]");
 }
@@ -524,40 +327,20 @@ int main(void) {
 }
 "#,
     );
-    let src = r#"
-module Main where
-  export-nz :: I64 -> NonZero I64
-  export-nz x = case decide (NonZero x) of
-    Yes w -> NonZero x w
-    No _ -> NonZero (1 :: I64) (decide (NonZero (1 :: I64)))
-
-  foreign export ccall "fix_export_nz" export-nz :: I64 -> NonZero I64
-"#;
+    let src = common::cinch_corpus::source("ffi_contracts", "foreign_export_allows_proved_refined_result_and_rejects_refined_params");
     expect_ok("export-refined-result-run", src, &[&o], 0);
 
     // Refined parameter on foreign export must be rejected.
     expect_err(
         "export-refined-param-rejected",
-        r#"
-module Main where
-  take-nz :: NonZero I64 -> I64
-  take-nz x = unrefine x
-
-  foreign export ccall "fix_take_nz" take-nz :: NonZero I64 -> I64
-"#,
+        common::cinch_corpus::source("ffi_contracts", "foreign_export_allows_proved_refined_result_and_rejects_refined_params_2"),
         "foreign export cannot have a refined parameter",
     );
 
     // `using` precondition on foreign export must be rejected.
     expect_err(
         "export-using-precond-rejected",
-        r#"
-module Main where
-  take-pos :: using (x > 0) => (x :: I64) -> I64
-  take-pos x = x
-
-  foreign export ccall "fix_take_pos" take-pos :: using (x > 0) => (x :: I64) -> I64
-"#,
+        common::cinch_corpus::source("ffi_contracts", "foreign_export_allows_proved_refined_result_and_rejects_refined_params_3"),
         "foreign export cannot have a `using` precondition",
     );
 }

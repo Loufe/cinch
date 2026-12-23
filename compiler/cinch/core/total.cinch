@@ -1,0 +1,318 @@
+import algebra/semigroup
+import cinch/proof
+import data/bool as bool
+import data/bytes (get, len)
+import data/int (rem, to-i64)
+-- The solver graph and its persistent maps depend only on arithmetic
+-- evidence. Keep Core terms and the evaluator in cinch/core/obligations.
+import data/list as list
+import data/string (compare, to-bytes)
+import prim/machine (
+  bit-and-u64, eq-u64, ge-i64, lt-i64, ne-u64, wrapping-add-u32, wrapping-i64-to-u64,
+  wrapping-shr-u64
+)
+
+export GBitSet (..), GJAxiom, GJCongr, GJEval, GJHyp, GJInj, GJLinear, GMap, GNApp, GNAtom, GNBin,
+  GNConst, GNCtor, GrindFact (..), GrindGraph (..), GrindJust, GrindNode, gbs-empty, gm-empty,
+  gm-lookup, gm-lookup-u64, gm-set, gm-set-u64, gm-u64-of-int, grind-empty-graph, grind-find,
+  grind-find-node-id, grind-flatten-fact, grind-int-list-eq, grind-is-ctor-name, grind-merge,
+  grind-node-of, grind-norm-prop, grind-pick-split, grind-rank-of, grind-rfind-byte
+
+grind-rfind-byte-at: Bytes -> Nat -> Nat -> Option Nat
+grind-rfind-byte-at bs needle idx =
+  if idx < len bs then
+    if get bs idx == needle then Some idx
+    else if idx == 0 then None
+    else grind-rfind-byte-at bs needle (idx - 1)
+  else None
+
+grind-rfind-byte: String -> Nat -> Option Nat
+grind-rfind-byte s needle =
+  let bs = to-bytes s
+      n = len bs
+  in if n == 0 then None else grind-rfind-byte-at bs needle (n - 1)
+
+data GrindNode
+  | GNConst: Int -> GrindNode
+  | GNCtor: String -> String -> list/List Int -> GrindNode
+  | GNAtom: String -> GrindNode
+  | GNBin: String -> Int -> Int -> GrindNode
+  | GNApp: String -> list/List Int -> GrindNode
+
+data GrindJust
+  | GJAxiom: GrindJust
+  | GJHyp: Int -> GrindJust
+  | GJLinear: list/List Int -> GrindJust
+  | GJCongr: Int -> Int -> GrindJust
+  | GJInj: Int -> Int -> GrindJust
+  | GJEval: list/List (Int, Int) -> GrindJust
+
+data GBitSet = {
+  gbs-w0: U64,
+  gbs-w1: U64,
+  gbs-w2: U64,
+  gbs-w3: U64,
+}
+gbs-empty: GBitSet
+gbs-empty = GBitSet 0 0 0 0
+
+data GMap a
+  | GMEmpty: GMap a
+  | GMLeaf: U64 -> a -> GMap a
+  | GMNode: GMap a -> GMap a -> GMap a -> GMap a -> GMap a
+
+gm-u64-of-int: Int -> U64
+gm-u64-of-int x =
+  if -9223372036854775808 <= x && x <= 9223372036854775807 then wrapping-i64-to-u64 (to-i64 x)
+  else
+    let r = rem x 9223372036854775807 in
+    if -9223372036854775808 <= r && r <= 9223372036854775807 then wrapping-i64-to-u64 (to-i64 r)
+    else 0
+
+gm-empty: forall a. GMap a
+gm-empty = GMEmpty
+
+gm-lookup-u64-at: forall a. Nat -> U32 -> U64 -> GMap a -> Option a
+gm-lookup-u64-at fuel shift key m = case m of
+  GMEmpty -> None
+  GMLeaf k v -> if eq-u64 k key then Some v else None
+  GMNode c0 c1 c2 c3 ->
+    if fuel == 0 then None
+    else
+      let s = bit-and-u64 (wrapping-shr-u64 key shift) 3
+          child = if eq-u64 s 0 then c0 else if eq-u64 s 1 then c1 else if eq-u64 s 2 then c2 else c3
+      in gm-lookup-u64-at (fuel - 1) (wrapping-add-u32 shift 2) key child
+
+gm-lookup-u64: forall a. U64 -> GMap a -> Option a
+gm-lookup-u64 key m = gm-lookup-u64-at 32 0 key m
+
+gm-lookup: forall a. Int -> GMap a -> Option a
+gm-lookup key m = gm-lookup-u64-at 32 0 (gm-u64-of-int key) m
+
+gm-node-with: forall a. U64 -> GMap a -> GMap a
+gm-node-with slot child =
+  if eq-u64 slot 0 then GMNode child GMEmpty GMEmpty GMEmpty
+  else if eq-u64 slot 1 then GMNode GMEmpty child GMEmpty GMEmpty
+  else if eq-u64 slot 2 then GMNode GMEmpty GMEmpty child GMEmpty
+  else GMNode GMEmpty GMEmpty GMEmpty child
+
+gm-node-pair: forall a. U64 -> GMap a -> U64 -> GMap a -> GMap a
+gm-node-pair s1 l1 s2 l2 =
+  let c0 = if eq-u64 s1 0 then l1 else if eq-u64 s2 0 then l2 else GMEmpty
+      c1 = if eq-u64 s1 1 then l1 else if eq-u64 s2 1 then l2 else GMEmpty
+      c2 = if eq-u64 s1 2 then l1 else if eq-u64 s2 2 then l2 else GMEmpty
+      c3 = if eq-u64 s1 3 then l1 else if eq-u64 s2 3 then l2 else GMEmpty
+  in GMNode c0 c1 c2 c3
+
+gm-set-u64-at: forall a. Nat -> U32 -> U64 -> a -> GMap a -> GMap a
+gm-set-u64-at fuel shift key val m = case m of
+  GMEmpty -> GMLeaf key val
+  GMLeaf k2 v2 ->
+    if eq-u64 key k2 || fuel == 0 then GMLeaf key val
+    else
+      let s1 = bit-and-u64 (wrapping-shr-u64 key shift) 3
+          s2 = bit-and-u64 (wrapping-shr-u64 k2 shift) 3
+      in if ne-u64 s1 s2 then gm-node-pair s1 (GMLeaf key val) s2 (GMLeaf k2 v2)
+      else gm-node-with s1 (gm-set-u64-at (fuel - 1) (wrapping-add-u32 shift 2) key val m)
+  GMNode c0 c1 c2 c3 ->
+    if fuel == 0 then GMLeaf key val
+    else
+      let s = bit-and-u64 (wrapping-shr-u64 key shift) 3
+          ns = wrapping-add-u32 shift 2
+          nf = fuel - 1
+      in if eq-u64 s 0 then GMNode (gm-set-u64-at nf ns key val c0) c1 c2 c3
+      else if eq-u64 s 1 then GMNode c0 (gm-set-u64-at nf ns key val c1) c2 c3
+      else if eq-u64 s 2 then GMNode c0 c1 (gm-set-u64-at nf ns key val c2) c3
+      else GMNode c0 c1 c2 (gm-set-u64-at nf ns key val c3)
+
+gm-set-u64: forall a. U64 -> a -> GMap a -> GMap a
+gm-set-u64 key val m = gm-set-u64-at 32 0 key val m
+
+gm-set: forall a. Int -> a -> GMap a -> GMap a
+gm-set key val m = gm-set-u64-at 32 0 (gm-u64-of-int key) val m
+
+gm-collapse: forall a. GMap a -> GMap a -> GMap a -> GMap a -> GMap a
+gm-collapse c0 c1 c2 c3 = case c0 of
+  GMEmpty -> (case c1 of
+    GMEmpty -> (case c2 of
+      GMEmpty -> (case c3 of GMEmpty -> GMEmpty; GMLeaf k v -> GMLeaf k v; other -> GMNode c0 c1 c2 c3)
+      GMLeaf k v -> (case c3 of GMEmpty -> GMLeaf k v; other -> GMNode c0 c1 c2 c3)
+      other -> GMNode c0 c1 c2 c3)
+    GMLeaf k v -> (case c2 of
+      GMEmpty -> (case c3 of GMEmpty -> GMLeaf k v; other -> GMNode c0 c1 c2 c3)
+      other -> GMNode c0 c1 c2 c3)
+    other -> GMNode c0 c1 c2 c3)
+  GMLeaf k v -> (case c1 of
+    GMEmpty -> (case c2 of
+      GMEmpty -> (case c3 of GMEmpty -> GMLeaf k v; other -> GMNode c0 c1 c2 c3)
+      other -> GMNode c0 c1 c2 c3)
+    other -> GMNode c0 c1 c2 c3)
+  other -> GMNode c0 c1 c2 c3
+
+gm-del-u64-at: forall a. Nat -> U32 -> U64 -> GMap a -> GMap a
+gm-del-u64-at fuel shift key m = case m of
+  GMEmpty -> GMEmpty
+  GMLeaf k _ -> if eq-u64 k key then GMEmpty else m
+  GMNode c0 c1 c2 c3 ->
+    if fuel == 0 then m
+    else
+      let s = bit-and-u64 (wrapping-shr-u64 key shift) 3
+          ns = wrapping-add-u32 shift 2
+          nf = fuel - 1
+      in if eq-u64 s 0 then gm-collapse (gm-del-u64-at nf ns key c0) c1 c2 c3
+      else if eq-u64 s 1 then gm-collapse c0 (gm-del-u64-at nf ns key c1) c2 c3
+      else if eq-u64 s 2 then gm-collapse c0 c1 (gm-del-u64-at nf ns key c2) c3
+      else gm-collapse c0 c1 c2 (gm-del-u64-at nf ns key c3)
+
+gm-del: forall a. Int -> GMap a -> GMap a
+gm-del key m = gm-del-u64-at 32 0 (gm-u64-of-int key) m
+
+data GrindGraph = {
+  gg-count: Int,
+  gg-nodes: list/List (Int, GrindNode),
+  gg-node-map: GMap GrindNode,
+  gg-terms: GMap Arithmetic,
+  gg-uf: GMap Int,
+  gg-proof: GMap (Int, GrindJust),
+  gg-intern: GMap (list/List (Int, GrindNode)),
+  gg-consts: list/List Int,
+  gg-ctors: list/List (Int, String, String),
+  gg-has-bin: Bool,
+  gg-unfolded: GBitSet,
+}
+data GrindFact = {
+  gf-hyp: Int,
+  gf-prop: Proposition,
+}
+grind-empty-graph: GrindGraph
+grind-empty-graph = GrindGraph 0 [] gm-empty gm-empty gm-empty gm-empty gm-empty [] [] False gbs-empty
+
+grind-int-list-eq: list/List Int -> list/List Int -> Bool
+grind-int-list-eq xs ys = xs == ys
+
+grind-node-eq: GrindNode -> GrindNode -> Bool
+grind-node-eq a b = case a of
+  GNConst x -> (case b of GNConst y -> x == y; other -> False)
+  GNCtor o1 c1 xs1 -> (case b of GNCtor o2 c2 xs2 -> o1 == o2 && c1 == c2 && grind-int-list-eq xs1 xs2; other -> False)
+  GNAtom x -> (case b of GNAtom y -> x == y; other -> False)
+  GNBin o1 a1 b1 -> (case b of GNBin o2 a2 b2 -> o1 == o2 && a1 == a2 && b1 == b2; other -> False)
+  GNApp f1 xs1 -> (case b of GNApp f2 xs2 -> f1 == f2 && grind-int-list-eq xs1 xs2; other -> False)
+
+grind-node-rank: GrindNode -> Int
+grind-node-rank node = case node of
+  GNConst _ -> 0
+  GNCtor _ _ _ -> 1
+  GNAtom _ -> 2
+  GNApp _ _ -> 3
+  GNBin _ _ _ -> 4
+
+grind-is-ctor-name: String -> Bool
+grind-is-ctor-name s = ge-i64 (compare s "#ctor:") 0 && lt-i64 (compare s "#ctor;") 0
+
+grind-find-node-id: GrindNode -> list/List (Int, GrindNode) -> Option Int
+grind-find-node-id wanted nodes = case nodes of
+  [] -> None
+  (id, node) : rest -> if grind-node-eq wanted node then Some id else grind-find-node-id wanted rest
+
+grind-node-of: GrindGraph -> Int -> Option GrindNode
+grind-node-of gg id = gm-lookup id (gg.gg-node-map)
+
+grind-find-fuel: Int -> GMap Int -> Int -> Int
+grind-find-fuel fuel uf x = if fuel <= 0 then x else case gm-lookup x uf of
+  None -> x
+  Some p -> if p == x then x else grind-find-fuel (fuel - 1) uf p
+
+grind-find: GrindGraph -> Int -> Int
+grind-find gg x = grind-find-fuel 256 (gg.gg-uf) x
+
+grind-rank-of: GrindGraph -> Int -> Int
+grind-rank-of gg id = case grind-node-of gg id of
+  Some node -> grind-node-rank node
+  None -> 5
+
+grind-reroot-walk: Int -> Int -> GMap (Int, GrindJust) -> list/List (Int, Int, GrindJust)
+grind-reroot-walk fuel cur edges = if fuel <= 0 then [] else case gm-lookup cur edges of
+  None -> []
+  Some (parent, just) -> (cur, parent, just) : (grind-reroot-walk (fuel - 1) parent edges)
+
+grind-reroot-apply: list/List (Int, Int, GrindJust) -> GMap (Int, GrindJust) -> GMap (Int, GrindJust)
+grind-reroot-apply chain edges = case chain of
+  [] -> edges
+  (child, parent, just) : rest -> grind-reroot-apply rest (gm-set parent (child, just) edges)
+
+grind-reroot: Int -> GMap (Int, GrindJust) -> GMap (Int, GrindJust)
+grind-reroot u edges =
+  let chain = grind-reroot-walk 256 u edges in
+  grind-reroot-apply chain (gm-del u edges)
+
+grind-merge: Int -> Int -> GrindJust -> GrindGraph -> (Bool, GrindGraph)
+grind-merge u v just gg =
+  let ru = grind-find gg u
+      rv = grind-find gg v
+  in if ru == rv then (False, gg)
+  else
+    let proof1 = gm-set u (v, just) (grind-reroot u (gg.gg-proof))
+        rank-u = grind-rank-of gg ru
+        rank-v = grind-rank-of gg rv
+        keep-u = rank-u < rank-v || (rank-u == rank-v && ru <= rv)
+        uf1 = if keep-u then gm-set rv ru (gg.gg-uf) else gm-set ru rv (gg.gg-uf)
+    in (True, GrindGraph (gg.gg-count) (gg.gg-nodes) (gg.gg-node-map) (gg.gg-terms) uf1 proof1 (gg.gg-intern) (gg.gg-consts) (gg.gg-ctors) (gg.gg-has-bin) (gg.gg-unfolded))
+
+grind-neg-cmp: Comparison -> Comparison
+grind-neg-cmp op = case op of
+  Less -> AtLeast
+  AtMost -> Greater
+  Greater -> AtMost
+  AtLeast -> Less
+  Equal -> Unequal
+  Unequal -> Equal
+
+#[diverges]
+grind-norm-prop: Proposition -> Proposition
+grind-norm-prop p = case p of
+  PNegate inner -> case inner of
+    PTruth -> PFalsehood
+    PFalsehood -> PTruth
+    PNegate x -> grind-norm-prop x
+    PCompare op a b -> PCompare (grind-neg-cmp op) a b
+    PBoth a b -> PEither (grind-norm-prop (PNegate a)) (grind-norm-prop (PNegate b))
+    PEither a b -> PBoth (grind-norm-prop (PNegate a)) (grind-norm-prop (PNegate b))
+    other -> PNegate (grind-norm-prop other)
+  PBoth a b -> PBoth (grind-norm-prop a) (grind-norm-prop b)
+  PEither a b -> PEither (grind-norm-prop a) (grind-norm-prop b)
+  other -> p
+
+#[diverges]
+grind-flatten-fact: Int -> Proposition -> list/List GrindFact -> list/List GrindFact
+grind-flatten-fact hyp prop acc =
+  let norm = grind-norm-prop prop in
+  case norm of
+    PTruth -> acc
+    PBoth a b -> grind-flatten-fact hyp a (grind-flatten-fact hyp b acc)
+    other -> (GrindFact hyp norm) : acc
+
+grind-is-ctor-arith: Arithmetic -> Bool
+grind-is-ctor-arith a = case a of
+  AVariable s -> grind-is-ctor-name s
+  ACall s _ -> grind-is-ctor-name s
+  other -> False
+
+grind-pick-or: list/List GrindFact -> list/List GrindFact -> Option (Int, Proposition, Proposition, list/List GrindFact)
+grind-pick-or facts prefix = case facts of
+  [] -> None
+  (GrindFact hyp (PEither a b)) : rest -> Some (hyp, a, b, reverse prefix <> rest)
+  f : rest -> grind-pick-or rest (f : prefix)
+
+grind-pick-ne: list/List GrindFact -> list/List GrindFact -> Option (Int, Proposition, Proposition, list/List GrindFact)
+grind-pick-ne facts prefix = case facts of
+  [] -> None
+  (GrindFact hyp (PCompare Unequal a b)) : rest ->
+    if bool/not (grind-is-ctor-arith a || grind-is-ctor-arith b) then
+      Some (hyp, PCompare Less a b, PCompare Less b a, reverse prefix <> rest)
+    else grind-pick-ne rest ((GrindFact hyp (PCompare Unequal a b)) : prefix)
+  f : rest -> grind-pick-ne rest (f : prefix)
+
+grind-pick-split: list/List GrindFact -> Option (Int, Proposition, Proposition, list/List GrindFact)
+grind-pick-split facts = case grind-pick-or facts [] of
+  Some found -> Some found
+  None -> grind-pick-ne facts []

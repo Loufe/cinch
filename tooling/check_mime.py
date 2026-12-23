@@ -125,7 +125,7 @@ def generated_cases(data: dict, width: int = 32) -> dict[str, tuple[str, int]]:
         name = fixture_name(index)
         following = fixture_name(index + 1) + ' next' if index + 1 < len(registry_rows) else 'True'
         same = fixture_name(index + 1) + ' registry' if index + 1 < len(registry_rows) else 'True'
-        registry += f'\n  -- | Validate independent explicit association step {index}.\n  {name} :: MimeRegistry -> Bool\n'
+        registry += f'\n  -- | Validate independent explicit association step {index}.\n  {name} :: mime/Registry -> Bool\n'
         if row['operation'] == 'add':
             registry += f'  {name} registry = case registry-add-is {byte_literal(row["extension"])} {byte_literal(row["type"])} {literal(row["error"])} registry of (matched, next) -> matched && {following}\n'
         elif row['operation'] == 'type':
@@ -133,7 +133,7 @@ def generated_cases(data: dict, width: int = 32) -> dict[str, tuple[str, int]]:
         else:
             extensions = list_of([byte_literal(value) for value in row['extensions'] or []])
             registry += f'  {name} registry = registry-extensions-is {byte_literal(row["type"])} {extensions} {literal(row["error"])} registry && {same}\n'
-    registry += '\n  -- | Run the complete historical association trace from an explicit empty context.\n  main :: Int\n  main = if fixture-aa mime-registry-empty then 0 else 1\n'
+    registry += '\n  -- | Run the complete historical association trace from an explicit empty context.\n  main :: Int\n  main = if fixture-aa mime/registry-empty then 0 else 1\n'
     result['registry'] = registry, len(registry_rows)
     result['ownership'] = (header + '\n' + (ROOT / 'tooling/data/mime-ownership.cinchpart').read_text() + '\n' + (ROOT / 'tooling/data/mime-writer-continuation.cinchpart').read_text() + '\n' + (ROOT / 'tooling/data/mime-reader-reuse.cinchpart').read_text(), 9)
     return result
@@ -191,10 +191,10 @@ def build_fixture(work: Path, clang: str, compiler: Path | None = None) -> dict:
         '  -- | Keep both pure-Cinch SIMD kernels reachable in emitted LLVM IR.\n'
         '  main :: Int\n'
         '  main =\n'
-        '    let b = bytes-new 16 in\n'
-        '    let v = bytes-load-u128-at b 0 in\n'
-        '    let m = bytes-get-u8-at b 0 in\n'
-        '    int-from-i64 (wrapping-add-i64 (u32-to-i64 (probe-classify v m 0)) (wrapping-u64-to-i64 (wrapping-u128-to-u64 (probe-lower v 0))))\n'
+        '    let b = bytes/new 16 in\n'
+        '    let v = bytes/load-u128-at b 0 in\n'
+        '    let m = bytes/get-u8-at b 0 in\n'
+        '    int/from-i64 (wrapping-add-i64 (u32-to-i64 (probe-classify v m 0)) (wrapping-u64-to-i64 (wrapping-u128-to-u64 (probe-lower v 0))))\n'
     )
     raw_ir = probe / 'probe.ll'
     run([str(cinch), 'emit-ir', str(probe / 'Main.cinch'), '-o', str(raw_ir)], probe, env={**os.environ, 'RUST_MIN_STACK': '67108864', 'CINCH_STACK_SIZE': '64M'})

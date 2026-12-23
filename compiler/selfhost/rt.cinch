@@ -1,0 +1,337 @@
+-- | Flat SoA Arena Primitives, Open-Addressed `FlatMap` (`U64 -> U64`), and
+-- Shared Constants for the Self-Hosted Cinch Native Compiler.
+
+-- Operator fixity declarations (matching `packages/stdlib/`, consumed by the parser's
+-- data-driven `FixityTable` with zero hardcoded parser operator tables).
+infixr 0 $
+infixr 1 ||
+infixr 2 &&
+infix 3 ==, /=, <, <=, >, >=
+infixr 5 :
+infixr 6 <>
+infixl 8 +, -
+infixl 9 *, /, %
+
+-- ── Common Helpers ──────────────────────────────────────────────────────────
+
+-- Matches the 24-byte pthread worker arg struct in `re-emit-par-for`:
+-- `[tid (0), n_threads (8), ctx (16)]`.
+data ParTask = {
+  pt-tid: Int,
+  pt-n: Int,
+  pt-ctx: Int,
+}
+
+sh-align-up : Int -> Int -> Int
+sh-align-up v a = band-u64 (v + a - 1) (bnot-u64 (a - 1))
+
+sh-max : Int -> Int -> Int
+sh-max a b = if a > b then a else b
+
+sh-min : Int -> Int -> Int
+sh-min a b = if a < b then a else b
+
+-- ── Dense Flat Typed Columns over `ByteBuf` (2-inst inline ARM64 access!) ───
+
+u32v-len : Int -> Int
+u32v-len b = shr-u64 (buf-len b) 2
+
+u32v-get : Int -> Int -> Int
+u32v-get b i = buf-get-u32 b (shl-u64 i 2)
+
+u32v-set : Int -> Int -> Int -> Int
+u32v-set b i v = buf-set-u32 b (shl-u64 i 2) v
+
+u32v-push : Int -> Int -> Int
+u32v-push b v =
+  let
+    idx = u32v-len b
+    _ = buf-push-u32 b v
+  in idx
+
+u64v-len : Int -> Int
+u64v-len b = shr-u64 (buf-len b) 3
+
+u64v-get : Int -> Int -> Int
+u64v-get b i = buf-get-u64 b (shl-u64 i 3)
+
+u64v-set : Int -> Int -> Int -> Int
+u64v-set b i v = buf-set-u64 b (shl-u64 i 3) v
+
+u64v-push : Int -> Int -> Int
+u64v-push b v =
+  let
+    idx = u64v-len b
+    _ = buf-push-u64 b v
+  in idx
+
+-- ── Auto-Growing Open-Addressed Linear-Probing `FlatMap` (`U64 -> U64`) ────
+-- Header `fm-hdr` is a 32-byte `ByteBuf` (`U64Vec[4]`):
+--   [0] = keys ByteBuf (U64Vec, 0 = empty)
+--   [1] = vals ByteBuf (U64Vec)
+--   [2] = mask (cap - 1, power of 2)
+--   [3] = count (number of live keys; auto-doubles at 50% load factor!)
+-- Sentinel `-1` (`0xffffffffffffffff`) means not found.
+
+data FlatMap = {
+  fm-hdr: Int,
+}
+
+fm-not-found : Int
+fm-not-found = -1
+
+fm-next-pow2 : Int -> Int -> Int
+fm-next-pow2 cur target =
+  if cur >= target then cur else fm-next-pow2 (shl-u64 cur 1) target
+
+fm-new : Int -> FlatMap
+fm-new expected =
+  let
+    cap = fm-next-pow2 16 (shl-u64 (sh-max expected 8) 1)
+    ks = buf-resize-zero (buf-new (shl-u64 cap 3)) (shl-u64 cap 3)
+    vs = buf-resize-zero (buf-new (shl-u64 cap 3)) (shl-u64 cap 3)
+    hdr = buf-resize-zero (buf-new 32) 32
+    _ = u64v-set hdr 0 ks
+    _ = u64v-set hdr 1 vs
+    _ = u64v-set hdr 2 (cap - 1)
+    _ = u64v-set hdr 3 0
+  in FlatMap hdr
+
+fm-free : FlatMap -> Int
+fm-free m =
+  let
+    hdr = m.fm-hdr
+    _ = buf-free (u64v-get hdr 0)
+    _ = buf-free (u64v-get hdr 1)
+  in buf-free hdr
+
+fm-clean-key : Int -> Int
+fm-clean-key k = if k == 0 then 1 else k
+
+-- Returns 1 if a new key was inserted, 0 if an existing key was updated.
+fm-insert-raw : Int -> Int -> Int -> Int -> Int -> Int -> Int
+fm-insert-raw ks vs mask key val idx =
+  let
+    cur = u64v-get ks idx
+  in if cur == 0 then
+    let
+      _ = u64v-set ks idx key
+      _ = u64v-set vs idx val
+    in 1
+  else if cur == key then
+    let
+      _ = u64v-set vs idx val
+    in 0
+  else
+    fm-insert-raw ks vs mask key val (band-u64 (idx + 1) mask)
+
+fm-rehash-loop : Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+fm-rehash-loop old-ks old-vs i old-cap new-ks new-vs new-mask =
+  if i >= old-cap then 0
+  else
+    let
+      k = u64v-get old-ks i
+      _ = if k /= 0 then
+        fm-insert-raw new-ks new-vs new-mask k (u64v-get old-vs i) (band-u64 k new-mask)
+      else 0
+    in fm-rehash-loop old-ks old-vs (i + 1) old-cap new-ks new-vs new-mask
+
+fm-grow : FlatMap -> Int
+fm-grow m =
+  let
+    hdr = m.fm-hdr
+    old-ks = u64v-get hdr 0
+    old-vs = u64v-get hdr 1
+    old-cap = u64v-get hdr 2 + 1
+    new-cap = shl-u64 old-cap 1
+    new-mask = new-cap - 1
+    new-ks = buf-resize-zero (buf-new (shl-u64 new-cap 3)) (shl-u64 new-cap 3)
+    new-vs = buf-resize-zero (buf-new (shl-u64 new-cap 3)) (shl-u64 new-cap 3)
+    _ = fm-rehash-loop old-ks old-vs 0 old-cap new-ks new-vs new-mask
+    _ = u64v-set hdr 0 new-ks
+    _ = u64v-set hdr 1 new-vs
+    _ = u64v-set hdr 2 new-mask
+    _ = buf-free old-ks
+    _ = buf-free old-vs
+  in 0
+
+fm-insert : FlatMap -> Int -> Int -> Int
+fm-insert m k v =
+  let
+    hdr = m.fm-hdr
+    cnt = u64v-get hdr 3
+    cap = u64v-get hdr 2 + 1
+    _ = if shl-u64 (cnt + 1) 1 >= cap then fm-grow m else 0
+    ks = u64v-get hdr 0
+    vs = u64v-get hdr 1
+    mask = u64v-get hdr 2
+    ck = fm-clean-key k
+    added = fm-insert-raw ks vs mask ck v (band-u64 ck mask)
+    _ = if added /= 0 then u64v-set hdr 3 (cnt + 1) else 0
+  in 0
+
+fm-get-loop : Int -> Int -> Int -> Int -> Int -> Int
+fm-get-loop ks vs mask key idx =
+  let
+    cur = u64v-get ks idx
+  in if cur == key then u64v-get vs idx
+  else if cur == 0 then -1
+  else fm-get-loop ks vs mask key (band-u64 (idx + 1) mask)
+
+fm-get : FlatMap -> Int -> Int
+fm-get m k =
+  let
+    hdr = m.fm-hdr
+    ks = u64v-get hdr 0
+    vs = u64v-get hdr 1
+    mask = u64v-get hdr 2
+    ck = fm-clean-key k
+    idx = band-u64 ck mask
+  in fm-get-loop ks vs mask ck idx
+
+fm-count : FlatMap -> Int
+fm-count m = u64v-get m.fm-hdr 3
+
+-- ── FNV-1a Hash Helper for Static Strings ───────────────────────────────────
+
+sh-mix-key : Int -> Int -> Int
+sh-mix-key a b =
+  bxor-u64 (a * 0x9e3779b97f4a7c15) (b + 0x517cc1b727220a95)
+
+sh-hash-str : Int -> Int
+sh-hash-str ro-s =
+  let
+    b = str-to-buf ro-s
+    h = buf-fnv1a b 0 (buf-len b)
+    _ = buf-free b
+  in h
+
+-- ── Token Kind Constants (exact parity with `tools/cinch-stage4/src/slab.rs`) ─
+
+tk-eof : Int
+tk-eof = 0
+tk-word : Int
+tk-word = 1
+tk-con : Int
+tk-con = 2
+tk-int : Int
+tk-int = 3
+tk-float : Int
+tk-float = 4
+tk-str : Int
+tk-str = 5
+tk-char : Int
+tk-char = 6
+tk-op : Int
+tk-op = 7
+tk-punct : Int
+tk-punct = 8
+tk-colon : Int
+tk-colon = 9
+
+-- Token flags
+fl-operator : Int
+fl-operator = 32
+
+-- ── Built-in Runtime Helper IDs (exact parity with `runtime_abi.rs`) ────────
+
+rt-alloc-ctor : Int
+rt-alloc-ctor = 0
+rt-alloc-closure : Int
+rt-alloc-closure = 1
+rt-rc-dup : Int
+rt-rc-dup = 2
+rt-rc-drop : Int
+rt-rc-drop = 3
+rt-buf-new : Int
+rt-buf-new = 4
+rt-buf-len : Int
+rt-buf-len = 5
+rt-buf-data : Int
+rt-buf-data = 6
+rt-buf-push-u8 : Int
+rt-buf-push-u8 = 7
+rt-buf-push-u16 : Int
+rt-buf-push-u16 = 8
+rt-buf-push-u32 : Int
+rt-buf-push-u32 = 9
+rt-buf-push-u64 : Int
+rt-buf-push-u64 = 10
+rt-buf-push-u32-be : Int
+rt-buf-push-u32-be = 11
+rt-buf-push-u64-be : Int
+rt-buf-push-u64-be = 12
+rt-buf-push-zeros : Int
+rt-buf-push-zeros = 13
+rt-buf-push-buf : Int
+rt-buf-push-buf = 14
+rt-buf-get-u8 : Int
+rt-buf-get-u8 = 15
+rt-buf-get-u32 : Int
+rt-buf-get-u32 = 16
+rt-buf-get-u64 : Int
+rt-buf-get-u64 = 17
+rt-buf-set-u8 : Int
+rt-buf-set-u8 = 18
+rt-buf-set-u32 : Int
+rt-buf-set-u32 = 19
+rt-buf-set-u64 : Int
+rt-buf-set-u64 = 20
+rt-buf-set-u32-be : Int
+rt-buf-set-u32-be = 21
+rt-buf-free : Int
+rt-buf-free = 22
+rt-buf-eq : Int
+rt-buf-eq = 23
+rt-buf-slice-eq : Int
+rt-buf-slice-eq = 24
+rt-buf-fnv1a : Int
+rt-buf-fnv1a = 25
+rt-str-to-buf : Int
+rt-str-to-buf = 26
+rt-buf-push-str : Int
+rt-buf-push-str = 27
+rt-cli-argc : Int
+rt-cli-argc = 28
+rt-cli-argv : Int
+rt-cli-argv = 29
+rt-fs-read-file : Int
+rt-fs-read-file = 30
+rt-fs-write-file : Int
+rt-fs-write-file = 31
+rt-fs-write-exec : Int
+rt-fs-write-exec = 32
+rt-io-print-buf : Int
+rt-io-print-buf = 33
+rt-io-eprint-buf : Int
+rt-io-eprint-buf = 34
+rt-io-print-int : Int
+rt-io-print-int = 35
+rt-sha256-page : Int
+rt-sha256-page = 36
+rt-time-now-ns : Int
+rt-time-now-ns = 37
+rt-par-for : Int
+rt-par-for = 38
+rt-sys-exit : Int
+rt-sys-exit = 39
+rt-buf-set-len : Int
+rt-buf-set-len = 40
+rt-buf-resize-zero : Int
+rt-buf-resize-zero = 41
+rt-count : Int
+rt-count = 42
+
+-- Relocation kinds
+rl-bl26-def : Int
+rl-bl26-def = 1
+rl-bl26-rt : Int
+rl-bl26-rt = 3
+rl-rodata-adrp-add : Int
+rl-rodata-adrp-add = 4
+rl-fn-adrp-add : Int
+rl-fn-adrp-add = 5
+rl-bl26-extern : Int
+rl-bl26-extern = 6
+rl-data-adrp-add : Int
+rl-data-adrp-add = 7

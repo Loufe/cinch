@@ -1,0 +1,393 @@
+-- | Format-agnostic streaming serialization (`SerSink` / `DeSource`).
+--
+-- A format supplies one callback record parameterized by its output region
+-- and error type. `Serialize` and `Deserialize` stream values directly
+-- through that record with no intermediate JSON or dynamic value tree.
+-- The callback record carries the erased region parameter so a sink can
+-- keep mutable output state in that region without leaking it through the
+-- format-independent class interface.
+
+import algebra/arithmetic
+import data/bool
+import data/list (List, Nil, Cons)
+import data/option (Option, Some, None)
+import data/result (Result, Ok, Err)
+import data/string
+import effect/throw hiding (empty-trace, throwable-attachment)
+import relation/eq
+import prim/machine (lt-i64, le-i64, gt-i64)
+
+export DecodeFailure, SerSink (..), DeSource (..), Serialize, Deserialize
+export serialize-into, deserialize-from, deserialize-caught
+export TypeRegistry, empty-registry, register-type, attachment, attachment-value, attachment-key, with-registry
+
+-- A format owns the concrete Throw label. The empty result forces every
+-- implementation to abort instead of continuing with a malformed value.
+data DecodeFailure
+
+data DeSource (r: Region) err = {
+  de-unit: Unit -> [Mut r, Throw err] Unit,
+  de-bool: Unit -> [Mut r, Throw err] Bool,
+  de-i64: Unit -> [Mut r, Throw err] I64,
+  de-string: Unit -> [Mut r, Throw err] String,
+  de-list-begin: Unit -> [Mut r, Throw err] I64,
+  de-list-end: Unit -> [Mut r, Throw err] Unit,
+  de-record-begin: Unit -> [Mut r, Throw err] I64,
+  -- A missing field leaves the cursor unchanged, so a sum can try another arm.
+  de-field: String -> [Mut r, Throw err] Bool,
+  de-record-end: Unit -> [Mut r, Throw err] Unit,
+  de-error: String -> [Mut r, Throw err] DecodeFailure,
+  de-attachment: String -> [Mut r, Throw err] ErasedAttachment,
+}
+
+signature Serialize a
+  serialize-into: forall (r: Region) err. SerSink r err -> a -> [Mut r, Throw err] Unit
+
+signature Deserialize a
+  deserialize-from: forall (r: Region) err. DeSource r err -> [Mut r, Throw err] a
+
+-- Registrations are closures over the selected Deserialize and Serialize
+-- dictionaries. The input format and its mutation region remain abstract.
+data TypeRegistry
+  | EmptyRegistry: TypeRegistry
+  | Registered: String -> (forall (r: Region) err. DeSource r err -> [Mut r, Throw err] ErasedAttachment) -> TypeRegistry -> TypeRegistry
+
+empty-registry: TypeRegistry
+empty-registry = EmptyRegistry
+
+-- Install the same lookup on the source passed to a selected decoder:
+-- its payload may itself contain a trace. Tie the knot only on demand.
+#[diverges]
+with-registry: forall (r: Region) err. TypeRegistry -> DeSource r err -> DeSource r err
+with-registry registry src = DeSource { ..src, de-attachment = \name -> read-registered (with-registry registry src) name registry }
+
+attachment: forall a. Serialize a => String -> (a -> AttachmentValue) -> a -> ErasedAttachment
+attachment name pack-value value = MkAttachment name (pack-value value) (\sink -> serialize-into sink value)
+
+attachment-value: ErasedAttachment -> Option AttachmentValue
+attachment-value entry = case entry of
+  MkAttachment _ value _ -> Some value
+  WitnessedAttachment inner _ -> attachment-value inner
+  OpaqueAttachment _ -> None
+  RedactedAttachment -> None
+
+attachment-key: ErasedAttachment -> String
+attachment-key entry = case entry of
+  MkAttachment name _ _ -> name
+  WitnessedAttachment inner _ -> attachment-key inner
+  OpaqueAttachment _ -> "error"
+  RedactedAttachment -> "<redacted>"
+
+register-type: forall a. (Serialize a, Deserialize a) => String -> (a -> AttachmentValue) -> TypeRegistry -> TypeRegistry
+register-type name pack-value rest = Registered name (\src -> do
+  value <- deserialize-from src
+  pure (attachment name pack-value value)) rest
+
+deserialize-caught: forall e (r: Region) err. Deserialize e => TypeRegistry -> DeSource r err -> [Mut r, Throw err] (Caught e)
+deserialize-caught registry src = deserialize-from (with-registry registry src)
+
+instance Serialize_Unit: Serialize Unit
+  serialize-into sink x = sink.ser-unit x
+
+instance Serialize_Bool: Serialize Bool
+  serialize-into sink x = sink.ser-bool x
+
+instance Serialize_I64: Serialize I64
+  serialize-into sink x = sink.ser-i64 x
+
+instance Serialize_String: Serialize String
+  serialize-into sink x = sink.ser-string x
+
+instance Deserialize_Unit: Deserialize Unit
+  deserialize-from src = src.de-unit ()
+
+instance Deserialize_Bool: Deserialize Bool
+  deserialize-from src = src.de-bool ()
+
+instance Deserialize_I64: Deserialize I64
+  deserialize-from src = src.de-i64 ()
+
+instance Deserialize_String: Deserialize String
+  deserialize-from src = src.de-string ()
+
+instance Serialize_ErrorReport: Serialize repr => Serialize (ErrorReport repr)
+  serialize-into sink report = case report of
+    MkErrorReport message trace payload -> do
+      sink.ser-record-begin (1: I64)
+      sink.ser-field "message"
+      serialize-into sink message
+      sink.ser-field "trace"
+      serialize-into sink trace
+      sink.ser-field "payload"
+      serialize-into sink payload
+      sink.ser-record-end ()
+
+serialize-site: forall (r: Region) err. SerSink r err -> I64 -> String -> I64 -> I64 -> [Mut r, Throw err] Unit
+serialize-site sink tag frame line column = do
+  sink.ser-record-begin tag
+  sink.ser-field "frame"
+  sink.ser-string frame
+  sink.ser-field "line"
+  sink.ser-i64 line
+  sink.ser-field "column"
+  sink.ser-i64 column
+  sink.ser-record-end ()
+
+serialize-attachment: forall (r: Region) err. SerSink r err -> I64 -> ErasedAttachment -> [Mut r, Throw err] Unit
+serialize-attachment sink tag entry = case entry of
+  WitnessedAttachment inner _ -> serialize-attachment sink tag inner
+  OpaqueAttachment _ -> sink.ser-error "cause has no registered serializer"
+  RedactedAttachment -> do
+    sink.ser-record-begin tag
+    sink.ser-field "type"
+    sink.ser-string "<redacted>"
+    sink.ser-field "value"
+    sink.ser-string "<redacted>"
+  MkAttachment key _ write-value -> do
+    sink.ser-record-begin tag
+    sink.ser-field "type"
+    sink.ser-string key
+    sink.ser-field "value"
+    write-value sink
+
+write-segment: forall (r: Region) err. SerSink r err -> TraceSegment -> [Mut r, Throw err] Unit
+write-segment sink seg = case seg of
+  MkTraceSegment frame line column -> serialize-site sink 1 frame line column
+  CleanupReceipt frame line column -> serialize-site sink 3 frame line column
+  Metadata entry -> do
+    serialize-attachment sink 4 entry
+    sink.ser-record-end ()
+  Cause entry trace -> do
+    serialize-attachment sink 5 entry
+    sink.ser-field "trace"
+    write-trace sink trace
+    sink.ser-record-end ()
+  RepeatedFrames period omitted -> do
+    sink.ser-record-begin (2: I64)
+    sink.ser-field "period"
+    sink.ser-i64 period
+    sink.ser-field "omitted"
+    sink.ser-i64 omitted
+    sink.ser-record-end ()
+
+write-segments: forall (r: Region) err. SerSink r err -> List TraceSegment -> [Mut r, Throw err] Unit
+write-segments sink segments = case segments of
+  Nil -> pure ()
+  Cons first rest -> do
+    write-segment sink first
+    write-segments sink rest
+
+write-trace: forall (r: Region) err. SerSink r err -> Trace -> [Mut r, Throw err] Unit
+write-trace sink trace = case trace of
+  MkTrace segments -> do
+    sink.ser-record-begin (1: I64)
+    sink.ser-field "segments"
+    sink.ser-list-begin (list-length-i64 segments)
+    write-segments sink segments
+    sink.ser-list-end ()
+    sink.ser-record-end ()
+
+instance Serialize_TraceSegment: Serialize TraceSegment
+  serialize-into sink seg = write-segment sink seg
+
+instance Serialize_Trace: Serialize Trace
+  serialize-into sink trace = write-trace sink trace
+
+instance Serialize_Caught: Serialize e => Serialize (Caught e)
+  serialize-into sink caught = case caught of
+    MkCaught error trace -> do
+      sink.ser-record-begin (1: I64)
+      sink.ser-field "error"
+      serialize-into sink error
+      sink.ser-field "trace"
+      serialize-into sink trace
+      sink.ser-record-end ()
+
+reject: forall (r: Region) err a. DeSource r err -> String -> [Mut r, Throw err] a
+reject src message = do
+  failure <- src.de-error message
+  case failure of {}
+
+begin-record: forall (r: Region) err. DeSource r err -> [Mut r, Throw err] Unit
+begin-record src = do
+  tag <- src.de-record-begin ()
+  if tag == (1: I64) then pure () else reject src "unexpected record tag"
+
+require-field: forall (r: Region) err. DeSource r err -> String -> [Mut r, Throw err] Unit
+require-field src name = do
+  present <- src.de-field name
+  if present then pure () else reject src "missing record field"
+
+instance Deserialize_ErrorReport: Deserialize repr => Deserialize (ErrorReport repr)
+  deserialize-from src = do
+    begin-record src
+    require-field src "message"
+    message <- deserialize-from src
+    require-field src "trace"
+    trace <- deserialize-from src
+    require-field src "payload"
+    payload <- deserialize-from src
+    src.de-record-end ()
+    pure (MkErrorReport message trace payload)
+
+read-registered: forall (r: Region) err. DeSource r err -> String -> TypeRegistry -> [Mut r, Throw err] ErasedAttachment
+read-registered src name registry = case registry of
+  EmptyRegistry -> reject src "unregistered trace payload"
+  Registered key decode rest -> if key == name then decode src else read-registered src name rest
+
+-- A nested cause consumes input, but the callback interface does not
+-- expose the remaining size as a structural termination measure.
+#[diverges]
+read-attachment: forall (r: Region) err. DeSource r err -> Bool -> [Mut r, Throw err] TraceSegment
+read-attachment src cause = do
+  require-field src "type"
+  key <- src.de-string ()
+  require-field src "value"
+  value <- if key == "<redacted>" then (do
+    mask <- src.de-string ()
+    if mask == "<redacted>" then pure RedactedAttachment else reject src "invalid redaction marker") else src.de-attachment key
+  if cause then (do
+    require-field src "trace"
+    trace <- deserialize-from src
+    src.de-record-end ()
+    pure (Cause value trace)) else (do
+    src.de-record-end ()
+    pure (Metadata value))
+
+instance Deserialize_TraceSegment: Deserialize TraceSegment
+  deserialize-from src = do
+    tag <- src.de-record-begin ()
+    if tag == (4: I64) then read-attachment src False else if tag == (5: I64) then read-attachment src True else if tag == (2: I64) then (do
+      require-field src "period"
+      period <- src.de-i64 ()
+      require-field src "omitted"
+      omitted <- src.de-i64 ()
+      src.de-record-end ()
+      if lt-i64 period 1 || gt-i64 period 8 || le-i64 omitted 0 then
+        reject src "invalid repeated frame count" else pure (RepeatedFrames period omitted)) else if tag == (1: I64) || tag == (3: I64) then (do
+      require-field src "frame"
+      frame <- src.de-string ()
+      require-field src "line"
+      line <- src.de-i64 ()
+      require-field src "column"
+      column <- src.de-i64 ()
+      src.de-record-end ()
+      pure (if tag == (3: I64) then CleanupReceipt frame line column else MkTraceSegment frame line column)) else reject src "unknown trace segment tag"
+
+instance Deserialize_Trace: Deserialize Trace
+  deserialize-from src = do
+    begin-record src
+    require-field src "segments"
+    segments <- deserialize-from src
+    src.de-record-end ()
+    pure (MkTrace segments)
+
+instance Deserialize_Caught: Deserialize e => Deserialize (Caught e)
+  deserialize-from src = do
+    begin-record src
+    require-field src "error"
+    error <- deserialize-from src
+    require-field src "trace"
+    trace <- deserialize-from src
+    src.de-record-end ()
+    pure (MkCaught error trace)
+
+instance Serialize_Tuple2: (Serialize a, Serialize b) => Serialize (a, b)
+  serialize-into sink pair = case pair of
+    (left, right) -> do
+      sink.ser-record-begin (1: I64)
+      sink.ser-field "left"
+      serialize-into sink left
+      sink.ser-field "right"
+      serialize-into sink right
+      sink.ser-record-end ()
+
+instance Deserialize_Tuple2: (Deserialize a, Deserialize b) => Deserialize (a, b)
+  deserialize-from src = do
+    begin-record src
+    require-field src "left"
+    left <- deserialize-from src
+    require-field src "right"
+    right <- deserialize-from src
+    src.de-record-end ()
+    pure (left, right)
+
+instance Serialize_Option: Serialize a => Serialize (Option a)
+  serialize-into sink opt = case opt of
+    None -> do
+      sink.ser-record-begin (0: I64)
+      sink.ser-record-end ()
+    Some x -> do
+      sink.ser-record-begin (1: I64)
+      sink.ser-field "value"
+      serialize-into sink x
+      sink.ser-record-end ()
+
+instance Serialize_Result: (Serialize e, Serialize a) => Serialize (Result e a)
+  serialize-into sink result = do
+    sink.ser-record-begin (1: I64)
+    case result of
+      Ok x -> do
+        sink.ser-field "ok"
+        serialize-into sink x
+      Err e -> do
+        sink.ser-field "err"
+        serialize-into sink e
+    sink.ser-record-end ()
+
+instance Deserialize_Option: Deserialize a => Deserialize (Option a)
+  deserialize-from src = do
+    tag <- src.de-record-begin ()
+    if tag == (0: I64) then (do
+      src.de-record-end ()
+      pure None) else if tag == (1: I64) then (do
+      require-field src "value"
+      value <- deserialize-from src
+      src.de-record-end ()
+      pure (Some value)) else reject src "unknown option tag"
+
+instance Deserialize_Result: (Deserialize e, Deserialize a) => Deserialize (Result e a)
+  deserialize-from src = do
+    begin-record src
+    ok <- src.de-field "ok"
+    if ok then (do
+      value <- deserialize-from src
+      src.de-record-end ()
+      pure (Ok value)) else (do
+      require-field src "err"
+      err <- deserialize-from src
+      src.de-record-end ()
+      pure (Err err))
+
+#[diverges]
+deserialize-list-values: forall a (r: Region) err. Deserialize a => DeSource r err -> I64 -> [Mut r, Throw err] (List a)
+deserialize-list-values src n = if n == (0: I64) then pure Nil else (do
+  value <- deserialize-from src
+  rest <- deserialize-list-values src (wrapping-sub-i64 n (1: I64))
+  pure (Cons value rest))
+
+instance Deserialize_List: Deserialize a => Deserialize (List a)
+  deserialize-from src = do
+    count <- src.de-list-begin ()
+    if lt-i64 count 0 then reject src "negative list length" else (do
+      values <- deserialize-list-values src count
+      src.de-list-end ()
+      pure values)
+
+list-length-i64: forall a. List a -> I64
+list-length-i64 xs = case xs of
+  Nil -> 0
+  Cons _ rest -> wrapping-add-i64 (1: I64) (list-length-i64 rest)
+
+serialize-list-loop: forall a (r: Region) err. Serialize a => SerSink r err -> List a -> [Mut r, Throw err] Unit
+serialize-list-loop sink xs = case xs of
+  Nil -> pure ()
+  Cons x rest -> do
+    serialize-into sink x
+    serialize-list-loop sink rest
+
+instance Serialize_List: Serialize a => Serialize (List a)
+  serialize-into sink xs = do
+    sink.ser-list-begin (list-length-i64 xs)
+    serialize-list-loop sink xs
+    sink.ser-list-end ()

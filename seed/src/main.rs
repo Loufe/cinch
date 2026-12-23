@@ -1,4 +1,8 @@
-use cinch::driver::{driver_opts, DriverOptions, Mode};
+#[cfg(not(target_os = "wasi"))]
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use cinch::driver::{driver_opts, DriverOptions, Mode, OutputFormat};
 use std::path::PathBuf;
 use std::process::exit;
 
@@ -9,42 +13,12 @@ usage:
   cinch check <file.cinch> [--rebuild]         typecheck only
   cinch emit-ir <file.cinch> [--per-module] [-o <out.ll|out-dir>] [--rebuild]
   cinch emit-object <library.cinch> [-o <out.o>] [--object-roots <roots.json>] [--rebuild]
-  cinch build <file.cinch> [-o <out>] [--rebuild]
-  cinch run <file.cinch> [args...] [--rebuild] compile and run; exit code is the program's
-  cinch cxx <bindings.json> --out-dir <dir>  generate C++ bindings
-  cinch cxx build <bindings.json> --out-dir <dir> [--godot-cpp <dir>]
-                                   build native exports and classes
-  cinch lsp                        run the language server over stdio
-  cinch core emit <file.cinch> [--stage=<name>] [--target <triple>] [-o <out.core>]
-                                   write the Core dump codegen consumes
-  cinch core verify <file.core>    parse and re-check a Core dump
-  cinch core diff <a.core> <b.core>
-                                   report the first structural divergence
-  cinch verify-prims <file.cinch...> [--policy=dev|jpl] [--checker=kernel|compiled]
-                                   formally verify inline LLVM prim bodies
-  cinch model inspect <file.cinch> [Machine] [--json] [--model-fail-on-capped]
-                                   inspect state machines, domains, POR/symmetry, and contracts
-  cinch model trace <file.cinch> <Machine> [--state N | --deadlock | --where <pred>]
-                                   find shortest BFS trace with per-step field diffs
-  cinch model dot <file.cinch> <Machine> [-o <out.dot>]
-                                   export explored state transition graph as Graphviz DOT
-  cinch hotpatch inspect|verify|bundle|watch|rollback ...
-                                   inspect, verify, bundle, watch, and roll back live-patchable modules
-                                   (alias: `cinch upgrade`)
-  cinch watch check|build|run|serve|query ...
-                                   Watchman-class file watcher and compiler reload-on-save
-  cinch mutate [--verify | --tests] [--fn <name>] [--mutators <a,b>] [--json] <file.cinch>
-                                   run compiler-driven mutation testing over proofs, models, and tests
-  cinch doc extract <file.cinch> [--iface <cinchif>] [--legacy] [--out <json>]
-  cinch doc render <file.cinch> [--iface <cinchif>] [--legacy] [--plain] [--out <markdown>]
-  cinch doc html <root> [--out-dir <dir>] [--iface-dir <dir>] [--legacy] [--title <text>]
-  cinch doc search <query> [--dir <root>] [--index <json>] [--legacy] [--limit <n>] [--json]
-  cinch doc lookup <symbol> [--dir <root>] [--legacy] [--json]
-  cinch doc index <root> [--legacy] [--out <json>]
-  cinch doc test <root...> [--compiler <cinch>] [--legacy] [--match <text>]
-  cinch doc markdown [<file.md>] [--out <html>]  highlight cinch fences on stdin or a file
-  cinch doc highlight <file.cinch> [--out <html>]
-  cinch repl                       interactive session in the current project
+  cinch base-artifact [--out <dir>]  build (or find) the content-keyed base library
+                                   artifact for the host and print its directory
+  cinch build <file.cinch> [-o <out>] [--native-object <path>] [--rebuild]
+                                   build executable
+  cinch run <file.cinch> [args...] [--rebuild]
+                                   compile and run; exit code is the program's
   cinch jit <file.cinch>           JIT-compile and run (requires the jit feature)
   cinch jit --native-stage <stage-dir> [--runtime <library>] [--serve] <file.cinch> [-- <args>...]
                                    use a staged native compiler and prebuilt base
@@ -52,119 +26,35 @@ usage:
                                    load an installed package object and its
                                    dependency objects, then call one zero-arity
                                    unit (requires the jit feature)
-  cinch pkg add NAME@VERSION | PATH_DIR | URL --git-rev REV
-                                   install a registry, path, or git package
-  cinch pkg add --path DIR | --git URL --git-rev REV
-                                   install a local or git source explicitly
-  cinch pkg install [--locked]     install the project .cinchpkg dependencies
 
-flags:
-  -o <path>   the output path (emit-ir, emit-object and build)
-  --object-roots <path>  concrete library variants demanded by a consumer
-  --interface-package-only   omit optional unfoldings from the packed object
-  --interface-package-private <module>  keep one object-only module in the packed ABI
-  --package-object <path>  link an installed package object in build/run
-  --shared              build a native shared library (without main)
-  --native-object <path> link a native object/archive (repeatable)
-  --opt-level <0|1|2|3>  clang's optimization level for build, run and
-              emit-object (default 0 for build and run, 2 for emit-object)
-  --max-simplifier-iterations <n>  the Core simplifier's pass cap over the
-              specialized program (default 4; 0 disables the simplifier)
-  --no-direct-dict-calls  keep a static dictionary projection plus its
-              `__apply` call instead of a direct call to the method unit
-  --no-saturate-partial  keep a partial application applied once as a
-              closure plus an `__apply` instead of one saturated call
-  --no-inline  turn off the simplifier's inliner, which copies a small
-              callee's body to its site (on by default); driving still
-              unfolds calls, and `#[inline(never)]` stops both
-  --no-contify  keep a tail-only local continuation a closure rather than
-              a join point
-  --no-specialise-arguments  keep a call passing a known unit, closure or
-              record of functions on the general callee
-  --inline-model <threshold|benefit>  which site test the inliner uses: GHC's
-              weighted-size-against-a-threshold, or Flambda 2's benefit
-              against size (the default)
-  --emit-interface-optimisations  include unfoldings in the checked .cpk
-              package (emit-object does so by default)
-  --interface-optimisations <package>  read the package's unfoldings and
-              inline those units at this
-              program's call sites; the units are not emitted here, so link
-              the object the artifacts describe
-  --no-stack-alloc  keep every allocation on the heap instead of building
-              a non-escaping block in its activation's frame (the pass is
-              on by default; with it off the IR is the pre-pass IR)
-  --stack-frame-limit <bytes>  the most frame bytes one unit may reserve
-              (default 16384); the rest of its allocations stay on the heap
-  --escape-report  print the escape census after frame allocation: one row
-              per class (frame-allocated, and every reason an allocation
-              stayed on the heap) with its count, percentage and the payload
-              bytes those allocations carry (CINCH_ESCAPE_REPORT=1 does the
-              same; design/stack-allocation.md section 8)
-  --no-reclaim  build the leak-everything baseline instead of the counted
-              one: no ownership operation is emitted, so every block the
-              program allocates stays live until exit (the same profile
-              CINCH_RECLAIM=0 selects, as a flag; design/reclamation.md)
-  --prim-verify <default|strict|lax|off>  formal verification strictness for
-              `prim ... justify verify*` bodies (`CINCH_PRIM_VERIFY=...`):
-              `lax` relaxes policy/missing-solver prereqs into honest
-              `assumed` receipts while still failing on counterexamples;
-              `off` skips provers altogether
-  --lax-prim-verify  shorthand for `--prim-verify lax`
-  --jpl       enforce the JPL strict safety & verification profile
-  --deny-todo hard-reject unfinished `by todo` / `Proof.todo` proof holes
-  --model-fail-on-capped  fail checking whenever any `machine` exploration hits
-              `max_states` (`CINCH_MODEL_FAIL_ON_CAPPED=1`)
-  --dump-core <stage>  also write build/<entry>.core at that pipeline point:
-              checked (solved and elaborated are aliases), owned, or lowered
-              (the default stage, and the exact code generation input); a
-              non-default stage writes build/<entry>.<stage>.core, and
-              `check` dumps the point it reaches, marked in @stage
-  --rebuild   recompute a package-store entry that fails verification
-              instead of failing the compile with the reason
-  --target <triple>  the target to compile for: aarch64-apple-darwin,
-              x86_64-apple-darwin, x86_64-unknown-linux-gnu,
-              aarch64-unknown-linux-gnu, or wasm32-unknown-unknown (check
-              and emit-ir work for all of them here; build needs the
-              target's runtime archive, which for wasm32 is
-              cargo build --target wasm32-unknown-unknown in seed/runtime)
-  --runtime-archive <path>  the cinchruntime archive built for a foreign
-              --target, which a cross build links
-  --target-version <version>  the platform version package conditions see
-  --print-link-plan  report every contribution to the final link
-  --allow-raw-link NAME  consent to one package's raw link words
-  --          everything after it is a program argument (run), so an
-              argument that looks like a flag can still be passed
-
-`run` forwards every word after the entry file to the program's own
-command line, which the program reads with `process-args`
-(Effect.Process).
+Non-bootstrap CLI tooling (`doc`, `pkg`, `cxx`, `repl`, `lsp`, `watch`,
+`hotpatch`/`upgrade`, `meta`, `fix`, `core`, `verify-prims`, `verify-codegen`,
+`model`, `mutate`, `test`, `proof-state`, `--serve`, `stage4`) lives in the
+self-hosted Stage 3 compiler (`build/modules/cinch` / `build/bootstrap/stage3/cinch`).
 ";
 
 fn main() {
+    #[cfg(not(target_os = "wasi"))]
+    unsafe {
+        extern "C" {
+            fn mi_option_set(option: libc::c_int, value: libc::c_long);
+        }
+        // mi_option_eager_commit = 3, mi_option_purge_delay = 15 (mimalloc v2)
+        mi_option_set(3, 0);
+        mi_option_set(15, 0);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(error) = cinch::base_artifact::validate_selection() {
+        eprintln!("cinch: {error}");
+        exit(1);
+    }
     let (mode, rest): (Mode, &[String]) = match args.first().map(|s| s.as_str()) {
         Some("check") => (Mode::Check, &args[1..]),
         Some("emit-ir") => (Mode::EmitIr, &args[1..]),
         Some("emit-object") => (Mode::EmitObject, &args[1..]),
         Some("build") => (Mode::Build, &args[1..]),
         Some("run") => (Mode::Run, &args[1..]),
-        Some("core") => exit(cinch::driver::core_cli(&args[1..])),
-        Some("verify-prims") => exit(cinch::prim_verify::cli(&args[1..])),
-        Some("verify-codegen") => exit(cinch::prim_verify::cli_verify_codegen(&args[1..])),
-        Some("model") => exit(cinch::model_cli::cli(&args[1..])),
-        Some("hotpatch") | Some("upgrade") => exit(cinch::hotpatch_cli::cli(&args[1..])),
-        Some("watch") => exit(cinch::watch_cli::cli(&args[1..])),
-        Some("mutate") => exit(cinch::mutate::cli(&args[1..])),
-        Some("cxx") => exit(cinch::cxx::cli(&args[1..])),
-        Some("doc") => exit(cinch::cinchdoc::cli(&args[1..])),
-        Some("repl") => {
-            if let Err(error) = cinch::repl::run() {
-                eprintln!("cinch repl: {error}");
-                exit(1);
-            }
-            exit(0);
-        }
-        Some("pkg") => exit(cinch::pkg::cli(&args[1..])),
+        Some("base-artifact") => exit(cinch::base_artifact::cli(&args[1..])),
         Some("jit") => {
             #[cfg(all(feature = "jit", any(target_os = "macos", target_os = "linux")))]
             if args.get(1).is_some_and(|word| word == "--native-stage") {
@@ -271,98 +161,6 @@ fn main() {
                 exit(2);
             }
         }
-        Some("proof-state") => {
-            let mut file_arg: Option<String> = None;
-            let mut want_json = false;
-            let mut filter_line: Option<usize> = None;
-            let mut idx = 1usize;
-            while idx < args.len() {
-                match args[idx].as_str() {
-                    "--json" => want_json = true,
-                    "--line" => {
-                        idx += 1;
-                        if let Some(v) = args.get(idx).and_then(|s| s.parse::<usize>().ok()) {
-                            filter_line = Some(v);
-                        }
-                    }
-                    other if !other.starts_with('-') => file_arg = Some(other.to_string()),
-                    _ => {}
-                }
-                idx += 1;
-            }
-            let Some(path) = file_arg else {
-                eprintln!("usage: cinch proof-state <file.cinch> [--line N] [--json]");
-                exit(2);
-            };
-            let source = match std::fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("cinch proof-state: cannot read `{path}`: {e}");
-                    exit(1);
-                }
-            };
-            let p = std::path::Path::new(&path);
-            let root = p.parent().unwrap_or_else(|| std::path::Path::new("."));
-            let key = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&path)
-                .to_string();
-            let mut analysis = cinch::analysis::Analysis::new(root);
-            analysis.set_document(&key, &source);
-            let report = analysis.update();
-            let mut goals: Vec<(usize, usize, String, String)> = Vec::new();
-            for d in &report.diagnostics {
-                let line = d.line as usize;
-                let col = d.col as usize;
-                if filter_line.is_some_and(|fl| fl != line) {
-                    continue;
-                }
-                let sev = match d.severity {
-                    cinch::analysis::Severity::Error => "failed",
-                    cinch::analysis::Severity::Warning => "todo",
-                    cinch::analysis::Severity::Information => "info",
-                };
-                goals.push((line, col, sev.to_string(), d.message.clone()));
-            }
-            if want_json {
-                println!("{{");
-                println!("  \"file\": {:?},", path);
-                println!("  \"ok\": {},", goals.iter().all(|(_, _, s, _)| s != "failed"));
-                println!("  \"obligations\": [");
-                for (i, (line, col, status, msg)) in goals.iter().enumerate() {
-                    let comma = if i + 1 < goals.len() { "," } else { "" };
-                    println!(
-                        "    {{\"line\": {line}, \"col\": {col}, \"status\": {:?}, \"message\": {:?}}}{comma}",
-                        status, msg
-                    );
-                }
-                println!("  ]");
-                println!("}}");
-            } else if goals.is_empty() {
-                println!("proof-state {path}: all proofs verified (0 open goals)");
-            } else {
-                println!("proof-state {path}: {} obligation(s):", goals.len());
-                for (line, col, status, msg) in &goals {
-                    println!("  {path}:{line}:{col} [{status}] {msg}");
-                }
-            }
-            exit(if goals.iter().any(|(_, _, s, _)| s == "failed") { 1 } else { 0 });
-        }
-        Some("lsp") => {
-            // The language server over stdio (LSP's standard transport):
-            // the same `LspServer` the REPL analysis layer and the
-            // tooling driver share, driven by framed JSON-RPC on
-            // stdin/stdout.
-            let stdin = std::io::stdin();
-            let stdout = std::io::stdout();
-            let mut server = cinch::lsp::LspServer::new();
-            if let Err(e) = server.run(std::io::BufReader::new(stdin.lock()), stdout.lock()) {
-                eprintln!("cinch: {e}");
-                exit(1);
-            }
-            exit(0);
-        }
         _ => {
             eprint!("{USAGE}");
             exit(2);
@@ -375,6 +173,37 @@ fn main() {
     while i < rest.len() {
         match rest[i].as_str() {
             "--interface-package-only" => opts.interface_package_only = true,
+            "--package-module" if mode == Mode::EmitObject => {
+                i += 1;
+                match rest.get(i) {
+                    Some(module) => opts.emit_modules.push(module.to_string()),
+                    None => {
+                        eprintln!("cinch: --package-module needs a module name");
+                        exit(2);
+                    }
+                }
+            }
+            "--dependency-checking" => {
+                i += 1;
+                opts.dependency_checking = match rest.get(i).map(String::as_str) {
+                    Some("source") => cinch::driver::DependencyChecking::Source,
+                    Some("interface") => cinch::driver::DependencyChecking::Interface,
+                    _ => {
+                        eprintln!("cinch: --dependency-checking needs `source` or `interface`");
+                        exit(2);
+                    }
+                };
+            }
+            "--lowering-scope" => {
+                i += 1;
+                match rest.get(i).and_then(|text| cinch::interface::LoweringScope::parse(text)) {
+                    Some(scope) => opts.lowering_scope = Some(scope),
+                    None => {
+                        eprintln!("cinch: --lowering-scope needs `local`, `module` or `whole`");
+                        exit(2);
+                    }
+                }
+            }
             "--interface-package-private" => {
                 i += 1;
                 let Some(module) = rest.get(i).filter(|name| !name.starts_with('-')) else {
@@ -464,6 +293,7 @@ fn main() {
             }
             "--no-direct-dict-calls" => opts.no_direct_dict_calls = true,
             "--no-saturate-partial" => opts.no_saturate_partial = true,
+            "--no-late-known-ctor" => opts.no_late_known_ctor = true,
             "--no-inline" => opts.no_inline = true,
             "--no-contify" => opts.no_contify = true,
             "--no-specialise-arguments" => opts.no_specialise_arguments = true,
@@ -479,18 +309,8 @@ fn main() {
                     }
                 }
             }
-            "--interface-optimisations" => {
-                i += 1;
-                match rest.get(i) {
-                    Some(path) => opts.interface_optimisations = Some(PathBuf::from(path)),
-                    None => {
-                        eprintln!("cinch: --interface-optimisations needs a manifest path");
-                        exit(2);
-                    }
-                }
-            }
-            "--emit-interface-optimisations" => opts.emit_interface_optimisations = true,
             "--no-reclaim" => opts.no_reclaim = true,
+            "--no-query-cache" => opts.no_query_cache = true,
             "--no-runtime-dispatch" => opts.no_runtime_dispatch = true,
             "--target-cpu=native" => opts.target_cpu_native = true,
             "--target-cpu" => {
@@ -603,6 +423,27 @@ fn main() {
                 }
             }
             "--escape-report" => opts.escape_report = true,
+            "--format" => {
+                i += 1;
+                match rest.get(i).map(|s| s.as_str()) {
+                    Some("text") => opts.format = OutputFormat::Text,
+                    Some("sarif") => opts.format = OutputFormat::Sarif,
+                    _ => {
+                        eprintln!("cinch: --format takes `text` or `sarif`");
+                        exit(2);
+                    }
+                }
+            }
+            other if other.starts_with("--format=") => {
+                match &other["--format=".len()..] {
+                    "text" => opts.format = OutputFormat::Text,
+                    "sarif" => opts.format = OutputFormat::Sarif,
+                    _ => {
+                        eprintln!("cinch: --format takes `text` or `sarif`");
+                        exit(2);
+                    }
+                }
+            }
             "--print-link-plan" => opts.print_link_plan = true,
             "--allow-raw-link" => {
                 i += 1;
@@ -666,7 +507,7 @@ fn main() {
                     }
                 }
             }
-            "--package-object" if matches!(mode, Mode::Build | Mode::Run) => {
+            "--package-object" if matches!(mode, Mode::Check | Mode::EmitIr | Mode::EmitObject | Mode::Build | Mode::Run) => {
                 i += 1;
                 match rest.get(i) {
                     Some(path) => opts.package_objects.push(PathBuf::from(path)),
@@ -700,8 +541,12 @@ fn main() {
         out.map(std::path::Path::new),
         &opts,
     ) {
-        Ok(code) => exit(code),
+        Ok(code) => {
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            exit(code);
+        }
         Err(e) => {
+            let _ = std::io::Write::flush(&mut std::io::stdout());
             eprintln!("cinch: {e}");
             exit(1);
         }

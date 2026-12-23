@@ -1,0 +1,191 @@
+import data/bool
+import data/bytes
+import data/list
+import data/nat
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-finish, sb-is-empty, sb-len, sb-new
+)
+import text/url/codec (Host, UserPassword, Zone, unescape)
+import text/url/error (
+  ControlByte, EmptyRequest, Error, Failure, FailureKind, InvalidIpLiteral, InvalidPort,
+  InvalidRequest, InvalidUserinfo, MissingBracket, MissingScheme, PathColon, failure-shift
+)
+-- | Byte-preserving hierarchical and opaque URL parsing with precise typed failures.
+-- Raw queries and opaque bodies are preserved without interpreting percent signs.
+-- Decoded user, host, path and fragment bytes retain non-UTF-8 data. HTTP and HTTPS
+-- authorities reject unbracketed multiple-colon hosts; other schemes retain the
+-- lexical final-port convention used by multi-host connection strings.
+import text/url/error as error
+import text/url/ip
+import text/url/model (Parts, Url, from-components, with-fragment, with-path)
+import text/url/scan (find-byte, find-control, find-invalid-user, last-byte, scheme-colon)
+import text/url/scan as scan
+import text/url/userinfo (Userinfo, user-password)
+import text/url/userinfo as userinfo
+
+export parse, parse-text, parse-request-uri, unmarshal-binary
+
+-- | Construct a typed parse failure with copied offending interval bytes.
+failure: FailureKind -> Bytes -> Nat -> Nat -> Failure
+failure kind input start end = error/failure kind start (scan/slice input start end)
+
+-- | Test one indexed byte without requiring callers to prove a physical bound.
+at-is: Bytes -> Nat -> Nat -> Bool
+at-is input at byte = if at < len input then get input at == byte else False
+
+-- | Recognize ASCII scheme letters.
+letter: Nat -> Bool
+letter byte = (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+
+-- | Find a valid scheme colon using an exact-load SIMD grammar traversal.
+scheme-end: Bytes -> Nat
+scheme-end input = scheme-colon input
+
+-- | Lowercase a bounded ASCII scheme into independently owned bytes.
+lower-from: Bytes -> Bytes -> Nat -> Bytes
+lower-from input out at = if at < len input && at < len out then
+  let byte = get input at in let lower = if byte >= 65 && byte <= 90 then byte + 32 else byte in
+  if lower <= 255 then let written = set out at lower in lower-from input out (at + 1) else out else out
+
+-- | Validate a decimal optional port without imposing a numeric range.
+port-digits: Bytes -> Nat -> Bool
+port-digits input at = if at < len input then
+  let byte = get input at in byte >= 48 && byte <= 57 && port-digits input (at + 1) else True
+
+-- | Validate an empty suffix or a colon followed by zero or more decimal digits.
+valid-port: Bytes -> Nat -> Bool
+valid-port input at = at == len input || (at-is input at 58 && port-digits input (at + 1))
+
+-- | Locate an exact percent-encoded zone introducer without interpreting other escapes.
+#[diverges]
+zone-at: Bytes -> Nat -> Nat
+zone-at input start = let percent = find-byte input start (len input) 37 in
+  if percent + 2 < len input then
+    if at-is input (percent + 1) 50 && at-is input (percent + 2) 53 then percent else zone-at input (percent + 1)
+  else len input
+
+-- | Decode an IPv6 body with the independently restricted zone policy.
+decode-literal: Bytes -> Result Failure Bytes
+decode-literal input = let zone = zone-at input 0 in
+  if zone == len input then unescape Host input
+  else case unescape Host (scan/slice input 0 zone) of
+    Err error -> Err error
+    Ok address -> case unescape Zone (scan/slice input zone (len input)) of
+      Err error -> Err (failure-shift zone error)
+      Ok suffix -> Ok (scan/concat [address, suffix])
+
+-- | Decode and validate a complete authority host with scheme-specific colon rules.
+parse-host: Bytes -> Bytes -> Result Failure Bytes
+parse-host scheme input =
+  let open = last-byte input 0 (len input) 91 in
+  if open < len input && open > 0 then Err (failure InvalidIpLiteral input open (open + 1))
+  else if open == 0 && len input > 0 then
+    let close = last-byte input 0 (len input) 93 in
+    if close == len input then Err (failure MissingBracket input 0 (len input))
+    else if not (valid-port input (close + 1)) then Err (failure InvalidPort input (close + 1) (len input))
+    else case decode-literal (scan/slice input 1 close) of
+      Err error -> Err (failure-shift 1 error)
+      Ok body -> if not (valid-ipv6 body) then Err (failure InvalidIpLiteral input 1 close)
+        else case unescape Host (scan/slice input (close + 1) (len input)) of
+          Err error -> Err (failure-shift (close + 1) error)
+          Ok port -> Ok (scan/concat [to-bytes "[", body, to-bytes "]", port])
+  else let first = find-byte input 0 (len input) 58 in
+    let colon = if scheme == to-bytes "http" || scheme == to-bytes "https" then first else last-byte input 0 (len input) 58 in
+    if not (valid-port input colon) then Err (failure InvalidPort input colon (len input))
+    else unescape Host input
+
+-- | Return the first unsupported raw user-information byte using exact-load SIMD scanning.
+invalid-user: Bytes -> Nat -> Nat
+invalid-user input at = find-invalid-user input at (len input)
+
+-- | Decode a username and distinguish absent from present empty password.
+parse-user: Bytes -> Result Failure Userinfo
+parse-user input = let invalid = invalid-user input 0 in
+  if invalid < len input then Err (failure InvalidUserinfo input invalid (invalid + 1))
+  else let colon = find-byte input 0 (len input) 58 in
+    case unescape UserPassword (scan/slice input 0 colon) of
+      Err error -> Err error
+      Ok username -> if colon == len input then Ok (userinfo/user username)
+        else case unescape UserPassword (scan/slice input (colon + 1) (len input)) of
+          Err error -> Err (failure-shift (colon + 1) error)
+          Ok password -> Ok (user-password username password)
+
+-- | Validate the host first, then decode optional user information before the last at sign.
+parse-authority: Bytes -> Bytes -> Result Failure (Option Userinfo, Bytes)
+parse-authority scheme input = let marker = last-byte input 0 (len input) 64 in
+  let host-start = if marker < len input then marker + 1 else 0 in
+  case parse-host scheme (scan/slice input host-start (len input)) of
+    Err error -> Err (failure-shift host-start error)
+    Ok host -> if marker == len input then Ok (None, host)
+      else case parse-user (scan/slice input 0 marker) of Err error -> Err error; Ok user -> Ok (Some user, host)
+
+-- | Build a parsed field bundle and validate its escaped path before exposing a URL.
+finish: Bytes -> Bytes -> Bool -> Bool -> Option Userinfo -> Bytes -> Bytes -> Result Failure Url
+finish scheme query force omit user host encoded =
+  let value = from-components (Parts scheme (new 0) user host (new 0) (new 0) query (new 0) (new 0) force omit) in
+  with-path encoded value
+
+-- | Parse the hierarchical suffix after scheme and query splitting.
+hierarchical: Bytes -> Bytes -> Bool -> Bytes -> Bool -> Nat -> Result Failure Url
+hierarchical scheme query force rest request rest-offset =
+  let root = at-is rest 0 47 in
+  let authority = root && at-is rest 1 47 && (len scheme > 0 || (not request && not (at-is rest 2 47))) in
+  if not root && request then Err (failure InvalidRequest rest 0 (len rest))
+  else if not root && find-byte rest 0 (find-byte rest 0 (len rest) 47) 58 < find-byte rest 0 (len rest) 47 then
+    Err (failure PathColon rest 0 (find-byte rest 0 (len rest) 47))
+  else if authority then
+    let end = find-byte rest 2 (len rest) 47 in
+    case parse-authority scheme (scan/slice rest 2 end) of
+      Err error -> Err (failure-shift (rest-offset + 2) error)
+      Ok parsed -> case parsed of
+        (user, host) -> case finish scheme query force False user host (scan/slice rest end (len rest)) of
+          Err error -> Err (failure-shift (rest-offset + end) error)
+          Ok value -> Ok value
+  else case finish scheme query force (len scheme > 0 && root) None (new 0) rest of
+    Err error -> Err (failure-shift rest-offset error)
+    Ok value -> Ok value
+
+-- | Interpret the fragment-free request/reference grammar before contextual error wrapping.
+parse-base: Bytes -> Bool -> Result Failure Url
+parse-base input request =
+  let control = find-control input 0 (len input) in
+  if control < len input then Err (failure ControlByte input control (control + 1))
+  else if len input == 0 && request then Err (failure EmptyRequest input 0 0)
+  else if input == to-bytes "*" then Ok (from-components (Parts (new 0) (new 0) None (new 0) input (new 0) (new 0) (new 0) (new 0) False False))
+  else let colon = scheme-end input in
+    if colon == 0 && len input > 0 then Err (failure MissingScheme input 0 1)
+    else let scheme-raw = scan/slice input 0 (if colon < len input then colon else 0) in
+      let scheme = lower-from scheme-raw (new (len scheme-raw)) 0 in
+      let rest-start = if colon < len input then colon + 1 else 0 in
+      let question = find-byte input rest-start (len input) 63 in
+      let query = if question < len input then scan/slice input (question + 1) (len input) else new 0 in
+      let force = question < len input && question + 1 == len input in
+      let rest = scan/slice input rest-start question in
+      if len scheme > 0 && not (at-is rest 0 47) then
+        Ok (from-components (Parts scheme rest None (new 0) (new 0) (new 0) query (new 0) (new 0) force False))
+      else hierarchical scheme query force rest request rest-start
+
+-- | Parse an arbitrary byte URL/reference; fragment failures retain full original input context.
+parse: Bytes -> Result (Error Failure) Url
+parse input = let hash = find-byte input 0 (len input) 35 in
+  let base = scan/slice input 0 hash in case parse-base base False of
+    Err error -> Err (error/error "parse" base error False False)
+    Ok value -> if hash < len input then (case with-fragment (scan/slice input (hash + 1) (len input)) value of
+      Err error -> Err (error/error "parse" input (failure-shift (hash + 1) error) False False)
+      Ok complete -> Ok complete)
+      else Ok value
+
+-- | Parse a UTF-8 URL while retaining arbitrary percent-decoded field bytes.
+parse-text: String -> Result (Error Failure) Url
+parse-text input = parse (to-bytes input)
+
+-- | Parse an absolute request URL, absolute path or asterisk without treating hash as a fragment delimiter.
+parse-request-uri: Bytes -> Result (Error Failure) Url
+parse-request-uri input = case parse-base input True of Err error -> Err (error/error "parse" input error False False); Ok value -> Ok value
+
+-- | Decode the byte serialization by parsing a fresh immutable URL value.
+unmarshal-binary: Bytes -> Result (Error Failure) Url
+unmarshal-binary input = parse input

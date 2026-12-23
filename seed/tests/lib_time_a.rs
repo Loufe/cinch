@@ -35,10 +35,10 @@ mod common;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DURATION: &str = include_str!("../prelude/Data/Time/Duration.cinch");
-const MONOTONIC: &str = include_str!("../prelude/Data/Time/Monotonic.cinch");
-const TIMESTAMP: &str = include_str!("../prelude/Data/Time/Timestamp.cinch");
-const EFFECT_TIME: &str = include_str!("../prelude/Effect/Time.cinch");
+const DURATION: &str = include_str!("../../packages/stdlib/data/time/duration.cinch");
+const MONOTONIC: &str = include_str!("../../packages/stdlib/data/time/monotonic.cinch");
+const TIMESTAMP: &str = include_str!("../../packages/stdlib/data/time/timestamp.cinch");
+const EFFECT_TIME: &str = include_str!("../../packages/stdlib/effect/time.cinch");
 
 const DURATION_UNITS: &str = include_str!("fixtures/time/a/duration_units.cinch");
 const DURATION_BOUNDS: &str = include_str!("fixtures/time/a/duration_bounds.cinch");
@@ -62,10 +62,10 @@ fn drive_main(name: &str, main_src: &str) -> Result<i32, String> {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp project dir");
     for (file, src) in [
-        ("Data.Time.Duration.cinch", DURATION),
-        ("Data.Time.Monotonic.cinch", MONOTONIC),
-        ("Data.Time.Timestamp.cinch", TIMESTAMP),
-        ("Effect.Time.cinch", EFFECT_TIME),
+        ("data/time/duration.cinch", DURATION),
+        ("data/time/monotonic.cinch", MONOTONIC),
+        ("data/time/timestamp.cinch", TIMESTAMP),
+        ("effect/time.cinch", EFFECT_TIME),
         ("Main.cinch", main_src),
     ] {
         std::fs::write(dir.join(file), src).expect("write module");
@@ -159,35 +159,17 @@ fn the_representation_constructors_are_private() {
     // named `MkDuration` and so on; neither spelling is reachable here.)
     expect_refused(
         "private-duration-constructor",
-        r#"
-module Main where
-  import Data.Time.Duration
-
-  main :: Int
-  main = if duration-is-zero (MkDuration 0) then 0 else 1
-"#,
+        common::cinch_corpus::source("lib_time_a", "the_representation_constructors_are_private"),
         "MkDuration",
     );
     expect_refused(
         "private-timestamp-constructor",
-        r#"
-module Main where
-  import Data.Time.Timestamp
-
-  main :: Int
-  main = if Timestamp 0 == timestamp-epoch then 0 else 1
-"#,
+        common::cinch_corpus::source("lib_time_a", "the_representation_constructors_are_private_2"),
         "unknown name Timestamp",
     );
     expect_refused(
         "private-monotonic-constructor",
-        r#"
-module Main where
-  import Data.Time.Monotonic
-
-  main :: Int
-  main = if MkMonotonic 0 == monotonic-from-raw-nanos 0 then 0 else 1
-"#,
+        common::cinch_corpus::source("lib_time_a", "the_representation_constructors_are_private_3"),
         "MkMonotonic",
     );
 }
@@ -198,13 +180,7 @@ fn a_zero_divisor_is_refused_at_compile_time() {
     // check (no run-time division fault exists to test).
     expect_refused(
         "zero-divisor",
-        r#"
-module Main where
-  import Data.Time.Duration
-
-  main :: Int
-  main = if duration-is-zero (duration-div (duration-from-seconds 1) 0) then 0 else 1
-"#,
+        common::cinch_corpus::source("lib_time_a", "a_zero_divisor_is_refused_at_compile_time"),
         "NonZero",
     );
 }
@@ -216,22 +192,7 @@ fn a_failed_check_is_named_by_its_bit() {
     // trips exits with 4 and nothing else.
     expect_exit(
         "bit-names-the-failed-check",
-        r#"
-module Main where
-  import Data.Time.Duration
-
-  check-a :: Int
-  check-a = 0
-
-  check-b :: Int
-  check-b = 0
-
-  check-c :: Int
-  check-c = if duration-from-seconds 1 == duration-from-millis 999 then 0 else 4
-
-  main :: Int
-  main = check-a + check-b + check-c
-"#,
+        common::cinch_corpus::source("lib_time_a", "a_failed_check_is_named_by_its_bit"),
         4,
     );
 }

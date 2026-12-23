@@ -1,0 +1,273 @@
+-- | A command's options as a typed record (`cli/options`).
+--
+-- A `Parser o` reads the words after a command's name into an `o` and
+-- knows the arguments it reads, for usage and help. Parsers compose
+-- applicatively, one per record field:
+--
+--   data Greeting deriving (Options) = {
+--     #[positional] #[help("Who to greet")]
+--     name: String,
+--     #[short("l")] #[help("Shout")]
+--     loud: Bool,
+--   }
+--
+-- derives `options = Greeting <$> field (...) <*> field (...)`. `field` is
+-- type-directed through `CliField`: a `Bool` is a switch (`--loud`), an
+-- `Option a` an optional value, a `List a` a comma-separated value (or,
+-- when positional, every remaining positional), and a plain `a` with a
+-- `FromArg` instance a required value.
+--
+-- The words are read by `text/option-parser`: `--name value`,
+-- `--name=value`, a unique prefix of a long name, `-n value`, `-nvalue`,
+-- short switch clusters (`-abc`), and `--` ending the options. An option
+-- given twice keeps its last value. `-h` and `--help` ask for the
+-- command's help wherever they occur before `--`, whatever else is wrong
+-- with the words.
+
+import algebra/semigroup ((<>))
+import category/applicative (Applicative, (<*>), lift-a2, pure)
+import category/functor (Functor, (<$>), map)
+import cli/arg (FromArg, from-arg)
+import data/bool
+import data/list (Cons, List, Nil, reverse)
+import data/option (None, Option, Some)
+import data/result (Err, Ok, Result)
+import relation/eq ((==))
+import text/option-parser (
+  ConvFlag, ConvString, Converter, OptSpec, ParseError, ParsedOptions, VString, flag-present,
+  parse-options, positionals, render-option-parse-error, value
+)
+import text/option-parser as option-parser
+import text/scan (string-split-on)
+
+export FieldInfo (..), info, Spec (..), Arity, Switch, Required, Optional, Many
+export Parser (..), Error, BadSyntax, Missing, BadValue, Unexpected, HelpRequested
+export Field, field, Options, options
+export constant, read-field, switch, required, optional, many, parse, specs-of, option-specs,
+  render-error, argument-name
+
+-- | What one field of an options record declares. `name` is the long
+-- option (`--name`) or the positional's placeholder; `fallback` is the
+-- text a missing value takes instead.
+data FieldInfo = {
+  name: String,
+  short: Option String,
+  help: String,
+  positional: Bool,
+  fallback: Option String,
+}
+
+-- | A field with only its name: a named option without help.
+info: String -> FieldInfo
+info n = FieldInfo { name = n, short = None, help = "", positional = False, fallback = None }
+
+-- | How often an argument occurs: a switch is present or absent, a
+-- required value occurs once, an optional value at most once, and a many
+-- value any number of times (every remaining word, when positional).
+data Arity
+  | Switch
+  | Required
+  | Optional
+  | Many
+
+-- | One argument as usage and help describe it.
+data Spec = { arg: FieldInfo, arity: Arity }
+
+-- | What a parser has left to read: the options given, and the
+-- positionals no field has taken yet.
+data Input = { given: ParsedOptions, positionals: List String }
+
+data Error
+  | BadSyntax ParseError
+  | Missing Spec
+  | BadValue Spec String String
+  | Unexpected String
+  | HelpRequested
+
+-- | A parser of `a`: the arguments it reads, in order, and how.
+data Parser a = {
+  specs: List Spec,
+  read: Input -> Result Error (a, Input),
+}
+
+instance Functor Parser
+  map f p = Parser { specs = p.specs, read = \input -> map-value f (p.read input) }
+  (<$>) f p = map f p
+
+instance Applicative Parser
+  pure x = Parser { specs = Nil, read = \input -> Ok (x, input) }
+  (<*>) pf px = Parser { specs = pf.specs <> px.specs, read = \input -> case pf.read input of
+    Err e -> Err e
+    Ok (f, after) -> map-value f (px.read after) }
+  lift-a2 f pa pb = map f pa <*> pb
+
+-- | How a field of type `a` is read. A new value type gets
+-- `field i = required i` beside its `FromArg` instance.
+signature Field a
+  field: FieldInfo -> Parser a
+
+instance Field Bool
+  field i = switch i
+
+instance Field String
+  field i = required i
+
+instance Field Int
+  field i = required i
+
+instance Field Nat
+  field i = required i
+
+instance FromArg a => Field (Option a)
+  field i = optional i
+
+instance FromArg a => Field (List a)
+  field i = many i
+
+-- | A command's options. `deriving (Options)` on a record reads each
+-- field through `CliField`; a command that takes nothing takes `Unit`.
+signature Options o
+  options: Parser o
+
+instance Options Unit
+  options = pure ()
+
+-- | The field `i`, read as its type says (`CliField`).
+read-field: Field a => FieldInfo -> Parser a
+read-field i = field i
+
+-- | `x`, reading nothing.
+constant: forall a. a -> Parser a
+constant x = pure x
+
+-- | A switch: `True` when it was given.
+switch: FieldInfo -> Parser Bool
+switch i = Parser {
+  specs = [Spec { arg = i, arity = Switch }],
+  read = \input -> Ok (flag-present input.given i.name, input),
+}
+
+-- | A value that must be given, or its `fallback`.
+required: FromArg a => FieldInfo -> Parser a
+required i =
+  let sp = Spec { arg = i, arity = Required }
+  in Parser { specs = [sp], read = \input -> case take-value i input of
+    (Some text, after) -> convert sp text after
+    (None, after) -> case i.fallback of
+      Some text -> convert sp text after
+      None -> Err (Missing sp) }
+
+-- | A value that may be given.
+optional: FromArg a => FieldInfo -> Parser (Option a)
+optional i =
+  let sp = Spec { arg = i, arity = Optional }
+  in Parser { specs = [sp], read = \input -> case take-value i input of
+    (Some text, after) -> map-value Some (convert sp text after)
+    (None, after) -> case i.fallback of
+      Some text -> map-value Some (convert sp text after)
+      None -> Ok (None, after) }
+
+-- | The comma-separated values of a named option; a positional one takes
+-- every positional no earlier field took.
+many: FromArg a => FieldInfo -> Parser (List a)
+many i =
+  let sp = Spec { arg = i, arity = Many }
+  in Parser { specs = [sp], read = \input ->
+    if i.positional then
+      map-value reverse (convert-all sp input.positionals Nil (Input { ..input, positionals = Nil }))
+    else
+      map-value reverse (convert-all sp (comma-values (named-value i input)) Nil input) }
+
+-- | The text of a field's value and the input without it: a named
+-- option's value, or the next positional.
+take-value: FieldInfo -> Input -> (Option String, Input)
+take-value i input =
+  if i.positional then case input.positionals of
+    Cons word more -> (Some word, Input { ..input, positionals = more })
+    Nil -> (None, input)
+  else (named-value i input, input)
+
+named-value: FieldInfo -> Input -> Option String
+named-value i input = case value input.given i.name of
+  Some (VString text) -> Some text
+  _ -> None
+
+-- | `a,b,c` as `["a", "b", "c"]`; nothing given is no values.
+comma-values: Option String -> List String
+comma-values v = case v of
+  Some text -> string-split-on "," text
+  None -> Nil
+
+convert: FromArg a => Spec -> String -> Input -> Result Error (a, Input)
+convert sp text after = case from-arg text of
+  Ok x -> Ok (x, after)
+  Err expected -> Err (BadValue sp text expected)
+
+convert-all: FromArg a => Spec -> List String -> List a -> Input -> Result Error (List a, Input)
+convert-all sp words acc after = case words of
+  Nil -> Ok (acc, after)
+  Cons word more -> case from-arg word of
+    Ok x -> convert-all sp more (Cons x acc) after
+    Err expected -> Err (BadValue sp word expected)
+
+map-value: forall a b. (a -> b) -> Result Error (a, Input) -> Result Error (b, Input)
+map-value f r = case r of
+  Ok (x, after) -> Ok (f x, after)
+  Err e -> Err e
+
+-- | The arguments a parser reads.
+specs-of: forall a. Parser a -> List Spec
+specs-of p = p.specs
+
+-- | Read `argv`, the words after the command's name, into an `a`.
+parse: forall a. Parser a -> List String -> Result Error a
+parse p argv =
+  if asks-help argv then Err HelpRequested
+  else case parse-options (option-specs (\sp -> sp.arg.help) p.specs) argv of
+    Err e -> Err (BadSyntax e)
+    Ok given -> case p.read (Input { given = given, positionals = positionals given }) of
+      Err e -> Err e
+      Ok (x, left) -> case left.positionals of
+        Nil -> Ok x
+        Cons word _ -> Err (Unexpected word)
+
+-- | Whether `--help` or `-h` occurs before `--`.
+asks-help: List String -> Bool
+asks-help argv = case argv of
+  Nil -> False
+  Cons w more -> case w of
+    "--" -> False
+    "--help" -> True
+    "-h" -> True
+    _ -> asks-help more
+
+-- | The option-parser specs of the named arguments, each described by
+-- `describe`, then help.
+option-specs: (Spec -> String) -> List Spec -> List option-parser/Spec
+option-specs describe specs = case specs of
+  Nil -> [OptSpec (Some "h") "help" ConvFlag "Show this help"]
+  Cons sp more ->
+    if sp.arg.positional then option-specs describe more
+    else Cons (OptSpec sp.arg.short sp.arg.name (converter sp.arity) (describe sp)) (option-specs describe more)
+
+converter: Arity -> Converter
+converter a = case a of
+  Switch -> ConvFlag
+  Required -> ConvString
+  Optional -> ConvString
+  Many -> ConvString
+
+-- | One line saying what went wrong.
+render-error: Error -> String
+render-error e = case e of
+  BadSyntax err -> render-option-parse-error err
+  Missing sp -> "missing " <> argument-name sp
+  BadValue sp text expected -> "invalid value '" <> text <> "' for " <> argument-name sp <> ": expected " <> expected
+  Unexpected word -> "unexpected argument '" <> word <> "'"
+  HelpRequested -> "help requested"
+
+-- | `<name>` for a positional, `--name` for an option.
+argument-name: Spec -> String
+argument-name sp =
+  if sp.arg.positional then "<" <> sp.arg.name <> ">"
+  else "--" <> sp.arg.name

@@ -1,0 +1,309 @@
+
+import data/bytes as bytes
+import data/nat as nat
+import crypto/tls (CipherSuite, Aes128GcmSha256, Aes256GcmSha384, Chacha20Poly1305Sha256)
+import data/bool
+import data/bytes hiding (len)
+import data/int hiding (rem)
+import data/machine
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import engine/types
+import net/tls/fast (
+  aead-key-is-valid, aead-key-new, aead-key-destroy, fast-aead-seal-in-place, fast-aead-open-in-place)
+import net/quic/types (conn-id-make)
+import net/quic/varint
+import net/quic/frame
+import net/quic/packet
+import prim/atomic
+import store/kv/resp (status-is-ok, status-is-err, parse-command, parse-value)
+
+foreign import ccall "open" c-open: I64 -> I32 -> [IO] I32
+foreign import ccall "read" c-read: I32 -> I64 -> U64 -> [IO] I64
+foreign import ccall "close" c-close: I32 -> [IO] I32
+
+read-u32-le: I64 -> U32 -> [MVar] U32
+read-u32-le base off = raw-load-u32 (wrapping-add-i64 base (u32-to-i64 off))
+
+read-u64-le: I64 -> U32 -> [MVar] U64
+read-u64-le base off = raw-load-u64 (wrapping-add-i64 base (u32-to-i64 off))
+
+copy-path-dma: Bytes -> I64 -> Nat -> Nat -> [MVar] Unit
+copy-path-dma src dst i n =
+  if i >= n then ()
+  else if i < bytes/len src then do
+    _ <- raw-store-u8 (wrapping-add-i64 dst (nat/to-i64 i)) (get-u8 src i)
+    copy-path-dma src dst (i + 1) n
+  else ()
+
+read-all: I32 -> I64 -> I64 -> U64 -> [IO] I64
+read-all fd dst pos cap =
+  if ge-u64 (wrapping-i64-to-u64 pos) cap then pos
+  else do
+    let rem = wrapping-sub-u64 cap (wrapping-i64-to-u64 pos)
+    n <- c-read fd (wrapping-add-i64 dst pos) rem
+    if le-i64 n 0 then pos
+      else read-all fd dst (wrapping-add-i64 pos n) cap
+
+load-blob: String -> I64 -> U64 -> [IO, MVar] I64
+load-blob path dst cap = do
+  let pb = to-bytes path
+  let n = bytes/len pb
+  _c <- copy-path-dma pb dst 0 n
+  _z <- raw-store-u8 (wrapping-add-i64 dst (nat/to-i64 n)) 0
+  fd <- c-open dst 0
+  if lt-i32 fd 0 then -1
+    else do
+      got <- read-all fd dst 0 cap
+      _cl <- c-close fd
+      got
+
+dma-copy-raw: I64 -> I64 -> U32 -> [MVar] Unit
+dma-copy-raw dst src rem =
+  if eq-u32 rem 0 then ()
+  else do
+    v <- raw-load-u8 src
+    _ <- raw-store-u8 dst v
+    dma-copy-raw (wrapping-add-i64 dst 1) (wrapping-add-i64 src 1) (wrapping-sub-u32 rem 1)
+
+mem-eq: I64 -> I64 -> U32 -> [MVar] Bool
+mem-eq a b rem =
+  if eq-u32 rem 0 then True
+  else if ne-u8 (raw-load-u8 a) (raw-load-u8 b) then False
+  else mem-eq (wrapping-add-i64 a 1) (wrapping-add-i64 b 1) (wrapping-sub-u32 rem 1)
+
+mem-all-zero: I64 -> U32 -> [MVar] Bool
+mem-all-zero a rem =
+  if eq-u32 rem 0 then True
+  else if ne-u8 (raw-load-u8 a) 0 then False
+  else mem-all-zero (wrapping-add-i64 a 1) (wrapping-sub-u32 rem 1)
+
+dma-to-bytes-loop: I64 -> Bytes -> Nat -> Nat -> [MVar] Unit
+dma-to-bytes-loop src dst i n =
+  if i >= n then ()
+  else if i < bytes/len dst then do
+    v <- raw-load-u8 (wrapping-add-i64 src (nat/to-i64 i))
+    let _ = set-u8 dst i v
+    dma-to-bytes-loop src dst (i + 1) n
+  else ()
+
+dma-to-bytes: I64 -> U32 -> [MVar] Bytes
+dma-to-bytes src len = do
+  let n = u32-to-nat len
+  let b = new n
+  _ <- dma-to-bytes-loop src b 0 n
+  b
+
+suite-from-u32: U32 -> CipherSuite
+suite-from-u32 s =
+  if eq-u32 s 1 then Aes128GcmSha256
+  else if eq-u32 s 2 then Aes256GcmSha384
+  else Chacha20Poly1305Sha256
+
+pack-res: U32 -> U32 -> U64
+pack-res pos rc = bit-or-u64 (wrapping-shl-u64 (u32-to-u64 pos) 32) (u32-to-u64 rc)
+
+res-pos: U64 -> U32
+res-pos r = wrapping-u64-to-u32 (wrapping-shr-u64 r 32)
+
+res-rc: U64 -> U32
+res-rc r = wrapping-u64-to-u32 r
+
+-- Group 1: Wycheproof AES-128-GCM, AES-256-GCM, ChaCha20-Poly1305 live seal & open
+run-wycheproof: I64 -> U32 -> U32 -> U32 -> I64 -> [IO, MVar] U64
+run-wycheproof blob pos idx total work =
+  if ge-u32 idx total then pack-res pos 0
+  else do
+    suite-u <- read-u32-le blob pos
+    valid-u <- read-u32-le blob (wrapping-add-u32 pos 4)
+    let valid = ne-u32 valid-u 0
+    klen <- read-u32-le blob (wrapping-add-u32 pos 8)
+    let kaddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 pos 12))
+    let p1 = wrapping-add-u32 (wrapping-add-u32 pos 12) klen
+    ivlen <- read-u32-le blob p1
+    let ivaddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 p1 4))
+    let p2 = wrapping-add-u32 (wrapping-add-u32 p1 4) ivlen
+    aadlen <- read-u32-le blob p2
+    let aadaddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 p2 4))
+    let p3 = wrapping-add-u32 (wrapping-add-u32 p2 4) aadlen
+    msglen <- read-u32-le blob p3
+    let msgaddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 p3 4))
+    let p4 = wrapping-add-u32 (wrapping-add-u32 p3 4) msglen
+    ctlen <- read-u32-le blob p4
+    let ctaddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 p4 4))
+    let p5 = wrapping-add-u32 (wrapping-add-u32 p4 4) ctlen
+    taglen <- read-u32-le blob p5
+    let tagaddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 p5 4))
+    let next-pos = wrapping-add-u32 (wrapping-add-u32 p5 4) taglen
+    key-b <- dma-to-bytes kaddr klen
+    iv-b <- dma-to-bytes ivaddr ivlen
+    akey <- aead-key-new (suite-from-u32 suite-u) key-b iv-b
+    if not (aead-key-is-valid akey) then pack-res next-pos 240
+      else if valid then do
+        _c1 <- dma-copy-raw work msgaddr msglen
+        sealed <- fast-aead-seal-in-place akey 0 work msglen aadaddr aadlen
+        ct-eq <- mem-eq work ctaddr ctlen
+        let ct-ok = sealed && eq-u32 msglen ctlen && ct-eq
+        tag-eq <- mem-eq (wrapping-add-i64 work (u32-to-i64 ctlen)) tagaddr 16
+        let tag-ok = eq-u32 taglen 16 && tag-eq
+        opened <- if ct-ok && tag-ok then fast-aead-open-in-place akey 0 work ctlen aadaddr aadlen
+          else False
+        pt-eq <- mem-eq work msgaddr msglen
+        let pt-ok = opened && pt-eq
+        _d <- aead-key-destroy akey
+        if not (ct-ok && tag-ok && pt-ok) then
+          pack-res next-pos (wrapping-add-u32 idx 1)
+          else
+            run-wycheproof blob next-pos (wrapping-add-u32 idx 1) total work
+      else do
+        _c1 <- dma-copy-raw work ctaddr ctlen
+        _c2 <- dma-copy-raw (wrapping-add-i64 work (u32-to-i64 ctlen)) tagaddr taglen
+        opened <- fast-aead-open-in-place akey 0 work ctlen aadaddr aadlen
+        zeroed <- mem-all-zero work ctlen
+        _d <- aead-key-destroy akey
+        if opened || not zeroed then
+          pack-res next-pos (wrapping-add-u32 idx 101)
+          else
+            run-wycheproof blob next-pos (wrapping-add-u32 idx 1) total work
+
+-- Group 2: QUIC Varint cases
+run-qvi: I64 -> U32 -> U32 -> U32 -> [MVar] U64
+run-qvi blob pos idx total =
+  if ge-u32 idx total then pack-res pos 0
+  else do
+    exp-ok-u <- read-u32-le blob pos
+    let exp-ok = ne-u32 exp-ok-u 0
+    exp-len <- read-u32-le blob (wrapping-add-u32 pos 4)
+    exp-val <- read-u64-le blob (wrapping-add-u32 pos 8)
+    dlen <- read-u32-le blob (wrapping-add-u32 pos 16)
+    let daddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 pos 20))
+    let next-pos = wrapping-add-u32 (wrapping-add-u32 pos 20) dlen
+    r <- varint-decode-raw daddr 0 dlen
+    let ok = if exp-ok then decoded-ok r && eq-u32 r.consumed exp-len && eq-u64 r.val exp-val else not (decoded-ok r)
+    if not ok then pack-res next-pos (wrapping-add-u32 idx 150)
+      else run-qvi blob next-pos (wrapping-add-u32 idx 1) total
+
+-- Group 3: QUIC Frame cases
+run-qfr: I64 -> U32 -> U32 -> U32 -> [MVar] U64
+run-qfr blob pos idx total =
+  if ge-u32 idx total then pack-res pos 0
+  else do
+    exp-ok-u <- read-u32-le blob pos
+    let exp-ok = ne-u32 exp-ok-u 0
+    dlen <- read-u32-le blob (wrapping-add-u32 pos 4)
+    let daddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 pos 8))
+    let next-pos = wrapping-add-u32 (wrapping-add-u32 pos 8) dlen
+    fr <- frame-decode-raw daddr 0 dlen
+    if frame-ok fr /= exp-ok then
+      pack-res next-pos (wrapping-add-u32 idx 165)
+      else run-qfr blob next-pos (wrapping-add-u32 idx 1) total
+
+-- Group 4: QUIC Packet unprotect cases (using a real derived Initial key)
+run-qpk: CryptoKey -> I64 -> U32 -> U32 -> U32 -> I64 -> [MVar] U64
+run-qpk qkey blob pos idx total work =
+  if ge-u32 idx total then pack-res pos 0
+  else do
+    exp-ok-u <- read-u32-le blob pos
+    let exp-ok = ne-u32 exp-ok-u 0
+    dcid-len <- read-u32-le blob (wrapping-add-u32 pos 4)
+    dlen <- read-u32-le blob (wrapping-add-u32 pos 8)
+    let daddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 pos 12))
+    let next-pos = wrapping-add-u32 (wrapping-add-u32 pos 12) dlen
+    _cp <- dma-copy-raw work daddr dlen
+    hdr <- packet-unprotect-in-place qkey work dlen dcid-len pn-none
+    if header-ok hdr /= exp-ok then
+      pack-res next-pos (wrapping-add-u32 idx 195)
+      else run-qpk qkey blob next-pos (wrapping-add-u32 idx 1) total work
+
+-- Group 5: RESP2/RESP3 Value cases
+run-rval: I64 -> U32 -> U32 -> U32 -> [MVar] U64
+run-rval blob pos idx total =
+  if ge-u32 idx total then pack-res pos 0
+  else do
+    exp-ok-u <- read-u32-le blob pos
+    let exp-ok = ne-u32 exp-ok-u 0
+    dlen <- read-u32-le blob (wrapping-add-u32 pos 4)
+    let daddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 pos 8))
+    let next-pos = wrapping-add-u32 (wrapping-add-u32 pos 8) dlen
+    rv <- parse-value daddr 0 dlen 1
+    let ok = if exp-ok then status-is-ok rv.status else status-is-err rv.status
+    if not ok then pack-res next-pos (wrapping-add-u32 idx 210)
+      else run-rval blob next-pos (wrapping-add-u32 idx 1) total
+
+-- Group 6: RESP Command cases
+run-rcmd: I64 -> U32 -> U32 -> U32 -> I64 -> [MVar] U64
+run-rcmd blob pos idx total args-out =
+  if ge-u32 idx total then pack-res pos 0
+  else do
+    exp-ok-u <- read-u32-le blob pos
+    let exp-ok = ne-u32 exp-ok-u 0
+    dlen <- read-u32-le blob (wrapping-add-u32 pos 4)
+    let daddr = wrapping-add-i64 blob (u32-to-i64 (wrapping-add-u32 pos 8))
+    let next-pos = wrapping-add-u32 (wrapping-add-u32 pos 8) dlen
+    cv <- parse-command daddr 0 dlen 1 args-out 0 16
+    let ok = if exp-ok then status-is-ok cv.rc-status else status-is-err cv.rc-status
+    if not ok then pack-res next-pos (wrapping-add-u32 idx 245)
+      else run-rcmd blob next-pos (wrapping-add-u32 idx 1) total args-out
+
+main: [IO, MVar] Int
+main = do
+  dma <- engine-dma-alloc 262144 4096
+  if eq-u64 dma 0 then 254
+    else do
+      let blob = wrapping-u64-to-i64 dma
+      let work = wrapping-add-i64 blob 229376
+      let args-out = wrapping-add-i64 work 16384
+      got <- load-blob "__CORPUS_PATH__" blob 229376
+      case le-i64 got 4 of
+        True -> do
+          _ <- engine-dma-free dma 262144
+          253
+        False -> do
+          n-aead <- read-u32-le blob 0
+          r1 <- run-wycheproof blob 4 0 n-aead work
+          case ne-u32 (res-rc r1) 0 of
+            True -> do
+              _ <- engine-dma-free dma 262144
+              from-i64 (u32-to-i64 (res-rc r1))
+            False -> do
+              let p1 = res-pos r1
+              n-qvi <- read-u32-le blob p1
+              r2 <- run-qvi blob (wrapping-add-u32 p1 4) 0 n-qvi
+              case ne-u32 (res-rc r2) 0 of
+                True -> do
+                  _ <- engine-dma-free dma 262144
+                  from-i64 (u32-to-i64 (res-rc r2))
+                False -> do
+                  let p2 = res-pos r2
+                  n-qfr <- read-u32-le blob p2
+                  r3 <- run-qfr blob (wrapping-add-u32 p2 4) 0 n-qfr
+                  case ne-u32 (res-rc r3) 0 of
+                    True -> do
+                      _ <- engine-dma-free dma 262144
+                      from-i64 (u32-to-i64 (res-rc r3))
+                    False -> do
+                      let p3 = res-pos r3
+                      dcid <- conn-id-make 0x0807060504030201 0 0 8
+                      (ck, sk) <- initial-crypto-keys-new dcid
+                      n-qpk <- read-u32-le blob p3
+                      r4 <- run-qpk ck blob (wrapping-add-u32 p3 4) 0 n-qpk work
+                      _d1 <- crypto-key-destroy ck
+                      _d2 <- crypto-key-destroy sk
+                      case ne-u32 (res-rc r4) 0 of
+                        True -> do
+                          _ <- engine-dma-free dma 262144
+                          from-i64 (u32-to-i64 (res-rc r4))
+                        False -> do
+                          let p4 = res-pos r4
+                          n-rval <- read-u32-le blob p4
+                          r5 <- run-rval blob (wrapping-add-u32 p4 4) 0 n-rval
+                          case ne-u32 (res-rc r5) 0 of
+                            True -> do
+                              _ <- engine-dma-free dma 262144
+                              from-i64 (u32-to-i64 (res-rc r5))
+                            False -> do
+                              let p5 = res-pos r5
+                              n-rcmd <- read-u32-le blob p5
+                              r6 <- run-rcmd blob (wrapping-add-u32 p5 4) 0 n-rcmd args-out
+                              _ <- engine-dma-free dma 262144
+                              from-i64 (u32-to-i64 (res-rc r6))

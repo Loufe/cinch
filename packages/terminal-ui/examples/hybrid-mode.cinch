@@ -1,0 +1,222 @@
+-- | Example: HybridMode — Seamless switching between native scrolling output
+-- (`ModeInline` + `CmdPrintln`/`CmdPrintLines`) and a fullscreen 2D diffed
+-- cell-buffer inspector (`ModeFramebuffer` + `DiffViewModel`) via `config-hybrid`.
+--
+-- UX guarantees demonstrated:
+--   * Inline mode keeps mouse capture OFF so native scrollback wheel & click-drag
+--     text selection work normally; framebuffer mode automatically enables mouse capture.
+--   * Entering framebuffer erases inline chrome BEFORE switching to alt-screen so
+--     returning never leaves stale/duplicated footers.
+--   * Scrollback lines emitted while in framebuffer mode are buffered in arrival order
+--     and flushed atomically to primary scrollback on return (or on quit).
+--   * `config-hybrid` sets `pc-clear-on-exit = True` so quitting erases the ephemeral
+--     status bar cleanly, leaving only committed scrollback history above the prompt.
+
+import algebra/arithmetic
+import data/bool
+import data/char
+import data/list
+import data/nat
+import data/option hiding (map)
+import data/string hiding (concat, from-i64, from-int, length, sb-is-empty)
+import relation/eq
+import relation/ord
+import terminal-ui hiding (Add, Tick, get, reverse)
+import terminal-ui/app as app
+import terminal-ui/spinner as spinner
+import terminal-ui/style as style
+import text/show
+
+data Model = {
+  mode: DisplayMode,
+  spin: spinner/Model,
+  events: Nat,
+  queued: Nat,
+  diff: DiffViewModel,
+}
+data Msg
+  | Tick: Nat -> Msg
+  | ToggleMode: Msg
+  | ExitFramebuffer: Msg
+  | LogOne: Msg
+  | LogBatch: Msg
+  | DiffEvent: Event -> Msg
+  | Quit: Msg
+
+sample-old: String
+sample-old = join-lines
+  ["module Deploy where"
+  , "  replicas = 2"
+  , "  region = \"us-east-1\""
+  , "  timeout-ms = 5000"
+  , "  mode = \"inline\""
+  ]
+
+sample-new: String
+sample-new = join-lines
+  ["module Deploy where"
+  , "  replicas = 6"
+  , "  region = \"us-east-1\""
+  , "  timeout-ms = 2500"
+  , "  mode = \"hybrid\""
+  , "  canary = True"
+  ]
+
+init-state: (Model, Cmd Msg)
+init-state =
+  let m0 = Model
+        { mode = Inline
+        , spin = spinner/new mini-dot
+        , events = 1
+        , queued = 0
+        , diff = diff-view-new "Deploy.cinch (staging -> prod)" sample-old sample-new
+            |> diff-view-side-by-side True
+        }
+  in
+  let banner = apply-inline (style/new |> bold True |> fg (hex-or "#50FA7B")) "▶ Hybrid session started — native scrollback active (press [f] for fullscreen diff)" in
+  (m0, cmd-batch [cmd-println banner, cmd-tick 120 Tick])
+
+format-log: Nat -> String -> String
+format-log n label =
+  let tag = apply-inline (style/new |> bold True |> fg (hex-or "#8BE9FD")) (concat-all ["#", nat-to-string n]) in
+  concat-all [tag, " ", label]
+
+update: Msg -> Model -> (Model, Cmd Msg)
+update msg m = case msg of
+  Quit -> (m, cmd-quit)
+  Tick _now ->
+    let m1 = Model
+          { mode = m.mode
+          , spin = spinner/tick m.spin
+          , events = m.events
+          , queued = m.queued
+          , diff = m.diff
+          }
+    in (m1, cmd-tick 120 Tick)
+  ToggleMode ->
+    let next-mode = case m.mode of
+          Inline -> Framebuffer
+          Framebuffer -> Inline
+    in
+    let next-queued = case next-mode of
+          Inline -> 0
+          Framebuffer -> m.queued
+    in
+    let m1 = Model
+          { mode = next-mode
+          , spin = m.spin
+          , events = m.events
+          , queued = next-queued
+          , diff = m.diff
+          }
+    in (m1, cmd-toggle-alt-screen)
+  ExitFramebuffer -> case m.mode of
+    Inline -> (m, cmd-none)
+    Framebuffer ->
+      let m1 = Model
+            { mode = Inline
+            , spin = m.spin
+            , events = m.events
+            , queued = 0
+            , diff = m.diff
+            }
+      in (m1, cmd-exit-alt-screen)
+  LogOne ->
+    let n = m.events + 1 in
+    let line = format-log n "Worker step completed cleanly" in
+    let q = case m.mode of Framebuffer -> m.queued + 1; Inline -> 0 in
+    let m1 = Model
+          { mode = m.mode
+          , spin = m.spin
+          , events = n
+          , queued = q
+          , diff = m.diff
+          }
+    in (m1, cmd-println line)
+  LogBatch ->
+    let n1 = m.events + 1 in
+    let n2 = m.events + 2 in
+    let lines =
+          [format-log n1 "Batch item A: compiled artifact"
+          , format-log n2 "Batch item B: verified attestation"
+          ]
+    in
+    let q = case m.mode of Framebuffer -> m.queued + 2; Inline -> 0 in
+    let m1 = Model
+          { mode = m.mode
+          , spin = m.spin
+          , events = n2
+          , queued = q
+          , diff = m.diff
+          }
+    in (m1, cmd-print-lines lines)
+  DiffEvent ev ->
+    let m1 = Model
+          { mode = m.mode
+          , spin = m.spin
+          , events = m.events
+          , queued = m.queued
+          , diff = diff-view-update ev m.diff
+          }
+    in (m1, cmd-none)
+
+on-event: Event -> Option Msg
+on-event ev = case ev of
+  Key ke ->
+    if ke.mods.ctrl && (case ke.code of KeyChar c -> eq c 'c'; _ -> False) then Some Quit
+    else case ke.code of
+      KeyTab -> Some ToggleMode
+      KeyEsc -> Some ExitFramebuffer
+      KeyChar c ->
+        if eq c 'q' then Some Quit
+        else if eq c 'f' then Some ToggleMode
+        else if eq c 'l' then Some LogOne
+        else if eq c 'b' then Some LogBatch
+        else Some (DiffEvent ev)
+      _ -> Some (DiffEvent ev)
+  Mouse _ -> Some (DiffEvent ev)
+  _ -> None
+
+view-inline: Model -> app/View
+view-inline m =
+  let badge = apply-inline (style/new |> bold True |> fg (hex-or "#BD93F9")) "INLINE" in
+  let line1 = concat-all
+        [spinner/view m.spin, " ", badge
+        , "  scrollback events: ", nat-to-string m.events
+        , "  (scroll/select freely in your terminal)"
+        ]
+  in
+  let line2 = apply-inline (style/new |> faint True) "  [f / Tab] fullscreen diff  •  [l] log line  •  [b] log batch  •  [q] quit" in
+  view-text (join-lines [line1, line2])
+
+view-framebuffer: Model -> app/View
+view-framebuffer m = view-canvas (\area buf ->
+  let parts = split (vertical [Fixed 1, Min 3, Fixed 1]) area in
+  case parts of
+    Cons hdr (Cons body (Cons ftr _)) ->
+      let hdr-style = style/new |> bold True |> fg (hex-or "#F8F8F2") |> bg (hex-or "#44475A") in
+      let ftr-style = style/new |> fg (hex-or "#F8F8F2") |> bg (hex-or "#282A36") in
+      let hdr-txt = concat-all
+            [" ", spinner/view m.spin, " FRAMEBUFFER INSPECTOR  |  queued scrollback: "
+            , nat-to-string m.queued
+            ]
+      in
+      let ftr-txt = " [f/Tab/Esc] return to scrollback (flushes queued logs)  [s] unified/split  [l] queue log  [q] quit " in
+      buf
+        |> buf-fill hdr " " hdr-style
+        |> buf-set-stringn hdr.x hdr.y hdr.width hdr-txt hdr-style
+        |> diff-view-draw body m.diff
+        |> buf-fill ftr " " ftr-style
+        |> buf-set-stringn ftr.x ftr.y ftr.width ftr-txt ftr-style
+    _ -> buf)
+
+view: Model -> app/View
+view m = case m.mode of
+  Inline -> view-inline m
+  Framebuffer -> view-framebuffer m
+
+main: [IO] Int
+main = do
+  let app = app/new init-state update on-event view
+  _ <- run-program-with config-hybrid app
+  0

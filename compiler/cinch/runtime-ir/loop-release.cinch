@@ -1,0 +1,52 @@
+import cinch/runtime-ir/cache (Discard, Local, MovedLocal)
+import cinch/runtime-ir/ownership (drop-locals)
+import cinch/runtime-ir/plan (
+  Writer, base, fresh, insn-parts, insn2, insn5, line-label, number, word-class, writer-program
+)
+import cinch/type/syntax (UType)
+import data/list (length-nat)
+-- Test the low bits of the old numeric loop arguments together. Every
+-- odd word is immediate, so in that case the entire release sequence
+-- is a no-op. A single boxed operand takes the original path in full.
+import data/list as list
+
+export release-loop-roots
+
+operand: Writer -> UType -> String -> list/List String -> Option (list/List String)
+operand w ty x acc = case word-class w.context ty of
+  Some 0 -> Some acc
+  Some 2 | number (base ty) -> Some (x : acc)
+  _ -> None
+
+operands: Writer -> list/List Local -> list/List String -> list/List String
+operands w roots acc = case roots of
+  [] -> acc
+  MovedLocal _ _ _ : rest -> operands w rest acc
+  Local _ ty x : rest -> (case operand w ty x acc of Some more -> operands w rest more; None -> [])
+  Discard ty x : rest -> (case operand w ty x acc of Some more -> operands w rest more; None -> [])
+  _ -> []
+
+intersect: Writer -> String -> list/List String -> (Writer, String)
+intersect w first rest = case rest of
+  [] -> (w, first)
+  x : xs ->
+    let (a, bits) = fresh w "%tags" in
+    intersect (insn-parts a ["  ", bits, " = and i64 ", first, ", ", x]) bits xs
+
+release-loop-roots: list/List Local -> Writer -> Writer
+release-loop-roots roots w =
+  if not (writer-program w).reclaim || (case w.globals.source-trace of Some _ -> True; _ -> False)
+    || length-nat roots > 8 then drop-locals roots w else
+  case operands w roots [] of
+    x : y : rest ->
+      let (a, bits) = intersect w x (y : rest) in
+      let (b, low) = fresh a "%low" in
+      let (c, small) = fresh b "%immediates" in
+      let (d, cold) = fresh c "release" in
+      let (e, done) = fresh d "released" in
+      let f = insn5 e "  " low " = and i64 " bits ", 1"
+          g = insn5 f "  " small " = icmp ne i64 " low ", 0"
+          h = insn-parts g ["  br i1 ", small, ", label %", done, ", label %", cold, ", !prof !6"]
+          released = drop-locals roots (line-label h cold)
+      in line-label (insn2 released "  br label %" done) done
+    _ -> drop-locals roots w

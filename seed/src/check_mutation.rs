@@ -25,18 +25,18 @@ struct MutationArena {
 }
 
 fn mutation_ctor(name: &str, fields: Vec<ECore>) -> ECore {
-    app_spine(ECore::Ctor(GlobalId(format!("Effect.Test.Mutate.{name}")), Vec::new()), fields)
+    app_spine(ECore::Ctor(GlobalId::new(format!("effect/test/mutate.{name}")), Vec::new()), fields)
 }
 fn mutation_nat(n: usize) -> ECore {
     ECore::ConstBig { nat: true, digits: n.to_string() }
 }
 fn mutation_list(items: Vec<ECore>) -> ECore {
-    items.into_iter().rev().fold(ECore::Ctor(GlobalId("Data.Core.Nil".into()), Vec::new()), |tail, head|
-        app_spine(ECore::Ctor(GlobalId("Data.Core.Cons".into()), Vec::new()), vec![head, tail]))
+    items.into_iter().rev().fold(ECore::Ctor(GlobalId::new("data/core.Nil"), Vec::new()), |tail, head|
+        app_spine(ECore::Ctor(GlobalId::new("data/core.Cons"), Vec::new()), vec![head, tail]))
 }
 fn mutation_fields<'a>(value: &'a Value, name: &str, count: usize) -> Result<&'a [Value]> {
     match value {
-        Value::Adt { ctor, fields, .. } if ctor == &format!("Effect.Test.Mutate.{name}") && fields.len() == count => Ok(fields),
+        Value::Adt { ctor, fields, .. } if ctor == &format!("effect/test/mutate.{name}") && fields.len() == count => Ok(fields),
         _ => Err(Error::plain(format!("mutation plugin returned malformed `{name}`"))),
     }
 }
@@ -61,8 +61,8 @@ fn mutation_values(value: &Value) -> Result<Vec<&Value>> {
     let mut tail = value;
     loop {
         match tail {
-            Value::Adt { ctor, fields, .. } if ctor == "Data.Core.Nil" && fields.is_empty() => return Ok(out),
-            Value::Adt { ctor, fields, .. } if ctor == "Data.Core.Cons" && fields.len() == 2 => {
+            Value::Adt { ctor, fields, .. } if ctor == "data/core.Nil" && fields.is_empty() => return Ok(out),
+            Value::Adt { ctor, fields, .. } if ctor == "data/core.Cons" && fields.len() == 2 => {
                 out.push(&fields[0]); tail = &fields[1];
             }
             _ => return Err(Error::plain("mutation plugin returned an improper native list")),
@@ -74,6 +74,7 @@ fn mutation_symbol(value: &Value) -> Result<String> {
 }
 
 
+#[crate::grows_stack]
 fn mutation_closed(core: &ECore) -> bool {
     match identity_let_value(core) {
         ECore::Int(_) | ECore::Wide(_) | ECore::ConstBig { .. } | ECore::Bool(_) | ECore::Unit
@@ -103,6 +104,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn infer_mutation_quote(&mut self, env: &mut Env, arguments: &[ast::Term], span: &ast::Span) -> Result<(ECore, Ty)> {
         if arguments.len() != 1 { return Err(Error::at(*span, "core-value requires one checked expression")); }
         let saved_capture = self.mutation_capture.take();
@@ -126,9 +128,10 @@ impl Checker {
         let site = MutationSite { core, ty: self.uni.zonk(&ty), env: env.clone(), source: arguments[0].clone(), global };
         let mut arena = MutationArena { quoted: true, ..MutationArena::default() };
         let reflected = self.mutation_lift(&site, std::slice::from_ref(&site), &mut arena, 0)?;
-        Ok((reflected, Ty::Adt("Effect.Test.Mutate.CoreExpr".into(), Vec::new())))
+        Ok((reflected, Ty::Adt("effect/test/mutate.CoreExpr".into(), Vec::new())))
     }
 
+    #[crate::grows_stack]
     fn mutation_type(&self, ty: &Ty, arena: &mut MutationArena) -> ECore {
         let ty = self.uni.zonk(ty);
         if ty == Ty::Bool { return mutation_ctor("CTBool", Vec::new()); }
@@ -174,6 +177,7 @@ impl Checker {
         })
     }
 
+    #[crate::grows_stack]
     fn mutation_decode_type(&self, value: &Value, arena: &MutationArena) -> Result<Ty> {
         if mutation_fields(value, "CTBool", 0).is_ok() { return Ok(Ty::Bool); }
         if let Ok(fields) = mutation_fields(value, "CTFunction", 3) {
@@ -219,6 +223,7 @@ impl Checker {
     }
 
     fn mutation_same_core(&self, left: &ECore, right: &ECore) -> bool {
+        #[crate::grows_stack]
         fn same(left: &ECore, right: &ECore, depth: usize) -> bool {
             if depth > 256 { return false; }
             let (left, right) = (identity_let_value(left), identity_let_value(right));
@@ -241,6 +246,7 @@ impl Checker {
         same(left, right, 0)
     }
 
+    #[crate::grows_stack]
     fn mutation_selected_global(&self, core: &ECore) -> Option<GlobalId> {
         match identity_let_value(core) {
             ECore::Global(id, _) | ECore::Ctor(id, _) => Some(id.clone()),
@@ -255,7 +261,7 @@ impl Checker {
     }
 
     fn mutation_global_source(&self, id: &GlobalId, span: ast::Span) -> Result<ast::Term> {
-        let (module, name) = id.0.rsplit_once('.').ok_or_else(|| Error::at(span, "checked mutation global has no defining module"))?;
+        let (module, name) = id.parts().ok_or_else(|| Error::at(span, "checked mutation global has no defining module"))?;
         let value = self.qualified.get(&(module.into(), name.into())).ok_or_else(|| Error::at(span, "mutation global has no source-level binding"))?;
         let name = ast::Name::new(&value.name, span);
         name.record_binding(ast::RefKind::Value, &value.module, &value.name);
@@ -266,6 +272,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn mutation_lift(&self, site: &MutationSite, sites: &[MutationSite], arena: &mut MutationArena, depth: usize) -> Result<ECore> {
         if depth > 256 { return Err(Error::at(site.source.span(), "typed mutation expression exceeds its depth budget")); }
         let ty = self.mutation_type(&site.ty, arena);
@@ -274,7 +281,7 @@ impl Checker {
         { return self.mutation_opaque(site, arena); }
         if let Some(id) = site.global.clone().or_else(|| self.mutation_selected_global(&site.core)) {
             arena.globals.push((id.clone(), site.ty.clone(), site.source.clone()));
-            return Ok(mutation_ctor("CGlobal", vec![ty, mutation_ctor("MkCoreSymbol", vec![self.string_const(&id.0)])]));
+            return Ok(mutation_ctor("CGlobal", vec![ty, mutation_ctor("MkCoreSymbol", vec![self.string_const(&id.symbol())])]));
         }
         // Checked call provenance names the result with an identity let.
         // Read its actual value without changing the retained checked tree.
@@ -354,6 +361,7 @@ impl Checker {
 
     // Called after decoding, which checks every constructor, type and call row.
     // Opaque handles still need their actual retained evaluation checked here.
+    #[crate::grows_stack]
     fn mutation_condition_pure(&self, expression: &Value, sites: &[MutationSite], depth: usize) -> bool {
         if depth > 256 { return false; }
         if let Ok(fields) = mutation_fields(expression, "COpaque", 2) {
@@ -370,8 +378,8 @@ impl Checker {
             let mut arguments = &fields[2];
             loop {
                 match arguments {
-                    Value::Adt { ctor, fields, .. } if ctor == "Data.Core.Nil" && fields.is_empty() => return true,
-                    Value::Adt { ctor, fields, .. } if ctor == "Data.Core.Cons" && fields.len() == 2 => {
+                    Value::Adt { ctor, fields, .. } if ctor == "data/core.Nil" && fields.is_empty() => return true,
+                    Value::Adt { ctor, fields, .. } if ctor == "data/core.Cons" && fields.len() == 2 => {
                         if !self.mutation_condition_pure(&fields[0], sites, depth + 1) { return false; }
                         arguments = &fields[1];
                     }
@@ -385,6 +393,7 @@ impl Checker {
             || mutation_fields(expression, "CBool", 1).is_ok()
     }
 
+    #[crate::grows_stack]
     fn mutation_pure(&self, core: &ECore, sites: &[MutationSite], depth: usize) -> bool {
         if depth > 256 { return false; }
         match identity_let_value(core) {
@@ -423,7 +432,7 @@ impl Checker {
         let originals = arena.globals.clone();
         for (operator, ty, _) in originals {
             let mut replacement = None;
-            if let Some((module, name)) = operator.0.rsplit_once('.') {
+            if let Some((module, name)) = operator.parts() {
                 if let Some(ValueInfo { kind: ValueKind::Prim(op), .. }) = self.qualified.get(&(module.into(), name.into())) {
                     let opposite = match *op {
                         PrimOp::EqBool => Some(PrimOp::NeBool), PrimOp::NeBool => Some(PrimOp::EqBool),
@@ -451,14 +460,14 @@ impl Checker {
                     let Some(slot) = definition.methods.iter().position(|method| method == &operator) else { continue };
                     let Some(instance) = self.instance_list.iter().find(|instance| instance.base_id == definition.id) else { continue };
                     if instance.target.class != crate::known::EQ { continue; }
-                    let Some(signature) = self.qualified_sigs.get(&("Relation.Eq".into(), "Eq".into())) else { continue };
+                    let Some(signature) = self.qualified_sigs.get(&("relation/eq".into(), "Eq".into())) else { continue };
                     let Some((name, _)) = signature.methods.get(slot) else { continue };
                     let wanted = match name.as_str() { "==" => "/=", "/=" => "==", _ => continue };
                     let Some((other_slot, (_, scheme))) = signature.methods.iter().enumerate().find(|(_, (name, _))| name == wanted) else { continue };
                     let substitutions: HashMap<_, _> = signature.params.iter().cloned().zip(instance.target.args.iter().cloned()).collect();
                     if self.uni.zonk(&Self::subst_ty(&scheme.ty, &substitutions)) != ty { continue; }
                     let Some(other) = definition.methods.get(other_slot).cloned() else { continue };
-                    replacement = Some((other, self.mutation_global_source(&fn_id("Relation.Eq", wanted), ast::Span::new(0, 0))?));
+                    replacement = Some((other, self.mutation_global_source(&fn_id("relation/eq", wanted), ast::Span::new(0, 0))?));
                     break;
                 }
             }
@@ -466,8 +475,8 @@ impl Checker {
                 arena.globals.push((replacement.clone(), ty, source));
                 let pair = self.tuple_ctor(2, ast::Span::new(0, 0))?;
                 alternatives.push(app_spine(ECore::Ctor(pair, Vec::new()), vec![
-                    mutation_ctor("MkCoreSymbol", vec![self.string_const(&operator.0)]),
-                    mutation_ctor("MkCoreSymbol", vec![self.string_const(&replacement.0)]),
+                    mutation_ctor("MkCoreSymbol", vec![self.string_const(&operator.symbol())]),
+                    mutation_ctor("MkCoreSymbol", vec![self.string_const(&replacement.symbol())]),
                 ]));
             }
         }
@@ -499,6 +508,7 @@ impl Checker {
         Ok(mutation_ctor("COpaque", vec![ty, mutation_nat(index)]))
     }
 
+    #[crate::grows_stack]
     fn mutation_decode(&self, value: &Value, site: &MutationSite, arena: &MutationArena, depth: usize) -> Result<(ast::Term, Ty)> {
         if depth > 256 { return Err(Error::at(site.source.span(), "plugin candidate exceeds its depth budget")); }
         let span = site.source.span();
@@ -519,11 +529,11 @@ impl Checker {
         }
         if let Ok(fields) = mutation_fields(value, "CGlobal", 2) {
             let ty = self.mutation_decode_type(&fields[0], arena)?;
-            let id = GlobalId(mutation_symbol(&fields[1])?);
+            let id = GlobalId::from_interned(mutation_symbol(&fields[1])?.into());
             if let Some((_, _, source)) = arena.globals.iter().find(|(known, actual, _)| known == &id && *actual == ty) {
                 return Ok((source.clone(), ty));
             }
-            let (module, name) = id.0.rsplit_once('.').ok_or_else(|| Error::at(span, "plugin invented a global identity"))?;
+            let (module, name) = id.parts().ok_or_else(|| Error::at(span, "plugin invented a global identity"))?;
             let value = self.qualified.get(&(module.into(), name.into())).ok_or_else(|| Error::at(span, "plugin invented a global identity"))?;
             if self.uni.zonk(&value.scheme.ty) != ty || !value.scheme.ctx.is_empty() || !value.scheme.params.is_empty() {
                 return Err(Error::at(span, "plugin global has a different checked telescope"));
@@ -575,7 +585,7 @@ impl Checker {
             let (yes, yes_type) = self.mutation_decode(&fields[2], site, arena, depth + 1)?;
             let (no, no_type) = self.mutation_decode(&fields[3], site, arena, depth + 1)?;
             if condition_type != Ty::Bool || yes_type != ty || no_type != ty { return Err(Error::at(span, "plugin changed a branch's checked type")); }
-            return Ok((ast::Term::If { cond: Box::new(condition), then: Box::new(yes), els: Box::new(no), cond_attrs: Vec::new(), then_attrs: Vec::new(), else_attrs: Vec::new(), span }, ty));
+            return Ok((ast::Term::If { cond: Box::new(condition), then: Box::new(yes), els: Box::new(no), cond_attrs: crate::core::CompactVec::new(), then_attrs: crate::core::CompactVec::new(), else_attrs: crate::core::CompactVec::new(), span }, ty));
         }
         Err(Error::at(span, "plugin returned an unknown typed Core expression"))
     }
@@ -601,7 +611,7 @@ impl Checker {
             for local in &mut equation.locals { mutation_project_local(local, &site.source, &site.source, &mut found); }
             found
         }));
-        let defaults = vec!["Effect.Test.Mutate.default-mutators".to_string()];
+        let defaults = vec!["effect/test/mutate.default-mutators".to_string()];
         let canonical_default = selectors.is_empty();
         let selectors = if selectors.is_empty() { &defaults } else { selectors };
         let mut cx = StageCx::new(scx);
@@ -610,34 +620,46 @@ impl Checker {
         for selector in selectors {
             self.set_scope(module);
             let span = ast::Span::new(1, 1);
-            let (qualifier, name) = selector.rsplit_once('.').map_or((None, selector.as_str()), |(q, n)| (Some(q), n));
+            let (qualifier, name) = selector
+                .rsplit_once('/')
+                .or_else(|| selector.rsplit_once('.'))
+                .map_or((None, selector.as_str()), |(q, n)| (Some(q), n));
             let resolved = if canonical_default {
-                self.qualified.get(&("Effect.Test.Mutate".into(), "default-mutators".into())).cloned()
+                self.qualified.get(&("effect/test/mutate".into(), "default-mutators".into())).cloned()
                     .ok_or_else(|| Error::at(span, "native default-mutators definition is not loaded"))?
             } else {
-                self.resolve_var(&ast::VarPath { quals: qualifier.into_iter().map(|q| ast::Name::new(q, span)).collect(), name: ast::Name::new(name, span) }, span)?
+                self.resolve_var(
+                    &ast::VarPath {
+                        quals: qualifier
+                            .into_iter()
+                            .flat_map(|q| q.split('/').map(|seg| ast::Name::new(seg, span)))
+                            .collect(),
+                        name: ast::Name::new(name, span),
+                    },
+                    span,
+                )?
             };
             let plugin = fn_id(&resolved.module, &resolved.name);
             if !self.mutation_plugin_ids.contains(&plugin) { return Err(Error::at(span, format!("`{selector}` is not a declared #[mutator] plugin"))); }
-            let expected_ctx = Ty::Adt("Effect.Test.Mutate.MutateCtx".into(), Vec::new());
-            let expected_expr = Ty::Adt("Effect.Test.Mutate.CoreExpr".into(), Vec::new());
-            let expected_result = Ty::Adt(crate::known::LIST.into(), vec![Ty::Adt("Effect.Test.Mutate.Mutant".into(), Vec::new())]);
+            let expected_ctx = Ty::Adt("effect/test/mutate.Ctx".into(), Vec::new());
+            let expected_expr = Ty::Adt("effect/test/mutate.CoreExpr".into(), Vec::new());
+            let expected_result = Ty::Adt(crate::known::LIST.into(), vec![Ty::Adt("effect/test/mutate.Mutant".into(), Vec::new())]);
             let expected = Ty::Fun(Box::new(expected_ctx), Mult::Many, EffRow::pure(), Box::new(Ty::Fun(Box::new(expected_expr), Mult::Many, EffRow::pure(), Box::new(expected_result))));
             let trial = self.uni.snapshot();
             let valid = resolved.scheme.ctx.is_empty() && resolved.scheme.params.is_empty() && self.uni.unify(&resolved.scheme.ty, &expected).is_ok();
             self.uni.rollback_to(trial);
             if !valid { return Err(Error::at(span, format!("`{selector}` must have pure type MutateCtx -> CoreExpr -> List Mutant"))); }
-            let callable = self.global_value(&mut cx, &plugin.0)?;
+            let callable = self.global_value(&mut cx, &plugin.symbol())?;
             for site in &sites {
                 let own = HashSet::new();
-                if !seen.insert((plugin.0.clone(), site.source.span().line(), site.source.span().col(), std::mem::discriminant(&site.source))) { continue; }
+                if !seen.insert((plugin.symbol().clone(), site.source.span().line(), site.source.span().col(), std::mem::discriminant(&site.source))) { continue; }
                 let mut arena = MutationArena::default();
                 let expression = self.mutation_lift(site, &sites, &mut arena, 0)?;
                 let mut evidence = Vec::new();
                 for law in &self.mutation_laws {
                     let law_id = mutation_ctor("MkLawId", vec![mutation_ctor("MkCoreSymbol", vec![self.string_const(&law.identity)])]);
                     let carrier = self.mutation_type(&law.carrier, &mut arena);
-                    let operator = mutation_ctor("MkCoreSymbol", vec![self.string_const(&law.operator.0)]);
+                    let operator = mutation_ctor("MkCoreSymbol", vec![self.string_const(&law.operator.symbol())]);
                     evidence.push(mutation_ctor("MkVerifiedLaw", vec![law_id, carrier, operator]));
                 }
                 let home = mutation_ctor("MkCoreSymbol", vec![self.string_const(module)]);
@@ -675,10 +697,12 @@ impl Checker {
     }
 }
 
+#[crate::grows_stack]
 fn mutation_project_decl(decl: &mut ast::Decl, function: &str, original: &ast::Term, replacement: &ast::Term, replaced: &mut bool) {
     match decl {
         ast::Decl::Attributed { inner, .. } => mutation_project_decl(inner, function, original, replacement, replaced),
         ast::Decl::Equation { eq, .. } if eq.name.text == function => {
+            let eq = std::sync::Arc::make_mut(eq);
             for term in eq.terms_mut() { mutation_project(term, original, replacement, replaced); }
             for local in &mut eq.locals { mutation_project_local(local, original, replacement, replaced); }
         }
@@ -691,6 +715,7 @@ fn mutation_project_local(local: &mut ast::LocalDecl, original: &ast::Term, repl
         _ => {}
     }
 }
+#[crate::grows_stack]
 fn mutation_project(term: &mut ast::Term, original: &ast::Term, replacement: &ast::Term, replaced: &mut bool) {
     if *replaced { return; }
     if term.span() == original.span() && std::mem::discriminant(term) == std::mem::discriminant(original) { *term = replacement.clone(); *replaced = true; return; }
@@ -702,25 +727,52 @@ fn mutation_project(term: &mut ast::Term, original: &ast::Term, replacement: &as
         ast::Term::Let(locals, body, _) | ast::Term::Letrec(locals, body, _) => {
             for local in locals { match local { ast::LocalDecl::Eq { body, .. } | ast::LocalDecl::Bind { body, .. } | ast::LocalDecl::Lazy { body, .. } => visit(body), _ => {} } } visit(body);
         }
-        ast::Term::Case(scrut, alts, _) => { visit(scrut); for alt in alts { if let Some(guard) = &mut alt.guard { visit(guard); } visit(&mut alt.body); } }
+        ast::Term::Case(scrut, alts, _) => {
+            visit(scrut);
+            for alt in alts {
+                match alt {
+                    ast::Alt::Arm(arm) => {
+                        if let Some(guard) = &mut arm.guard { visit(guard); }
+                        visit(&mut arm.body);
+                    }
+                    ast::Alt::Splice(body, _) => visit(body),
+                }
+            }
+        }
         ast::Term::Infix(terms, _, _) | ast::Term::Tuple(terms, _) | ast::Term::List(terms, _) => for term in terms { visit(term); },
         ast::Term::Map(entries, _) => for (key, value) in entries { visit(key); visit(value); },
         ast::Term::Range(first, step, last, _) => { visit(first); if let Some(step) = step { visit(step); } visit(last); }
-        ast::Term::Record(_, fields, _) => for (_, value) in fields { visit(value); },
+        ast::Term::Record { spread, fields, .. } => {
+            if let Some(s) = spread { visit(s); }
+            for field in fields {
+                match field {
+                    ast::RecordFieldInit::Field { value: Some(value), .. } => visit(value),
+                    ast::RecordFieldInit::Splice(value, _) => visit(value),
+                    ast::RecordFieldInit::Field { value: None, .. } => {}
+                }
+            }
+        }
         ast::Term::Handle(body, handler, _) | ast::Term::With { value: body, body: handler, .. } => { visit(body); visit(handler); }
-        ast::Term::Do(statements, _) => for statement in statements {
+        ast::Term::Do { stmts, .. } => for statement in stmts {
             match statement {
                 ast::DoStmt::Bind { term, .. } | ast::DoStmt::Expr { term, .. } => visit(term),
+                ast::DoStmt::Using { term, close, .. } => {
+                    visit(term);
+                    if let Some(close) = close { visit(close); }
+                }
+                ast::DoStmt::Splice { body, .. } => visit(body),
                 ast::DoStmt::Let { decls, .. } => for local in decls {
                     match local { ast::LocalDecl::Eq { body, .. } | ast::LocalDecl::Bind { body, .. } | ast::LocalDecl::Lazy { body, .. } => visit(body), _ => {} }
                 },
             }
         },
         ast::Term::Handler(handler) => {
-            visit(&mut handler.ret_body);
+            if let Some((_, ret_body)) = &mut handler.ret_clause {
+                visit(ret_body);
+            }
             for clause in &mut handler.clauses { visit(&mut clause.body); }
         }
-        ast::Term::CapApply { head, supplies, .. } => { visit(head); for (_, value) in supplies { visit(value); } }
+        ast::Term::CapApply { head, supplies, .. } => { visit(head); for (_, value) in supplies { if let Some(t) = value.as_term_mut() { visit(t); } } }
         ast::Term::Forget { value, .. } => visit(value),
         ast::Term::Narrow { value, witness, .. } => { visit(value); visit(witness); }
         _ => {}

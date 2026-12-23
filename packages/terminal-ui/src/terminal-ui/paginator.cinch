@@ -1,0 +1,155 @@
+-- | TerminalUi.Paginator: Charm `bubbles/paginator` supporting Arabic (`1/5`)
+-- and Dots (`• ◦ ◦`) page indicators plus slice-bounds calculation.
+
+import algebra/arithmetic
+import data/bool
+import data/list
+import data/nat
+import data/option hiding (map)
+import data/string hiding (concat, from-i64, from-int, length, sb-is-empty)
+import relation/eq
+import relation/ord
+import terminal-ui/color (ansi256)
+import terminal-ui/event
+import terminal-ui/style (Style, apply-inline, bold, fg)
+import terminal-ui/style as style
+import text/show
+
+export PaginatorType, Arabic, Dots
+export Model (..), new, paginator-type, per-page
+export set-total-items, total-pages, page
+export set-page, prev, next
+export on-first-page, on-last-page
+export slice-bounds, items-on-page
+export update, view
+
+data PaginatorType
+  | Arabic: PaginatorType
+  | Dots: PaginatorType
+
+data Model = {
+  pg-type: PaginatorType,
+  pg-page: Nat,
+  pg-per-page: Nat,
+  pg-total-pages: Nat,
+  pg-active-dot: String,
+  pg-inactive-dot: String,
+  pg-active-style: Style,
+  pg-inactive-style: Style,
+}
+new: Model
+new = Model
+  { pg-type = Arabic
+  , pg-page = 0
+  , pg-per-page = 10
+  , pg-total-pages = 1
+  , pg-active-dot = "•"
+  , pg-inactive-dot = "◦"
+  , pg-active-style = style/new |> fg (ansi256 212) |> bold True
+  , pg-inactive-style = style/new |> fg (ansi256 240)
+  }
+
+paginator-type: PaginatorType -> Model -> Model
+paginator-type pt p = Model
+  { pg-type = pt, pg-page = p.pg-page, pg-per-page = p.pg-per-page
+  , pg-total-pages = p.pg-total-pages, pg-active-dot = p.pg-active-dot
+  , pg-inactive-dot = p.pg-inactive-dot, pg-active-style = p.pg-active-style
+  , pg-inactive-style = p.pg-inactive-style
+  }
+
+per-page: Nat -> Model -> Model
+per-page pp p = Model
+  { pg-type = p.pg-type, pg-page = p.pg-page, pg-per-page = if pp == 0 then 1 else pp
+  , pg-total-pages = p.pg-total-pages, pg-active-dot = p.pg-active-dot
+  , pg-inactive-dot = p.pg-inactive-dot, pg-active-style = p.pg-active-style
+  , pg-inactive-style = p.pg-inactive-style
+  }
+
+set-total-items: Nat -> Model -> Model
+set-total-items total p =
+  let pp = if p.pg-per-page == 0 then 1 else p.pg-per-page in
+  let pages =
+        if total == 0 then 1
+        else case checked-div (total + pp - 1) pp of
+          Some v -> if v == 0 then 1 else v
+          None -> 1
+  in
+  let clamped-page = if p.pg-page >= pages then saturating-sub pages 1 else p.pg-page in
+  Model
+    { pg-type = p.pg-type, pg-page = clamped-page, pg-per-page = pp
+    , pg-total-pages = pages, pg-active-dot = p.pg-active-dot
+    , pg-inactive-dot = p.pg-inactive-dot, pg-active-style = p.pg-active-style
+    , pg-inactive-style = p.pg-inactive-style
+    }
+
+total-pages: Model -> Nat
+total-pages p = p.pg-total-pages
+
+page: Model -> Nat
+page p = p.pg-page
+
+set-page: Nat -> Model -> Model
+set-page idx p =
+  let max-p = saturating-sub p.pg-total-pages 1 in
+  let clamped = if idx > max-p then max-p else idx in
+  Model
+    { pg-type = p.pg-type, pg-page = clamped, pg-per-page = p.pg-per-page
+    , pg-total-pages = p.pg-total-pages, pg-active-dot = p.pg-active-dot
+    , pg-inactive-dot = p.pg-inactive-dot, pg-active-style = p.pg-active-style
+    , pg-inactive-style = p.pg-inactive-style
+    }
+
+prev: Model -> Model
+prev p = set-page (saturating-sub p.pg-page 1) p
+
+next: Model -> Model
+next p = set-page (p.pg-page + 1) p
+
+on-first-page: Model -> Bool
+on-first-page p = p.pg-page == 0
+
+on-last-page: Model -> Bool
+on-last-page p = p.pg-page + 1 >= p.pg-total-pages
+
+-- | Inclusive start and exclusive end indices for the current page over `total-items`.
+slice-bounds: Nat -> Model -> (Nat, Nat)
+slice-bounds total-items p =
+  let start = p.pg-page * p.pg-per-page in
+  let end = start + p.pg-per-page in
+  let clamped-start = if start > total-items then total-items else start in
+  let clamped-end = if end > total-items then total-items else end in
+  (clamped-start, clamped-end)
+
+items-on-page: Nat -> Model -> Nat
+items-on-page total-items p =
+  case slice-bounds total-items p of
+    (s, e) -> saturating-sub e s
+
+update: Event -> Model -> Model
+update ev p = case ev of
+  Key ke -> case ke.code of
+    KeyLeft -> prev p
+    KeyRight -> next p
+    KeyPageUp -> prev p
+    KeyPageDown -> next p
+    KeyChar ch ->
+      if eq ch 'h' then prev p
+      else if eq ch 'l' then next p
+      else p
+    _ -> p
+  _ -> p
+
+dots-loop: Model -> Nat -> List String
+dots-loop p i =
+  if i >= p.pg-total-pages then Nil
+  else
+    let d = if i == p.pg-page then apply-inline p.pg-active-style p.pg-active-dot
+            else apply-inline p.pg-inactive-style p.pg-inactive-dot
+    in Cons d (dots-loop p (i + 1))
+
+view: Model -> String
+view p = case p.pg-type of
+  Arabic ->
+    concat-all [nat-to-string (p.pg-page + 1), "/", nat-to-string p.pg-total-pages]
+  Dots ->
+    join (dots-loop p 0) " "

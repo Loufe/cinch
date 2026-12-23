@@ -1,0 +1,71 @@
+-- | cinch/lsp/fmt: LSP `textDocument/formatting` and `textDocument/rangeFormatting`
+-- backed by `cinch/fmt/printer.format-source-checked`.
+
+import cinch/document (JArr, JArrEnd, JNum, JObj, JObjEnd, JStr, Json)
+import cinch/fmt/printer (format-source-checked)
+import data/list (List)
+import data/list as list
+import data/nat (from-int, to-int)
+import data/option (None, Option, Some)
+import text/scan (join, string-lines)
+
+export lsp-format-document-json, lsp-format-range-json
+
+pos-json: Nat -> Nat -> Json
+pos-json ln ch =
+  JObj "line" (JNum (to-int ln))
+    (JObj "character" (JNum (to-int ch)) JObjEnd)
+
+edit-json: Nat -> Nat -> Nat -> Nat -> String -> Json
+edit-json sl sc el ec new-text =
+  JObj "range"
+    (JObj "start" (pos-json sl sc)
+      (JObj "end" (pos-json el ec) JObjEnd))
+    (JObj "newText" (JStr new-text) JObjEnd)
+
+json-get: String -> Json -> Option Json
+json-get key doc = case doc of
+  JObj k v rest -> if k == key then Some v else json-get key rest
+  _ -> None
+
+json-nat: String -> Json -> Option Nat
+json-nat key doc = case json-get key doc of
+  Some (JNum n) -> if 0 <= n then Some (from-int n) else None
+  _ -> None
+
+lsp-format-document-json: String -> String -> Json
+lsp-format-document-json key text =
+  case format-source-checked key text of
+    Err _ -> JArrEnd
+    Ok formatted ->
+      if formatted == text then JArrEnd
+      else
+        let end-ln = list/length-nat (string-lines text) + 1
+        in JArr (edit-json 0 0 end-ln 0 formatted) JArrEnd
+
+slice-lines: Nat -> Nat -> List String -> List String
+slice-lines lo hi xs =
+  list/take (if hi >= lo then hi - lo + 1 else 0) (list/drop lo xs)
+
+lsp-format-range-json: String -> String -> Json -> Json
+lsp-format-range-json key text params =
+  case format-source-checked key text of
+    Err _ -> JArrEnd
+    Ok formatted ->
+      if formatted == text then JArrEnd
+      else
+        let orig-lines = string-lines text
+            fmt-lines = string-lines formatted
+            (start-ln, end-ln) = case json-get "range" params of
+              Some rng ->
+                let s = case json-get "start" rng of Some p -> (case json-nat "line" p of Some n -> n; None -> 0); None -> 0
+                    e = case json-get "end" rng of Some p -> (case json-nat "line" p of Some n -> n; None -> s); None -> s
+                in (s, e)
+              None -> (0, list/length-nat orig-lines)
+        in if list/length-nat orig-lines == list/length-nat fmt-lines && end-ln < list/length-nat orig-lines then
+             let orig-sub = join "\n" (slice-lines start-ln end-ln orig-lines)
+                 fmt-sub = join "\n" (slice-lines start-ln end-ln fmt-lines)
+             in if orig-sub == fmt-sub then JArrEnd
+                else JArr (edit-json start-ln 0 end-ln 999999 fmt-sub) JArrEnd
+           else
+             lsp-format-document-json key text

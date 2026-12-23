@@ -21,40 +21,13 @@ fn checked_quotation_cannot_change_its_nominal_owner() {
 #[test]
 fn ordinary_functions_cannot_unify_same_spelled_types_from_different_modules() {
     refuses(
-        r#"module A where
-  data Token where
-    AToken :: Token
-  keep :: Token -> Token
-  keep x = x
-module B where
-  data Token where
-    BToken :: Token
-module Main where
-  import A (keep)
-  import B
-  wrong :: B.Token
-  wrong = keep BToken
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("nominal_identity", "ordinary_functions_cannot_unify_same_spelled_types_from_different_modules"),
     );
 }
 
 #[test]
 fn a_macro_private_type_keeps_its_identity_when_the_caller_declares_the_same_name() {
-    let source = r#"module A where
-  export value
-  data Token where
-    AToken :: Int -> Token
-  macro value :: Syntax -> Code Int
-  macro value ignored = [| let x :: Token; x = AToken 42 in case x of { AToken n -> n } |]
-module Main where
-  import stage A
-  data Token where
-    CallerToken :: Bool -> Token
-  main :: Int
-  main = value!(())
-"#;
+    let source = common::cinch_corpus::source("nominal_identity", "a_macro_private_type_keeps_its_identity_when_the_caller_declares_the_same_name");
     assert_eq!(
         run_source(source).unwrap(),
         42
@@ -63,19 +36,7 @@ module Main where
 
 #[test]
 fn type_aliases_and_reexports_preserve_the_defining_nominal_owner() {
-    let source = r#"module A where
-  data Token where
-    AToken :: Int -> Token
-module Facade where
-  import A (Token as Public, AToken as Make)
-  export Public, Make
-module Main where
-  import Facade as F
-  read :: F.Public -> Int
-  read (F.Make n) = n
-  main :: Int
-  main = read (F.Make 42)
-"#;
+    let source = common::cinch_corpus::source("nominal_identity", "type_aliases_and_reexports_preserve_the_defining_nominal_owner");
     assert_eq!(
         run_source(source).unwrap(),
         42
@@ -84,26 +45,7 @@ module Main where
 
 #[test]
 fn same_named_records_keep_their_field_types_and_representations() {
-    let source = r#"module A where
-  record Token where
-    n :: Int
-  make :: Int -> Token
-  make n = Token { n = n }
-  read :: Token -> Int
-  read token = token.n
-module B where
-  record Token where
-    n :: Bool
-  make :: Bool -> Token
-  make n = Token { n = n }
-  read :: Token -> Bool
-  read token = token.n
-module Main where
-  import A (make as makeA, read as readA)
-  import B (make as makeB, read as readB)
-  main :: Int
-  main = if readA (makeA 42) == 42 && readB (makeB True) then 0 else 1
-"#;
+    let source = common::cinch_corpus::source("nominal_identity", "same_named_records_keep_their_field_types_and_representations");
     assert_eq!(
         run_source(source).unwrap(),
         0
@@ -113,9 +55,9 @@ module Main where
 #[test]
 fn imported_interfaces_record_the_actual_type_owner() {
     let dir = common::project("nominal_owner", &[
-        ("A.cinch", "module A where\n  data Token where\n    AToken :: Token\n  make :: Token\n  make = AToken\n"),
-        ("B.cinch", "module B where\n  data Token where\n    BToken :: Token\n"),
-        ("Main.cinch", "module Main where\n  import A (make)\n  import B\n  main :: Int\n  main = 0\n"),
+        ("A.cinch", common::cinch_corpus::source("nominal_identity", "imported_interfaces_record_the_actual_type_owner")),
+        ("B.cinch", common::cinch_corpus::source("nominal_identity", "imported_interfaces_record_the_actual_type_owner_2")),
+        ("Main.cinch", common::cinch_corpus::source("nominal_identity", "imported_interfaces_record_the_actual_type_owner_3")),
     ]);
     common::check(&dir, "Main.cinch").unwrap();
     let iface = common::project_interface(&dir, "Main.cinch", "A");
@@ -126,7 +68,7 @@ fn imported_interfaces_record_the_actual_type_owner() {
         .find(|v| v.name == "make")
         .unwrap();
     assert!(make.scheme.contains("A.Token"), "{}", make.scheme);
-    std::fs::write(dir.join("Main.cinch"), "module Main where\n  import A (make)\n  import B\n  wrong :: B.Token\n  wrong = make\n  main :: Int\n  main = 0\n").unwrap();
+    std::fs::write(dir.join("Main.cinch"), common::cinch_corpus::source("nominal_identity", "imported_interfaces_record_the_actual_type_owner_4")).unwrap();
     let error = common::check(&dir, "Main.cinch").unwrap_err();
     assert!(
         error.contains("A.Token") && error.contains("B.Token"),
@@ -137,29 +79,11 @@ fn imported_interfaces_record_the_actual_type_owner() {
 
 #[test]
 fn familiar_module_names_cannot_grant_new_types_intrinsic_identity() {
-    let functor = format!(
-        r#"{}
-  export Functor, map, (<$>), Functor_Function, keepToken
-  data Token where
-    LToken :: Token
-  keepToken :: Token -> Int
-  keepToken LToken = 42
-"#,
-        include_str!("../prelude/Category/Functor.cinch")
-    );
-    let applicative = format!(
-        r#"{}
-  export Applicative, pure, (<*>), lift-a2, Applicative_Function, void, when, unless, ap, replicate-m, makeToken
-  data Token where
-    OToken :: Token
-  makeToken :: Token
-  makeToken = OToken
-"#,
-        include_str!("../prelude/Category/Applicative.cinch")
-    );
+    let functor = common::cinch_corpus::fill(&common::cinch_corpus::source("nominal_identity", "familiar_module_names_cannot_grant_new_types_intrinsic_identity"), &[("_p0", &(include_str!("../../packages/stdlib/category/functor.cinch")).to_string())]);
+    let applicative = common::cinch_corpus::fill(&common::cinch_corpus::source("nominal_identity", "familiar_module_names_cannot_grant_new_types_intrinsic_identity_2"), &[("_p0", &(include_str!("../../packages/stdlib/category/applicative.cinch")).to_string())]);
     let dir = common::project("base_module_nominals", &[
         ("Functor.cinch", &functor), ("Applicative.cinch", &applicative),
-        ("Main.cinch", "module Main where\n  import Category.Functor (keepToken)\n  import Category.Applicative (makeToken)\n  main :: Int\n  main = keepToken makeToken\n"),
+        ("Main.cinch", common::cinch_corpus::source("nominal_identity", "familiar_module_names_cannot_grant_new_types_intrinsic_identity_3")),
     ]);
     let error = common::check(&dir, "Main.cinch").unwrap_err();
     assert!(

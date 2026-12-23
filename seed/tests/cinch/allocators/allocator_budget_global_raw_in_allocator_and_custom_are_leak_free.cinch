@@ -1,0 +1,46 @@
+import data/list as list
+import data/result
+import data/bytes (len)
+import effect/allocator
+
+build: Int -> list/List Int
+build n =
+  if n <= 0 then list/Nil
+  else list/Cons n (build (n - 1))
+
+sum-list: list/List Int -> Int
+sum-list xs = case xs of
+  list/Nil -> 0
+  list/Cons h t -> h + sum-list t
+
+is-exhausted: Result BudgetError Int -> Bool
+is-exhausted r = case r of
+  Ok _ -> False
+  Err Exhausted -> True
+
+main: Int
+main =
+  let global-ok = with-global-allocator (\g ->
+    let b = alloc-bytes g 32 in
+    let raw = alloc-raw g 64 8 in
+    let _ = free-raw g raw 64 8 in
+    len b == 32 && raw > 0) in
+  let dual-res = with-global-allocator (\outer ->
+    with-bump-allocator (\scratch ->
+      let tmp = build 30 in
+      let _ = sum-list tmp in
+      let out = in-allocator outer (\_ -> build 6) in
+      let moved = evacuate outer (list/Cons (sum-list tmp) out) in
+      if alloc-count scratch > 0 then moved else list/Nil)) in
+  let budget-oom = with-budget-allocator 256 (\_b ->
+    sum-list (build 100)) in
+  let custom-list = with-global-allocator (\backing ->
+    with-custom-allocator
+      (\sz al -> alloc-raw backing sz al)
+      (\ptr sz al -> free-raw backing ptr sz al)
+      (\alloc ->
+        let xs = build 8 in
+        if alloc-count alloc > 0 then xs else list/Nil)) in
+  if global-ok && sum-list dual-res == 486 && is-exhausted budget-oom && sum-list custom-list == 36
+    then 42
+    else 1

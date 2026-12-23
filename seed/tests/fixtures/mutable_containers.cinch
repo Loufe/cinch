@@ -5,758 +5,852 @@
 -- number of the FIRST failed check (1 .. 18, in the order `main` lists
 -- them). Every check is a top-level function returning `Bool`, because a
 -- `case` inside a `let` binder must indent past the binder's column.
-module Main where
-
-  import Data.Option
-  import Data.Array
-  import Data.Hash
-  import Data.Mutable.Vec
-  import Data.Mutable.HashTable
-  import Data.Mutable.HashSet
-  import Data.Mutable.Deque
-  import Data.Mutable.Heap
-  import Data.Mutable.Array
-  import Data.Mutable.Var
-  import Data.Mutable.BTree
-  import Data.Mutable.BTreeSet
-  import Data.Mutable.BitSet
-  import Data.Mutable.UnionFind
-  import Data.Mutable.IndexMap
-  import Data.Mutable.LruCache
-
-  -- ------------------------------------------------------------------
-  -- Helpers
-  -- ------------------------------------------------------------------
-
-  -- A linear congruential sequence: deterministic pseudo-random Nats.
-  next :: Nat -> Nat
-  next x = nat-rem (x * 1103515245 + 12345) 2147483648
-
-  is-some-nat :: Option Nat -> Nat -> Bool
-  is-some-nat o n = case o of
-    Some v -> v == n
-    None -> False
-
-  is-none-nat :: Option Nat -> Bool
-  is-none-nat o = case o of
-    Some v -> False
-    None -> True
-
-  is-some-str :: Option String -> String -> Bool
-  is-some-str o s = case o of
-    Some v -> string-compare v s == 0
-    None -> False
-
-  ascending :: List Nat -> Bool
-  ascending xs = case xs of
-    Nil -> True
-    Cons x rest -> case rest of
-      Nil -> True
-      Cons y more -> if y < x then False else ascending rest
-
-  descending :: List Nat -> Bool
-  descending xs = case xs of
-    Nil -> True
-    Cons x rest -> case rest of
-      Nil -> True
-      Cons y more -> if x < y then False else descending rest
-
-  sum-list :: List Nat -> Nat -> Nat
-  sum-list xs acc = case xs of
-    Nil -> acc
-    Cons x rest -> sum-list rest (acc + x)
-
-  count :: forall a. List a -> Nat -> Nat
-  count xs n = case xs of
-    Nil -> n
-    Cons x rest -> count rest (n + 1)
-
-  eq-nats :: List Nat -> List Nat -> Bool
-  eq-nats xs ys = case xs of
-    Nil -> case ys of
-      Nil -> True
-      Cons b bs -> False
-    Cons a ar -> case ys of
-      Nil -> False
-      Cons b bs -> if a == b then eq-nats ar bs else False
-
-  nats-down :: Nat -> List Nat -> List Nat
-  nats-down n acc = if n == 0 then acc else nats-down (n - 1) (Cons n acc)
-
-  -- ------------------------------------------------------------------
-  -- 1. Vec: growth, indexing, the ends
-  -- ------------------------------------------------------------------
-
-  push-range :: forall r. Vec r Nat -> Nat -> Nat ->{Mut r} Unit
-  push-range v i n = if i < n then let p = vec-push v (i * 2) in push-range v (i + 1) n else ()
-
-  get-all :: forall r. Vec r Nat -> Nat -> Nat ->{Mut r} Bool
-  get-all v i n = if i < n then (if is-some-nat (vec-get v i) (i * 2) then get-all v (i + 1) n else False) else True
-
-  pop-all :: forall r. Vec r Nat -> Nat ->{Mut r} Bool
-  pop-all v n = if n == 0 then is-none-nat (vec-pop v) else (if is-some-nat (vec-pop v) ((n - 1) * 2) then pop-all v (n - 1) else False)
-
-  check-vec-basics :: forall r. Unit ->{Mut r} Bool
-  check-vec-basics u =
-    let v = vec-new () in
-    let e = vec-is-empty v && is-none-nat (vec-get v 0) && is-none-nat (vec-pop v) && is-none-nat (vec-last v) in
-    let p = push-range v 0 10000 in
-    let sized = vec-length v == 10000 && 10000 <= vec-capacity v in
-    let got = get-all v 0 10000 && is-none-nat (vec-get v 10000) && is-some-nat (vec-last v) 19998 in
-    let popped = pop-all v 10000 in
-    let w = vec-with-capacity 64 in
-    let room = vec-capacity w == 64 && vec-length w == 0 in
-    e && sized && got && popped && vec-is-empty v && room
-
-  -- ------------------------------------------------------------------
-  -- 2. Vec: the middle
-  -- ------------------------------------------------------------------
-
-  check-vec-middle :: forall r. Unit ->{Mut r} Bool
-  check-vec-middle u =
-    let v = vec-from-list (nats-down 6 Nil) in
-    let i1 = vec-insert v 0 0 in
-    let i2 = vec-insert v 7 7 in
-    let i3 = vec-insert v 3 100 in
-    let bad = vec-insert v 99 5 == False in
-    let s1 = eq-nats (vec-to-list v) (Cons 0 (Cons 1 (Cons 2 (Cons 100 (Cons 3 (Cons 4 (Cons 5 (Cons 6 (Cons 7 Nil))))))))) in
-    let r1 = is-some-nat (vec-remove v 3) 100 && is-none-nat (vec-remove v 50) in
-    let r2 = is-some-nat (vec-swap-remove v 0) 0 in
-    let s2 = eq-nats (vec-to-list v) (Cons 7 (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Cons 5 (Cons 6 Nil))))))) in
-    let sw = vec-swap v 0 6 && vec-swap v 2 2 && vec-swap v 0 7 == False in
-    let st = vec-set v 1 10 && vec-set v 7 0 == False in
-    let md = vec-modify v 1 (\x -> x + 1) in
-    let s3 = eq-nats (vec-to-list v) (Cons 6 (Cons 11 (Cons 2 (Cons 3 (Cons 4 (Cons 5 (Cons 7 Nil))))))) in
-    let rv = vec-reverse v in
-    let s4 = eq-nats (vec-to-list v) (Cons 7 (Cons 5 (Cons 4 (Cons 3 (Cons 2 (Cons 11 (Cons 6 Nil))))))) in
-    let tr = vec-truncate v 3 in
-    let s5 = eq-nats (vec-to-list v) (Cons 7 (Cons 5 (Cons 4 Nil))) in
-    let tr2 = vec-truncate v 10 in
-    let cl = vec-clear v in
-    i1 && i2 && i3 && bad && s1 && r1 && r2 && s2 && sw && st && md && s3 && s4 && s5 && vec-length v == 0
-
-  -- ------------------------------------------------------------------
-  -- 3. Vec: sorting (random, sorted, reversed, constant, strings)
-  -- ------------------------------------------------------------------
-
-  push-random :: forall r. Vec r Nat -> Nat -> Nat ->{Mut r} Nat
-  push-random v x n = if n == 0 then x else let p = vec-push v (nat-rem x 1000) in push-random v (next x) (n - 1)
-
-  push-const :: forall r. Vec r Nat -> Nat ->{Mut r} Unit
-  push-const v n = if n == 0 then () else let p = vec-push v 42 in push-const v (n - 1)
-
-  check-vec-sort :: forall r. Unit ->{Mut r} Bool
-  check-vec-sort u =
-    let v = vec-new () in
-    let x = push-random v 7 3000 in
-    let before = vec-fold (\a b -> a + b) 0 v in
-    let s = vec-sort v in
-    let ok1 = ascending (vec-to-list v) && vec-fold (\a b -> a + b) 0 v == before && vec-length v == 3000 in
-    let s2 = vec-sort v in
-    let ok2 = ascending (vec-to-list v) in
-    let s3 = vec-sort-by (\a b -> if b < a then LT else if a < b then GT else EQ) v in
-    let ok3 = descending (vec-to-list v) in
-    let s4 = vec-sort v in
-    let ok4 = ascending (vec-to-list v) in
-    let c = vec-new () in
-    let filled = push-const c 2000 in
-    let s5 = vec-sort c in
-    let ok5 = vec-fold (\a b -> a + b) 0 c == 84000 in
-    let w = vec-from-list (Cons "pear" (Cons "apple" (Cons "fig" (Cons "kiwi" Nil)))) in
-    let s6 = vec-sort-by (\a b -> if string-compare a b < 0 then LT else if string-compare a b > 0 then GT else EQ) w in
-    let ok6 = is-some-str (vec-get w 0) "apple" && is-some-str (vec-get w 3) "pear" in
-    ok1 && ok2 && ok3 && ok4 && ok5 && ok6
-
-  -- ------------------------------------------------------------------
-  -- 4. Vec: arrays, folds, iteration under mutation
-  -- ------------------------------------------------------------------
-
-  check-vec-views :: forall r. Unit ->{Mut r} Bool
-  check-vec-views u =
-    let v = vec-from-list (nats-down 5 Nil) in
-    let frozen = vec-freeze v in
-    let changed = vec-set v 0 99 in
-    let ok1 = array-length frozen == 5 && is-some-nat (array-get frozen 0) 1 in
-    let back = vec-from-array frozen in
-    let ok2 = eq-nats (vec-to-list back) (nats-down 5 Nil) in
-    let m = vec-map-in-place (\x -> x * 10) back in
-    let ok3 = vec-fold (\a b -> a + b) 0 back == 150 in
-    let seen = var-new 0 in
-    let grow = vec-for-each back (\x -> let a = var-modify seen (\s -> s + 1) in if x < 30 then vec-push back 1000 else ()) in
-    let ok4 = vec-length back == 7 && var-read seen == 7 in
-    ok1 && ok2 && ok3 && ok4
-
-  -- ------------------------------------------------------------------
-  -- 5. HashTable: scale and absence
-  -- ------------------------------------------------------------------
-
-  fill-table :: forall r. HashTable r Nat Nat -> Nat -> Nat ->{Mut r} Unit
-  fill-table t i n = if i < n then let p = hash-table-insert t i (i + 1) in fill-table t (i + 1) n else ()
-
-  look-table :: forall r. HashTable r Nat Nat -> Nat -> Nat ->{Mut r} Bool
-  look-table t i n = if i < n then (if is-some-nat (hash-table-lookup t i) (i + 1) then look-table t (i + 1) n else False) else True
-
-  absent-table :: forall r. HashTable r Nat Nat -> Nat -> Nat ->{Mut r} Bool
-  absent-table t i n = if i < n then (if hash-table-member t i then False else absent-table t (i + 1) n) else True
-
-  check-table-scale :: forall r. Unit ->{Mut r} Bool
-  check-table-scale u =
-    let t = hash-table-new () in
-    let e = hash-table-is-empty t && is-none-nat (hash-table-lookup t 3) in
-    let f = fill-table t 0 50000 in
-    let ok1 = hash-table-size t == 50000 && look-table t 0 50000 && absent-table t 50000 51000 in
-    let o = hash-table-insert t 7 700 in
-    let ok2 = is-some-nat (hash-table-lookup t 7) 700 && hash-table-size t == 50000 && hash-table-lookup-or t 50001 9 == 9 in
-    let ok3 = 50000 <= hash-table-capacity t in
-    e && ok1 && ok2 && ok3
-
-  -- ------------------------------------------------------------------
-  -- 6. HashTable: delete churn needs no tombstone rehash
-  -- ------------------------------------------------------------------
-
-  delete-evens :: forall r. HashTable r Nat Nat -> Nat -> Nat ->{Mut r} Bool
-  delete-evens t i n =
-    if i < n then
-      (if nat-rem i 2 == 0 then (if is-some-nat (hash-table-delete t i) (i + 1) then delete-evens t (i + 1) n else False) else delete-evens t (i + 1) n)
-    else True
-
-  parity-ok :: forall r. HashTable r Nat Nat -> Nat -> Nat ->{Mut r} Bool
-  parity-ok t i n = if i < n then (if hash-table-member t i == (nat-rem i 2 == 1) then parity-ok t (i + 1) n else False) else True
-
-  churn :: forall r. HashTable r Nat Nat -> Nat -> Nat ->{Mut r} Unit
-  churn t base rounds =
-    if rounds == 0 then ()
-    else
-      let f = fill-table t base (base + 5000) in
-      let d = drop-range t base (base + 5000) in
-      churn t (base + 5000) (rounds - 1)
-
-  drop-range :: forall r. HashTable r Nat Nat -> Nat -> Nat ->{Mut r} Unit
-  drop-range t i n = if i < n then let d = hash-table-delete t i in drop-range t (i + 1) n else ()
-
-  check-table-delete :: forall r. Unit ->{Mut r} Bool
-  check-table-delete u =
-    let t = hash-table-new () in
-    let f = fill-table t 0 20000 in
-    let ok1 = delete-evens t 0 20000 && hash-table-size t == 10000 && parity-ok t 0 20000 in
-    let ok2 = is-none-nat (hash-table-delete t 0) in
-    let r = fill-table t 0 20000 in
-    let ok3 = hash-table-size t == 20000 && look-table t 0 20000 in
-    let cap = hash-table-capacity t in
-    let c = churn t 100000 20 in
-    let ok4 = hash-table-size t == 20000 && hash-table-capacity t == cap && look-table t 0 20000 in
-    ok1 && ok2 && ok3 && ok4
-
-  -- ------------------------------------------------------------------
-  -- 7. HashTable: one digest for every key
-  -- ------------------------------------------------------------------
-
-  data Label where
-    MkLabel :: Nat -> Label
-
-  label-id :: Label -> Nat
-  label-id l = case l of
-    MkLabel n -> n
-
-  implicit instance Eq-Label :: Eq Label where
-    (==) a b = label-id a == label-id b
-    (/=) a b = (label-id a == label-id b) == False
-
-  implicit instance Hash-Label :: Hash Label where
-    hash l = 12345
-
-  fill-labels :: forall r. HashTable r Label Nat -> Nat ->{Mut r} Unit
-  fill-labels t n = if n == 0 then () else let p = hash-table-insert t (MkLabel n) n in fill-labels t (n - 1)
-
-  look-labels :: forall r. HashTable r Label Nat -> Nat ->{Mut r} Bool
-  look-labels t n = if n == 0 then True else (if is-some-nat (hash-table-lookup t (MkLabel n)) n then look-labels t (n - 1) else False)
-
-  drop-labels :: forall r. HashTable r Label Nat -> Nat ->{Mut r} Bool
-  drop-labels t n = if n == 0 then True else (if is-some-nat (hash-table-delete t (MkLabel n)) n then drop-labels t (n - 1) else False)
-
-  check-table-collisions :: forall r. Unit ->{Mut r} Bool
-  check-table-collisions u =
-    let t = hash-table-new () in
-    let f = fill-labels t 300 in
-    let ok1 = hash-table-size t == 300 && look-labels t 300 && hash-table-member t (MkLabel 301) == False in
-    let ok2 = drop-labels t 300 && hash-table-is-empty t in
-    let again = fill-labels t 50 in
-    ok1 && ok2 && look-labels t 50
-
-  -- ------------------------------------------------------------------
-  -- 8. HashTable: String keys and the update family
-  -- ------------------------------------------------------------------
-
-  count-words :: forall r. HashTable r String Nat -> List String ->{Mut r} Unit
-  count-words t ws = case ws of
-    Nil -> ()
-    Cons w rest ->
-      let c = hash-table-insert-with (\new old -> new + old) t w 1 in
-      count-words t rest
-
-  bump :: Option Nat -> Nat
-  bump o = case o of
-    None -> 100
-    Some n -> n + 100
-
-  check-table-updates :: forall r. Unit ->{Mut r} Bool
-  check-table-updates u =
-    let t = hash-table-new () in
-    let c = count-words t (Cons "a" (Cons "b" (Cons "a" (Cons "c" (Cons "a" (Cons "b" Nil)))))) in
-    let ok1 = hash-table-size t == 3 && hash-table-lookup-or t "a" 0 == 3 && hash-table-lookup-or t "b" 0 == 2 && hash-table-lookup-or t "c" 0 == 1 in
-    let up1 = hash-table-upsert t "a" bump in
-    let up2 = hash-table-upsert t "z" bump in
-    let ok2 = hash-table-lookup-or t "a" 0 == 103 && hash-table-lookup-or t "z" 0 == 100 in
-    let md = hash-table-modify t "c" (\n -> n * 7) && hash-table-modify t "nope" (\n -> n) == False in
-    let ok3 = hash-table-lookup-or t "c" 0 == 7 in
-    let ti = hash-table-try-insert t "fresh" 5 && hash-table-try-insert t "fresh" 6 == False && hash-table-lookup-or t "fresh" 0 == 5 in
-    let total = hash-table-fold (\acc k v -> acc + v) 0 t in
-    let ok4 = total == 103 + 2 + 7 + 100 + 5 && count (hash-table-to-list t) 0 == 5 && count (hash-table-keys t) 0 == 5 in
-    let seen = var-new 0 in
-    let each = hash-table-for-each t (\k v -> var-modify seen (\s -> s + v)) in
-    let ok5 = var-read seen == total in
-    let cl = hash-table-clear t in
-    let ok6 = hash-table-is-empty t && hash-table-member t "a" == False in
-    let after = hash-table-insert t "a" 1 in
-    ok1 && ok2 && md && ok3 && ti && ok4 && ok5 && ok6 && hash-table-lookup-or t "a" 0 == 1
-
-  -- ------------------------------------------------------------------
-  -- 9. HashSet
-  -- ------------------------------------------------------------------
-
-  check-set :: forall r. Unit ->{Mut r} Bool
-  check-set u =
-    let s = hash-set-from-list (Cons 3 (Cons 1 (Cons 3 (Cons 2 (Cons 1 Nil))))) in
-    let ok1 = hash-set-size s == 3 && hash-set-member s 2 && hash-set-member s 4 == False in
-    let ok2 = hash-set-insert s 4 && hash-set-insert s 4 == False && hash-set-size s == 4 in
-    let ok3 = hash-set-delete s 3 && hash-set-delete s 3 == False && hash-set-size s == 3 in
-    let ok4 = hash-set-fold (\a x -> a + x) 0 s == 7 && count (hash-set-to-list s) 0 == 3 in
-    ok1 && ok2 && ok3 && ok4
-
-  -- ------------------------------------------------------------------
-  -- 10. Deque: both ends, wrap-around, growth while wrapped
-  -- ------------------------------------------------------------------
-
-  pop-front-all :: forall r. Deque r Nat -> Nat -> Nat ->{Mut r} Bool
-  pop-front-all q i n = if i < n then (if is-some-nat (deque-pop-front q) i then pop-front-all q (i + 1) n else False) else is-none-nat (deque-pop-front q)
-
-  push-fronts :: forall r. Deque r Nat -> Nat ->{Mut r} Unit
-  push-fronts q n = if n == 0 then () else let p = deque-push-front q (n - 1) in push-fronts q (n - 1)
-
-  push-backs :: forall r. Deque r Nat -> Nat -> Nat ->{Mut r} Unit
-  push-backs q i n = if i < n then let p = deque-push-back q i in push-backs q (i + 1) n else ()
-
-  check-deque :: forall r. Unit ->{Mut r} Bool
-  check-deque u =
-    let q = deque-new () in
-    let e = deque-is-empty q && is-none-nat (deque-pop-back q) && is-none-nat (deque-front q) in
-    let a = deque-push-back q 3 in
-    let b = deque-push-back q 4 in
-    let c = deque-push-front q 2 in
-    let d = deque-push-front q 1 in
-    let ok1 = eq-nats (deque-to-list q) (Cons 1 (Cons 2 (Cons 3 (Cons 4 Nil)))) && deque-capacity q == 4 in
-    let g = deque-push-front q 0 in
-    let ok2 = eq-nats (deque-to-list q) (Cons 0 (Cons 1 (Cons 2 (Cons 3 (Cons 4 Nil))))) && deque-capacity q == 8 in
-    let ok3 = is-some-nat (deque-get q 2) 2 && deque-set q 2 20 && is-some-nat (deque-get q 2) 20 && is-none-nat (deque-get q 5) in
-    let ok4 = is-some-nat (deque-pop-back q) 4 && is-some-nat (deque-pop-front q) 0 && is-some-nat (deque-back q) 3 in
-    let cl = deque-clear q in
-    let r = deque-new () in
-    let pf = push-fronts r 1000 in
-    let pb = push-backs r 1000 3000 in
-    let ok5 = deque-length r == 3000 && deque-fold (\x y -> x + y) 0 r == 4498500 && pop-front-all r 0 3000 in
-    e && ok1 && ok2 && ok3 && ok4 && deque-is-empty q && ok5
-
-  -- ------------------------------------------------------------------
-  -- 11. Heap
-  -- ------------------------------------------------------------------
-
-  push-heap :: forall r. Heap r Nat -> Nat -> Nat ->{Mut r} Nat
-  push-heap h x n = if n == 0 then x else let p = heap-push h (nat-rem x 10000) in push-heap h (next x) (n - 1)
-
-  push-heap-max :: forall r. Heap r Nat -> Nat -> Nat ->{Mut r} Nat
-  push-heap-max h x n = if n == 0 then x else let p = heap-push-by (\a b -> b < a) h (nat-rem x 10000) in push-heap-max h (next x) (n - 1)
-
-  check-heap :: forall r. Unit ->{Mut r} Bool
-  check-heap u =
-    let h = heap-new () in
-    let e = heap-is-empty h && is-none-nat (heap-pop h) && is-none-nat (heap-peek h) in
-    let x = push-heap h 99 5000 in
-    let ok1 = heap-length h == 5000 in
-    let drained = heap-drain h in
-    let ok2 = ascending drained && count drained 0 == 5000 && heap-is-empty h in
-    let mx = heap-new () in
-    let y = push-heap-max mx 5 2000 in
-    let ok3 = descending (heap-drain-by (\a b -> b < a) mx) in
-    let fl = heap-from-list (Cons 9 (Cons 4 (Cons 7 (Cons 1 (Cons 8 (Cons 2 (Cons 6 Nil))))))) in
-    let ok4 = is-some-nat (heap-peek fl) 1 && eq-nats (heap-drain fl) (Cons 1 (Cons 2 (Cons 4 (Cons 6 (Cons 7 (Cons 8 (Cons 9 Nil))))))) in
-    e && ok1 && ok2 && ok3 && ok4
-
-  -- ------------------------------------------------------------------
-  -- 12. MutArray and Var
-  -- ------------------------------------------------------------------
-
-  check-array-var :: forall r. Unit ->{Mut r} Bool
-  check-array-var u =
-    let a = mut-array-new 5 "x" in
-    let s1 = mut-array-set a 2 "y" && mut-array-set a 5 "z" == False in
-    let ok1 = mut-array-length a == 5 && is-some-str (mut-array-get a 2) "y" && is-some-str (mut-array-get a 0) "x" in
-    let sw = mut-array-swap a 0 2 && is-some-str (mut-array-get a 0) "y" in
-    let frozen = mut-array-freeze a in
-    let f = mut-array-fill a "q" in
-    let ok2 = array-length frozen == 5 && is-some-str (array-get frozen 0) "y" && is-some-str (mut-array-get a 0) "q" in
-    let t = mut-array-tabulate 10 (\i -> i * i) in
-    let ok3 = mut-array-fold (\x y -> x + y) 0 t == 285 && mut-array-modify t 3 (\x -> x + 1) && is-some-nat (mut-array-get t 3) 10 in
-    let th = mut-array-thaw (array-from-list (Cons 1 (Cons 2 Nil))) in
-    let ok4 = eq-nats (mut-array-to-list th) (Cons 1 (Cons 2 Nil)) in
-    let v = var-new "a" in
-    let w = var-write v "b" in
-    let old = var-swap v "c" in
-    let m = var-modify v (\s -> string-concat s "d") in
-    let ok5 = string-compare old "b" == 0 && string-compare (var-read v) "cd" == 0 in
-    s1 && ok1 && sw && ok2 && ok3 && ok4 && ok5
-
-  -- ------------------------------------------------------------------
-  -- 13. BTreeMap against a model: 40,000 random inserts and deletes
-  -- ------------------------------------------------------------------
-
-  -- The model is a MutArray indexed by key, 0 meaning absent (every
-  -- stored value is at least 1). The tree verifies its whole structure
-  -- every 2,000 steps.
-  bt-churn :: forall r. BTreeMap r Nat Nat -> MutArray r Nat -> Nat -> Nat ->{Mut r} Bool
-  bt-churn t model x n =
-    if n == 0 then True
-    else
-      let k = nat-rem (nat-div x 7) 3000 in
-      let ok = if nat-rem n 2000 == 0 then btree-verify t else True in
-      if ok == False then False
-      else if nat-rem (nat-div x 65536) 5 < 3 then
-        let i = btree-insert t k (n + 1) in
-        let w = mut-array-set model k (n + 1) in
+
+import data/mutable/vec as vec
+import data/mutable/var as var
+import data/mutable/hash-table as hash-table
+import data/mutable/deque as deque
+import data/mutable/heap as heap
+import data/mutable/array as mutable-array
+import data/mutable/btree as btree
+import data/mutable/union-find as union-find
+import data/mutable/index-map as index-map
+import data/mutable/lru-cache as lru-cache
+import data/list as list
+import data/string as string
+import data/option
+import data/array as data-array
+import data/hash
+import data/machine
+import data/nat
+import data/mutable/vec (Vec, truncate, map-in-place, from-array)
+import data/mutable/hash-table (HashTable, try-insert, insert-with, upsert)
+import data/mutable/hash-set as hash-set
+import data/mutable/deque (Deque, push-back, push-front, pop-back, pop-front, front)
+import data/mutable/heap (Heap, push-by, drain, drain-by)
+import data/mutable/array (MutArray, fill, thaw)
+import data/mutable/var (read, write)
+import data/mutable/btree (BTreeMap, height)
+import data/mutable/btree-set as btree-set
+import data/mutable/bit-set
+import data/mutable/union-find (UnionFind, same, set-size, set-count)
+import data/mutable/index-map (IndexMap, index-map-index-of, get-index, shift-remove)
+import data/mutable/lru-cache (LruCache, put)
+
+-- ------------------------------------------------------------------
+-- Helpers
+-- ------------------------------------------------------------------
+
+-- A linear congruential sequence: deterministic pseudo-random Nats.
+next: Nat -> Nat
+next x = rem (x * 1103515245 + 12345) 2147483648
+
+word: Nat -> U64
+word n = if n <= 9223372036854775807 then wrapping-i64-to-u64 (to-i64 n) else 0
+
+to-nat: U64 -> Nat
+to-nat value = let s = saturating-u64-to-i64 value in if 0 <= s then from-i64 s else 0
+
+is-some-u64: Option U64 -> U64 -> Bool
+is-some-u64 o want = case o of
+  Some n -> eq-u64 n want
+  None -> False
+
+is-none-u64: Option U64 -> Bool
+is-none-u64 o = case o of
+  Some n -> False
+  None -> True
+
+eq-u64s: list/List U64 -> list/List U64 -> Bool
+eq-u64s xs ys = case xs of
+  list/Nil -> case ys of
+    list/Nil -> True
+    list/Cons y yr -> False
+  list/Cons x xr -> case ys of
+    list/Nil -> False
+    list/Cons y yr -> if eq-u64 x y then eq-u64s xr yr else False
+
+is-some-nat: Option Nat -> Nat -> Bool
+is-some-nat o n = case o of
+  Some v -> v == n
+  None -> False
+
+is-none-nat: Option Nat -> Bool
+is-none-nat o = case o of
+  Some v -> False
+  None -> True
+
+is-some-str: Option String -> String -> Bool
+is-some-str o s = case o of
+  Some v -> string/compare v s == 0
+  None -> False
+
+ascending: list/List Nat -> Bool
+ascending xs = case xs of
+  list/Nil -> True
+  list/Cons x rest -> case rest of
+    list/Nil -> True
+    list/Cons y more -> if y < x then False else ascending rest
+
+descending: list/List Nat -> Bool
+descending xs = case xs of
+  list/Nil -> True
+  list/Cons x rest -> case rest of
+    list/Nil -> True
+    list/Cons y more -> if x < y then False else descending rest
+
+sum-list: list/List Nat -> Nat -> Nat
+sum-list xs acc = case xs of
+  list/Nil -> acc
+  list/Cons x rest -> sum-list rest (acc + x)
+
+count: forall a. list/List a -> Nat -> Nat
+count xs n = case xs of
+  list/Nil -> n
+  list/Cons x rest -> count rest (n + 1)
+
+eq-nats: list/List Nat -> list/List Nat -> Bool
+eq-nats xs ys = case xs of
+  list/Nil -> case ys of
+    list/Nil -> True
+    list/Cons b bs -> False
+  list/Cons a ar -> case ys of
+    list/Nil -> False
+    list/Cons b bs -> if a == b then eq-nats ar bs else False
+
+nats-down: Nat -> list/List Nat -> list/List Nat
+nats-down n acc = if n == 0 then acc else nats-down (n - 1) (list/Cons n acc)
+
+-- ------------------------------------------------------------------
+-- 1. Vec: growth, indexing, the ends
+-- ------------------------------------------------------------------
+
+push-range: forall r. Vec r Nat -> Nat -> Nat -> [Mut r] Unit
+push-range v i n =
+  if i < n then do
+    vec/push v (i * 2)
+    push-range v (i + 1) n
+  else ()
+
+get-all: forall r. Vec r Nat -> Nat -> Nat -> [Mut r] Bool
+get-all v i n = if i < n then (if is-some-nat (vec/get v (word i)) (i * 2) then get-all v (i + 1) n else False) else True
+
+pop-all: forall r. Vec r Nat -> Nat -> [Mut r] Bool
+pop-all v n = if n == 0 then is-none-nat (vec/pop v) else (if is-some-nat (vec/pop v) ((n - 1) * 2) then pop-all v (n - 1) else False)
+
+check-vec-basics: forall r. [Mut r] Bool
+check-vec-basics u = do
+  v <- vec/new ()
+  e <- vec/is-empty v && is-none-nat (vec/get v 0) && is-none-nat (vec/pop v) && is-none-nat (vec/last v)
+  push-range v 0 10000
+  sized <- vec/length v == 10000 && 10000 <= vec/capacity v
+  got <- get-all v 0 10000 && is-none-nat (vec/get v 10000) && is-some-nat (vec/last v) 19998
+  popped <- pop-all v 10000
+  w <- vec/with-capacity 64
+  room <- vec/capacity w == 64 && vec/length w == 0
+  e && sized && got && popped && vec/is-empty v && room
+
+-- ------------------------------------------------------------------
+-- 2. Vec: the middle
+-- ------------------------------------------------------------------
+
+check-vec-middle: forall r. [Mut r] Bool
+check-vec-middle u = do
+  v <- vec/from-list (nats-down 6 list/Nil)
+  i1 <- vec/insert v 0 0
+  i2 <- vec/insert v 7 7
+  i3 <- vec/insert v 3 100
+  bad <- vec/insert v 99 5 == False
+  s1 <- eq-nats (vec/to-list v) (list/Cons 0 (list/Cons 1 (list/Cons 2 (list/Cons 100 (list/Cons 3 (list/Cons 4 (list/Cons 5 (list/Cons 6 (list/Cons 7 list/Nil)))))))))
+  r1 <- is-some-nat (vec/remove v 3) 100 && is-none-nat (vec/remove v 50)
+  r2 <- is-some-nat (vec/swap-remove v 0) 0
+  s2 <- eq-nats (vec/to-list v) (list/Cons 7 (list/Cons 1 (list/Cons 2 (list/Cons 3 (list/Cons 4 (list/Cons 5 (list/Cons 6 list/Nil)))))))
+  sw <- vec/swap v 0 6 && vec/swap v 2 2 && vec/swap v 0 7 == False
+  st <- vec/set v 1 10 && vec/set v 7 0 == False
+  md <- vec/modify v 1 (\x -> x + 1)
+  s3 <- eq-nats (vec/to-list v) (list/Cons 6 (list/Cons 11 (list/Cons 2 (list/Cons 3 (list/Cons 4 (list/Cons 5 (list/Cons 7 list/Nil)))))))
+  vec/reverse v
+  s4 <- eq-nats (vec/to-list v) (list/Cons 7 (list/Cons 5 (list/Cons 4 (list/Cons 3 (list/Cons 2 (list/Cons 11 (list/Cons 6 list/Nil)))))))
+  truncate v 3
+  s5 <- eq-nats (vec/to-list v) (list/Cons 7 (list/Cons 5 (list/Cons 4 list/Nil)))
+  truncate v 10
+  vec/clear v
+  i1 && i2 && i3 && bad && s1 && r1 && r2 && s2 && sw && st && md && s3 && s4 && s5 && vec/length v == 0
+
+-- ------------------------------------------------------------------
+-- 3. Vec: sorting (random, sorted, reversed, constant, strings)
+-- ------------------------------------------------------------------
+
+push-random: forall r. Vec r Nat -> Nat -> Nat -> [Mut r] Nat
+push-random v x n =
+  if n == 0 then x
+  else do
+    vec/push v (rem x 1000)
+    push-random v (next x) (n - 1)
+
+push-const: forall r. Vec r Nat -> Nat -> [Mut r] Unit
+push-const v n =
+  if n == 0 then ()
+  else do
+    vec/push v 42
+    push-const v (n - 1)
+
+check-vec-sort: forall r. [Mut r] Bool
+check-vec-sort u = do
+  v <- vec/new ()
+  _ <- push-random v 7 3000
+  before <- vec/fold (\a b -> a + b) 0 v
+  vec/sort v
+  ok1 <- ascending (vec/to-list v) && vec/fold (\a b -> a + b) 0 v == before && vec/length v == 3000
+  vec/sort v
+  ok2 <- ascending (vec/to-list v)
+  vec/sort-by (\a b -> if b < a then LT else if a < b then GT else EQ) v
+  ok3 <- descending (vec/to-list v)
+  vec/sort v
+  ok4 <- ascending (vec/to-list v)
+  c <- vec/new ()
+  push-const c 2000
+  vec/sort c
+  ok5 <- vec/fold (\a b -> a + b) 0 c == 84000
+  w <- vec/from-list (list/Cons "pear" (list/Cons "apple" (list/Cons "fig" (list/Cons "kiwi" list/Nil))))
+  vec/sort-by (\a b -> if string/compare a b < 0 then LT else if string/compare a b > 0 then GT else EQ) w
+  ok6 <- is-some-str (vec/get w 0) "apple" && is-some-str (vec/get w 3) "pear"
+  ok1 && ok2 && ok3 && ok4 && ok5 && ok6
+
+-- ------------------------------------------------------------------
+-- 4. Vec: arrays, folds, iteration under mutation
+-- ------------------------------------------------------------------
+
+check-vec-views: forall r. [Mut r] Bool
+check-vec-views u = do
+  v <- vec/from-list (nats-down 5 list/Nil)
+  frozen <- vec/freeze v
+  _ <- vec/set v 0 99
+  let ok1 = data-array/length frozen == 5 && is-some-nat (data-array/get frozen 0) 1
+  back <- from-array frozen
+  ok2 <- eq-nats (vec/to-list back) (nats-down 5 list/Nil)
+  map-in-place (\x -> x * 10) back
+  ok3 <- vec/fold (\a b -> a + b) 0 back == 150
+  seen <- var/new 0
+  vec/for-each back (\x -> do
+    var/modify seen (\s -> s + 1)
+    if x < 30 then vec/push back 1000 else ())
+  ok4 <- vec/length back == 7 && read seen == 7
+  ok1 && ok2 && ok3 && ok4
+
+-- ------------------------------------------------------------------
+-- 5. HashTable: scale and absence
+-- ------------------------------------------------------------------
+
+fill-table: forall r. HashTable r Nat Nat -> Nat -> Nat -> [Mut r] Unit
+fill-table t i n =
+  if i < n then do
+    hash-table/insert t i (i + 1)
+    fill-table t (i + 1) n
+  else ()
+
+look-table: forall r. HashTable r Nat Nat -> Nat -> Nat -> [Mut r] Bool
+look-table t i n = if i < n then (if is-some-nat (hash-table/lookup t i) (i + 1) then look-table t (i + 1) n else False) else True
+
+absent-table: forall r. HashTable r Nat Nat -> Nat -> Nat -> [Mut r] Bool
+absent-table t i n = if i < n then (if hash-table/member t i then False else absent-table t (i + 1) n) else True
+
+check-table-scale: forall r. [Mut r] Bool
+check-table-scale u = do
+  t <- hash-table/new ()
+  e <- hash-table/is-empty t && is-none-nat (hash-table/lookup t 3)
+  fill-table t 0 50000
+  ok1 <- hash-table/size t == 50000 && look-table t 0 50000 && absent-table t 50000 51000
+  hash-table/insert t 7 700
+  ok2 <- is-some-nat (hash-table/lookup t 7) 700 && hash-table/size t == 50000 && hash-table/lookup-or t 50001 9 == 9
+  ok3 <- 50000 <= hash-table/capacity t
+  e && ok1 && ok2 && ok3
+
+-- ------------------------------------------------------------------
+-- 6. HashTable: delete churn needs no tombstone rehash
+-- ------------------------------------------------------------------
+
+delete-evens: forall r. HashTable r Nat Nat -> Nat -> Nat -> [Mut r] Bool
+delete-evens t i n =
+  if i < n then
+    (if rem i 2 == 0 then (if is-some-nat (hash-table/delete t i) (i + 1) then delete-evens t (i + 1) n else False) else delete-evens t (i + 1) n)
+  else True
+
+parity-ok: forall r. HashTable r Nat Nat -> Nat -> Nat -> [Mut r] Bool
+parity-ok t i n = if i < n then (if hash-table/member t i == (rem i 2 == 1) then parity-ok t (i + 1) n else False) else True
+
+churn: forall r. HashTable r Nat Nat -> Nat -> Nat -> [Mut r] Unit
+churn t base rounds =
+  if rounds == 0 then ()
+  else do
+    fill-table t base (base + 5000)
+    drop-range t base (base + 5000)
+    churn t (base + 5000) (rounds - 1)
+
+drop-range: forall r. HashTable r Nat Nat -> Nat -> Nat -> [Mut r] Unit
+drop-range t i n =
+  if i < n then do
+    _ <- hash-table/delete t i
+    drop-range t (i + 1) n
+  else ()
+
+check-table-delete: forall r. [Mut r] Bool
+check-table-delete u = do
+  t <- hash-table/new ()
+  fill-table t 0 20000
+  ok1 <- delete-evens t 0 20000 && hash-table/size t == 10000 && parity-ok t 0 20000
+  ok2 <- is-none-nat (hash-table/delete t 0)
+  fill-table t 0 20000
+  ok3 <- hash-table/size t == 20000 && look-table t 0 20000
+  cap <- hash-table/capacity t
+  churn t 100000 20
+  ok4 <- hash-table/size t == 20000 && hash-table/capacity t == cap && look-table t 0 20000
+  ok1 && ok2 && ok3 && ok4
+
+-- ------------------------------------------------------------------
+-- 7. HashTable: one digest for every key
+-- ------------------------------------------------------------------
+
+data Label
+  | MkLabel: Nat -> Label
+
+label-id: Label -> Nat
+label-id l = case l of
+  MkLabel n -> n
+
+instance Eq-Label: Eq Label
+  (==) a b = label-id a == label-id b
+  (/=) a b = (label-id a == label-id b) == False
+
+instance Hash-Label: Hash Label
+  hash l = 12345
+
+fill-labels: forall r. HashTable r Label Nat -> Nat -> [Mut r] Unit
+fill-labels t n =
+  if n == 0 then ()
+  else do
+    hash-table/insert t (MkLabel n) n
+    fill-labels t (n - 1)
+
+look-labels: forall r. HashTable r Label Nat -> Nat -> [Mut r] Bool
+look-labels t n = if n == 0 then True else (if is-some-nat (hash-table/lookup t (MkLabel n)) n then look-labels t (n - 1) else False)
+
+drop-labels: forall r. HashTable r Label Nat -> Nat -> [Mut r] Bool
+drop-labels t n = if n == 0 then True else (if is-some-nat (hash-table/delete t (MkLabel n)) n then drop-labels t (n - 1) else False)
+
+check-table-collisions: forall r. [Mut r] Bool
+check-table-collisions u = do
+  t <- hash-table/new ()
+  fill-labels t 300
+  ok1 <- hash-table/size t == 300 && look-labels t 300 && hash-table/member t (MkLabel 301) == False
+  ok2 <- drop-labels t 300 && hash-table/is-empty t
+  fill-labels t 50
+  ok1 && ok2 && look-labels t 50
+
+-- ------------------------------------------------------------------
+-- 8. HashTable: String keys and the update family
+-- ------------------------------------------------------------------
+
+count-words: forall r. HashTable r String Nat -> list/List String -> [Mut r] Unit
+count-words t ws = case ws of
+  list/Nil -> ()
+  list/Cons w rest -> do
+    insert-with (\new old -> new + old) t w 1
+    count-words t rest
+
+bump: Option Nat -> Nat
+bump o = case o of
+  None -> 100
+  Some n -> n + 100
+
+check-table-updates: forall r. [Mut r] Bool
+check-table-updates u = do
+  t <- hash-table/new ()
+  count-words t (list/Cons "a" (list/Cons "b" (list/Cons "a" (list/Cons "c" (list/Cons "a" (list/Cons "b" list/Nil))))))
+  ok1 <- hash-table/size t == 3 && hash-table/lookup-or t "a" 0 == 3 && hash-table/lookup-or t "b" 0 == 2 && hash-table/lookup-or t "c" 0 == 1
+  upsert t "a" bump
+  upsert t "z" bump
+  ok2 <- hash-table/lookup-or t "a" 0 == 103 && hash-table/lookup-or t "z" 0 == 100
+  md <- hash-table/modify t "c" (\n -> n * 7) && hash-table/modify t "nope" (\n -> n) == False
+  ok3 <- hash-table/lookup-or t "c" 0 == 7
+  ti <- try-insert t "fresh" 5 && try-insert t "fresh" 6 == False && hash-table/lookup-or t "fresh" 0 == 5
+  total <- hash-table/fold (\acc k v -> acc + v) 0 t
+  ok4 <- total == 103 + 2 + 7 + 100 + 5 && count (hash-table/to-list t) 0 == 5 && count (hash-table/keys t) 0 == 5
+  seen <- var/new 0
+  hash-table/for-each t (\k v -> var/modify seen (\s -> s + v))
+  ok5 <- read seen == total
+  hash-table/clear t
+  ok6 <- hash-table/is-empty t && hash-table/member t "a" == False
+  hash-table/insert t "a" 1
+  ok1 && ok2 && md && ok3 && ti && ok4 && ok5 && ok6 && hash-table/lookup-or t "a" 0 == 1
+
+-- ------------------------------------------------------------------
+-- 9. HashSet
+-- ------------------------------------------------------------------
+
+check-set: forall r. [Mut r] Bool
+check-set u = do
+  s <- hash-set/from-list (list/Cons 3 (list/Cons 1 (list/Cons 3 (list/Cons 2 (list/Cons 1 list/Nil)))))
+  ok1 <- hash-set/size s == 3 && hash-set/member s 2 && hash-set/member s 4 == False
+  ok2 <- hash-set/insert s 4 && hash-set/insert s 4 == False && hash-set/size s == 4
+  ok3 <- hash-set/delete s 3 && hash-set/delete s 3 == False && hash-set/size s == 3
+  ok4 <- hash-set/fold (\a x -> a + x) 0 s == 7 && count (hash-set/to-list s) 0 == 3
+  ok1 && ok2 && ok3 && ok4
+
+-- ------------------------------------------------------------------
+-- 10. Deque: both ends, wrap-around, growth while wrapped
+-- ------------------------------------------------------------------
+
+pop-front-all: forall r. Deque r Nat -> Nat -> Nat -> [Mut r] Bool
+pop-front-all q i n = if i < n then (if is-some-nat (pop-front q) i then pop-front-all q (i + 1) n else False) else is-none-nat (pop-front q)
+
+push-fronts: forall r. Deque r Nat -> Nat -> [Mut r] Unit
+push-fronts q n =
+  if n == 0 then ()
+  else do
+    push-front q (n - 1)
+    push-fronts q (n - 1)
+
+push-backs: forall r. Deque r Nat -> Nat -> Nat -> [Mut r] Unit
+push-backs q i n =
+  if i < n then do
+    push-back q i
+    push-backs q (i + 1) n
+  else ()
+
+check-deque: forall r. [Mut r] Bool
+check-deque u = do
+  q <- deque/new ()
+  e <- deque/is-empty q && is-none-nat (pop-back q) && is-none-nat (front q)
+  push-back q 3
+  push-back q 4
+  push-front q 2
+  push-front q 1
+  ok1 <- eq-nats (deque/to-list q) (list/Cons 1 (list/Cons 2 (list/Cons 3 (list/Cons 4 list/Nil)))) && deque/capacity q == 4
+  push-front q 0
+  ok2 <- eq-nats (deque/to-list q) (list/Cons 0 (list/Cons 1 (list/Cons 2 (list/Cons 3 (list/Cons 4 list/Nil))))) && deque/capacity q == 8
+  ok3 <- is-some-nat (deque/get q 2) 2 && deque/set q 2 20 && is-some-nat (deque/get q 2) 20 && is-none-nat (deque/get q 5)
+  ok4 <- is-some-nat (pop-back q) 4 && is-some-nat (pop-front q) 0 && is-some-nat (deque/back q) 3
+  deque/clear q
+  r <- deque/new ()
+  push-fronts r 1000
+  push-backs r 1000 3000
+  ok5 <- deque/length r == 3000 && deque/fold (\x y -> x + y) 0 r == 4498500 && pop-front-all r 0 3000
+  e && ok1 && ok2 && ok3 && ok4 && deque/is-empty q && ok5
+
+-- ------------------------------------------------------------------
+-- 11. Heap
+-- ------------------------------------------------------------------
+
+push-heap: forall r. Heap r Nat -> Nat -> Nat -> [Mut r] Nat
+push-heap h x n =
+  if n == 0 then x
+  else do
+    heap/push h (rem x 10000)
+    push-heap h (next x) (n - 1)
+
+push-heap-max: forall r. Heap r Nat -> Nat -> Nat -> [Mut r] Nat
+push-heap-max h x n =
+  if n == 0 then x
+  else do
+    push-by (\a b -> b < a) h (rem x 10000)
+    push-heap-max h (next x) (n - 1)
+
+check-heap: forall r. [Mut r] Bool
+check-heap u = do
+  h <- heap/new ()
+  e <- heap/is-empty h && is-none-nat (heap/pop h) && is-none-nat (heap/peek h)
+  _ <- push-heap h 99 5000
+  ok1 <- heap/length h == 5000
+  drained <- drain h
+  ok2 <- ascending drained && count drained 0 == 5000 && heap/is-empty h
+  mx <- heap/new ()
+  _ <- push-heap-max mx 5 2000
+  ok3 <- descending (drain-by (\a b -> b < a) mx)
+  fl <- heap/from-list (list/Cons 9 (list/Cons 4 (list/Cons 7 (list/Cons 1 (list/Cons 8 (list/Cons 2 (list/Cons 6 list/Nil)))))))
+  ok4 <- is-some-nat (heap/peek fl) 1 && eq-nats (drain fl) (list/Cons 1 (list/Cons 2 (list/Cons 4 (list/Cons 6 (list/Cons 7 (list/Cons 8 (list/Cons 9 list/Nil)))))))
+  e && ok1 && ok2 && ok3 && ok4
+
+-- ------------------------------------------------------------------
+-- 12. MutArray and Var
+-- ------------------------------------------------------------------
+
+check-array-var: forall r. [Mut r] Bool
+check-array-var u = do
+  a <- mutable-array/new 5 "x"
+  s1 <- mutable-array/set a 2 "y" && mutable-array/set a 5 "z" == False
+  ok1 <- mutable-array/length a == 5 && is-some-str (mutable-array/get a 2) "y" && is-some-str (mutable-array/get a 0) "x"
+  sw <- mutable-array/swap a 0 2 && is-some-str (mutable-array/get a 0) "y"
+  frozen <- mutable-array/freeze a
+  fill a "q"
+  ok2 <- data-array/length frozen == 5 && is-some-str (data-array/get frozen 0) "y" && is-some-str (mutable-array/get a 0) "q"
+  t <- mutable-array/tabulate 10 (\i -> to-nat (wrapping-mul-u64 i i))
+  ok3 <- mutable-array/fold (\x y -> x + y) 0 t == 285 && mutable-array/modify t 3 (\x -> x + 1) && is-some-nat (mutable-array/get t 3) 10
+  th <- thaw (data-array/from-list (list/Cons 1 (list/Cons 2 list/Nil)))
+  ok4 <- eq-nats (mutable-array/to-list th) (list/Cons 1 (list/Cons 2 list/Nil))
+  v <- var/new "a"
+  write v "b"
+  old <- var/swap v "c"
+  var/modify v (\s -> string/concat s "d")
+  ok5 <- string/compare old "b" == 0 && string/compare (read v) "cd" == 0
+  s1 && ok1 && sw && ok2 && ok3 && ok4 && ok5
+
+-- ------------------------------------------------------------------
+-- 13. BTreeMap against a model: 40,000 random inserts and deletes
+-- ------------------------------------------------------------------
+
+-- The model is a MutArray indexed by key, 0 meaning absent (every
+-- stored value is at least 1). The tree verifies its whole structure
+-- every 2,000 steps.
+bt-churn: forall r. BTreeMap r Nat Nat -> MutArray r Nat -> Nat -> Nat -> [Mut r] Bool
+bt-churn t model x n =
+  if n == 0 then True
+  else do
+    let k = rem (div x 7) 3000
+    ok <- if rem n 2000 == 0 then btree/verify t else True
+    if ok == False then False
+      else if rem (div x 65536) 5 < 3 then do
+        btree/insert t k (n + 1)
+        _ <- mutable-array/set model (word k) (n + 1)
         bt-churn t model (next x) (n - 1)
-      else
-        let want = model-get model k in
-        let got = btree-delete t k in
-        let w = mut-array-set model k 0 in
+      else do
+        want <- model-get model k
+        got <- btree/delete t k
+        _ <- mutable-array/set model (word k) 0
         if agrees got want then bt-churn t model (next x) (n - 1) else False
 
-  model-get :: forall r. MutArray r Nat -> Nat ->{Mut r} Nat
-  model-get model k = case mut-array-get model k of
-    Some v -> v
-    None -> 0
+model-get: forall r. MutArray r Nat -> Nat -> [Mut r] Nat
+model-get model k = case mutable-array/get model (word k) of
+  Some v -> v
+  None -> 0
 
-  agrees :: Option Nat -> Nat -> Bool
-  agrees o want = case o of
-    None -> want == 0
-    Some v -> v == want
+agrees: Option Nat -> Nat -> Bool
+agrees o want = case o of
+  None -> want == 0
+  Some v -> v == want
 
-  -- The model's present entries in ascending key order.
-  model-list :: forall r. MutArray r Nat -> Nat -> List (Nat, Nat) ->{Mut r} List (Nat, Nat)
-  model-list model k acc =
-    if k == 0 then acc
-    else
-      let j = k - 1 in
-      let v = model-get model j in
-      model-list model j (if v == 0 then acc else Cons (j, v) acc)
+-- The model's present entries in ascending key order.
+model-list: forall r. MutArray r Nat -> Nat -> list/List (Nat, Nat) -> [Mut r] list/List (Nat, Nat)
+model-list model k acc =
+  if k == 0 then acc
+  else do
+    let j = k - 1
+    v <- model-get model j
+    model-list model j (if v == 0 then acc else list/Cons (j, v) acc)
 
-  eq-pairs :: List (Nat, Nat) -> List (Nat, Nat) -> Bool
-  eq-pairs xs ys = case xs of
-    Nil -> case ys of
-      Nil -> True
-      Cons q qs -> False
-    Cons p ps -> case ys of
-      Nil -> False
-      Cons q qs -> case p of
-        (a, b) -> case q of
-          (c, d) -> if a == c && b == d then eq-pairs ps qs else False
+eq-pairs: list/List (Nat, Nat) -> list/List (Nat, Nat) -> Bool
+eq-pairs xs ys = case xs of
+  list/Nil -> case ys of
+    list/Nil -> True
+    list/Cons q qs -> False
+  list/Cons p ps -> case ys of
+    list/Nil -> False
+    list/Cons q qs -> case p of
+      (a, b) -> case q of
+        (c, d) -> if a == c && b == d then eq-pairs ps qs else False
 
-  first-key :: Option (Nat, Nat) -> Nat
-  first-key o = case o of
-    None -> 1000000
-    Some p -> case p of
-      (a, b) -> a
+first-key: Option (Nat, Nat) -> Nat
+first-key o = case o of
+  None -> 1000000
+  Some p -> case p of
+    (a, b) -> a
 
-  -- Floor and ceiling of every probe against a scan of the model.
-  model-floor :: forall r. MutArray r Nat -> Nat ->{Mut r} Nat
-  model-floor model k = if 0 < model-get model k then k else (if k == 0 then 1000000 else model-floor model (k - 1))
+-- Floor and ceiling of every probe against a scan of the model.
+model-floor: forall r. MutArray r Nat -> Nat -> [Mut r] Nat
+model-floor model k = if 0 < model-get model k then k else (if k == 0 then 1000000 else model-floor model (k - 1))
 
-  model-ceiling :: forall r. MutArray r Nat -> Nat ->{Mut r} Nat
-  model-ceiling model k = if 2999 < k then 1000000 else (if 0 < model-get model k then k else model-ceiling model (k + 1))
+model-ceiling: forall r. MutArray r Nat -> Nat -> [Mut r] Nat
+model-ceiling model k = if 2999 < k then 1000000 else (if 0 < model-get model k then k else model-ceiling model (k + 1))
 
-  bt-probes :: forall r. BTreeMap r Nat Nat -> MutArray r Nat -> Nat ->{Mut r} Bool
-  bt-probes t model k =
-    if k == 0 then True
-    else
-      let q = k - 1 in
-      if first-key (btree-floor t q) == model-floor model q && first-key (btree-ceiling t q) == model-ceiling model q
-      then bt-probes t model q else False
+bt-probes: forall r. BTreeMap r Nat Nat -> MutArray r Nat -> Nat -> [Mut r] Bool
+bt-probes t model k =
+  if k == 0 then True
+  else
+    let q = k - 1 in
+    if first-key (btree/floor t q) == model-floor model q && first-key (btree/ceiling t q) == model-ceiling model q
+    then bt-probes t model q else False
 
-  bt-drain :: forall r. BTreeMap r Nat Nat -> Nat -> Nat ->{Mut r} Bool
-  bt-drain t prev n = case btree-pop-min t of
-    None -> n == 0
-    Some p -> case p of
-      (k, v) -> if n == 0 then False else if k < prev then False else if nat-rem n 500 == 0 && btree-verify t == False then False else bt-drain t k (n - 1)
+bt-drain: forall r. BTreeMap r Nat Nat -> Nat -> Nat -> [Mut r] Bool
+bt-drain t prev n = case btree/pop-min t of
+  None -> n == 0
+  Some p -> case p of
+    (k, v) -> if n == 0 then False else if k < prev then False else if rem n 500 == 0 && btree/verify t == False then False else bt-drain t k (n - 1)
 
-  check-btree :: forall r. Unit ->{Mut r} Bool
-  check-btree u =
-    let t = btree-new () in
-    let model = mut-array-new 3000 0 in
-    let churned = bt-churn t model 42 40000 in
-    let xs = model-list model 3000 Nil in
-    let ok1 = churned && btree-verify t && btree-size t == count xs 0 in
-    let ok2 = eq-pairs (btree-to-list t) xs && 1 < btree-height t in
-    let ok3 = bt-probes t model 3000 in
-    let ok4 = btree-fold-range (\acc k v -> acc + v) 0 700 1900 t == sum-range xs 700 1900 0 in
-    let ok5 = btree-fold (\acc k v -> acc + 1) 0 t == count xs 0 in
-    let ok6 = bt-drain t 0 (btree-size t) && btree-is-empty t && btree-verify t in
-    let s = btree-from-list (Cons ("b", 2) (Cons ("a", 1) (Cons ("c", 3) Nil))) in
-    let md = btree-modify s "b" (\v -> v * 10) in
-    let ok7 = btree-lookup-or s "b" 0 == 20 && first-str (btree-min s) "a" && first-str (btree-max s) "c" in
-    ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7
+check-btree: forall r. [Mut r] Bool
+check-btree u = do
+  t <- btree/new ()
+  model <- mutable-array/new 3000 0
+  churned <- bt-churn t model 42 40000
+  xs <- model-list model 3000 list/Nil
+  ok1 <- churned && btree/verify t && btree/size t == word (count xs 0)
+  ok2 <- eq-pairs (btree/to-list t) xs && 1 < height t
+  ok3 <- bt-probes t model 3000
+  ok4 <- btree/fold-range (\acc k v -> acc + v) 0 700 1900 t == sum-range xs 700 1900 0
+  ok5 <- btree/fold (\acc k v -> acc + 1) 0 t == count xs 0
+  sz <- btree/size t
+  ok6 <- bt-drain t 0 (to-nat sz) && btree/is-empty t && btree/verify t
+  s <- btree/from-list (list/Cons ("b", 2) (list/Cons ("a", 1) (list/Cons ("c", 3) list/Nil)))
+  _ <- btree/modify s "b" (\v -> v * 10)
+  ok7 <- btree/lookup-or s "b" 0 == 20 && first-str (btree/min s) "a" && first-str (btree/max s) "c"
+  ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7
 
-  sum-range :: List (Nat, Nat) -> Nat -> Nat -> Nat -> Nat
-  sum-range xs lo hi acc = case xs of
-    Nil -> acc
-    Cons p rest -> case p of
-      (a, b) -> sum-range rest lo hi (if lo <= a && a < hi then acc + b else acc)
+sum-range: list/List (Nat, Nat) -> Nat -> Nat -> Nat -> Nat
+sum-range xs lo hi acc = case xs of
+  list/Nil -> acc
+  list/Cons p rest -> case p of
+    (a, b) -> sum-range rest lo hi (if lo <= a && a < hi then acc + b else acc)
 
-  first-str :: Option (String, Nat) -> String -> Bool
-  first-str o want = case o of
-    None -> False
-    Some p -> case p of
-      (a, b) -> string-compare a want == 0
+first-str: Option (String, Nat) -> String -> Bool
+first-str o want = case o of
+  None -> False
+  Some p -> case p of
+    (a, b) -> string/compare a want == 0
 
-  -- ------------------------------------------------------------------
-  -- 14. BTreeSet
-  -- ------------------------------------------------------------------
+-- ------------------------------------------------------------------
+-- 14. BTreeSet
+-- ------------------------------------------------------------------
 
-  check-btree-set :: forall r. Unit ->{Mut r} Bool
-  check-btree-set u =
-    let s = btree-set-from-list (Cons (50 :: Nat) (Cons 10 (Cons 40 (Cons 10 (Cons 30 (Cons 20 Nil)))))) in
-    let ok1 = btree-set-size s == 5 && eq-nats (btree-set-to-list s) (Cons 10 (Cons 20 (Cons 30 (Cons 40 (Cons 50 Nil))))) in
-    let ok2 = btree-set-insert s 25 && btree-set-insert s 25 == False && btree-set-delete s 40 && btree-set-delete s 40 == False in
-    let ok3 = is-some-nat (btree-set-floor s 39) 30 && is-some-nat (btree-set-ceiling s 26) 30 && is-none-nat (btree-set-ceiling s 51) in
-    let ok4 = btree-set-fold-range (\a x -> a + x) 0 20 31 s == 75 && is-some-nat (btree-set-pop-min s) 10 && is-some-nat (btree-set-max s) 50 in
-    ok1 && ok2 && ok3 && ok4 && btree-set-verify s
+check-btree-set: forall r. [Mut r] Bool
+check-btree-set u = do
+  s <- btree-set/from-list (list/Cons (50: Nat) (list/Cons 10 (list/Cons 40 (list/Cons 10 (list/Cons 30 (list/Cons 20 list/Nil))))))
+  ok1 <- btree-set/size s == 5 && eq-nats (btree-set/to-list s) (list/Cons 10 (list/Cons 20 (list/Cons 30 (list/Cons 40 (list/Cons 50 list/Nil)))))
+  ok2 <- btree-set/insert s 25 && btree-set/insert s 25 == False && btree-set/delete s 40 && btree-set/delete s 40 == False
+  ok3 <- is-some-nat (btree-set/floor s 39) 30 && is-some-nat (btree-set/ceiling s 26) 30 && is-none-nat (btree-set/ceiling s 51)
+  ok4 <- btree-set/fold-range (\a x -> a + x) 0 20 31 s == 75 && is-some-nat (btree-set/pop-min s) 10 && is-some-nat (btree-set/max s) 50
+  ok1 && ok2 && ok3 && ok4 && btree-set/verify s
 
-  -- ------------------------------------------------------------------
-  -- 15. BitSet
-  -- ------------------------------------------------------------------
+-- ------------------------------------------------------------------
+-- 15. BitSet
+-- ------------------------------------------------------------------
 
-  check-bitset :: forall r. Unit ->{Mut r} Bool
-  check-bitset u =
-    let b = bitset-new 10 in
-    let e = bitset-is-empty b && bitset-test b 5 == False && bitset-test b 100000 == False in
-    let s1 = bitset-set b 3 in
-    let s2 = bitset-set b 64 in
-    let s3 = bitset-set b 1000 in
-    let ok1 = bitset-test b 3 && bitset-test b 64 && bitset-test b 1000 && bitset-test b 4 == False && bitset-count b == 3 in
-    let ok2 = eq-nats (bitset-to-list b) (Cons 3 (Cons 64 (Cons 1000 Nil))) && is-some-nat (bitset-next-set b 4) 64 && is-some-nat (bitset-next-set b 65) 1000 && is-none-nat (bitset-next-set b 1001) in
-    let t = bitset-toggle b 3 in
-    let c = bitset-clear b 64 in
-    let ok3 = bitset-count b == 1 && 1000 < bitset-capacity b in
-    let x = bitset-from-list (Cons 1 (Cons 2 (Cons 3 (Cons 200 Nil)))) in
-    let y = bitset-from-list (Cons 2 (Cons 3 (Cons 4 Nil))) in
-    let un = bitset-union-with x y in
-    let ok4 = eq-nats (bitset-to-list x) (Cons 1 (Cons 2 (Cons 3 (Cons 4 (Cons 200 Nil))))) in
-    let it = bitset-intersect-with x y in
-    let ok5 = eq-nats (bitset-to-list x) (Cons 2 (Cons 3 (Cons 4 Nil))) in
-    let df = bitset-difference-with x (bitset-from-list (Cons 3 Nil)) in
-    let ok6 = eq-nats (bitset-to-list x) (Cons 2 (Cons 4 Nil)) in
-    let ca = bitset-clear-all x in
-    e && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && bitset-is-empty x
+check-bitset: forall r. [Mut r] Bool
+check-bitset u = do
+  b <- bitset-new 10
+  e <- bitset-is-empty b && bitset-test b 5 == False && bitset-test b 100000 == False
+  bitset-set b 3
+  bitset-set b 64
+  bitset-set b 1000
+  ok1 <- bitset-test b 3 && bitset-test b 64 && bitset-test b 1000 && bitset-test b 4 == False && bitset-count b == 3
+  ok2 <- eq-u64s (bitset-to-list b) (list/Cons 3 (list/Cons 64 (list/Cons 1000 list/Nil))) && is-some-u64 (bitset-next-set b 4) 64 && is-some-u64 (bitset-next-set b 65) 1000 && is-none-u64 (bitset-next-set b 1001)
+  bitset-toggle b 3
+  bitset-clear b 64
+  ok3 <- bitset-count b == 1 && 1000 < bitset-capacity b
+  x <- bitset-from-list (list/Cons 1 (list/Cons 2 (list/Cons 3 (list/Cons 200 list/Nil))))
+  y <- bitset-from-list (list/Cons 2 (list/Cons 3 (list/Cons 4 list/Nil)))
+  bitset-union-with x y
+  ok4 <- eq-u64s (bitset-to-list x) (list/Cons 1 (list/Cons 2 (list/Cons 3 (list/Cons 4 (list/Cons 200 list/Nil)))))
+  bitset-intersect-with x y
+  ok5 <- eq-u64s (bitset-to-list x) (list/Cons 2 (list/Cons 3 (list/Cons 4 list/Nil)))
+  z <- bitset-from-list (list/Cons 3 list/Nil)
+  bitset-difference-with x z
+  ok6 <- eq-u64s (bitset-to-list x) (list/Cons 2 (list/Cons 4 list/Nil))
+  bitset-clear-all x
+  e && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && bitset-is-empty x
 
-  -- ------------------------------------------------------------------
-  -- 16. UnionFind
-  -- ------------------------------------------------------------------
+-- ------------------------------------------------------------------
+-- 16. UnionFind
+-- ------------------------------------------------------------------
 
-  -- Union i with i + 2 for every i below n: two components (evens, odds).
-  link-pairs :: forall r. UnionFind r -> Nat -> Nat ->{Mut r} Unit
-  link-pairs uf i n = if i + 2 < n then let j = union-find-union uf i (i + 2) in link-pairs uf (i + 1) n else ()
+-- Union i with i + 2 for every i below n: two components (evens, odds).
+link-pairs: forall r. UnionFind r -> U64 -> U64 -> [Mut r] Unit
+link-pairs uf i n =
+  if lt-u64 (wrapping-add-u64 i 2) n then do
+    _ <- union-find/union uf i (wrapping-add-u64 i 2)
+    link-pairs uf (wrapping-add-u64 i 1) n
+  else ()
 
-  check-union-find :: forall r. Unit ->{Mut r} Bool
-  check-union-find u =
-    let uf = union-find-new 1000 in
-    let ok1 = union-find-set-count uf == 1000 && union-find-same uf 0 1 == False in
-    let linked = link-pairs uf 0 1000 in
-    let ok2 = union-find-set-count uf == 2 && union-find-same uf 0 998 && union-find-same uf 1 999 && union-find-same uf 0 1 == False in
-    let ok3 = union-find-set-size uf 4 == 500 && union-find-union uf 0 2 == False in
-    let ok4 = union-find-union uf 10 11 && union-find-set-count uf == 1 && union-find-set-size uf 0 == 1000 in
-    let fresh = union-find-add uf in
-    let ok5 = fresh == 1000 && union-find-set-count uf == 2 && union-find-length uf == 1001 && union-find-same uf 1000 0 == False in
-    let ok6 = is-none-nat (union-find-find uf 5000) && union-find-union uf 0 5000 == False in
-    ok1 && ok2 && ok3 && ok4 && ok5 && ok6
+check-union-find: forall r. [Mut r] Bool
+check-union-find u = do
+  uf <- union-find/new 1000
+  ok1 <- set-count uf == 1000 && same uf 0 1 == False
+  link-pairs uf 0 1000
+  ok2 <- set-count uf == 2 && same uf 0 998 && same uf 1 999 && same uf 0 1 == False
+  ok3 <- set-size uf 4 == 500 && union-find/union uf 0 2 == False
+  ok4 <- union-find/union uf 10 11 && set-count uf == 1 && set-size uf 0 == 1000
+  fresh <- union-find/add uf
+  ok5 <- fresh == 1000 && set-count uf == 2 && union-find/length uf == 1001 && same uf 1000 0 == False
+  ok6 <- is-none-u64 (union-find/find uf 5000) && union-find/union uf 0 5000 == False
+  ok1 && ok2 && ok3 && ok4 && ok5 && ok6
 
-  -- ------------------------------------------------------------------
-  -- 17. IndexMap against a model of its order
-  -- ------------------------------------------------------------------
+-- ------------------------------------------------------------------
+-- 17. IndexMap against a model of its order
+-- ------------------------------------------------------------------
 
-  -- The model is the key order as a Vec plus a MutArray of values by key
-  -- (0 meaning absent). Random inserts, swap-removes and shift-removes.
-  im-churn :: forall r. IndexMap r Nat Nat -> Vec r Nat -> MutArray r Nat -> Nat -> Nat ->{Mut r} Bool
-  im-churn t order vals x n =
-    if n == 0 then True
-    else
-      let k = nat-rem (nat-div x 7) 400 in
-      let op = nat-rem (nat-div x 65536) 6 in
-      let present = 0 < model-get vals k in
-      if op < 3 then
-        let i = index-map-insert t k (n + 1) in
-        let pushed = if present then () else vec-push order k in
-        let w = mut-array-set vals k (n + 1) in
+-- The model is the key order as a Vec plus a MutArray of values by key
+-- (0 meaning absent). Random inserts, swap-removes and shift-removes.
+im-churn: forall r. IndexMap r Nat Nat -> Vec r Nat -> MutArray r Nat -> Nat -> Nat -> [Mut r] Bool
+im-churn t order vals x n =
+  if n == 0 then True
+  else do
+    let k = rem (div x 7) 400
+    let op = rem (div x 65536) 6
+    present <- 0 < model-get vals k
+    if op < 3 then do
+        index-map/insert t k (n + 1)
+        if present then () else vec/push order k
+        _ <- mutable-array/set vals (word k) (n + 1)
         im-churn t order vals (next x) (n - 1)
-      else if op == 3 then
-        let got = index-map-swap-remove t k in
-        let want = model-get vals k in
-        let moved = if present then swap-out order k else () in
-        let w = mut-array-set vals k 0 in
+      else if op == 3 then do
+        got <- index-map/swap-remove t k
+        want <- model-get vals k
+        if present then swap-out order k else ()
+        _ <- mutable-array/set vals (word k) 0
         if agrees got want then im-churn t order vals (next x) (n - 1) else False
-      else
-        let got = index-map-shift-remove t k in
-        let want = model-get vals k in
-        let moved = if present then shift-out order k else () in
-        let w = mut-array-set vals k 0 in
+      else do
+        got <- shift-remove t k
+        want <- model-get vals k
+        if present then shift-out order k else ()
+        _ <- mutable-array/set vals (word k) 0
         if agrees got want then im-churn t order vals (next x) (n - 1) else False
 
-  position :: forall r. Vec r Nat -> Nat -> Nat ->{Mut r} Nat
-  position v k i = if is-some-nat (vec-get v i) k then i else position v k (i + 1)
+position: forall r. Vec r Nat -> Nat -> Nat -> [Mut r] Nat
+position v k i = if is-some-nat (vec/get v (word i)) k then i else position v k (i + 1)
 
-  swap-out :: forall r. Vec r Nat -> Nat ->{Mut r} Unit
-  swap-out v k = let r = vec-swap-remove v (position v k 0) in ()
+swap-out: forall r. Vec r Nat -> Nat -> [Mut r] Unit
+swap-out v k = do
+  pos <- position v k 0
+  _ <- vec/swap-remove v (word pos)
+  ()
 
-  shift-out :: forall r. Vec r Nat -> Nat ->{Mut r} Unit
-  shift-out v k = let r = vec-remove v (position v k 0) in ()
+shift-out: forall r. Vec r Nat -> Nat -> [Mut r] Unit
+shift-out v k = do
+  pos <- position v k 0
+  _ <- vec/remove v (word pos)
+  ()
 
-  model-entries :: forall r. Vec r Nat -> MutArray r Nat ->{Mut r} List (Nat, Nat)
-  model-entries order vals =
-    let backwards = vec-fold (\acc k -> Cons k acc) Nil order in
-    pairs-back vals Nil backwards
+model-entries: forall r. Vec r Nat -> MutArray r Nat -> [Mut r] list/List (Nat, Nat)
+model-entries order vals = do
+  backwards <- vec/fold (\acc k -> list/Cons k acc) list/Nil order
+  pairs-back vals list/Nil backwards
 
-  pairs-back :: forall r. MutArray r Nat -> List (Nat, Nat) -> List Nat ->{Mut r} List (Nat, Nat)
-  pairs-back vals acc ks = case ks of
-    Nil -> acc
-    Cons k rest -> pairs-back vals (Cons (k, model-get vals k) acc) rest
+pairs-back: forall r. MutArray r Nat -> list/List (Nat, Nat) -> list/List Nat -> [Mut r] list/List (Nat, Nat)
+pairs-back vals acc ks = case ks of
+  list/Nil -> acc
+  list/Cons k rest -> do
+    v <- model-get vals k
+    pairs-back vals (list/Cons (k, v) acc) rest
 
-  positions-agree :: forall r. IndexMap r Nat Nat -> Vec r Nat -> Nat ->{Mut r} Bool
-  positions-agree t order i = case vec-get order i of
-    None -> True
-    Some k -> if is-some-nat (index-map-index-of t k) i then positions-agree t order (i + 1) else False
+positions-agree: forall r. IndexMap r Nat Nat -> Vec r Nat -> Nat -> [Mut r] Bool
+positions-agree t order i = case vec/get order (word i) of
+  None -> True
+  Some k -> if is-some-u64 (index-map-index-of t k) (word i) then positions-agree t order (i + 1) else False
 
-  check-index-map :: forall r. Unit ->{Mut r} Bool
-  check-index-map u =
-    let t = index-map-new () in
-    let order = vec-new () in
-    let vals = mut-array-new 400 0 in
-    let churned = im-churn t order vals 7 20000 in
-    let ok1 = churned && index-map-size t == vec-length order in
-    let ok2 = eq-pairs (index-map-to-list t) (model-entries order vals) && positions-agree t order 0 in
-    let s = index-map-from-list (Cons ("c", 3) (Cons ("a", 1) (Cons ("b", 2) (Cons ("a", 10) Nil)))) in
-    let ok3 = string-compare (first-of (index-map-get-index s 0)) "c" == 0 && index-map-lookup-or s "a" 0 == 10 && index-map-size s == 3 in
-    let popped = index-map-pop s in
-    let ok4 = string-compare (first-of popped) "b" == 0 && index-map-size s == 2 && index-map-member s "b" == False && index-map-member s "c" in
-    ok1 && ok2 && ok3 && ok4
+check-index-map: forall r. [Mut r] Bool
+check-index-map u = do
+  t <- index-map/new ()
+  order <- vec/new ()
+  vals <- mutable-array/new 400 0
+  churned <- im-churn t order vals 7 20000
+  ok1 <- churned && index-map/size t == vec/length order
+  ok2 <- eq-pairs (index-map/to-list t) (model-entries order vals) && positions-agree t order 0
+  s <- index-map/from-list (list/Cons ("c", 3) (list/Cons ("a", 1) (list/Cons ("b", 2) (list/Cons ("a", 10) list/Nil))))
+  ok3 <- string/compare (first-of (get-index s 0)) "c" == 0 && index-map/lookup-or s "a" 0 == 10 && index-map/size s == 3
+  popped <- index-map/pop s
+  ok4 <- string/compare (first-of popped) "b" == 0 && index-map/size s == 2 && index-map/member s "b" == False && index-map/member s "c"
+  ok1 && ok2 && ok3 && ok4
 
-  first-of :: Option (String, Nat) -> String
-  first-of o = case o of
-    None -> ""
-    Some p -> case p of
+first-of: Option (String, Nat) -> String
+first-of o = case o of
+  None -> ""
+  Some p -> case p of
+    (a, b) -> a
+
+-- ------------------------------------------------------------------
+-- 18. LruCache against a list model
+-- ------------------------------------------------------------------
+
+-- The model: entries most recently used first.
+model-touch: list/List (Nat, Nat) -> Nat -> Option (Nat, list/List (Nat, Nat))
+model-touch xs k = case model-find xs k of
+  None -> None
+  Some v -> Some (v, list/Cons (k, v) (model-drop xs k))
+
+model-find: list/List (Nat, Nat) -> Nat -> Option Nat
+model-find xs k = case xs of
+  list/Nil -> None
+  list/Cons p rest -> case p of
+    (a, b) -> if a == k then Some b else model-find rest k
+
+model-drop: list/List (Nat, Nat) -> Nat -> list/List (Nat, Nat)
+model-drop xs k = case xs of
+  list/Nil -> list/Nil
+  list/Cons p rest -> case p of
+    (a, b) -> if a == k then rest else list/Cons p (model-drop rest k)
+
+model-init: list/List (Nat, Nat) -> list/List (Nat, Nat)
+model-init xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons p rest -> case rest of
+    list/Nil -> list/Nil
+    list/Cons q more -> list/Cons p (model-init rest)
+
+model-last-key: list/List (Nat, Nat) -> Nat
+model-last-key xs = case xs of
+  list/Nil -> 1000000
+  list/Cons p rest -> case rest of
+    list/Nil -> case p of
       (a, b) -> a
+    list/Cons q more -> model-last-key rest
 
-  -- ------------------------------------------------------------------
-  -- 18. LruCache against a list model
-  -- ------------------------------------------------------------------
+evicted-key: Option (Nat, Nat) -> Nat
+evicted-key o = case o of
+  None -> 1000000
+  Some p -> case p of
+    (a, b) -> a
 
-  -- The model: entries most recently used first.
-  model-touch :: List (Nat, Nat) -> Nat -> Option (Nat, List (Nat, Nat))
-  model-touch xs k = case model-find xs k of
-    None -> None
-    Some v -> Some (v, Cons (k, v) (model-drop xs k))
+lru-churn: forall r. LruCache r Nat Nat -> list/List (Nat, Nat) -> Nat -> Nat -> [Mut r] Bool
+lru-churn c model x n =
+  if n == 0 then eq-pairs (lru-cache/to-list c) model
+  else
+    let k = rem (div x 7) 40 in
+    if rem (div x 65536) 3 == 0 then
+      case model-touch model k of
+        None -> if is-none-nat (lru-cache/get c k) then lru-churn c model (next x) (n - 1) else False
+        Some hit -> case hit of
+          (v, moved) -> if is-some-nat (lru-cache/get c k) v then lru-churn c moved (next x) (n - 1) else False
+    else do
+      let present = is-some-nat (model-find model k) (n + 1) || model-find-any model k
+      let full = count model 0 == 16
+      let expect = if present == False && full then model-last-key model else 1000000
+      ev <- put c k (n + 1)
+      let base = if present then model-drop model k else (if full then model-init model else model)
+      if evicted-key ev == expect then lru-churn c (list/Cons (k, n + 1) base) (next x) (n - 1) else False
 
-  model-find :: List (Nat, Nat) -> Nat -> Option Nat
-  model-find xs k = case xs of
-    Nil -> None
-    Cons p rest -> case p of
-      (a, b) -> if a == k then Some b else model-find rest k
+model-find-any: list/List (Nat, Nat) -> Nat -> Bool
+model-find-any xs k = case model-find xs k of
+  None -> False
+  Some v -> True
 
-  model-drop :: List (Nat, Nat) -> Nat -> List (Nat, Nat)
-  model-drop xs k = case xs of
-    Nil -> Nil
-    Cons p rest -> case p of
-      (a, b) -> if a == k then rest else Cons p (model-drop rest k)
+check-lru: forall r. [Mut r] Bool
+check-lru u = do
+  c <- lru-cache/new 16
+  ok1 <- lru-cache/capacity c == 16 && lru-cache/size c == 0
+  ok2 <- lru-churn c list/Nil 11 20000 && lru-cache/size c == 16
+  d <- lru-cache/new 2
+  _ <- put d 1 10
+  _ <- put d 2 20
+  _ <- lru-cache/get d 1
+  e <- put d 3 30
+  ok3 <- evicted-key e == 2 && lru-cache/member d 2 == False && is-some-nat (lru-cache/peek d 1) 10
+  del <- lru-cache/delete d 1
+  ok4 <- is-some-nat del 10 && lru-cache/size d == 1 && evicted-key (put d 4 40) == 1000000 && lru-cache/size d == 2
+  lru-cache/clear d
+  ok1 && ok2 && ok3 && ok4 && lru-cache/size d == 0
 
-  model-init :: List (Nat, Nat) -> List (Nat, Nat)
-  model-init xs = case xs of
-    Nil -> Nil
-    Cons p rest -> case rest of
-      Nil -> Nil
-      Cons q more -> Cons p (model-init rest)
+-- ------------------------------------------------------------------
+-- The verdict
+-- ------------------------------------------------------------------
 
-  model-last-key :: List (Nat, Nat) -> Nat
-  model-last-key xs = case xs of
-    Nil -> 1000000
-    Cons p rest -> case rest of
-      Nil -> case p of
-        (a, b) -> a
-      Cons q more -> model-last-key rest
+verdict: forall r. Nat -> list/List ( [Mut r] Bool) -> [Mut r] Int
+verdict k checks = case checks of
+  list/Nil -> 0
+  list/Cons c rest -> if c () then verdict (k + 1) rest else nat-to-int k
 
-  evicted-key :: Option (Nat, Nat) -> Nat
-  evicted-key o = case o of
-    None -> 1000000
-    Some p -> case p of
-      (a, b) -> a
+nat-to-int: Nat -> Int
+nat-to-int n = if n == 0 then 0 else 1 + nat-to-int (n - 1)
 
-  lru-churn :: forall r. LruCache r Nat Nat -> List (Nat, Nat) -> Nat -> Nat ->{Mut r} Bool
-  lru-churn c model x n =
-    if n == 0 then eq-pairs (lru-to-list c) model
-    else
-      let k = nat-rem (nat-div x 7) 40 in
-      if nat-rem (nat-div x 65536) 3 == 0 then
-        case model-touch model k of
-          None -> if is-none-nat (lru-get c k) then lru-churn c model (next x) (n - 1) else False
-          Some hit -> case hit of
-            (v, moved) -> if is-some-nat (lru-get c k) v then lru-churn c moved (next x) (n - 1) else False
-      else
-        let present = is-some-nat (model-find model k) (n + 1) || model-find-any model k in
-        let full = count model 0 == 16 in
-        let expect = if present == False && full then model-last-key model else 1000000 in
-        let ev = lru-put c k (n + 1) in
-        let base = if present then model-drop model k else (if full then model-init model else model) in
-        if evicted-key ev == expect then lru-churn c (Cons (k, n + 1) base) (next x) (n - 1) else False
-
-  model-find-any :: List (Nat, Nat) -> Nat -> Bool
-  model-find-any xs k = case model-find xs k of
-    None -> False
-    Some v -> True
-
-  check-lru :: forall r. Unit ->{Mut r} Bool
-  check-lru u =
-    let c = lru-new 16 in
-    let ok1 = lru-capacity c == 16 && lru-size c == 0 in
-    let ok2 = lru-churn c Nil 11 20000 && lru-size c == 16 in
-    let d = lru-new 2 in
-    let a = lru-put d 1 10 in
-    let b = lru-put d 2 20 in
-    let g = lru-get d 1 in
-    let e = lru-put d 3 30 in
-    let ok3 = evicted-key e == 2 && lru-member d 2 == False && is-some-nat (lru-peek d 1) 10 in
-    let del = lru-delete d 1 in
-    let ok4 = is-some-nat del 10 && lru-size d == 1 && evicted-key (lru-put d 4 40) == 1000000 && lru-size d == 2 in
-    let cl = lru-clear d in
-    ok1 && ok2 && ok3 && ok4 && lru-size d == 0
-
-  -- ------------------------------------------------------------------
-  -- The verdict
-  -- ------------------------------------------------------------------
-
-  verdict :: forall r. Nat -> List (Unit ->{Mut r} Bool) ->{Mut r} Int
-  verdict k checks = case checks of
-    Nil -> 0
-    Cons c rest -> if c () then verdict (k + 1) rest else nat-to-int k
-
-  nat-to-int :: Nat -> Int
-  nat-to-int n = if n == 0 then 0 else 1 + nat-to-int (n - 1)
-
-  main :: Unit ->{Mut r} Int
-  main u = verdict 1 (Cons check-vec-basics (Cons check-vec-middle (Cons check-vec-sort (Cons check-vec-views
-    (Cons check-table-scale (Cons check-table-delete (Cons check-table-collisions (Cons check-table-updates
-    (Cons check-set (Cons check-deque (Cons check-heap (Cons check-array-var (Cons check-btree
-    (Cons check-btree-set (Cons check-bitset (Cons check-union-find (Cons check-index-map (Cons check-lru Nil))))))))))))))))))
+main: [Mut r] Int
+main u = verdict 1 (list/Cons check-vec-basics (list/Cons check-vec-middle (list/Cons check-vec-sort (list/Cons check-vec-views
+  (list/Cons check-table-scale (list/Cons check-table-delete (list/Cons check-table-collisions (list/Cons check-table-updates
+  (list/Cons check-set (list/Cons check-deque (list/Cons check-heap (list/Cons check-array-var (list/Cons check-btree
+  (list/Cons check-btree-set (list/Cons check-bitset (list/Cons check-union-find (list/Cons check-index-map (list/Cons check-lru list/Nil))))))))))))))))))

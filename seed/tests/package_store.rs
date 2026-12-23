@@ -2,6 +2,7 @@
 //! the hard errors a mismatched or corrupt artifact produces, and the
 //! `--rebuild` escape that recomputes and rewrites an entry.
 
+mod common;
 use cinch::core::{ArtifactProfile, TargetProfile, VectorShape};
 use cinch::driver::{base_package, check_sources_ifaces, Package, PackageModule};
 use cinch::interface::{CanonicalAbi, Iface, WitAdapter, content_hash};
@@ -18,7 +19,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// artifact set).
 static BASE_IFACES: LazyLock<Vec<Iface>> = LazyLock::new(|| {
     let (_, ifaces) = check_sources_ifaces(
-        "module Main where\n  main :: Int\n  main = 0\n",
+        common::cinch_corpus::source("package_store", "base_ifaces"),
         "<package_store test>",
     )
     .expect("the embedded prelude checks");
@@ -101,7 +102,6 @@ fn sample_package() -> Package {
                 exposed: true,
             },
         ],
-        order: vec!["Alpha".to_string(), "Beta".to_string(), "Facade".to_string()],
         manifest_hash: content_hash(SAMPLE_MANIFEST),
         schema: 1,
         prelude: cinch::driver::PreludeSpec::Default,
@@ -109,16 +109,18 @@ fn sample_package() -> Package {
         link: cinch::driver::LinkSpec::default(),
         raw_link: Vec::new(),
         local_link: cinch::driver::LinkSpec::default(),
+        path_dependencies: Vec::new(),
+        meta_plugins: Vec::new(),
     }
 }
 
 fn sample_sources() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("Alpha.cinch", "module Alpha where\n"),
-        ("Beta.cinch", "module Beta where\n  import Alpha\n"),
+        ("Alpha.cinch", "\n"),
+        ("Beta.cinch", common::cinch_corpus::source("package_store", "sample_sources")),
         (
             "Facade.cinch",
-            "module Facade where\n  import Alpha\n  import Beta\n",
+            common::cinch_corpus::source("package_store", "sample_sources_2"),
         ),
     ]
 }
@@ -132,7 +134,7 @@ fn sample_adapter() -> WitAdapter {
         module: "Raw".to_string(),
         types: Vec::new(),
         bindings: Vec::new(),
-        vocab: "type Marker = Int\n".to_string(),
+        vocab: common::cinch_corpus::source("package_store", "sample_adapter").to_string(),
         vocab_names: vec!["Marker".to_string()],
         boundary_error_payload: "ForeignFailure".to_string(),
         streams: false,
@@ -179,9 +181,9 @@ fn the_package_key_is_stable_and_covers_its_inputs() {
     ));
 
     let mut p = sample_package();
-    p.order = vec!["Beta".to_string(), "Alpha".to_string(), "Facade".to_string()];
+    p.modules.swap(0, 1);
     variants.push((
-        "the manifest order",
+        "the module order",
         package_key_for(&p, &srcs, &profile, &[]),
     ));
 
@@ -203,11 +205,10 @@ fn the_package_key_is_stable_and_covers_its_inputs() {
         facade: false,
         exposed: true,
     });
-    p.order.push("Gamma".to_string());
     variants.push(("the module set", package_key_for(&p, &srcs, &profile, &[])));
 
     let mut s = sample_sources();
-    s[1].1 = "module Beta where\n  import Alpha\n  -- a body edit\n";
+    s[1].1 = common::cinch_corpus::source("package_store", "the_package_key_is_stable_and_covers_its_inputs");
     variants.push((
         "a module's source bytes",
         package_key_for(&pkg, &s, &profile, &[]),
@@ -366,7 +367,7 @@ fn interfaces_that_are_not_the_packages_are_not_cached() {
     let store = Store::at(scratch("shadow"));
     let pkg = base_package();
     let mut ifaces = BASE_IFACES.clone();
-    ifaces[0].source_hash = content_hash("module Data.Core where\n");
+    ifaces[0].source_hash = content_hash("\n");
     let outcome = store
         .write(pkg, &TargetProfile::native(), &[], &ifaces, false)
         .expect("a shadowed family is not an error");
@@ -507,6 +508,7 @@ fn an_entry_from_another_build_is_refreshed_not_fatal() {
         target: "StoreFixture".into(),
         args: Vec::new(),
         unit_id: "StoreFixture".into(),
+        meta_reachable: false,
     });
     assert_eq!(instantiated[2].iface_hash(), ifaces[2].iface_hash());
     assert_eq!(store.write(pkg, &profile, &[], &instantiated, false).unwrap(), Outcome::Repaired(key.clone()));
@@ -660,11 +662,14 @@ fn the_root_follows_cinch_store_and_has_a_documented_default() {
     let entry = store.entry_dir(base_package(), "a-key");
     assert_eq!(
         entry,
-        dir.join("cinch-base")
+        dir.join(&base_package().name)
             .join(&base_package().version)
             .join("a-key")
     );
-    assert_eq!(store.package_dir(base_package()), dir.join("cinch-base").join(&base_package().version));
+    assert_eq!(
+        store.package_dir(base_package()),
+        dir.join(&base_package().name).join(&base_package().version)
+    );
 }
 
 // ----------------------------------------------------------------- the CLI
@@ -677,7 +682,7 @@ fn the_cli_repairs_a_corrupt_entry_and_accepts_rebuild() {
     let dir = scratch("cli");
     std::fs::write(
         dir.join("Main.cinch"),
-        "module Main where\n  main :: Int\n  main = 0\n",
+        common::cinch_corpus::source("package_store", "the_cli_repairs_a_corrupt_entry_and_accepts_rebuild"),
     )
     .expect("write the project");
     let store_dir = dir.join("store");
@@ -697,7 +702,7 @@ fn the_cli_repairs_a_corrupt_entry_and_accepts_rebuild() {
         "the first check compiles: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let pkg_dir = store_dir.join("cinch-base").join(&base_package().version);
+    let pkg_dir = store_dir.join(&base_package().name).join(&base_package().version);
     let keys: Vec<PathBuf> = std::fs::read_dir(&pkg_dir)
         .expect("the compile filed an entry")
         .map(|e| e.expect("entry").path())
@@ -705,7 +710,7 @@ fn the_cli_repairs_a_corrupt_entry_and_accepts_rebuild() {
     assert_eq!(keys.len(), 1, "one key per package version and input set");
     let victim = Kind::Interface.path_in(&keys[0], "");
     let bytes = std::fs::read(&victim).expect("the stored package");
-    assert!(bytes.starts_with(b"CINCHPK4"));
+    assert!(bytes.starts_with(b"CINCHPK1"));
     assert!(dir.join("build/Main.cpk").is_file());
     assert!(!dir.join("build/Main.cinchif").exists());
     std::fs::write(&victim, &bytes[..bytes.len() / 2]).expect("truncate it");

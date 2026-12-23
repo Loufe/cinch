@@ -1,6 +1,6 @@
 # Bounded local cycle prototype
 
-Status: design and test-only prototype. No allocation-time collection, exit-time collection, ABI change, header/layout change, count inflation, callback expiry, or disposal requirement is introduced. The frozen22-block repro is under `repros/buffered-transfer-cycle`.
+Status: design and test-only prototype. No allocation-time collection, exit-time collection, ABI change, header/layout change, count inflation, callback expiry, or disposal requirement is introduced. The [frozen 22-block leak](../tests/fixtures/buffered-transfer-cycle/README.md) includes replay instructions. The prototype logs are archived at `3a498ab51:seed/runtime/repros/local-cycle-prototype`.
 
 ## Safepoint and lifetime assumptions
 

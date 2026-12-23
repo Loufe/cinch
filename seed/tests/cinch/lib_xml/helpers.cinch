@@ -1,0 +1,105 @@
+-- | Reference XML vector consumers.
+import text/xml as xml
+import text/hex as hex
+import data/list as list
+import data/bytes as bytes
+import data/bool as bool
+import text/xml (
+  XmlName, xml-name, name-space, name-local, attr, attr-name, attr-value, Token, StartElement,
+  EndElement, CharData, Comment, ProcInst, Directive, UnsupportedEncoding, Decoder, decoder, next-raw,
+  encoder, encoder-indent, escape-attribute, document, nodes, child-elements, attribute, xml-text,
+  render)
+import text/hex (decode)
+import data/bytes/build as build
+-- | A token description: kind, namespace, local name, attributes, data and target.
+data Tk
+  -- | Fields in the order listed above.
+  | Tk: String -> String -> String -> list/List (String, String, String) -> Bytes -> String -> Tk
+-- | Bytes from hex.
+b: String -> Bytes
+b text = case decode text of Ok v -> v; Err e -> bytes/new 0
+-- | A string from hex.
+t: String -> String
+t text = case from-bytes (b text) of Some s -> s; None -> "invalid"
+-- | The token a description names.
+make: Tk -> Token
+make d = case d of
+  Tk kind space local attrs data-bytes goal ->
+    if kind == "start" then StartElement (xml-name space local) (list/map make-attr attrs)
+    else if kind == "end" then EndElement (xml-name space local)
+    else if kind == "chardata" then CharData data-bytes
+    else if kind == "comment" then Comment data-bytes
+    else if kind == "procinst" then ProcInst goal data-bytes
+    else Directive data-bytes
+-- | An attribute from a description.
+make-attr: (String, String, String) -> xml/Attr
+make-attr a = case a of (space, local, value) -> attr (xml-name space local) value
+-- | Names agree.
+same-name: XmlName -> XmlName -> Bool
+same-name x y = name-space x == name-space y && name-local x == name-local y
+-- | Attribute lists agree.
+same-attrs: list/List xml/Attr -> list/List xml/Attr -> Bool
+same-attrs x y = case x of
+  list/Nil -> (case y of list/Nil -> True; list/Cons a rest -> False)
+  list/Cons a more -> case y of list/Nil -> False; list/Cons c rest -> same-name (attr-name a) (attr-name c) && attr-value a == attr-value c && same-attrs more rest
+-- | Tokens agree.
+same: Token -> Token -> Bool
+same x y = case x of
+  StartElement n a -> (case y of StartElement m c -> same-name n m && same-attrs a c; other -> False)
+  EndElement n -> (case y of EndElement m -> same-name n m; other -> False)
+  CharData p -> (case y of CharData q -> hex/encode p == hex/encode q; other -> False)
+  Comment p -> (case y of Comment q -> hex/encode p == hex/encode q; other -> False)
+  ProcInst g p -> (case y of ProcInst h q -> g == h && hex/encode p == hex/encode q; other -> False)
+  Directive p -> (case y of Directive q -> hex/encode p == hex/encode q; other -> False)
+-- | Step a decoder through the expected tokens, then expect the end or the error.
+steps: Bool -> Decoder -> list/List Tk -> String -> Bool
+steps raw d want error = case (if raw then next-raw d else xml/next d) of
+  Err e -> is-nil want && matches-error e error
+  Ok step -> case step of
+    None -> is-nil want && error == ""
+    Some (got, next) -> case want of
+      list/Nil -> False
+      list/Cons w rest -> same got (make w) && steps raw next rest error
+-- | Whether no tokens remain expected.
+is-nil: list/List Tk -> Bool
+is-nil xs = case xs of list/Nil -> True; list/Cons x rest -> False
+-- | An error equals the reference message (encoding refusals by kind).
+matches-error: xml/Error -> String -> Bool
+matches-error e expected = case e of
+  UnsupportedEncoding name -> byte-length expected > 13 && bool/not (expected == xml/error-message e)
+  other -> xml/error-message e == expected
+-- | A decoding row.
+dec: Bool -> Bytes -> list/List Tk -> String -> Bool
+dec raw input want error = steps raw (decoder input) want error
+-- | An encoding row.
+enc: list/List Tk -> String -> String -> Bytes -> String -> Bool
+enc tokens prefix indent output error =
+  let e = if prefix == "" && indent == "" then encoder else encoder-indent prefix indent in
+  case xml/encode e (list/map make tokens) of
+    Ok out -> error == "" && hex/encode out == hex/encode output
+    Err err -> xml/error-message err == error
+-- | An escaping row.
+esc: Bytes -> Bytes -> Bool
+esc input output = hex/encode (escape-attribute input) == hex/encode output
+-- | Trees: build, query and render a document.
+trees: Unit -> Bool
+trees unit = case document (to-bytes "<?xml version=\"1.0\"?><lib xmlns:x=\"urn:x\"><book id=\"1\" x:k=\"v\">One <i>two</i></book><!--c--><book id=\"2\"/></lib>") of
+  Err e -> False
+  Ok top -> case nodes top of
+    list/Cons decl rest -> (case rest of
+      list/Cons root more ->
+        let books = child-elements root "book" in
+        length-nat books == 2
+          && (case books of list/Cons first others -> is-text (attribute first "id") "1" && is-none (attribute first "k") && hex/encode (xml-text first) == hex/encode (to-bytes "One two"); list/Nil -> False)
+          && (case render encoder top of Ok out -> hex/encode out == hex/encode (to-bytes "<?xml version=\"1.0\"?><lib xmlns:_xmlns=\"xmlns\" _xmlns:x=\"urn:x\"><book id=\"1\" xmlns:_=\"urn:x\" _:k=\"v\">One <i>two</i></book><!--c--><book id=\"2\"></book></lib>"); Err e -> False)
+      list/Nil -> False)
+    list/Nil -> False
+-- | Whether an option holds the given text.
+is-text: Option String -> String -> Bool
+is-text o want = case o of Some v -> v == want; None -> False
+-- | Whether an option is empty.
+is-none: Option String -> Bool
+is-none o = case o of Some v -> False; None -> True
+-- | Index of the first failing row, or 200 when all pass.
+first: list/List Bool -> Int -> Int
+first values i = case values of list/Nil -> 200; list/Cons x rest -> if x then first rest (i + 1) else i

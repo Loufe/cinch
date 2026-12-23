@@ -3,14 +3,6 @@
 const MUTATION_CARRIER_BUDGET: usize = 4096;
 
 impl Checker {
-    fn with_law_scope<T>(&mut self, module: &str, action: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
-        let saved = (std::mem::take(&mut self.current_module), std::mem::take(&mut self.prelude_module),
-            std::mem::take(&mut self.visible), std::mem::take(&mut self.scope_views));
-        self.set_scope(module);
-        let result = action(self);
-        (self.current_module, self.prelude_module, self.visible, self.scope_views) = saved;
-        result
-    }
     fn prepare_mutation_laws(&mut self) -> Result<()> {
         if self.mutation_laws_ready { return Ok(()); }
         // Reconstruct obligations from checked class/instance registries only
@@ -20,7 +12,7 @@ impl Checker {
         for definition in &self.instance_defs {
             if definition.subdict_count != 0 { continue; }
             let Some(instance) = self.instance_list.iter().find(|instance| instance.base_id == definition.id) else { continue };
-            if !matches!(instance.target.class.as_str(), "Algebra.Semigroup.Semigroup" | "Algebra.Commutative.Commutative" | "Algebra.Commutative.Idempotent") { continue; }
+            if !matches!(instance.target.class.as_str(), "algebra/semigroup.Semigroup" | "algebra/commutative.Commutative" | "algebra/commutative.Idempotent") { continue; }
             let Some((module, class)) = instance.target.class.rsplit_once('.') else { continue };
             let Some(signature) = self.qualified_sigs.get(&(module.into(), class.into())) else { continue };
             for (law, scheme) in &signature.laws {
@@ -36,11 +28,12 @@ impl Checker {
         }
         let assumed = self.mutation_proof_todo_owners()?;
         for obligation in &obligations {
-            self.with_law_scope(&obligation.module, |checker| checker.check_mutation_law(obligation, &assumed))?;
+            self.with_module_scope(&obligation.module, |checker| checker.check_mutation_law(obligation, &assumed))?;
         }
         self.mutation_laws_ready = true;
         Ok(())
     }
+    #[crate::grows_stack]
     fn mutation_finite_values(&mut self, cx: &mut StageCx, ty: &Ty, active: &mut Vec<Ty>) -> Result<Option<Vec<Value>>> {
         let ty = self.uni.zonk(ty);
         if active.contains(&ty) { return Ok(None); }
@@ -141,11 +134,11 @@ impl Checker {
         while let Some(id) = pending.pop() {
             if seen.contains(&id) { continue; }
             let actual = id.as_ref();
-            if assumed.contains(&actual.0) { return Ok(false); }
+            if assumed.contains(actual.as_str()) { return Ok(false); }
             // These are actual successful checker edges, including witnesses
             // erased from constructor runtime arguments before body retention.
             let mut owners = self.logical_refs.iter().filter(|((module, name), _)| {
-                actual.0.strip_prefix(module.as_str()).and_then(|tail| tail.strip_prefix('.')) == Some(name.as_str())
+                actual.as_str().strip_prefix(module.as_str()).and_then(|tail| tail.strip_prefix('.')) == Some(name.as_str())
             });
             if let Some((_, references)) = owners.next() {
                 pending.extend(references.iter().map(|(module, name)| Cow::Owned(fn_id(module, name))));
@@ -158,7 +151,7 @@ impl Checker {
             } else if let Some(instance) = self.instance_defs.iter().find(|instance| instance.id == *actual) {
                 pending.extend(instance.methods.iter().map(Cow::Borrowed));
             } else if !self.fns.iter().any(|definition| definition.id == *actual && (definition.prim.is_some() || definition.ctor.is_some())) {
-                return Err(Error::plain(format!("mutation law proof dependency requires an admitted checked pre-erasure body: {}", actual.0)));
+                return Err(Error::plain(format!("mutation law proof dependency requires an admitted checked pre-erasure body: {}", actual.symbol())));
             }
             seen.insert(id);
         }
@@ -167,6 +160,7 @@ impl Checker {
 
     // Checked pre-erasure bodies provide the runtime dependency cone; the
     // existing checked reference graph supplies erased proof dependencies.
+    #[crate::grows_stack]
     fn mutation_law_proof_dependencies<'a>(&'a self, term: &'a ECore, pending: &mut Vec<std::borrow::Cow<'a, GlobalId>>) -> Result<()> {
         match term {
             ECore::Global(id, _) => pending.push(std::borrow::Cow::Borrowed(id)),
@@ -203,10 +197,11 @@ impl Checker {
             ECore::DeclsQuote { holes, .. } | ECore::Perform { args: holes, .. } | ECore::Jump { args: holes, .. } => {
                 for hole in holes { self.mutation_law_proof_dependencies(hole, pending)?; }
             }
-            ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::Lam { body, .. } | ECore::PolyIntro { body, .. }
+            ECore::LitFold { body, .. } | ECore::WithRepr { body, .. } | ECore::At(_, body) | ECore::Lam { body, .. } | ECore::PolyIntro { body, .. }
             | ECore::DictProj(body, ..) | ECore::Proj(body, ..) | ECore::Demand(body, _)
             | ECore::LazyInit(_, body) | ECore::BoxInit(_, body, _) | ECore::BoxGet(body, _)
-            | ECore::BoxClear(body, _) | ECore::RefSet(_, body, _) | ECore::EffCheck(body, _) => {
+            | ECore::BoxClear(body, _) | ECore::RefSet(_, body, _) | ECore::EffCheck(body, _)
+            | ECore::AbortCleanup { body, .. } => {
                 self.mutation_law_proof_dependencies(body, pending)?;
             }
             ECore::Hole(_) | ECore::QuoteHole(_) | ECore::IdxPending(_) => {
@@ -223,9 +218,9 @@ impl Checker {
     fn check_mutation_law(&mut self, ob: &LawObligation, assumed: &HashSet<String>) -> Result<()> {
         let identity = format!("{}.{}", ob.class, ob.law);
         let arity = match identity.as_str() {
-            "Algebra.Commutative.Commutative.comm" => 2,
-            "Algebra.Semigroup.Semigroup.assoc" => 3,
-            "Algebra.Commutative.Idempotent.idempotent" => 1,
+            "algebra/commutative.Commutative.comm" => 2,
+            "algebra/semigroup.Semigroup.assoc" => 3,
+            "algebra/commutative.Idempotent.idempotent" => 1,
             _ => return Ok(()),
         };
         if self.module_params.get(&ob.module).is_some_and(|parameters| !parameters.is_empty()) { return Ok(()); }
@@ -237,7 +232,7 @@ impl Checker {
         let Ty::Prp(equation) = law else { return Ok(()) };
         let PTerm::Eq(lhs, rhs) = &*equation else { return Ok(()) };
         if binders.len() != arity || binders.iter().any(|(_, ty)| *ty != carrier) { return Ok(()); }
-        let scx = self.fold_scx.clone().unwrap_or_default();
+        let scx = self.fold_scx.as_ref().map(std::sync::Arc::clone).unwrap_or_default();
         let mut cx = StageCx::new(&scx);
         let Some(values) = self.mutation_finite_values(&mut cx, &carrier, &mut Vec::new())? else { return Ok(()) };
         let Some(product_size) = values.len().checked_pow(arity as u32) else { return Ok(()) };
@@ -245,7 +240,7 @@ impl Checker {
         let Some((initial, methods)) = self.mutation_law_context(&mut cx, ob, &map)? else { return Ok(()) };
         let dictionary = ob.scheme.ctx.iter().find_map(|(name, class)| {
             let selected = Self::subst_class(class, &map);
-            (selected.class == "Algebra.Semigroup.Semigroup" && selected.args == vec![carrier.clone()])
+            (selected.class == "algebra/semigroup.Semigroup" && selected.args == vec![carrier.clone()])
                 .then(|| initial.dictionaries.get(&dictionary_parameter(name))).flatten()
         });
         let Some(Value::Dict { methods: operations }) = dictionary else { return Ok(()) };
@@ -283,16 +278,29 @@ impl Checker {
     }
 
     fn check_generated_law_samples(&mut self, ob: &LawObligation, binders: &[(String, Ty)], lhs: &ITerm, rhs: &ITerm, map: &HashMap<String, Ty>) -> Result<Option<String>> {
-        self.with_law_scope(&ob.module, |checker| checker.generated_law_samples(ob, binders, lhs, rhs, map))
+        self.with_module_scope(&ob.module, |checker| checker.generated_law_samples(ob, binders, lhs, rhs, map))
     }
 
     fn generated_law_samples(&mut self, ob: &LawObligation, binders: &[(String, Ty)], lhs: &ITerm, rhs: &ITerm, map: &HashMap<String, Ty>) -> Result<Option<String>> {
-        let scx = self.fold_scx.clone().unwrap_or_default();
+        let scx = self.fold_scx.as_ref().map(std::sync::Arc::clone).unwrap_or_default();
         let mut cx = StageCx::new(&scx);
         let mut generators = Vec::new();
         for (_, carrier) in binders {
-            let wanted = ClassApp { class: "Effect.Test.Property.Sample".into(), args: vec![carrier.clone()] };
+            let wanted = ClassApp { class: "effect/test/property.Sample".into(), args: vec![carrier.clone()] };
             let selected = match self.solve(&wanted, &[], 0, ob.span) { Ok(Solved(selected)) => selected, _ => return Ok(None) };
+            if self.refine_view(carrier).is_some() {
+                let inst_refined = match &selected {
+                    DictExpr::Instance(id, ..) => self
+                        .instance_list
+                        .iter()
+                        .find(|i| i.base_id == *id)
+                        .is_some_and(|i| i.target.args.first().is_some_and(|h| self.refine_view(h).is_some())),
+                    _ => false,
+                };
+                if !inst_refined {
+                    return Ok(None);
+                }
+            }
             let dictionary = dict_expr_ecore(&selected);
             let own = HashSet::new();
             let dictionary = lower(&dictionary, &LowerCx::compile_time(self, &[], &own));
@@ -341,18 +349,19 @@ impl Checker {
         let mut lower_cx = LowerCx::compile_time(self, &[], &own);
         lower_cx.orig = numbering.into_iter().map(|(old, new)| (new, old)).collect();
         let body = lower(&body, &lower_cx);
-        let identity = GlobalId(format!("<law-predicate>.{}", self.lam_counter)); self.lam_counter += 1;
+        let stem = format!("<law-predicate>.{}.", self.current_module);
+        let identity = GlobalId::from_interned(format!("{stem}{}", self.next_name_index(&stem)).into());
         let arity = arguments.len() + 1;
-        cx.fns.insert(identity.0.clone(), FnDef { id: identity.clone(), params: (0..arity).map(|index| format!("p{index}")).collect(), body, prim: None, ctor: None, hints: Default::default(), meta: Default::default(), repr: Default::default() });
+        cx.fns.insert(identity.to_string(), FnDef { id: identity.clone(), params: (0..arity).map(|index| format!("p{index}")).collect(), body, prim: None, ctor: None, hints: Default::default(), meta: Default::default(), repr: Default::default() });
         let predicate = Value::Clos { fn_id: identity, env: Vec::new(), args: arguments, arity };
         let result = crate::property_laws::check_generated_law(&generators, predicate, |name, args|
-            self.eval_fn(&mut cx, &GlobalId(name.into()), args).map_err(|error| error.to_string()))
+            self.eval_fn(&mut cx, &GlobalId::from_interned(name.into()), args).map_err(|error| error.to_string()))
             .map_err(|error| Error::at(ob.span, format!("native generated law check failed: {error}")))?;
         match result {
-            Value::Adt { ctor, fields, .. } if ctor == "Data.Core.Ok" && fields.len() == 1 => Ok(Some(format!("checked (native Sample generator, {} trials; sampled, not universal)", law_value_render(&fields[0])))),
-            Value::Adt { ctor, fields, .. } if ctor == "Data.Core.Err" && fields.len() == 1 => {
+            Value::Adt { ctor, fields, .. } if ctor == "data/core.Ok" && fields.len() == 1 => Ok(Some(format!("checked (native Sample generator, {} trials; sampled, not universal)", law_value_render(&fields[0])))),
+            Value::Adt { ctor, fields, .. } if ctor == "data/core.Err" && fields.len() == 1 => {
                 let Value::Adt { ctor, fields, .. } = &fields[0] else { return Err(Error::at(ob.span, "native property check returned malformed failure")) };
-                if ctor != "Effect.Test.Property.PropFailure" || fields.len() != 5 { return Err(Error::at(ob.span, "native property check returned malformed PropFailure")); }
+                if ctor != "effect/test/property.PropFailure" || fields.len() != 5 { return Err(Error::at(ob.span, "native property check returned malformed PropFailure")); }
                 Err(Error::at(ob.span, format!("instance `{}.{}` breaks class law `{}.{}`: native generated counterexample: trial={}, witness={}, shrunk witness {}, shrink count {}, replay choices {}", ob.module, ob.instance, ob.class, ob.law, law_value_render(&fields[0]), law_value_render(&fields[1]), law_value_render(&fields[2]), law_value_render(&fields[3]), law_value_render(&fields[4]))))
             }
             _ => Err(Error::at(ob.span, "native property check returned a malformed Result")),

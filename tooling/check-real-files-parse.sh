@@ -81,7 +81,7 @@ parse_group() {
 }
 
 surface_files() {
-  find "$root/seed/prelude" "$root/examples/source" -name '*.cinch' | sort
+  find "$root/packages/stdlib" "$root/examples/source" -name '*.cinch' | sort
 }
 
 core_files() {

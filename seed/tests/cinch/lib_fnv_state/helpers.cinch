@@ -1,0 +1,122 @@
+-- | Runtime consumers for independent scalar checkpoints and streaming behavior.
+import text/fnv/state as state
+import effect/fnv as fnv
+import effect/stream as stream
+import data/bytes as bytes
+import data/list as list
+import text/fnv/state (
+  State, fnv32, fnv32a, fnv64, fnv64a, fnv128, fnv128a, update, reset, block-size, word32, word64,
+  words128, save, append-save, load, InvalidFnvStateIdentifier, InvalidFnvStateSize)
+import text/binary (BigEndian, u32, u64)
+import text/hex (decode)
+import data/machine (wrapping-i64-to-u64, wrapping-add-u64)
+import effect/fnv (writer-state, hashing-writer)
+import effect/stream (ByteReader, ShortWrite, InvalidCount, InvalidChunkSize, reader, read, reader-from-string)
+-- | Select one of six fixed-width variants in fixture order.
+initial: Nat -> State
+initial n = if n == 0 then fnv32 else if n == 1 then fnv32a else if n == 2 then fnv64 else if n == 3 then fnv64a else if n == 4 then fnv128 else fnv128a
+-- | Convert independently recorded hexadecimal fixture bytes into a runtime buffer.
+input: String -> Bytes
+input text = case decode text of Ok b -> b; Err error -> bytes/new 0
+-- | Compare full byte contents, including all high and low hash bits.
+same: Bytes -> Bytes -> Bool
+same a b = eq-i64 (bytes/compare a b) 0
+-- | Conjoin bounded batches of runtime fixture observations.
+all: list/List Bool -> Bool
+all checks = case checks of list/Nil -> True; list/Cons first rest -> first && all rest
+-- | Copy one checked interval without retaining mutable aliases.
+part: Bytes -> Nat -> Nat -> Bytes
+part b start count = if start + count <= bytes/len b then
+  let out = bytes/new count in let copied = copy-range out b 0 start count in out
+  else bytes/new 0
+-- | Confirm numeric observations use the exact width and do not truncate wider states.
+numeric: Nat -> State -> Bytes -> Bool
+numeric variant state expected =
+  if variant < 2 then (case word32 state of Some word -> same (u32 BigEndian word) expected; None -> False)
+    && (case word64 state of None -> True; other -> False) && (case words128 state of None -> True; other -> False)
+  else if variant < 4 then (case word64 state of Some word -> same (u64 BigEndian word) expected; None -> False)
+    && (case word32 state of None -> True; other -> False) && (case words128 state of None -> True; other -> False)
+  else (case words128 state of Some (high, low) -> same (u64 BigEndian high) (part expected 0 8) && same (u64 BigEndian low) (part expected 8 8); None -> False)
+    && (case word32 state of None -> True; other -> False) && (case word64 state of None -> True; other -> False)
+-- | Save and independently resume every possible two-chunk split, retaining the prefix branch.
+splits: State -> Bytes -> Bytes -> Nat -> Bool
+splits base raw expected split = if split <= bytes/len raw then
+  let prefix = update base (part raw 0 split) in
+  let saved = save prefix in
+  case load base saved of
+    Err error -> False
+    Ok loaded -> same (state/sum (update loaded (part raw split (bytes/len raw - split)))) expected
+      && same (save prefix) saved && splits base raw expected (split + 1)
+  else True
+-- | Observe digest, checkpoint, reset, append and mid-stream checkpoints against independent bytes.
+valid-case: Nat -> String -> String -> String -> String -> Nat -> String -> String -> String -> Bool
+valid-case variant raw digest initial-save saved mid checkpoint appended appended-save =
+  let base = initial variant in let bytes = input raw in let expected = input digest in
+  let state = update base bytes in
+  same (state/sum state) expected && same (save state) (input saved)
+    && same (save base) (input initial-save) && same (save (reset state)) (input initial-save)
+    && state/size state == wrapping-i64-to-u64 (len-i64 expected) && block-size state == 1
+    && same (save (update base (part bytes 0 mid))) (input checkpoint)
+    && same (state/append (input "aabbcc") state) (input appended)
+    && same (append-save (input "aabbcc") state) (input appended-save)
+    && numeric variant state expected && splits base bytes expected 0
+-- | Resume an arbitrary externally supplied state and compare its resulting complete digest.
+restore-case: Nat -> String -> String -> String -> Bool
+restore-case variant saved raw digest = case load (initial variant) (input saved) of
+  Err error -> False
+  Ok state -> same (state/sum (update state (input raw))) (input digest)
+-- | Classify independent malformed checkpoints, retaining both precise expected and actual lengths.
+load-case: Nat -> String -> Nat -> Bool
+load-case variant saved kind = let b = input saved in let base = initial variant in
+  case load base b of
+    Ok state -> kind == 0 && same (save state) b
+    Err InvalidFnvStateIdentifier -> kind == 1
+    Err (InvalidFnvStateSize expected actual) -> kind == 2 && expected == wrapping-add-u64 4 (state/size base) && actual == wrapping-i64-to-u64 (len-i64 b)
+-- | Mutate every returned or supplied byte carrier after consumption and retain earlier scalar states.
+aliases: Bool
+aliases = let raw = to-bytes "hello" in let state = update fnv128a raw in
+  let saved = save state in let observed = state/sum state in
+  let changed-input = if 0 < bytes/len raw then bytes/set raw 0 0 else () in
+  let changed-digest = if 0 < bytes/len observed then bytes/set observed 0 0 else () in
+  case load fnv128a saved of
+    Err error -> False
+    Ok loaded -> let changed-save = if 0 < bytes/len saved then bytes/set saved 0 0 else () in
+      same (state/sum loaded) (state/sum state)
+        && same (state/sum state) (state/sum (update fnv128a (to-bytes "hello")))
+-- | Explicit writes accept full chunks, preserve earlier handles and allow reset/continued hashing.
+streams: forall r. [IO r] Bool
+streams = let writer = fnv/writer fnv64a in
+  case fnv/write writer (to-bytes "hello") of
+    (n, next) -> case fnv/write next (bytes/new 0) of
+      (empty-count, advanced) -> n == 5 && empty-count == 0
+        && same (state/sum (writer-state writer)) (state/sum fnv64a)
+        && same (state/sum (writer-state advanced)) (state/sum (update fnv64a (to-bytes "hello")))
+-- | Supply one prefix, then a source error whose advanced continuation is separately readable.
+failing: ByteReader
+failing = reader (\n -> (Ok (to-bytes "ab"), reader (\m -> (Err (ShortWrite 7 3), reader-from-string "z"))))
+-- | A source failure retains the hash of its accepted prefix and the exact advanced source.
+copy-failure: forall r. [IO r] Bool
+copy-failure = case fnv/copy 2 failing (fnv/writer fnv32) of
+  (Err (ShortWrite required accepted), (source, writer)) -> required == 7 && accepted == 3
+    && same (state/sum (writer-state writer)) (state/sum (update fnv32 (to-bytes "ab")))
+    && (case read source 1 of (Ok bytes, next) -> same bytes (to-bytes "z"); other -> False)
+  other -> False
+-- | Reject zero chunks without advancing the reader or changing the hash.
+zero-copy: forall r. [IO r] Bool
+zero-copy = case fnv/copy 0 (reader-from-string "a") (fnv/writer fnv32a) of
+  (Err InvalidChunkSize, (source, writer)) -> same (state/sum (writer-state writer)) (state/sum fnv32a)
+    && (case read source 1 of (Ok bytes, next) -> same bytes (to-bytes "a"); other -> False)
+  other -> False
+-- | Invalid source counts do not hash the oversized chunk; its returned continuation is preserved.
+invalid-reader: forall r. [IO r] Bool
+invalid-reader = let source = reader (\n -> (Ok (to-bytes "bad"), reader-from-string "x")) in
+  case fnv/copy 1 source (fnv/writer fnv64) of
+    (Err (InvalidCount requested actual), (next, writer)) -> requested == 1 && actual == 3
+      && same (state/sum (writer-state writer)) (state/sum fnv64)
+      && (case read next 1 of (Ok bytes, after) -> same bytes (to-bytes "x"); other -> False)
+    other -> False
+-- | Generic writer callbacks compose with existing copy and byte-count validation.
+generic-writer: forall r. [IO r] Bool
+generic-writer = case stream/copy 3 (reader-from-string "abcdefg") (hashing-writer fnv128) of
+  (Ok count, (source, sink)) -> count == 7 && (case stream/write sink (to-bytes "tail") of (Ok accepted, advanced) -> accepted == 4; other -> False)
+  other -> False

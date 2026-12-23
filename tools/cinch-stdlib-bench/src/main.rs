@@ -112,7 +112,7 @@ fn closure(root:&Path,source:&str,overrides:&BTreeMap<String,PathBuf>)->Result<B
     let mut found=BTreeMap::new(); let mut queue=vec![source.to_string()];
     while let Some(src)=queue.pop(){for module in stdlib_closure::imported_modules(src.as_bytes()){
         if base.contains(&module)||found.contains_key(&module){continue}
-        let p=overrides.get(&module).cloned().unwrap_or_else(||root.join("seed/prelude").join(format!("{}.cinch",module.replace('.',"/"))));
+        let p=overrides.get(&module).cloned().unwrap_or_else(||root.join("packages/stdlib").join(format!("{}.cinch",module.replace('.',"/"))));
         let src=io(fs::read_to_string(&p)).map_err(|e|format!("missing source dependency {module}: {e}"))?;
         found.insert(module,p); queue.push(src);
     }}

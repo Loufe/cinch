@@ -7,10 +7,10 @@ use cinch::driver::{DriverOptions, Mode};
 use serde_json::Value;
 use std::{path::PathBuf, process::{Command, Output}};
 
-const FINITE: &str = include_str!("../prelude/Data/Finite.cinch");
-const COMMUTATIVE: &str = include_str!("../prelude/Algebra/Commutative.cinch");
-const PROPERTY: &str = include_str!("../prelude/Effect/Test/Property.cinch");
-const MUTATE: &str = include_str!("../prelude/Effect/Test/Mutate.cinch");
+const FINITE: &str = include_str!("../../packages/stdlib/data/finite.cinch");
+const COMMUTATIVE: &str = include_str!("../../packages/stdlib/algebra/commutative.cinch");
+const PROPERTY: &str = include_str!("../../packages/stdlib/effect/test/property.cinch");
+const MUTATE: &str = include_str!("../../packages/stdlib/effect/test/mutate.cinch");
 
 struct Frontends {
     seed: PathBuf,
@@ -56,10 +56,10 @@ struct Fixture { directory: PathBuf }
 impl Fixture {
     fn new(tag: &str, source: &str) -> Self {
         Self { directory: common::project(tag, &[
-            ("Data.Finite.cinch", FINITE),
-            ("Algebra.Commutative.cinch", COMMUTATIVE),
-            ("Effect.Test.Property.cinch", PROPERTY),
-            ("Effect.Test.Mutate.cinch", MUTATE),
+            ("data/finite.cinch", FINITE),
+            ("algebra/commutative.cinch", COMMUTATIVE),
+            ("effect/test/property.cinch", PROPERTY),
+            ("effect/test/mutate.cinch", MUTATE),
             ("Main.cinch", source),
         ]) }
     }
@@ -74,40 +74,7 @@ impl Drop for Fixture {
 }
 
 fn sample_source(implementation: &str) -> String {
-    format!(r#"
-module NativeDictionarySample where
-  import Data.Bool
-  import Data.String
-  import Data.Int
-  import Data.Nat
-  import Data.Option
-  import Effect.Test.Property
-
-  data Tick where
-    Tick :: String -> Int -> Tick
-
-  signature Stable a where
-    stable :: a -> a
-    law stable-id :: (x :: a) -> Eq (stable x) x
-
-  implicit instance Sample_Tick :: Sample Tick where
-    sample =
-      let suffix = pack ['!'] in
-      gen-map (\draw ->
-        Tick (string-concat (pack ['o', 'k']) suffix) (nat-to-int draw)) (gen-nat 3)
-
-  implicit instance Stable_Tick :: Stable Tick where
-    {implementation}
-
-  main :: Unit -> Int
-  main _ =
-    let generator = (sample :: Gen Tick) in
-    case gen-run-replay [0] generator of
-      Some (Tick first-label first, _) -> case gen-run-replay [1] generator of
-        Some (Tick second-label second, _) -> if first-label == "ok!" && second-label == "ok!" && first == 0 && second == 1 then 0 else 91
-        None -> 92
-      None -> 93
-"#)
+    common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_native_dictionary_evaluator", "sample_source"), &[("implementation", &(implementation).to_string())])
 }
 
 #[test]
@@ -129,53 +96,14 @@ fn strict_sample_field_retains_allocated_string_across_actual_generator_callback
     }
 }
 
-const BYTE_ORDER_PLUGIN: &str = r#"
-module NativeByteOrder where
-  import Data.Bool
-  import Data.Bytes
-  import Data.List
-  import Data.Machine
-  import Data.Nat
-  import Effect.Test.Mutate
-  export observed-order, ordered-drop
-
-  observed-order :: Unit -> Nat
-  observed-order _ =
-    let buffer = bytes-new 1 in
-    if 0 < bytes-len buffer then
-      let make = \_ -> let written = bytes-set buffer 0 1 in (\next -> next) in
-      make () (bytes-get buffer 0)
-    else 99
-
-  #[mutator]
-  ordered-drop :: MutateCtx -> CoreExpr -> List Mutant
-  ordered-drop _ expression = case (expression, core-value wrapping-add-u8) of
-    (CCall _ (CGlobal _ actual) [left, _], CGlobal _ expected) ->
-      if symbol-equal actual expected && observed-order () == 1 then
-        [mutant "native partial application precedes the next byte read" left]
-      else []
-    _ -> []
-
-module NativeByteOrderConsumer where
-  import Data.Bool
-  import Data.Machine
-  import NativeByteOrder as Native
-
-  #[check_mutations(mutators = [Native.ordered-drop])]
-  subject :: U8 -> U8
-  subject value = wrapping-add-u8 value 1
-
-  proof subject-changes :: (value :: U8) -> Eq (ne-u8 (subject value) value) True
-  proof subject-changes value = by bv_decide
-
-  main :: Unit -> Int
-  main _ = if Native.observed-order () == 1 then 0 else 94
-"#;
+fn byte_order_plugin_src() -> &'static str {
+    common::cinch_corpus::source("bootstrap_native_dictionary_evaluator", "byte_order_plugin")
+}
 
 #[test]
 fn native_partial_application_precedes_the_next_argument_byte_read() {
     let frontends = Frontends::required();
-    let fixture = Fixture::new("native-dictionary-cbv", BYTE_ORDER_PLUGIN);
+    let fixture = Fixture::new("native-dictionary-cbv", byte_order_plugin_src());
     fixture.run_seed();
     for staged in [false, true] {
         let output = frontends.mutate(&fixture, staged);

@@ -181,7 +181,7 @@ impl Graph {
             let address = graph.nodes[index].address;
             let header = graph.nodes[index].header;
             let kind = block::kind(header);
-            if !(block::KIND_CTOR..=block::KIND_LAST).contains(&kind) || kind == block::KIND_TVAR {
+            if !(block::KIND_CTOR..=block::KIND_LAST).contains(&kind) || kind == block::KIND_TVAR || kind == block::KIND_FINALIZED {
                 return None;
             }
             let scan = unsafe { block::Scan::of(address as *const u8, header) };

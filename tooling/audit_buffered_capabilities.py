@@ -10,29 +10,29 @@ import subprocess
 
 ROOT=Path(__file__).resolve().parents[1]
 READER={
-    'Buffered':['buffered-reader-buffered'], 'Discard':['buffered-discard'],
-    'Peek':['buffered-peek'], 'Read':['buffered-read','buffered-read-into'],
-    'ReadByte':['buffered-read-byte'], 'ReadBytes':['buffered-read-bytes'],
-    'ReadLine':['buffered-read-line'], 'ReadRune':['buffered-read-rune'],
-    'ReadSlice':['buffered-read-slice'],
-    'ReadString':['buffered-read-string','TextEvent'],
-    'Reset':['buffered-reader-reset','buffered-reader-reset-self'],
-    'Size':['buffered-reader-size'], 'UnreadByte':['buffered-unread-byte'],
-    'UnreadRune':['buffered-unread-rune'], 'WriteTo':['buffered-write-to'],
+    'Buffered':['buffered'], 'Discard':['discard'],
+    'Peek':['peek'], 'Read':['read','read-into'],
+    'ReadByte':['read-byte'], 'ReadBytes':['read-bytes'],
+    'ReadLine':['read-line'], 'ReadRune':['read-rune'],
+    'ReadSlice':['read-slice'],
+    'ReadString':['read-string','TextEvent'],
+    'Reset':['reset','reset-self'],
+    'Size':['size'], 'UnreadByte':['unread-byte'],
+    'UnreadRune':['unread-rune'], 'WriteTo':['write-to'],
 }
 WRITER={
-    'Available':['buffered-writer-available'],
-    'AvailableBuffer':['buffered-writer-space','buffer-space-capacity','buffer-space-append','buffer-space-reserve','buffer-space-bytes','buffered-write-space'],
-    'Buffered':['buffered-writer-buffered'], 'Flush':['buffered-flush'],
-    'ReadFrom':['buffered-read-from'], 'Reset':['buffered-writer-reset','buffered-writer-reset-self'],
-    'Size':['buffered-writer-size'], 'Write':['buffered-write'],
-    'WriteByte':['buffered-write-byte'], 'WriteRune':['buffered-write-rune','buffered-write-char'],
-    'WriteString':['buffered-write-text','buffered-write'],
+    'Available':['available'],
+    'AvailableBuffer':['space','buffer-space-capacity','buffer-space-append','buffer-space-reserve','buffer-space-bytes','write-space'],
+    'Buffered':['buffered'], 'Flush':['flush'],
+    'ReadFrom':['read-from'], 'Reset':['reset','reset-self'],
+    'Size':['size'], 'Write':['write'],
+    'WriteByte':['write-byte'], 'WriteRune':['write-rune','write-char'],
+    'WriteString':['write-text','write'],
 }
 SCANNER={
-    'Buffer':['scanner-buffer','scanner-buffer-size'], 'Bytes':['scanner-bytes','scanner-token'],
-    'Err':['scanner-error'], 'Scan':['scanner-next'], 'Split':['scanner-split'],
-    'Text':['scanner-text','scanner-bytes'],
+    'Buffer':['buffer','buffer-size'], 'Bytes':['bytes','token'],
+    'Err':['error'], 'Scan':['next'], 'Split':['split'],
+    'Text':['text','bytes'],
 }
 ERRORS={
     'ErrAdvanceTooFar':'Effect.Scanner.Split.ScanAdvanceTooFar',
@@ -94,7 +94,7 @@ def route(row: str) -> dict:
 
 def implemented(symbol: str) -> bool:
     """Distinguish a planned operation from a declaration that is actually present in owned source."""
-    home,name=symbol.rsplit('.',1);path=ROOT/'seed/prelude'/(home.replace('.','/')+'.cinch')
+    home,name=symbol.rsplit('.',1);path=ROOT/'packages/stdlib'/(home.replace('.','/')+'.cinch')
     if not path.exists():return False
     return bool(re.search(r'^\s+(?:(?:data|prim)\s+)?'+re.escape(name)+r'(?:\s+[^\n:=]+)?\s*(?:::|where)',path.read_text(),re.M))
 

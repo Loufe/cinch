@@ -1,0 +1,153 @@
+
+import net/quic/pacer as pacer
+import net/quic/recovery as recovery
+import net/quic/bbr as bbr
+import data/bool
+import data/machine
+import data/option
+import engine/types
+import net/quic/ack-map
+import net/quic/recovery (pn-space-app, on-ack-received, pto-duration-ns, bytes-in-flight)
+import net/quic/bbr (on-ack, pacing-rate, CubicState, cubic-new, cubic-destroy, cubic-on-ack)
+import net/quic/pacer (can-send-now, burst-budget, next-send-time-ns)
+import prim/atomic
+
+#[inline(always)] #[no-alloc] d-addr: U64 -> U64 -> I64
+d-addr base off = wrapping-u64-to-i64 (wrapping-add-u64 base off)
+
+#[inline(always)] #[no-alloc]
+store-ackmap: U64 -> AckMap -> [MVar] Unit
+store-ackmap ab m = do
+  _ <- raw-store-u64 (d-addr ab 0) m.ack-largest
+  _ <- raw-store-u64 (d-addr ab 8) m.ack-largest-recv-ns
+  _ <- raw-store-u64 (d-addr ab 16) m.ack-w0
+  _ <- raw-store-u64 (d-addr ab 24) m.ack-w1
+  _ <- raw-store-u64 (d-addr ab 32) m.ack-w2
+  _ <- raw-store-u64 (d-addr ab 40) m.ack-w3
+  _ <- raw-store-u32 (d-addr ab 48) m.ack-eliciting-pending
+  _ <- raw-store-u8 (d-addr ab 52) m.ack-has-any
+  ()
+
+#[inline(always)] #[no-alloc]
+load-ackmap: U64 -> [MVar] AckMap
+load-ackmap ab =
+  AckMap
+    (raw-load-u64 (d-addr ab 0))
+    (raw-load-u64 (d-addr ab 8))
+    (raw-load-u64 (d-addr ab 16))
+    (raw-load-u64 (d-addr ab 24))
+    (raw-load-u64 (d-addr ab 32))
+    (raw-load-u64 (d-addr ab 40))
+    (raw-load-u32 (d-addr ab 48))
+    (raw-load-u8 (d-addr ab 52))
+    0 0
+
+#[inline(always)] #[no-alloc]
+store-pacer: U64 -> pacer/State -> [MVar] Unit
+store-pacer pb p = do
+  _ <- raw-store-u64 (d-addr pb 0) p.pacer-next-release
+  _ <- raw-store-u64 (d-addr pb 8) p.pacer-tokens
+  _ <- raw-store-u64 (d-addr pb 16) p.pacer-frac-num
+  _ <- raw-store-u64 (d-addr pb 24) p.pacer-last-update-ns
+  _ <- raw-store-u64 (d-addr pb 32) p.pacer-max-ahead
+  _ <- raw-store-u32 (d-addr pb 40) p.pacer-mtu-val
+  _ <- raw-store-u32 (d-addr pb 44) p.pacer-max-burst
+  ()
+
+#[inline(always)] #[no-alloc]
+load-pacer: U64 -> [MVar] pacer/State
+load-pacer pb =
+  pacer/State
+    (raw-load-u64 (d-addr pb 0))
+    (raw-load-u64 (d-addr pb 8))
+    (raw-load-u64 (d-addr pb 16))
+    (raw-load-u64 (d-addr pb 24))
+    (raw-load-u64 (d-addr pb 32))
+    (raw-load-u32 (d-addr pb 40))
+    (raw-load-u32 (d-addr pb 44))
+
+-- Kept to 7 scalar/handle register arguments so `tailcc` runs 50,000 iterations in O(1) stack.
+#[no-alloc]
+hot-loop: recovery/State -> bbr/State -> CubicState -> U64 -> U64 -> U64 -> U64 -> [MVar] U64
+hot-loop rec bbr cub dma i total now = do
+  case ge-u64 i total of
+    True -> raw-load-u64 (d-addr dma 384)
+    False -> do
+      let scratch = wrapping-u64-to-i64 dma
+      let ab = wrapping-add-u64 dma 256
+      let pb = wrapping-add-u64 dma 320
+      am <- load-ackmap ab
+      pacer <- load-pacer pb
+      let pn = wrapping-add-u64 i 1
+      rate <- pacing-rate bbr
+      let _ = can-send-now pacer now rate 1200
+      let _ = burst-budget pacer now rate
+      let _ = next-send-time-ns pacer now rate
+      let pacer2 = pacer/on-packet-sent pacer now rate 1200
+      _ <- store-pacer pb pacer2
+      _ <- recovery/on-packet-sent rec pn-space-app pn 1200 now 1 1
+      let recv-t = wrapping-add-u64 now 10000
+      let am-res = on-recv-checked am pn recv-t 1
+      let am2 = recv-map am-res
+      _ <- store-ackmap ab am2
+      let fr = first-range am2
+      _ <- extract-ranges-raw am2 scratch 8
+      let ack-t = wrapping-add-u64 now 20000
+      o <- on-ack-received rec pn-space-app pn 0 0 ack-t
+      bif <- bytes-in-flight rec
+      _ <- on-ack bbr o.ack-out-acked-bytes o.ack-out-lost-bytes bif o.ack-out-delivered-bytes o.ack-out-delivered-ns o.ack-out-prior-delivered-bytes o.ack-out-prior-delivered-ns o.ack-out-latest-rtt-ns o.ack-out-is-app-limited ack-t
+      rtt <- recovery/rtt rec
+      _ <- cubic-on-ack cub o.ack-out-acked-bytes o.ack-out-largest-acked-pn o.ack-out-latest-rtt-ns rtt.rtt-smoothed-ns ack-t o.ack-out-prior-sent-ns
+      _ <- pto-duration-ns rec
+      acc <- raw-load-u64 (d-addr dma 384)
+      _ <- raw-store-u64 (d-addr dma 384) (wrapping-add-u64 acc (wrapping-add-u64 o.ack-out-acked-bytes fr))
+      hot-loop rec bbr cub dma (wrapping-add-u64 i 1) total (wrapping-add-u64 now 25000)
+
+main: [IO, MVar] Int
+main = do
+  dma <- engine-dma-alloc 4096 4096
+  case eq-u64 dma 0 of
+    True -> 99
+    False -> do
+      rec-opt <- recovery/new 1024
+      bbr-opt <- bbr/new 1200 0
+      cub-opt <- cubic-new 1200
+      case (rec-opt, bbr-opt, cub-opt) of
+        (Some rec, Some bbr, Some cub) -> do
+          _ <- store-ackmap (wrapping-add-u64 dma 256) (empty ())
+          _ <- store-pacer (wrapping-add-u64 dma 320) (pacer/init 1200 0)
+          _ <- raw-store-u64 (d-addr dma 384) 0
+          -- Warm up 1 iteration so initial states are active, then reset thread counters
+          _ <- hot-loop rec bbr cub dma 0 1 0
+          _ <- engine-thread-counters-reset ()
+          acc <- hot-loop rec bbr cub dma 1 50001 50000
+          allocs <- engine-thread-alloc-count ()
+          atomic-rcs <- engine-thread-atomic-rc-count ()
+          bif <- bytes-in-flight rec
+          _ <- recovery/destroy rec
+          _ <- bbr/destroy bbr
+          _ <- cubic-destroy cub
+          _ <- engine-dma-free dma 4096
+          if eq-u64 acc 0 then 10
+            else if ne-u64 bif 0 then 11
+            else if ne-u64 allocs 0 then 12
+            else if ne-u64 atomic-rcs 0 then 13
+            else 0
+        (Some rec, Some bbr, None) -> do
+          _ <- recovery/destroy rec
+          _ <- bbr/destroy bbr
+          _ <- engine-dma-free dma 4096
+          90
+        (Some rec, None, Some cub) -> do
+          _ <- recovery/destroy rec
+          _ <- cubic-destroy cub
+          _ <- engine-dma-free dma 4096
+          91
+        (None, Some bbr, Some cub) -> do
+          _ <- bbr/destroy bbr
+          _ <- cubic-destroy cub
+          _ <- engine-dma-free dma 4096
+          92
+        _ -> do
+          _ <- engine-dma-free dma 4096
+          93

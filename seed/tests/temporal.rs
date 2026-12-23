@@ -83,16 +83,7 @@ fn write_project(files: &[(&str, &str)]) -> PathBuf {
 
 /// The mutating loop every safety and recurrence case runs over: one
 /// `refSet` step per iteration, then the recursive call.
-const LOOP: &str = r#"
-module Main where
-  countdown :: forall region. Mut region Nat -> Int -> Nat
-  countdown m n =
-    if n == 0
-    then copyOut m
-    else
-      let u = refSet m 3 in
-      countdown m (n - 1)
-"#;
+fn loop_src() -> &'static str { common::cinch_corpus::source("temporal", "loop") }
 
 // -------------------------------------------------------------- safety
 
@@ -100,16 +91,7 @@ module Main where
 fn safety_invariant_holds_across_a_mutating_loop() {
     expect_checks(
         "safety-loop",
-        &format!(
-            "{LOOP}
-  contract safety loopInv for countdown where
-    always = (copyOut m < 5)
-    assume = (copyOut m < 5)
-
-  main :: Int
-  main = 0
-"
-        ),
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("temporal", "safety_invariant_holds_across_a_mutating_loop"), &[("_n_LOOP", &(loop_src()).to_string())]),
     );
 }
 
@@ -124,16 +106,7 @@ fn safety_invariant_holds_across_a_mutating_loop() {
 /// path from the source spelling to the verified proposition.
 #[test]
 fn contract_formula_comparison_elaborates_through_a_loaded_interface() {
-    let src = format!(
-        "{LOOP}
-  contract safety loopInv for countdown where
-    always = (copyOut m < 5)
-    assume = (copyOut m < 5)
-
-  main :: Int
-  main = 0
-"
-    );
+    let src = common::cinch_corpus::fill(&common::cinch_corpus::source("temporal", "contract_formula_comparison_elaborates_through_a_loaded_interface"), &[("_n_LOOP", &(loop_src()).to_string())]);
     // The frontend the suite selected. Under a staged compiler this is the
     // self-hosted checker driven with the base interfaces manifest, which is
     // the configuration the failure appeared in.
@@ -151,23 +124,7 @@ fn contract_formula_comparison_elaborates_through_a_loaded_interface() {
 fn safety_violating_write_rejects_naming_the_step() {
     // The loop writes 9, which falsifies the invariant at that write: the
     // error names the step (the write's site).
-    let src = r#"
-module Main where
-  countdown :: forall region. Mut region Nat -> Int -> Nat
-  countdown m n =
-    if n == 0
-    then copyOut m
-    else
-      let u = refSet m 9 in
-      countdown m (n - 1)
-
-  contract safety loopInv for countdown where
-    always = (copyOut m < 5)
-    assume = (copyOut m < 5)
-
-  main :: Int
-  main = 0
-"#;
+    let src = common::cinch_corpus::source("temporal", "safety_violating_write_rejects_naming_the_step");
     expect_err(
         "safety-violated",
         src,
@@ -186,20 +143,7 @@ fn safety_undecidable_step_is_refused_never_trusted() {
     // that step: refused by name (the D113 discipline), never assumed.
     expect_err(
         "safety-undecidable",
-        r#"
-module Main where
-  countdown :: forall region. Mut region Nat -> Nat -> Nat
-  countdown m x =
-    let u = refSet m x in
-    copyOut m
-
-  contract safety undecidable for countdown where
-    always = (copyOut m < 5)
-    assume = (copyOut m < 5)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("temporal", "safety_undecidable_step_is_refused_never_trusted"),
         &[
             "temporal safety",
             "refused",
@@ -214,15 +158,7 @@ fn safety_without_establishment_is_rejected_naming_the_fix() {
     // state its establishment.
     expect_err(
         "safety-unbased",
-        &format!(
-            "{LOOP}
-  contract safety loopInv for countdown where
-    always = (copyOut m < 5)
-
-  main :: Int
-  main = 0
-"
-        ),
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("temporal", "safety_without_establishment_is_rejected_naming_the_fix"), &[("_n_LOOP", &(loop_src()).to_string())]),
         &[
             "temporal safety",
             "has no establishment for `always (copyOut m < 5)`",
@@ -237,18 +173,7 @@ fn safety_formula_must_read_borrowed_state() {
     // a formula over immutable data reads no state.
     expect_err(
         "safety-stateless",
-        r#"
-module Main where
-  countdown :: forall region. Mut region Nat -> Int -> Nat
-  countdown m n = copyOut m
-
-  contract safety stateless for countdown where
-    always = (n < 5)
-    assume = (n < 5)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("temporal", "safety_formula_must_read_borrowed_state"),
         &["temporal safety", "reads no borrowed state"],
     );
 }
@@ -262,23 +187,7 @@ fn stability_facts_survive_non_touching_transitions() {
     // survives every transition.
     expect_checks(
         "stability-spared",
-        r#"
-module Main where
-  writer :: forall r. Mut r Nat -> Unit
-  writer b = refSet b 7
-
-  prog :: forall r1 r2. Mut r1 Nat -> Mut r2 Nat -> Nat
-  prog a b =
-    let u = writer b in
-    let v = refSet b 9 in
-    copyOut a
-
-  contract stability stays for prog where
-    stable = (copyOut a < 5)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("temporal", "stability_facts_survive_non_touching_transitions"),
     );
 }
 
@@ -288,19 +197,7 @@ fn stability_facts_die_on_a_touching_write() {
     // the evidence-invalidation rule named.
     expect_err(
         "stability-killed",
-        r#"
-module Main where
-  prog :: forall r1 r2. Mut r1 Nat -> Mut r2 Nat -> Nat
-  prog a b =
-    let u = refSet a 9 in
-    copyOut a
-
-  contract stability stays for prog where
-    stable = (copyOut a < 5)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("temporal", "stability_facts_die_on_a_touching_write"),
         &[
             "temporal stability",
             "dies at the step at 5:",
@@ -312,14 +209,7 @@ module Main where
 // ------------------------------------------------------------ liveness
 
 /// The structured spawn/join scope every liveness case runs over.
-const WORK: &str = r#"
-module Main where
-  work :: forall r. using (io :: Io r) => Unit ->{Async r, Cancel r, Diverge} Result LoadError (Nat, Nat)
-  work u = withScope $ \s -> do
-    h <- spawn s (\() -> Ok 20)
-    h2 <- spawn s (\() -> Ok 2)
-    joinAllOrCancel s h h2
-"#;
+fn work_src() -> &'static str { common::cinch_corpus::source("temporal", "work") }
 
 #[test]
 fn liveness_join_completes_within_the_spawn_scope() {
@@ -327,16 +217,7 @@ fn liveness_join_completes_within_the_spawn_scope() {
     // before the scope exits.
     expect_checks(
         "liveness-joined",
-        &format!(
-            "{WORK}
-  contract liveness joinsRun for work where
-    eventually = (joined)
-    assume = \"scheduler-fair\"
-
-  main :: Int
-  main = 0
-"
-        ),
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("temporal", "liveness_join_completes_within_the_spawn_scope"), &[("_n_WORK", &(work_src()).to_string())]),
     );
 }
 
@@ -346,16 +227,7 @@ fn liveness_cleanup_runs_within_the_spawn_scope() {
     // tasks' cleanup through the join/cancel discipline.
     expect_checks(
         "liveness-cleanup",
-        &format!(
-            "{WORK}
-  contract liveness cleanupRuns for work where
-    eventually = (cleanup)
-    assume = \"scheduler-fair\"
-
-  main :: Int
-  main = 0
-"
-        ),
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("temporal", "liveness_cleanup_runs_within_the_spawn_scope"), &[("_n_WORK", &(work_src()).to_string())]),
     );
 }
 
@@ -365,16 +237,7 @@ fn liveness_unbounded_claim_is_refused_naming_the_reason() {
     // and stated fairness assumptions: refused, never trusted.
     expect_err(
         "liveness-unbounded",
-        &format!(
-            "{LOOP}
-  contract liveness reachesZero for countdown where
-    eventually = (copyOut m < 5)
-    assume = \"scheduler-fair\"
-
-  main :: Int
-  main = 0
-"
-        ),
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("temporal", "liveness_unbounded_claim_is_refused_naming_the_reason"), &[("_n_LOOP", &(loop_src()).to_string())]),
         &[
             "temporal liveness",
             "an unbounded eventual claim",
@@ -388,16 +251,7 @@ fn liveness_bounded_claim_needs_a_spawn_scope() {
     // The finite claim has no subject without a structured spawn/join.
     expect_err(
         "liveness-no-subject",
-        &format!(
-            "{LOOP}
-  contract liveness joinsRun for countdown where
-    eventually = (joined)
-    assume = \"scheduler-fair\"
-
-  main :: Int
-  main = 0
-"
-        ),
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("temporal", "liveness_bounded_claim_needs_a_spawn_scope"), &[("_n_LOOP", &(loop_src()).to_string())]),
         &[
             "temporal liveness",
             "has no subject",
@@ -412,15 +266,7 @@ fn liveness_must_state_its_assumptions() {
     // cancellation policies and must state them.
     expect_err(
         "liveness-unassumed",
-        &format!(
-            "{WORK}
-  contract liveness joinsRun for work where
-    eventually = (joined)
-
-  main :: Int
-  main = 0
-"
-        ),
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("temporal", "liveness_must_state_its_assumptions"), &[("_n_WORK", &(work_src()).to_string())]),
         &["temporal liveness", "states no assumption"],
     );
 }
@@ -428,15 +274,7 @@ fn liveness_must_state_its_assumptions() {
 // ----------------------------------------------------------- recurrence
 
 /// The structurally recursive loop whose state recurs every cycle.
-const WALK: &str = r#"
-module Main where
-  walk :: forall region. Mut region Nat -> List Nat -> Nat
-  walk m xs = case xs of
-    Nil -> copyOut m
-    Cons x rest ->
-      let u = refSet m 3 in
-      walk m rest
-"#;
+fn walk_src() -> &'static str { common::cinch_corpus::source("temporal", "walk") }
 
 #[test]
 fn recurrence_is_bounded_over_structural_recursion() {
@@ -444,15 +282,7 @@ fn recurrence_is_bounded_over_structural_recursion() {
     // bound is the decreasing argument's size.
     expect_checks(
         "recurrence-walk",
-        &format!(
-            "{WALK}
-  contract recurrence marker for walk where
-    recur = (copyOut m < 5)
-
-  main :: Int
-  main = 0
-"
-        ),
+        &common::cinch_corpus::fill(&common::cinch_corpus::source("temporal", "recurrence_is_bounded_over_structural_recursion"), &[("_n_WALK", &(walk_src()).to_string())]),
     );
 }
 
@@ -462,20 +292,7 @@ fn recurrence_without_a_structural_bound_is_refused() {
     // the literal ladder is not one.
     expect_err(
         "recurrence-unbounded",
-        r#"
-module Main where
-  down :: forall region. Mut region Nat -> Int -> Nat
-  down m 3 = down m 2
-  down m 2 = down m 1
-  down m 1 = copyOut m
-  down m _ = copyOut m
-
-  contract recurrence marker for down where
-    recur = (copyOut m < 5)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("temporal", "recurrence_without_a_structural_bound_is_refused"),
         &[
             "temporal recurrence",
             "has no structural depth bound",
@@ -490,19 +307,7 @@ fn recurrence_without_a_witness_rejects_naming_the_call() {
     // recursive call.
     expect_err(
         "recurrence-unwitnessed",
-        r#"
-module Main where
-  walk :: forall region. Mut region Nat -> List Nat -> Nat
-  walk m xs = case xs of
-    Nil -> copyOut m
-    Cons x rest -> walk m rest
-
-  contract recurrence marker for walk where
-    recur = (copyOut m < 5)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("temporal", "recurrence_without_a_witness_rejects_naming_the_call"),
         &[
             "temporal recurrence",
             "is not witnessed at the recursive call at 6:",
@@ -515,22 +320,8 @@ module Main where
 
 #[test]
 fn contract_facts_hash_both_ways() {
-    let plain = format!(
-        "{LOOP}
-  main :: Int
-  main = 0
-"
-    );
-    let contracted = format!(
-        "{LOOP}
-  contract safety loopInv for countdown where
-    always = (copyOut m < 5)
-    assume = (copyOut m < 5)
-
-  main :: Int
-  main = 0
-"
-    );
+    let plain = common::cinch_corpus::fill(&common::cinch_corpus::source("temporal", "contract_facts_hash_both_ways"), &[("_n_LOOP", &(loop_src()).to_string())]);
+    let contracted = common::cinch_corpus::fill(&common::cinch_corpus::source("temporal", "contract_facts_hash_both_ways_2"), &[("_n_LOOP", &(loop_src()).to_string())]);
     let base = iface_of(&plain);
     let with = iface_of(&contracted);
 
@@ -580,34 +371,7 @@ fn contract_facts_hash_both_ways() {
 fn manifest_records_the_temporal_contracts_with_assumptions() {
     let dir = write_project(&[(
         "Main.cinch",
-        r#"
-module Main where
-  countdown :: forall region. Mut region Nat -> Int -> Nat
-  countdown m n =
-    if n == 0
-    then copyOut m
-    else
-      let u = refSet m 3 in
-      countdown m (n - 1)
-
-  contract safety loopInv for countdown where
-    always = (copyOut m < 5)
-    assume = (copyOut m < 5)
-    assume = "scheduler-fair"
-
-  walk :: forall region. Mut region Nat -> List Nat -> Nat
-  walk m xs = case xs of
-    Nil -> copyOut m
-    Cons x rest ->
-      let u = refSet m 3 in
-      walk m rest
-
-  contract recurrence marker for walk where
-    recur = (copyOut m < 5)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("temporal", "manifest_records_the_temporal_contracts_with_assumptions"),
     )]);
     common::drive_with_profile(
         Mode::Check,
@@ -674,15 +438,7 @@ module Main where
 fn contract_names_no_definition() {
     expect_err(
         "contract-orphan",
-        r#"
-module Main where
-  contract safety orphan for missing where
-    always = (1 < 5)
-    assume = (1 < 5)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("temporal", "contract_names_no_definition"),
         &["the temporal contract `orphan` names no definition `Main.missing`"],
     );
 }
@@ -693,18 +449,7 @@ fn contract_formula_operator_matches_the_kind() {
     // stability: a `safety` contract states `always (P)`.
     expect_err(
         "contract-operator",
-        r#"
-module Main where
-  countdown :: forall region. Mut region Nat -> Int -> Nat
-  countdown m n = copyOut m
-
-  contract safety wrongOp for countdown where
-    eventually = (copyOut m < 5)
-    assume = (copyOut m < 5)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("temporal", "contract_formula_operator_matches_the_kind"),
         &[
             "a `safety` temporal contract states `always = (P)`, not `eventually = (...)`",
             "core specification section 10",
@@ -757,16 +502,7 @@ fn report_rows(src: &str) -> Vec<(String, String, String, String)> {
 
 #[test]
 fn report_rows_name_the_verified_contracts() {
-    let rows = report_rows(&format!(
-        "{LOOP}
-  contract safety loopInv for countdown where
-    always = (copyOut m < 5)
-    assume = (copyOut m < 5)
-
-  main :: Int
-  main = 0
-"
-    ));
+    let rows = report_rows(&common::cinch_corpus::fill(&common::cinch_corpus::source("temporal", "report_rows_name_the_verified_contracts"), &[("_n_LOOP", &(loop_src()).to_string())]));
     assert_eq!(rows.len(), 1, "{rows:?}");
     let (def, kind, formula, result) = &rows[0];
     assert_eq!(def, "Main.countdown");

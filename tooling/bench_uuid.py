@@ -18,10 +18,10 @@ def scalar_hex(source: str) -> str:
     start=source.index('  encode-buffer-from b i out oi =')
     end=source.index('\n  -- | Decode SIMD blocks',start)
     replacement='''  encode-buffer-from b i out oi =
-    if i < bytes-len b && oi + 2 <= bytes-len out then
-      let v = bytes-get b i in
-      let hi = bytes-set out oi (hex-digit (nat-div v 16)) in
-      let lo = bytes-set out (oi + 1) (hex-digit (nat-rem v 16)) in
+    if i < bytes/len b && oi + 2 <= bytes/len out then
+      let v = bytes/get b i in
+      let hi = bytes/set out oi (hex-digit (nat/div v 16)) in
+      let lo = bytes/set out (oi + 1) (hex-digit (nat/rem v 16)) in
       encode-buffer-from b (i + 1) out (oi + 2)
     else ()
 '''
@@ -92,7 +92,7 @@ def main() -> None:
         for variant in dict.fromkeys(args.variants):
             project=directory/variant;project.mkdir()
             for module in MODULES:
-                path=ROOT/'experiments/uuid-candidate-v1/sources'/(module+'.cinch') if module in ('Data.Uuid','Effect.Uuid') else ROOT/'seed/prelude'/(module.replace('.','/')+'.cinch')
+                path=ROOT/'experiments/uuid-candidate-v1/sources'/(module+'.cinch') if module in ('Data.Uuid','Effect.Uuid') else ROOT/'packages/stdlib'/(module.replace('.','/')+'.cinch')
                 if args.candidate_sources and module in ('Data.Uuid','Effect.Uuid'):
                     candidate=args.candidate_sources.resolve()/(module+'.cinch')
                     if candidate.is_file():path=candidate

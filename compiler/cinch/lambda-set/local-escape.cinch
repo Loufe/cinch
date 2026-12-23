@@ -1,0 +1,70 @@
+import algebra/semigroup
+import cinch/core/syntax (CLambda, CLet, CLocal, CTuple, CUse, CoreTerm)
+import cinch/lambda-set/analysis (lss-is-trivial-arg)
+import cinch/nominal (GlobalSymbol)
+import cinch/ownership (term-uses-id)
+import cinch/partial-eval/domain (pe-spine)
+import data/list (all, any)
+-- Classify the result of a branch relative to one lexical binding.
+-- A call slot is a destination, never evidence that the callee borrows.
+import data/list as list
+
+export split-destinations
+
+data Destination
+  | ReturnedLocal: Destination
+  | StoredLocal: Destination
+  | CapturedLocal: Destination
+  | CalledLocal: Destination
+  | CallSlot: String -> Nat -> Destination
+  | UnknownUse: Destination
+
+-- Direct argument slots can have different escape contracts, even on
+-- calls to the same function. The frame pass will check each independently.
+argument-slot: Nat -> Nat -> list/List CoreTerm -> Option Nat
+argument-slot id pos args = case args of
+  [] -> None
+  CLocal _ _ key _ [] : _ | key == id -> Some pos
+  _ : rest -> argument-slot id (pos + 1) rest
+
+-- Keep the renamed arm binder-free apart from the introduced let.
+-- In particular, do not rename into a handler or recursive binding.
+plain-operand: CoreTerm -> Bool
+plain-operand term = case term of
+  CUse _ _ (GlobalSymbol _) "value" [] -> True
+  _ -> lss-is-trivial-arg term
+
+#[diverges]
+destination: Nat -> CoreTerm -> Destination
+destination id term = case term of
+  CLocal _ _ key _ [] | key == id -> ReturnedLocal
+  CLet _ _ alias _ _ (CLocal _ _ key _ []) body | key == id && not (term-uses-id id body) ->
+    destination alias body
+  -- An independent strict prefix can suspend before the final use.
+  -- Look through it for classification only. Keep it inside the arm
+  -- so placement checks see the complete lifetime, including effects.
+  CLet _ _ key _ _ rhs body | key /= id && not (term-uses-id id rhs) ->
+    destination id body
+  CLambda _ _ _ body | term-uses-id id body -> CapturedLocal
+  CTuple _ _ _ | term-uses-id id term -> StoredLocal
+  _ -> (case pe-spine term [] of
+    (CLocal _ _ key _ [], args) | key == id && not (any (term-uses-id id) args) -> CalledLocal
+    (CUse _ _ _ "constructor" _, args) | any (term-uses-id id) args -> StoredLocal
+    (CUse _ _ (GlobalSymbol f) "value" [], args) ->
+      (case argument-slot id 0 args of
+        Some i -> CallSlot f i
+        None -> UnknownUse)
+    _ -> UnknownUse)
+
+-- Only the second arm is freshened. Keep that traversal binder-free.
+split-destinations: Nat -> CoreTerm -> CoreTerm -> Bool
+split-destinations id yes no = case pe-spine no [] of
+  (head, args) | plain-operand head && all plain-operand args ->
+    (case (destination id yes, destination id no) of
+      (CallSlot f i, CallSlot g j) -> f /= g || i /= j
+      (UnknownUse, _) -> False
+      (_, CallSlot _ _) -> True
+      (CalledLocal, CalledLocal) -> False
+      (_, CalledLocal) -> True
+      _ -> False)
+  _ -> False

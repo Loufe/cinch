@@ -1,0 +1,92 @@
+-- Common flag layout and cursor operations for both Cinch frontends.
+-- The remaining bits belong to each producer (layout, EOF, operators).
+import data/bytes (get-u8, len)
+import data/machine (bit-and-u8, bit-or-u8, ne-u8)
+
+export skip-line-comment, skip-block-comment, scan-quoted
+export fl-line-start, fl-col0
+export tok-flag-open, tok-flag-close, brace-open, brace-close, tuple-stop
+export delimiter-flags, delimiter-depth, scan-boundary, scan-brace-end
+
+-- Native layout flags. The full parser uses these two bits for virtual
+-- tokens and layout boundaries after its layout pass.
+fl-line-start: U8
+fl-line-start = 1
+fl-col0: U8
+fl-col0 = 2
+tok-flag-open: U8
+tok-flag-open = 4
+tok-flag-close: U8
+tok-flag-close = 8
+tuple-stop: U8
+tuple-stop = 16
+brace-open: U8
+brace-open = 64
+brace-close: U8
+brace-close = 128
+
+-- ASCII punctuation. A tuple stops at a comma or closing parenthesis.
+-- Brace bits also let a scan ignore parentheses and brackets entirely.
+delimiter-flags: Nat -> U8
+delimiter-flags c =
+  if c == 40 || c == 91 then tok-flag-open
+  else if c == 123 then bit-or-u8 tok-flag-open brace-open
+  else if c == 41 then bit-or-u8 tok-flag-close tuple-stop
+  else if c == 93 then tok-flag-close
+  else if c == 125 then bit-or-u8 tok-flag-close brace-close
+  else if c == 44 then tuple-stop
+  else 0
+
+delimiter-depth: U8 -> Nat -> U8 -> U8 -> Nat
+delimiter-depth fl depth opening closing =
+  if ne-u8 (bit-and-u8 fl opening) 0 then depth + 1
+  else if depth > 0 && ne-u8 (bit-and-u8 fl closing) 0 then depth - 1
+  else depth
+
+-- Test the boundary before stepping over a delimiter. A closing brace
+-- can also terminate the current declaration.
+#[decreases(end - i)]
+scan-boundary: Bytes -> Nat -> Nat -> Nat -> U8 -> U8 -> U8 -> Nat
+scan-boundary flags i end depth stop opening closing =
+  if i >= end || i >= len flags then i
+  else
+    let fl = get-u8 flags i
+    in if depth == 0 && ne-u8 (bit-and-u8 fl stop) 0 then i
+       else scan-boundary flags (i + 1) end (delimiter-depth fl depth opening closing) stop opening closing
+
+-- Start just inside the opening brace. Return the matching close, or
+-- the exclusive limit if the close is missing.
+scan-brace-end: Bytes -> Nat -> Nat -> Nat
+scan-brace-end flags i end = scan-boundary flags i end 0 brace-close brace-open brace-close
+
+-- Byte offsets, with an exclusive limit. Comments and quoted strings
+-- mask syntax in both the slab lexer and Unicode operator normalization.
+#[decreases(end - pos)]
+skip-line-comment: Bytes -> Nat -> Nat -> Nat
+skip-line-comment src pos end =
+  if pos >= end || pos >= len src then pos
+  else if get-u8 src pos == 10 then pos
+  else skip-line-comment src (pos + 1) end
+
+#[decreases(end - pos)]
+skip-block-comment: Bytes -> Nat -> Nat -> Nat -> Nat
+skip-block-comment src pos end depth =
+  if pos >= end || pos >= len src || depth == 0 then pos
+  else if pos + 1 < end && pos + 1 < len src then
+    let c = get-u8 src pos
+    in if c == 123 && get-u8 src (pos + 1) == 45 then
+      skip-block-comment src (pos + 2) end (depth + 1)
+    else if c == 45 && get-u8 src (pos + 1) == 125 then
+      skip-block-comment src (pos + 2) end (depth - 1)
+    else skip-block-comment src (pos + 1) end depth
+  else pos + 1
+
+#[decreases(end - pos)]
+scan-quoted: Bytes -> Nat -> Nat -> U8 -> Nat
+scan-quoted src pos end quote =
+  if pos >= end || pos >= len src then pos
+  else
+    let c = get-u8 src pos
+    in if c == 92 && pos + 1 < end && pos + 1 < len src then scan-quoted src (pos + 2) end quote
+    else if ne-u8 c quote then scan-quoted src (pos + 1) end quote
+    else pos + 1

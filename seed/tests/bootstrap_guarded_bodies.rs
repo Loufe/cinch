@@ -3,15 +3,15 @@ mod common;
 #[test]
 fn guarded_nat_bodies_need_actual_preconditions_and_formal_scope() {
     let dir = common::project("guarded_body_kernel", &[
-        ("Cinch.Guarded.cinch", include_str!("../../compiler/Cinch.Guarded.cinch")),
-        ("Cinch.Type.cinch", include_str!("../../compiler/Cinch.Type.cinch")),
-        ("Cinch.Proof.cinch", include_str!("../../compiler/Cinch.Proof.cinch")),
-        ("Cinch.Nominal.cinch", include_str!("../../compiler/Cinch.Nominal.cinch")),
-        ("Cinch.Ast.cinch", include_str!("../../compiler/Cinch.Ast.cinch")),
-        ("Cinch.Report.cinch", include_str!("../../compiler/Cinch.Report.cinch")),
+        ("cinch/guarded.cinch", include_str!("../../compiler/cinch/guarded.cinch")),
+        ("cinch/type.cinch", include_str!("../../compiler/cinch/type.cinch")),
+        ("cinch/proof.cinch", include_str!("../../compiler/cinch/proof.cinch")),
+        ("cinch/nominal.cinch", include_str!("../../compiler/cinch/nominal.cinch")),
+        ("cinch/ast.cinch", include_str!("../../compiler/cinch/ast.cinch")),
+        ("cinch/report.cinch", include_str!("../../compiler/cinch/report.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.GuardedBodies.cinch")),
     ]);
-    let (_, interfaces) = cinch::driver::check_sources_ifaces("module Main where\n  main :: Int\n  main = 0\n", "guarded-kernel-base.cinch").unwrap();
+    let (_, interfaces) = cinch::driver::check_sources_ifaces(common::cinch_corpus::source("bootstrap_guarded_bodies", "guarded_nat_bodies_need_actual_preconditions_and_formal_scope"), "guarded-kernel-base.cinch").unwrap();
     let nat = interfaces.iter().find(|iface| iface.module == "Data.Nat").unwrap();
     std::fs::write(dir.join("interface.json"), nat.to_json()).unwrap();
     let exe = common::build(&dir, "Main.cinch", "guarded-bodies").expect("compile independent guarded-body admission");

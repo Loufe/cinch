@@ -1,0 +1,51 @@
+  import crypto/tls as tls
+  import crypto/x509 as x509
+  import data/list as list
+  ed-root: Bytes
+  ed-root = to-bytes {{_n_ed_root}}
+  ed-chain: Bytes
+  ed-chain = to-bytes {{_n_ed_chain}}
+  ed-key: Bytes
+  ed-key = to-bytes {{_n_ed_key}}
+
+  ec-root: Bytes
+  ec-root = to-bytes {{_n_ec_root}}
+  ec-chain: Bytes
+  ec-chain = to-bytes {{_n_ec_chain}}
+  ec-key: Bytes
+  ec-key = to-bytes {{_n_ec_key}}
+
+  rsa-root: Bytes
+  rsa-root = to-bytes {{_n_rsa_root}}
+  rsa-chain: Bytes
+  rsa-chain = to-bytes {{_n_rsa_chain}}
+  rsa-key: Bytes
+  rsa-key = to-bytes {{_n_rsa_key}}
+
+  valid-now: I64
+  valid-now = 1700003600
+
+  pool-from-pem: Bytes -> x509/CertPool
+  pool-from-pem pem = case x509/cert-pool-append-pem x509/cert-pool-new pem of (p, _) -> p
+
+  drive-hs: tls/Client -> tls/Server -> Bytes -> Nat -> Result tls/Error (tls/Client, tls/Server)
+  drive-hs cli srv to-srv fuel =
+    if fuel == 0 then Err (tls/ProtocolError tls/AlertInternalError "handshake loop exceeded fuel")
+    else case tls/server-feed srv to-srv of
+      Err e -> Err e
+      Ok s-out ->
+        let srv1 = tls/out-state s-out in
+        let to-cli = tls/out-wire s-out in
+        if tls/client-handshake-complete cli && tls/server-handshake-complete srv1 then Ok (cli, srv1)
+        else case tls/client-feed cli to-cli of
+          Err e -> Err e
+          Ok c-out ->
+            let cli1 = tls/out-state c-out in
+            let next-to-srv = tls/out-wire c-out in
+            if tls/client-handshake-complete cli1 && tls/server-handshake-complete srv1 then Ok (cli1, srv1)
+            else drive-hs cli1 srv1 next-to-srv (if fuel > 0 then fuel - 1 else 0)
+
+  first-fail: list/List Bool -> Int -> Int
+  first-fail xs i = case xs of
+    list/Nil -> 200
+    list/Cons b rest -> if b then first-fail rest (i + 1) else i

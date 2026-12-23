@@ -2,17 +2,17 @@
 mod common;
 
 /// Source-distributed operations retain exact bounds and public error dimensions.
-const LIBRARY: &str = include_str!("../prelude/Crypto/ConstantTime.cinch");
+const LIBRARY: &str = include_str!("../../packages/stdlib/crypto/constant-time.cinch");
 /// Independent reference observations include every byte pair and complete output hashes.
 const CONSUMER: &str = include_str!("fixtures/constant-time-consumer.cinch");
 /// Packed read/write adapters preserve wire order on either host endianness.
-const WORD: &str = include_str!("../prelude/Data/Bytes/Word.cinch");
+const WORD: &str = include_str!("../../packages/stdlib/data/bytes/word.cinch");
 
 /// Prepare the exact source closure without relying on installed package artifacts.
 fn prepare(directory: &std::path::Path, consumer: &str) {
     for (name, source) in [
-        ("Crypto.ConstantTime.cinch", LIBRARY),
-        ("Data.Bytes.Word.cinch", WORD),
+        ("crypto/constant-time.cinch", LIBRARY),
+        ("data/bytes/word.cinch", WORD),
         ("Main.cinch", consumer),
     ] {
         std::fs::write(directory.join(name), source).unwrap();
@@ -80,9 +80,7 @@ fn constant_time_scalars_buffers_aliases_and_atomic_errors_match_reference() {
 fn constant_time_ordering_rejects_out_of_domain_inputs() {
     for invalid in ["(-1)", "2147483648"] {
         let directory = tempfile::tempdir().unwrap();
-        prepare(directory.path(), &format!(
-            "-- | Reject a value outside the validated comparison domain.\nmodule Main where\n  import Crypto.ConstantTime\n  -- | An invalid input cannot inhabit this public operation's domain.\n  main :: Unit -> Bool\n  main unit = constant-less-or-equal {invalid} 0\n"
-        ));
+        prepare(directory.path(), &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_constant_time", "constant_time_ordering_rejects_out_of_domain_inputs"), &[("_n_invalid", &(invalid).to_string())]));
         assert!(
             common::drive_with_profile(
                 cinch::driver::Mode::Check,
@@ -101,17 +99,11 @@ fn constant_time_ordering_rejects_out_of_domain_inputs() {
 /// Every public and private declaration has canonical documentation owned by this library.
 #[test]
 fn constant_time_declarations_have_canonical_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        LIBRARY,
-        Some("Crypto.ConstantTime"),
-        "Crypto.ConstantTime",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(LIBRARY, Some("Crypto.ConstantTime"), "Crypto.ConstantTime")
     .unwrap();
     assert!(parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     assert!(declarations.len() >= 24);
     for declaration in declarations {
         let doc = declaration

@@ -1,0 +1,93 @@
+import data/bool as bool
+import data/list (List, Nil, Cons)
+import relation/eq
+
+data Boxed
+  | MkBox: Int -> Boxed
+
+data Tree
+  | Leaf: Int -> Tree
+  | Node: Tree -> Int -> Tree -> Tree
+
+data Rec5
+  | MkRec5: Int -> Int -> Int -> Int -> Int -> Rec5
+
+data Wrap a
+  | MkWrap: a -> Wrap a
+
+instance Eq_Wrap a: (e: Eq a) => Eq (Wrap a)
+  (==) x y = case x of
+    MkWrap a -> case y of
+      MkWrap b -> a == b
+  (/=) x y = bool/not (x == y)
+
+#[noinline]
+same-wrap: forall a. (e: Eq a) => a -> a -> Bool
+same-wrap x y = x == y
+
+#[noinline]
+poly-eq-loop: forall a. (e: Eq a) => Int -> a -> Int -> Int
+poly-eq-loop n x acc =
+  if n <= 0 then acc
+  else if same-wrap (MkWrap x) (MkWrap x) then poly-eq-loop (n - 1) x (acc + 1)
+  else poly-eq-loop (n - 1) x acc
+
+build-boxes: Int -> List Boxed -> List Boxed
+build-boxes n acc =
+  if n <= 0 then acc
+  else build-boxes (n - 1) (Cons (MkBox n) acc)
+
+sum-boxes: List Boxed -> Int -> Int
+sum-boxes xs acc = case xs of
+  Nil -> acc
+  Cons (MkBox x) rest -> sum-boxes rest (acc + x)
+
+build-rec5: Int -> List Rec5 -> List Rec5
+build-rec5 n acc =
+  if n <= 0 then acc
+  else build-rec5 (n - 1) (Cons (MkRec5 n 1 2 3 4) acc)
+
+sum-rec5: List Rec5 -> Int -> Int
+sum-rec5 xs acc = case xs of
+  Nil -> acc
+  Cons (MkRec5 a b c d e) rest -> sum-rec5 rest (acc + a + b + c + d + e)
+
+build-tree: Int -> (Int -> Int) -> Int -> Tree
+build-tree depth f v =
+  if depth <= 0 then Leaf (f v)
+  else
+    let g = \x -> f x + 1 in
+    let l = build-tree (depth - 1) g (v + 1) in
+    let r = build-tree (depth - 1) g (v + 2) in
+    Node l (f v) r
+
+sum-tree: Tree -> Int
+sum-tree t = case t of
+  Leaf v -> v
+  Node l v r -> sum-tree l + v + sum-tree r
+
+churn: Int -> Int -> Int
+churn rounds acc =
+  if rounds <= 0 then acc
+  else
+    let xs = build-boxes 300 Nil in
+    let r5 = build-rec5 300 Nil in
+    let tr = build-tree 7 (\x -> x + rounds) rounds in
+    churn (rounds - 1) (acc + sum-boxes xs 0 + sum-rec5 r5 0 + sum-tree tr)
+
+main: Int
+main =
+  -- 4,500 * 16B (>72 KiB, forces 8B/16B rollover), 2,000 * 48B (>96 KiB, forces 40B Rec5 rollover),
+  -- depth-12 tree (>4095 24B Nodes + closures, forces 24B rollover), and 3,000 runtime dictionaries (>72 KiB).
+  let bs = build-boxes 4500 Nil in
+  let r5 = build-rec5 2000 Nil in
+  let tr = build-tree 12 (\x -> x) 1 in
+  let c1 = sum-boxes bs 0 in
+  let cr5 = sum-rec5 r5 0 in
+  let c2 = sum-tree tr in
+  let c3 = churn 10 0 in
+  let cd = poly-eq-loop 3000 7 0 in
+  let bs2 = build-boxes 4500 Nil in
+  let c1b = sum-boxes bs2 0 in
+  -- c1 = 4500*4501/2 = 10127250; cr5 = 2000*2001/2 + 2000*10 = 2021000; cd = 3000
+  if c1 == 10127250 && c1b == 10127250 && cr5 == 2021000 && cd == 3000 && c2 > 0 && c3 > 0 then 42 else 1

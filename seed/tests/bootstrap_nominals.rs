@@ -12,22 +12,22 @@ fn quote(text: &str) -> String {
 #[test]
 fn imported_nominals_are_checked_with_defining_identities_in_cinch() {
     let source = common::project("nominal_source", &[
-        ("A.cinch", "module A where\n  export Token, Mk, keep, secret-api, Box, Boxed, Partial, Open, Witness, OtherWitness, witnessed, context-api\n  data Token where\n    Mk :: Token\n  data HiddenToken where\n    Hide :: Int -> HiddenToken\n  data Box a where\n    Boxed :: a -> Box a\n  data Partial where\n    Open :: Partial\n    Closed :: Partial\n  signature Witness a where\n    first-method :: a -> a\n    witnessed :: a -> Bool\n  signature OtherWitness a where\n    other-witnessed :: a -> Bool\n  context-api :: forall a. using (witness :: Witness a) => a -> a\n  context-api x = x\n  keep :: Token -> Token\n  keep x = x\n  secret-api :: HiddenToken -> HiddenToken\n  secret-api x = x\n"),
-        ("B.cinch", "module B where\n  data Token where\n    Mk :: Token\n  data String where\n    UserText :: String\n  keep-text :: String -> String\n  keep-text x = x\n"),
-        ("Facade.cinch", "module Facade where\n  import A (Token as Label, Mk as Make, keep as use, secret-api as opaque-use, Box as Container, Boxed as Pack, Partial as Visible, Open)\n  export Label, Make, use, opaque-use, Container, Pack, Visible, Open\n"),
-        ("Main.cinch", "module Main where\n  import Facade\n  import B as Other\n  main :: Int\n  main = 0\n"),
+        ("A.cinch", common::cinch_corpus::source("bootstrap_nominals", "imported_nominals_are_checked_with_defining_identities_in_cinch")),
+        ("B.cinch", common::cinch_corpus::source("bootstrap_nominals", "imported_nominals_are_checked_with_defining_identities_in_cinch_2")),
+        ("Facade.cinch", common::cinch_corpus::source("bootstrap_nominals", "imported_nominals_are_checked_with_defining_identities_in_cinch_3")),
+        ("Main.cinch", common::cinch_corpus::source("bootstrap_nominals", "imported_nominals_are_checked_with_defining_identities_in_cinch_4")),
     ]);
     common::check_library_fixture_native(&source, "Main.cinch").expect("emit nominal contracts");
     let dir = common::project("nominal_consumer", &[
-        ("Cinch.Ast.cinch", include_str!("../../compiler/Cinch.Ast.cinch")),
-        ("Cinch.Report.cinch", include_str!("../../compiler/Cinch.Report.cinch")),
-        ("Cinch.Check.cinch", include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.Resolve.cinch", include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Builtin.cinch", include_str!("../../compiler/Cinch.Builtin.cinch")),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
+        ("cinch/ast.cinch", include_str!("../../compiler/cinch/ast.cinch")),
+        ("cinch/report.cinch", include_str!("../../compiler/cinch/report.cinch")),
+        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/resolve.cinch", include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/builtin.cinch", include_str!("../../compiler/cinch/builtin.cinch")),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.Nominal.cinch")),
     ]);
     let mut rows = Vec::new();
@@ -43,7 +43,7 @@ fn imported_nominals_are_checked_with_defining_identities_in_cinch() {
     // ABI, rather than passing because its source arrows happen to match.
     let a = Iface::from_json(&std::fs::read_to_string(source.join("build/A.cinchif")).unwrap()).unwrap();
     let mut wrong_arity = Iface::new("WrongArity", "");
-    wrong_arity.imports.push(IfaceRef { module: "A".into(), iface_hash: a.iface_hash() });
+    wrong_arity.imports.push(IfaceRef { module: "A".into(), in_scc: false, iface_hash: a.iface_hash() });
     let mut call = a.exports.values.iter().find(|v| v.name == "context-api").unwrap().clone();
     assert_eq!(call.arity, 2, "one dictionary and one source value argument");
     call.name = "call".into();
@@ -55,10 +55,10 @@ fn imported_nominals_are_checked_with_defining_identities_in_cinch() {
     rows.push(format!("[{},{},{}]", quote("WrongArity"), quote(&wrong_arity.iface_hash()), quote(&path.display().to_string())));
     for (module, scheme, resolved) in [
         ("DisplayOnly", "String", None),
-        ("Unbound", "Int", Some(ResolvedScheme { measures: vec![], scheme: "Missing.Token".into(), nominals: vec![] })),
+        ("Unbound", "Int", Some(ResolvedScheme { measures: vec![], scheme: "Missing.Token".into(), nominals: vec![], quantifiers: vec![] })),
     ] {
         let mut iface = Iface::new(module, "");
-        iface.exports.values.push(ValueExport { total_body: None, keyed_ordering: None, name: "value".into(), symbol: format!("{module}.value"), scheme: scheme.into(), resolved, arity: 0 });
+        iface.exports.values.push(ValueExport { total_body: None, keyed_ordering: None, kernel: None, name: "value".into(), symbol: format!("{module}.value"), scheme: scheme.into(), resolved, arity: 0 });
         let path = dir.join(format!("{module}.cinchif"));
         std::fs::write(&path, iface.to_json()).unwrap();
         rows.push(format!("[{},{},{}]", quote(module), quote(&iface.iface_hash()), quote(&path.display().to_string())));
@@ -79,12 +79,12 @@ fn imported_nominals_are_checked_with_defining_identities_in_cinch() {
     ] {
         let mut iface = Iface::new(module, "");
         let nominals = if nominal {
-            iface.imports.push(IfaceRef { module: "A".into(), iface_hash: a.iface_hash() });
+            iface.imports.push(IfaceRef { module: "A".into(), in_scc: false, iface_hash: a.iface_hash() });
             vec![NominalContract { usage: None, refinement: None, identity: "A.Token".into(), kind: "data".into(), parameters: vec![], constructors: Some(vec!["A.Mk".into()]) }]
         } else { vec![] };
-        iface.exports.values.push(ValueExport { total_body: None, keyed_ordering: None,
+        iface.exports.values.push(ValueExport { total_body: None, keyed_ordering: None, kernel: None,
             name: "value".into(), symbol: format!("{module}.value"), scheme: scheme.into(), arity: 1,
-            resolved: Some(ResolvedScheme { measures: vec![], scheme: scheme.into(), nominals }),
+            resolved: Some(ResolvedScheme { measures: vec![], scheme: scheme.into(), nominals, quantifiers: vec![] }),
         });
         let path = dir.join(format!("{module}.cinchif"));
         std::fs::write(&path, iface.to_json()).unwrap();
@@ -102,15 +102,21 @@ fn imported_nominals_are_checked_with_defining_identities_in_cinch() {
         let symbol = format!("{module}.Pack");
         iface.exports.types.push(TypeExport {
             ownership: None,
+            capability: false,
+            share: false,
+            mult: None,
+            open_scope: None,
             name: "Box".into(), identity: identity.clone(),
             params: parameters.iter().map(|p| p.name.clone()).collect(), parameters: parameters.clone(),
             kind: "data".into(), fields: vec![], refinement: None,
+            exposure: "full".into(),
             ctors: vec![CtorExport {
                 name: "Pack".into(), symbol: symbol.clone(), tag: 0,
                 scheme: format!("forall (a :: Type). {body}"), fields: vec!["a".into()], erased: vec![false],
+                private: false,
                 resolved: Some(ResolvedScheme { measures: vec![], scheme: format!("forall (a :: Type). {body}"), nominals: vec![NominalContract { usage: None, refinement: None,
                     identity, kind: "data".into(), parameters, constructors: Some(vec![symbol]),
-                }] }),
+                }], quantifiers: vec![] }),
             }],
         });
         let path = dir.join(format!("{module}.cinchif"));

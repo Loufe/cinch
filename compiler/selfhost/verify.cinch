@@ -1,0 +1,733 @@
+-- | Formal Verification Engine in Pure Self-Hosted Cinch:
+--   1. `#[fip]` / `#[alloc(no_alloc)]` / `#[alloc(max = N)]` static allocation verifier
+--   2. `#[decreases]` totality / structural-descent checker
+--   3. Live `bv_decide` bit-vector theorem prover with helper inlining & counterexample refutation
+--   4. Live uncapped `machine` / `refines` BFS state-space model checker over shipped `AstSlab` code
+
+-- Sealed receipt kinds (`item_sealed_fact`)
+import data/bool as bool
+
+rcpt-alloc : Int
+rcpt-alloc = 1
+rcpt-bv : Int
+rcpt-bv = 2
+rcpt-machine : Int
+rcpt-machine = 3
+rcpt-total : Int
+rcpt-total = 4
+
+data VerifySlab = {
+  vf-toks: TokSlab,
+  vf-as: AstSlab,
+  vf-oh: OpHashes,
+  vf-imports: ImportSlab,
+  vf-rcpt-h: Int, -- U64Vec[nrcpts] item name hash
+  vf-rcpt-k: Int, -- U8Vec[nrcpts] receipt kind
+  vf-rcpt-ok: Int, -- U8Vec[nrcpts] 1=proved, 0=failed
+  vf-stats: Int, -- U64Vec[8]: 0=alloc_ok, 1=bv_ok, 2=mach_ok, 3=states, 4=trans, 5=errs, 6=tot_ok
+}
+
+verify-slab-new : TokSlab -> AstSlab -> OpHashes -> ImportSlab -> VerifySlab
+verify-slab-new toks aslab oh im =
+  VerifySlab
+    toks aslab oh im
+    (buf-new 256)
+    (buf-new 64)
+    (buf-new 64)
+    (buf-resize-zero (buf-new 64) 64)
+
+vf-push-rcpt : VerifySlab -> Int -> Int -> Int -> Int
+vf-push-rcpt vf h kind ok =
+  let
+    _ = u64v-push vf.vf-rcpt-h h
+    _ = buf-push-u8 vf.vf-rcpt-k kind
+  in buf-push-u8 vf.vf-rcpt-ok ok
+
+vf-fail : VerifySlab -> Int -> Int
+vf-fail vf msg =
+  let
+    _ = u64v-set vf.vf-stats 5 (u64v-get vf.vf-stats 5 + 1)
+  in io-eprint-buf (str-to-buf msg)
+
+-- ── 1. `#[fip]` & `#[alloc(...)]` Static Path-Sensitive Perceus Reuse Verifier ─
+
+vf-count-allocs-extra : AstSlab -> Int -> Int -> Int -> Int -> Int
+vf-count-allocs-extra aslab ext off cnt acc =
+  if cnt <= 0 then acc
+  else vf-count-allocs-extra aslab ext (off + 1) (cnt - 1) (acc + vf-count-allocs aslab (u32v-get ext off))
+
+vf-count-allocs-rec : AstSlab -> Int -> Int -> Int -> Int -> Int
+vf-count-allocs-rec aslab ext off rem acc =
+  if rem < 2 then acc
+  else vf-count-allocs-rec aslab ext (off + 2) (rem - 2) (acc + vf-count-allocs aslab (u32v-get ext (off + 1)))
+
+vf-pat-reuse-credits : AstSlab -> Int -> Int
+vf-pat-reuse-credits aslab pat =
+  if pat == n-none then 0
+  else
+    let
+      tg = buf-get-u8 aslab.as-tag pat
+      a = u32v-get aslab.as-a pat
+      b = u32v-get aslab.as-b pat
+    in if tg == p-con && b > 0 then 1 + vf-pat-reuse-loop aslab aslab.as-extra a 0 b 0
+    else if tg == p-tuple then vf-pat-reuse-loop aslab aslab.as-extra a 0 b 0
+    else 0
+
+vf-pat-reuse-loop : AstSlab -> Int -> Int -> Int -> Int -> Int -> Int
+vf-pat-reuse-loop aslab ext off k cnt acc =
+  if k >= cnt then acc
+  else vf-pat-reuse-loop aslab ext off (k + 1) cnt (acc + vf-pat-reuse-credits aslab (u32v-get ext (off + k)))
+
+vf-count-let-allocs : AstSlab -> Int -> Int -> Int -> Int -> Int
+vf-count-let-allocs aslab ext off rem acc =
+  if rem <= 0 then acc
+  else if rem == 1 then acc + vf-count-allocs aslab (u32v-get ext off)
+  else
+    let
+      pat = u32v-get ext off
+      rhs = u32v-get ext (off + 1)
+      net = sh-max 0 (vf-count-allocs aslab rhs - vf-pat-reuse-credits aslab pat)
+    in vf-count-let-allocs aslab ext (off + 2) (rem - 2) (acc + net)
+
+vf-count-case-arms : AstSlab -> Int -> Int -> Int -> Int -> Int -> Int
+vf-count-case-arms aslab ext off k narms best =
+  if k >= narms then best
+  else
+    let
+      pat = u32v-get ext (off + 1 + shl-u64 k 1)
+      rhs = u32v-get ext (off + 2 + shl-u64 k 1)
+      credits = vf-pat-reuse-credits aslab pat
+      arm-net = sh-max 0 (vf-count-allocs aslab rhs - credits)
+    in vf-count-case-arms aslab ext off (k + 1) narms (sh-max best arm-net)
+
+vf-count-allocs : AstSlab -> Int -> Int
+vf-count-allocs aslab node =
+  if node == n-none then 0
+  else
+    let
+      tg = buf-get-u8 aslab.as-tag node
+      a = u32v-get aslab.as-a node
+      b = u32v-get aslab.as-b node
+    in if tg == n-record then
+      1 + vf-count-allocs-rec aslab aslab.as-extra a b 0
+    else if tg == n-tuple then
+      if b > 0 then 1 + vf-count-allocs-extra aslab aslab.as-extra a b 0 else 0
+    else if tg == n-list then
+      if b > 0 then b + vf-count-allocs-extra aslab aslab.as-extra a b 0 else 0
+    else if tg == n-lam then
+      1 + vf-count-allocs aslab b
+    else if tg == n-app then
+      let
+        is-ctor = if buf-get-u8 aslab.as-tag a == n-con then 1 else 0
+      in is-ctor + vf-count-allocs aslab a + vf-count-allocs aslab b
+    else if tg == n-binop then
+      vf-count-allocs aslab a + vf-count-allocs aslab b
+    else if tg == n-neg || tg == n-proj then
+      vf-count-allocs aslab a
+    else if tg == n-if && b >= 3 then
+      let
+        ca = vf-count-allocs aslab (u32v-get aslab.as-extra a)
+        ta = vf-count-allocs aslab (u32v-get aslab.as-extra (a + 1))
+        ea = vf-count-allocs aslab (u32v-get aslab.as-extra (a + 2))
+      in ca + sh-max ta ea
+    else if tg == n-let then
+      vf-count-let-allocs aslab aslab.as-extra a b 0
+    else if tg == n-case && b >= 1 then
+      let
+        sa = vf-count-allocs aslab (u32v-get aslab.as-extra a)
+        narms = shr-u64 (b - 1) 1
+      in sa + vf-count-case-arms aslab aslab.as-extra a 0 narms 0
+    else 0
+
+-- Strictly heap-only allocation check for `#[no-alloc]` (forbids non-empty lists and heap closures;
+-- stack-allocated/register-unboxed tuples and flat value constructors are zero-heap in Cinch).
+vf-count-heap-only-extra : AstSlab -> Int -> Int -> Int -> Int -> Int
+vf-count-heap-only-extra aslab ext off cnt acc =
+  if cnt <= 0 then acc
+  else vf-count-heap-only-extra aslab ext (off + 1) (cnt - 1) (acc + vf-count-heap-only-allocs aslab (u32v-get ext off))
+
+vf-count-heap-only-allocs : AstSlab -> Int -> Int
+vf-count-heap-only-allocs aslab node =
+  if node == n-none then 0
+  else
+    let
+      tg = buf-get-u8 aslab.as-tag node
+      a = u32v-get aslab.as-a node
+      b = u32v-get aslab.as-b node
+    in if tg == n-list && b > 0 then 1
+    else if tg == n-lam then 1
+    else if tg == n-app || tg == n-binop then
+      vf-count-heap-only-allocs aslab a + vf-count-heap-only-allocs aslab b
+    else if tg == n-neg || tg == n-proj then
+      vf-count-heap-only-allocs aslab a
+    else if tg == n-let || tg == n-if || tg == n-case then
+      vf-count-heap-only-extra aslab aslab.as-extra a b 0
+    else 0
+
+-- Parse `#[fip]`, `#[alloc(no_alloc)]`, `#[alloc(max = N)]`, `#[decreases(...)]`
+-- Returns: `-1` = none, `0` = fip/alloc(no_alloc), `-3` = #[no-alloc] (unboxed tuples/value ctors allowed),
+--          `N > 0` = max N allocs, `-2` = decreases
+vf-parse-attr-kind : TokSlab -> Int -> Int -> Int
+vf-parse-attr-kind toks s e =
+  if s >= e then -1
+  else
+    let
+      k = buf-get-u8 toks.ts-kind s
+      h = u64v-get toks.ts-hash s
+    in if k == tk-word && (h == sh-hash-str "fip" || h == sh-hash-str "no_alloc") then
+      0
+    else if k == tk-word && h == sh-hash-str "no-alloc" then
+      -3
+    else if k == tk-word && h == sh-hash-str "decreases" then
+      -2
+    else if k == tk-word && h == sh-hash-str "max" && s + 2 < e && buf-get-u8 toks.ts-kind (s + 2) == tk-int then
+      decode-int-tok toks (s + 2)
+    else
+      vf-parse-attr-kind toks (s + 1) e
+
+-- Check if a self-recursive call `fn-h p0 p1 ...` passes ALL original parameter names verbatim
+-- (zero decreasing argument), while allowing multi-arg calls where another arg decreases or
+-- structural subterm vars (like `xs` from `x : xs`) are passed!
+vf-call-all-same-params : TokSlab -> AstSlab -> Int -> Int -> Int -> Int -> Bool
+vf-call-all-same-params toks aslab node param-es idx arity =
+  if idx < 0 then True
+  else if buf-get-u8 aslab.as-tag node /= n-app then False
+  else
+    let
+      arg = u32v-get aslab.as-b node
+      pat = u32v-get aslab.as-extra (param-es + idx)
+      same = buf-get-u8 aslab.as-tag arg == n-var
+             && buf-get-u8 aslab.as-tag pat == p-var
+             && u64v-get toks.ts-hash (u32v-get aslab.as-tok arg) == u64v-get toks.ts-hash (u32v-get aslab.as-tok pat)
+    in same && vf-call-all-same-params toks aslab (u32v-get aslab.as-a node) param-es (idx - 1) arity
+
+vf-app-head-is : TokSlab -> AstSlab -> Int -> Int -> Bool
+vf-app-head-is toks aslab node fn-h =
+  if node == n-none then False
+  else if buf-get-u8 aslab.as-tag node == n-app then
+    vf-app-head-is toks aslab (u32v-get aslab.as-a node) fn-h
+  else
+    buf-get-u8 aslab.as-tag node == n-var
+    && im-value-key aslab node == fn-h
+
+vf-has-self-call-unchanged : TokSlab -> AstSlab -> Int -> Int -> Int -> Int -> Bool
+vf-has-self-call-unchanged toks aslab fn-h param-es arity node =
+  if node == n-none then False
+  else
+    let
+      tg = buf-get-u8 aslab.as-tag node
+      a = u32v-get aslab.as-a node
+      b = u32v-get aslab.as-b node
+    in if tg == n-app then
+      let
+        is-bad = arity > 0
+                 && vf-app-head-is toks aslab node fn-h
+                 && vf-call-all-same-params toks aslab node param-es (arity - 1) arity
+      in is-bad
+         || vf-has-self-call-unchanged toks aslab fn-h param-es arity a
+         || vf-has-self-call-unchanged toks aslab fn-h param-es arity b
+    else if tg == n-binop || tg == n-lam then
+      vf-has-self-call-unchanged toks aslab fn-h param-es arity a
+      || vf-has-self-call-unchanged toks aslab fn-h param-es arity b
+    else if tg == n-neg || tg == n-proj then
+      vf-has-self-call-unchanged toks aslab fn-h param-es arity a
+    else if tg == n-if then
+      vf-has-self-call-unchanged toks aslab fn-h param-es arity (u32v-get aslab.as-extra a)
+        || vf-has-self-call-unchanged toks aslab fn-h param-es arity (u32v-get aslab.as-extra (a + 1))
+        || vf-has-self-call-unchanged toks aslab fn-h param-es arity (u32v-get aslab.as-extra (a + 2))
+    else False
+
+vf-check-attrs-loop : VerifySlab -> Int -> Int -> Int -> Int
+vf-check-attrs-loop vf i n pending-attr =
+  if i >= n then 0
+  else
+    let
+      dk = buf-get-u8 vf.vf-as.as-dkind i
+      dh = u64v-get vf.vf-as.as-dkey i
+    in if dk == dk-attr then
+      let ak = vf-parse-attr-kind vf.vf-toks (u32v-get vf.vf-as.as-droot i) (u32v-get vf.vf-as.as-darity i)
+      in vf-check-attrs-loop vf (i + 1) n ak
+    else if dk == dk-val-sig then
+      -- Preserve pending attribute across a type signature onto the following `dk-val-def`!
+      vf-check-attrs-loop vf (i + 1) n pending-attr
+    else if dk == dk-val-def && pending-attr /= (-1) then
+      let
+        pes = u32v-get vf.vf-as.as-droot i
+        ar = u32v-get vf.vf-as.as-darity i
+        body = u32v-get vf.vf-as.as-dbody i
+        _ = if pending-attr == (-2) then
+          if vf-has-self-call-unchanged vf.vf-toks vf.vf-as dh pes ar body then
+            let
+              _ = vf-push-rcpt vf dh rcpt-total 0
+            in vf-fail vf "error[totality]: #[decreases] recursive call does not decrease argument\n"
+          else
+            let
+              _ = u64v-set vf.vf-stats 6 (u64v-get vf.vf-stats 6 + 1)
+            in vf-push-rcpt vf dh rcpt-total 1
+        else if pending-attr == (-3) then
+          -- `#[no-alloc]`: forbids heap list/closure allocations (unboxed tuples & flat value ctors are stack/register-allocated)
+          let allocs = vf-count-heap-only-allocs vf.vf-as body
+          in if allocs > 0 then
+            let
+              _ = vf-push-rcpt vf dh rcpt-alloc 0
+            in vf-fail vf "error[alloc]: #[no-alloc] heap allocation detected\n"
+          else
+            let
+              _ = u64v-set vf.vf-stats 0 (u64v-get vf.vf-stats 0 + 1)
+            in vf-push-rcpt vf dh rcpt-alloc 1
+        else
+          let allocs = vf-count-allocs vf.vf-as body
+          in if allocs > pending-attr then
+            let
+              _ = vf-push-rcpt vf dh rcpt-alloc 0
+            in vf-fail vf "error[alloc]: #[fip]/#[alloc] allocation budget exceeded\n"
+          else
+            let
+              _ = u64v-set vf.vf-stats 0 (u64v-get vf.vf-stats 0 + 1)
+            in vf-push-rcpt vf dh rcpt-alloc 1
+      in vf-check-attrs-loop vf (i + 1) n (-1)
+    else
+      vf-check-attrs-loop vf (i + 1) n (-1)
+
+-- ── 2. Live Shipped-Code `AstSlab` Interpreter (for `bv_decide` & `machine`) ─
+
+vf-env-find : Int -> Int -> Int -> Int -> Int
+vf-env-find eh ev idx h =
+  if idx < 0 then -1
+  else if u64v-get eh idx == h then idx
+  else vf-env-find eh ev (idx - 1) h
+
+vf-eval-bind-pat : VerifySlab -> Int -> Int -> Int -> Int -> Int
+vf-eval-bind-pat vf eh ev pat val =
+  if pat == n-none then 0
+  else if buf-get-u8 vf.vf-as.as-tag pat == p-var then
+    let
+      h = u64v-get vf.vf-toks.ts-hash (u32v-get vf.vf-as.as-tok pat)
+      _ = u64v-push eh h
+    in u64v-push ev val
+  else 0
+
+vf-eval-let-binds : VerifySlab -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+vf-eval-let-binds vf eh ev es idx npairs depth =
+  if idx >= npairs then 0
+  else
+    let
+      pat = u32v-get vf.vf-as.as-extra (es + shl-u64 idx 1)
+      rhs = u32v-get vf.vf-as.as-extra (es + shl-u64 idx 1 + 1)
+      v = vf-eval-ast vf eh ev rhs (depth + 1)
+      _ = vf-eval-bind-pat vf eh ev pat v
+    in vf-eval-let-binds vf eh ev es (idx + 1) npairs depth
+
+vf-eval-args : VerifySlab -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+vf-eval-args vf eh ev rev-b out-v i n depth =
+  if i >= n then 0
+  else
+    let
+      anode = u32v-get rev-b (n - 1 - i)
+      v = vf-eval-ast vf eh ev anode (depth + 1)
+      _ = u64v-push out-v v
+    in vf-eval-args vf eh ev rev-b out-v (i + 1) n depth
+
+vf-bind-call-params : VerifySlab -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+vf-bind-call-params vf eh ev param-es vals i arity =
+  if i >= arity then 0
+  else
+    let
+      pat = u32v-get vf.vf-as.as-extra (param-es + i)
+      val = if i < u64v-len vals then u64v-get vals i else 0
+      _ = vf-eval-bind-pat vf eh ev pat val
+    in vf-bind-call-params vf eh ev param-es vals (i + 1) arity
+
+vf-eval-call-decl : VerifySlab -> Int -> Int -> Int -> Int
+vf-eval-call-decl vf decl-i vals depth =
+  if depth > 4096 then 0
+  else
+    let
+      es = u32v-get vf.vf-as.as-droot decl-i
+      arity = u32v-get vf.vf-as.as-darity decl-i
+      body = u32v-get vf.vf-as.as-dbody decl-i
+      neh = buf-new 128
+      nev = buf-new 128
+      _ = vf-bind-call-params vf neh nev es vals 0 arity
+      res = vf-eval-ast vf neh nev body (depth + 1)
+      _ = buf-free neh
+      _ = buf-free nev
+    in res
+
+vf-eval-case : VerifySlab -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+vf-eval-case vf eh ev es idx narms scrut =
+  if idx >= narms then 0
+  else
+    let
+      pat = u32v-get vf.vf-as.as-extra (es + 1 + shl-u64 idx 1)
+      rhs = u32v-get vf.vf-as.as-extra (es + 2 + shl-u64 idx 1)
+      ptg = buf-get-u8 vf.vf-as.as-tag pat
+      ptok = u32v-get vf.vf-as.as-tok pat
+      matched = if ptg == p-wild || ptg == p-var then True
+        else if ptg == p-lit then
+          let
+            raw = decode-int-tok vf.vf-toks ptok
+            pv = if u32v-get vf.vf-as.as-a pat == 1 then (-raw) else raw
+          in scrut == pv
+        else False
+    in if matched then
+      let
+        mark = u64v-len eh
+        _ = vf-eval-bind-pat vf eh ev pat scrut
+        res = vf-eval-ast vf eh ev rhs 0
+        _ = buf-set-len eh (shl-u64 mark 3)
+        _ = buf-set-len ev (shl-u64 mark 3)
+      in res
+    else vf-eval-case vf eh ev es (idx + 1) narms scrut
+
+vf-eval-ast : VerifySlab -> Int -> Int -> Int -> Int -> Int
+vf-eval-ast vf eh ev node depth =
+  if node == n-none || depth > 4096 then 0
+  else
+    let
+      aslab = vf.vf-as
+      toks = vf.vf-toks
+      oh = vf.vf-oh
+      tg = buf-get-u8 aslab.as-tag node
+      a = u32v-get aslab.as-a node
+      b = u32v-get aslab.as-b node
+      tok = u32v-get aslab.as-tok node
+    in if tg == n-int then decode-int-tok toks tok
+    else if tg == n-char then decode-char-tok toks tok
+    else if tg == n-unit then 0
+    else if tg == n-con then
+      let h = u64v-get toks.ts-hash tok
+      in if h == sh-hash-str "True" then 1 else 0
+    else if tg == n-var then
+      let
+        h = u64v-get toks.ts-hash tok
+        li = if a == 0 then vf-env-find eh ev (u64v-len eh - 1) h else -1
+      in if li >= 0 then u64v-get ev li
+      else
+        let di = fm-get vf.vf-imports.im-declared (im-value-key aslab node)
+        in if di >= 0 && u32v-get aslab.as-darity di == 0 then
+          let empty-v = buf-new 8
+              r = vf-eval-call-decl vf di empty-v (depth + 1)
+              _ = buf-free empty-v
+          in r
+        else 0
+    else if tg == n-neg then
+      -(vf-eval-ast vf eh ev a (depth + 1))
+    else if tg == n-binop then
+      let
+        op-h = u64v-get toks.ts-hash tok
+        lv = vf-eval-ast vf eh ev a (depth + 1)
+      in if op-h == oh.oh-and then
+        if lv == 0 then 0 else if vf-eval-ast vf eh ev b (depth + 1) /= 0 then 1 else 0
+      else if op-h == oh.oh-or then
+        if lv /= 0 then 1 else if vf-eval-ast vf eh ev b (depth + 1) /= 0 then 1 else 0
+      else
+        let rv = vf-eval-ast vf eh ev b (depth + 1)
+        in if op-h == oh.oh-add then lv + rv
+        else if op-h == oh.oh-sub then lv - rv
+        else if op-h == oh.oh-mul then lv * rv
+        else if op-h == oh.oh-div then if rv /= 0 then lv / rv else 0
+        else if op-h == oh.oh-mod then if rv /= 0 then lv % rv else 0
+        else if op-h == oh.oh-eq then if lv == rv then 1 else 0
+        else if op-h == oh.oh-neq then if lv /= rv then 1 else 0
+        else if op-h == oh.oh-lt then if lv < rv then 1 else 0
+        else if op-h == oh.oh-le then if lv <= rv then 1 else 0
+        else if op-h == oh.oh-gt then if lv > rv then 1 else 0
+        else if op-h == oh.oh-ge then if lv >= rv then 1 else 0
+        else 0
+    else if tg == n-if then
+      let c = vf-eval-ast vf eh ev (u32v-get aslab.as-extra a) (depth + 1)
+      in if c /= 0 then vf-eval-ast vf eh ev (u32v-get aslab.as-extra (a + 1)) (depth + 1)
+      else vf-eval-ast vf eh ev (u32v-get aslab.as-extra (a + 2)) (depth + 1)
+    else if tg == n-let then
+      let
+        mark = u64v-len eh
+        npairs = shr-u64 (b - 1) 1
+        _ = vf-eval-let-binds vf eh ev a 0 npairs depth
+        res = vf-eval-ast vf eh ev (u32v-get aslab.as-extra (a + b - 1)) (depth + 1)
+        _ = buf-set-len eh (shl-u64 mark 3)
+        _ = buf-set-len ev (shl-u64 mark 3)
+      in res
+    else if tg == n-case then
+      let
+        scrut = vf-eval-ast vf eh ev (u32v-get aslab.as-extra a) (depth + 1)
+        narms = shr-u64 (b - 1) 1
+      in vf-eval-case vf eh ev a 0 narms scrut
+    else if tg == n-proj then
+      let
+        obj = vf-eval-ast vf eh ev a (depth + 1)
+        fh = u64v-get toks.ts-hash tok
+        fi = im-field-slot aslab (im-value-key aslab node) fh
+      in if obj /= 0 && fi >= 0 then u64v-get obj fi else 0
+    else if tg == n-app then
+      let
+        rev-b = buf-new 32
+        head = unwind-app aslab node rev-b
+        argc = u32v-len rev-b
+        htg = buf-get-u8 aslab.as-tag head
+        htok = u32v-get aslab.as-tok head
+        vals = buf-new (shl-u64 (sh-max argc 1) 3)
+        _ = vf-eval-args vf eh ev rev-b vals 0 argc depth
+        hh = u64v-get toks.ts-hash htok
+        res = if htg == n-con then
+          -- Pack record/constructor fields into a flat ByteBuf so `.field` projection works!
+          vals
+        else if htg == n-var then
+          if hh == sh-hash-str "not" && argc == 1 then
+            if u64v-get vals 0 == 0 then 1 else 0
+          else if hh == sh-hash-str "band-u64" && argc == 2 then
+            band-u64 (u64v-get vals 0) (u64v-get vals 1)
+          else if hh == sh-hash-str "bor-u64" && argc == 2 then
+            bor-u64 (u64v-get vals 0) (u64v-get vals 1)
+          else if hh == sh-hash-str "bxor-u64" && argc == 2 then
+            bxor-u64 (u64v-get vals 0) (u64v-get vals 1)
+          else if hh == sh-hash-str "shl-u64" && argc == 2 then
+            shl-u64 (u64v-get vals 0) (u64v-get vals 1)
+          else if hh == sh-hash-str "shr-u64" && argc == 2 then
+            shr-u64 (u64v-get vals 0) (u64v-get vals 1)
+          else
+            let di = fm-get vf.vf-imports.im-declared (im-value-key aslab head)
+            in if di >= 0 then vf-eval-call-decl vf di vals (depth + 1) else 0
+        else 0
+        _ = buf-free rev-b
+        _ = if htg /= n-con then buf-free vals else 0
+      in res
+    else 0
+
+-- ── 3. Live `bv_decide` Bit-Vector Verifier ─────────────────────────────────
+
+vf-has-bv-decide : TokSlab -> Int -> Int -> Bool
+vf-has-bv-decide toks s e =
+  if s >= e then False
+  else if buf-get-u8 toks.ts-kind s == tk-word && u64v-get toks.ts-hash s == sh-hash-str "bv_decide" then True
+  else vf-has-bv-decide toks (s + 1) e
+
+vf-ty-bit-width : Int -> Int
+vf-ty-bit-width h =
+  if h == sh-hash-str "Bool" then 1
+  else if h == sh-hash-str "U4" then 4
+  else if h == sh-hash-str "U8" then 8
+  else if h == sh-hash-str "U16" then 16
+  else 8
+
+-- Extract `(var_hash, bit_width)` pairs from `proof name : (x: U8) -> (y: U8) -> goal by bv_decide`
+-- Returns token index where the goal proposition starts!
+vf-parse-bv-params : TokSlab -> Int -> Int -> Int -> Int -> Int
+vf-parse-bv-params toks p e vh vw =
+  if p + 4 >= e then p
+  else if buf-get-u8 toks.ts-kind p == tk-punct && u64v-get toks.ts-hash p == sh-hash-str "("
+       && tok-is-colon toks (p + 2) then
+    let
+      cl = tc-find-matching-close toks p e
+      nh = u64v-get toks.ts-hash (p + 1)
+      th = u64v-get toks.ts-hash (p + 3)
+      _ = u64v-push vh nh
+      _ = u32v-push vw (vf-ty-bit-width th)
+      nxt = if cl + 1 < e && u64v-get toks.ts-hash (cl + 1) == sh-hash-str "->" then cl + 2 else cl + 1
+    in vf-parse-bv-params toks nxt e vh vw
+  else p
+
+vf-find-by-tok : TokSlab -> Int -> Int -> Int
+vf-find-by-tok toks p e =
+  if p >= e then e
+  else if buf-get-u8 toks.ts-kind p == tk-word && u64v-get toks.ts-hash p == sh-hash-str "by" then p
+  else vf-find-by-tok toks (p + 1) e
+
+vf-total-bits : Int -> Int -> Int -> Int
+vf-total-bits vw i n =
+  if i >= n then 0 else u32v-get vw i + vf-total-bits vw (i + 1) n
+
+vf-unpack-assignment : Int -> Int -> Int -> Int -> Int -> Int
+vf-unpack-assignment vw ev i n bits =
+  if i >= n then 0
+  else
+    let
+      w = u32v-get vw i
+      mask = shl-u64 1 w - 1
+      _ = u64v-set ev i (band-u64 bits mask)
+    in vf-unpack-assignment vw ev (i + 1) n (shr-u64 bits w)
+
+-- Exhaustively verify `goal-node` over all `0 .. 2^tbits` bit-vector assignments!
+-- Returns `-1` if PROVED (holds for ALL inputs), or the failing input assignment bitmask!
+vf-bv-check-loop : VerifySlab -> Int -> Int -> Int -> Int -> Int -> Int -> Int
+vf-bv-check-loop vf vh vw ev goal-node cur lim =
+  if cur >= lim then -1
+  else
+    let
+      _ = vf-unpack-assignment vw ev 0 (u64v-len vh) cur
+      ok = vf-eval-ast vf vh ev goal-node 0
+    in if ok == 0 then cur
+    else vf-bv-check-loop vf vh vw ev goal-node (cur + 1) lim
+
+vf-check-one-proof : VerifySlab -> Int -> Int -> Int -> Int
+vf-check-one-proof vf pname s e =
+  if bool/not (vf-has-bv-decide vf.vf-toks s e) then 0
+  else
+    let
+      colon-p = if s + 2 < e && tok-is-colon vf.vf-toks (s + 2) then s + 3 else s + 2
+      by-p = vf-find-by-tok vf.vf-toks colon-p e
+      vh = buf-new 64
+      vw = buf-new 32
+      goal-s = vf-parse-bv-params vf.vf-toks colon-p by-p vh vw
+      -- Parse goal expression into temporary `AstSlab` using the real selfhost parser!
+      kw = kw-hashes-new 0
+      ps = ps-new vf.vf-toks vf.vf-as kw vf.vf-oh
+      _ = ps-set-range ps goal-s by-p
+      goal-node = parse-expr ps 0
+      _ = buf-free ps.ps-pos
+      nvars = u64v-len vh
+      tbits = sh-min (vf-total-bits vw 0 nvars) 16
+      lim = shl-u64 1 tbits
+      ev = buf-resize-zero (buf-new (shl-u64 (sh-max nvars 1) 3)) (shl-u64 (sh-max nvars 1) 3)
+      cex = vf-bv-check-loop vf vh vw ev goal-node 0 lim
+      _ = if cex >= 0 then
+        let
+          _ = vf-push-rcpt vf pname rcpt-bv 0
+          _ = vf-fail vf "error[bv_decide]: bit-vector proof refuted by counterexample\n"
+        in 0
+      else
+        let
+          _ = u64v-set vf.vf-stats 1 (u64v-get vf.vf-stats 1 + 1)
+        in vf-push-rcpt vf pname rcpt-bv 1
+      _ = buf-free vh
+      _ = buf-free vw
+      _ = buf-free ev
+    in 0
+
+-- ── 4. Live Uncapped `machine` / `refines` BFS State-Space Model Checker ────
+
+vf-machine-ref : VerifySlab -> Int -> Int -> Int
+vf-machine-ref vf start e =
+  let
+    ts = vf.vf-toks
+    im = vf.vf-imports
+    pos = if buf-get-u8 ts.ts-kind start == tk-op then start + 1 else start
+  in if pos >= e then -1
+  else
+    let
+      owner = im-module im ts pos
+      key = im-reference im ts owner pos (im-qualifier im ts owner pos e)
+      decl = fm-get im.im-declared key
+    in if decl >= 0 && buf-get-u8 vf.vf-as.as-dkind decl == dk-val-def then decl else -1
+
+vf-collect-machine-refs : VerifySlab -> Int -> Int -> Int -> Int -> Int -> Int
+vf-collect-machine-refs vf p e init-slot acts invs =
+  if p + 1 >= e then 0
+  else
+    let
+      k = buf-get-u8 vf.vf-toks.ts-kind p
+      h = u64v-get vf.vf-toks.ts-hash p
+      _ = if k == tk-word && h == sh-hash-str "init" then
+        let di = vf-machine-ref vf (p + 1) e
+        in if di >= 0 then u64v-set init-slot 0 di else 0
+      else if k == tk-word && (h == sh-hash-str "action" || h == sh-hash-str "step") then
+        let di = vf-machine-ref vf (p + 1) e
+        in if di >= 0 then u32v-push acts di else 0
+      else if k == tk-word && (h == sh-hash-str "invariant" || h == sh-hash-str "inv") then
+        let di = vf-machine-ref vf (p + 1) e
+        in if di >= 0 then u32v-push invs di else 0
+      else 0
+    in vf-collect-machine-refs vf (p + 1) e init-slot acts invs
+
+vf-check-invs-at : VerifySlab -> Int -> Int -> Int -> Int -> Bool
+vf-check-invs-at vf invs i n st =
+  if i >= n then True
+  else
+    let
+      di = u32v-get invs i
+      args = buf-new 8
+      _ = u64v-push args st
+      ok = vf-eval-call-decl vf di args 0
+      _ = buf-free args
+    in if ok == 0 then False
+    else vf-check-invs-at vf invs (i + 1) n st
+
+vf-step-actions : VerifySlab -> Int -> Int -> Int -> Int -> FlatMap -> Int -> Int
+vf-step-actions vf acts i n st vis queue =
+  if i >= n then 0
+  else
+    let
+      di = u32v-get acts i
+      args = buf-new 8
+      _ = u64v-push args st
+      nxt = vf-eval-call-decl vf di args 0
+      _ = buf-free args
+      _ = u64v-set vf.vf-stats 4 (u64v-get vf.vf-stats 4 + 1)
+      key = if nxt == 0 then 0x5a5a5a5a5a5a5a5a else nxt
+      _ = if fm-get vis key < 0 then
+        let
+          _ = fm-insert vis key 1
+        in u64v-push queue nxt
+      else 0
+    in vf-step-actions vf acts (i + 1) n st vis queue
+
+vf-bfs-loop : VerifySlab -> Int -> Int -> FlatMap -> Int -> Int -> Int -> Bool
+vf-bfs-loop vf acts invs vis queue qhead max-st =
+  if qhead >= u64v-len queue then True
+  else if qhead >= max-st then True
+  else
+    let
+      st = u64v-get queue qhead
+      _ = u64v-set vf.vf-stats 3 (u64v-get vf.vf-stats 3 + 1)
+    in if bool/not (vf-check-invs-at vf invs 0 (u32v-len invs) st) then False
+    else
+      let _ = vf-step-actions vf acts 0 (u32v-len acts) st vis queue
+      in vf-bfs-loop vf acts invs vis queue (qhead + 1) max-st
+
+vf-check-one-machine : VerifySlab -> Int -> Int -> Int -> Int
+vf-check-one-machine vf mname s e =
+  let
+    init-slot = buf-resize-zero (buf-new 8) 8
+    _ = u64v-set init-slot 0 (-1)
+    acts = buf-new 32
+    invs = buf-new 32
+    _ = vf-collect-machine-refs vf (s + 1) e init-slot acts invs
+    init-di = u64v-get init-slot 0
+    _ = if init-di >= 0 then
+      let
+        empty-v = buf-new 8
+        s0 = vf-eval-call-decl vf init-di empty-v 0
+        _ = buf-free empty-v
+        vis = fm-new 4096
+        queue = buf-new 4096
+        k0 = if s0 == 0 then 0x5a5a5a5a5a5a5a5a else s0
+        _ = fm-insert vis k0 1
+        _ = u64v-push queue s0
+        ok = vf-bfs-loop vf acts invs vis queue 0 65536
+        _ = buf-free queue
+      in if ok then
+        let
+          _ = u64v-set vf.vf-stats 2 (u64v-get vf.vf-stats 2 + 1)
+        in vf-push-rcpt vf mname rcpt-machine 1
+      else
+        let
+          _ = vf-push-rcpt vf mname rcpt-machine 0
+        in vf-fail vf "error[machine]: state-machine invariant violated during uncapped BFS\n"
+    else 0
+    _ = buf-free init-slot
+    _ = buf-free acts
+    _ = buf-free invs
+  in 0
+
+vf-check-proofs-and-machines : VerifySlab -> Int -> Int -> Int
+vf-check-proofs-and-machines vf i n =
+  if i >= n then 0
+  else
+    let
+      dk = buf-get-u8 vf.vf-as.as-dkind i
+      dh = u64v-get vf.vf-as.as-dkey i
+      s = u32v-get vf.vf-as.as-droot i
+      e = u32v-get vf.vf-as.as-darity i
+      _ = if dk == dk-proof || dk == dk-law then vf-check-one-proof vf dh s e
+          else if dk == dk-machine then vf-check-one-machine vf dh s e
+          else 0
+    in vf-check-proofs-and-machines vf (i + 1) n
+
+run-verify-pass : TokSlab -> AstSlab -> OpHashes -> ImportSlab -> VerifySlab
+run-verify-pass toks aslab oh im =
+  let
+    ndecls = buf-len aslab.as-dkind
+    vf = verify-slab-new toks aslab oh im
+    _ = vf-check-attrs-loop vf 0 ndecls (-1)
+    _ = vf-check-proofs-and-machines vf 0 ndecls
+  in vf

@@ -1,0 +1,846 @@
+-- | Tape archives: read V7, USTAR, PAX and GNU tar streams and write USTAR or PAX archives.
+-- An archive is a sequence of 512-byte header blocks, each followed by its
+-- file data padded to a whole block, and ends with two zero blocks. Reading
+-- verifies every header checksum (summed sixteen bytes at a time in parallel lanes,
+-- accepting both the unsigned and the historical signed sum), applies PAX
+-- extended records and GNU long names and links to the entry they precede,
+-- returns PAX global headers as entries of their own, and decodes octal and
+-- base-256 numeric fields. Writing chooses USTAR when every field fits
+-- (splitting long names into prefix and name) and otherwise precedes the entry
+-- with a PAX extended header holding the fields that do not fit; modification
+-- times are whole seconds. Names, links and owner names are raw bytes.
+
+import data/bool as bool
+import data/bytes
+import data/bytes/build as build
+import data/bytes/word
+import data/int
+import data/list hiding (length, sum)
+import data/machine
+import data/nat hiding (
+  add, add-assoc, add-comm, add-zero-left, add-zero-right, checked-to-i64, cmp, div, from-i64, mul,
+  mul-assoc, mul-comm, mul-distrib, mul-one-left, mul-one-right, mul-zero-left, mul-zero-right, rem,
+  sub, to-i64
+)
+import data/nat as nat
+import data/result hiding (map)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new, slice
+)
+import data/string as string
+import data/wide (wrapping-shr-u128, wrapping-u128-to-u64)
+
+export Header, Entry, header, entry, entry-header, tar-entry-data
+export kind, name, link, mode, uid, gid, size, mtime, uname, gname, devmajor, devminor, pax, format
+export with-link, with-mode, with-owner, with-mtime, with-device, tar-with-pax
+export regular, hardlink, symlink, char, tar-block, directory, fifo, contiguous, pax-global
+export format-v7, format-ustar, format-pax, format-gnu
+export Error, BadHeader, BadChecksum, Truncated, FieldTooLong, BadPax, error-message
+export is-zero-block, parse-header-block, parse-pax-records, tar-apply-pax, tar-apply-long,
+  entry-has-data, encode-header-blocks
+export read, write
+
+-- | Regular file, type byte '0'.
+regular: Nat
+regular = 48
+
+-- | Hard link to an earlier entry, type byte '1'.
+hardlink: Nat
+hardlink = 49
+
+-- | Symbolic link, type byte '2'.
+symlink: Nat
+symlink = 50
+
+-- | Character device, type byte '3'.
+char: Nat
+char = 51
+
+-- | Block device, type byte '4'.
+tar-block: Nat
+tar-block = 52
+
+-- | Directory, type byte '5'.
+directory: Nat
+directory = 53
+
+-- | Named pipe, type byte '6'.
+fifo: Nat
+fifo = 54
+
+-- | Contiguous file, type byte '7', read as a regular file.
+contiguous: Nat
+contiguous = 55
+
+-- | PAX global header, type byte 'g'. Read as an entry holding only its name and records, with no data.
+pax-global: Nat
+pax-global = 103
+
+-- | Format bit: original Unix V7 headers.
+format-v7: Nat
+format-v7 = 1
+
+-- | Format bit: POSIX USTAR.
+format-ustar: Nat
+format-ustar = 2
+
+-- | Format bit: POSIX PAX extended headers.
+format-pax: Nat
+format-pax = 4
+
+-- | Format bit: GNU extensions.
+format-gnu: Nat
+format-gnu = 8
+
+-- | Entry metadata: type byte, name, link target, mode, user and group ids, data size, modification
+-- time in seconds since 1970, user and group names, device numbers, PAX records and the format read.
+data Header
+  -- | Private fields in the order listed above.
+  | Header: Nat -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Nat -> Int -> Bytes -> Bytes -> Nat -> Nat -> List (Bytes, Bytes) -> Nat -> Header
+
+-- | One archive member: its header and its data (empty for links, directories and devices).
+data Entry
+  -- | Private fields: header and data.
+  | Entry: Header -> Bytes -> Entry
+
+-- | A header of the given type and name with mode 0644 (0755 for directories) and every other field zero or empty.
+header: Nat -> Bytes -> Header
+header kind name = Header kind name (new 0) (if kind == directory then 493 else 420) 0 0 0 0 (new 0) (new 0) 0 0 Nil 0
+
+-- | Pair a header with data; the written size is always the data length.
+entry: Header -> Bytes -> Entry
+entry header contents = Entry header contents
+
+-- | An entry's header.
+entry-header: Entry -> Header
+entry-header entry = case entry of Entry header contents -> header
+
+-- | An entry's data.
+tar-entry-data: Entry -> Bytes
+tar-entry-data entry = case entry of Entry header contents -> contents
+
+-- | Type byte.
+kind: Header -> Nat
+kind h = case h of Header k n l m u g s t un gn ma mi p f -> k
+
+-- | Entry name, after any USTAR prefix, GNU long name or PAX path.
+name: Header -> Bytes
+name h = case h of Header k n l m u g s t un gn ma mi p f -> n
+
+-- | Link target for hard and symbolic links.
+link: Header -> Bytes
+link h = case h of Header k n l m u g s t un gn ma mi p f -> l
+
+-- | Permission and mode bits.
+mode: Header -> Nat
+mode h = case h of Header k n l m u g s t un gn ma mi p f -> m
+
+-- | Owner user id.
+uid: Header -> Nat
+uid h = case h of Header k n l m u g s t un gn ma mi p f -> u
+
+-- | Owner group id.
+gid: Header -> Nat
+gid h = case h of Header k n l m u g s t un gn ma mi p f -> g
+
+-- | Data size in bytes as recorded in the archive.
+size: Header -> Nat
+size h = case h of Header k n l m u g s t un gn ma mi p f -> s
+
+-- | Modification time in whole seconds since 1970-01-01 UTC.
+mtime: Header -> Int
+mtime h = case h of Header k n l m u g s t un gn ma mi p f -> t
+
+-- | Owner user name.
+uname: Header -> Bytes
+uname h = case h of Header k n l m u g s t un gn ma mi p f -> un
+
+-- | Owner group name.
+gname: Header -> Bytes
+gname h = case h of Header k n l m u g s t un gn ma mi p f -> gn
+
+-- | Device major number.
+devmajor: Header -> Nat
+devmajor h = case h of Header k n l m u g s t un gn ma mi p f -> ma
+
+-- | Device minor number.
+devminor: Header -> Nat
+devminor h = case h of Header k n l m u g s t un gn ma mi p f -> mi
+
+-- | PAX records that apply to this entry and are not represented by another field, in archive order.
+pax: Header -> List (Bytes, Bytes)
+pax h = case h of Header k n l m u g s t un gn ma mi p f -> p
+
+-- | Format bits observed when reading; zero for headers built in memory.
+format: Header -> Nat
+format h = case h of Header k n l m u g s t un gn ma mi p f -> f
+
+-- | Set the link target.
+with-link: Header -> Bytes -> Header
+with-link h link = case h of Header k n l m u g s t un gn ma mi p f -> Header k n link m u g s t un gn ma mi p f
+
+-- | Set the mode bits.
+with-mode: Header -> Nat -> Header
+with-mode h mode = case h of Header k n l m u g s t un gn ma mi p f -> Header k n l mode u g s t un gn ma mi p f
+
+-- | Set user and group ids and names.
+with-owner: Header -> Nat -> Nat -> Bytes -> Bytes -> Header
+with-owner h uid gid user group = case h of Header k n l m u g s t un gn ma mi p f -> Header k n l m uid gid s t user group ma mi p f
+
+-- | Set the modification time in seconds since 1970.
+with-mtime: Header -> Int -> Header
+with-mtime h time = case h of Header k n l m u g s t un gn ma mi p f -> Header k n l m u g s time un gn ma mi p f
+
+-- | Set device major and minor numbers.
+with-device: Header -> Nat -> Nat -> Header
+with-device h major minor = case h of Header k n l m u g s t un gn ma mi p f -> Header k n l m u g s t un gn major minor p f
+
+-- | Set extra PAX records written with the entry (forcing a PAX header) and reported when read back.
+tar-with-pax: Header -> List (Bytes, Bytes) -> Header
+tar-with-pax h records = case h of Header k n l m u g s t un gn ma mi p f -> Header k n l m u g s t un gn ma mi records f
+
+-- | A malformed archive or an entry that cannot be written.
+data Error
+  -- | The header block at this offset is not a recognizable header.
+  | BadHeader: Nat -> Error
+  -- | The header block at this offset has a checksum that matches neither summing convention.
+  | BadChecksum: Nat -> Error
+  -- | The archive ends inside the header or data that begins at this offset.
+  | Truncated: Nat -> Error
+  -- | A field of this entry (by name) cannot be represented: a device number, mode or an over-long PAX header.
+  | FieldTooLong: Bytes -> Error
+  -- | A PAX extended header at this offset is malformed.
+  | BadPax: Nat -> Error
+
+-- | Render a tar error.
+error-message: Error -> String
+error-message error = case error of
+  BadHeader at -> string/concat "invalid tar header at offset " (nat-to-string at)
+  BadChecksum at -> string/concat "tar header checksum mismatch at offset " (nat-to-string at)
+  Truncated at -> string/concat "tar archive truncated in the entry at offset " (nat-to-string at)
+  FieldTooLong name -> "tar header field cannot be represented"
+  BadPax at -> string/concat "invalid PAX extended header at offset " (nat-to-string at)
+
+-- | Sum sixteen bytes as unsigned values (low 32 bits) and as signed values (high 32 bits, two's complement).
+block-sums: U64 -> U64 -> U64
+block-sums w0 w1 =
+  let even0 = bit-and-u64 w0 0x00FF00FF00FF00FF in
+  let odd0 = bit-and-u64 (wrapping-shr-u64 w0 8) 0x00FF00FF00FF00FF in
+  let even1 = bit-and-u64 w1 0x00FF00FF00FF00FF in
+  let odd1 = bit-and-u64 (wrapping-shr-u64 w1 8) 0x00FF00FF00FF00FF in
+  let lanes = wrapping-add-u64 (wrapping-add-u64 even0 odd0) (wrapping-add-u64 even1 odd1) in
+  let unsigned = wrapping-u64-to-u32 (wrapping-shr-u64 (wrapping-mul-u64 lanes 0x0001000100010001) 48) in
+  let high0 = count-ones-u64 (bit-and-u64 w0 0x8080808080808080) in
+  let high1 = count-ones-u64 (bit-and-u64 w1 0x8080808080808080) in
+  let signed = wrapping-sub-u32 unsigned (wrapping-shl-u32 (wrapping-add-u32 high0 high1) 8) in
+  bit-or-u64 (u32-to-u64 unsigned) (wrapping-shl-u64 (u32-to-u64 signed) 32)
+
+-- | Unsigned and signed sums of a 512-byte block, with the checksum field (148..155) counted as spaces.
+checksums: Bytes -> Nat -> (Nat, Int)
+checksums input at =
+  if at <= len input then
+    let base = nat/to-i64 at in
+    let n = len-i64 input in
+    let stop = if 512 <= wrapping-sub-i64 n base then wrapping-add-i64 base 512 else wrapping-add-i64 n 0 in
+    if 16 <= stop then sum-blocks input at base (wrapping-sub-i64 stop 16) 0 0
+    else finish-checksums input at 0 0
+  else finish-checksums input at 0 0
+
+-- | Accumulate sixteen-byte lanes in machine registers, then replace the checksum field's contribution by eight spaces.
+sum-blocks: Bytes -> Nat -> I64 -> I64 -> U32 -> I64 -> (Nat, Int)
+sum-blocks input at pos stop-lim unsigned signed =
+  let n = len-i64 input in
+  if 16 <= n then
+    let nn = nat/from-i64 n in
+    let lim = nn - 16 in
+    if 0 <= pos && pos <= stop-lim && pos <= wrapping-sub-i64 n 16 && nat/from-i64 pos <= lim then
+      let chunk = load-u128-at input pos in
+      let w0 = wrapping-u128-to-u64 chunk in
+      let w1 = wrapping-u128-to-u64 (wrapping-shr-u128 chunk 64) in
+      let pair = block-sums w0 w1 in
+      let u = wrapping-u64-to-u32 pair in
+      let s = i32-to-i64 (wrapping-u64-to-i32 (wrapping-shr-u64 pair 32)) in
+      sum-blocks input at (wrapping-add-i64 pos 16) stop-lim
+        (wrapping-add-u32 unsigned u) (wrapping-add-i64 signed s)
+    else finish-checksums input at unsigned signed
+  else finish-checksums input at unsigned signed
+
+-- | Replace the checksum field's contribution by eight spaces and convert to Nat/Int once.
+finish-checksums: Bytes -> Nat -> U32 -> I64 -> (Nat, Int)
+finish-checksums input at unsigned signed =
+  let field = field-sums input (at + 148) 0 0 0 in
+  case field of (fu, fs) -> (minus (u32-to-nat unsigned + 256) fu, from-i64 signed + 256 - fs)
+
+-- | Saturating subtraction.
+minus: Nat -> Nat -> Nat
+minus a b = if b <= a then a - b else 0
+
+-- | Unsigned and signed sums of the eight checksum-field bytes.
+field-sums: Bytes -> Nat -> Nat -> Nat -> Int -> (Nat, Int)
+field-sums input at i unsigned signed =
+  if i < 8 && at + i < len input then
+    let b = get input (at + i) in
+    field-sums input at (i + 1) (unsigned + b) (signed + (if b >= 128 then to-int b - 256 else to-int b))
+  else (unsigned, signed)
+
+-- | Whether a block is entirely zero.
+zero-block: Bytes -> Nat -> Bool
+zero-block input at = zero-from input at 0
+
+-- | Check eight bytes at a time.
+zero-from: Bytes -> Nat -> Nat -> Bool
+zero-from input at i =
+  let pos = at + i in
+  if i < 512 && pos + 8 <= len input then eq-u64 (read-le64 input (nat/to-i64 pos)) 0 && zero-from input at (i + 8)
+  else True
+
+-- | Bytes of a field up to its first NUL, in fresh storage.
+field-string: Bytes -> Nat -> Nat -> Bytes
+field-string input at width = slice input at (at + string-length input at width 0)
+
+-- | Length before the first NUL within the field.
+string-length: Bytes -> Nat -> Nat -> Nat -> Nat
+string-length input at width i = if i < width && at + i < len input && bool/not (get input (at + i) == 0) then string-length input at width (i + 1) else i
+
+-- | Copy input[start, stop) into fresh storage.
+slice: Bytes -> Nat -> Nat -> Bytes
+slice input start stop =
+  if start <= stop && stop <= len input then
+    let out = new (stop - start) in let copied = copy-range out input 0 start (stop - start) in out
+  else new 0
+
+-- | Parse a numeric field: base-256 when the first byte's high bit is set, otherwise octal between
+-- optional leading and trailing spaces and NULs. None for an invalid digit.
+numeric: Bytes -> Nat -> Nat -> Option Int
+numeric input at width =
+  if at < len input && get input at >= 128 then Some (base256 input at width)
+  else octal input (skip-pad input at (at + width)) (at + width) 0 False
+
+-- | Signed big-endian base-256: bit 6 of the first byte gives the sign; bit 7 is the marker.
+base256: Bytes -> Nat -> Nat -> Int
+base256 input at width =
+  let first = bytes-get-or input at in
+  let negative = first >= 192 in
+  let start = if negative then to-int (nat/rem first 128) - 128 else to-int (nat/rem first 128) in
+  big-digits input (at + 1) (at + width) start
+
+-- | Accumulate base-256 digits.
+big-digits: Bytes -> Nat -> Nat -> Int -> Int
+big-digits input i end acc = if i < end then big-digits input (i + 1) end (acc * 256 + to-int (bytes-get-or input i)) else acc
+
+-- | A byte or zero past the end.
+bytes-get-or: Bytes -> Nat -> Nat
+bytes-get-or input i = if i < len input then get input i else 0
+
+-- | Skip leading spaces and NULs.
+skip-pad: Bytes -> Nat -> Nat -> Nat
+skip-pad input i end = if i < end && (bytes-get-or input i == 32 || bytes-get-or input i == 0) then skip-pad input (i + 1) end else i
+
+-- | Octal digits until a space or NUL; only padding may follow the digits.
+octal: Bytes -> Nat -> Nat -> Int -> Bool -> Option Int
+octal input i end acc ended =
+  if i >= end then Some acc
+  else
+    let b = bytes-get-or input i in
+    if b == 32 || b == 0 then octal input (i + 1) end acc True
+    else if b >= 48 && b <= 55 && bool/not ended then octal input (i + 1) end (acc * 8 + to-int (b - 48)) False
+    else None
+
+-- | A nonnegative integer as a natural number.
+natural: Int -> Nat
+natural value = if value >= 0 then from-int value else 0
+
+-- | Blocks needed for a data size.
+padded: Nat -> Nat
+padded size = 512 * nat/div (size + 511) 512
+
+-- | Read every entry of a complete archive, stopping at the first zero block (normally one of two).
+read: Bytes -> Result Error (List Entry)
+read input = read-from input 0 Nil Nil Nil Nil
+
+-- | Pending GNU long name, long link and PAX records apply to the next real header.
+#[diverges]
+read-from: Bytes -> Nat -> List Entry -> List Bytes -> List Bytes -> List (Bytes, Bytes) -> Result Error (List Entry)
+read-from input at out long-name long-link pax =
+  if at + 512 > len input then (if at == len input then Ok (reverse out) else Err (Truncated at))
+  else if zero-block input at then end-of-archive input at out
+  else case parse-header input at of
+    Err error -> Err error
+    Ok header -> read-entry input at header out long-name long-link pax
+
+-- | A zero block ends the archive unless a non-zero block follows it.
+end-of-archive: Bytes -> Nat -> List Entry -> Result Error (List Entry)
+end-of-archive input at out =
+  if at + 1024 <= len input && bool/not (zero-block input (at + 512)) then Err (BadHeader (at + 512)) else Ok (reverse out)
+
+-- | Dispatch on the type: GNU long names and links and PAX headers modify the next entry, global
+-- headers are entries themselves, and header-only types carry no data whatever their size field says.
+#[diverges]
+read-entry: Bytes -> Nat -> Header -> List Entry -> List Bytes -> List Bytes -> List (Bytes, Bytes) -> Result Error (List Entry)
+read-entry input at header out long-name long-link pax =
+  let entry-kind = kind header in
+  if entry-kind == 76 || entry-kind == 75 || entry-kind == 120 || entry-kind == pax-global then special-entry input at header out long-name long-link pax
+  else
+    let merged = apply-pax (apply-long header long-name long-link) pax in
+    let entry-size = if has-data (kind merged) then size merged else 0 in
+    if at + 512 + entry-size > len input then Err (Truncated at)
+    else read-from input (at + 512 + padded entry-size) (Cons (Entry merged (slice input (at + 512) (at + 512 + entry-size))) out) Nil Nil Nil
+
+-- | Read the data of a long-name, long-link, PAX or global header and continue.
+#[diverges]
+special-entry: Bytes -> Nat -> Header -> List Entry -> List Bytes -> List Bytes -> List (Bytes, Bytes) -> Result Error (List Entry)
+special-entry input at header out long-name long-link pax =
+  let entry-size = size header in
+  let entry-kind = kind header in
+  if at + 512 + entry-size > len input then Err (Truncated at)
+  else
+    let contents = slice input (at + 512) (at + 512 + entry-size) in
+    let next = at + 512 + padded entry-size in
+    if entry-kind == 76 then read-from input next out (Cons (until-nul contents) Nil) long-link pax
+    else if entry-kind == 75 then read-from input next out long-name (Cons (until-nul contents) Nil) pax
+    else case pax-records contents 0 Nil of
+      None -> Err (BadPax at)
+      Some records -> if entry-kind == 120 then read-from input next out long-name long-link (concat-pairs pax records)
+        else read-from input next (Cons (Entry (global-header header records) (new 0)) out) long-name long-link pax
+
+-- | Whether entries of a type carry data blocks.
+has-data: Nat -> Bool
+has-data kind = bool/not (kind == hardlink || kind == symlink || kind == char || kind == tar-block || kind == directory || kind == fifo)
+
+-- | Append two record lists.
+concat-pairs: List (Bytes, Bytes) -> List (Bytes, Bytes) -> List (Bytes, Bytes)
+concat-pairs first second = case first of Nil -> second; Cons x rest -> Cons x (concat-pairs rest second)
+
+-- | The bytes before the first NUL.
+until-nul: Bytes -> Bytes
+until-nul input = field-string input 0 (len input)
+
+-- | Replace the name and link from pending GNU long-name and long-link entries.
+apply-long: Header -> List Bytes -> List Bytes -> Header
+apply-long header name link =
+  let named = case name of Cons n rest -> set-name header n; Nil -> header in
+  case link of Cons l rest -> with-link named l; Nil -> named
+
+-- | Replace the name.
+set-name: Header -> Bytes -> Header
+set-name h name = case h of Header k n l m u g s t un gn ma mi p f -> Header k name l m u g s t un gn ma mi p f
+
+-- | A global header as an entry: its name, type and records only, with no data.
+global-header: Header -> List (Bytes, Bytes) -> Header
+global-header h records = case h of Header k n l m u g s t un gn ma mi p f -> Header k n (new 0) 0 0 0 0 0 (new 0) (new 0) 0 0 records (f + format-pax)
+
+-- | Record PAX records on a header verbatim.
+with-pax: Header -> List (Bytes, Bytes) -> Header
+with-pax h records = case h of Header k n l m u g s t un gn ma mi p f -> Header k n l m u g s t un gn ma mi records (f + format-pax)
+
+-- | Apply recognized PAX keys to their fields and keep the rest as records; marks the PAX format when any apply.
+apply-pax: Header -> List (Bytes, Bytes) -> Header
+apply-pax header records = case records of
+  Nil -> header
+  Cons first rest -> case first of (key, value) -> apply-pax (apply-key (mark-pax header) key value first) rest
+
+-- | Add the PAX format bit once.
+mark-pax: Header -> Header
+mark-pax h = case h of Header k n l m u g s t un gn ma mi p f -> Header k n l m u g s t un gn ma mi p (if nat/rem (nat/div f 4) 2 == 1 then f else f + 4)
+
+-- | Apply one PAX record: path, linkpath, uname, gname, uid, gid, size and mtime replace their fields.
+apply-key: Header -> Bytes -> Bytes -> (Bytes, Bytes) -> Header
+apply-key h key value item = case h of
+  Header k n l m u g s t un gn ma mi p f ->
+    if same key "path" then Header k value l m u g s t un gn ma mi p f
+    else if same key "linkpath" then Header k n value m u g s t un gn ma mi p f
+    else if same key "uname" then Header k n l m u g s t value gn ma mi p f
+    else if same key "gname" then Header k n l m u g s t un value ma mi p f
+    else if same key "uid" then Header k n l m (decimal value) g s t un gn ma mi p f
+    else if same key "gid" then Header k n l m u (decimal value) s t un gn ma mi p f
+    else if same key "size" then Header k n l m u g (decimal value) t un gn ma mi p f
+    else if same key "mtime" then Header k n l m u g s (seconds value) un gn ma mi p f
+    else Header k n l m u g s t un gn ma mi (append-pair p item) f
+
+-- | Append one record.
+append-pair: List (Bytes, Bytes) -> (Bytes, Bytes) -> List (Bytes, Bytes)
+append-pair records item = case records of Nil -> Cons item Nil; Cons x rest -> Cons x (append-pair rest item)
+
+-- | Whether bytes equal an ASCII string.
+same: Bytes -> String -> Bool
+same bytes text = content-eq bytes (to-bytes text)
+
+-- | A decimal natural number, ignoring any characters after the digits.
+decimal: Bytes -> Nat
+decimal input = digits input 0 0
+
+-- | Accumulate leading decimal digits.
+#[diverges]
+digits: Bytes -> Nat -> Nat -> Nat
+digits input i acc = if i < len input then digit-step input i acc else acc
+
+-- | Consume one decimal digit, or stop.
+#[diverges]
+digit-step: Bytes -> Nat -> Nat -> Nat
+digit-step input i acc = let b = bytes-get-or input i in if b >= 48 && b <= 57 then digits input (i + 1) (acc * 10 + (b - 48)) else acc
+
+-- | Whole seconds of a PAX time, which may be negative and may carry a fraction (truncated toward zero).
+seconds: Bytes -> Int
+seconds input =
+  if 0 < len input && get input 0 == 45 then 0 - to-int (digits input 1 0)
+  else to-int (digits input 0 0)
+
+-- | Parse PAX records "length key=value\n"; None when any record is malformed.
+#[diverges]
+pax-records: Bytes -> Nat -> List (Bytes, Bytes) -> Option (List (Bytes, Bytes))
+pax-records input at acc =
+  if at >= len input then Some (reverse acc)
+  else if get input at == 0 then Some (reverse acc)
+  else
+    let length = digits-at input at 0 in
+    let space = at + digit-count input at 0 in
+    if length == 0 || at + length > len input || space >= at + length || bool/not (get input space == 32) || bool/not (get input (at + length - 1) == 10) then None
+    else case find-equals input (space + 1) (at + length - 1) of
+      None -> None
+      Some eq -> pax-records input (at + length) (Cons (slice input (space + 1) eq, slice input (eq + 1) (at + length - 1)) acc)
+
+-- | The decimal number starting at a position.
+digits-at: Bytes -> Nat -> Nat -> Nat
+digits-at input i acc = digits input i acc
+
+-- | Count decimal digits starting at a position.
+digit-count: Bytes -> Nat -> Nat -> Nat
+digit-count input i n = if i < len input && get input i >= 48 && get input i <= 57 then digit-count input (i + 1) (n + 1) else n
+
+-- | Position of the first '=' before an end, if any.
+find-equals: Bytes -> Nat -> Nat -> Option Nat
+find-equals input i end = if i < end && i < len input then (if get input i == 61 then Some i else find-equals input (i + 1) end) else None
+
+-- | Decode and verify one header block.
+parse-header: Bytes -> Nat -> Result Error Header
+parse-header input at =
+  case numeric input (at + 148) 8 of
+    None -> Err (BadChecksum at)
+    Some stored -> case checksums input at of
+      (unsigned, signed) -> if bool/not (stored == to-int unsigned || stored == signed) then Err (BadChecksum at) else decode-fields input at
+
+-- | Decode every field once the checksum is known to be valid.
+decode-fields: Bytes -> Nat -> Result Error Header
+decode-fields input at =
+  let format = detect-format input at in
+  let extended = bool/not (format == format-v7) in
+  case numbers input (field-positions at extended) of
+    None -> Err (BadHeader at)
+    Some values -> Ok (build-header input at format extended values)
+
+-- | Offsets and widths of mode, uid, gid, size and mtime, plus the device numbers after V7.
+field-positions: Nat -> Bool -> List (Nat, Nat)
+field-positions at extended =
+  if extended then [(at + 100, 8), (at + 108, 8), (at + 116, 8), (at + 124, 12), (at + 136, 12), (at + 329, 8), (at + 337, 8)]
+  else [(at + 100, 8), (at + 108, 8), (at + 116, 8), (at + 124, 12), (at + 136, 12)]
+
+-- | Parse each numeric field in order; None when any is malformed.
+numbers: Bytes -> List (Nat, Nat) -> Option (List Int)
+numbers input fields = case fields of
+  Nil -> Some Nil
+  Cons field rest -> case field of
+    (at, width) -> case numeric input at width of
+      None -> None
+      Some value -> case numbers input rest of
+        None -> None
+        Some values -> Some (Cons value values)
+
+-- | The value at an index, or zero past the end.
+int-at: List Int -> Nat -> Int
+int-at values index = case values of Nil -> 0; Cons v rest -> if index == 0 then v else int-at rest (index - 1)
+
+-- | Assemble a header from parsed numbers and string fields.
+build-header: Bytes -> Nat -> Nat -> Bool -> List Int -> Header
+build-header input at format extended values =
+  let base = field-string input at 100 in
+  let lead = if format == format-ustar then field-string input (at + 345) 155 else new 0 in
+  let name = if len lead > 0 then build/concat [lead, from-u8s [47], base] else base in
+  let kind = bytes-get-or input (at + 156) in
+  let normalized = if kind == 0 then (if ends-with-slash name then directory else regular) else kind in
+  let uname = if extended then field-string input (at + 265) 32 else new 0 in
+  let gname = if extended then field-string input (at + 297) 32 else new 0 in
+  Header normalized name (field-string input (at + 157) 100) (natural (int-at values 0)) (natural (int-at values 1)) (natural (int-at values 2))
+    (natural (int-at values 3)) (int-at values 4) uname gname (natural (int-at values 5)) (natural (int-at values 6)) Nil format
+
+-- | Whether a name ends with a slash.
+ends-with-slash: Bytes -> Bool
+ends-with-slash name = 0 < len name && get name (len name - 1) == 47
+
+-- | USTAR when the magic is "ustar\0" (whatever the version), GNU for "ustar  \0", otherwise V7.
+detect-format: Bytes -> Nat -> Nat
+detect-format input at =
+  if matches input (at + 257) [117, 115, 116, 97, 114, 0] then format-ustar
+  else if matches input (at + 257) [117, 115, 116, 97, 114, 32, 32, 0] then format-gnu
+  else format-v7
+
+-- | Whether bytes at a position equal a list.
+matches: Bytes -> Nat -> List Nat -> Bool
+matches input at expected = case expected of
+  Nil -> True
+  Cons b rest -> at < len input && get input at == b && matches input (at + 1) rest
+
+-- | Write entries as a complete archive ending in two zero blocks. Each entry is written as USTAR
+-- when every field fits and otherwise with a preceding PAX extended header.
+write: List Entry -> Result Error Bytes
+write entries = write-all entries Nil
+
+-- | Accumulate encoded entries.
+write-all: List Entry -> List Bytes -> Result Error Bytes
+write-all entries acc = case entries of
+  Nil -> Ok (build/concat (reverse (Cons (new 1024) acc)))
+  Cons entry rest -> case encode-entry entry of
+    Err error -> Err error
+    Ok bytes -> write-all rest (Cons bytes acc)
+
+-- | Largest value in an octal field of the given width (one byte is the terminator).
+octal-limit: Nat -> Nat
+octal-limit width = pow8 (minus width 1)
+
+-- | 8^n.
+pow8: Nat -> Nat
+pow8 n = if n == 0 then 1 else 8 * pow8 (n - 1)
+
+-- | Whether bytes are ASCII without NUL.
+plain-ascii: Bytes -> Nat -> Bool
+plain-ascii input i = if i < len input then (get input i > 0 && get input i < 128 && plain-ascii input (i + 1)) else True
+
+-- | Drop non-ASCII and NUL bytes, as the fallback for USTAR fields whose full value is in a PAX record.
+ascii-only: Bytes -> Bytes
+ascii-only input = from-u8s (keep-ascii input 0)
+
+-- | The ASCII bytes of an input, in order.
+keep-ascii: Bytes -> Nat -> List U8
+keep-ascii input i =
+  if i < len input then
+    let b = get input i in
+    if b > 0 && b < 128 then Cons (wrapping-i64-to-u8 (nat/to-i64 b)) (keep-ascii input (i + 1)) else keep-ascii input (i + 1)
+  else Nil
+
+-- | Split a long ASCII name into a prefix of at most 155 bytes and a name of at most 100 at a slash.
+split-name: Bytes -> Option (Bytes, Bytes)
+split-name name =
+  let n = len name in
+  if n <= 100 || bool/not (plain-ascii name 0) then None
+  else
+    let limit = if n > 156 then (156: Nat) else (if bytes-get-or name (minus n 1) == 47 then minus n 1 else n) in
+    case last-slash name limit of
+      None -> None
+      Some i -> if i == 0 || minus n (i + 1) > 100 || minus n (i + 1) == 0 || i > 155 then None else Some (slice name 0 i, slice name (i + 1) n)
+
+-- | Position of the last slash before a limit.
+last-slash: Bytes -> Nat -> Option Nat
+last-slash name limit = if limit == 0 then None else if limit <= len name && bytes-get-or name (minus limit 1) == 47 then Some (minus limit 1) else last-slash name (minus limit 1)
+
+-- | Encode one entry, with a PAX header first when any field needs one.
+encode-entry: Entry -> Result Error Bytes
+encode-entry entry = case entry of
+  Entry header contents -> case header of
+    Header kind name link mode uid gid size mtime uname gname major minor records format ->
+      let k = if kind == 0 then (if ends-with-slash name then directory else regular) else kind in
+      let size = if has-data k then len contents else 0 in
+      let split = split-name name in
+      let long-name = len name > 100 && is-none split in
+      let pax = pax-fields name long-name link uid gid size mtime uname gname in
+      if mode >= octal-limit 8 || major >= octal-limit 8 || minor >= octal-limit 8 then Err (FieldTooLong name)
+      else if is-empty pax && is-empty records then
+        let fields = case split of Some (p, n) -> (n, p); None -> (name, new 0) in
+        case fields of (main, lead) -> Ok (build/concat [block k main link mode uid gid size mtime uname gname major minor lead False, payload-blocks contents size])
+      else
+        let all-records = sort-records (concat-pairs pax records) in
+        let body = build/concat (map-records all-records) in
+        let pax-header = block 120 (pax-name name) (new 0) 0 0 0 (len body) 0 (new 0) (new 0) 0 0 (new 0) True in
+        let main = block k (ascii-only name) (ascii-only link) mode (fit uid 8) (fit gid 8) (fit size 12) (fit-time mtime) (ascii-only uname) (ascii-only gname) major minor (new 0) False in
+        Ok (build/concat [pax-header, payload-blocks body (len body), main, payload-blocks contents size])
+
+-- | Whether a 512-byte block consists entirely of zero bytes.
+is-zero-block: Bytes -> Bool
+is-zero-block blk = len blk >= 512 && zero-block blk 0
+
+-- | Parse and verify one 512-byte tar header block (reporting errors at `report-offset`).
+parse-header-block: Bytes -> Nat -> Result Error Header
+parse-header-block blk report-offset =
+  if len blk < 512 then Err (Truncated report-offset)
+  else case parse-header blk 0 of
+    Err (BadHeader _) -> Err (BadHeader report-offset)
+    Err (BadChecksum _) -> Err (BadChecksum report-offset)
+    Err other -> Err other
+    Ok h -> Ok h
+
+-- | Parse a PAX extended header payload into `(key, value)` pairs.
+parse-pax-records: Bytes -> Option (List (Bytes, Bytes))
+parse-pax-records body = pax-records body 0 Nil
+
+-- | Apply PAX records to a parsed `TarHeader`.
+tar-apply-pax: Header -> List (Bytes, Bytes) -> Header
+tar-apply-pax h records = apply-pax h records
+
+-- | Apply GNU long-name / long-link overrides to a parsed `TarHeader`.
+tar-apply-long: Header -> List Bytes -> List Bytes -> Header
+tar-apply-long h names links = apply-long h names links
+
+-- | Whether entries of the given tar type byte carry body data.
+entry-has-data: Nat -> Bool
+entry-has-data kind = has-data kind
+
+-- | Encode only the header blocks (optional PAX extended header plus 512-byte USTAR block) for a streaming entry of `explicit-size` bytes.
+encode-header-blocks: Header -> Nat -> Result Error Bytes
+encode-header-blocks header explicit-size = case header of
+  Header kind name link mode uid gid _ mtime uname gname major minor records format ->
+    let k = if kind == 0 then (if ends-with-slash name then directory else regular) else kind in
+    let size = if has-data k then explicit-size else 0 in
+    let split = split-name name in
+    let long-name = len name > 100 && is-none split in
+    let pax = pax-fields name long-name link uid gid size mtime uname gname in
+    if mode >= octal-limit 8 || major >= octal-limit 8 || minor >= octal-limit 8 then Err (FieldTooLong name)
+    else if is-empty pax && is-empty records then
+      let fields = (case split of Some (p, n) -> (n, p); None -> (name, new 0)) in
+      case fields of (main, lead) -> Ok (block k main link mode uid gid size mtime uname gname major minor lead False)
+    else
+      let all-records = sort-records (concat-pairs pax records) in
+      let body = build/concat (map-records all-records) in
+      let pax-header = block 120 (pax-name name) (new 0) 0 0 0 (len body) 0 (new 0) (new 0) 0 0 (new 0) True in
+      let main = block k (ascii-only name) (ascii-only link) mode (fit uid 8) (fit gid 8) (fit size 12) (fit-time mtime) (ascii-only uname) (ascii-only gname) major minor (new 0) False in
+      Ok (build/concat [pax-header, payload-blocks body (len body), main])
+
+-- | Whether an option is empty.
+is-none: Option (Bytes, Bytes) -> Bool
+is-none value = case value of None -> True; Some x -> False
+
+-- | A value if it fits an octal field, otherwise zero (its PAX record carries it).
+fit: Nat -> Nat -> Nat
+fit value width = if value < octal-limit width then value else 0
+
+-- | A time if it fits the twelve-byte octal field, otherwise zero.
+fit-time: Int -> Int
+fit-time time = if time >= 0 && time < to-int (octal-limit 12) then time else 0
+
+-- | PAX records for every field that USTAR cannot hold.
+pax-fields: Bytes -> Bool -> Bytes -> Nat -> Nat -> Nat -> Int -> Bytes -> Bytes -> List (Bytes, Bytes)
+pax-fields name long-name link uid gid size mtime uname gname =
+  let a = if long-name || bool/not (plain-ascii name 0) then Cons (to-bytes "path", name) Nil else Nil in
+  let b = if len link > 100 || bool/not (plain-ascii link 0) then Cons (to-bytes "linkpath", link) a else a in
+  let c = if uid >= octal-limit 8 then Cons (to-bytes "uid", nat-text uid) b else b in
+  let d = if gid >= octal-limit 8 then Cons (to-bytes "gid", nat-text gid) c else c in
+  let e = if size >= octal-limit 12 then Cons (to-bytes "size", nat-text size) d else d in
+  let f = if mtime < 0 || mtime >= to-int (octal-limit 12) then Cons (to-bytes "mtime", to-bytes (int-to-string mtime)) e else e in
+  let g = if len uname > 32 || bool/not (plain-ascii uname 0) then Cons (to-bytes "uname", uname) f else f in
+  if len gname > 32 || bool/not (plain-ascii gname 0) then Cons (to-bytes "gname", gname) g else g
+
+-- | Decimal text of a natural number.
+nat-text: Nat -> Bytes
+nat-text value = to-bytes (nat-to-string value)
+
+-- | Sort records by key bytes (insertion sort; headers carry few records).
+sort-records: List (Bytes, Bytes) -> List (Bytes, Bytes)
+sort-records records = case records of Nil -> Nil; Cons x rest -> insert-item x (sort-records rest)
+
+-- | Insert one record in key order.
+insert-item: (Bytes, Bytes) -> List (Bytes, Bytes) -> List (Bytes, Bytes)
+insert-item item sorted = case sorted of
+  Nil -> Cons item Nil
+  Cons y rest -> case (item, y) of
+    ((k1, v1), (k2, v2)) -> if lt-i64 (compare k2 k1) 0 then Cons y (insert-item item rest) else Cons item sorted
+
+-- | Encode records as "length key=value\n", where the length counts the whole record.
+map-records: List (Bytes, Bytes) -> List Bytes
+map-records records = case records of
+  Nil -> Nil
+  Cons item rest -> case item of (key, value) -> Cons (pax-item key value) (map-records rest)
+
+-- | One record whose decimal length prefix includes its own digits.
+pax-item: Bytes -> Bytes -> Bytes
+pax-item key value =
+  let base = len key + len value + 3 in
+  let guess = base + nat-text-length base in
+  let size = if nat-text-length guess == nat-text-length base then guess else base + nat-text-length guess in
+  build/concat [nat-text size, from-u8s [32], key, from-u8s [61], value, from-u8s [10]]
+
+-- | Decimal digits in a natural number.
+nat-text-length: Nat -> Nat
+nat-text-length value = len (nat-text value)
+
+-- | The extended header's name: the entry's directory, then PaxHeaders.0, then its base name, ASCII-only and trimmed to 100 bytes.
+pax-name: Bytes -> Bytes
+pax-name name =
+  let n = len name in
+  let cut = case last-slash name n of Some i -> i + 1; None -> 0 in
+  let base = slice name cut n in
+  let joined = if len base > 0 then build/concat [slice name 0 cut, to-bytes "PaxHeaders.0/", base] else build/concat [slice name 0 cut, to-bytes "PaxHeaders.0"] in
+  trim-slashes (truncate (ascii-only joined) 100)
+
+-- | At most the first count bytes.
+truncate: Bytes -> Nat -> Bytes
+truncate input count = if len input > count then slice input 0 count else input
+
+-- | Drop trailing slashes.
+#[diverges]
+trim-slashes: Bytes -> Bytes
+trim-slashes input = if ends-with-slash input then trim-slashes (slice input 0 (minus (len input) 1)) else input
+
+-- | Data padded to whole blocks.
+payload-blocks: Bytes -> Nat -> Bytes
+payload-blocks contents size = let out = new (padded size) in let copied = if size <= len contents && size <= len out then copy-range out contents 0 0 size else () in out
+
+-- | Encode a header block. A raw block (an extended header's own block) records only the name,
+-- type, numeric ownership, size and time, leaving the device fields entirely zero.
+block: Nat -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Nat -> Int -> Bytes -> Bytes -> Nat -> Nat -> Bytes -> Bool -> Bytes
+block kind name link mode uid gid size mtime uname gname major minor lead raw =
+  let out = new 512 in
+  let a = put-string out 0 100 name in
+  let b = put-octal out 100 8 mode in
+  let c = put-octal out 108 8 uid in
+  let d = put-octal out 116 8 gid in
+  let e = put-octal out 124 12 size in
+  let f = put-octal out 136 12 (natural mtime) in
+  let g = if kind < 256 then set out 156 kind else () in
+  let h = put-string out 157 100 link in
+  let i = put-raw out 257 [117, 115, 116, 97, 114, 0, 48, 48] in
+  let j = put-string out 265 32 uname in
+  let k = put-string out 297 32 gname in
+  let l = if raw then () else put-octal out 329 8 major in
+  let m = if raw then () else put-octal out 337 8 minor in
+  let n = put-string out 345 155 lead in
+  let sum = case checksums out 0 of (unsigned, signed) -> unsigned in
+  let o = put-octal out 148 7 sum in
+  let p = set out 155 32 in
+  out
+
+-- | Copy a string into a field, truncated to its width; a trailing slash cut by truncation becomes NUL.
+put-string: Bytes -> Nat -> Nat -> Bytes -> Unit
+put-string out at width text =
+  let count = if len text < width then len text else width in
+  let copied = if at + count <= len out && count <= len text then copy-range out text at 0 count else () in
+  if len text > width && count > 0 && bytes-get-or text (minus width 1) == 47 then clear-slash out at (trailing-kept text width) else ()
+
+-- | Length of the truncated prefix without its trailing slashes.
+trailing-kept: Bytes -> Nat -> Nat
+trailing-kept text width = len (trim-slashes (slice text 0 (minus width 1)))
+
+-- | Terminate a truncated field early.
+clear-slash: Bytes -> Nat -> Nat -> Unit
+clear-slash out at n = if at + n < len out then set out (at + n) 0 else ()
+
+-- | Write raw bytes at a position.
+put-raw: Bytes -> Nat -> List Nat -> Unit
+put-raw out at values = case values of
+  Nil -> ()
+  Cons v rest -> let w = if at < len out && v < 256 then set out at v else () in put-raw out (at + 1) rest
+
+-- | Write width-1 zero-padded octal digits followed by NUL; values that do not fit write zeros.
+put-octal: Bytes -> Nat -> Nat -> Nat -> Unit
+put-octal out at width value =
+  let v = if value < octal-limit width then value else 0 in
+  octal-digits out at (minus width 1) v
+
+-- | Write one byte when both offset and byte value are in range.
+set-byte-checked: Bytes -> Nat -> Nat -> Unit
+set-byte-checked out i v = if i < len out && v < 256 then set out i v else ()
+
+-- | Fill digits from the right.
+octal-digits: Bytes -> Nat -> Nat -> Nat -> Unit
+octal-digits out at count value =
+  if count == 0 then ()
+  else
+    let w = set-byte-checked out (at + minus count 1) (48 + nat/rem value 8) in
+    octal-digits out at (minus count 1) (nat/div value 8)

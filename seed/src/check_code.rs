@@ -19,6 +19,7 @@ impl Checker {
     /// Internal Code annotations do not turn an operation head into a
     /// first-class value. Validate their full carrier once, then dispatch
     /// with that same instantiation and the ordinary handler machinery.
+    #[crate::grows_stack]
     fn annotated_operation(
         &mut self,
         env: &mut Env,
@@ -26,9 +27,13 @@ impl Checker {
     ) -> Result<Option<(ValueInfo, Ty)>> {
         let mut term = head;
         let mut annotations = Vec::new();
-        while let ast::Term::Ann(body, annotation @ ast::Type::Elaborated(..), _) = term {
-            annotations.push(annotation);
-            term = body;
+        while let ast::Term::Ann(body, annotation, _) = term {
+            if matches!(annotation.as_ref(), ast::Type::Elaborated(..)) {
+                annotations.push(annotation.as_ref());
+                term = body;
+            } else {
+                break;
+            }
         }
         if annotations.is_empty() {
             return Ok(None);
@@ -82,14 +87,15 @@ impl Checker {
     ) -> Result<ECore> {
         let core = self.fn_ref(value, types, span)?;
         let mut calls = self.stage_calls.borrow_mut();
-        let id = GlobalId(format!("<checked-stage-call:{}>", calls.len()));
+        let id = GlobalId::from_interned(format!("<checked-stage-call:{}>", calls.len()).into());
         calls.insert(
-            id.0.clone(),
+            id.to_string(),
             StageCall {
                 target: fn_id(&value.module, &value.name),
                 arguments,
             },
         );
+        #[crate::grows_stack]
         fn reference(core: ECore, id: &GlobalId) -> ECore {
             match core {
                 ECore::Global(_, types) => ECore::Global(id.clone(), types),
@@ -109,8 +115,8 @@ impl Checker {
         types: StageTypeBindings,
     ) -> GlobalId {
         cx.fresh += 1;
-        let id = GlobalId(format!("<stage-invocation:{}>", cx.fresh));
-        cx.invocations.insert(id.0.clone(), (target, types));
+        let id = GlobalId::from_interned(format!("<stage-invocation:{}>", cx.fresh).into());
+        cx.invocations.insert(id.to_string(), (target, types));
         id
     }
 
@@ -144,7 +150,7 @@ impl Checker {
         cx: &mut StageCx,
         call: &StageCall,
     ) -> Result<StageTypeBindings> {
-        let Some((source, native)) = self.stage_definition_scopes.get(&call.target.0).cloned()
+        let Some((source, native)) = self.stage_definition_scopes.get(call.target.as_str()).cloned()
         else {
             return Ok(StageTypeBindings::default());
         };
@@ -251,17 +257,19 @@ impl Checker {
 
     fn instantiate_code_template(&mut self, cx: &mut StageCx, template: &ast::Term) -> ast::Term {
         let mut template = template.clone();
-        if let ast::Term::Ann(_, ast::Type::Elaborated(scope, _), _) = &mut template {
-            self.fill_stage_scope(&mut cx.code_types, scope);
-            scope.ty = self.stage_resolve_type(cx, &scope.ty);
-            // The instantiated native type retains shared inference identities.
-            // Re-quantifying here would let every insertion choose another type.
-            scope.params.clear();
-            scope.evidence_params.clear();
-            scope.con_params.clear();
-            scope.idx_params.clear();
-            scope.row_params.clear();
-            scope.region_params.clear();
+        if let ast::Term::Ann(_, ty, _) = &mut template {
+            if let ast::Type::Elaborated(scope, _) = ty.as_mut() {
+                self.fill_stage_scope(&mut cx.code_types, scope);
+                scope.ty = self.stage_resolve_type(cx, &scope.ty);
+                // The instantiated native type retains shared inference identities.
+                // Re-quantifying here would let every insertion choose another type.
+                scope.params.clear();
+                scope.evidence_params.clear();
+                scope.con_params.clear();
+                scope.idx_params.clear();
+                scope.row_params.clear();
+                scope.region_params.clear();
+            }
         }
         template
     }
@@ -308,22 +316,26 @@ impl Checker {
         scope.ty = arguments[0].clone();
         ECore::Quote {
             template: Box::new(ast::Term::Ann(
-                Box::new(ast::Term::SpliceHole { idx: 0, span }),
-                ast::Type::Elaborated(Box::new(scope), span),
+                Box::new(ast::Term::SpliceHole { kind: ast::SpliceKind::Term, idx: 0, span }),
+                Box::new(ast::Type::Elaborated(Box::new(scope), span)),
                 span,
             )),
             holes: vec![core],
             body: Box::new(ECore::QuoteHole(0)),
+            // A code expectation's payload is its hole, already decided.
+            deferred: None,
         }
     }
 
     fn lower_code_expectation(&self, template: &ast::Term) -> Box<ast::Term> {
         let mut template = template.clone();
-        if let ast::Term::Ann(_, ast::Type::Elaborated(scope, _), _) = &mut template {
-            let (ty, parameters, rows) = self.uni.generalize_for_code(&scope.ty);
-            scope.ty = ty;
-            scope.params.extend(parameters);
-            scope.row_params.extend(rows);
+        if let ast::Term::Ann(_, ty, _) = &mut template {
+            if let ast::Type::Elaborated(scope, _) = ty.as_mut() {
+                let (ty, parameters, rows) = self.uni.generalize_for_code(&scope.ty);
+                scope.ty = ty;
+                scope.params.extend(parameters);
+                scope.row_params.extend(rows);
+            }
         }
         Box::new(template)
     }
@@ -331,6 +343,7 @@ impl Checker {
     /// Validate the source's universal contract before instantiating the
     /// checked body. Instantiating the signature first would accept a Bool
     /// implementation of `forall a. a -> a` at a Bool-only use site.
+    #[crate::grows_stack]
     fn infer_forall_annotation(
         &mut self, env: &mut Env, body: &ast::Term, annotation: &ast::Type,
     ) -> Result<(ECore, Ty)> {
@@ -394,6 +407,7 @@ impl Checker {
         Ok((core, ty))
     }
 
+    #[crate::grows_stack]
     fn annotation_type(&mut self, env: &Env, annotation: &ast::Type) -> Result<Ty> {
         if let ast::Type::Elaborated(scope, span) = annotation {
             if !scope.ctx.is_empty() || !scope.obligs.is_empty() || !scope.val_params.is_empty() {
@@ -424,6 +438,7 @@ impl Checker {
     /// Carry concrete usage constraints through internal inference arrows.
     /// Other type information stays the annotation's; ordinary subsumption
     /// subsequently checks it against the caller's full expected type.
+    #[crate::grows_stack]
     fn code_usage_hint(actual: &Ty, expected: &Ty) -> Ty {
         let mult = |a, e| if a == Mult::Flex { e } else { a };
         let pair = |a: &Ty, e: &Ty| Box::new(Self::code_usage_hint(a, e));

@@ -2,7 +2,7 @@
 //! backend-agnostic verification `Obligation`s.
 //!
 //! Uses Cinch's own lexer, layout pass, and parser so real prelude files
-//! (`seed/prelude/Prim/Machine.cinch`, `seed/prelude/Prim/Wide.cinch`, etc.)
+//! (`packages/stdlib/prim/machine.cinch`, `packages/stdlib/prim/wide.cinch`, etc.)
 //! and compiler-checked `prim ... spec <fn> where ... justify verify` declarations
 //! are verified directly against the shared `SemGraph`.
 
@@ -107,6 +107,12 @@ pub fn extract_source_obligations_for_word_bits(
     Ok(out)
 }
 
+/// `clmul-u64` as a specification spells it: `prim/wide.clmul-u64`, unqualified.
+fn is_clmul(op: &str) -> bool {
+    op == crate::known::split_identity("prim/wide.clmul-u64").1
+}
+
+#[crate::grows_stack]
 fn collect_equations(
     module: &str,
     decls: &[Decl],
@@ -115,9 +121,9 @@ fn collect_equations(
     for decl in decls {
         match decl {
             Decl::Equation { eq, .. } => {
-                out.insert((module.to_string(), eq.name.text.clone()), eq.clone());
+                out.insert((module.to_string(), eq.name.text.clone()), (**eq).clone());
             }
-            Decl::Attributed { inner, .. } | Decl::Conditional { inner, .. } => {
+            Decl::Attributed { inner, .. } => {
                 collect_equations(module, std::slice::from_ref(inner.as_ref()), out);
             }
             _ => {}
@@ -125,6 +131,7 @@ fn collect_equations(
     }
 }
 
+#[crate::grows_stack]
 fn collect_decls(
     module: &str,
     decls: &[Decl],
@@ -136,7 +143,7 @@ fn collect_decls(
     for decl in decls {
         match decl {
             Decl::Prim(p) => extract_prim(module, p, eqs, semantics, default_word_bits, out),
-            Decl::Attributed { inner, .. } | Decl::Conditional { inner, .. } => {
+            Decl::Attributed { inner, .. } => {
                 collect_decls(module, std::slice::from_ref(inner.as_ref()), eqs, semantics, default_word_bits, out);
             }
             _ => {}
@@ -186,12 +193,12 @@ fn effective_fallback_word_bits(bodies: &[PrimBody], default_word_bits: u16) -> 
 
 /// Build all verification obligations for a single `PrimBody`, using `default_word_bits`
 /// (32 or 64) whenever `body.when` does not explicitly guard `word-size`.
-pub fn build_prim_body_obligations_for_word_bits(
+pub fn build_prim_body_obligations_for_word_bits<V: std::borrow::Borrow<Equation>>(
     module: &str,
     p: &PrimDecl,
     body_idx: usize,
     body: &PrimBody,
-    eqs: &HashMap<(String, String), Equation>,
+    eqs: &HashMap<(String, String), V>,
     semantics: &[&dyn IrSemantics],
     default_word_bits: u16,
 ) -> Result<Vec<Obligation>, String> {
@@ -534,14 +541,14 @@ fn render_when(when: &[Term]) -> String {
             Term::App(head, args, _) => {
                 let h = match head.as_ref() {
                     Term::Var(v) => v.name.text.clone(),
-                    Term::Con(c) => c.parts().join("."),
+                    Term::Con(c) => c.parts().join("/"),
                     _ => "?".to_string(),
                 };
                 let a: Vec<String> = args
                     .iter()
                     .map(|x| match x {
                         Term::Var(v) => v.name.text.clone(),
-                        Term::Con(c) => c.parts().join("."),
+                        Term::Con(c) => c.parts().join("/"),
                         Term::Int(n, _) => n.clone(),
                         _ => "?".to_string(),
                     })
@@ -572,7 +579,7 @@ fn parse_prim_sig(
                 idx += 1;
                 cur = res;
             }
-            Type::DepFun(name, arg, _, _, res, _) => {
+            Type::DepFun(name, arg, _, res, _) => {
                 let (base, pred) = unwrap_refined(arg);
                 let info = parse_scalar_type(base, word_bits)?;
                 params.push((name.text.clone(), info, pred));
@@ -588,6 +595,25 @@ fn parse_prim_sig(
 }
 
 fn unwrap_refined(ty: &Type) -> (&Type, Option<Type>) {
+    // `{ x: T | P }` is the Draft 0.3 refinement form (surface syntax v2
+    // section 5.4): the refined value is its container at runtime, so the
+    // ABI class is the container's and the predicate is the refinement's.
+    if let Type::Refine { binder, base, pred, .. } = ty {
+        // Rebind the predicate's binder to the formal the verifier uses
+        // for a parameter's value.
+        let mut pred = (**pred).clone();
+        if binder.text != "r" {
+            let from = binder.text.clone();
+            pred.visit_mut(&mut |t| {
+                if let Type::Var(n, _) = t {
+                    if n.text == from {
+                        n.text = "r".to_string();
+                    }
+                }
+            });
+        }
+        return (base.as_ref(), Some(pred));
+    }
     // `refined (pred) Base` parses as `App(App(Var("refined"), pred), Base)`.
     if let Type::App(f, base, _) = ty {
         if let Type::App(head, pred, _) = f.as_ref() {
@@ -803,6 +829,7 @@ fn build_refinement_obligation(
     ))
 }
 
+#[crate::grows_stack]
 fn lower_refinement_fp(
     g: &mut SemGraph,
     expr: &Type,
@@ -831,6 +858,7 @@ fn lower_refinement_fp(
     }
 }
 
+#[crate::grows_stack]
 fn lower_refinement_pred(
     g: &mut SemGraph,
     pred: &Type,
@@ -963,6 +991,7 @@ fn lower_refinement_pred(
     None
 }
 
+#[crate::grows_stack]
 fn lower_refinement_int(
     g: &mut SemGraph,
     expr: &Type,
@@ -990,6 +1019,7 @@ fn lower_refinement_int(
     }
 }
 
+#[crate::grows_stack]
 fn render_type_pred(ty: &Type) -> String {
     match ty {
         Type::Var(n, _) => n.text.clone(),
@@ -1028,7 +1058,7 @@ pub struct SpecRecordDef {
     pub fields: Vec<(String, SpecTypeShape)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 enum SpecVal {
     Scalar { node: NodeId, signed: bool },
     Record { ctor: String, fields: Vec<(String, SpecVal)> },
@@ -1059,6 +1089,7 @@ struct SpecMem {
 }
 
 impl SpecMem {
+    #[crate::grows_stack]
     fn new(next_param: usize) -> Self {
         Self {
             bytes: HashMap::new(),
@@ -1067,6 +1098,7 @@ impl SpecMem {
         }
     }
 
+    #[crate::grows_stack]
     fn split_base_offset(g: &SemGraph, id: NodeId) -> (NodeId, i64) {
         match g.op(id) {
             SemOp::BvAdd(a, b) => {
@@ -1171,6 +1203,7 @@ struct SpecCtx<'a> {
 }
 
 impl<'a> SpecCtx<'a> {
+    #[crate::grows_stack]
     fn new(
         word_bits: u16,
         fn_defs: &'a HashMap<String, SpecFnDef<'a>>,
@@ -1203,6 +1236,7 @@ impl<'a> SpecCtx<'a> {
     }
 }
 
+#[crate::grows_stack]
 fn alloc_shape_param(
     g: &mut SemGraph,
     prefix: &str,
@@ -1253,6 +1287,7 @@ fn alloc_shape_param(
     }
 }
 
+#[crate::grows_stack]
 fn spec_val_eq(g: &mut SemGraph, a: &SpecVal, b: &SpecVal) -> Result<NodeId, String> {
     match (a, b) {
         (SpecVal::Unit, SpecVal::Unit) => Ok(g.bool_const(true)),
@@ -1284,6 +1319,7 @@ fn spec_val_eq(g: &mut SemGraph, a: &SpecVal, b: &SpecVal) -> Result<NodeId, Str
     }
 }
 
+#[crate::grows_stack]
 fn spec_val_ite(g: &mut SemGraph, cond: NodeId, th: &SpecVal, el: &SpecVal) -> Result<SpecVal, String> {
     match (th, el) {
         (SpecVal::Unit, SpecVal::Unit) => Ok(SpecVal::Unit),
@@ -1500,6 +1536,7 @@ pub fn build_prop_bv_obligation(
     Ok((ob, used))
 }
 
+#[crate::grows_stack]
 fn lower_pterm_bv(
     g: &mut SemGraph,
     p: &PTerm,
@@ -1585,6 +1622,7 @@ fn lower_iterm_pair_bv(
     }
 }
 
+#[crate::grows_stack]
 fn lower_iterm_bv(
     g: &mut SemGraph,
     it: &ITerm,
@@ -1729,14 +1767,14 @@ fn lower_nullary_name_bv(
     Err(format!("unknown symbol `{raw_name}` in `bv_decide`"))
 }
 
-fn build_source_spec_obligation(
+fn build_source_spec_obligation<V: std::borrow::Borrow<Equation>>(
     module: &str,
     full_name: &str,
     spec_term: &Term,
     lowered: &SemProgram,
     param_specs: &[ParamSpec],
     ret_info: ScalarInfo,
-    eqs: &HashMap<(String, String), Equation>,
+    eqs: &HashMap<(String, String), V>,
     word_bits: u16,
 ) -> Result<Obligation, String> {
     let (res_node, res_poison) = lowered
@@ -1747,18 +1785,20 @@ fn build_source_spec_obligation(
 
     let (spec_name, spec_pat_names, spec_body): (String, Vec<String>, &Term) = match spec_term {
         Term::Var(vp) => {
-            let target_mod = if vp.quals.is_empty() {
-                module.to_string()
+            let key = if let Some(binding) = vp.name.resolved_binding() {
+                (binding.module().to_owned(), binding.name().to_owned())
             } else {
-                vp.quals.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join(".")
+                // Standalone extraction also reads unresolved source.
+                let home = if vp.quals.is_empty() {
+                    module.to_owned()
+                } else {
+                    vp.quals.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("/")
+                };
+                (home, vp.name.text.clone())
             };
-            let key = (target_mod.clone(), vp.name.text.clone());
-            let eq = eqs.get(&key).ok_or_else(|| {
-                format!(
-                    "spec `{}.{}` has no lowerable source equation in scope",
-                    target_mod, vp.name.text
-                )
-            })?;
+            let eq: &Equation = eqs.get(&key).ok_or_else(|| {
+                format!("spec `{}.{}` has no lowerable source equation in scope", key.0, key.1)
+            })?.borrow();
             let mut pnames = Vec::with_capacity(eq.pats.len());
             for pat in &eq.pats {
                 match pat {
@@ -1772,7 +1812,7 @@ fn build_source_spec_obligation(
                     }
                 }
             }
-            (format!("{target_mod}.{}", vp.name.text), pnames, &eq.body)
+            (format!("{}.{}", key.0, key.1), pnames, &eq.body)
         }
         Term::Lam(pats, body, _) => {
             let mut pnames = Vec::with_capacity(pats.len());
@@ -1879,6 +1919,7 @@ fn lower_spec_term(
     lower_spec_term_ctx(g, term, env, shape_hint.as_ref(), &mut ctx, 0)
 }
 
+#[crate::grows_stack]
 fn bind_spec_pat(pat: &Pat, val: &SpecVal, env: &mut HashMap<String, SpecVal>) -> Result<(), String> {
     match pat {
         Pat::Wild(_) | Pat::Unit(_) => Ok(()),
@@ -1904,6 +1945,7 @@ fn bind_spec_pat(pat: &Pat, val: &SpecVal, env: &mut HashMap<String, SpecVal>) -
     }
 }
 
+#[crate::grows_stack]
 fn lower_spec_term_ctx(
     g: &mut SemGraph,
     term: &Term,
@@ -1921,7 +1963,7 @@ fn lower_spec_term_ctx(
             let full = if vp.quals.is_empty() {
                 vp.name.text.clone()
             } else {
-                let mut s = vp.quals.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join(".");
+                let mut s = vp.quals.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("/");
                 s.push('.');
                 s.push_str(&vp.name.text);
                 s
@@ -1994,18 +2036,31 @@ fn lower_spec_term_ctx(
                 )),
             }
         }
-        Term::Record(cp, named_fields, _) => {
+        Term::Record { con: Some(cp), spread: None, fields: named_fields, .. } => {
             let cname = cp.segments.last().map(|s| s.text.as_str()).unwrap_or("");
             let rdef = ctx
                 .lookup_record(cname)
                 .ok_or_else(|| format!("unknown record `{cname}` in bit-vector lowering"))?;
             let mut out = Vec::with_capacity(rdef.fields.len());
             for (fname, fshape) in &rdef.fields {
-                let (_, fterm) = named_fields
+                let init = named_fields
                     .iter()
-                    .find(|(n, _)| &n.text == fname)
+                    .find_map(|f| match f {
+                        crate::ast::RecordFieldInit::Field { path, value, .. }
+                            if path.len() == 1 && matches!(&path[0], crate::ast::OpticSeg::Field(n) if &n.text == fname) =>
+                        {
+                            Some(value)
+                        }
+                        _ => None,
+                    })
                     .ok_or_else(|| format!("record literal `{cname}` missing field `{fname}`"))?;
-                let fv = lower_spec_term_ctx(g, fterm, env, Some(fshape), ctx, fuel)?;
+                let fv = match init {
+                    Some(fterm) => lower_spec_term_ctx(g, fterm, env, Some(fshape), ctx, fuel)?,
+                    None => env
+                        .get(fname)
+                        .cloned()
+                        .ok_or_else(|| format!("record pun `{fname}` unbound in bit-vector lowering"))?,
+                };
                 out.push((fname.clone(), fv));
             }
             Ok(SpecVal::Record {
@@ -2042,16 +2097,24 @@ fn lower_spec_term_ctx(
         Term::Case(scrut, alts, _) => {
             let sv = lower_spec_term_ctx(g, scrut, env, None, ctx, fuel)?;
             // Single-constructor record destructuring / wildcard / variable pattern
-            if alts.len() == 1 && alts[0].guard.is_none() {
-                let mut alt_env = env.clone();
-                bind_spec_pat(&alts[0].pat, &sv, &mut alt_env)?;
-                return lower_spec_term_ctx(g, &alts[0].body, &alt_env, hint, ctx, fuel);
+            if alts.len() == 1 {
+                let crate::ast::Alt::Arm(arm) = &alts[0] else {
+                    return Err("spliced case alternative unsupported in bit-vector lowering".to_string());
+                };
+                if arm.guard.is_none() {
+                    let mut alt_env = env.clone();
+                    bind_spec_pat(&arm.pat, &sv, &mut alt_env)?;
+                    return lower_spec_term_ctx(g, &arm.body, &alt_env, hint, ctx, fuel);
+                }
             }
             // Bool / scalar integer case ladder
             let (snode, _) = sv.as_scalar()?;
             let mut acc: Option<SpecVal> = None;
             let saved_base_mem = ctx.mem.clone();
             for alt in alts.iter().rev() {
+                let crate::ast::Alt::Arm(alt) = alt else {
+                    return Err("spliced case alternative unsupported in bit-vector lowering".to_string());
+                };
                 if alt.guard.is_some() {
                     return Err("guarded `case` alternative unsupported in bit-vector lowering".to_string());
                 }
@@ -2174,7 +2237,7 @@ fn lower_spec_term_ctx(
                     let full = if vp.quals.is_empty() {
                         vp.name.text.clone()
                     } else {
-                        let mut s = vp.quals.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join(".");
+                        let mut s = vp.quals.iter().map(|q| q.text.as_str()).collect::<Vec<_>>().join("/");
                         s.push('.');
                         s.push_str(&vp.name.text);
                         s
@@ -2189,6 +2252,7 @@ fn lower_spec_term_ctx(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[crate::grows_stack]
 fn lower_spec_app_ctx(
     g: &mut SemGraph,
     raw_op: &str,
@@ -2314,7 +2378,7 @@ fn lower_spec_app_ctx(
                 let (nb, _) = b.as_scalar()?;
                 return Ok(SpecVal::scalar(g.or(na, nb), false));
             }
-            "clmul-u64" => {
+            _ if is_clmul(op) => {
                 let h64 = scalar_hint(SemTy::Bv(64), false);
                 let a = lower_spec_term_ctx(g, args[0], env, Some(&h64), ctx, fuel)?;
                 let b = lower_spec_term_ctx(g, args[1], env, Some(&h64), ctx, fuel)?;
@@ -2677,7 +2741,7 @@ fn eval_spec_op_vals(
                 let (nb, _) = vals[1].as_scalar()?;
                 return Ok(SpecVal::scalar(g.or(na, nb), false));
             }
-            "clmul-u64" => {
+            _ if is_clmul(op) => {
                 let (na, _) = vals[0].as_scalar()?;
                 let (nb, _) = vals[1].as_scalar()?;
                 return Ok(SpecVal::scalar(g.bv_clmul(na, nb), false));

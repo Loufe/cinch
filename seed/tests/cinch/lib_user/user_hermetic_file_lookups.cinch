@@ -1,0 +1,82 @@
+
+
+import data/bool
+import data/list
+import data/path (from-string)
+import data/result hiding (map)
+import data/string hiding (sb-is-empty, length, concat)
+import effect/user (
+  lookup-in-file, lookup-id-in-file, lookup-group-in-file, lookup-group-id-in-file, group-ids-in-file)
+import relation/eq
+import text/user
+
+-- | Compare two string lists for exact equality.
+eq-strs: List String -> List String -> Bool
+eq-strs xs ys = case xs of
+  Nil -> case ys of
+    Nil -> True
+    Cons _ _ -> False
+  Cons x xr -> case ys of
+    Nil -> False
+    Cons y yr -> if x == y then eq-strs xr yr else False
+
+-- | Run hermetic file-backed user and group lookup checks.
+checks: forall r. [IO r] Int
+checks =
+  let ppath = from-string {{passwd}} in
+  let gpath = from-string {{group}} in
+  let missing = from-string {{missing}} in
+  let r1 = lookup-in-file ppath "alice" in
+  let c1 = (
+    case r1 of
+      Ok a ->
+        if uid a == "1000" && gid a == "1000" && name a == "Alice Example" && shell a == "/bin/zsh"
+          then 0 else 1
+      Err _ -> 1
+  ) in
+  let r2 = lookup-id-in-file ppath "1002" in
+  let c2 = (
+    case r2 of
+      Ok s -> if username s == "soren" && name s == "Søren Kierkegaard" then 0 else 2
+      Err _ -> 2
+  ) in
+  let r3 = lookup-group-in-file gpath "wheel" in
+  let c3 = (
+    case r3 of
+      Ok g -> if group-gid g == "10" && eq-strs (group-members g) ["alice", "soren"] then 0 else 4
+      Err _ -> 4
+  ) in
+  let r4 = lookup-group-id-in-file gpath "50" in
+  let c4 = (
+    case r4 of
+      Ok g -> if group-name g == "staff" && eq-strs (group-members g) ["alice", "bob"] then 0 else 8
+      Err _ -> 8
+  ) in
+  let c5 = (
+    case r1 of
+      Err _ -> 16
+      Ok alice ->
+        let gids-res = group-ids-in-file gpath alice in
+        case gids-res of
+          Ok gids -> if eq-strs gids ["1000", "50", "10", "990"] then 0 else 16
+          Err _ -> 16
+  ) in
+  let r6 = lookup-in-file missing "alice" in
+  let c6 = (
+    case r6 of
+      Err e -> case e of
+        IoError _ -> 0
+        _ -> 32
+      Ok _ -> 32
+  ) in
+  let r7 = lookup-in-file ppath "unknown-person" in
+  let c7 = (
+    case r7 of
+      Err e -> if e == UnknownUserError "unknown-person" then 0 else 64
+      Ok _ -> 64
+  ) in
+  c1 + c2 + c3 + c4 + c5 + c6 + c7
+
+-- | Entry point under the IO capability.
+main: [IO r] Int
+main = checks

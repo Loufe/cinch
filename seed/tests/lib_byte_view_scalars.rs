@@ -4,7 +4,7 @@ use cinch::driver::Mode;
 use serde_json::Value;
 
 /// The observed range stays opaque; consumers use no private backing or address accessors.
-const VIEW: &str = include_str!("../prelude/Data/Bytes/View.cinch");
+const VIEW: &str = include_str!("../../packages/stdlib/data/bytes/view.cinch");
 /// Concrete complete fingerprints observe every relative scalar field and status.
 const HELPERS: &str = include_str!("fixtures/byte-view-scalar-consumer.cinchpart");
 
@@ -13,10 +13,10 @@ fn consumer(checks: &[String], width: usize) -> String {
     let mut source = HELPERS.to_owned();
     let mut dispatch = "False".to_owned();
     for (i, group) in checks.chunks(width).enumerate().rev() {
-        source.push_str(&format!("\n  -- | Observe independent scalar group {i}.\n  group{i} :: Unit -> Bool\n  group{i} unit = all [\n{}\n    ]\n", group.iter().map(|value| format!("    ({value})")).collect::<Vec<_>>().join(",\n")));
+        source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_view_scalars", "consumer"), &[("_n_i", &(i).to_string()), ("_p0", &(group.iter().map(|value| format!("    ({value})")).collect::<Vec<_>>().join(",\n")).to_string())]));
         dispatch = format!("if index == \"{i}\" then group{i} () else {dispatch}");
     }
-    source.push_str(&format!("\n  -- | Select one complete independent scalar group.\n  selected :: String -> Bool\n  selected index = {dispatch}\n  -- | Observe bounded scalar and ownership results.\n  main :: Unit ->{{IO r}} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons index Nil) -> if selected index then 0 else 1\n    other -> 2\n"));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_view_scalars", "consumer_2"), &[("_n_dispatch", &(dispatch).to_string())]));
     source
 }
 
@@ -27,13 +27,13 @@ fn run(checks: Vec<String>, width: usize, optimized: bool) {
         ("Data.Bytes.View", VIEW),
         (
             "Data.Bytes.Utf8",
-            include_str!("../prelude/Data/Bytes/Utf8.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
         ),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
-        ("Text.Hex", include_str!("../prelude/Text/Hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), text).unwrap();
     }
@@ -127,20 +127,14 @@ fn rust_byte_view_scalar_observations_o2_preserve_retained_owners() {
 /// The added observation has canonical owned documentation and preserves private storage boundaries.
 #[test]
 fn byte_view_scalar_observation_has_canonical_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        VIEW,
-        Some("Data.Bytes.View"),
-        "Data.Bytes.View",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(VIEW, Some("Data.Bytes.View"), "Data.Bytes.View")
     .unwrap();
     assert!(parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     let declaration = declarations
         .iter()
-        .find(|d| d.name == "byte-view-utf8-at")
+        .find(|d| d.name == "utf8-at")
         .unwrap();
     let doc = declaration.doc.as_ref().unwrap();
     assert!(!doc.legacy);

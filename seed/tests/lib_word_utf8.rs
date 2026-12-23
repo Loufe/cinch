@@ -36,13 +36,13 @@ fn swar_validation_matches_utf8_for_all_byte_values_and_block_boundaries() {
         .join("\n");
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(
-        directory.path().join("Text.Hex.cinch"),
-        include_str!("../prelude/Text/Hex.cinch"),
+        directory.path().join("text/hex.cinch"),
+        include_str!("../../packages/stdlib/text/hex.cinch"),
     )
     .unwrap();
     std::fs::write(
-        directory.path().join("Data.Bytes.Word.cinch"),
-        include_str!("../prelude/Data/Bytes/Word.cinch"),
+        directory.path().join("data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
     )
     .unwrap();
     // A line-oriented corpus is a runtime file, not compiler constant folding.
@@ -50,33 +50,11 @@ fn swar_validation_matches_utf8_for_all_byte_values_and_block_boundaries() {
     std::fs::write(&corpus_path, corpus).unwrap();
     let quoted = serde_json::to_string(&corpus_path.to_string_lossy()).unwrap();
     std::fs::write(
-        directory.path().join("Text.Scan.cinch"),
-        include_str!("../prelude/Text/Scan.cinch"),
+        directory.path().join("text/scan.cinch"),
+        include_str!("../../packages/stdlib/text/scan.cinch"),
     )
     .unwrap();
-    let source = format!(
-        r#"module Main where
-  import Text.Hex
-  import Text.Scan
-  import Effect.Fs
-  import Data.Path
-  check :: List String -> Bool
-  check lines = case lines of
-    Nil -> True
-    Cons line rest -> case hex-decode (string-drop 2 line) of
-      Err _ -> False
-      Ok b -> case string-from-bytes b of
-        None -> string-starts-with "0 " line && check rest
-        Some _ -> string-starts-with "1 " line && check rest
-  main :: Unit ->{{IO r}} Int
-  main unit = with (io = newIO ()) in
-    case fs-read (path-from-string {quoted}) of
-      Err _ -> 2
-      Ok corpus -> case string-from-bytes corpus of
-        None -> 3
-        Some text -> if check (string-lines text) then 0 else 1
-"#
-    );
+    let source = common::cinch_corpus::fill(&common::cinch_corpus::source("lib_word_utf8", "swar_validation_matches_utf8_for_all_byte_values_and_block_boundaries"), &[("quoted", &(quoted).to_string())]);
     std::fs::write(directory.path().join("Main.cinch"), source).unwrap();
     assert_eq!(
         common::drive(Mode::Run, directory.path(), "Main.cinch", None).unwrap(),
@@ -90,27 +68,11 @@ fn swar_validation_matches_utf8_for_all_byte_values_and_block_boundaries() {
 fn bounded_word_loads_retain_ephemeral_buffers_and_release_them_afterwards() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(
-        directory.path().join("Data.Bytes.Word.cinch"),
-        include_str!("../prelude/Data/Bytes/Word.cinch"),
+        directory.path().join("data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
     )
     .unwrap();
-    std::fs::write(directory.path().join("Main.cinch"), r#"module Main where
-  import Data.Bytes.Word
-  buffer :: Nat -> refined (bytes-len out == 9) Bytes
-  buffer n =
-    let b = bytes-new 9 in
-    let first = bytes-set b 1 (nat-rem n 256) in
-    let last = bytes-set b 8 127 in
-    b
-  loop :: Nat -> Bool
-  loop n =
-    if n == 0 then True
-    else if eq-u64 (bytes-read-le64 (buffer n) 1) (bit-or-u64 0x7F00000000000000 (wrapping-i64-to-u64 (nat-to-i64 (nat-rem n 256))))
-      && eq-u32 (bytes-read-le32 (buffer n) 1) (wrapping-i64-to-u32 (nat-to-i64 (nat-rem n 256)))
-      then loop (n - 1) else False
-  main :: Int
-  main = if loop 1000 then 0 else 1
-"#).unwrap();
+    std::fs::write(directory.path().join("Main.cinch"), common::cinch_corpus::source("lib_word_utf8", "bounded_word_loads_retain_ephemeral_buffers_and_release_them_afterwards")).unwrap();
     let executable = directory.path().join("words");
     let profile = cinch::core::TargetProfile {
         reclaim: true,

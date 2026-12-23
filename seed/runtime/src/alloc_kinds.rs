@@ -63,6 +63,7 @@ const NAMES: [&[u8]; BUCKETS] = [
     b"rwlock",
     b"channel",
     b"select",
+    b"finalized",
     b"other",
 ];
 

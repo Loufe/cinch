@@ -1,0 +1,808 @@
+-- | O(1) 4-level hierarchical hashed timer wheel (`TimerWheel`) and cached
+-- 1-second RFC 9110 HTTP `Date:` formatter (`CoarseClockCache`).
+--
+-- Memory & allocation contract:
+--   * Both `TimerWheel` and `CoarseClockCache` are 16-byte `#[repr(C, value)]`
+--     POD handles backed by page-aligned DMA slabs (`engine-dma-alloc`).
+--   * Zero heap allocations and zero atomic RC traffic in steady state across
+--     `timer-wheel-schedule`, `timer-wheel-cancel`, `timer-wheel-reschedule`,
+--     `timer-wheel-advance`, `timer-wheel-next-deadline-raw`, and
+--     `coarse-date-refresh`.
+--
+-- Wheel geometry (XOR hierarchical indexing):
+--   * 4 levels x 256 buckets = 1024 wheel buckets + 1 overflow bucket:
+--     - L0: 256 x 1 ms      = 256 ms
+--     - L1: 256 x 256 ms    = 65.536 s
+--     - L2: 256 x 65.536 s  = 4.66 h
+--     - L3: 256 x 4.66 h    = 49.7 d
+--     - Overflow: deadlines beyond the current 2^32 ms epoch
+--   * Intrusive doubly-linked 32-byte timer nodes + intrusive freelist +
+--     4x4 `U64` occupancy bitmaps for O(1) `trailing-zeros-u64` next-deadline
+--     lookup and empty-span skipping during `timer-wheel-advance`.
+--   * Stale-proof `GenHandle`s (`(gen << 32) | idx`, with `gen /= 0`) reject
+--     double-cancel, stale-cancel, and stale-reschedule in O(1).
+
+import data/bool
+import data/bytes
+import data/core
+import data/machine
+import data/option hiding (from-list)
+import data/string hiding (
+  compare, find-byte-from, find-substring-from, get-u8-at, load-le64-at, load-u128-at, sb-len,
+  sb-new
+)
+import engine/types
+import prim/atomic
+
+-- 4-level hierarchical hashed timer wheel
+export Wheel (..)
+export wheel-new, wheel-destroy
+export wheel-schedule, wheel-cancel, wheel-reschedule
+export wheel-next-deadline-ms, wheel-next-deadline-raw
+export wheel-advance, wheel-active-count
+export wheel-now-ms, wheel-capacity
+
+-- 1-second cached RFC 9110 IMF-fixdate formatter
+export CoarseClockCache (..)
+export coarse-clock-new, coarse-clock-destroy
+export coarse-date-refresh, coarse-date-addr, coarse-date-len
+export coarse-date-byte, coarse-date-last-sec, coarse-date-to-string
+
+-- =========================================================================
+-- 1. DMA slab layout constants & unboxed handles
+-- =========================================================================
+
+-- | Handle to a DMA-backed 4-level hierarchical hashed timer wheel.
+-- Allocated once in `timer-wheel-new`; all steady-state operations mutate
+-- the backing DMA slab in place with zero heap allocations and zero atomic RC.
+data Wheel = {
+  base: U64,
+}
+-- | Handle to a DMA-backed 1-second RFC 9110 HTTP Date cache.
+data CoarseClockCache = {
+  base: U64,
+}
+-- Internal 16-byte POD result for O(1) bitmap scan (avoids tuple boxing).
+-- `wake-level`: 0..3 = wheel level, 4 = overflow, 5 = empty.
+#[repr(C, value)]
+data WakeTarget = {
+  wake-level: U32,
+  wake-slot: U32,
+  wake-ms: U64,
+}
+-- Sentinel index for empty intrusive list links and free node buckets.
+nil-idx: U32
+nil-idx = 4294967295
+
+-- Overflow bucket index (wheel buckets are 0..1023).
+ovf-bucket: U32
+ovf-bucket = 1024
+
+-- Maximum supported wheel capacity (16M timers = 512 MiB node table).
+max-wheel-cap: U32
+max-wheel-cap = 16777216
+
+-- Header offsets (cache line 0: bytes 0..63).
+off-now-ms: U64
+off-now-ms = 0
+
+off-capacity: U64
+off-capacity = 8
+
+off-active-count: U64
+off-active-count = 12
+
+off-free-head: U64
+off-free-head = 16
+
+off-ovf-head: U64
+off-ovf-head = 20
+
+off-ovf-tail: U64
+off-ovf-tail = 24
+
+off-slab-size: U64
+off-slab-size = 32
+
+-- Occupancy bitmaps: 4 levels x 4 U64 words = 128 bytes (bytes 64..191).
+off-bitmaps: U64
+off-bitmaps = 64
+
+-- Wheel buckets: 1024 x (head: U32, tail: U32) = 8192 bytes (bytes 192..8383).
+off-buckets: U64
+off-buckets = 192
+
+-- Intrusive node pool: capacity x 32 bytes, 64-byte aligned (bytes 8384..).
+-- Node layout (32B):
+--   +0  prev:        U32
+--   +4  next:        U32
+--   +8  gen:         U32
+--   +12 bucket:      U32
+--   +16 deadline-ms: U64
+--   +24 token:       U64
+off-nodes: U64
+off-nodes = 8384
+
+-- =========================================================================
+-- 2. Low-level DMA field accessors (all zero-alloc)
+-- =========================================================================
+
+#[inline(always)]
+addr-at: U64 -> U64 -> I64
+addr-at base off = wrapping-u64-to-i64 (wrapping-add-u64 base off)
+
+#[inline(always)]
+next-gen: U32 -> U32
+next-gen g =
+  let g1 = wrapping-add-u32 g 1 in
+  if eq-u32 g1 0 then 1 else g1
+
+#[inline(always)]
+bitmap-addr: U64 -> U32 -> U32 -> I64
+bitmap-addr base lvl word =
+  let idx = wrapping-add-u32 (wrapping-shl-u32 lvl 2) word in
+  addr-at base (wrapping-add-u64 off-bitmaps (wrapping-shl-u64 (u32-to-u64 idx) 3))
+
+#[inline(always)]
+bucket-head-addr: U64 -> U32 -> I64
+bucket-head-addr base b =
+  if eq-u32 b ovf-bucket then addr-at base off-ovf-head
+  else addr-at base (wrapping-add-u64 off-buckets (wrapping-shl-u64 (u32-to-u64 b) 3))
+
+#[inline(always)]
+bucket-tail-addr: U64 -> U32 -> I64
+bucket-tail-addr base b =
+  if eq-u32 b ovf-bucket then addr-at base off-ovf-tail
+  else addr-at base (wrapping-add-u64 off-buckets (wrapping-add-u64 (wrapping-shl-u64 (u32-to-u64 b) 3) 4))
+
+#[inline(always)]
+node-base: U64 -> U32 -> U64
+node-base base idx =
+  wrapping-add-u64 (wrapping-add-u64 base off-nodes) (wrapping-shl-u64 (u32-to-u64 idx) 5)
+
+#[inline(always)]
+node-load-prev: U64 -> U32 -> [MVar] U32
+node-load-prev base idx = raw-load-u32 (addr-at (node-base base idx) 0)
+
+#[inline(always)]
+node-store-prev: U64 -> U32 -> U32 -> [MVar] Unit
+node-store-prev base idx v = raw-store-u32 (addr-at (node-base base idx) 0) v
+
+#[inline(always)]
+node-load-next: U64 -> U32 -> [MVar] U32
+node-load-next base idx = raw-load-u32 (addr-at (node-base base idx) 4)
+
+#[inline(always)]
+node-store-next: U64 -> U32 -> U32 -> [MVar] Unit
+node-store-next base idx v = raw-store-u32 (addr-at (node-base base idx) 4) v
+
+#[inline(always)]
+node-load-gen: U64 -> U32 -> [MVar] U32
+node-load-gen base idx = raw-load-u32 (addr-at (node-base base idx) 8)
+
+#[inline(always)]
+node-store-gen: U64 -> U32 -> U32 -> [MVar] Unit
+node-store-gen base idx v = raw-store-u32 (addr-at (node-base base idx) 8) v
+
+#[inline(always)]
+node-load-bucket: U64 -> U32 -> [MVar] U32
+node-load-bucket base idx = raw-load-u32 (addr-at (node-base base idx) 12)
+
+#[inline(always)]
+node-store-bucket: U64 -> U32 -> U32 -> [MVar] Unit
+node-store-bucket base idx v = raw-store-u32 (addr-at (node-base base idx) 12) v
+
+#[inline(always)]
+node-load-deadline: U64 -> U32 -> [MVar] U64
+node-load-deadline base idx = raw-load-u64 (addr-at (node-base base idx) 16)
+
+#[inline(always)]
+node-store-deadline: U64 -> U32 -> U64 -> [MVar] Unit
+node-store-deadline base idx v = raw-store-u64 (addr-at (node-base base idx) 16) v
+
+#[inline(always)]
+node-load-token: U64 -> U32 -> [MVar] U64
+node-load-token base idx = raw-load-u64 (addr-at (node-base base idx) 24)
+
+#[inline(always)]
+node-store-token: U64 -> U32 -> U64 -> [MVar] Unit
+node-store-token base idx v = raw-store-u64 (addr-at (node-base base idx) 24) v
+
+#[inline(always)]
+bitmap-set: U64 -> U32 -> [MVar] Unit
+bitmap-set base b =
+  case ge-u32 b ovf-bucket of
+    True -> ()
+    False -> do
+      let lvl = wrapping-shr-u32 b 8
+      let slot = bit-and-u32 b 255
+      let word = wrapping-shr-u32 slot 6
+      let bit = wrapping-shl-u64 1 (bit-and-u32 slot 63)
+      let a = bitmap-addr base lvl word
+      cur <- raw-load-u64 a
+      raw-store-u64 a (bit-or-u64 cur bit)
+
+#[inline(always)]
+bitmap-clear: U64 -> U32 -> [MVar] Unit
+bitmap-clear base b =
+  case ge-u32 b ovf-bucket of
+    True -> ()
+    False -> do
+      let lvl = wrapping-shr-u32 b 8
+      let slot = bit-and-u32 b 255
+      let word = wrapping-shr-u32 slot 6
+      let bit = wrapping-shl-u64 1 (bit-and-u32 slot 63)
+      let a = bitmap-addr base lvl word
+      cur <- raw-load-u64 a
+      raw-store-u64 a (bit-and-u64 cur (bit-not-u64 bit))
+
+-- Compute target bucket (0..1023 for L0..L3, 1024 for overflow) using XOR
+-- hierarchical placement so no level ever wraps past `now`.
+#[inline(always)]
+compute-bucket: U64 -> U64 -> U32
+compute-bucket now deadline =
+  if le-u64 deadline now then
+    wrapping-u64-to-u32 (bit-and-u64 now 255)
+  else
+    let x = bit-xor-u64 now deadline in
+    if eq-u64 (wrapping-shr-u64 x 8) 0 then
+      wrapping-u64-to-u32 (bit-and-u64 deadline 255)
+    else if eq-u64 (wrapping-shr-u64 x 16) 0 then
+      wrapping-add-u32 256 (wrapping-u64-to-u32 (bit-and-u64 (wrapping-shr-u64 deadline 8) 255))
+    else if eq-u64 (wrapping-shr-u64 x 24) 0 then
+      wrapping-add-u32 512 (wrapping-u64-to-u32 (bit-and-u64 (wrapping-shr-u64 deadline 16) 255))
+    else if eq-u64 (wrapping-shr-u64 x 32) 0 then
+      wrapping-add-u32 768 (wrapping-u64-to-u32 (bit-and-u64 (wrapping-shr-u64 deadline 24) 255))
+    else
+      ovf-bucket
+
+-- Append `idx` to the tail of bucket `b` in O(1) and mark occupancy bitmap.
+link-into-bucket: U64 -> U32 -> U32 -> [MVar] Unit
+link-into-bucket base idx b = do
+  let ha = bucket-head-addr base b
+  let ta = bucket-tail-addr base b
+  tail <- raw-load-u32 ta
+  _ <- node-store-prev base idx tail
+  _ <- node-store-next base idx nil-idx
+  _ <- node-store-bucket base idx b
+  case eq-u32 tail nil-idx of
+    True -> do
+      _ <- raw-store-u32 ha idx
+      _ <- raw-store-u32 ta idx
+      bitmap-set base b
+    False -> do
+      _ <- node-store-next base tail idx
+      raw-store-u32 ta idx
+
+-- Unlink `idx` from its current bucket `b` in O(1), clearing bitmap bit when empty.
+unlink-from-bucket: U64 -> U32 -> U32 -> [MVar] Unit
+unlink-from-bucket base idx b = do
+  prev <- node-load-prev base idx
+  nxt <- node-load-next base idx
+  let ha = bucket-head-addr base b
+  let ta = bucket-tail-addr base b
+  _ <- if eq-u32 prev nil-idx then raw-store-u32 ha nxt else node-store-next base prev nxt
+  _ <- if eq-u32 nxt nil-idx then raw-store-u32 ta prev else node-store-prev base nxt prev
+  _ <- node-store-prev base idx nil-idx
+  _ <- node-store-next base idx nil-idx
+  _ <- node-store-bucket base idx nil-idx
+  case eq-u32 prev nil-idx of
+    True -> if eq-u32 nxt nil-idx then bitmap-clear base b else ()
+    False -> ()
+
+-- Return lowest occupied slot in `lvl` (`0..255`), or `256` if level is empty.
+level-first-slot: U64 -> U32 -> [MVar] U32
+level-first-slot base lvl = do
+  w0 <- raw-load-u64 (bitmap-addr base lvl 0)
+  case ne-u64 w0 0 of
+    True -> trailing-zeros-u64 w0
+    False -> do
+      w1 <- raw-load-u64 (bitmap-addr base lvl 1)
+      case ne-u64 w1 0 of
+        True -> wrapping-add-u32 64 (trailing-zeros-u64 w1)
+        False -> do
+          w2 <- raw-load-u64 (bitmap-addr base lvl 2)
+          case ne-u64 w2 0 of
+            True -> wrapping-add-u32 128 (trailing-zeros-u64 w2)
+            False -> do
+              w3 <- raw-load-u64 (bitmap-addr base lvl 3)
+              if ne-u64 w3 0 then wrapping-add-u32 192 (trailing-zeros-u64 w3) else 256
+
+-- O(1) bitmap scan returning the earliest wake boundary across L0..L3 & overflow.
+find-next-wake: U64 -> U64 -> [MVar] WakeTarget
+find-next-wake base now = do
+  s0 <- level-first-slot base 0
+  case lt-u32 s0 256 of
+    True ->
+      let ms = bit-or-u64 (bit-and-u64 now (bit-not-u64 255)) (u32-to-u64 s0) in
+      WakeTarget 0 s0 ms
+    False -> do
+      s1 <- level-first-slot base 1
+      case lt-u32 s1 256 of
+        True ->
+          let ms = bit-or-u64 (bit-and-u64 now (bit-not-u64 65535)) (wrapping-shl-u64 (u32-to-u64 s1) 8) in
+          WakeTarget 1 s1 ms
+        False -> do
+          s2 <- level-first-slot base 2
+          case lt-u32 s2 256 of
+            True ->
+              let ms = bit-or-u64 (bit-and-u64 now (bit-not-u64 16777215)) (wrapping-shl-u64 (u32-to-u64 s2) 16) in
+              WakeTarget 2 s2 ms
+            False -> do
+              s3 <- level-first-slot base 3
+              case lt-u32 s3 256 of
+                True ->
+                  let ms = bit-or-u64 (bit-and-u64 now (bit-not-u64 4294967295)) (wrapping-shl-u64 (u32-to-u64 s3) 24) in
+                  WakeTarget 3 s3 ms
+                False -> do
+                  ovf <- raw-load-u32 (addr-at base off-ovf-head)
+                  case ne-u32 ovf nil-idx of
+                    True ->
+                      let ms = wrapping-shl-u64 (wrapping-add-u64 (wrapping-shr-u64 now 32) 1) 32 in
+                      WakeTarget 4 0 ms
+                    False ->
+                      WakeTarget 5 0 max-bound-u64
+
+-- =========================================================================
+-- 3. TimerWheel lifecycle & public operations
+-- =========================================================================
+
+init-buckets-loop: U64 -> U32 -> [MVar] Unit
+init-buckets-loop base b =
+  case ge-u32 b 1024 of
+    True -> ()
+    False -> do
+      _ <- raw-store-u32 (bucket-head-addr base b) nil-idx
+      _ <- raw-store-u32 (bucket-tail-addr base b) nil-idx
+      init-buckets-loop base (wrapping-add-u32 b 1)
+
+init-nodes-loop: U64 -> U32 -> U32 -> [MVar] Unit
+init-nodes-loop base i cap =
+  case ge-u32 i cap of
+    True -> ()
+    False -> do
+      let nxt = if lt-u32 (wrapping-add-u32 i 1) cap then wrapping-add-u32 i 1 else nil-idx
+      _ <- node-store-prev base i nil-idx
+      _ <- node-store-next base i nxt
+      _ <- node-store-gen base i 1
+      _ <- node-store-bucket base i nil-idx
+      init-nodes-loop base (wrapping-add-u32 i 1) cap
+
+-- | Allocate and initialize a 4-level hierarchical timer wheel with capacity
+-- `cap` timers starting at `start-now-ms`. Returns `None` if `cap == 0`,
+-- `cap > 16777216`, or DMA allocation fails.
+wheel-new: U32 -> U64 -> [IO, MVar] Option Wheel
+wheel-new cap start-now-ms =
+  if eq-u32 cap 0 then None
+  else if gt-u32 cap max-wheel-cap then None
+  else do
+    let raw-bytes = wrapping-add-u64 off-nodes (wrapping-shl-u64 (u32-to-u64 cap) 5)
+    let aligned = bit-and-u64 (wrapping-add-u64 raw-bytes 4095) (bit-not-u64 4095)
+    base <- engine-dma-alloc aligned 4096
+    case eq-u64 base 0 of
+      True -> None
+      False -> do
+        _ <- raw-store-u64 (addr-at base off-now-ms) start-now-ms
+        _ <- raw-store-u32 (addr-at base off-capacity) cap
+        _ <- raw-store-u32 (addr-at base off-active-count) 0
+        _ <- raw-store-u32 (addr-at base off-free-head) 0
+        _ <- raw-store-u32 (addr-at base off-ovf-head) nil-idx
+        _ <- raw-store-u32 (addr-at base off-ovf-tail) nil-idx
+        _ <- raw-store-u64 (addr-at base off-slab-size) aligned
+        _ <- init-buckets-loop base 0
+        _ <- init-nodes-loop base 0 cap
+        Some (Wheel base)
+
+-- | Release the DMA slab owned by `tw`.
+wheel-destroy: Wheel -> [IO, MVar] Unit
+wheel-destroy tw =
+  case eq-u64 tw.base 0 of
+    True -> ()
+    False -> do
+      sz <- raw-load-u64 (addr-at tw.base off-slab-size)
+      _ <- engine-dma-free tw.base sz
+      ()
+
+-- | Return the wheel's current monotonic time in milliseconds.
+wheel-now-ms: Wheel -> [MVar] U64
+wheel-now-ms tw = raw-load-u64 (addr-at tw.base off-now-ms)
+
+-- | Return the wheel's fixed timer capacity.
+wheel-capacity: Wheel -> [MVar] U32
+wheel-capacity tw = raw-load-u32 (addr-at tw.base off-capacity)
+
+-- | Return the number of currently active (scheduled, uncancelled, unfired) timers.
+wheel-active-count: Wheel -> [MVar] U32
+wheel-active-count tw = raw-load-u32 (addr-at tw.base off-active-count)
+
+-- | O(1) schedule a timer to fire at `deadline-ms` with payload `tok`.
+-- Returns a stale-proof `GenHandle`, or `gen-handle-null ()` if the wheel is full.
+wheel-schedule: Wheel -> U64 -> IoToken -> [MVar] GenHandle
+wheel-schedule tw deadline-ms tok = do
+  let base = tw.base
+  idx <- raw-load-u32 (addr-at base off-free-head)
+  case eq-u32 idx nil-idx of
+    True -> gen-handle-null ()
+    False -> do
+      nxt-free <- node-load-next base idx
+      _ <- raw-store-u32 (addr-at base off-free-head) nxt-free
+      gen <- node-load-gen base idx
+      _ <- node-store-deadline base idx deadline-ms
+      _ <- node-store-token base idx tok.io-token-raw
+      now <- raw-load-u64 (addr-at base off-now-ms)
+      let b = compute-bucket now deadline-ms
+      _ <- link-into-bucket base idx b
+      active <- raw-load-u32 (addr-at base off-active-count)
+      _ <- raw-store-u32 (addr-at base off-active-count) (wrapping-add-u32 active 1)
+      gen-handle-pack gen idx
+
+-- | O(1) cancel an active timer handle, unlinking it and bumping its slot generation.
+-- Returns `False` for null, out-of-range, already-fired, or already-cancelled handles.
+wheel-cancel: Wheel -> GenHandle -> [MVar] Bool
+wheel-cancel tw h =
+  case gen-handle-is-null h of
+    True -> eq-u32 0 1
+    False -> do
+      let base = tw.base
+      let idx = gen-handle-idx h
+      cap <- raw-load-u32 (addr-at base off-capacity)
+      case ge-u32 idx cap of
+        True -> eq-u32 0 1
+        False -> do
+          let want-gen = gen-handle-gen h
+          cur-gen <- node-load-gen base idx
+          case ne-u32 cur-gen want-gen of
+            True -> eq-u32 0 1
+            False -> do
+              b <- node-load-bucket base idx
+              case eq-u32 b nil-idx of
+                True -> eq-u32 0 1
+                False -> do
+                  _ <- unlink-from-bucket base idx b
+                  _ <- node-store-gen base idx (next-gen cur-gen)
+                  old-free <- raw-load-u32 (addr-at base off-free-head)
+                  _ <- node-store-next base idx old-free
+                  _ <- raw-store-u32 (addr-at base off-free-head) idx
+                  active <- raw-load-u32 (addr-at base off-active-count)
+                  _ <- raw-store-u32 (addr-at base off-active-count) (wrapping-sub-u32 active 1)
+                  eq-u32 0 0
+
+-- | O(1) reschedule an active timer in place (e.g. HTTP keep-alive refresh)
+-- without touching the freelist. Bumps slot generation so the old handle becomes
+-- stale and returns the refreshed `GenHandle` (or `gen-handle-null ()` if stale).
+wheel-reschedule: Wheel -> GenHandle -> U64 -> [MVar] GenHandle
+wheel-reschedule tw h new-deadline-ms =
+  case gen-handle-is-null h of
+    True -> gen-handle-null ()
+    False -> do
+      let base = tw.base
+      let idx = gen-handle-idx h
+      cap <- raw-load-u32 (addr-at base off-capacity)
+      case ge-u32 idx cap of
+        True -> gen-handle-null ()
+        False -> do
+          let want-gen = gen-handle-gen h
+          cur-gen <- node-load-gen base idx
+          case ne-u32 cur-gen want-gen of
+            True -> gen-handle-null ()
+            False -> do
+              old-b <- node-load-bucket base idx
+              case eq-u32 old-b nil-idx of
+                True -> gen-handle-null ()
+                False -> do
+                  _ <- unlink-from-bucket base idx old-b
+                  let g2 = next-gen cur-gen
+                  _ <- node-store-gen base idx g2
+                  _ <- node-store-deadline base idx new-deadline-ms
+                  now <- raw-load-u64 (addr-at base off-now-ms)
+                  let new-b = compute-bucket now new-deadline-ms
+                  _ <- link-into-bucket base idx new-b
+                  gen-handle-pack g2 idx
+
+-- | Zero-alloc O(1) bitmap scan returning the next wake deadline in ms,
+-- or `max-bound-u64` when the wheel is empty.
+wheel-next-deadline-raw: Wheel -> [MVar] U64
+wheel-next-deadline-raw tw = do
+  let base = tw.base
+  active <- raw-load-u32 (addr-at base off-active-count)
+  case eq-u32 active 0 of
+    True -> max-bound-u64
+    False -> do
+      now <- raw-load-u64 (addr-at base off-now-ms)
+      wt <- find-next-wake base now
+      wt.wake-ms
+
+-- | O(1) bitmap scan returning the next wake deadline for `io_uring` / `kqueue`
+-- reactor wait timeouts (`None` iff no active timers). Exact for L0 timers;
+-- conservative bucket start (`now < d <= min-deadline`) for higher levels.
+wheel-next-deadline-ms: Wheel -> [MVar] Option U64
+wheel-next-deadline-ms tw = do
+  let base = tw.base
+  active <- raw-load-u32 (addr-at base off-active-count)
+  case eq-u32 active 0 of
+    True -> None
+    False -> do
+      now <- raw-load-u64 (addr-at base off-now-ms)
+      wt <- find-next-wake base now
+      if ge-u32 wt.wake-level 5 then None else Some wt.wake-ms
+
+-- Re-insert every node from a detached higher-level list at `now`.
+#[diverges]
+cascade-chain: U64 -> U64 -> U32 -> [MVar] Unit
+cascade-chain base now idx =
+  case eq-u32 idx nil-idx of
+    True -> ()
+    False -> do
+      nxt <- node-load-next base idx
+      dl <- node-load-deadline base idx
+      let dst-b = compute-bucket now dl
+      _ <- link-into-bucket base idx dst-b
+      cascade-chain base now nxt
+
+-- Detach bucket `b` and cascade all of its nodes down to finer levels at `now`.
+cascade-bucket: U64 -> U64 -> U32 -> [MVar] Unit
+cascade-bucket base now b = do
+  let ha = bucket-head-addr base b
+  let ta = bucket-tail-addr base b
+  head <- raw-load-u32 ha
+  _ <- raw-store-u32 ha nil-idx
+  _ <- raw-store-u32 ta nil-idx
+  _ <- bitmap-clear base b
+  cascade-chain base now head
+
+-- Pop and fire all nodes in L0 bucket `slot` one-by-one (re-entrancy safe:
+-- callbacks may cancel or schedule other timers safely).
+#[diverges]
+drain-l0-bucket: U64 -> U32 -> (IoToken -> [MVar] Unit) -> U32 -> [MVar] U32
+drain-l0-bucket base slot cb fired = do
+  head <- raw-load-u32 (bucket-head-addr base slot)
+  case eq-u32 head nil-idx of
+    True -> fired
+    False -> do
+      tok-raw <- node-load-token base head
+      cur-gen <- node-load-gen base head
+      _ <- unlink-from-bucket base head slot
+      _ <- node-store-gen base head (next-gen cur-gen)
+      old-free <- raw-load-u32 (addr-at base off-free-head)
+      _ <- node-store-next base head old-free
+      _ <- raw-store-u32 (addr-at base off-free-head) head
+      active <- raw-load-u32 (addr-at base off-active-count)
+      _ <- raw-store-u32 (addr-at base off-active-count) (wrapping-sub-u32 active 1)
+      _ <- cb (IoToken tok-raw)
+      drain-l0-bucket base slot cb (wrapping-add-u32 fired 1)
+
+#[diverges]
+advance-loop: U64 -> U64 -> (IoToken -> [MVar] Unit) -> U32 -> [MVar] U32
+advance-loop base target-ms cb fired = do
+  active <- raw-load-u32 (addr-at base off-active-count)
+  case eq-u32 active 0 of
+    True -> do
+      _ <- raw-store-u64 (addr-at base off-now-ms) target-ms
+      fired
+    False -> do
+      now <- raw-load-u64 (addr-at base off-now-ms)
+      wt <- find-next-wake base now
+      case ge-u32 wt.wake-level 5 || gt-u64 wt.wake-ms target-ms of
+        True -> do
+          _ <- raw-store-u64 (addr-at base off-now-ms) target-ms
+          fired
+        False -> do
+          let next-now = wt.wake-ms
+          _ <- raw-store-u64 (addr-at base off-now-ms) next-now
+          case eq-u32 wt.wake-level 0 of
+            True -> do
+              fired2 <- drain-l0-bucket base wt.wake-slot cb fired
+              advance-loop base target-ms cb fired2
+            False ->
+              case eq-u32 wt.wake-level 4 of
+                True -> do
+                  _ <- cascade-bucket base next-now ovf-bucket
+                  advance-loop base target-ms cb fired
+                False -> do
+                  let b = wrapping-add-u32 (wrapping-shl-u32 wt.wake-level 8) wt.wake-slot
+                  _ <- cascade-bucket base next-now b
+                  advance-loop base target-ms cb fired
+
+-- | Advance the timer wheel to `target-now-ms`, cascading higher levels cleanly
+-- and invoking `cb` for every expired timer in deadline + FIFO order.
+-- Returns the number of expired timers fired. If `target-now-ms < now-ms`,
+-- returns `0` without moving the wheel backward.
+wheel-advance: Wheel -> U64 -> (IoToken -> [MVar] Unit) -> [MVar] U32
+wheel-advance tw target-now-ms cb = do
+  let base = tw.base
+  now <- raw-load-u64 (addr-at base off-now-ms)
+  if lt-u64 target-now-ms now then 0 else advance-loop base target-now-ms cb 0
+
+-- =========================================================================
+-- 4. CoarseClockCache: 1-second cached RFC 9110 IMF-fixdate (29 bytes)
+-- =========================================================================
+
+-- Layout in 4096-byte DMA slab:
+--   +0  last-sec :: U64
+--   +8  valid    :: U64 (0 = uninitialized, 1 = initialized)
+--   +16 buf[29]  :: ASCII "Sat, 28 Nov 2026 14:00:00 GMT"
+ccc-off-last-sec: U64
+ccc-off-last-sec = 0
+
+ccc-off-valid: U64
+ccc-off-valid = 8
+
+ccc-off-buf: U64
+ccc-off-buf = 16
+
+-- | Allocate a DMA-backed `CoarseClockCache`.
+coarse-clock-new: [IO, MVar] Option CoarseClockCache
+coarse-clock-new = do
+  base <- engine-dma-alloc 4096 4096
+  case eq-u64 base 0 of
+    True -> None
+    False -> do
+      _ <- raw-store-u64 (addr-at base ccc-off-last-sec) max-bound-u64
+      _ <- raw-store-u64 (addr-at base ccc-off-valid) 0
+      Some (CoarseClockCache base)
+
+-- | Free the DMA slab owned by `cache`.
+coarse-clock-destroy: CoarseClockCache -> [IO, MVar] Unit
+coarse-clock-destroy cache =
+  case eq-u64 cache.base 0 of
+    True -> ()
+    False -> do
+      _ <- engine-dma-free cache.base 4096
+      ()
+
+-- | Raw address of the 29-byte RFC 9110 IMF-fixdate buffer in DMA memory.
+#[no-alloc]
+coarse-date-addr: CoarseClockCache -> U64
+coarse-date-addr cache = wrapping-add-u64 cache.base ccc-off-buf
+
+-- | Fixed length (29 bytes) of an RFC 9110 IMF-fixdate header value.
+#[no-alloc]
+coarse-date-len: Unit -> U32
+coarse-date-len _ = 29
+
+-- | Return the cached Unix timestamp in seconds.
+coarse-date-last-sec: CoarseClockCache -> [MVar] U64
+coarse-date-last-sec cache = raw-load-u64 (addr-at cache.base ccc-off-last-sec)
+
+-- | Read byte `idx` (`0..28`) from the cached 29-byte RFC 9110 date buffer.
+coarse-date-byte: CoarseClockCache -> U32 -> [MVar] U8
+coarse-date-byte cache idx =
+  if ge-u32 idx 29 then 0
+  else raw-load-u8 (addr-at cache.base (wrapping-add-u64 ccc-off-buf (u32-to-u64 idx)))
+
+#[inline(always)]
+store-ascii3: U64 -> U64 -> U8 -> U8 -> U8 -> [MVar] Unit
+store-ascii3 buf off c0 c1 c2 = do
+  _ <- raw-store-u8 (addr-at buf off) c0
+  _ <- raw-store-u8 (addr-at buf (wrapping-add-u64 off 1)) c1
+  raw-store-u8 (addr-at buf (wrapping-add-u64 off 2)) c2
+
+store-wday: U64 -> U64 -> [MVar] Unit
+store-wday buf wday =
+  if eq-u64 wday 0 then store-ascii3 buf 0 83 117 110 -- Sun
+  else if eq-u64 wday 1 then store-ascii3 buf 0 77 111 110 -- Mon
+  else if eq-u64 wday 2 then store-ascii3 buf 0 84 117 101 -- Tue
+  else if eq-u64 wday 3 then store-ascii3 buf 0 87 101 100 -- Wed
+  else if eq-u64 wday 4 then store-ascii3 buf 0 84 104 117 -- Thu
+  else if eq-u64 wday 5 then store-ascii3 buf 0 70 114 105 -- Fri
+  else store-ascii3 buf 0 83 97 116 -- Sat
+
+store-month: U64 -> U64 -> [MVar] Unit
+store-month buf m =
+  if eq-u64 m 1 then store-ascii3 buf 8 74 97 110 -- Jan
+  else if eq-u64 m 2 then store-ascii3 buf 8 70 101 98 -- Feb
+  else if eq-u64 m 3 then store-ascii3 buf 8 77 97 114 -- Mar
+  else if eq-u64 m 4 then store-ascii3 buf 8 65 112 114 -- Apr
+  else if eq-u64 m 5 then store-ascii3 buf 8 77 97 121 -- May
+  else if eq-u64 m 6 then store-ascii3 buf 8 74 117 110 -- Jun
+  else if eq-u64 m 7 then store-ascii3 buf 8 74 117 108 -- Jul
+  else if eq-u64 m 8 then store-ascii3 buf 8 65 117 103 -- Aug
+  else if eq-u64 m 9 then store-ascii3 buf 8 83 101 112 -- Sep
+  else if eq-u64 m 10 then store-ascii3 buf 8 79 99 116 -- Oct
+  else if eq-u64 m 11 then store-ascii3 buf 8 78 111 118 -- Nov
+  else store-ascii3 buf 8 68 101 99 -- Dec
+
+#[inline(always)]
+digit-u8: U64 -> U8
+digit-u8 n = wrapping-add-u8 48 (wrapping-u64-to-u8 n)
+
+#[inline(always)]
+store-two-digits: U64 -> U64 -> U64 -> [MVar] Unit
+store-two-digits buf off v = do
+  let hi = div-u64 v 10
+  let lo = rem-u64 v 10
+  _ <- raw-store-u8 (addr-at buf off) (digit-u8 hi)
+  raw-store-u8 (addr-at buf (wrapping-add-u64 off 1)) (digit-u8 lo)
+
+#[inline(always)]
+store-four-digits: U64 -> U64 -> U64 -> [MVar] Unit
+store-four-digits buf off v = do
+  let d0 = rem-u64 (div-u64 v 1000) 10
+  let d1 = rem-u64 (div-u64 v 100) 10
+  let d2 = rem-u64 (div-u64 v 10) 10
+  let d3 = rem-u64 v 10
+  _ <- raw-store-u8 (addr-at buf off) (digit-u8 d0)
+  _ <- raw-store-u8 (addr-at buf (wrapping-add-u64 off 1)) (digit-u8 d1)
+  _ <- raw-store-u8 (addr-at buf (wrapping-add-u64 off 2)) (digit-u8 d2)
+  raw-store-u8 (addr-at buf (wrapping-add-u64 off 3)) (digit-u8 d3)
+
+-- Format `unix-sec` (seconds since 1970-01-01T00:00:00Z) as exact 29-byte
+-- RFC 9110 IMF-fixdate into `buf` using Howard Hinnant's civil-from-days.
+format-imf-fixdate: U64 -> U64 -> [MVar] Unit
+format-imf-fixdate buf unix-sec = do
+  let days = div-u64 unix-sec 86400
+  let rem-day = rem-u64 unix-sec 86400
+  let hour = div-u64 rem-day 3600
+  let rem-hr = rem-u64 rem-day 3600
+  let minute = div-u64 rem-hr 60
+  let second = rem-u64 rem-hr 60
+  let wday = rem-u64 (wrapping-add-u64 days 4) 7
+  -- Howard Hinnant civil-from-days (exact for all proleptic Gregorian dates >= 1970-01-01)
+  let z = wrapping-add-u64 days 719468
+  let era = div-u64 z 146097
+  let doe = wrapping-sub-u64 z (wrapping-mul-u64 era 146097)
+  let yoe-num = wrapping-sub-u64 (wrapping-add-u64 (wrapping-sub-u64 doe (div-u64 doe 1460)) (div-u64 doe 36524)) (div-u64 doe 146096)
+  let yoe = div-u64 yoe-num 365
+  let y0 = wrapping-add-u64 yoe (wrapping-mul-u64 era 400)
+  let doy = wrapping-sub-u64 doe (wrapping-sub-u64 (wrapping-add-u64 (wrapping-mul-u64 365 yoe) (div-u64 yoe 4)) (div-u64 yoe 100))
+  let mp = div-u64 (wrapping-add-u64 (wrapping-mul-u64 5 doy) 2) 153
+  let day = wrapping-add-u64 (wrapping-sub-u64 doy (div-u64 (wrapping-add-u64 (wrapping-mul-u64 153 mp) 2) 5)) 1
+  let month = if lt-u64 mp 10 then wrapping-add-u64 mp 3 else wrapping-sub-u64 mp 9
+  let year = if le-u64 month 2 then wrapping-add-u64 y0 1 else y0
+  _ <- store-wday buf wday
+  _ <- raw-store-u8 (addr-at buf 3) 44 -- ','
+  _ <- raw-store-u8 (addr-at buf 4) 32 -- ' '
+  _ <- store-two-digits buf 5 day
+  _ <- raw-store-u8 (addr-at buf 7) 32 -- ' '
+  _ <- store-month buf month
+  _ <- raw-store-u8 (addr-at buf 11) 32 -- ' '
+  _ <- store-four-digits buf 12 year
+  _ <- raw-store-u8 (addr-at buf 16) 32 -- ' '
+  _ <- store-two-digits buf 17 hour
+  _ <- raw-store-u8 (addr-at buf 19) 58 -- ':'
+  _ <- store-two-digits buf 20 minute
+  _ <- raw-store-u8 (addr-at buf 22) 58 -- ':'
+  _ <- store-two-digits buf 23 second
+  _ <- raw-store-u8 (addr-at buf 25) 32 -- ' '
+  store-ascii3 buf 26 71 77 84 -- "GMT"
+
+-- | Refresh the cached 29-byte RFC 9110 `Date:` value if and only if
+-- `unix-sec /= last-sec` (or on initial call). Returns `True` when reformatted
+-- and `False` immediately in 1 compare on a same-second cache hit. Zero-alloc.
+coarse-date-refresh: CoarseClockCache -> U64 -> [MVar] Bool
+coarse-date-refresh cache unix-sec = do
+  let base = cache.base
+  last <- raw-load-u64 (addr-at base ccc-off-last-sec)
+  valid <- raw-load-u64 (addr-at base ccc-off-valid)
+  case eq-u64 valid 1 of
+    True ->
+      case eq-u64 unix-sec last of
+        True -> eq-u32 0 1
+        False -> do
+          _ <- format-imf-fixdate (wrapping-add-u64 base ccc-off-buf) unix-sec
+          _ <- raw-store-u64 (addr-at base ccc-off-last-sec) unix-sec
+          eq-u32 0 0
+    False -> do
+      _ <- format-imf-fixdate (wrapping-add-u64 base ccc-off-buf) unix-sec
+      _ <- raw-store-u64 (addr-at base ccc-off-last-sec) unix-sec
+      _ <- raw-store-u64 (addr-at base ccc-off-valid) 1
+      eq-u32 0 0
+
+copy-date-loop: CoarseClockCache -> Bytes -> I64 -> [MVar] Unit
+copy-date-loop cache dst i =
+  if i >= 29 then ()
+  else if i >= 0 && i < len-i64 dst then do
+    b <- coarse-date-byte cache (wrapping-i64-to-u32 i)
+    let _ = set-u8-at dst i b
+    copy-date-loop cache dst (wrapping-add-i64 i 1)
+  else ()
+
+-- | Copy the cached 29-byte RFC 9110 IMF-fixdate into a `String` (helper for
+-- diagnostics and tests; steady-state HTTP writers read `coarse-date-addr`).
+coarse-date-to-string: CoarseClockCache -> [MVar] String
+coarse-date-to-string cache = do
+  let buf = new 29
+  _ <- copy-date-loop cache buf 0
+  case from-bytes buf of
+    Some s -> s
+    None -> ""

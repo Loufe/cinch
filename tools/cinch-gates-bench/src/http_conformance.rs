@@ -171,6 +171,11 @@ const EXTERNAL_TOOLS: &[(&str, &[&str])] = &[
 const LIVE_CURL_PROBE_CINCH: &str = r#"-- Short-lived live Net.Http.Server probe for external `curl` interop testing.
 module Main where
 
+  import data/bytes as bytes
+  import data/string as string
+  import engine/reactor/darwin as darwin
+  import net/http/router as router
+  import net/http/server as server
   import Data.Bool
   import Data.Bytes
   import Data.Core
@@ -190,11 +195,11 @@ module Main where
 
   write-port-file :: String -> U16 ->{IO, MVar} Bool
   write-port-file path port =
-    let pb = string-to-bytes path in
-    case darwin-open-direct pb (wrapping-i64-to-i32 (bit-or-i64 (bit-or-i64 o-rdwr o-creat) o-trunc)) of
+    let pb = string/to-bytes path in
+    case darwin/open-direct pb (wrapping-i64-to-i32 (bit-or-i64 (bit-or-i64 o-rdwr o-creat) o-trunc)) of
       Err _ -> False
       Ok fd ->
-        let buf = bytes-new 8 in
+        let buf = bytes/new 8 in
         let d4 = div-u16 port 10000 in
         let r4 = rem-u16 port 10000 in
         let d3 = div-u16 r4 1000 in
@@ -203,38 +208,38 @@ module Main where
         let r2 = rem-u16 r3 100 in
         let d1 = div-u16 r2 10 in
         let d0 = rem-u16 r2 10 in
-        let _0 = if 0 < bytes-len buf then bytes-set-u8 buf 0 (u16-digit-byte d4) else () in
-        let _1 = if 1 < bytes-len buf then bytes-set-u8 buf 1 (u16-digit-byte d3) else () in
-        let _2 = if 2 < bytes-len buf then bytes-set-u8 buf 2 (u16-digit-byte d2) else () in
-        let _3 = if 3 < bytes-len buf then bytes-set-u8 buf 3 (u16-digit-byte d1) else () in
-        let _4 = if 4 < bytes-len buf then bytes-set-u8 buf 4 (u16-digit-byte d0) else () in
-        let _5 = if 5 < bytes-len buf then bytes-set-u8 buf 5 10 else () in
-        let wr = sys-held buf (darwin-pwrite-dma fd (bytes-data buf) 6 0) in
-        let _cl = darwin-close-fd fd in
+        let _0 = if 0 < bytes/len buf then bytes/set-u8 buf 0 (u16-digit-byte d4) else () in
+        let _1 = if 1 < bytes/len buf then bytes/set-u8 buf 1 (u16-digit-byte d3) else () in
+        let _2 = if 2 < bytes/len buf then bytes/set-u8 buf 2 (u16-digit-byte d2) else () in
+        let _3 = if 3 < bytes/len buf then bytes/set-u8 buf 3 (u16-digit-byte d1) else () in
+        let _4 = if 4 < bytes/len buf then bytes/set-u8 buf 4 (u16-digit-byte d0) else () in
+        let _5 = if 5 < bytes/len buf then bytes/set-u8 buf 5 10 else () in
+        let wr = sys-held buf (darwin/pwrite-dma fd (bytes-data buf) 6 0) in
+        let _cl = darwin/close-fd fd in
         eq-i32 wr 6
 
-  build-probe-router :: Unit ->{IO, MVar} Result String RouterFrozen
+  build-probe-router :: Unit ->{IO, MVar} Result String router/Frozen
   build-probe-router _ =
-    let b0 = router-builder-new () in
-    case router-add b0 route-method-get "/plaintext" 1 of
+    let b0 = router/builder-new () in
+    case router/add b0 route-method-get "/plaintext" 1 of
       Err e -> Err e
-      Ok b1 -> case router-add b1 route-method-get "/json" 2 of
+      Ok b1 -> case router/add b1 route-method-get "/json" 2 of
         Err e -> Err e
-        Ok b2 -> case router-add b2 route-method-get "/users/:id" 3 of
+        Ok b2 -> case router/add b2 route-method-get "/users/:id" 3 of
           Err e -> Err e
-          Ok b3 -> router-freeze b3
+          Ok b3 -> router/freeze b3
 
-  drain-ticks :: HttpServer -> U32 ->{IO, MVar} Unit
+  drain-ticks :: server/Server -> U32 ->{IO, MVar} Unit
   drain-ticks srv n =
     if eq-u32 n 0 then ()
     else
-      let _tk = http-server-worker-tick srv 0 0 in
+      let _tk = server/worker-tick srv 0 0 in
       let _sl = c-usleep 1000 in
       drain-ticks srv (wrapping-sub-u32 n 1)
 
-  serve-loop :: HttpServer -> U64 -> U32 ->{IO, MVar} Bool
+  serve-loop :: server/Server -> U64 -> U32 ->{IO, MVar} Bool
   serve-loop srv target-reqs rem-ticks =
-    let st = http-server-stats srv in
+    let st = server/stats srv in
     let total = wrapping-add-u64 st.stats-h1-requests st.stats-h2-requests in
     if ge-u64 total target-reqs then
       let _dr = drain-ticks srv 80 in
@@ -242,7 +247,7 @@ module Main where
     else if eq-u32 rem-ticks 0 then
       False
     else
-      let _tk = http-server-worker-tick srv 0 0 in
+      let _tk = server/worker-tick srv 0 0 in
       let _sl = c-usleep 1000 in
       serve-loop srv target-reqs (wrapping-sub-u32 rem-ticks 1)
 
@@ -251,19 +256,19 @@ module Main where
     case build-probe-router () of
       Err _ -> 10
       Ok router ->
-        let cfg = http-server-config-with-alt-svc 1 86400 (http-server-config-default ()) in
-        case http-server-new cfg router of
+        let cfg = server/config-with-alt-svc 1 86400 (http-server-config-default ()) in
+        case server/new cfg router of
           Err _ ->
             let _fr = router-destroy router in
             11
           Ok srv ->
-            let _r1 = http-server-bind-inline-route srv 1 200 "text/plain" "Hello, World!" in
-            let _r2 = http-server-bind-inline-route srv 2 200 "application/json" "{\"message\":\"Hello, World!\"}" in
-            let _r3 = http-server-bind-param-route srv 3 200 "text/plain" "user:" "" in
-            let port = http-server-port srv in
+            let _r1 = server/bind-inline-route srv 1 200 "text/plain" "Hello, World!" in
+            let _r2 = server/bind-inline-route srv 2 200 "application/json" "{\"message\":\"Hello, World!\"}" in
+            let _r3 = server/bind-param-route srv 3 200 "text/plain" "user:" "" in
+            let port = server/port srv in
             let ok-port = write-port-file "__PORT_FILE__" port in
             let ok-served = if ok-port then serve-loop srv __TARGET_REQS__ 10000 else False in
-            let _fs = http-server-destroy srv in
+            let _fs = server/destroy srv in
             let _fr = router-destroy router in
             if ok-served then 0 else 12
 "#;

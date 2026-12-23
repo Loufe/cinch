@@ -13,7 +13,7 @@
 //!     unmodeled nodes, and their declaration names, constructor names
 //!     and fixity facts are the hand-listed ones;
 //!   * every corpus module (the 59 of
-//!     `seed/prelude/cinch-base.cinchpkg` plus `examples/source/*.cinch`)
+//!     `packages/stdlib/package.toml` plus `examples/source/*.cinch`)
 //!     is fed through the parser in its OWN process (one module's
 //!     allocation per process, while the runtime frees nothing), and its
 //!     unmodeled count matches the measured table;
@@ -34,9 +34,9 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-const AST_SRC: &str = include_str!("../../compiler/Cinch.Ast.cinch");
-const REPORT_SRC: &str = include_str!("../../compiler/Cinch.Report.cinch");
-const PARSE_SRC: &str = include_str!("../../compiler/Cinch.Parse.cinch");
+const AST_SRC: &str = include_str!("../../compiler/cinch/ast.cinch");
+const REPORT_SRC: &str = include_str!("../../compiler/cinch/report.cinch");
+const PARSE_SRC: &str = include_str!("../../compiler/cinch/parse.cinch");
 const RUN: &str = include_str!("../../compiler/programs/Run.Parse.cinch");
 const FIB: &str = include_str!("../../examples/compiler/fib.cinch");
 const CLASSES: &str = include_str!("../../examples/compiler/classes.cinch");
@@ -157,7 +157,7 @@ const EXPECTED_UNMODELED: &[(&str, usize)] = &[
     ("Data.FromList", 0),
     ("Data.FromMap", 0),
     ("Text.Show", 0),
-    ("Data.Sym", 0),
+    ("Data.Symbol", 0),
     ("Prelude", 0),
     ("Algebra.Semigroup", 0),
     ("Algebra.Group", 0),
@@ -207,27 +207,16 @@ fn corpus() -> Vec<(String, String, String)> {
         let name = module_name(src).unwrap_or_else(|| path.to_string());
         out.push((name, path.to_string(), src.to_string()));
     }
-    // Self-hosting starts with reading the actual compiler sources, not
-    // only its examples. Keep this directory-driven as the ladder grows.
-    let bootstrap = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../compiler");
-    let mut sources: Vec<PathBuf> = std::fs::read_dir(&bootstrap)
-        .expect("read bootstrap sources")
-        .map(|e| e.expect("bootstrap source").path())
-        .filter(|p| p.extension().is_some_and(|e| e == "cinch"))
-        .collect();
-    sources.sort();
-    for path in sources {
-        let src = std::fs::read_to_string(&path).expect("read bootstrap module");
-        let name = module_name(&src).expect("bootstrap module name");
-        // Several standalone regression programs declare Main. Measure each
-        // file independently so one result cannot overwrite another.
-        let stem = path.file_stem().unwrap().to_str().unwrap();
-        let label = if name == "Main" { stem.to_owned() } else { name };
-        out.push((label, format!("compiler/{stem}"), src));
-    }
-    for (path, src) in common::TOOLKIT {
-        let name = module_name(src).expect("toolkit module name");
-        out.push((name, format!("toolkit/{path}"), src.to_string()));
+    // Keep the five standalone parser regressions separate even though
+    // they all declare Main. Other files in this suite are test fragments.
+    let suite = common::cinch_corpus::root().join("bootstrap_parse");
+    for entry in std::fs::read_dir(suite).expect("read parser regressions") {
+        let path = entry.expect("parser regression").path();
+        let case = path.file_stem().unwrap().to_str().unwrap();
+        if case.starts_with("stdlib-") && path.extension().is_some_and(|ext| ext == "cinch") {
+            let src = common::cinch_corpus::source("bootstrap_parse", case);
+            out.push((case.to_owned(), format!("regressions/{case}"), src.to_owned()));
+        }
     }
     let exdir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../examples/source");
     let mut entries: Vec<PathBuf> = std::fs::read_dir(&exdir)
@@ -314,14 +303,14 @@ fn decl_name(d: &cinch::ast::Decl) -> Option<String> {
     use cinch::ast::Decl::*;
     match d {
         Signature(s) => Some(s.name.text.clone()),
-        Instance(i) => Some(i.name.text.clone()),
+        Instance(i) => i.name.as_ref().map(|n| n.text.clone()),
         Data(x) => Some(x.name.text.clone()),
-        Record(x) => Some(x.name.text.clone()),
+        OpenData(x) => Some(x.name.text.clone()),
+        TypeAlias(x) => Some(x.name.text.clone()),
         Codata(x) => Some(x.name.text.clone()),
         ValueSig { name, .. } => Some(name.text.clone()),
         Equation { eq, .. } => Some(eq.name.text.clone()),
         Foreign(x) => Some(x.name.text.clone()),
-        Refine(x) => Some(x.name.text.clone()),
         OpaqueType(x) => Some(x.name.text.clone()),
         Effect(x) => Some(x.name.text.clone()),
         Attributed { inner, .. } => decl_name(inner),
@@ -355,9 +344,9 @@ fn compiler_names(
 /// prelude modules would shadow the embedded family).
 fn built_program(tag: &str) -> (PathBuf, PathBuf) {
     let dir = common::project(tag, &[
-        ("Cinch.Ast.cinch", AST_SRC),
-        ("Cinch.Report.cinch", REPORT_SRC),
-        ("Cinch.Parse.cinch", PARSE_SRC),
+        ("cinch/ast.cinch", AST_SRC),
+        ("cinch/report.cinch", REPORT_SRC),
+        ("cinch/parse.cinch", PARSE_SRC),
     ]);
     let lit = format!("{:?}", dir.to_string_lossy());
     std::fs::write(dir.join("Main.cinch"), RUN.replace("__DIR__", &lit)).expect("write run");
@@ -391,6 +380,53 @@ fn run_one(dir: &std::path::Path, exe: &std::path::Path, module: Option<(&str, &
         .expect("run the parse program");
     let report = std::fs::read_to_string(dir.join("report.txt")).unwrap_or_default();
     (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned(), report)
+}
+
+#[test]
+fn parallel_module_token_ranges_preserve_layout_and_order() {
+    let (dir, exe) = built_program("parse-ranges");
+    // An odd number of modules exercises the uneven parallel split. Braces
+    // inside records and strings must not move or truncate a module boundary.
+    let ranges = common::cinch_corpus::source("bootstrap_parse", "module_token_ranges");
+    let (code, stderr, report) = run_one(&dir, &exe, Some(("RANGES", "ranges", ranges)));
+    assert_eq!(code, Some(0), "{stderr}\n{report}");
+    let (mods, _) = parse_report(&report);
+    let parsed = &mods["RANGES"];
+    assert_eq!(parsed.unmodeled, 0, "{report}");
+    assert!(parsed.fixities.contains(&("infixl".into(), 5, "|+|".into())));
+    let names: Vec<_> = report.lines().filter_map(|s| s.strip_prefix("D RANGES ")).collect();
+    let positions = ["first", "second", "main"].map(|name| {
+        names.iter().position(|&n| n == name).unwrap_or_else(|| panic!("missing {name}: {report}"))
+    });
+    assert!(positions[0] < positions[1] && positions[1] < positions[2], "{report}");
+
+    let sections = common::cinch_corpus::source("bootstrap_parse", "source_section_order");
+    let (code, stderr, report) = run_one(&dir, &exe, Some(("SECTIONS", "sections", sections)));
+    assert_eq!(code, Some(0), "{stderr}\n{report}");
+    let declarations: Vec<_> = report.lines()
+        .filter_map(|s| s.strip_prefix("D SECTIONS "))
+        .collect();
+    assert_eq!(declarations, ["start", "start", "outer", "outer", "nested", "nested", "finish", "finish"], "{report}");
+
+    let recovery = common::cinch_corpus::source("bootstrap_parse", "nested_recovery");
+    let (code, stderr, report) = run_one(&dir, &exe, Some(("REC", "recovery", recovery)));
+    assert_eq!(code, Some(0), "{stderr}\n{report}");
+    assert_eq!(parse_report(&report).0["REC"].unmodeled, 2, "{report}");
+    assert!(report.lines().any(|s| s == "C REC kept"), "{report}");
+    assert!(report.lines().any(|s| s == "D REC following"), "{report}");
+
+    // Exercise both the export loop and the last declaration in a long
+    // implicit layout block. Exhausted fuel can silently yield an incomplete AST.
+    let names: Vec<_> = (0..1024).map(|i| format!("value{i}")).collect();
+    let mut source = format!("export {}\n", names.join(", "));
+    for name in &names {
+        source.push_str(&format!("{name}: Int\n{name} = 1\n"));
+    }
+    let (code, stderr, report) = run_one(&dir, &exe, Some(("LONG", "long", &source)));
+    assert_eq!(code, Some(0), "{stderr}\n{report}");
+    assert_eq!(parse_report(&report).0["LONG"].unmodeled, 0);
+    let declarations: BTreeSet<_> = report.lines().filter_map(|s| s.strip_prefix("D LONG ")).collect();
+    assert_eq!(declarations, names.iter().map(String::as_str).collect());
 }
 
 #[test]
@@ -470,25 +506,58 @@ fn the_parser_reads_the_examples_and_agrees_on_the_corpus() {
 #[test]
 fn record_syntax_keeps_labels_order_patterns_and_nested_values() {
     let dir = common::project("record_syntax", &[
-        ("Cinch.Ast.cinch", AST_SRC),
-        ("Cinch.Report.cinch", REPORT_SRC),
-        ("Cinch.Parse.cinch", PARSE_SRC),
+        ("cinch/ast.cinch", AST_SRC),
+        ("cinch/report.cinch", REPORT_SRC),
+        ("cinch/parse.cinch", PARSE_SRC),
         ("Main.cinch", include_str!("../../compiler/programs/Run.RecordSyntax.cinch")),
     ]);
     let exe = common::build_executable(&dir, "Main.cinch", "record-syntax").expect("build record parser");
-    let source = "module Records where\n  record Box a where\n    zed :: Int\n    value :: a\n    name :: String\n  make = Box { value = 42, name = \"kept\", zed = 7 }\n  nested = use (Box { value = Other.Pair { second = 2, first = 1 }, zed = 0, name = \"nested\" })\n  read (Box { value = x, zed = n }) = x\n  project box = (box).value\n  direct box = box.value\n  qualified = Module.value.field\n  applied = (make 42).value\n  empty = Box {}\n  duplicates = Box { value = 1, value = 2 }\n";
+    let source = common::cinch_corpus::source("bootstrap_parse", "record_syntax_keeps_labels_order_patterns_and_nested_values");
     let prelude = cinch::driver::parse_prelude(&[]).unwrap();
     let native = cinch::driver::parse_source(source, "records", &prelude.base, &prelude.exported_fixities)
         .expect("the Native parser accepts these record forms");
     let equations: BTreeMap<_, _> = native.modules[0].decls.iter().filter_map(|decl| {
         if let cinch::ast::Decl::Equation { eq, .. } = decl { Some((eq.name.text.as_str(), eq)) } else { None }
     }).collect();
-    let cinch::ast::Term::Record(_, fields, _) = &equations["make"].body else { panic!("Native make is not a record") };
-    assert_eq!(fields.iter().map(|(name, _)| name.text.as_str()).collect::<Vec<_>>(), ["value", "name", "zed"]);
-    let cinch::ast::Pat::Record(_, fields, _) = &equations["read"].pats[0] else { panic!("Native read lost its record pattern") };
-    assert_eq!(fields.iter().map(|(name, _)| name.text.as_str()).collect::<Vec<_>>(), ["value", "zed"]);
-    let cinch::ast::Term::Record(_, fields, _) = &equations["duplicates"].body else { panic!("Native duplicates is not a record") };
-    assert_eq!(fields.iter().map(|(name, _)| name.text.as_str()).collect::<Vec<_>>(), ["value", "value"]);
+    let cinch::ast::Term::Record { fields, .. } = &equations["make"].body else { panic!("Native make is not a record") };
+    assert_eq!(
+        fields
+            .iter()
+            .filter_map(|f| match f {
+                cinch::ast::RecordFieldInit::Field { path, .. } => match path.as_slice() {
+                    [cinch::ast::OpticSeg::Field(name)] => Some(name.text.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["value", "name", "zed"]
+    );
+    let cinch::ast::Pat::Record { fields, .. } = &equations["read"].pats[0] else { panic!("Native read lost its record pattern") };
+    assert_eq!(
+        fields
+            .iter()
+            .filter_map(|f| match f {
+                cinch::ast::PatRecordField::Field(name, _) => Some(name.text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["value", "zed"]
+    );
+    let cinch::ast::Term::Record { fields, .. } = &equations["duplicates"].body else { panic!("Native duplicates is not a record") };
+    assert_eq!(
+        fields
+            .iter()
+            .filter_map(|f| match f {
+                cinch::ast::RecordFieldInit::Field { path, .. } => match path.as_slice() {
+                    [cinch::ast::OpticSeg::Field(name)] => Some(name.text.as_str()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["value", "value"]
+    );
     std::fs::write(dir.join("source.cinch"), source).unwrap();
     let output = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
     let report = common::read_output(&dir, "record-syntax-report.txt");
@@ -509,13 +578,13 @@ fn record_syntax_keeps_labels_order_patterns_and_nested_values() {
     // A malformed field must remain a parser failure or an explicit
     // unmodeled node; it must not become an empty/shortened record.
     for body in ["Box { value = 42", "Box { value 42 }", "Box { value = }", "Box { value = 42 name = 7 }", "Box { _ = 42 }", "Box { value = 42, }", "Box { value = 42; name = 7 }", "(Box {}). _"] {
-        let malformed = format!("module Records where\n  make = {body}\n");
+        let malformed = format!("make = {body}\n");
         assert!(cinch::driver::parse_source(&malformed, "malformed-record", &prelude.base, &prelude.exported_fixities).is_err(), "Native accepts negative parser control: {body}");
         std::fs::write(dir.join("source.cinch"), malformed).unwrap();
         let output = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
         assert_eq!(output.status.code(), Some(4), "malformed record accepted: {body}\n{}", String::from_utf8_lossy(&output.stderr));
     }
-    std::fs::write(dir.join("source.cinch"), "module Records where\n  read (Box {}) = 0\n").unwrap();
+    std::fs::write(dir.join("source.cinch"), "read (Box {}) = 0\n").unwrap();
     let output = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
     assert_eq!(output.status.code(), Some(4), "empty record pattern silently accepted");
     common::cleanup(&dir);

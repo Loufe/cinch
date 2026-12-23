@@ -1,6 +1,8 @@
 //! Pure-Rust corpus runner helpers shared by stdlib CLI regression tests.
 #![allow(dead_code)]
 
+#[path = "cinch_corpus.rs"]
+mod cinch_corpus;
 #[path = "cpk.rs"]
 pub mod cpk;
 
@@ -113,7 +115,7 @@ pub fn initialize_rust_runtime(compiler: &Path, runtime: &Path, work: &Path) -> 
     let source = work.join("RuntimeInit.cinch");
     fs::write(
         &source,
-        "-- | Initialize the current Rust compiler's normal host runtime build.\nmodule Main where\n  -- | Return successfully without depending on any fixture.\n  main :: Int\n  main = 0\n",
+        cinch_corpus::source("common_corpus_runner", "initialize_rust_runtime"),
     )
     .expect("write RuntimeInit.cinch");
     let executable = work.join("runtime-initializer");
@@ -232,15 +234,25 @@ pub fn source_closure(
     entry: &str,
     overrides: &BTreeMap<String, PathBuf>,
 ) -> (BTreeMap<String, PathBuf>, Vec<String>) {
-    let prelude = repo.join("seed/prelude");
+    let prelude = repo.join("packages/stdlib");
     let pkg_text =
-        fs::read_to_string(prelude.join("cinch-base.cinchpkg")).expect("read cinch-base.cinchpkg");
-    let pkg: Value = serde_json::from_str(&pkg_text).expect("parse cinch-base.cinchpkg");
+        fs::read_to_string(prelude.join("package.toml")).expect("read package.toml");
+    let pkg: Value =
+        cinch::manifest::parse_manifest_json(&pkg_text).expect("parse package.toml");
     let embedded: HashSet<String> = pkg["modules"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|m| m["name"].as_str().map(str::to_owned))
+        .filter_map(|m| {
+            m["name"]
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| {
+                    m["path"]
+                        .as_str()
+                        .map(|p| p.strip_suffix(".cinch").unwrap_or(p).to_owned())
+                })
+        })
         .collect();
     let import_re = Regex::new(r"(?m)^\s*import\s+([A-Z][\w.]*)").unwrap();
     let mut found: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -358,10 +370,10 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 pub fn cinch_byte_literal(hex: &str) -> String {
     let data = hex_decode(hex);
     match std::str::from_utf8(&data) {
-        Ok(s) => format!("(string-to-bytes {})", cinch_literal(s)),
+        Ok(s) => format!("(string/to-bytes {})", cinch_literal(s)),
         Err(_) => {
             let items: Vec<String> = data.iter().map(|b| b.to_string()).collect();
-            format!("(bytes-from-list {})", list_of(&items))
+            format!("(bytes/from-list {})", list_of(&items))
         }
     }
 }

@@ -1,0 +1,1416 @@
+import algebra/semigroup
+import cinch/ast
+import cinch/ast as ast
+import cinch/document (JArr, JArrEnd, JBool, JNull, JStr, Json)
+import data/bool as bool
+import data/bytes (get, len)
+import data/hash-map (HashMap)
+import data/list as list
+import data/machine (u32-to-u64)
+import data/string (empty, from-u64, to-bytes)
+import text/lex (
+  LToken, Span, TAttr, TChar, TCon, TEOF, TFloat, TInt, TOp, TPrimFrag, TPunct, TStr, TTickName,
+  TTickType, TVar, TWord, Token, lt-span, lt-token, lt-virtual, mk-ltoken, span-col, span-end,
+  span-start
+)
+
+params-unmodeled: list/List TypeParam -> Nat
+params-unmodeled ps = sum 0 (list/map (\p -> case (p: TypeParam).kind of
+  None -> 0
+  Some ty -> type-unmodeled-count ty) ps)
+
+
+-- ---------------------------------------------------------------- patterns
+
+#[decreases(t)]
+type-unmodeled-count: TypeExpr -> Nat
+type-unmodeled-count t = case t of
+  TName s n -> 0
+  TIndex s n -> 0
+  TNegate s x -> type-unmodeled-count x
+  TIndexLambda s name body -> type-unmodeled-count body
+  TProj s base field -> type-unmodeled-count base
+  TInfix s op a b -> type-unmodeled-count a + type-unmodeled-count b
+  TRefined s predicate carrier -> type-unmodeled-count predicate + type-unmodeled-count carrier
+  TApp s h args -> type-unmodeled-count h + type-unmodeleds args
+  TFun s a b -> type-unmodeled-count a + type-unmodeled-count b
+  TFunEff s a row b -> type-unmodeled-count a + type-unmodeled-count row + type-unmodeled-count b
+  TUsageArrow s usage arrow -> type-unmodeled-count arrow
+  TRow s labels tail -> type-unmodeled-count labels
+  TTuple s xs -> type-unmodeleds xs
+  TList s xs -> type-unmodeleds xs
+  TStrLit s text -> 0
+  TSigma s name dom body -> type-unmodeled-count dom + type-unmodeled-count body
+  TExists s name dom body -> type-unmodeled-count dom + type-unmodeled-count body
+  TForall s vs body -> type-unmodeled-count vs + type-unmodeled-count body
+  TQuantifier s name is-implicit kind rest -> type-unmodeled-count kind + type-unmodeled-count rest
+  TQuantifiersEnd s -> 0
+  TNoKind s -> 0
+  TUsing s bounds body -> bounds-unmodeled bounds + type-unmodeled-count body
+  TArg s x rest -> type-unmodeled-count x + type-unmodeled-count rest
+  TArgsEnd s -> 0
+  TBound s name ty rest -> type-unmodeled-count ty + type-unmodeled-count rest
+  TBoundsEnd s -> 0
+  TNamed s head fields rest -> type-unmodeled-count fields
+  TUnmodeled s text -> 1
+  TEvidenceField s name ty -> type-unmodeled-count ty
+  TUnpackField s unpacked ty -> type-unmodeled-count ty
+  TAttrField s attr ty -> type-unmodeled-count ty
+  TVia s base inst -> type-unmodeled-count base
+  TMultishotOp s ty -> type-unmodeled-count ty
+
+-- The argument spine is walked as its own `TypeExpr` (`TArg`), not by
+-- projecting to a `List`: a list element is not a structural subterm of the
+-- value that held it, so a projection would break the checker's descent.
+#[decreases(ts)]
+type-unmodeleds: TypeExpr -> Nat
+type-unmodeleds ts = case ts of
+  TArgsEnd s -> 0
+  TArg s t rest -> type-unmodeled-count t + type-unmodeleds rest
+  other -> 0
+
+-- The bound spine is walked as its own `TypeExpr` (`TBound`), for the same
+-- descent reason as the other spines.
+#[decreases(bs)]
+bounds-unmodeled: TypeExpr -> Nat
+bounds-unmodeled bs = case bs of
+  TBoundsEnd s -> 0
+  TBound s name t rest -> type-unmodeled-count t + bounds-unmodeled rest
+  other -> 0
+
+#[decreases(p)]
+pat-unmodeled-count: Pat -> Nat
+pat-unmodeled-count p = case p of
+  PWild s -> 0
+  PVar s n -> 0
+  PCon s n args -> pats-unmodeled args
+  PFamilyCon s fallback candidate args -> pats-unmodeled args
+  PRecord s name fields -> pat-unmodeled-count fields
+  PRecordField s name value rest -> pat-unmodeled-count value + pat-unmodeled-count rest
+  PLitInt s text -> 0
+  PLitStr s text -> 0
+  PLitChar s text -> 0
+  PLitSym s text -> 0
+  PTuple s xs -> pats-unmodeled xs
+  PList s xs -> pats-unmodeled xs
+  PCons s h t -> pat-unmodeled-count h + pat-unmodeled-count t
+  PAs s n inner -> pat-unmodeled-count inner
+  PAnn s inner t -> pat-unmodeled-count inner + type-unmodeled-count t
+  PArg s x rest -> pat-unmodeled-count x + pat-unmodeled-count rest
+  PArgsEnd s -> 0
+  PUnmodeled s text -> 1
+
+#[decreases(ps)]
+pats-unmodeled: Pat -> Nat
+pats-unmodeled ps = case ps of
+  PArgsEnd s -> 0
+  PArg s p rest -> pat-unmodeled-count p + pats-unmodeled rest
+  other -> 0
+
+-- The lambda, clause and repr positions hold a real `List Pat`, not a
+-- spine. A list walk descends structurally on its own tail.
+pat-list-unmodeled: list/List Pat -> Nat
+pat-list-unmodeled ps = sum 0 (list/map pat-unmodeled-count ps)
+
+#[decreases(e)]
+expr-unmodeled-count: Expr -> Nat
+expr-unmodeled-count e = case e of
+  EVar s n -> 0
+  EClosedMutationQuote s owner original operand -> expr-unmodeled-count operand
+  ECon s n args -> exprs-unmodeled args
+  EFamilyCon s fallback candidate args -> exprs-unmodeled args
+  ERecord s name fields -> expr-unmodeled-count fields
+  ERecordField s name value rest -> expr-unmodeled-count value + expr-unmodeled-count rest
+  ERecordInit s path value rest -> case value of
+    Some v -> expr-unmodeled-count v + expr-unmodeled-count rest
+    None -> expr-unmodeled-count rest
+  ERecordSpread s spread rest -> expr-unmodeled-count spread + expr-unmodeled-count rest
+  EProject s value name -> expr-unmodeled-count value
+  ELitInt s text -> 0
+  ELitFloat s text -> 0
+  ELitStr s text -> 0
+  ELitChar s text -> 0
+  ELitSym s text -> 0
+  EUnit s -> 0
+  ETuple s xs -> exprs-unmodeled xs
+  EList s xs -> exprs-unmodeled xs
+  ERange s xs -> exprs-unmodeled xs
+  EMap s xs -> exprs-unmodeled xs
+  EApp s f a -> expr-unmodeled-count f + expr-unmodeled-count a
+  EBin s op l r -> expr-unmodeled-count l + expr-unmodeled-count r
+  ENeg s x -> expr-unmodeled-count x
+  ELam s ps body -> pat-list-unmodeled ps + expr-unmodeled-count body
+  ELet s bs body -> bindings-unmodeled bs + expr-unmodeled-count body
+  ELetScope s body -> expr-unmodeled-count body
+  ELocalGroup s bs body -> expr-unmodeled-count bs + expr-unmodeled-count body
+  ELetRec s bs body -> expr-unmodeled-count bs + expr-unmodeled-count body
+  ELocalStrict s p value rest -> pat-unmodeled-count p + expr-unmodeled-count value + expr-unmodeled-count rest
+  ELocalSignature s name ty rest -> type-unmodeled-count ty + expr-unmodeled-count rest
+  ELocalMemo s name value rest -> expr-unmodeled-count value + expr-unmodeled-count rest
+  ELocalEnd s -> 0
+  EIf s c t f -> expr-unmodeled-count c + expr-unmodeled-count t + expr-unmodeled-count f
+  ECase s scrut alts -> expr-unmodeled-count scrut + alts-unmodeled alts
+  EGuarded s guard body -> expr-unmodeled-count guard + expr-unmodeled-count body
+  EForget s atoms x -> type-unmodeled-count atoms + expr-unmodeled-count x
+  EAnn s x t -> expr-unmodeled-count x + type-unmodeled-count t
+  EForall s vs body -> expr-unmodeled-count body
+  EUsing s bounds body -> bounds-unmodeled bounds + expr-unmodeled-count body
+  EBind s n rhs -> expr-unmodeled-count rhs
+  EDoLet s simple group -> expr-unmodeled-count group
+  EDo s stmts -> exprs-unmodeled stmts
+  EHandle s body h -> expr-unmodeled-count body + expr-unmodeled-count h
+  EHandler s label clauses -> type-unmodeled-count label + expr-unmodeled-count clauses
+  EHandlerClause s name pats continuation body rest -> pat-list-unmodeled pats + expr-unmodeled-count body + expr-unmodeled-count rest
+  EHandlerEnd s -> 0
+  ESupplied s bs body -> expr-unmodeled-count bs + expr-unmodeled-count body
+  EWith s bs body -> bindings-unmodeled bs + expr-unmodeled-count body
+  EWithRepr s ty inst body -> type-unmodeled-count ty + expr-unmodeled-count body
+  EArg s x rest -> expr-unmodeled-count x + expr-unmodeled-count rest
+  ETypeApp s fn ty -> expr-unmodeled-count fn
+  EOptic s seg rest -> optic-seg-unmodeled seg + expr-unmodeled-count rest
+  EOpticEnd s -> 0
+  EArgsEnd s -> 0
+  EBinding s name rhs rest -> expr-unmodeled-count rhs + expr-unmodeled-count rest
+  EBindingsEnd s -> 0
+  EAlt s p body rest -> pat-unmodeled-count p + expr-unmodeled-count body + expr-unmodeled-count rest
+  EAltsEnd s -> 0
+  EUnmodeled s text -> 1
+  EQuote s body -> expr-unmodeled-count body
+  ESplice s expression -> expr-unmodeled-count expression
+  -- A macro call models its own form completely: the argument is a
+  -- token tree the expander consumes, not an expression this rung owes
+  -- a model of.
+  ESyntaxNamed s owner name fields -> 0
+  EDefinitionName s owner name -> 0
+  ETemplateScope s owner body -> expr-unmodeled-count body
+  ESyntaxReference s key name -> 0
+  ESyntaxCaptureUnder s key name body -> expr-unmodeled-count body
+  EArgumentScope s body -> expr-unmodeled-count body
+  EMacroCall s path tokens -> 0
+
+#[decreases(es)]
+exprs-unmodeled: Expr -> Nat
+exprs-unmodeled es = case es of
+  EArgsEnd s -> 0
+  EArg s e rest -> expr-unmodeled-count e + exprs-unmodeled rest
+  other -> 0
+
+-- A real `List Expr` (a rewrite law's argument list, `DConditional`'s
+-- clause list). The walk descends structurally on its own tail.
+expr-list-unmodeled: list/List Expr -> Nat
+expr-list-unmodeled es = sum 0 (list/map expr-unmodeled-count es)
+
+-- The binding spine is walked as its own `Expr` (`EBind`), not by
+-- projecting to a list, for the same descent reason as the other spines.
+#[decreases(bs)]
+bindings-unmodeled: Expr -> Nat
+bindings-unmodeled bs = case bs of
+  EBindingsEnd s -> 0
+  EBinding s name e rest -> expr-unmodeled-count e + bindings-unmodeled rest
+  other -> 0
+
+-- The alternative spine is walked as its own `Expr` (`EAlt`).
+#[decreases(alts)]
+alts-unmodeled: Expr -> Nat
+alts-unmodeled alts = case alts of
+  EAltsEnd s -> 0
+  EAlt s p e rest -> pat-unmodeled-count p + expr-unmodeled-count e + alts-unmodeled rest
+  other -> 0
+
+clauses-unmodeled: list/List (list/List Pat, Expr) -> Nat
+clauses-unmodeled cs = sum 0 (list/map (\(pats, body) -> pat-list-unmodeled pats + expr-unmodeled-count body) cs)
+
+ctors-unmodeled: list/List (String, TypeExpr) -> Nat
+ctors-unmodeled cs = sum 0 (list/map ctor-unmodeled cs)
+
+ctor-unmodeled: (String, TypeExpr) -> Nat
+ctor-unmodeled c = case c of
+  (name, t) -> type-unmodeled-count t
+
+#[decreases(d)]
+decl-unmodeled-count: Decl -> Nat
+decl-unmodeled-count d = case d of
+  DSource s name metadata -> 0
+  DInterface s name hash metadata -> 0
+  DExternal s name kind scheme metadata -> 0
+  DSig s n t -> type-unmodeled-count t
+  DMethod s label name t -> type-unmodeled-count t
+  DLaw s name syntax -> law-unmodeled-count syntax
+  DRewrite s name (RewriteSyntax targeted params bounds pattern replacement guard evidence) ->
+    params-unmodeled params + type-unmodeled-count bounds + expr-unmodeled-count pattern + expr-unmodeled-count replacement
+    + (case guard of Some condition -> expr-unmodeled-count condition; None -> 0)
+    + (case evidence of RewriteTerm expression -> expr-unmodeled-count expression; RewriteLaw sp owner member args -> expr-list-unmodeled args)
+  DFun s n clauses -> clauses-unmodeled clauses
+  DData s n params ctors -> params-unmodeled params + ctors-unmodeled ctors
+  DTypeFamily s n params rk closed eqs -> params-unmodeled params + (case rk of None -> 0; Some k -> type-unmodeled-count k) + type-family-eqs-unmodeled eqs
+  DTypeInstance s fam args rhs -> type-unmodeled-count args + type-unmodeled-count rhs
+  DDataFamily s n params -> params-unmodeled params
+  DOpenData s n scope params ctors -> params-unmodeled params + ctors-unmodeled ctors
+  DExtend s target ctors -> ctors-unmodeled ctors
+  DMeta s decl -> meta-unmodeled decl
+  DDataInstance s fam args ctors -> type-unmodeled-count args + ctors-unmodeled ctors
+  DOpaque s n params kind -> params-unmodeled params + type-unmodeled-count kind
+  DRefine s n params binder predicate -> params-unmodeled (binder : params) + type-unmodeled-count predicate
+  DProp s n params body -> params-unmodeled params + type-unmodeled-count body
+  DClass s n params members -> params-unmodeled params + decls-unmodeled members
+  DInstance s is-implicit name params class-app members -> params-unmodeled params + type-unmodeled-count class-app + decls-unmodeled members
+  DResolve _ _ _ params target parent clauses ->
+    params-unmodeled params + type-unmodeled-count target + (case parent of Some ty -> type-unmodeled-count ty; None -> 0) + decls-unmodeled clauses
+  DResolveClause _ _ _ guard members -> type-unmodeled-count guard + decls-unmodeled members
+  DFixity s assoc prec ops -> 0
+  DImport s path mods alias members hidden args -> expr-list-unmodeled args
+  DExport s text items -> 0
+  DRecord s n params fields -> params-unmodeled params + ctors-unmodeled fields
+  DCodata s n params observations -> params-unmodeled params + ctors-unmodeled observations
+  DEffect s n params ops -> params-unmodeled params + ctors-unmodeled ops
+  DForeign s direction conv symbol foreign-name t -> type-unmodeled-count t
+  DStatic s name t tls align -> type-unmodeled-count t
+  DPrim s name ty spec-opt bodies -> type-unmodeled-count ty + (case spec-opt of Some expr -> expr-unmodeled-count expr; None -> 0) + prim-bodies-unmodeled bodies
+  DModuleProfile s profile -> 0
+  DDecl s x rest -> decl-unmodeled-count x + decl-unmodeled-count rest
+  DDeclsEnd s -> 0
+  DWrapperLayout s name repr label -> 0
+  DCapability s name -> 0
+  DTypeSlots s name ps defaults -> params-unmodeled ps + type-unmodeled-count defaults
+  DDataMult s name mult -> 0
+  DOpaqueData s name ctors -> 0
+  DUnpackFields s name fields -> 0
+  DInlineHint s name hint -> 0
+  DUnrollHint s name hint -> 0
+  DTestAttr s name tspec -> 0
+  DBenchAttr s name bspec -> 0
+  DReprBuilder s ctor pats rhs -> pat-list-unmodeled pats + expr-unmodeled-count rhs
+  DReprJustify s tgt pats pf -> pat-list-unmodeled pats + expr-unmodeled-count pf
+  DReprSpecialize s tgt pats rhs jopt -> pat-list-unmodeled pats + expr-unmodeled-count rhs + (case jopt of Some pf -> expr-unmodeled-count pf; None -> 0)
+  DCompileFailAttr s name cfspec -> 0
+  DMutateAttr s name mspec -> 0
+  DUnmodeled s text -> 1
+  DProof s body -> decl-unmodeled-count body
+  DSpec s body -> decl-unmodeled-count body
+  DCorec s body -> decl-unmodeled-count body
+  DConditional s clauses inner -> expr-list-unmodeled clauses + decl-unmodeled-count inner
+  DMacroBinding s name -> 0
+  DMacro s body -> decl-unmodeled-count body
+  DNamedDeclaration s hole body -> expr-unmodeled-count hole + decl-unmodeled-count body
+  DDeclarationMacro s name patterns template -> decl-unmodeled-count template
+  DEmitMacro s name tokens -> 0
+  DGeneratedGroup s home macro-name template -> decl-unmodeled-count template
+  DStage s body -> decl-unmodeled-count body
+  DGenerate s actions -> decl-unmodeled-count actions
+  DStageLet s bindings -> expr-unmodeled-count bindings
+  DStageEmitValue s value -> expr-unmodeled-count value
+  DStageEmit s template -> decl-unmodeled-count template
+  DStageBranch s condition yes no -> expr-unmodeled-count condition + decl-unmodeled-count yes + decl-unmodeled-count no
+  DContract s kind name subject clauses -> contract-clauses-unmodeled clauses
+  DMachine s name (MkMachineSyntax state-ty init-expr actions fair sf sym max-st obs) ->
+    type-unmodeled-count state-ty + expr-unmodeled-count init-expr
+      + (case obs of Some e -> expr-unmodeled-count e; None -> 0)
+  DRefines s concrete (MkRefinesSyntax abs-name view-expr measure-expr) ->
+    expr-unmodeled-count view-expr
+      + (case measure-expr of Some e -> expr-unmodeled-count e; None -> 0)
+  DUpgrade s (MkUpgradeSyntax old-n new-n mig-opt rb-opt rel-opt strat-opt) ->
+    (case mig-opt of Some e -> expr-unmodeled-count e; None -> 0)
+      + (case rb-opt of Some e -> expr-unmodeled-count e; None -> 0)
+      + (case rel-opt of Some e -> expr-unmodeled-count e; None -> 0)
+  DHotpatch s hspec -> 0
+
+type-family-eqs-unmodeled: list/List TypeFamilyEq -> Nat
+type-family-eqs-unmodeled eqs = sum 0 (list/map (\eq -> case eq of
+  TypeFamilyEq s head args rhs -> type-unmodeled-count args + type-unmodeled-count rhs) eqs)
+
+contract-clauses-unmodeled: list/List ContractClause -> Nat
+contract-clauses-unmodeled clauses = sum 0 (list/map contract-clause-unmodeled clauses)
+
+contract-clause-unmodeled: ContractClause -> Nat
+contract-clause-unmodeled c = case c of
+  ContractFormula s op body -> expr-unmodeled-count body
+  ContractLeadsTo s op lhs rhs -> expr-unmodeled-count lhs + expr-unmodeled-count rhs
+  ContractDeadlockFree s op -> 0
+  ContractAssume s body -> expr-unmodeled-count body
+  ContractAssumed s text -> 0
+  ContractAssumeFair s strong actions -> 0
+
+prim-bodies-unmodeled: list/List PrimBody -> Nat
+prim-bodies-unmodeled bodies = sum 0 (list/map (\pb -> case pb of
+  PrimBody sp family fragment unverified condition selected justification uses immediates ->
+    expr-list-unmodeled condition
+      + (case justification of Some (RewriteTerm value) -> expr-unmodeled-count value; Some (RewriteLaw site owner member args) -> expr-list-unmodeled args; None -> 0)
+      + ctors-unmodeled uses) bodies)
+
+law-unmodeled-count: LawSyntax -> Nat
+law-unmodeled-count syntax = case syntax of
+  LawForall parameters rest -> params-unmodeled parameters + law-unmodeled-count rest
+  LawUsing bounds rest -> type-unmodeled-count bounds + law-unmodeled-count rest
+  LawArrow domain rest -> type-unmodeled-count domain + law-unmodeled-count rest
+  LawEquation left right -> expr-unmodeled-count left + expr-unmodeled-count right
+  LawProposition ty -> type-unmodeled-count ty
+
+#[decreases(ds)]
+decls-unmodeled: Decl -> Nat
+decls-unmodeled ds = case ds of
+  DDeclsEnd s -> 0
+  DDecl s d rest -> decl-unmodeled-count d + decls-unmodeled rest
+  other -> 0
+
+module-unmodeled-count: Module -> Nat
+module-unmodeled-count m = case m of
+  Module s name decls -> decl-unmodeled-count decls
+
+program-unmodeled-count: Program -> Nat
+program-unmodeled-count p = case p of
+  Program s ms -> modules-unmodeled ms
+
+modules-unmodeled: list/List Module -> Nat
+modules-unmodeled ms = sum 0 (list/map module-unmodeled-count ms)
+
+-- Span-free constructor-tagged identity of resolved source syntax.
+-- Used only after type checking; this grants no typing or proof authority.
+-- Qualified globals and argument order remain explicit.
+source-identity-type: TypeExpr -> Json
+source-identity-type value = case value of
+  TName part0 part1 -> JArr (JStr "TName") (JArr (JStr part1) (JArrEnd))
+  TIndex part0 part1 -> JArr (JStr "TIndex") (JArr (JStr part1) (JArrEnd))
+  TNegate part0 part1 -> JArr (JStr "TNegate") (JArr (source-identity-type part1) (JArrEnd))
+  TIndexLambda sp name body -> JArr (JStr "TIndexLambda") (JArr (JStr name) (JArr (source-identity-type body) JArrEnd))
+  TProj sp base field -> JArr (JStr "TProj") (JArr (source-identity-type base) (JArr (JStr field) JArrEnd))
+  TInfix part0 part1 part2 part3 -> JArr (JStr "TInfix") (JArr (JStr part1) (JArr (source-identity-type part2) (JArr (source-identity-type part3) (JArrEnd))))
+  TRefined part0 part1 part2 -> JArr (JStr "TRefined") (JArr (source-identity-type part1) (JArr (source-identity-type part2) (JArrEnd)))
+  TApp part0 part1 part2 -> JArr (JStr "TApp") (JArr (source-identity-type part1) (JArr (source-identity-type part2) (JArrEnd)))
+  TFun part0 part1 part2 -> JArr (JStr "TFun") (JArr (source-identity-type part1) (JArr (source-identity-type part2) (JArrEnd)))
+  TFunEff part0 part1 part2 part3 -> JArr (JStr "TFunEff") (JArr (source-identity-type part1) (JArr (source-identity-type part2) (JArr (source-identity-type part3) (JArrEnd))))
+  TUsageArrow sp usage arrow -> JArr (JStr "TUsageArrow") (JArr (JStr usage) (JArr (source-identity-type arrow) JArrEnd))
+  TRow part0 part1 part2 -> JArr (JStr "TRow") (JArr (source-identity-type part1) (JArr (case part2 of [] -> JNull; [name] -> JStr name; names -> source-identity-names names) JArrEnd))
+  TTuple part0 part1 -> JArr (JStr "TTuple") (JArr (source-identity-type part1) (JArrEnd))
+  TList part0 part1 -> JArr (JStr "TList") (JArr (source-identity-type part1) (JArrEnd))
+  TStrLit part0 part1 -> JArr (JStr "TStrLit") (JArr (JStr part1) (JArrEnd))
+  TSigma sp name dom body -> JArr (JStr "TSigma") (JArr (JStr name) (JArr (source-identity-type dom) (JArr (source-identity-type body) JArrEnd)))
+  TExists sp name dom body -> JArr (JStr "TExists") (JArr (JStr name) (JArr (source-identity-type dom) (JArr (source-identity-type body) JArrEnd)))
+  TForall part0 part1 part2 -> JArr (JStr "TForall") (JArr (source-identity-type part1) (JArr (source-identity-type part2) (JArrEnd)))
+  TQuantifier part0 part1 part2 part3 part4 -> JArr (JStr "TQuantifier") (JArr (JStr part1) (JArr (JBool part2) (JArr (source-identity-type part3) (JArr (source-identity-type part4) (JArrEnd)))))
+  TQuantifiersEnd part0 -> JArr (JStr "TQuantifiersEnd") (JArrEnd)
+  TNoKind part0 -> JArr (JStr "TNoKind") (JArrEnd)
+  TUsing part0 part1 part2 -> JArr (JStr "TUsing") (JArr (source-identity-type part1) (JArr (source-identity-type part2) (JArrEnd)))
+  TArg part0 part1 part2 -> JArr (JStr "TArg") (JArr (source-identity-type part1) (JArr (source-identity-type part2) (JArrEnd)))
+  TArgsEnd part0 -> JArr (JStr "TArgsEnd") (JArrEnd)
+  TBound part0 part1 part2 part3 -> JArr (JStr "TBound") (JArr (JStr part1) (JArr (source-identity-type part2) (JArr (source-identity-type part3) (JArrEnd))))
+  TBoundsEnd part0 -> JArr (JStr "TBoundsEnd") (JArrEnd)
+  TNamed _ head fields rest ->
+    JArr (JStr "TNamed") (JArr (JStr head) (JArr (source-identity-type fields) (JArr (case rest of None -> JNull; Some key -> JStr key) JArrEnd)))
+  TUnmodeled part0 part1 -> JArr (JStr "TUnmodeled") (JArr (JStr part1) (JArrEnd))
+  TEvidenceField s name ty -> JArr (JStr "TEvidenceField") (JArr (JStr name) (JArr (source-identity-type ty) JArrEnd))
+  TUnpackField s unpacked ty -> JArr (JStr "TUnpackField") (JArr (JBool unpacked) (JArr (source-identity-type ty) JArrEnd))
+  TAttrField s attr ty -> JArr (JStr "TAttrField") (JArr (JStr attr) (JArr (source-identity-type ty) JArrEnd))
+  TVia s base inst -> JArr (JStr "TVia") (JArr (source-identity-type base) (JArr (JStr inst) JArrEnd))
+  TMultishotOp s ty -> JArr (JStr "TMultishotOp") (JArr (source-identity-type ty) JArrEnd)
+
+source-identity-pat: Pat -> Json
+source-identity-pat value = case value of
+  PWild part0 -> JArr (JStr "PWild") (JArrEnd)
+  PVar part0 part1 -> JArr (JStr "PVar") (JArr (JStr part1) (JArrEnd))
+  PFamilyCon sp fallback candidate args -> JArr (JStr "PFamilyCon") (JArr (JStr fallback) (JArr (JStr candidate) (JArr (source-identity-pat args) JArrEnd)))
+  PCon part0 part1 part2 -> JArr (JStr "PCon") (JArr (JStr part1) (JArr (source-identity-pat part2) (JArrEnd)))
+  PRecord part0 part1 part2 -> JArr (JStr "PRecord") (JArr (JStr part1) (JArr (source-identity-pat part2) (JArrEnd)))
+  PRecordField part0 part1 part2 part3 -> JArr (JStr "PRecordField") (JArr (JStr part1) (JArr (source-identity-pat part2) (JArr (source-identity-pat part3) (JArrEnd))))
+  PLitInt part0 part1 -> JArr (JStr "PLitInt") (JArr (JStr part1) (JArrEnd))
+  PLitStr part0 part1 -> JArr (JStr "PLitStr") (JArr (JStr part1) (JArrEnd))
+  PLitChar part0 part1 -> JArr (JStr "PLitChar") (JArr (JStr part1) (JArrEnd))
+  PLitSym part0 part1 -> JArr (JStr "PLitSym") (JArr (JStr part1) (JArrEnd))
+  PTuple part0 part1 -> JArr (JStr "PTuple") (JArr (source-identity-pat-list part1) (JArrEnd))
+  PList part0 part1 -> JArr (JStr "PList") (JArr (source-identity-pat-list part1) (JArrEnd))
+  PCons part0 part1 part2 -> JArr (JStr "PCons") (JArr (source-identity-pat part1) (JArr (source-identity-pat part2) (JArrEnd)))
+  PAs part0 part1 part2 -> JArr (JStr "PAs") (JArr (JStr part1) (JArr (source-identity-pat part2) (JArrEnd)))
+  PAnn part0 part1 part2 -> JArr (JStr "PAnn") (JArr (source-identity-pat part1) (JArr (source-identity-type part2) (JArrEnd)))
+  PArg part0 part1 part2 -> JArr (JStr "PArg") (JArr (source-identity-pat part1) (JArr (source-identity-pat part2) (JArrEnd)))
+  PArgsEnd part0 -> JArr (JStr "PArgsEnd") (JArrEnd)
+  PUnmodeled part0 part1 -> JArr (JStr "PUnmodeled") (JArr (JStr part1) (JArrEnd))
+
+source-identity-pat-list: Pat -> Json
+source-identity-pat-list value = case value of
+  PArgsEnd sp -> JArrEnd
+  PArg sp first rest -> JArr (source-identity-pat first) (source-identity-pat-list rest)
+  other -> source-identity-pat other
+
+-- A first-class optic literal's identity is its segment spine. Each segment
+-- is a subterm of the `EOptic` node that holds it, and a `.[k]` index is a
+-- subterm of its segment, so the walk is strict structural descent; both
+-- members state the measure. (Identity must distinguish `.a.b` from `.c.d`:
+-- incremental reuse keys on this document.)
+#[decreases(seg)]
+source-identity-optic-seg: OpticSeg -> Json
+source-identity-optic-seg seg = case seg of
+  OpticField name -> JArr (JStr "field") (JArr (JStr name) JArrEnd)
+  OpticCtor name -> JArr (JStr "ctor") (JArr (JStr name) JArrEnd)
+  OpticEach -> JArr (JStr "each") JArrEnd
+  OpticIx index -> JArr (JStr "ix") (JArr (source-identity-expr index) JArrEnd)
+
+#[decreases(path)]
+source-identity-optic-path: Expr -> Json
+source-identity-optic-path path = case path of
+  EOpticEnd sp -> JArrEnd
+  EOptic sp seg rest -> JArr (source-identity-optic-seg seg) (source-identity-optic-path rest)
+  other -> JArrEnd
+
+-- The optional value of a record initializer. `None` is a field pun; the
+-- `Some` case is the initializer's value, whose identity the caller passes
+-- in so this helper has no recursive edge of its own.
+source-identity-init-value: Option Json -> Json
+source-identity-init-value value = case value of
+  None -> JNull
+  Some inner -> JArr (JStr "ERecordInitValue") (JArr inner JArrEnd)
+
+#[decreases(value)]
+option-identity: Option Expr -> Option Json
+option-identity value = case value of
+  None -> None
+  Some inner -> Some (source-identity-expr inner)
+
+#[decreases(value)]
+source-identity-expr: Expr -> Json
+source-identity-expr value = case value of
+  EVar part0 part1 -> JArr (JStr "EVar") (JArr (JStr part1) (JArrEnd))
+  EFamilyCon sp fallback candidate args -> JArr (JStr "EFamilyCon") (JArr (JStr fallback) (JArr (JStr candidate) (JArr (source-identity-expr args) JArrEnd)))
+  ECon part0 part1 part2 -> JArr (JStr "ECon") (JArr (JStr part1) (JArr (source-identity-expr part2) (JArrEnd)))
+  ERecord part0 part1 part2 -> JArr (JStr "ERecord") (JArr (JStr part1) (JArr (source-identity-expr part2) JArrEnd))
+  ERecordField part0 part1 part2 part3 -> JArr (JStr "ERecordField") (JArr (JStr part1) (JArr (source-identity-expr part2) (JArr (source-identity-expr part3) (JArrEnd))))
+  ERecordInit part0 part1 part2 part3 -> JArr (JStr "ERecordInit") (JArr (source-identity-names part1) (JArr (source-identity-init-value (option-identity part2)) (JArr (source-identity-expr part3) JArrEnd)))
+  ERecordSpread part0 part1 part2 -> JArr (JStr "ERecordSpread") (JArr (source-identity-expr part1) (JArr (source-identity-expr part2) JArrEnd))
+  EArgsEnd sp -> JArr (JStr "EArgsEnd") JArrEnd
+  EArg sp first rest -> JArr (JStr "EArg") (JArr (source-identity-expr first) (JArr (source-identity-expr rest) JArrEnd))
+  EBindingsEnd sp -> JArr (JStr "EBindingsEnd") JArrEnd
+  EBinding sp name rhs rest -> JArr (JStr "EBinding") (JArr (JStr name) (JArr (source-identity-expr rhs) (JArr (source-identity-expr rest) JArrEnd)))
+  EAltsEnd sp -> JArr (JStr "EAltsEnd") JArrEnd
+  EAlt sp pat body rest -> JArr (JStr "EAlt") (JArr (source-identity-pat pat) (JArr (source-identity-expr body) (JArr (source-identity-expr rest) JArrEnd)))
+  EOptic part0 part1 part2 -> JArr (JStr "EOptic") (JArr (source-identity-optic-path part2) (JArr (source-identity-optic-seg part1) JArrEnd))
+  EOpticEnd part0 -> JArr (JStr "EOpticEnd") JArrEnd
+  ETypeApp part0 part1 part2 -> JArr (JStr "ETypeApp") (JArr (source-identity-expr part1) (JArr (source-identity-type part2) JArrEnd))
+  EProject part0 part1 part2 -> JArr (JStr "EProject") (JArr (source-identity-expr part1) (JArr (JStr part2) (JArrEnd)))
+  ELitInt part0 part1 -> JArr (JStr "ELitInt") (JArr (JStr part1) (JArrEnd))
+  ELitFloat part0 part1 -> JArr (JStr "ELitFloat") (JArr (JStr part1) (JArrEnd))
+  ELitStr part0 part1 -> JArr (JStr "ELitStr") (JArr (JStr part1) (JArrEnd))
+  ELitChar part0 part1 -> JArr (JStr "ELitChar") (JArr (JStr part1) (JArrEnd))
+  ELitSym part0 part1 -> JArr (JStr "ELitSym") (JArr (JStr part1) (JArrEnd))
+  EUnit part0 -> JArr (JStr "EUnit") (JArrEnd)
+  ETuple part0 part1 -> JArr (JStr "ETuple") (JArr (source-identity-expr part1) (JArrEnd))
+  EList part0 part1 -> JArr (JStr "EList") (JArr (source-identity-expr part1) (JArrEnd))
+  ERange part0 part1 -> JArr (JStr "ERange") (JArr (source-identity-expr part1) (JArrEnd))
+  EMap part0 part1 -> JArr (JStr "EMap") (JArr (source-identity-expr part1) (JArrEnd))
+  EApp part0 part1 part2 -> JArr (JStr "EApp") (JArr (source-identity-expr part1) (JArr (source-identity-expr part2) (JArrEnd)))
+  EBin part0 part1 part2 part3 -> JArr (JStr "EBin") (JArr (JStr part1) (JArr (source-identity-expr part2) (JArr (source-identity-expr part3) (JArrEnd))))
+  ENeg part0 part1 -> JArr (JStr "ENeg") (JArr (source-identity-expr part1) (JArrEnd))
+  ELam part0 part1 part2 -> JArr (JStr "ELam") (JArr (source-identity-pats part1) (JArr (source-identity-expr part2) (JArrEnd)))
+  ELet part0 part1 part2 -> JArr (JStr "ELet") (JArr (source-identity-expr part1) (JArr (source-identity-expr part2) (JArrEnd)))
+  ELetScope sp body -> source-identity-expr body
+  ELocalGroup sp bindings body -> JArr (JStr "ELocalGroup") (JArr (source-identity-expr bindings) (JArr (source-identity-expr body) JArrEnd))
+  ELetRec sp bindings body -> JArr (JStr "ELetRec") (JArr (source-identity-expr bindings) (JArr (source-identity-expr body) JArrEnd))
+  ELocalStrict sp pattern value rest -> JArr (JStr "ELocalStrict") (JArr (source-identity-pat pattern) (JArr (source-identity-expr value) (JArr (source-identity-expr rest) JArrEnd)))
+  ELocalSignature sp name ty rest -> JArr (JStr "ELocalSignature") (JArr (JStr name) (JArr (source-identity-type ty) (JArr (source-identity-expr rest) JArrEnd)))
+  ELocalMemo sp name value rest -> JArr (JStr "ELocalMemo") (JArr (JStr name) (JArr (source-identity-expr value) (JArr (source-identity-expr rest) JArrEnd)))
+  ELocalEnd sp -> JArr (JStr "ELocalEnd") JArrEnd
+  EIf part0 part1 part2 part3 -> JArr (JStr "EIf") (JArr (source-identity-expr part1) (JArr (source-identity-expr part2) (JArr (source-identity-expr part3) (JArrEnd))))
+  ECase part0 part1 part2 -> JArr (JStr "ECase") (JArr (source-identity-expr part1) (JArr (source-identity-expr part2) (JArrEnd)))
+  EGuarded part0 part1 part2 -> JArr (JStr "EGuarded") (JArr (source-identity-expr part1) (JArr (source-identity-expr part2) (JArrEnd)))
+  EForget s atoms x -> JArr (JStr "EForget") (JArr (source-identity-type atoms) (JArr (source-identity-expr x) JArrEnd))
+  EAnn part0 part1 part2 -> JArr (JStr "EAnn") (JArr (source-identity-expr part1) (JArr (source-identity-type part2) (JArrEnd)))
+  EForall part0 part1 part2 -> JArr (JStr "EForall") (JArr (source-identity-names part1) (JArr (source-identity-expr part2) (JArrEnd)))
+  EUsing part0 part1 part2 -> JArr (JStr "EUsing") (JArr (source-identity-type part1) (JArr (source-identity-expr part2) (JArrEnd)))
+  EBind part0 part1 part2 -> JArr (JStr "EBind") (JArr (JStr part1) (JArr (source-identity-expr part2) (JArrEnd)))
+  EDoLet s simple group -> JArr (JStr "EDoLet") (JArr (JBool simple) (JArr (source-identity-expr group) JArrEnd))
+  EDo part0 part1 -> JArr (JStr "EDo") (JArr (source-identity-expr part1) (JArrEnd))
+  EHandle part0 part1 part2 -> JArr (JStr "EHandle") (JArr (source-identity-expr part1) (JArr (source-identity-expr part2) (JArrEnd)))
+  EHandler part0 part1 part2 -> JArr (JStr "EHandler") (JArr (source-identity-type part1) (JArr (source-identity-expr part2) (JArrEnd)))
+  EHandlerClause part0 part1 part2 part3 part4 part5 -> JArr (JStr "EHandlerClause") (JArr (JStr part1) (JArr (source-identity-pats part2) (JArr (source-identity-optional part3) (JArr (source-identity-expr part4) (JArr (source-identity-expr part5) (JArrEnd))))))
+  EHandlerEnd part0 -> JArr (JStr "EHandlerEnd") (JArrEnd)
+  ESupplied part0 part1 part2 -> JArr (JStr "ESupplied") (JArr (source-identity-expr part1) (JArr (source-identity-expr part2) (JArrEnd)))
+  EWith part0 part1 part2 -> JArr (JStr "EWith") (JArr (source-identity-expr part1) (JArr (source-identity-expr part2) (JArrEnd)))
+  EWithRepr part0 part1 part2 part3 -> JArr (JStr "EWithRepr") (JArr (source-identity-type part1) (JArr (JStr part2) (JArr (source-identity-expr part3) JArrEnd)))
+  EUnmodeled part0 part1 -> JArr (JStr "EUnmodeled") (JArr (JStr part1) (JArrEnd))
+  EQuote part0 part1 -> JArr (JStr "EQuote") (JArr (source-identity-expr part1) JArrEnd)
+  -- A macro call's identity is its name and its argument's token
+  -- spellings: two calls are the same source when both agree, which is
+  -- what the default-clause and interface identity comparisons need.
+  ESyntaxNamed sp owner name fields -> JArr (JStr "ESyntaxNamed") (JArr (JStr owner) (JArr (template-name-identity name) (JArr (source-identity-optional fields) JArrEnd)))
+  EDefinitionName sp owner name -> JArr (JStr "EDefinitionName") (JArr (JStr owner) (JArr (JStr name) JArrEnd))
+  ETemplateScope sp owner body -> JArr (JStr "ETemplateScope") (JArr (JStr owner) (JArr (source-identity-expr body) JArrEnd))
+  ESyntaxReference sp key name -> JArr (JStr "ESyntaxReference") (JArr (JStr key) (JArr (binding-name-identity name) JArrEnd))
+  ESyntaxCaptureUnder sp key name body -> JArr (JStr "ESyntaxCaptureUnder") (JArr (JStr key) (JArr (binding-name-identity name) (JArr (source-identity-expr body) JArrEnd)))
+  -- Internal cache identity is complete, but the portable decoder has no
+  -- corresponding tag and cannot reconstruct this compiler authority.
+  EClosedMutationQuote sp owner original operand -> JArr (JStr "compiler-closed-mutation-quote") (JArr (JStr owner) (JArr (JStr (from-u64 (span-start original))) (JArr (JStr (from-u64 (span-end original))) (JArr (source-identity-expr operand) JArrEnd))))
+  EArgumentScope sp body -> JArr (JStr "EArgumentScope") (JArr (source-identity-expr body) JArrEnd)
+  EMacroCall part0 part1 part2 -> JArr (JStr "EMacroCall") (JArr (JStr part1) (JArr (source-identity-tokens part2) JArrEnd))
+  ESplice part0 part1 -> JArr (JStr "ESplice") (JArr (source-identity-expr part1) JArrEnd)
+
+source-identity-pats: list/List Pat -> Json
+source-identity-pats values = foldr (\first acc -> JArr (source-identity-pat first) acc) JArrEnd values
+source-identity-names: list/List String -> Json
+source-identity-names values = foldr (\first acc -> JArr (JStr first) acc) JArrEnd values
+
+-- A token tree's identity is the tokens' own spelling. A layout-inserted
+-- token is not in the source, so it cannot distinguish two spellings.
+source-identity-tokens: list/List MacroToken -> Json
+source-identity-tokens values = foldr (\mt acc -> case mt of
+  MacroToken sp virt tok -> if virt then acc else JArr (JStr (macro-token-identity-spelling tok)) acc) JArrEnd values
+
+macro-token-identity-spelling: MacroTok -> String
+macro-token-identity-spelling t = case t of
+  MVar s -> s
+  MCon s -> s
+  MOp s -> s
+  MInt s -> s
+  MFloat s -> s
+  MStr s -> s
+  MChar n -> from-u64 (u32-to-u64 n)
+  MWord s -> s
+  MPunct s -> s
+  MAttr s -> s
+  MInnerAttr s -> s
+  MColon -> ":"
+  MQualSlash -> "/"
+  MProjDot -> "."
+  MOpticDot -> "."
+  MLArrowOpt -> "->"
+  MPrimFrag s -> s
+  MTickName s -> s
+  MTickType s -> s
+  MEOF -> empty
+source-identity-optional: Option String -> Json
+source-identity-optional value = case value of None -> JNull; Some name -> JStr name
+source-clauses-document: list/List (list/List Pat, Expr) -> Json
+source-clauses-document clauses = foldr (\(patterns, body) acc -> JArr (JArr (source-identity-pats patterns) (JArr (source-identity-expr body) JArrEnd)) acc) JArrEnd clauses
+
+source-law-document: LawSyntax -> Json
+source-law-document declaration = case declaration of
+  LawForall parameters body ->
+    JArr (JStr "LawForall") (JArr (source-law-parameters parameters) (JArr (source-law-document body) JArrEnd))
+  LawUsing bounds body ->
+    JArr (JStr "LawUsing") (JArr (source-law-bounds bounds) (JArr (source-law-document body) JArrEnd))
+  LawArrow domain body -> (case domain of
+    TBound sp name ty tail -> source-law-arrow (JStr name) ty body
+    other -> source-law-arrow JNull domain body)
+  LawEquation left right ->
+    JArr (JStr "LawEquation") (JArr (source-identity-expr left) (JArr (source-identity-expr right) JArrEnd))
+  LawProposition ty -> JNull
+
+source-law-arrow: Json -> TypeExpr -> LawSyntax -> Json
+source-law-arrow name domain body = JArr (JStr "LawArrow")
+  (JArr name (JArr (source-identity-type domain) (JArr (source-law-document body) JArrEnd)))
+
+source-law-bounds: TypeExpr -> Json
+source-law-bounds bounds = case bounds of
+  TBoundsEnd sp -> JArrEnd
+  TBound sp name ty rest ->
+    JArr (JArr (JStr name) (JArr (source-identity-type ty) JArrEnd)) (source-law-bounds rest)
+  other -> JNull
+
+source-law-parameters: list/List TypeParam -> Json
+source-law-parameters parameters = foldr (\p acc ->
+  let pp = (p: TypeParam) in
+  JArr (JArr (JStr (pp.name)) (JArr (JBool (pp.is-implicit))
+    (JArr (case pp.kind of Some kind -> source-identity-type kind; None -> JNull) JArrEnd)))
+    acc) JArrEnd parameters
+
+qualify-default-clauses: (String -> Option String) -> Json -> Json
+qualify-default-clauses globals syntax = case syntax of
+  JArr (JStr tag) (JArr (JStr name) rest) -> if default-global-tag tag then
+    JArr (JStr tag) (JArr (JStr (case globals name of Some identity -> identity; None -> name)) (qualify-default-clauses globals rest))
+    else JArr (JStr tag) (JArr (JStr name) (qualify-default-clauses globals rest))
+  JArr first rest -> JArr (qualify-default-clauses globals first) (qualify-default-clauses globals rest)
+  other -> syntax
+default-global-tag: String -> Bool
+default-global-tag tag =
+  tag == "EVar" || tag == "ECon" || tag == "PCon" || tag == "EHandlerClause"
+  || tag == "EFamilyCon" || tag == "PFamilyCon"
+  || tag == "EBin" || tag == "TInfix"
+  || tag == "ERecord" || tag == "PRecord" || tag == "TName"
+
+-- The interface body is syntax, never checked Core. Decode only the
+-- portable forms and rebuild their lexical scopes before elaboration.
+#[diverges]
+default-row-names: Json -> Option (list/List String)
+default-row-names names = case names of
+  JArrEnd -> Some []
+  JArr (JStr name) rest | default-local name -> (case default-row-names rest of
+    Some more -> Some (name : more)
+    None -> None)
+  _ -> None
+
+default-local: String -> Bool
+default-local name =
+  let bs = to-bytes name in
+  len bs > 0 && default-local-bytes bs 0
+default-local-bytes: Bytes -> Nat -> Bool
+default-local-bytes bs i =
+  if i < len bs then get bs i /= 46 && default-local-bytes bs (i + 1)
+  else True
+default-reference: (String -> Option String) -> list/List String -> String -> Option String
+default-reference globals bound name = if elem name bound then Some name else globals name
+
+-- The portable syntax may retain only the kernel alternatives associated
+-- with these two public Data.Core constructors.
+default-vector-pair: String -> String -> Bool
+default-vector-pair source candidate =
+  (source == "data/core.Nil" && candidate == "b.Vec.Nil") ||
+  (source == "data/core.Cons" && candidate == "b.Vec.Cons")
+
+-- Both source resolution and portable syntax use the same list grammar.
+-- Their caller supplies the actual canonical Data.Core constructor names.
+lower-list-pattern: Span -> String -> String -> Pat -> Pat
+lower-list-pattern sp nil-name cons-name fields = case fields of
+  PArgsEnd at -> PCon sp nil-name (PArgsEnd sp)
+  PArg at first rest -> PCon sp cons-name (PArg at first (PArg at (lower-list-pattern sp nil-name cons-name rest) (PArgsEnd at)))
+  other -> PUnmodeled sp "invalid list pattern spine"
+lower-cons-pattern: Span -> String -> Pat -> Pat -> Pat
+lower-cons-pattern sp cons-name head tail =
+  PCon sp cons-name (PArg (pat-span head) head (PArg (pat-span tail) tail (PArgsEnd sp)))
+
+default-pattern: Span -> (String -> Option String) -> Json -> Option (Pat, list/List String)
+default-pattern sp globals syntax = case syntax of
+  JArr (JStr tag) JArrEnd -> case tag of
+    "PWild" -> Some (PWild sp, [])
+    "PArgsEnd" -> Some (PArgsEnd sp, [])
+    other -> None
+  JArr (JStr tag) (JArr (JStr name) JArrEnd) -> case tag of
+    "PVar" -> if default-local name then Some (PVar sp name, [name]) else None
+    "PLitInt" -> Some (PLitInt sp name, [])
+    "PLitSym" -> Some (PLitSym sp name, [])
+    "PLitChar" -> Some (PLitChar sp name, [])
+    "PLitStr" -> Some (PLitStr sp name, [])
+    other -> None
+  JArr (JStr tag) (JArr body JArrEnd) -> case tag of
+    "PTuple" ->
+      (case default-pat-list sp globals body of Some (pattern, bound) -> Some (PTuple sp pattern, bound); None -> None)
+    "PList" ->
+      (case (globals "data/core.Nil", globals "data/core.Cons", default-pat-list sp globals body) of
+        (Some nil-name, Some cons-name, Some (pattern, bound)) -> Some (lower-list-pattern sp nil-name cons-name pattern, bound)
+        other -> None)
+    other -> None
+  JArr (JStr tag) (JArr (JStr name) (JArr (JStr candidate) (JArr fields JArrEnd))) | tag == "PFamilyCon" && default-vector-pair name candidate ->
+    (case (globals name, default-pattern sp globals fields) of
+      (Some identity, Some (args, bound)) -> Some (PFamilyCon sp identity candidate args, bound)
+      other -> None)
+  JArr (JStr tag) (JArr (JStr name) (JArr body JArrEnd)) -> case default-pattern sp globals body of
+    Some (pattern, bound) -> case tag of
+      "PAs" -> if default-local name then Some (PAs sp name pattern, name : bound) else None
+      "PCon" -> (case globals name of Some identity -> Some (PCon sp identity pattern, bound); None -> None)
+      other -> None
+    None -> None
+  JArr (JStr tag) (JArr pattern (JArr annotation JArrEnd)) | tag == "PAnn" ->
+    (case (default-pattern sp globals pattern, default-type sp globals annotation) of
+      (Some (body, bound), Some ty) -> Some (PAnn sp body ty, bound)
+      other -> None)
+  JArr (JStr tag) (JArr first (JArr rest JArrEnd)) -> case tag of
+    "PArg" ->
+      (case (default-pattern sp globals first, default-pattern sp globals rest) of
+        (Some (pattern, bound), Some (more, bindings)) -> Some (PArg sp pattern more, bound <> bindings)
+        other -> None)
+    "PCons" ->
+      (case (globals "data/core.Cons", default-pattern sp globals first, default-pattern sp globals rest) of
+        (Some cons-name, Some (head, b1), Some (tail, b2)) -> Some (lower-cons-pattern sp cons-name head tail, b1 <> b2)
+        other -> None)
+    other -> None
+  other -> None
+
+default-pat-list: Span -> (String -> Option String) -> Json -> Option (Pat, list/List String)
+default-pat-list sp globals syntax = case syntax of
+  JArr (JStr tag) JArrEnd | tag == "PArgsEnd" -> Some (PArgsEnd sp, [])
+  JArr (JStr tag) (JArr first (JArr rest JArrEnd)) | tag == "PArg" ->
+    (case (default-pattern sp globals first, default-pattern sp globals rest) of
+      (Some (pattern, bound), Some (more, bindings)) -> Some (PArg sp pattern more, bound <> bindings)
+      other -> None)
+  other -> default-pat-list-flat sp globals syntax
+
+default-pat-list-flat: Span -> (String -> Option String) -> Json -> Option (Pat, list/List String)
+default-pat-list-flat sp globals syntax = case syntax of
+  JArrEnd -> Some (PArgsEnd sp, [])
+  JArr first rest ->
+    (case (default-pattern sp globals first, default-pat-list-flat sp globals rest) of
+      (Some (pattern, bound), Some (more, bindings)) -> Some (PArg sp pattern more, bound <> bindings)
+      other -> None)
+  other -> None
+
+default-patterns: Span -> (String -> Option String) -> Json -> Option (list/List Pat, list/List String)
+default-patterns sp globals syntax = case syntax of
+  JArrEnd -> Some ([], [])
+  JArr first rest -> case (default-pattern sp globals first, default-patterns sp globals rest) of
+    (Some (pattern, bound), Some (more, bindings)) -> Some (pattern : more, bound <> bindings)
+    other -> None
+  other -> None
+
+default-predicate-op: String -> Bool
+default-predicate-op op =
+  op == "==" || op == "/=" || op == "<" || op == "<=" || op == ">" || op == ">="
+    || op == "&&" || op == "||" || op == "+" || op == "-" || op == "*" || op == "/" || op == "%" || op == "^"
+append-type-arg: Span -> TypeExpr -> TypeExpr -> TypeExpr
+append-type-arg sp spine extra = case spine of
+  TArg at head rest -> TArg at head (append-type-arg sp rest extra)
+  other -> TArg sp extra (TArgsEnd sp)
+
+default-type-ap: Span -> TypeExpr -> TypeExpr -> TypeExpr
+default-type-ap sp head arg = case head of
+  TApp at base args -> default-type-app sp base (append-type-arg sp args arg)
+  other -> default-type-app sp head (TArg sp arg (TArgsEnd sp))
+
+default-type-app: Span -> TypeExpr -> TypeExpr -> TypeExpr
+default-type-app sp head args = case (head, args) of
+  (TName _ op, TArg _ a (TArg _ b (TArgsEnd _))) | default-predicate-op op -> TInfix sp op a b
+  (TName _ "-", TArg _ a (TArgsEnd _)) -> TNegate sp a
+  other -> TApp sp head args
+
+default-type-list: Span -> (String -> Option String) -> Json -> Option (list/List TypeExpr)
+default-type-list sp globals syntax = case syntax of
+  JArrEnd -> Some []
+  JArr first rest -> case (default-type sp globals first, default-type-list sp globals rest) of
+    (Some head, Some tail) -> Some (head : tail)
+    other -> None
+  other -> None
+
+default-type-infix-fold: Span -> (String -> Option String) -> TypeExpr -> list/List TypeExpr -> Json -> Option TypeExpr
+default-type-infix-fold sp globals acc items ops = case (items, ops) of
+  ([], JArrEnd) -> Some acc
+  (next : rest, JArr (JStr op) more) ->
+    let op-ref = if default-predicate-op op then Some op else globals op in
+    case op-ref of
+      Some identity -> default-type-infix-fold sp globals (TInfix sp identity acc next) rest more
+      None -> None
+  other -> None
+
+default-type-spine: Span -> list/List TypeExpr -> TypeExpr
+default-type-spine sp items = case items of
+  [] -> TArgsEnd sp
+  first : rest -> TArg sp first (default-type-spine sp rest)
+
+default-schema2-obligs: Span -> (String -> Option String) -> Json -> Option TypeExpr
+default-schema2-obligs sp globals syntax = case syntax of
+  JArrEnd -> Some (TBoundsEnd sp)
+  JArr (JArr (JStr "OClass") (JArr name (JArr (JStr class-ref) (JArr args JArrEnd)))) rest ->
+    let bname-opt = case name of
+          JNull -> Some ""
+          JStr n | default-local n -> Some n
+          other -> None in
+    case (bname-opt, globals class-ref, default-type-list sp globals args, default-schema2-obligs sp globals rest) of
+      (Some bname, Some cid, Some arg-list, Some tail) ->
+        let head = case arg-list of
+              [] -> TName sp cid
+              _ -> TApp sp (TName sp cid) (default-type-spine sp arg-list) in
+        Some (TBound sp bname head tail)
+      other -> None
+  JArr (JArr (JStr "OPred") (JArr pred JArrEnd)) rest ->
+    case (default-type sp globals pred, default-schema2-obligs sp globals rest) of
+      (Some pty, Some tail) -> Some (TBound sp "" pty tail)
+      other -> None
+  other -> None
+
+default-schema2-binders: Span -> (String -> Option String) -> Json -> Option TypeExpr
+default-schema2-binders sp globals syntax = case syntax of
+  JArrEnd -> Some (TQuantifiersEnd sp)
+  JArr (JArr (JStr name) (JArr (JBool flag) (JArr kind JArrEnd))) rest | default-local name ->
+    let kind-opt = case kind of
+          JNull -> Some (TNoKind sp)
+          other -> default-type sp globals kind in
+    case (kind-opt, default-schema2-binders sp globals rest) of
+      (Some k, Some tail) -> Some (TQuantifier sp name flag k tail)
+      other -> None
+  other -> None
+
+default-type: Span -> (String -> Option String) -> Json -> Option TypeExpr
+default-type sp globals syntax = case syntax of
+  JArr (JStr tag) JArrEnd -> case tag of
+    "TArgsEnd" -> Some (TArgsEnd sp)
+    "TBoundsEnd" -> Some (TBoundsEnd sp)
+    "TQuantifiersEnd" -> Some (TQuantifiersEnd sp)
+    "TNoKind" -> Some (TNoKind sp)
+    "TUnit" -> Some (TName sp "Unit")
+    other -> None
+  JArr (JStr tag) (JArr (JStr name) JArrEnd) -> case tag of
+    "TIndex" -> Some (TIndex sp name)
+    "TNum" -> Some (TIndex sp name)
+    "TStrLit" -> Some (TStrLit sp name)
+    "TStr" -> Some (TStrLit sp name)
+    "TVar" -> if default-local name then Some (TName sp name) else None
+    "TName" -> (case globals name of Some identity -> Some (TName sp identity); None -> if default-local name then Some (TName sp name) else None)
+    other -> None
+  JArr (JStr tag) (JArr value JArrEnd) -> case default-type sp globals value of
+    Some body -> case tag of
+      "TTuple" -> Some (TTuple sp body)
+      "TList" -> Some (TList sp body)
+      "TNegate" -> Some (TNegate sp body)
+      other -> None
+    None -> case tag of
+      "TTuple" -> (case default-type-list sp globals value of
+        Some items -> Some (TTuple sp (default-type-spine sp items))
+        None -> None)
+      "TList" -> (case default-type-list sp globals value of
+        Some items -> Some (TList sp (default-type-spine sp items))
+        None -> None)
+      other -> None
+  JArr (JStr "TCon") (JArr (JStr _) (JArr (JStr name) JArrEnd)) ->
+    case globals name of Some identity -> Some (TName sp identity); None -> if default-local name then Some (TName sp name) else None
+  JArr (JStr "TAp") (JArr f (JArr a JArrEnd)) -> case (default-type sp globals f, default-type sp globals a) of
+    (Some fn-ty, Some arg-ty) -> Some (default-type-ap sp fn-ty arg-ty)
+    other -> None
+  JArr (JStr "TVia") (JArr inner (JArr (JStr ref) JArrEnd)) -> case (default-type sp globals inner, globals ref) of
+    (Some ty, Some identity) -> Some (TVia sp ty identity)
+    other -> None
+  JArr (JStr "TInfixChain") (JArr items (JArr ops JArrEnd)) -> case default-type-list sp globals items of
+    Some (first : rest) -> default-type-infix-fold sp globals first rest ops
+    other -> None
+  JArr (JStr tag) (JArr (JStr name) (JArr value JArrEnd)) | tag == "TUsageArrow" || tag == "TEvidenceField" || tag == "TAttrField" || tag == "TIndexLambda" || tag == "TLam" ->
+    (case default-type sp globals value of
+      Some body -> case tag of
+        "TUsageArrow" -> Some (TUsageArrow sp name body)
+        "TEvidenceField" -> Some (TEvidenceField sp name body)
+        "TAttrField" -> Some (TAttrField sp name body)
+        other -> if default-local name then Some (TIndexLambda sp name body) else None
+      None -> None)
+  JArr (JStr tag) (JArr (JBool unpacked) (JArr value JArrEnd)) | tag == "TUnpackField" ->
+    (case default-type sp globals value of Some body -> Some (TUnpackField sp unpacked body); None -> None)
+  JArr (JStr tag) (JArr labels (JArr tail JArrEnd)) | tag == "TRow" ->
+    (case (default-type sp globals labels, tail) of
+      (Some fields, JNull) -> Some (TRow sp fields [])
+      (Some fields, JStr name) -> if default-local name then Some (TRow sp fields [name]) else None
+      (Some fields, names) -> case default-row-names names of
+        Some tails -> Some (TRow sp fields tails)
+        None -> None
+      other -> None)
+  JArr (JStr tag) (JArr left (JArr right JArrEnd)) | tag == "TProj" -> case right of
+    JStr field -> (case default-type sp globals left of
+      Some base -> Some (TProj sp base field)
+      None -> None)
+    other -> None
+  JArr (JStr "TForall") (JArr left (JArr right JArrEnd)) ->
+    let binders-opt = case default-type sp globals left of
+          Some b -> Some b
+          None -> default-schema2-binders sp globals left in
+    case (binders-opt, default-type sp globals right) of
+      (Some first, Some second) -> Some (TForall sp first second)
+      other -> None
+  JArr (JStr "TUsing") (JArr left (JArr right JArrEnd)) ->
+    let bounds-opt = case default-type sp globals left of
+          Some b -> Some b
+          None -> default-schema2-obligs sp globals left in
+    case (bounds-opt, default-type sp globals right) of
+      (Some first, Some second) -> Some (TUsing sp first second)
+      other -> None
+  JArr (JStr tag) (JArr left (JArr right JArrEnd)) -> case (default-type sp globals left, default-type sp globals right) of
+    (Some first, Some second) -> case tag of
+      "TFun" -> Some (TFun sp first second)
+      "TApp" -> Some (default-type-app sp first second)
+      "TArg" -> Some (TArg sp first second)
+      "TRefined" -> Some (TRefined sp first second)
+      other -> None
+    other -> None
+  JArr (JStr "TArrow") (JArr usage (JArr a (JArr r JArrEnd))) -> case (default-type sp globals a, default-type sp globals r, usage) of
+    (Some dom, Some res, JNull) -> Some (TFun sp dom res)
+    (Some dom, Some res, JStr u) -> Some (TUsageArrow sp u (TFun sp dom res))
+    other -> None
+  JArr (JStr "TRefine") (JArr (JStr binder) (JArr base (JArr pred JArrEnd))) ->
+    if default-local binder then case (default-type sp globals base, default-type sp globals pred) of
+      (Some carrier, Some predicate) -> Some (TRefined sp (TIndexLambda sp binder predicate) carrier)
+      other -> None
+    else None
+  JArr (JStr tag) (JArr (JStr name) (JArr domain (JArr body JArrEnd))) ->
+    (case (default-type sp globals domain, default-type sp globals body) of
+      (Some first, Some second) -> case tag of
+        "TBound" -> Some (TBound sp name first second)
+        "TSigma" -> if default-local name then Some (TSigma sp name first second) else None
+        "TExists" -> if default-local name then Some (TExists sp name first second) else None
+        "TInfix" -> (case globals name of Some identity -> Some (TInfix sp identity first second); None -> None)
+        other -> None
+      other -> None)
+  JArr (JStr tag) (JArr domain (JArr row (JArr result JArrEnd))) | tag == "TFunEff" ->
+    (case (default-type sp globals domain, default-type sp globals row, default-type sp globals result) of
+      (Some a, Some effects, Some b) -> Some (TFunEff sp a effects b)
+      other -> None)
+  JArr (JStr "TDepArrow") (JArr (JStr name) (JArr usage (JArr a (JArr r JArrEnd)))) ->
+    if default-local name then case (default-type sp globals a, default-type sp globals r) of
+      (Some dom, Some res) ->
+        let arrow = TFun sp (TBound sp name dom (TBoundsEnd sp)) res in
+        case usage of JNull -> Some arrow; JStr u -> Some (TUsageArrow sp u arrow); other -> None
+      other -> None
+    else None
+  JArr (JStr tag) (JArr (JStr name) (JArr (JBool flag) (JArr kind (JArr rest JArrEnd)))) | tag == "TQuantifier" && default-local name ->
+    (case (default-type sp globals kind, default-type sp globals rest) of
+      (Some annotation, Some more) -> Some (TQuantifier sp name flag annotation more)
+      other -> None)
+  other -> None
+
+-- Predicate syntax is not a first-class constructor or proof authority.
+-- Only the actual b.decide application opens this grammar; ordinary
+-- elaboration still checks its kernel contract and numeric proposition.
+default-decision-argument: Span -> (String -> Option String) -> list/List String -> Json -> Option Expr
+default-decision-argument sp globals bound syntax = case syntax of
+  JArr (JStr "EApp") (JArr head (JArr input JArrEnd)) -> (case head of
+    JArr (JStr "ECon") (JArr (JStr "NonZero") (JArr (JArr (JStr "EArgsEnd") JArrEnd) JArrEnd)) ->
+      (case default-expression sp globals bound input of
+        Some value -> Some (EApp sp (ECon sp "NonZero" (EArgsEnd sp)) value)
+        None -> None)
+    other -> default-expression sp globals bound syntax)
+  other -> default-expression sp globals bound syntax
+
+-- Reconstruct lexical binders before rechecking portable effect bodies.
+-- A do binder scopes over later statements only. A resumption is local
+-- to its own operation clause.
+portable-do: Span -> (String -> Option String) -> list/List String -> Json -> Option Expr
+portable-do sp globals bound syntax = case syntax of
+  JArr (JStr "EArgsEnd") JArrEnd -> Some (EArgsEnd sp)
+  JArr (JStr "EArg") (JArr first (JArr more JArrEnd)) ->
+    (case first of
+      JArr (JStr "EBind") (JArr (JStr name) (JArr rhs JArrEnd)) | default-local name ->
+        (case (default-expression sp globals bound rhs, portable-do sp globals (name : bound) more) of
+          (Some x, Some rest) -> Some (EArg sp (EBind sp name x) rest)
+          _ -> None)
+      _ -> (case (default-expression sp globals bound first, portable-do sp globals bound more) of
+        (Some x, Some rest) -> Some (EArg sp x rest)
+        _ -> None))
+  _ -> None
+
+portable-handler: Span -> (String -> Option String) -> list/List String -> Json -> Option Expr
+portable-handler sp globals bound syntax = case syntax of
+  JArr (JStr "EHandlerEnd") JArrEnd -> Some (EHandlerEnd sp)
+  JArr (JStr "EHandlerClause") (JArr (JStr name) (JArr pats (JArr resume-name (JArr rhs (JArr more JArrEnd))))) ->
+    let operation = if name == "return" then Some name else globals name
+        binder = case resume-name of
+          JNull -> Some (None, [])
+          JStr k | name /= "return" && default-local k -> Some (Some k, [k])
+          _ -> None
+    in case (operation, binder, default-patterns sp globals pats) of
+      (Some op, Some (k, names), Some (ps, locals)) ->
+        (case (default-expression sp globals (names <> locals <> bound) rhs, portable-handler sp globals bound more) of
+          (Some x, Some rest) -> Some (EHandlerClause sp op ps k x rest)
+          _ -> None)
+      _ -> None
+  _ -> None
+
+default-expression: Span -> (String -> Option String) -> list/List String -> Json -> Option Expr
+default-expression sp globals bound syntax = case syntax of
+  JArr (JStr "EDo") (JArr rows JArrEnd) -> (case portable-do sp globals bound rows of
+    Some stmts -> Some (EDo sp stmts)
+    None -> None)
+  JArr (JStr "EHandle") (JArr expr (JArr handled-by JArrEnd)) ->
+    (case (default-expression sp globals bound expr, default-expression sp globals bound handled-by) of
+      (Some b, Some h) -> Some (EHandle sp b h)
+      _ -> None)
+  JArr (JStr "EHandler") (JArr ty (JArr rows JArrEnd)) ->
+    (case (default-type sp globals ty, portable-handler sp globals bound rows) of
+      (Some label, Some clauses) -> Some (EHandler sp label clauses)
+      _ -> None)
+  JArr (JStr tag) JArrEnd -> case tag of
+    "EUnit" -> Some (EUnit sp)
+    "EArgsEnd" -> Some (EArgsEnd sp)
+    "EAltsEnd" -> Some (EAltsEnd sp)
+    "ELocalEnd" -> Some (ELocalEnd sp)
+    other -> None
+  JArr (JStr tag) (JArr (JStr value) JArrEnd) -> case tag of
+    "EVar" -> (case default-reference globals bound value of Some name -> Some (EVar sp name); None -> None)
+    "ELitInt" -> Some (ELitInt sp value)
+    "ELitFloat" -> Some (ELitFloat sp value)
+    "ELitStr" -> Some (ELitStr sp value)
+    "ELitSym" -> Some (ELitSym sp value)
+    "ELitChar" -> Some (ELitChar sp value)
+    other -> None
+  JArr (JStr tag) (JArr body (JArr (JStr label) JArrEnd)) | tag == "EProject" ->
+    (case default-expression sp globals bound body of Some value -> Some (EProject sp value label); None -> None)
+  JArr (JStr tag) (JArr value JArrEnd) -> case tag of
+    "ENeg" -> (case default-expression sp globals bound value of Some body -> Some (ENeg sp body); None -> None)
+    "ETuple" -> (case default-arg-list sp globals bound value of Some body -> Some (ETuple sp body); None -> None)
+    "EList" -> (case default-arg-list sp globals bound value of Some body -> Some (EList sp body); None -> None)
+    "ERange" -> (case default-arg-list sp globals bound value of Some body -> Some (ERange sp body); None -> None)
+    "EMap" -> (case default-arg-list sp globals bound value of Some body -> Some (EMap sp body); None -> None)
+    other -> None
+  JArr (JStr tag) (JArr (JStr name) (JArr (JStr candidate) (JArr fields JArrEnd))) | tag == "EFamilyCon" && default-vector-pair name candidate ->
+    (case (globals name, default-expression sp globals bound fields) of
+      (Some identity, Some args) -> Some (EFamilyCon sp identity candidate args)
+      other -> None)
+  JArr (JStr tag) (JArr (JStr name) (JArr arguments JArrEnd)) -> case tag of
+    "ECon" -> (case (globals name, default-expression sp globals bound arguments) of
+      (Some identity, Some args) -> Some (ECon sp identity args)
+      other -> None)
+    "ERecord" -> (case arguments of
+      JArr (JStr "ERecordSpread") (JArr original (JArr rest JArrEnd)) ->
+        -- A type-directed update has no constructor name. Its base and
+        -- every initializer are still resolved in the defining scope.
+        (case (if name == "" then Some "" else globals name, default-expression sp globals bound original, default-update-fields sp globals bound rest) of
+          (Some identity, Some value, Some more) -> Some (ERecord sp identity (ERecordSpread sp value more))
+          _ -> None)
+      _ -> case (globals name, default-record-fields sp globals bound arguments) of
+        (Some identity, Some args) -> Some (ERecord sp identity args)
+        other -> None)
+    other -> None
+  JArr (JStr tag) (JArr first (JArr second JArrEnd)) -> case tag of
+    "ELam" ->
+      (case default-patterns sp globals first of
+        Some (patterns, locals) -> (case default-expression sp globals (locals <> bound) second of
+          Some body -> Some (ELam sp patterns body)
+          None -> None)
+        None -> None)
+    "ELet" ->
+      (case default-bindings sp globals bound first of
+        Some (bindings, locals) -> (case default-expression sp globals locals second of
+          Some body -> Some (ELet sp bindings body)
+          None -> None)
+        None -> None)
+    "ELocalGroup" ->
+      (case default-local-names sp globals first of
+        Some names -> (case (default-local-declarations sp globals (names <> bound) first, default-expression sp globals (names <> bound) second) of
+          (Some bindings, Some body) -> Some (ELocalGroup sp bindings body)
+          other -> None)
+        None -> None)
+    "ELetRec" ->
+      (case default-local-names sp globals first of
+        Some names -> (case (default-local-declarations sp globals (names <> bound) first, default-expression sp globals (names <> bound) second) of
+          (Some bindings, Some body) -> Some (ELetRec sp bindings body)
+          other -> None)
+        None -> None)
+    "EUsing" ->
+      (case (default-type sp globals first, default-expression sp globals (default-using-names first <> bound) second) of
+        (Some requirements, Some body) -> Some (EUsing sp requirements body)
+        other -> None)
+    "EForget" ->
+      (case (default-type sp globals first, default-expression sp globals bound second) of
+        (Some atoms, Some body) -> Some (EForget sp atoms body)
+        other -> None)
+    "EForall" ->
+      (case (default-name-list first, default-expression sp globals bound second) of
+        (Some names, Some body) -> Some (EForall sp names body)
+        other -> None)
+    "EAnn" ->
+      (case (default-expression sp globals bound first, default-type sp globals second) of
+        (Some body, Some ty) -> Some (EAnn sp body ty)
+        other -> None)
+    "EApp" ->
+      (case default-expression sp globals bound first of
+        Some head -> (case (case head of
+          EVar at "b.decide" -> default-decision-argument sp globals bound second
+          other -> default-expression sp globals bound second) of
+            Some input -> Some (EApp sp head input)
+            None -> None)
+        None -> None)
+    "ECase" ->
+      (case (default-expression sp globals bound first, default-alt-list sp globals bound second) of
+        (Some a, Some b) -> Some (ECase sp a b)
+        other -> None)
+    "EArg" -> (case (default-expression sp globals bound first, default-expression sp globals bound second) of
+      (Some a, Some b) -> Some (EArg sp a b)
+      other -> None)
+    "EGuarded" -> (case (default-expression sp globals bound first, default-expression sp globals bound second) of
+      (Some a, Some b) -> Some (EGuarded sp a b)
+      other -> None)
+    other -> None
+  JArr (JStr tag) (JArr first (JArr second (JArr third JArrEnd))) -> case tag of
+    "EAlt" ->
+      (case default-pattern sp globals first of
+        Some (pattern, locals) -> (case (default-expression sp globals (locals <> bound) second, default-expression sp globals bound third) of
+          (Some body, Some rest) -> Some (EAlt sp pattern body rest)
+          other -> None)
+        None -> None)
+    "ERecordField" ->
+      (case (first, default-expression sp globals bound second, default-expression sp globals bound third) of
+        (JStr label, Some value, Some rest) -> Some (ERecordField sp label value rest)
+        other -> None)
+    "EIf" ->
+      (case (default-expression sp globals bound first, default-expression sp globals bound second, default-expression sp globals bound third) of
+        (Some test, Some yes, Some no) -> Some (EIf sp test yes no)
+        other -> None)
+    "EBin" ->
+      (case (first, default-expression sp globals bound second, default-expression sp globals bound third) of
+        (JStr op, Some left, Some right) -> Some (EBin sp op left right)
+        other -> None)
+    other -> None
+  other -> None
+
+default-arg-list: Span -> (String -> Option String) -> list/List String -> Json -> Option Expr
+default-arg-list sp globals bound syntax = case syntax of
+  JArr (JStr tag) JArrEnd | tag == "EArgsEnd" -> Some (EArgsEnd sp)
+  JArr (JStr tag) (JArr first (JArr rest JArrEnd)) | tag == "EArg" ->
+    (case (default-expression sp globals bound first, default-expression sp globals bound rest) of
+      (Some a, Some b) -> Some (EArg sp a b)
+      other -> None)
+  other -> default-arg-list-flat sp globals bound syntax
+
+default-arg-list-flat: Span -> (String -> Option String) -> list/List String -> Json -> Option Expr
+default-arg-list-flat sp globals bound syntax = case syntax of
+  JArrEnd -> Some (EArgsEnd sp)
+  JArr first rest ->
+    (case (default-expression sp globals bound first, default-arg-list-flat sp globals bound rest) of
+      (Some a, Some b) -> Some (EArg sp a b)
+      other -> None)
+  other -> None
+
+default-alt-list: Span -> (String -> Option String) -> list/List String -> Json -> Option Expr
+default-alt-list sp globals bound syntax = case syntax of
+  JArr (JStr tag) JArrEnd | tag == "EAltsEnd" -> Some (EAltsEnd sp)
+  JArr (JStr tag) (JArr first (JArr second (JArr third JArrEnd))) | tag == "EAlt" ->
+    (case default-pattern sp globals first of
+      Some (pattern, locals) -> (case (default-expression sp globals (locals <> bound) second, default-expression sp globals bound third) of
+        (Some body, Some rest) -> Some (EAlt sp pattern body rest)
+        other -> None)
+      None -> None)
+  other -> default-alt-list-flat sp globals bound syntax
+
+default-alt-list-flat: Span -> (String -> Option String) -> list/List String -> Json -> Option Expr
+default-alt-list-flat sp globals bound syntax = case syntax of
+  JArrEnd -> Some (EAltsEnd sp)
+  JArr (JArr (JStr tag) (JArr first (JArr second JArrEnd))) rest | tag == "EAlt" ->
+    (case default-pattern sp globals first of
+      Some (pattern, locals) -> (case (default-expression sp globals (locals <> bound) second, default-alt-list-flat sp globals bound rest) of
+        (Some body, Some more) -> Some (EAlt sp pattern body more)
+        other -> None)
+      None -> None)
+  other -> None
+
+-- Field puns have already been expanded by name resolution. Replaying a
+-- missing value here would capture a variable from the consumer.
+default-update-fields: Span -> (String -> Option String) -> list/List String -> Json -> Option Expr
+default-update-fields sp globals bound syntax = case syntax of
+  JArr (JStr "EArgsEnd") JArrEnd -> Some (EArgsEnd sp)
+  JArr (JStr "ERecordInit") (JArr path (JArr (JArr (JStr "ERecordInitValue") (JArr expr JArrEnd)) (JArr rest JArrEnd))) ->
+    (case (default-name-list path, default-expression sp globals bound expr, default-update-fields sp globals bound rest) of
+      (Some (label : labels), Some value, Some more) -> Some (ERecordInit sp (label : labels) (Some value) more)
+      _ -> None)
+  _ -> None
+
+default-record-fields: Span -> (String -> Option String) -> list/List String -> Json -> Option Expr
+default-record-fields sp globals bound syntax = case syntax of
+  JArr (JStr tag) JArrEnd | tag == "EArgsEnd" -> Some (EArgsEnd sp)
+  JArr (JStr tag) (JArr (JStr label) (JArr val (JArr rest JArrEnd))) | tag == "ERecordField" ->
+    (case (default-expression sp globals bound val, default-expression sp globals bound rest) of
+      (Some value, Some more) -> Some (ERecordField sp label value more)
+      other -> None)
+  other -> default-record-fields-flat sp globals bound syntax
+
+default-record-fields-flat: Span -> (String -> Option String) -> list/List String -> Json -> Option Expr
+default-record-fields-flat sp globals bound syntax = case syntax of
+  JArrEnd -> Some (EArgsEnd sp)
+  JArr (JArr (JStr tag) (JArr (JStr label) (JArr val JArrEnd))) rest | tag == "ERecordField" ->
+    (case (default-expression sp globals bound val, default-record-fields-flat sp globals bound rest) of
+      (Some value, Some more) -> Some (ERecordField sp label value more)
+      other -> None)
+  other -> None
+
+default-name-list: Json -> Option (list/List String)
+default-name-list syntax = case syntax of
+  JArrEnd -> Some []
+  JArr (JStr name) rest -> if bool/not (default-local name) then None else
+    (case default-name-list rest of Some names -> Some (name : names); None -> None)
+  other -> None
+default-using-names: Json -> list/List String
+default-using-names syntax = case syntax of
+  JArr (JStr tag) (JArr (JStr name) (JArr ty (JArr rest JArrEnd))) | tag == "TBound" ->
+    (if name == "" then [] else [name]) <> default-using-names rest
+  other -> []
+default-local-names: Span -> (String -> Option String) -> Json -> Option (list/List String)
+default-local-names sp globals syntax = case syntax of
+  JArr (JStr tag) JArrEnd | tag == "ELocalEnd" -> Some []
+  JArr (JStr tag) (JArr pattern (JArr value (JArr rest JArrEnd))) | tag == "ELocalStrict" ->
+    (case (default-pattern sp globals pattern, default-local-names sp globals rest) of
+      (Some (body, bound), Some names) -> Some (bound <> names)
+      other -> None)
+  JArr (JStr tag) (JArr (JStr name) (JArr value (JArr rest JArrEnd))) | tag == "ELocalMemo" || tag == "ELocalSignature" ->
+    if bool/not (default-local name) then None else
+    (case default-local-names sp globals rest of Some names -> Some (name : names); None -> None)
+  other -> default-local-names-flat sp globals syntax
+
+default-local-names-flat: Span -> (String -> Option String) -> Json -> Option (list/List String)
+default-local-names-flat sp globals syntax = case syntax of
+  JArrEnd -> Some []
+  JArr (JArr (JStr tag) (JArr pattern (JArr value JArrEnd))) rest | tag == "ELocalStrict" ->
+    (case (default-pattern sp globals pattern, default-local-names-flat sp globals rest) of
+      (Some (body, bound), Some names) -> Some (bound <> names)
+      other -> None)
+  JArr (JArr (JStr tag) (JArr (JStr name) (JArr value JArrEnd))) rest | tag == "ELocalMemo" || tag == "ELocalSignature" ->
+    if bool/not (default-local name) then None else
+    (case default-local-names-flat sp globals rest of Some names -> Some (name : names); None -> None)
+  other -> None
+
+default-local-declarations: Span -> (String -> Option String) -> list/List String -> Json -> Option Expr
+default-local-declarations sp globals bound syntax = case syntax of
+  JArr (JStr tag) JArrEnd | tag == "ELocalEnd" -> Some (ELocalEnd sp)
+  JArr (JStr tag) (JArr pattern (JArr value (JArr rest JArrEnd))) | tag == "ELocalStrict" ->
+    (case (default-pattern sp globals pattern, default-expression sp globals bound value, default-local-declarations sp globals bound rest) of
+      (Some (pat, names), Some rhs, Some more) -> Some (ELocalStrict sp pat rhs more)
+      other -> None)
+  JArr (JStr tag) (JArr (JStr name) (JArr value (JArr rest JArrEnd))) | tag == "ELocalMemo" && default-local name ->
+    (case (default-expression sp globals bound value, default-local-declarations sp globals bound rest) of
+      (Some rhs, Some more) -> Some (ELocalMemo sp name rhs more)
+      other -> None)
+  JArr (JStr tag) (JArr (JStr name) (JArr annotation (JArr rest JArrEnd))) | tag == "ELocalSignature" && default-local name ->
+    (case (default-type sp globals annotation, default-local-declarations sp globals bound rest) of
+      (Some ty, Some more) -> Some (ELocalSignature sp name ty more)
+      other -> None)
+  other -> default-local-declarations-flat sp globals bound syntax
+
+default-local-declarations-flat: Span -> (String -> Option String) -> list/List String -> Json -> Option Expr
+default-local-declarations-flat sp globals bound syntax = case syntax of
+  JArrEnd -> Some (ELocalEnd sp)
+  JArr (JArr (JStr tag) (JArr pattern (JArr value JArrEnd))) rest | tag == "ELocalStrict" ->
+    (case (default-pattern sp globals pattern, default-expression sp globals bound value, default-local-declarations-flat sp globals bound rest) of
+      (Some (pat, names), Some rhs, Some more) -> Some (ELocalStrict sp pat rhs more)
+      other -> None)
+  JArr (JArr (JStr tag) (JArr (JStr name) (JArr value JArrEnd))) rest | tag == "ELocalMemo" && default-local name ->
+    (case (default-expression sp globals bound value, default-local-declarations-flat sp globals bound rest) of
+      (Some rhs, Some more) -> Some (ELocalMemo sp name rhs more)
+      other -> None)
+  JArr (JArr (JStr tag) (JArr (JStr name) (JArr annotation JArrEnd))) rest | tag == "ELocalSignature" && default-local name ->
+    (case (default-type sp globals annotation, default-local-declarations-flat sp globals bound rest) of
+      (Some ty, Some more) -> Some (ELocalSignature sp name ty more)
+      other -> None)
+  other -> None
+
+default-bindings: Span -> (String -> Option String) -> list/List String -> Json -> Option (Expr, list/List String)
+default-bindings sp globals bound syntax = case syntax of
+  JArr (JStr tag) JArrEnd -> if tag == "EBindingsEnd" then Some (EBindingsEnd sp, bound) else None
+  JArr (JStr tag) (JArr (JStr name) (JArr value (JArr rest JArrEnd))) ->
+    if bool/not (tag == "EBinding" && default-local name) then None else
+      (case (default-expression sp globals bound value, default-bindings sp globals (name : bound) rest) of
+        (Some rhs, Some (more, locals)) -> Some (EBinding sp name rhs more, locals)
+        other -> None)
+  other -> default-bindings-flat sp globals bound syntax
+
+default-bindings-flat: Span -> (String -> Option String) -> list/List String -> Json -> Option (Expr, list/List String)
+default-bindings-flat sp globals bound syntax = case syntax of
+  JArrEnd -> Some (EBindingsEnd sp, bound)
+  JArr (JArr (JStr tag) (JArr (JStr name) (JArr value JArrEnd))) rest ->
+    if bool/not (tag == "EBinding" && default-local name) then None else
+      (case (default-expression sp globals bound value, default-bindings-flat sp globals (name : bound) rest) of
+        (Some rhs, Some (more, locals)) -> Some (EBinding sp name rhs more, locals)
+        other -> None)
+  other -> None
+
+portable-law-syntax: Span -> (String -> Option String) -> Json -> Option LawSyntax
+portable-law-syntax sp globals syntax = decode-law-syntax sp globals [] syntax
+
+decode-law-syntax: Span -> (String -> Option String) -> list/List String -> Json -> Option LawSyntax
+decode-law-syntax sp globals locals syntax = case syntax of
+  JArr (JStr tag) (JArr first (JArr second JArrEnd)) -> case tag of
+    "LawForall" ->
+      (case decode-law-parameters sp globals first of
+        Some (first-param : more, names) -> (case decode-law-syntax sp globals (names <> locals) second of
+          Some body -> Some (LawForall (first-param : more) body)
+          None -> None)
+        other -> None)
+    "LawUsing" ->
+      (case decode-law-bounds sp globals first of
+        Some (bounds, names) -> (case decode-law-syntax sp globals (names <> locals) second of
+          Some body -> Some (LawUsing bounds body)
+          None -> None)
+        None -> None)
+    "LawEquation" ->
+      (case (default-expression sp globals locals first, default-expression sp globals locals second) of
+        (Some left, Some right) -> Some (LawEquation left right)
+        other -> None)
+    other -> None
+  JArr (JStr tag) (JArr name (JArr domain (JArr body JArrEnd))) ->
+    if bool/not (tag == "LawArrow") then None else
+      (case default-type sp globals domain of
+        None -> None
+        Some ty -> (case name of
+          JStr local -> if bool/not (default-local local) then None else
+            (case decode-law-syntax sp globals (local : locals) body of
+              Some more -> Some (LawArrow (TBound sp local ty (TBoundsEnd sp)) more)
+              None -> None)
+          JNull -> (case decode-law-syntax sp globals locals body of
+            Some more -> Some (LawArrow ty more)
+            None -> None)
+          other -> None))
+  other -> None
+
+decode-law-bounds: Span -> (String -> Option String) -> Json -> Option (TypeExpr, list/List String)
+decode-law-bounds sp globals syntax = case syntax of
+  JArrEnd -> Some (TBoundsEnd sp, [])
+  JArr (JArr (JStr name) (JArr annotation JArrEnd)) rest ->
+    if name /= "" && bool/not (default-local name) then None else
+      (case (default-type sp globals annotation, decode-law-bounds sp globals rest) of
+        (Some ty, Some (more, names)) ->
+          if name /= "" && elem name names then None
+          else Some (TBound sp name ty more, if name == "" then names else name : names)
+        other -> None)
+  other -> None
+
+decode-law-parameters: Span -> (String -> Option String) -> Json -> Option (list/List TypeParam, list/List String)
+decode-law-parameters sp globals syntax = case syntax of
+  JArr (JArr (JStr name) (JArr (JBool flag) (JArr kind JArrEnd))) rest ->
+    if bool/not (default-local name) then None else
+      (case (decode-law-kind sp globals kind, decode-law-parameters sp globals rest) of
+        (Some ann, Some (params, names)) ->
+          if elem name names then None else Some ((TypeParam sp name ann flag) : params, name : names)
+        other -> None)
+  JArrEnd -> Some ([], [])
+  other -> None
+
+decode-law-kind: Span -> (String -> Option String) -> Json -> Option (Option TypeExpr)
+decode-law-kind sp globals syntax = case syntax of
+  JNull -> Some None
+  other -> (case default-type sp globals syntax of Some kind -> Some (Some kind); None -> None)
+
+portable-default-clauses: Span -> (String -> Option String) -> Json -> Option (list/List (list/List Pat, Expr))
+portable-default-clauses sp globals syntax = case syntax of
+  JArrEnd -> Some []
+  JArr (JArr patterns (JArr expression JArrEnd)) rest ->
+    (case (default-patterns sp globals patterns, portable-default-clauses sp globals rest) of
+      (Some (arguments, bound), Some more) -> (case default-expression sp globals bound expression of
+        Some body -> Some ((arguments, body) : more)
+        None -> None)
+      other -> None)
+  other -> None
+
+source-expression-children: Expr -> list/List Expr
+source-expression-children expression = case expression of
+  ECon sp n a -> [a]; EFamilyCon sp n c a -> [a]; ERecord sp n a -> [a]; ERecordField sp n a r -> [a, r]
+  ERecordInit sp p (Some a) r -> [a, r]; ERecordInit sp p None r -> [r]; ERecordSpread sp s r -> [s, r]
+  EProject sp x n -> [x]; ETuple sp xs -> [xs]; EList sp xs -> [xs]; ERange sp xs -> [xs]; EMap sp xs -> [xs]
+  EApp sp f x -> [f, x]; EBin sp n a b -> [a, b]; ENeg sp x -> [x]; ELam sp ps b -> [b]
+  ELet sp bs b -> [bs, b]; ELetScope sp b -> [b]; ELocalGroup sp bs b -> [bs, b]; ELetRec sp bs b -> [bs, b]
+  ELocalStrict sp p v r -> [v, r]; ELocalMemo sp n v r -> [v, r]; ELocalSignature sp n ty r -> [r]
+  EIf sp c a b -> [c, a, b]; ECase sp x a -> [x, a]; EGuarded sp c b -> [c, b]; EAnn sp x ty -> [x]
+  EForall sp vs b -> [b]; EUsing sp ty b -> [b]; EBind sp n x -> [x]; EDoLet sp simple x -> [x]; EDo sp xs -> [xs]
+  EHandle sp b h -> [b, h]; EHandler sp ty cs -> [cs]; EHandlerClause sp n ps k b r -> [b, r]
+  ESupplied sp bs b -> [bs, b]; EWith sp bs b -> [bs, b]; EArg sp x r -> [x, r]; EBinding sp n x r -> [x, r]; EAlt sp p b r -> [b, r]
+  EForget sp ty x -> [x]; ETemplateScope sp n b -> [b]; EArgumentScope sp b -> [b]; ESyntaxCaptureUnder sp k n b -> [b]
+  EQuote sp body -> [body]; ESplice sp body -> [body]
+  -- Closed mutation quotations carry a citation, not a source child.
+  other -> []
+
+-- `.[k]` holds a term, so the segment's count recurses into the expression
+-- counter; both members state the measure.
+#[decreases(seg)]
+optic-seg-unmodeled: OpticSeg -> Nat
+optic-seg-unmodeled seg = case seg of
+  OpticField name -> 0
+  OpticCtor name -> 0
+  OpticEach -> 0
+  OpticIx index -> expr-unmodeled-count index
+
+-- The unmodeled coverage a meta declaration contributes: its column and
+-- parameter types, its rule/lint/fact bodies, and its snapshot source.
+meta-unmodeled: MetaDecl -> Nat
+meta-unmodeled d = case d of
+  MetaTable s n fields -> fields-unmodeled fields
+  MetaLattice s n params ty -> params-unmodeled params + type-unmodeled-count ty
+  MetaAttr s n params payload targets -> params-unmodeled params + case payload of
+    Some ty -> type-unmodeled-count ty
+    None -> 0
+  MetaRule s scoped n ty body -> case ty of
+    Some t -> type-unmodeled-count t + expr-unmodeled-count body
+    None -> expr-unmodeled-count body
+  MetaLint s scoped n body _ -> expr-unmodeled-count body
+  MetaTest s n body -> expr-unmodeled-count body
+  MetaFnSig s n ty -> type-unmodeled-count ty
+  MetaFnEq s n pats body -> expr-unmodeled-count body
+  MetaFact s scoped table payload -> fact-payload-unmodeled payload
+  MetaUse s path args alias -> 0
+  MetaSnapshot s n options table source -> case source of
+    Some e -> expr-unmodeled-count e
+    None -> 0
+
+fact-payload-unmodeled: FactPayload -> Nat
+fact-payload-unmodeled p = case p of
+  FactRow fields -> fact-row-unmodeled fields
+  FactCell keys value -> expr-unmodeled-count value
+
+-- A fact row is `name = expression` initializers, so its payload is the
+-- expressions, not type expressions.
+fact-row-unmodeled: list/List (String, Expr) -> Nat
+fact-row-unmodeled fields = sum 0 (list/map (\(name, value) -> expr-unmodeled-count value) fields)
+
+fields-unmodeled: list/List (String, TypeExpr) -> Nat
+fields-unmodeled fields = sum 0 (list/map (\(name, ty) -> type-unmodeled-count ty) fields)

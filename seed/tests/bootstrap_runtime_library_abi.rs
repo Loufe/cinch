@@ -1,6 +1,6 @@
 //! Typed physical ABI facts and real public/closure entries from Cinch Core.
 mod common;
-use cinch::lsp::{parse_json, Json};
+use cinch::json_util::{parse_json, Json};
 use std::process::Command;
 fn global(name: &str) -> String { cinch::interface::module_global("Library", name) }
 fn fixture_sources(dir: &std::path::Path) -> std::collections::BTreeMap<std::ffi::OsString, Vec<u8>> {
@@ -31,13 +31,13 @@ fn check_unit(units: &Json, name: &str, params: &[&str], result: &str) {
 #[test]
 fn library_abi_entries_describe_actual_workers_and_owned_closure_accessors() {
     let dir = common::project("runtime_library_abi", &[
-        ("Cinch.Check.cinch", include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.RuntimeIr.cinch", include_str!("../../compiler/Cinch.RuntimeIr.cinch")),
-        ("Cinch.Resolve.cinch", include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
+        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/runtime-ir.cinch", include_str!("../../compiler/cinch/runtime-ir.cinch")),
+        ("cinch/resolve.cinch", include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.RuntimeLibraryAbi.cinch")),
     ]);
     let emitter = if let Some(path) = std::env::var_os("CINCH_TEST_LIBRARY_ABI_EMITTER") {
@@ -51,29 +51,14 @@ fn library_abi_entries_describe_actual_workers_and_owned_closure_accessors() {
     } else {
         common::build_executable(&dir, "Main.cinch", "library-abi-emitter").expect("build actual Cinch ABI emitter")
     };
-    let source = r#"module Library where
-  data Parcel a where
-    Parcel :: a -> Parcel a
-  identity :: forall a. a -> a
-  identity x = x
-  wrap :: Int -> Parcel Int
-  wrap n = Parcel n
-  unwrap :: Parcel Int -> Int
-  unwrap p = case p of Parcel n -> n
-  partial :: Int -> Int -> Int
-  partial n = \x -> n + x
-  deferred :: (h :: True) -> Int
-  deferred h = 42
-  indexed :: forall (n :: Nat). Nat -> Nat
-  indexed x = x
-"#;
+    let source = common::cinch_corpus::source("bootstrap_runtime_library_abi", "library_abi_entries_describe_actual_workers_and_owned_closure_accessors");
     let root = |name: &str, codes: &[u8], public: &str| Json::Arr(vec![Json::Str(global(name)), Json::Arr(codes.iter().map(|c| Json::Num(*c as f64)).collect()), Json::Str(public.into())]);
     let valid = Json::Arr(vec![root("identity", &[0], "Library.identity@R"), root("identity", &[1], "Library.identity@O"), root("identity", &[2], "Library.identity@T"), root("wrap", &[], "Library.wrap"), root("unwrap", &[], "Library.unwrap"), root("partial", &[], "Library.partial"), root("deferred", &[], "Library.deferred"), root("indexed", &[], "Library.indexed"), root("wrap", &[], "Library.wrap")]);
     let cases = [
         (valid, 0, ""),
-        (Json::Arr(vec![root("wrap", &[], "Library.same"), root("unwrap", &[], "Library.same")]), 5, "export symbols collide"),
-        (Json::Arr(vec![root("wrap", &[], "Library.one"), root("unwrap", &[], "Library.one.object-closure")]), 5, "export symbols collide"),
-        (Json::Arr(vec![root("wrap", &[], "")]), 5, "export symbol is empty"),
+        (Json::Arr(vec![root("wrap", &[], "Library.same"), root("unwrap", &[], "Library.same")]), 5, common::cinch_corpus::source("bootstrap_runtime_library_abi", "library_abi_entries_describe_actual_workers_and_owned_closure_accessors_2")),
+        (Json::Arr(vec![root("wrap", &[], "Library.one"), root("unwrap", &[], "Library.one.object-closure")]), 5, common::cinch_corpus::source("bootstrap_runtime_library_abi", "library_abi_entries_describe_actual_workers_and_owned_closure_accessors_3")),
+        (Json::Arr(vec![root("wrap", &[], "")]), 5, common::cinch_corpus::source("bootstrap_runtime_library_abi", "library_abi_entries_describe_actual_workers_and_owned_closure_accessors_4")),
         (Json::Arr(vec![root("wrap", &[], "cinch.typed.forged")]), 5, "collides with typed workers"),
         (Json::Arr(vec![root("identity", &[3], "Library.invalid")]), 5, "checked physical parameter/result shape"),
         (Json::Arr(vec![root("missing", &[], "Library.missing")]), 5, "no checked definition"),

@@ -1,0 +1,455 @@
+
+import data/bool
+import data/bytes
+import data/core
+import data/machine
+import data/nat hiding (rem)
+import data/option hiding (from-list)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import engine/security/dos
+import engine/sim
+import engine/sim/faults
+import engine/types
+import prim/atomic
+
+dma-contains-at: I64 -> U32 -> Bytes -> Nat -> Nat -> [MVar] Bool
+dma-contains-at hay pos needle i n =
+  if i >= n then True
+  else if i < len needle then do
+    hb <- raw-load-u8 (wrapping-add-i64 hay (u32-to-i64 (wrapping-add-u32 pos (wrapping-i64-to-u32 (to-i64 i)))))
+    if ne-u8 hb (get-u8 needle i) then False
+      else dma-contains-at hay pos needle (i + 1) n
+  else False
+
+dma-contains-loop: I64 -> U32 -> U32 -> Bytes -> Nat -> [MVar] Bool
+dma-contains-loop hay pos limit needle n =
+  if gt-u32 pos limit then False
+  else if dma-contains-at hay pos needle 0 n then True
+  else dma-contains-loop hay (wrapping-add-u32 pos 1) limit needle n
+
+dma-contains-str: I64 -> U32 -> String -> [MVar] Bool
+dma-contains-str hay hlen s =
+  let nb = to-bytes s in
+  let n = len nb in
+  let n32 = wrapping-i64-to-u32 (len-i64 nb) in
+  if eq-u32 n32 0 then True
+  else if lt-u32 hlen n32 then False
+  else dma-contains-loop hay 0 (wrapping-sub-u32 hlen n32) nb n
+
+-- Helper: accept `n` connections from `ip` at `now-ns`, returning number allowed.
+accept-n-same-ip: Guard -> IpKey -> U64 -> U32 -> U32 -> [MVar] U32
+accept-n-same-ip g ip now-ns rem acc =
+  if eq-u32 rem 0 then acc
+  else do
+    v <- on-accept g ip now-ns
+    let next-acc = if verdict-is-allow v then wrapping-add-u32 acc 1 else acc
+    accept-n-same-ip g ip now-ns (wrapping-sub-u32 rem 1) next-acc
+
+-- Helper: accept + close `n` times from `ip` at `now-ns` to test GCRA burst/rate.
+accept-close-burst: Guard -> IpKey -> U64 -> U32 -> U32 -> [MVar] U32
+accept-close-burst g ip now-ns rem acc =
+  if eq-u32 rem 0 then acc
+  else do
+    v <- on-accept g ip now-ns
+    case verdict-is-allow v of
+      True -> do
+        _ <- on-close g ip
+        accept-close-burst g ip now-ns (wrapping-sub-u32 rem 1) (wrapping-add-u32 acc 1)
+      False ->
+        accept-close-burst g ip now-ns (wrapping-sub-u32 rem 1) acc
+
+-- Helper: 10,000 spoofed random IPs hitting a 1024-bucket guard (accept + close).
+spoofed-ip-flood: Guard -> U32 -> U32 -> U64 -> U32 -> [MVar] U32
+spoofed-ip-flood g i total now-ns allowed =
+  if ge-u32 i total then allowed
+  else do
+    let ip = ip-v4 (wrapping-add-u32 0x0B000001 (wrapping-mul-u32 i 2654435761))
+    let t = wrapping-add-u64 now-ns (wrapping-mul-u64 (u32-to-u64 i) 1000)
+    v <- on-accept g ip t
+    case verdict-is-allow v of
+      True -> do
+        _ <- on-close g ip
+        spoofed-ip-flood g (wrapping-add-u32 i 1) total now-ns (wrapping-add-u32 allowed 1)
+      False ->
+        spoofed-ip-flood g (wrapping-add-u32 i 1) total now-ns allowed
+
+-- Helper: send `n` H2 resets at `now-ns`, returning count allowed.
+h2-reset-burst-loop: Guard -> I64 -> U64 -> U32 -> U32 -> [MVar] U32
+h2-reset-burst-loop g cds now-ns rem acc =
+  if eq-u32 rem 0 then acc
+  else do
+    v <- on-h2-reset g cds now-ns
+    let nxt = if verdict-is-allow v then wrapping-add-u32 acc 1 else acc
+    h2-reset-burst-loop g cds now-ns (wrapping-sub-u32 rem 1) nxt
+
+-- Helper: send `n` H2 control frames at `now-ns`, returning count allowed.
+h2-ctrl-burst-loop: Guard -> I64 -> U64 -> U32 -> U32 -> [MVar] U32
+h2-ctrl-burst-loop g cds now-ns rem acc =
+  if eq-u32 rem 0 then acc
+  else do
+    v <- on-h2-ctrl g cds now-ns
+    let nxt = if verdict-is-allow v then wrapping-add-u32 acc 1 else acc
+    h2-ctrl-burst-loop g cds now-ns (wrapping-sub-u32 rem 1) nxt
+
+-- Helper: send `n` QUIC Initials from distinct IPs.
+quic-initial-loop: Guard -> U32 -> U32 -> U64 -> U32 -> [MVar] U32
+quic-initial-loop g i n now-ns allowed =
+  if ge-u32 i n then allowed
+  else do
+    let ip = ip-v4 (wrapping-add-u32 0x0C000001 i)
+    v <- on-quic-initial g ip now-ns False
+    let nxt = if verdict-is-allow v then wrapping-add-u32 allowed 1 else allowed
+    quic-initial-loop g (wrapping-add-u32 i 1) n now-ns nxt
+
+quic-done-loop: Guard -> U32 -> [MVar] Unit
+quic-done-loop g rem =
+  if eq-u32 rem 0 then ()
+  else do
+    _ <- on-quic-handshake-done g
+    quic-done-loop g (wrapping-sub-u32 rem 1)
+
+-- Helper: open `n` connections from distinct IPs for adaptive load shedding test.
+open-distinct-ips: Guard -> U32 -> U32 -> U64 -> U32 -> [MVar] U32
+open-distinct-ips g i n now-ns allowed =
+  if ge-u32 i n then allowed
+  else do
+    let ip = ip-v4 (wrapping-add-u32 0x0D000001 i)
+    v <- on-accept g ip now-ns
+    let nxt = if verdict-is-allow v then wrapping-add-u32 allowed 1 else allowed
+    open-distinct-ips g (wrapping-add-u32 i 1) n now-ns nxt
+
+-- Helper: count how many of 64 IPs land in different buckets under two seeds.
+count-seed-divergences: Policy -> Policy -> U32 -> U32 -> U32
+count-seed-divergences p1 p2 i acc =
+  if ge-u32 i 64 then acc
+  else
+    let ip = ip-v4 (wrapping-add-u32 0x0E000001 i) in
+    let b1 = ip-bucket-index p1 ip 1023 in
+    let b2 = ip-bucket-index p2 ip 1023 in
+    let nxt = if ne-u32 b1 b2 then wrapping-add-u32 acc 1 else acc in
+    count-seed-divergences p1 p2 (wrapping-add-u32 i 1) nxt
+
+-- Helper: WS fragment loop
+ws-frag-loop: Guard -> I64 -> U32 -> U32 -> U32 -> [MVar] U32
+ws-frag-loop g cds frame-sz rem acc =
+  if eq-u32 rem 0 then acc
+  else do
+    v <- on-ws-fragment g cds frame-sz False
+    let nxt = if verdict-is-allow v then wrapping-add-u32 acc 1 else acc
+    ws-frag-loop g cds frame-sz (wrapping-sub-u32 rem 1) nxt
+
+test-entropy-seed-divergence: forall r. [IO, IO r, Mut r, MVar] Bool
+test-entropy-seed-divergence = do
+  w1 <- world-new 111111 clean
+  w2 <- world-new 222222 clean
+  p1 <- with-entropy-ops (entropy-ops w1) (\_ -> seed-from-entropy (policy-default ()))
+  p2 <- with-entropy-ops (entropy-ops w2) (\_ -> seed-from-entropy (policy-default ()))
+  let diffs = count-seed-divergences p1 p2 0 0
+  ne-u64 p1.hash-seed-lo p2.hash-seed-lo && gt-u32 diffs 50
+
+main: forall r. [IO, IO r, Mut r, MVar] Int
+main = do
+  slab <- engine-dma-alloc 8192 4096
+  let cds1 = wrapping-u64-to-i64 slab
+  let cds2 = wrapping-add-i64 cds1 128
+  let tx-buf = wrapping-add-i64 cds1 4096
+  let t0 = (10000000000: U64) -- 10s base virtual clock
+  let sec = (1000000000: U64)
+
+  -- =====================================================================
+  -- A. SLOWLORIS (default & strict + legitimate fast client + 431 bombs)
+  -- =====================================================================
+  ok-slowloris <- case guard-new (policy-default ()) 256 of
+    None -> False
+    Some gd -> do
+      let att-ip = ip-v4 0x0A010101
+      let good-ip = ip-v4 0x0A010102
+      _ <- conn-dos-init-dma cds1 (policy-default ()) att-ip t0
+      -- Attacker sends 1 byte at t=0, +1s, +2s (inside 2s grace -> allowed)
+      a0 <- on-header-bytes gd cds1 1 0 1 t0
+      a1 <- on-header-bytes gd cds1 1 0 2 (wrapping-add-u64 t0 sec)
+      a2 <- on-header-bytes gd cds1 1 0 3 (wrapping-add-u64 t0 (wrapping-mul-u64 2 sec))
+      -- At t = +2.1s (past 2s grace), only 4 bytes vs 256 B/s -> MUST reject 408!
+      a3 <- on-header-bytes gd cds1 1 0 4 (wrapping-add-u64 t0 2100000000)
+      -- Legitimate fast client sends 512 bytes in 50ms -> 100% allowed!
+      _ <- conn-dos-init-dma cds2 (policy-default ()) good-ip t0
+      g0 <- on-header-bytes gd cds2 512 8 32 (wrapping-add-u64 t0 50000000)
+      -- Oversized header (> 16 KiB) -> 431!
+      g1 <- on-header-bytes gd cds2 17000 10 32 (wrapping-add-u64 t0 60000000)
+      -- Strict preset: grace 1s, min 1024 B/s, max header count 32, max req line 4096
+      _ <- guard-set-policy gd (policy-strict ())
+      _ <- conn-dos-init-dma cds1 (policy-strict ()) att-ip t0
+      s0 <- on-header-bytes gd cds1 500 2 20 (wrapping-add-u64 t0 1100000000)
+      _ <- conn-dos-init-dma cds2 (policy-strict ()) good-ip t0
+      s1 <- on-header-bytes gd cds2 128 33 20 (wrapping-add-u64 t0 10000000)
+      _ <- conn-dos-init-dma cds2 (policy-strict ()) good-ip t0
+      s2 <- on-header-bytes gd cds2 128 2 4097 (wrapping-add-u64 t0 10000000)
+      tel <- dos-telemetry-snapshot gd
+      _ <- guard-destroy gd
+      verdict-is-allow a0 && verdict-is-allow a1 && verdict-is-allow a2
+        && verdict-eq a3 (reject408 ())
+        && verdict-is-allow g0
+        && verdict-eq g1 (reject431 ())
+        && verdict-eq s0 (reject408 ())
+        && verdict-eq s1 (reject431 ())
+        && verdict-eq s2 (reject431 ())
+        && eq-u64 tel.slowloris 2
+        && eq-u64 tel.header-bomb 3
+
+  -- =====================================================================
+  -- B. SLOW POST / RUDY (min body rate 408 + oversized body 413)
+  -- =====================================================================
+  ok-slow-post <- case guard-new (policy-strict ()) 256 of
+    None -> False
+    Some gs -> do
+      let ip = ip-v4 0x0A020101
+      _ <- conn-dos-init-dma cds1 (policy-strict ()) ip t0
+      _ <- conn-enter-reading-body cds1 t0
+      -- Trickle 100 bytes at +0.5s (allowed), another 100 bytes at +1.1s (200B < 4096 B/s -> 408!)
+      b0 <- on-body-bytes gs cds1 100 (wrapping-add-u64 t0 500000000)
+      b1 <- on-body-bytes gs cds1 100 (wrapping-add-u64 t0 1100000000)
+      -- Fast body allowed, then > 1 MiB -> 413!
+      _ <- conn-dos-init-dma cds2 (policy-strict ()) ip t0
+      _ <- conn-enter-reading-body cds2 t0
+      b2 <- on-body-bytes gs cds2 65536 (wrapping-add-u64 t0 200000000)
+      b3 <- on-body-bytes gs cds2 1048576 (wrapping-add-u64 t0 250000000)
+      tel <- dos-telemetry-snapshot gs
+      _ <- guard-destroy gs
+      verdict-is-allow b0 && verdict-eq b1 (reject408 ())
+        && verdict-is-allow b2 && verdict-eq b3 (reject413 ())
+        && eq-u64 tel.slow-post 2
+
+  -- =====================================================================
+  -- C. SLOW READ / CVE-2019-9511 DATA DRIBBLE (zero window & slow drain)
+  -- =====================================================================
+  ok-slow-read <- case guard-new (policy-strict ()) 256 of
+    None -> False
+    Some gs -> do
+      let ip = ip-v4 0x0A030101
+      -- Vector 1: continuous zero-window stall >= 2s (strict) -> DosCloseImmediate
+      _ <- conn-dos-init-dma cds1 (policy-strict ()) ip t0
+      _ <- conn-enter-writing-resp cds1 t0
+      z0 <- on-zero-window gs cds1 t0
+      z1 <- on-zero-window gs cds1 (wrapping-add-u64 t0 1500000000)
+      z2 <- on-zero-window gs cds1 (wrapping-add-u64 t0 2000000000)
+      -- Vector 2: data dribble 100 B/s (< 4096 B/s strict) -> DosCloseImmediate
+      _ <- conn-dos-init-dma cds2 (policy-strict ()) ip t0
+      _ <- conn-enter-writing-resp cds2 t0
+      w0 <- on-write-progress gs cds2 100 (wrapping-add-u64 t0 500000000)
+      w1 <- on-write-progress gs cds2 100 (wrapping-add-u64 t0 1200000000)
+      tel <- dos-telemetry-snapshot gs
+      _ <- guard-destroy gs
+      verdict-is-allow z0 && verdict-is-allow z1 && verdict-eq z2 (close-immediate ())
+        && verdict-is-allow w0 && verdict-eq w1 (close-immediate ())
+        && eq-u64 tel.slow-read 2
+
+  -- =====================================================================
+  -- D. IDLE KEEP-ALIVE EXHAUSTION & MAX_REQUESTS_PER_CONN
+  -- =====================================================================
+  ok-idle-keepalive <- do
+    let pol = with-idle-timeout 15000000000 3 (policy-strict ())
+    case guard-new pol 256 of
+      None -> False
+      Some g -> do
+        let ip = ip-v4 0x0A040101
+        _ <- conn-dos-init-dma cds1 pol ip t0
+        _ <- conn-enter-idle cds1 t0
+        k0 <- check-tick g cds1 (wrapping-add-u64 t0 14000000000)
+        k1 <- check-tick g cds1 (wrapping-add-u64 t0 15000000000)
+        -- max_requests_per_conn = 3: req 1 & 2 allow, req 3 -> DosCloseAfterResp
+        _ <- conn-dos-init-dma cds2 pol ip t0
+        r1 <- on-request-start g cds2 t0
+        r2 <- on-request-start g cds2 t0
+        r3 <- on-request-start g cds2 t0
+        tel <- dos-telemetry-snapshot g
+        _ <- guard-destroy g
+        verdict-is-allow k0 && verdict-eq k1 (close-immediate ())
+          && verdict-is-allow r1 && verdict-is-allow r2
+          && verdict-eq r3 (close-after-resp ())
+          && eq-u64 tel.idle-timeout 1
+
+  -- =====================================================================
+  -- E. PER-IP CONN CAP, GCRA RATE FLOOD, IPv6 /64, & 10,000 SPOOFED IPs
+  -- =====================================================================
+  ok-per-ip-and-spoof <- case guard-new (policy-strict ()) 1024 of
+    None -> False
+    Some g -> do
+      let att-ip = ip-v4 0x0A050101
+      let good-ip = ip-v4 0x0A050102
+      -- Strict: max_conns_per_ip = 32, conn_burst = 40 -> 32 open allowed, 33rd -> 429
+      opened <- accept-n-same-ip g att-ip t0 32 0
+      over-cap <- on-accept g att-ip t0
+      -- Innocent IP completely unaffected!
+      innocent <- on-accept g good-ip t0
+      _ <- on-close g good-ip
+      -- Another attacker IP tests GCRA conn burst (40 allowed at t0, 41st -> 429, +50ms -> allow!)
+      let flood-ip = ip-v4 0x0A050103
+      bursted <- accept-close-burst g flood-ip t0 40 0
+      over-rate <- on-accept g flood-ip t0
+      recovered <- on-accept g flood-ip (wrapping-add-u64 t0 50000000)
+      _ <- on-close g flood-ip
+      -- IPv6 /64 subnet bucketing: same prefix shares bucket
+      let v6a = ip-v6-slash64 0x20010DB8CAFE0001
+      let v6b = ip-v6-slash64 0x20010DB8CAFE0001
+      let v6-same = ip-eq v6a v6b
+      -- 10,000 spoofed random IPs into 1024-bucket table -> 0 exhaustion, evictions > 0!
+      spoof-ok <- spoofed-ip-flood g 0 10000 (wrapping-add-u64 t0 sec) 0
+      tel <- dos-telemetry-snapshot g
+      _ <- guard-destroy g
+      eq-u32 opened 32 && verdict-eq over-cap (reject429 ())
+        && verdict-is-allow innocent
+        && eq-u32 bursted 40 && verdict-eq over-rate (reject429 ())
+        && verdict-is-allow recovered
+        && v6-same
+        && eq-u32 spoof-ok 10000
+        && gt-u64 tel.ip-evictions 0
+        && eq-u64 tel.per-ip-conn-cap 1
+        && eq-u64 tel.per-ip-rate 1
+
+  -- =====================================================================
+  -- F. HTTP/2 RAPID RESET, CTRL FLOOD, CONTINUATION, EMPTY FRAMES, BOMB
+  -- =====================================================================
+  ok-h2 <- case guard-new (policy-strict ()) 256 of
+    None -> False
+    Some g -> do
+      let ip = ip-v4 0x0A060101
+      _ <- conn-dos-init-dma cds1 (policy-strict ()) ip t0
+      -- Rapid Reset: burst=20, rate=10/s -> 20 allowed, 21st GOAWAY, +100ms refills 1!
+      r-ok <- h2-reset-burst-loop g cds1 t0 20 0
+      r-rej <- on-h2-reset g cds1 t0
+      r-refill <- on-h2-reset g cds1 (wrapping-add-u64 t0 100000000)
+      -- Control frames: 60 allowed, 61st GOAWAY
+      c-ok <- h2-ctrl-burst-loop g cds1 t0 60 0
+      c-rej <- on-h2-ctrl g cds1 t0
+      -- CONTINUATION flood: max=6 -> 6 allowed, 7th GOAWAY
+      ct1 <- on-h2-continuation g cds1 False
+      ct2 <- on-h2-continuation g cds1 False
+      ct3 <- on-h2-continuation g cds1 False
+      ct4 <- on-h2-continuation g cds1 False
+      ct5 <- on-h2-continuation g cds1 False
+      ct6 <- on-h2-continuation g cds1 False
+      ct7 <- on-h2-continuation g cds1 False
+      -- Empty frames: max=3 -> 3 allowed, 4th GOAWAY; non-empty resets
+      ef1 <- on-h2-empty-frame g cds1 True
+      ef2 <- on-h2-empty-frame g cds1 True
+      ef3 <- on-h2-empty-frame g cds1 True
+      ef4 <- on-h2-empty-frame g cds1 True
+      ef-rst <- on-h2-empty-frame g cds1 False
+      ef5 <- on-h2-empty-frame g cds1 True
+      -- Concurrent streams: 64 allowed, 65 GOAWAY
+      cs-ok <- check-h2-concurrent-streams g 64
+      cs-rej <- check-h2-concurrent-streams g 65
+      -- HPACK/QPACK decompression bomb: max=16384 -> 16384 ok, +1 -> 431!
+      db1 <- on-decompressed-headers g cds1 16384 False
+      db2 <- on-decompressed-headers g cds1 1 False
+      tel <- dos-telemetry-snapshot g
+      _ <- guard-destroy g
+      eq-u32 r-ok 20 && verdict-eq r-rej (goaway-enhance-your-calm ()) && verdict-is-allow r-refill
+        && eq-u32 c-ok 60 && verdict-eq c-rej (goaway-enhance-your-calm ())
+        && verdict-is-allow ct1 && verdict-is-allow ct2 && verdict-is-allow ct3
+        && verdict-is-allow ct4 && verdict-is-allow ct5 && verdict-is-allow ct6
+        && verdict-eq ct7 (goaway-enhance-your-calm ())
+        && verdict-is-allow ef1 && verdict-is-allow ef2 && verdict-is-allow ef3
+        && verdict-eq ef4 (goaway-enhance-your-calm ())
+        && verdict-is-allow ef-rst && verdict-is-allow ef5
+        && verdict-is-allow cs-ok && verdict-eq cs-rej (goaway-enhance-your-calm ())
+        && verdict-is-allow db1 && verdict-eq db2 (reject431 ())
+        && eq-u64 tel.h2-flood 5
+        && eq-u64 tel.header-bomb 1
+
+  -- =====================================================================
+  -- G. QUIC INITIAL FLOOD -> AUTO STATELESS RETRY ACTIVATION & DRAIN
+  -- =====================================================================
+  ok-quic <- case guard-new (policy-strict ()) 512 of
+    None -> False
+    Some g -> do
+      -- Strict: max_handshakes=128, retry_threshold_pct=20% -> 26 handshakes activates Retry!
+      n25 <- quic-initial-loop g 0 25 t0 0
+      r-before <- should-require-quic-retry g
+      -- 26th pushes in_flight to 26 (26*100=2600 >= 128*20=2560) -> activates Retry!
+      v26 <- on-quic-initial g (ip-v4 0x0C001000) t0 False
+      r-after <- should-require-quic-retry g
+      -- 27th without token rejected (must send Stateless Retry); with valid token allowed!
+      v27-no-tok <- on-quic-initial g (ip-v4 0x0C001001) t0 False
+      v27-with-tok <- on-quic-initial g (ip-v4 0x0C001002) t0 True
+      -- Drain 2 handshakes (27 -> 25) -> Retry automatically deactivates!
+      _ <- quic-done-loop g 2
+      r-drained <- should-require-quic-retry g
+      tel <- dos-telemetry-snapshot g
+      _ <- guard-destroy g
+      eq-u32 n25 25 && not r-before && verdict-is-allow v26 && r-after
+        && verdict-eq v27-no-tok (close-immediate ())
+        && verdict-is-allow v27-with-tok
+        && not r-drained
+        && ge-u64 tel.quic-retry-triggered 2
+
+  -- =====================================================================
+  -- H. WEBSOCKET FRAGMENTATION & MESSAGE BOMB
+  -- =====================================================================
+  ok-ws <- case guard-new (policy-strict ()) 256 of
+    None -> False
+    Some g -> do
+      let ip = ip-v4 0x0A080101
+      _ <- conn-dos-init-dma cds1 (policy-strict ()) ip t0
+      -- Oversized single frame (> 16384B) -> DosCloseImmediate
+      w-big <- on-ws-fragment g cds1 16385 True
+      -- 16 small fragments allowed, 17th -> DosCloseImmediate
+      fr-ok <- ws-frag-loop g cds1 100 16 0
+      fr-rej <- on-ws-fragment g cds1 100 False
+      -- Message bytes bomb: 16 x 16384 = 262144 allowed? No, test > 262144 via custom 32 frags
+      let pol2 = with-ws-limits 32768 65536 32 (policy-strict ())
+      _ <- guard-set-policy g pol2
+      _ <- conn-dos-init-dma cds2 pol2 ip t0
+      m1 <- on-ws-fragment g cds2 32768 False
+      m2 <- on-ws-fragment g cds2 32768 False
+      m3 <- on-ws-fragment g cds2 1 True
+      tel <- dos-telemetry-snapshot g
+      _ <- guard-destroy g
+      verdict-eq w-big (close-immediate ())
+        && eq-u32 fr-ok 16 && verdict-eq fr-rej (close-immediate ())
+        && verdict-is-allow m1 && verdict-is-allow m2
+        && verdict-eq m3 (close-immediate ())
+        && eq-u64 tel.ws-flood 3
+
+  -- =====================================================================
+  -- I. ADAPTIVE 90% OVERLOAD SHEDDING & HTTP/1.1 REJECTION RESPONSES
+  -- =====================================================================
+  ok-shed-and-wire <- do
+    let pol = with-overload-shed 90 (with-max-conns 100 100 (policy-default ()))
+    case guard-new pol 512 of
+      None -> False
+      Some g -> do
+        n90 <- open-distinct-ips g 0 90 t0 0
+        v91 <- on-accept g (ip-v4 0x0D009999) t0
+        tel <- dos-telemetry-snapshot g
+        _ <- guard-destroy g
+        w408 <- write-rejection-http1-dma (reject408 ()) tx-buf 0 256
+        ok408 <- gt-u32 w408 0 && dma-contains-str tx-buf w408 "HTTP/1.1 408 Request Timeout"
+        w413 <- write-rejection-http1-dma (reject413 ()) tx-buf 0 256
+        ok413 <- gt-u32 w413 0 && dma-contains-str tx-buf w413 "HTTP/1.1 413 Content Too Large"
+        w429 <- write-rejection-http1-dma (reject429 ()) tx-buf 0 256
+        ok429 <- gt-u32 w429 0 && dma-contains-str tx-buf w429 "HTTP/1.1 429 Too Many Requests" && dma-contains-str tx-buf w429 "Retry-After: 1"
+        w431 <- write-rejection-http1-dma (reject431 ()) tx-buf 0 256
+        ok431 <- gt-u32 w431 0 && dma-contains-str tx-buf w431 "HTTP/1.1 431 Request Header Fields Too Large"
+        w503 <- write-rejection-http1-dma (reject503 ()) tx-buf 0 256
+        ok503 <- gt-u32 w503 0 && dma-contains-str tx-buf w503 "HTTP/1.1 503 Service Unavailable" && dma-contains-str tx-buf w503 "Retry-After: 1"
+        eq-u32 n90 90 && verdict-eq v91 (reject503 ()) && eq-u64 tel.load-shed 1
+          && ok408 && ok413 && ok429 && ok431 && ok503
+
+  -- =====================================================================
+  -- J. HASHDoS KEYED SEED DIVERGENCE VIA `EntropyOps`
+  -- =====================================================================
+  ok-hashdos <- test-entropy-seed-divergence
+
+  _ <- engine-dma-free slab 8192
+  if not ok-slowloris then 11
+    else if not ok-slow-post then 12
+    else if not ok-slow-read then 13
+    else if not ok-idle-keepalive then 14
+    else if not ok-per-ip-and-spoof then 15
+    else if not ok-h2 then 16
+    else if not ok-quic then 17
+    else if not ok-ws then 18
+    else if not ok-shed-and-wire then 19
+    else if not ok-hashdos then 20
+    else 0

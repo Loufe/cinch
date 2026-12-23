@@ -1,0 +1,86 @@
+-- Effect.State: state threaded through one mutable cell.
+--
+-- `run-state s action` makes a fresh `Data.Mutable.Var` holding `s` in a
+-- private region `r`, passes it to `action`, and returns the action's
+-- result with the final state. Inside, `get`, `put`, `modify`, `gets` and
+-- `state` read and write that cell directly: there is no handler frame
+-- and no continuation, and each operation is one slot read or write in
+-- the `Mut r` row.
+--
+--   count-leaves: forall r. Var r Nat -> Tree -> [Mut r] Unit
+--   count-leaves counter t = case t of
+--     Leaf -> modify counter (\n -> n + 1)
+--     Node l r -> do
+--       count-leaves counter l
+--       count-leaves counter r
+--
+--   leaves: Tree -> Nat
+--   leaves t = exec-state 0 (\counter -> count-leaves counter t)
+--
+-- Migrating state-passing code. A function written as `s -> (a, s)` runs
+-- inside a `run-state` block through `state`, and a cell computation runs
+-- from state-passing code through `run-state`, so a pass can move to the
+-- cell one function at a time:
+--
+--   step: Input -> Store -> (Output, Store)          -- unchanged caller
+--   step input st = run-state st (\cell -> step-in cell input)
+--
+--   step-in: forall r. Var r Store -> Input -> [Mut r] Output
+--   step-in cell input = do
+--     a <- state cell (legacy-helper input)          -- unchanged callee
+--     ...
+--
+-- `modify` and `state` move the value out of the cell and back
+-- (`var-modify`/`var-modify-with`), so a uniquely held state is updated in
+-- place; `get` shares it with the cell, so prefer `gets` for a projection.
+--
+-- Named refusals: the region is private to `run-state` (the cell cannot
+-- escape); the state is not shared across tasks (`Effect.Stm` is the
+-- shared cell); and a `run-state` block has no other effects in its row.
+
+import data/core
+import data/mutable (run-mut)
+import data/mutable/var (Var, modify-with, new, read, write)
+import data/mutable/var as var
+
+export get, put, modify, gets, state, run, eval, exec
+
+-- | The current state.
+get: forall r s. Var r s -> [Mut r] s
+get cell = read cell
+
+-- | Replace the state.
+put: forall r s. Var r s -> s -> [Mut r] Unit
+put cell s = write cell s
+
+-- | Update the state in place.
+modify: forall r s. Var r s -> (s -> s) -> [Mut r] Unit
+modify cell f = var/modify cell f
+
+-- | A projection of the current state.
+gets: forall r s a. Var r s -> (s -> a) -> [Mut r] a
+gets cell f = f (read cell)
+
+-- | Run a state-passing step against the current state: its result is
+-- returned and its final state stored.
+state: forall r s a. Var r s -> (s -> (a, s)) -> [Mut r] a
+state cell f = modify-with cell f
+
+-- | Run `action` on a fresh cell holding `s`; the result and the final
+-- state.
+run: forall s a. s -> (forall (r: Region). Var r s -> [Mut r] a) -> (a, s)
+run s action = run-mut (do
+  cell <- new s
+  result <- action cell
+  final <- read cell
+  (result, final))
+
+-- | The result alone.
+eval: forall s a. s -> (forall (r: Region). Var r s -> [Mut r] a) -> a
+eval s action = case run s action of
+  (result, _) -> result
+
+-- | The final state alone.
+exec: forall s a. s -> (forall (r: Region). Var r s -> [Mut r] a) -> s
+exec s action = case run s action of
+  (_, final) -> final

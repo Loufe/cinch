@@ -4,102 +4,102 @@ mod common;
 #[test]
 fn source_refinements_check_actual_values_and_preserve_effects() {
     let dir = common::project("source_refinements", &[
-        ("Cinch.Ast.cinch", include_str!("../../compiler/Cinch.Ast.cinch")),
-        ("Cinch.Report.cinch", include_str!("../../compiler/Cinch.Report.cinch")),
-        ("Cinch.Check.cinch", include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.Resolve.cinch", include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
+        ("cinch/ast.cinch", include_str!("../../compiler/cinch/ast.cinch")),
+        ("cinch/report.cinch", include_str!("../../compiler/cinch/report.cinch")),
+        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/resolve.cinch", include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.SourceRefinements.cinch")),
     ]);
     let exe = common::build_refinement_checker(&dir, "source-refinements").expect("build the Cinch source refinement checker");
     let cases = [
-        ("opaque cannot replace builtin Nat", "opaque type Nat :: Type", 4, "cannot redefine a builtin type"),
-        ("opaque cannot replace builtin Scope", "opaque type Scope :: Type", 4, "cannot redefine a builtin type"),
-        ("opaque abstract identity", "opaque type Handle a :: Type\n  keep :: forall a. Handle a -> Handle a\n  keep x = x", 0, ""),
-        ("opaque carrier is not a literal", "opaque type Handle :: Type\n  bad :: Handle\n  bad = 0", 4, "type mismatch"),
-        ("opaque carrier cannot justify empty case", "opaque type Handle :: Type\n  bad :: Handle -> Nat\n  bad h = case h of {}", 4, "non-exhaustive"),
-        ("opaque identities remain distinct", "opaque type First :: Type\n  opaque type Second :: Type\n  bad :: First -> Second\n  bad x = x", 4, "type mismatch"),
-        ("opaque application checks parameter kind", "opaque type Handle a :: Type\n  bad :: Handle 0 -> Nat\n  bad h = 0", 4, "kind"),
-        ("opaque value parameter", "opaque type Mark (n :: Nat) :: Type\n  keep :: forall (n :: Nat). Mark n -> Mark n\n  keep x = x", 0, ""),
-        ("opaque higher kind parameter", "opaque type Wrap (f :: Type -> Type) :: Type\n  keep :: forall (f :: Type -> Type). Wrap f -> Wrap f\n  keep x = x", 0, ""),
-        ("bare structural NonZero", "positive :: refined NonZero Nat\n  positive = 1", 0, ""),
-        ("parenthesized structural NonZero", "positive :: refined (NonZero) Nat\n  positive = 1", 0, ""),
-        ("bare structural NonZero signed", "negative :: refined NonZero Int\n  negative = -1", 0, ""),
-        ("bare NonZero cannot accept zero", "bad :: refined NonZero Nat\n  bad = 0", 4, "refinement predicate is not established"),
-        ("bare NonZero does not capture argument", "bad :: (n :: Nat) -> refined NonZero Nat\n  bad n = 0", 4, "refinement predicate is not established"),
-        ("bare NonZero rejects Boolean carrier", "bad :: refined NonZero Bool\n  bad = True", 4, "`NonZero` decides numeric values (`Nat`, `Int`, machine integers, `F32`, `F64`), not `Bool`"),
-        ("certified refined argument dependent result", "below :: (d :: refined (n > 0) Nat) -> refined (out < d) Nat\n  below d = 0\n  use :: refined (r < 3) Nat\n  use = below 3", 0, ""),
-        ("certified argument witness survives result let", "below :: (d :: refined (n > 0) Nat) -> refined (out < d) Nat\n  below d = 0\n  use :: refined (r < 3) Nat\n  use = let value = below 3 in value", 0, ""),
-        ("certified argument result projects to carrier", "below :: (d :: refined (n > 0) Nat) -> refined (out < d) Nat\n  below d = 0\n  use :: Nat\n  use = below 3", 0, ""),
-        ("certified argument witness survives ordinary let", "below :: (d :: refined (n > 0) Nat) -> refined (out < d) Nat\n  below d = 0\n  use :: Nat\n  use = let value = below 3 in value", 0, ""),
-        ("certified argument cannot accept zero", "below :: (d :: refined (n > 0) Nat) -> refined (out < d) Nat\n  below d = 0\n  bad :: Nat\n  bad = below 0", 4, "refinement predicate is not established"),
-        ("certified argument retains call effect", "below :: (d :: refined (n > 0) Nat) ->{Diverge} refined (out < d) Nat\n  below d = 0\n  use :: Unit ->{Diverge} refined (r < 3) Nat\n  use unit = below 3", 0, ""),
-        ("certified argument cannot erase call effect", "below :: (d :: refined (n > 0) Nat) ->{Diverge} refined (out < d) Nat\n  below d = 0\n  bad :: Nat\n  bad = below 3", 4, "effect"),
-        ("call result reversed bound", "under :: (limit :: Nat) -> refined (limit >= out) Nat\n  under limit = 0\n  use :: refined (r <= 4) Nat\n  use = under 4", 0, ""),
-        ("call bound cannot strengthen from implementation", "under :: (limit :: Nat) -> refined (limit >= out) Nat\n  under limit = 0\n  bad :: refined (r < 4) Nat\n  bad = under 4", 4, "does not flow to the target"),
-        ("call bound cannot use another argument identity", "under :: (limit :: Nat) -> refined (limit >= out) Nat\n  under limit = 0\n  bad :: (a :: Nat) -> (b :: Nat) -> refined (out <= a) Nat\n  bad a b = under b", 4, "refinement predicate is not established"),
-        ("effectful result weakening retains row", "next :: Unit ->{Diverge} refined (r > 0) Nat\n  next unit = 1\n  use :: Unit ->{Diverge} refined (out >= 0) Nat\n  use unit = next unit", 0, ""),
-        ("effectful result weakening cannot erase row", "next :: Unit ->{Diverge} refined (r > 0) Nat\n  next unit = 1\n  bad :: Unit -> refined (out >= 0) Nat\n  bad unit = next unit", 4, "effect"),
-        ("named refined parameter dependent result", "keep :: (n :: refined (r > 0) Nat) -> refined (out == n) Nat\n  keep n = n", 0, ""),
-        ("named refined parameter dependent call", "keep :: (n :: refined (r > 0) Nat) -> refined (out == n) Nat\n  keep n = n\n  use :: (m :: refined (r > 0) Nat) -> refined (out == m) Nat\n  use m = keep m", 0, ""),
-        ("dependent arithmetic retains projection", "copy :: (n :: Nat) -> refined (out == n) Nat\n  copy n = n\n  use :: (m :: refined (r > 0) Nat) -> refined (out == m + 1) Nat\n  use m = copy (m + 1)", 0, ""),
-        ("dependent refined argument cannot borrow another identity", "bad :: (n :: refined (r > 0) Nat) -> (m :: refined (r > 0) Nat) -> refined (out == n) Nat\n  bad n m = m", 4, "refinement predicate is not established"),
-        ("mixed Nat Int contract", "keep :: using (n < i) => (n :: Nat) -> (i :: Int) -> refined (out > n) Int\n  keep n i = i", 0, ""),
-        ("mixed Nat Int contract cannot strengthen", "bad :: using (n <= i) => (n :: Nat) -> (i :: Int) -> refined (out > n) Int\n  bad n i = i", 4, "refinement predicate is not established"),
-        ("fixed integer comparison contract", "keep :: using (n > 0) => (n :: I64) -> refined (out > 0) I64\n  keep n = n", 0, ""),
-        ("fixed integer needs evidence", "bad :: (n :: I64) -> refined (out > 0) I64\n  bad n = n", 4, "refinement predicate is not established"),
-        ("fixed integer arithmetic needs result evidence", "bad :: (n :: I64) -> refined (out > n + 1) I64\n  bad n = n", 4, "refinement predicate is not established"),
-        ("type arithmetic is mathematical at the signed limit", "need :: using (n + 1 > n) => (n :: I64) -> I64\n  need n = n\n  edge :: I64\n  edge = need (9223372036854775807 :: I64)", 0, ""),
-        ("type arithmetic cannot use wrapping at the signed limit", "need :: using (n + 1 <= n) => (n :: I64) -> I64\n  need n = n\n  bad :: I64\n  bad = need (9223372036854775807 :: I64)", 4, "precondition is not established"),
-        ("generic result proof", "keep :: forall a. a -> refined (True) a\n  keep x = x", 0, ""),
-        ("generic refined identity", "keep :: forall a. refined (True) a -> refined (True) a\n  keep x = x", 0, ""),
-        ("non-comparison point needs explicit projection", "bad :: forall a. refined (True) a -> a\n  bad x = x", 4, "type mismatch"),
-        ("literal", "one :: refined (r > 0) Nat\n  one = 1", 0, ""),
-        ("integer literal", "one :: refined (r < 0) Int\n  one = -1", 0, ""),
-        ("global preserves result", "one :: refined (r > 0) Nat\n  one = 1\n  use :: refined (out > 0) Nat\n  use = one", 0, ""),
-        ("global numeric projection", "one :: refined (r > 0) Nat\n  one = 1\n  use :: Nat\n  use = one", 0, ""),
-        ("positive successor", "next :: Nat -> refined (r > 0) Nat\n  next n = n + 1", 0, ""),
-        ("branch evidence", "positive :: Nat -> refined (r > 0) Nat\n  positive n = if n > 0 then n else 1", 0, ""),
-        ("case branches", "choose :: Bool -> refined (r > 0) Nat\n  choose flag = case flag of True -> 1; False -> 2", 0, ""),
-        ("guard evidence", "positive :: Int -> refined (r > 0) Int\n  positive n | n > 0 = n\n  positive _ = 1", 0, ""),
-        ("let within expected result", "positive :: Nat -> refined (r > 0) Nat\n  positive n = let one = (1 :: Nat) in one", 0, ""),
-        ("local preserves refinement", "keep :: refined (r > 0) Nat -> refined (out > 0) Nat\n  keep n = n", 0, ""),
-        ("comparison weakening", "weaken :: refined (r > 0) Nat -> refined (out >= 0) Nat\n  weaken n = n", 0, ""),
-        ("numeric parameter projection", "plain :: refined (r > 0) Nat -> Nat\n  plain n = n", 0, ""),
-        ("refined arithmetic", "next :: Nat -> refined (r > 0) Nat\n  next n = n + 1\n  previous :: Nat -> Nat\n  previous n = let value = next n in value - 1", 0, ""),
-        ("refined comparison", "positive :: refined (r > 0) Nat -> Bool\n  positive n = n > 0", 0, ""),
-        ("refined equality", "zero :: refined (r > 0) Nat -> Bool\n  zero n = n == 0", 0, ""),
-        ("higher order result", "apply :: (Nat -> refined (r > 0) Nat) -> Nat -> refined (out > 0) Nat\n  apply f n = f n", 0, ""),
-        ("declared assumption", "keep :: using (n > 0) => (n :: Nat) -> refined (r > 0) Nat\n  keep n = n", 0, ""),
-        ("dependent result", "next :: (n :: Nat) -> refined (r > n) Nat\n  next n = n + 1", 0, ""),
-        ("effectful caller retains row", "next :: Unit ->{Diverge} refined (r > 0) Nat\n  next unit = 1\n  use :: Unit ->{Diverge} Nat\n  use unit = next unit", 0, ""),
-        ("own operator gives no mathematical fact", "infix 3 >\n  (>) :: Nat -> Nat -> Bool\n  (>) x y = True\n  bad :: Nat -> refined (r > 0) Nat\n  bad n = if n > 0 then n else 1", 4, "refinement predicate is not established"),
+        ("opaque cannot replace builtin Nat", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_2"), 4, "cannot redefine a builtin type"),
+        ("opaque cannot replace builtin Scope", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_3"), 4, "cannot redefine a builtin type"),
+        ("opaque abstract identity", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_4"), 0, ""),
+        ("opaque carrier is not a literal", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_63"), 4, common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_5")),
+        ("opaque carrier cannot justify empty case", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_6"), 4, "non-exhaustive"),
+        ("opaque identities remain distinct", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_7"), 4, common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_8")),
+        ("opaque application checks parameter kind", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_9"), 4, "kind"),
+        ("opaque value parameter", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_10"), 0, ""),
+        ("opaque higher kind parameter", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_11"), 0, ""),
+        ("bare structural NonZero", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_64"), 0, ""),
+        ("parenthesized structural NonZero", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_65"), 0, ""),
+        ("bare structural NonZero signed", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_66"), 0, ""),
+        ("bare NonZero cannot accept zero", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_67"), 4, "refinement predicate is not established"),
+        ("bare NonZero does not capture argument", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_12"), 4, "refinement predicate is not established"),
+        ("bare NonZero rejects Boolean carrier", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_68"), 4, "`NonZero` decides numeric values (`Nat`, `Int`, machine integers, `F32`, `F64`), not `Bool`"),
+        ("certified refined argument dependent result", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_13"), 0, ""),
+        ("certified argument witness survives result let", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_14"), 0, ""),
+        ("certified argument result projects to carrier", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_15"), 0, ""),
+        ("certified argument witness survives ordinary let", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_16"), 0, ""),
+        ("certified argument cannot accept zero", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_17"), 4, "refinement predicate is not established"),
+        ("certified argument retains call effect", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_18"), 0, ""),
+        ("certified argument cannot erase call effect", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_19"), 4, "effect"),
+        ("call result reversed bound", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_20"), 0, ""),
+        ("call bound cannot strengthen from implementation", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_21"), 4, "does not flow to the target"),
+        ("call bound cannot use another argument identity", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_22"), 4, "refinement predicate is not established"),
+        ("effectful result weakening retains row", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_23"), 0, ""),
+        ("effectful result weakening cannot erase row", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_24"), 4, "effect"),
+        ("named refined parameter dependent result", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_25"), 0, ""),
+        ("named refined parameter dependent call", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_26"), 0, ""),
+        ("dependent arithmetic retains projection", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_27"), 0, ""),
+        ("dependent refined argument cannot borrow another identity", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_69"), 4, "refinement predicate is not established"),
+        ("mixed Nat Int contract", "keep: (n < i) => (n: Nat) -> (i: Int) -> { out: Int | out > n }\n  keep n i = i", 0, ""),
+        ("mixed Nat Int contract cannot strengthen", "bad: (n <= i) => (n: Nat) -> (i: Int) -> { out: Int | out > n }\n  bad n i = i", 4, "refinement predicate is not established"),
+        ("fixed integer comparison contract", "keep: (n > 0) => (n: I64) -> { out: I64 | out > 0 }\n  keep n = n", 0, ""),
+        ("fixed integer needs evidence", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_28"), 4, "refinement predicate is not established"),
+        ("fixed integer arithmetic needs result evidence", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_29"), 4, "refinement predicate is not established"),
+        (common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_30"), "need: (n + 1 > n) => (n: I64) -> I64\n  need n = n\n  edge: I64\n  edge = need (9223372036854775807: I64)", 0, ""),
+        (common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_31"), "need: (n + 1 <= n) => (n: I64) -> I64\n  need n = n\n  bad: I64\n  bad = need (9223372036854775807: I64)", 4, "precondition is not established"),
+        ("generic result proof", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_32"), 0, ""),
+        ("generic refined identity", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_33"), 0, ""),
+        ("non-comparison point needs explicit projection", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_34"), 4, common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_35")),
+        ("literal", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_70"), 0, ""),
+        ("integer literal", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_71"), 0, ""),
+        ("global preserves result", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_72"), 0, ""),
+        ("global numeric projection", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_73"), 0, ""),
+        ("positive successor", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_36"), 0, ""),
+        ("branch evidence", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_37"), 0, ""),
+        ("case branches", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_38"), 0, ""),
+        ("guard evidence", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_39"), 0, ""),
+        ("let within expected result", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_40"), 0, ""),
+        ("local preserves refinement", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_41"), 0, ""),
+        ("comparison weakening", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_42"), 0, ""),
+        ("numeric parameter projection", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_43"), 0, ""),
+        ("refined arithmetic", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_44"), 0, ""),
+        ("refined comparison", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_45"), 0, ""),
+        ("refined equality", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_46"), 0, ""),
+        ("higher order result", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_74"), 0, ""),
+        ("declared assumption", "keep: (n > 0) => (n: Nat) -> { r: Nat | r > 0 }\n  keep n = n", 0, ""),
+        ("dependent result", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_47"), 0, ""),
+        ("effectful caller retains row", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_48"), 0, ""),
+        ("own operator gives no mathematical fact", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_49"), 4, "refinement predicate is not established"),
         // A defined nullary index stays bound to its global even when the result is positive.
-        ("global name is not a result binder", "zeroGlobal :: Nat\n  zeroGlobal = 0\n  bad :: refined (zeroGlobal > 0) Nat\n  bad = 1", 4, "checked-call Main.zeroGlobal"),
-        ("argument name is not a result binder", "bad :: (r :: Nat) -> refined (r > 0) Nat\n  bad n = 1", 4, "refinement predicate is not established"),
-        ("scalar annotation enters typed checking", "one :: Int\n  one = (1 :: refined (r > 0) Int)", 0, ""),
-        ("annotation cannot erase failure", "bad :: Int\n  bad = (0 :: refined (r > 0) Int)", 4, "refinement predicate is not established"),
-        ("ignored annotation stays strict", "bad :: Int\n  bad = let ignored = (0 :: refined (r > 0) Int) in 0", 4, "refinement predicate is not established"),
-        ("zero rejected", "bad :: refined (r > 0) Nat\n  bad = 0", 4, "refinement predicate is not established"),
-        ("negative rejected", "bad :: refined (r > 0) Int\n  bad = -1", 4, "refinement predicate is not established"),
-        ("unproved parameter", "bad :: Nat -> refined (r > 0) Nat\n  bad n = n", 4, "refinement predicate is not established"),
-        ("bad branch", "bad :: Nat -> refined (r > 0) Nat\n  bad n = if n > 0 then n else 0", 4, "refinement predicate is not established"),
-        ("wrong identity", "bad :: Nat -> Nat -> refined (r > 0) Nat\n  bad n m = if m > 0 then n else 1", 4, "refinement predicate is not established"),
-        ("shadowed identity", "bad :: Nat -> refined (r > 0) Nat\n  bad n = if n > 0 then (let n = (0 :: Nat) in n) else 1", 4, "refinement predicate is not established"),
-        ("branch cannot escape", "bad :: Nat -> refined (r > 0) Nat\n  bad n = let ignored = if n > 0 then n else 1 in n", 4, "refinement predicate is not established"),
-        ("unused false definition", "bad :: refined (r > 0) Nat\n  bad = 0\n  safe :: Nat\n  safe = 1", 4, "refinement predicate is not established"),
-        ("strict argument", "need :: refined (r > 0) Nat -> Nat\n  need n = n\n  bad :: Nat\n  bad = let ignored = need 0 in 0", 4, "refinement predicate is not established"),
-        ("weak cannot strengthen", "bad :: refined (r >= 0) Nat -> refined (out > 0) Nat\n  bad n = n", 4, "refinement predicate is not established"),
-        ("unproved float refinement rejected", "bad :: F64 -> refined (r > 0) F64\n  bad n = n", 4, "refinement predicate is not established"),
-        ("ambiguous result names", "bad :: refined (r > 0 && other > 1) Nat\n  bad = 2", 4, "more than one unbound value name"),
-        ("unknown call stays opaque", "bad :: refined (measure r > 0) Nat\n  bad = 1", 4, "index application has no actual defining total body declaration"),
-        ("effect cannot erase", "next :: Unit ->{Diverge} refined (r > 0) Nat\n  next unit = 1\n  bad :: Unit -> Nat\n  bad unit = next unit", 4, "effect"),
+        ("global name is not a result binder", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_75"), 4, "checked-call Main.zeroGlobal"),
+        ("argument name is not a result binder", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_50"), 4, "refinement predicate is not established"),
+        ("scalar annotation enters typed checking", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_76"), 0, ""),
+        ("annotation cannot erase failure", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_77"), 4, "refinement predicate is not established"),
+        ("ignored annotation stays strict", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_78"), 4, "refinement predicate is not established"),
+        ("zero rejected", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_79"), 4, "refinement predicate is not established"),
+        ("negative rejected", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_80"), 4, "refinement predicate is not established"),
+        ("unproved parameter", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_51"), 4, "refinement predicate is not established"),
+        ("bad branch", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_52"), 4, "refinement predicate is not established"),
+        ("wrong identity", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_81"), 4, "refinement predicate is not established"),
+        ("shadowed identity", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_53"), 4, "refinement predicate is not established"),
+        ("branch cannot escape", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_54"), 4, "refinement predicate is not established"),
+        ("unused false definition", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_82"), 4, "refinement predicate is not established"),
+        ("strict argument", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_55"), 4, "refinement predicate is not established"),
+        ("weak cannot strengthen", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_56"), 4, "refinement predicate is not established"),
+        ("unproved float refinement rejected", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_57"), 4, "refinement predicate is not established"),
+        ("ambiguous result names", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_83"), 4, "more than one unbound value name"),
+        ("unknown call stays opaque", common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_84"), 4, "index application has no actual defining total body declaration"),
+        (common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_58"), common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_59"), 4, "effect"),
     ];
     for (name, body, wanted, diagnostic) in cases {
-        let source = format!("module Main where\n  {body}\n  main :: Int\n  main = 0\n");
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_60"), &[("_n_body", &(body).to_string())]);
         std::fs::write(dir.join("source.cinch"), &source).unwrap();
         let output = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
         let report = common::read_output(&dir, "refinement-report.txt");
@@ -115,18 +115,7 @@ fn source_refinements_check_actual_values_and_preserve_effects() {
         ("let temporary = hidden n in if n < 8 then temporary else 6", 4, 0),
         ("if n < 8 then hidden n else 6", 9, 4),
     ] {
-        let source = format!(r#"module Main where
-  hidden :: forall a. a -> Nat
-  hidden value = 6
-  wrap :: Nat -> Nat
-  wrap n = {wrapper}
-  bounds :: Nat -> Nat
-  bounds n = if n < 128 then 1 else {upper}
-  use-bounds :: Nat -> refined (out >= 1 && out <= 4) Nat
-  use-bounds n = bounds n
-  main :: Int
-  main = 0
-"#);
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects"), &[("wrapper", &(wrapper).to_string()), ("upper", &(upper).to_string())]);
         std::fs::write(dir.join("source.cinch"), &source).unwrap();
         let output = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
         let report = common::read_output(&dir, "refinement-report.txt");
@@ -146,7 +135,7 @@ fn source_refinements_check_actual_values_and_preserve_effects() {
             ("erased", String::new(), 4),
             ("distinct", format!("{{{}}}", if effect == "Global" { "Blocking" } else { "Global" }), 4),
         ] {
-            let source = format!("module Main where\n  next :: Unit ->{{{effect}}} Int\n  next unit = 42\n  use :: Unit ->{caller} Int\n  use unit = next unit\n  main :: Int\n  main = 0\n");
+            let source = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_61"), &[("_n_effect", &(effect).to_string()), ("_n_caller", &(caller).to_string())]);
             std::fs::write(dir.join("source.cinch"), &source).unwrap();
             let output = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
             let report = common::read_output(&dir, "refinement-report.txt");
@@ -156,7 +145,7 @@ fn source_refinements_check_actual_values_and_preserve_effects() {
         }
     }
     for label in ["Global Int"] {
-        let source = format!("module Main where\n  bad :: Unit ->{{{label}}} Int\n  bad unit = 42\n  main :: Int\n  main = 0\n");
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_source_refinements", "source_refinements_check_actual_values_and_preserve_effects_62"), &[("_n_label", &(label).to_string())]);
         std::fs::write(dir.join("source.cinch"), source).unwrap();
         let output = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
         assert_eq!(output.status.code(), Some(4), "invalid effect {label}: {}", common::read_output(&dir, "refinement-report.txt"));

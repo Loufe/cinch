@@ -1,12 +1,34 @@
 //! Checked anonymous predicates retain computational argument identity.
 mod common;
 use cinch::interface::Iface;
-const DEFINITION: &str = "module A where\n  import Algebra.Arithmetic (NonZero)\n  export bounded, under, identity, positive, require-positive, below-zero, argument-only, collide, by-positive, fixed\n  bounded :: (limit :: Nat) -> refined (out <= limit) Nat\n  bounded limit = (0 :: Nat)\n  under :: (limit :: Nat) -> refined (limit >= out) Nat\n  under limit = (0 :: Nat)\n  identity :: (x :: Nat) -> refined (out == x) Nat\n  identity x = x\n  positive :: refined NonZero Nat\n  positive = (1 :: Nat)\n  require-positive :: refined (n > 0) Nat -> Nat\n  require-positive n = n\n  below-zero :: refined (n < 0) Int\n  below-zero = (-1 :: Int)\n  argument-only :: (limit :: Nat) -> refined (limit >= 0) Nat\n  argument-only limit = (0 :: Nat)\n  collide :: (cinch-result :: Nat) -> refined (out == cinch-result) Nat\n  collide cinch-result = cinch-result\n  by-positive :: (d :: NonZero Nat) -> refined (r < d) Nat\n  by-positive d = (0 :: Nat)\n  fixed :: refined (n >= 0) I64\n  fixed = (1 :: I64)\n";
-const FACADE: &str = "module Facade where\n  import A (bounded as bound, under, identity, positive as pos, require-positive as need, below-zero, argument-only, collide, by-positive, fixed)\n  export bound, under, identity, pos, need, below-zero, argument-only, collide, by-positive, fixed\n";
+const DEFINITION: &str = "import algebra/arithmetic (NonZero)
+export bounded, under, identity, positive, require-positive, below-zero, argument-only, collide, by-positive, fixed
+bounded: (limit: Nat) -> { out: Nat | out <= limit }
+bounded limit = (0: Nat)
+under: (limit: Nat) -> { out: Nat | limit >= out }
+under limit = (0: Nat)
+identity: (x: Nat) -> { out: Nat | out == x }
+identity x = x
+positive: { n: Nat | NonZero n }
+positive = (1: Nat)
+require-positive: { n: Nat | n > 0 } -> Nat
+require-positive n = n
+below-zero: { n: Int | n < 0 }
+below-zero = (-1: Int)
+argument-only: (limit >= 0) => (limit: Nat) -> Nat
+argument-only limit = (0: Nat)
+collide: (cinch-result: Nat) -> { out: Nat | out == cinch-result }
+collide cinch-result = cinch-result
+by-positive: (d: NonZero Nat) -> { r: Nat | r < d }
+by-positive d = (0: Nat)
+fixed: { n: I64 | n >= 0 }
+fixed = (1: I64)
+";
+fn facade_src() -> &'static str { common::cinch_corpus::source("interface_anonymous_contracts", "facade") }
 fn producer() -> std::path::PathBuf {
     let dir = common::project("anonymous_contract_producer", &[
-        ("A.cinch", DEFINITION), ("Facade.cinch", FACADE),
-        ("Main.cinch", "module Main where\n  import Facade\n  import Data.Bytes\n  main :: Int\n  main = 0\n"),
+        ("A.cinch", DEFINITION), ("Facade.cinch", facade_src()),
+        ("Main.cinch", common::cinch_corpus::source("interface_anonymous_contracts", "producer")),
     ]);
     common::check(&dir, "Main.cinch").expect("check real anonymous refinement definitions");
     dir
@@ -32,17 +54,27 @@ fn checked_anonymous_contracts_survive_facades() {
     assert!(argument_only.scheme.contains("limit >= 0") && !argument_only.scheme.contains("cinch-result"));
     let fixed = get(&a, "fixed").expect("checked machine-value comparisons retain their actual carrier");
     assert!(fixed.scheme.contains("I64") && fixed.scheme.contains(">= 0"), "{}", fixed.scheme);
-    let natural = read("Data.Nat");
-    let remainder = get(&natural, "nat-rem").expect("real checked remainder result closes its refined argument");
-    assert!(remainder.scheme.contains("refined") && remainder.scheme.contains("Algebra.Arithmetic.NonZero"), "{}", remainder.scheme);
-    assert!(remainder.nominals.iter().any(|row| row.identity == "Algebra.Arithmetic.NonZero" && row.refinement.is_some()));
-    let bytes = read("Data.Bytes");
-    let allocated = get(&bytes, "bytes-new").expect("checked byte-length primitive closes the allocation promise");
-    assert_eq!(allocated.scheme, "((n :: Nat) -> (refined ((b.bytesLen cinch-result) == n) Bytes))");
+    let natural = read("data/nat");
+    let remainder = get(&natural, "rem").expect("real checked remainder result closes its refined argument");
+    assert!(remainder.scheme.contains("cinch-result < d") && remainder.scheme.contains("algebra/arithmetic.NonZero Nat"), "{}", remainder.scheme);
+    assert!(remainder.nominals.iter().any(|row| row.identity == "algebra/arithmetic.NonZero" && row.refinement.is_some()));
+    let bytes = read("data/bytes");
+    let allocated = get(&bytes, "new").expect("checked byte-length primitive closes the allocation promise");
+    assert_eq!(allocated.scheme, "((n: Nat) -> { cinch-result: Bytes | (b.bytesLen cinch-result) == n })");
     assert!(allocated.nominals.is_empty(), "kernel observation must not invent a nominal type");
     let mut changed = facade.clone();
     changed.exports.values.iter_mut().find(|v| v.name == "bound").unwrap().resolved.as_mut().unwrap().scheme = bounded.scheme.replace(" <= ", " < ");
     assert_ne!(changed.iface_hash(), facade.iface_hash());
     assert_eq!(Iface::from_json(&facade.to_json()).unwrap(), facade);
+    common::cleanup(&dir);
+}
+
+#[test]
+fn an_argument_only_predicate_cannot_be_a_result_contract() {
+    let dir = common::project("argument_only_result", &[
+        ("Main.cinch", common::cinch_corpus::source("interface_anonymous_contracts", "an_argument_only_predicate_cannot_be_a_result_contract")),
+    ]);
+    let error = common::check_diagnostics(&dir, "Main.cinch").unwrap_err();
+    assert!(error.contains("must mention the refined binder"), "{error}");
     common::cleanup(&dir);
 }

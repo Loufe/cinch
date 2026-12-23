@@ -202,6 +202,16 @@ pub(crate) struct Heap {
 // time (module docs); ownership moves under the `SHARED` lock.
 unsafe impl Sync for Heap {}
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::offset_of!(Heap, pages) == 0);
+    assert!(std::mem::offset_of!(Heap, tally) + std::mem::offset_of!(crate::heap::Tally, credit) == 544);
+    assert!(std::mem::offset_of!(Page, free) == 0);
+    assert!(std::mem::offset_of!(Page, bump) == 8);
+    assert!(std::mem::offset_of!(Page, end) == 16);
+    assert!(std::mem::offset_of!(Page, used) == 24);
+};
+
 /// The class of a `size`-byte request aligned to `align`, or `None` when
 /// the system allocator serves it.
 #[inline(always)]
@@ -561,7 +571,7 @@ impl Drop for Teardown {
         if HOT.sole_thread.load(Relaxed) == crate::sys::thread_word() {
             // A later thread may be given this thread's word.
             HOT.sole_thread.store(SOLE_RETIRED, Release);
-            CINCH_FAST_SOLE_HEAP.store(null_mut(), Release);
+            CINCH_FAST_SOLE_HEAP_V2.store(null_mut(), Release);
         }
         if h as usize > GONE {
             unsafe {
@@ -605,25 +615,42 @@ const SOLE_UNCLAIMED: usize = 0;
 const SOLE_CLAIMING: usize = 2;
 const SOLE_RETIRED: usize = 4;
 
-/// Exported sole-thread heap pointer for generated code's inline freelist
-/// fast path (`@cinch.typed.alloc.ctor.{8,16,24}`). Non-null ONLY while the
-/// process is single-threaded with no active allocation hooks, heap limit,
-/// leak check, RC debug, or alloc stats.
-#[unsafe(no_mangle)]
-pub static CINCH_FAST_SOLE_HEAP: AtomicPtr<Heap> = AtomicPtr::new(null_mut());
+/// Sticky flag set once a second thread is about to spawn (or starts), so
+/// `CINCH_FAST_SOLE_HEAP_V2` can never be re-enabled in a multi-threaded
+/// process while `HOT.sole_thread` remains valid for the main thread.
+static FAST_SOLE_DISABLED: AtomicBool = AtomicBool::new(false);
 
-/// Synchronize [`CINCH_FAST_SOLE_HEAP`] with the current sole-thread and
+/// Exported sole-thread heap pointer for generated code's inline allocator
+/// fast path (`@cinch.typed.alloc.ctor.{8,16,24}`, v2 with `Tally.credit`
+/// accounting at offset 544, per-page freelist pop at offset 0, and inline
+/// bump-pointer `bump < end` allocation at offsets 8/16 — see Chris Wellons,
+/// "Arena allocator tips and tricks", and Travis Downs / Paul Khuong on hot
+/// single-cache-line page headers). Non-null ONLY while the process is
+/// single-threaded in `BATCHED` mode with no active allocation hooks,
+/// explicit heap limit, leak check, RC debug, or alloc stats.
+#[unsafe(no_mangle)]
+pub static CINCH_FAST_SOLE_HEAP_V2: AtomicPtr<Heap> = AtomicPtr::new(null_mut());
+
+/// Permanently disable [`CINCH_FAST_SOLE_HEAP_V2`] before spawning any
+/// second thread that may run generated code.
+pub(crate) fn disable_fast_sole() {
+    FAST_SOLE_DISABLED.store(true, Release);
+    CINCH_FAST_SOLE_HEAP_V2.store(null_mut(), Release);
+}
+
+/// Synchronize [`CINCH_FAST_SOLE_HEAP_V2`] with the current sole-thread and
 /// slow-hook state.
 pub(crate) fn sync_fast_sole_heap() {
     let st = HOT.sole_thread.load(Acquire);
-    if st != SOLE_UNCLAIMED
+    if !FAST_SOLE_DISABLED.load(Acquire)
+        && st != SOLE_UNCLAIMED
         && st != SOLE_CLAIMING
         && st != SOLE_RETIRED
         && crate::heap::inline_alloc_allowed()
     {
-        CINCH_FAST_SOLE_HEAP.store(HOT.sole_heap.load(Relaxed), Release);
+        CINCH_FAST_SOLE_HEAP_V2.store(HOT.sole_heap.load(Relaxed), Release);
     } else {
-        CINCH_FAST_SOLE_HEAP.store(null_mut(), Release);
+        CINCH_FAST_SOLE_HEAP_V2.store(null_mut(), Release);
     }
 }
 
@@ -677,12 +704,12 @@ fn local_slow() -> Option<&'static Heap> {
 
 #[cold]
 fn start() -> Option<&'static Heap> {
-    // If another thread already claimed sole ownership, a second thread is now
-    // starting: permanently disable the single-threaded inline alloc fast path.
+    // Defense in depth: if another thread already claimed sole ownership, a
+    // second thread is now starting, so permanently disable the single-threaded
+    // inline alloc fast path.
     let st = HOT.sole_thread.load(Acquire);
     if st != SOLE_UNCLAIMED && st != SOLE_CLAIMING && st != SOLE_RETIRED && st != crate::sys::thread_word() {
-        HOT.sole_thread.store(SOLE_RETIRED, Release);
-        CINCH_FAST_SOLE_HEAP.store(null_mut(), Release);
+        disable_fast_sole();
     }
     CURRENT.with(|c| c.set(STARTING as *mut Heap));
     // Register the teardown first: registering may allocate, and those
@@ -1018,6 +1045,39 @@ mod tests {
         drop(txs);
         for h in handles {
             h.join().unwrap();
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn page_abi_offsets_and_empty_sentinel_match_inline_bump_ir() {
+        // Must match `@cinch.typed.alloc.ctor.{8,16,24}` in compiler/cinch/runtime-ir/post-pass.cinch
+        // and seed/src/codegen.rs (`typed_alloc_ctor_helpers_ir`).
+        assert_eq!(std::mem::offset_of!(Heap, pages), 0);
+        assert_eq!(
+            std::mem::offset_of!(Heap, tally) + std::mem::offset_of!(crate::heap::Tally, credit),
+            544
+        );
+        assert_eq!(std::mem::offset_of!(Page, free), 0);
+        assert_eq!(std::mem::offset_of!(Page, bump), 8);
+        assert_eq!(std::mem::offset_of!(Page, end), 16);
+        assert_eq!(std::mem::offset_of!(Page, used), 24);
+
+        let emp = empty();
+        unsafe {
+            assert!((*emp).free.is_null());
+            assert!((*emp).bump.is_null());
+            assert!((*emp).end.is_null());
+            assert!((*emp).bump >= (*emp).end);
+            assert_eq!((*emp).used, 0);
+        }
+
+        // Fill an entire 64 KiB page for class 2 (24B: 8B hdr + 16B payload) + rollover onto next page.
+        let blocks_per_page = (PAGE - PAGE_HEADER) / 24;
+        let ptrs: Vec<*mut u8> = (0..(blocks_per_page + 10)).map(|_| take(24)).collect();
+        assert_eq!(ptrs.len(), blocks_per_page + 10);
+        for p in ptrs {
+            give(p);
         }
     }
 }

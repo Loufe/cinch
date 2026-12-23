@@ -1,0 +1,335 @@
+-- | cinch/repl/check: probe checking, stage expansion, scheme rendering,
+-- spanned error formatting, and pure evaluation for the self-hosted REPL.
+
+import algebra/semigroup ((<>))
+import cinch/ast (
+  DFun, Decl, EApp, EArg, EBin, EBinding, EBindingsEnd, ECon, ELet, ELetScope, ELitStr, ELocalEnd,
+  ELocalGroup, ELocalStrict, EQuote, EVar, Expr, Module, PVar, Program, decl-spine, module-decls
+)
+import cinch/check (check-and-retain)
+import cinch/contracts (interface-headers)
+import cinch/core/ops (CoreDefinition)
+import cinch/elaboration (CheckedBinding, checked-name, checked-role, checked-scheme)
+import cinch/eval (eval-expr-in-program, render-value)
+import cinch/export-type (diagnostic-member-name)
+import cinch/infer/proof (elaboration-all-bindings)
+import cinch/meta/driver (has-meta-work, run-meta-program)
+import cinch/parse (parse-program-with-index)
+import cinch/repl/env (ReplEnv, inspect-repl-machines)
+import cinch/report (Diagnostic)
+import cinch/resolve (resolve-program-with)
+import cinch/soa/index (u64-to-nat-clamped)
+import cinch/stage (expand-stages-with-report, explain-expansion-errors)
+import cinch/temporal-mc/types (McMachineReport)
+import cinch/type (
+  Requirement, Scheme, mono, scheme-body, scheme-params, scheme-requirements, thunk-parts
+)
+import cinch/type/pretty (display-type-text)
+import cinch/type/syntax (UType)
+import data/bool as bool
+import data/hash-map (empty)
+import data/list (List, map, nth, reverse)
+import data/nat (saturating-sub)
+import data/option (None, Option, Some)
+import data/string (join, length, to-bytes)
+import text/lex/token (Span, span-col)
+import text/lex/token as token
+import text/parse (Parsed)
+import text/scan (string-contains, string-lines, string-strip)
+import text/show (nat-to-string)
+
+export ProbeResult (..), SessionCheck (..)
+export render-repl-scheme, render-block-error, render-session-diag
+export extract-elab-bindings, lookup-binding-scheme, find-probe-expr
+export check-session-program, check-and-eval-probe
+
+data ProbeResult = {
+  pr-scheme: String,
+  pr-type: UType,
+  pr-value: Option String,
+  pr-eval-error: Option String,
+}
+
+data SessionCheck = {
+  sc-bindings: List (String, String),
+  sc-machines: List McMachineReport,
+  sc-error: Option (Diagnostic, Nat, Nat),
+}
+
+render-repl-scheme: Scheme -> String
+render-repl-scheme sc =
+  let params = scheme-params sc
+      reqs = scheme-requirements sc
+      body = display-type-text (scheme-body sc)
+      pfx = case params of
+        [] -> ""
+        ps -> "forall " <> join (map (\q -> q.name) ps) " " <> ". "
+      rfx = case reqs of
+        [] -> ""
+        rs -> "using (" <> join (map (\r -> let rq = (r: Requirement) in rq.name <> ": " <> display-type-text rq.ty) rs) ", " <> ") => "
+  in pfx <> rfx <> body
+
+extract-elab-bindings: List CheckedBinding -> List (String, String) -> List (String, String)
+extract-elab-bindings bs acc = case bs of
+  [] -> reverse acc
+  b : rest ->
+    let name = checked-name b
+        role = checked-role b
+    in if length name == 0 || role == "body-context" || role == "builtin-syntax" || role == "proof"
+          || role == "checked-bodies" || role == "registration-lookup" || role == "bv-context" || role == "simp-lemma"
+       then extract-elab-bindings rest acc
+       else
+         let txt = render-repl-scheme (checked-scheme b)
+             bare = diagnostic-member-name name
+         in extract-elab-bindings rest ((bare, txt) : acc)
+
+lookup-binding-scheme: String -> List (String, String) -> Option String
+lookup-binding-scheme wanted bs = case bs of
+  [] -> None
+  (nm, ty) : rest -> if nm == wanted then Some ty else lookup-binding-scheme wanted rest
+
+find-checked-binding: String -> List CheckedBinding -> Option CheckedBinding
+find-checked-binding wanted bs = case bs of
+  [] -> None
+  b : rest ->
+    let nm = checked-name b
+        bare = diagnostic-member-name nm
+    in if nm == wanted || bare == wanted then Some b
+       else find-checked-binding wanted rest
+
+spaces: Nat -> String
+spaces n =
+  if n == 0 then ""
+  else " " <> spaces (saturating-sub n 1)
+
+render-block-error: String -> String -> Nat -> Nat -> String
+render-block-error msg block line col =
+  let lnum = if line == 0 then 1 else line
+      cnum = if col == 0 then 1 else col
+      hdr = "error: " <> msg <> "\n  at " <> nat-to-string lnum <> ":" <> nat-to-string cnum
+  in case nth (saturating-sub lnum 1) (string-lines block) of
+    None -> hdr
+    Some src -> hdr <> "\n  " <> src <> "\n  " <> spaces (saturating-sub cnum 1) <> "^"
+
+walk-entry-span: Nat -> Nat -> Nat -> List String -> List Nat -> (String, Nat, Nat)
+walk-entry-span dline base idx entries skips = case entries of
+  [] -> ("", dline, 0)
+  entry : rest ->
+    let elines = case string-lines entry of [] -> 1; xs -> count-list xs
+        skip = case nth idx skips of Some s -> s; None -> 0
+    in if dline < base + elines || (case rest of [] -> True; _ -> False) then
+         (entry, saturating-sub (saturating-sub dline base + 1) skip, skip)
+       else walk-entry-span dline (base + elines) (idx + 1) rest skips
+
+count-list: forall a. List a -> Nat
+count-list xs = case xs of
+  [] -> 0
+  _ : rest -> 1 + count-list rest
+
+render-session-diag: Diagnostic -> List String -> List Nat -> String
+render-session-diag diag entries skips =
+  let dline = u64-to-nat-clamped (token/span-line diag.span)
+      dcol = u64-to-nat-clamped (span-col diag.span)
+      (entry, within, _) = walk-entry-span dline 2 0 entries skips
+      col = saturating-sub dcol 2
+      lnum = if within == 0 then 1 else within
+      cnum = if col == 0 then 1 else col
+  in render-block-error diag.message entry lnum cnum
+
+needs-stage-expansion: String -> Bool
+needs-stage-expansion expr =
+  string-contains "quote-" expr
+  || string-contains "stage" expr
+  || string-contains "eval " expr
+  || string-contains "$(" expr
+
+find-fun-in-decls: String -> List Decl -> Option Expr
+find-fun-in-decls wanted decls = case decls of
+  [] -> None
+  d : rest -> case d of
+    DFun _ nm clauses ->
+      if nm == wanted || diagnostic-member-name nm == wanted then
+        case clauses of
+          (_, body) : _ -> Some body
+          [] -> find-fun-in-decls wanted rest
+      else find-fun-in-decls wanted rest
+    _ -> find-fun-in-decls wanted rest
+
+find-probe-expr: String -> String -> Program -> Option Expr
+find-probe-expr _mod-name fn-name prog = find-probe-in-mods fn-name prog.modules
+
+find-probe-in-mods: String -> List Module -> Option Expr
+find-probe-in-mods fn-name mods = case mods of
+  [] -> None
+  m : rest -> case find-fun-in-decls fn-name (module-decls m) of
+    Some body -> Some body
+    None -> find-probe-in-mods fn-name rest
+
+first-diag-err: List Diagnostic -> Option (Diagnostic, Nat, Nat)
+first-diag-err ds = case ds of
+  [] -> None
+  d : _ -> Some (d, u64-to-nat-clamped (token/span-line d.span), u64-to-nat-clamped (span-col d.span))
+
+quote-inner-text: Expr -> Option String
+quote-inner-text e = case e of
+  EQuote _ inner -> quote-inner-text inner
+  ECon _ "$quote-block" (EArg _ _ (EArg _ _ (EArg _ (ELitStr _ txt) _))) -> Some (string-strip txt)
+  _ -> None
+
+parse-quoted-expr: ReplEnv -> String -> Option Expr
+parse-quoted-expr env text =
+  let src = "module repl-q\n  q = " <> text <> "\n" in
+  case parse-program-with-index "<quote>" (to-bytes src) env.re-fix-headers of
+    Parsed p [] -> find-probe-in-mods "q" p.modules
+    _ -> None
+
+lookup-quote-env: String -> List (String, Expr) -> Option Expr
+lookup-quote-env name qenv = case qenv of
+  [] -> None
+  (k, v) : rest -> if k == name then Some v else lookup-quote-env name rest
+
+#[diverges]
+rewrite-eval-expr: ReplEnv -> List (String, Expr) -> Expr -> Expr
+rewrite-eval-expr env qenv e = case e of
+  ELetScope sp inner -> ELetScope sp (rewrite-eval-expr env qenv inner)
+  ELocalGroup sp (ELocalStrict _ (PVar _ nm) rhs (ELocalEnd _)) body ->
+    case quote-inner-text rhs of
+      Some txt -> case parse-quoted-expr env txt of
+        Some qexpr -> rewrite-eval-expr env ((nm, qexpr) : qenv) body
+        None -> ELocalGroup sp (ELocalStrict sp (PVar sp nm) rhs (ELocalEnd sp)) (rewrite-eval-expr env qenv body)
+      None -> ELocalGroup sp (ELocalStrict sp (PVar sp nm) (rewrite-eval-expr env qenv rhs) (ELocalEnd sp)) (rewrite-eval-expr env qenv body)
+  ELocalGroup sp binds body -> ELocalGroup sp binds (rewrite-eval-expr env qenv body)
+  ELet sp (EBinding _ nm rhs (EBindingsEnd _)) body ->
+    case quote-inner-text rhs of
+      Some txt -> case parse-quoted-expr env txt of
+        Some qexpr -> rewrite-eval-expr env ((nm, qexpr) : qenv) body
+        None -> ELet sp (EBinding sp nm rhs (EBindingsEnd sp)) (rewrite-eval-expr env qenv body)
+      None -> ELet sp (EBinding sp nm (rewrite-eval-expr env qenv rhs) (EBindingsEnd sp)) (rewrite-eval-expr env qenv body)
+  EApp sp (EVar _ "eval") arg ->
+    case arg of
+      EVar _ nm -> case lookup-quote-env nm qenv of
+        Some qexpr -> qexpr
+        None -> EApp sp (EVar sp "eval") (rewrite-eval-expr env qenv arg)
+      _ -> case quote-inner-text arg of
+        Some txt -> case parse-quoted-expr env txt of
+          Some qexpr -> qexpr
+          None -> EApp sp (EVar sp "eval") (rewrite-eval-expr env qenv arg)
+        None -> EApp sp (EVar sp "eval") (rewrite-eval-expr env qenv arg)
+  EBin sp op l r -> EBin sp op (rewrite-eval-expr env qenv l) (rewrite-eval-expr env qenv r)
+  EApp sp f x -> EApp sp (rewrite-eval-expr env qenv f) (rewrite-eval-expr env qenv x)
+  other -> other
+
+rewrite-probe-decls: ReplEnv -> List Decl -> List Decl
+rewrite-probe-decls env ds = case ds of
+  [] -> []
+  d : rest -> case d of
+    DFun sp "__cinch_repl_probe__" clauses ->
+      let next-clauses = map (\pair -> case pair of (ps, body) -> (ps, rewrite-eval-expr env [] body)) clauses in
+      DFun sp "__cinch_repl_probe__" next-clauses : rewrite-probe-decls env rest
+    other -> other : rewrite-probe-decls env rest
+
+rewrite-probe-quotes: ReplEnv -> String -> Program -> Program
+rewrite-probe-quotes env raw-hint prog =
+  if bool/not (string-contains "quote-value" raw-hint) then prog
+  else
+    let mods = map (\m ->
+          let md = (m: Module) in
+          if md.name == "repl-probe" then
+            Module { span = md.span, name = md.name, decls = decl-spine (md.span) (rewrite-probe-decls env (module-decls md)) }
+          else md) prog.modules
+    in Program prog.span mods
+
+maybe-expand: ReplEnv -> String -> Program -> Result (List Diagnostic) Program
+maybe-expand env raw-hint prog0 =
+  let prog = rewrite-probe-quotes env raw-hint prog0
+      after-meta =
+        if has-meta-work prog then
+          case run-meta-program prog empty of
+            (updated, _, []) -> Ok updated
+            (_, _, errs) -> Err errs
+        else Ok prog
+  in case after-meta of
+    Err errs -> Err errs
+    Ok meta-prog ->
+      if bool/not (needs-stage-expansion raw-hint) || string-contains "quote-value" raw-hint then Ok meta-prog
+      else
+        let ifaces = env.re-ifaces
+            resolve-fn = \input -> resolve-program-with input ifaces
+        in case expand-stages-with-report check-and-retain resolve-fn (\_ -> interface-headers ifaces) meta-prog of
+          Err exp-errs -> Err (explain-expansion-errors meta-prog exp-errs)
+          Ok (expanded, _) -> Ok expanded
+
+-- | Check a full session program (loaded modules + repl-session module).
+check-session-program: ReplEnv -> Program -> SessionCheck
+check-session-program env prog =
+  let (resolved, res-errs) = resolve-program-with prog env.re-ifaces in
+  case first-diag-err res-errs of
+    Some err -> SessionCheck [] [] (Some err)
+    None ->
+      let elab = env.re-elab-fn resolved in
+      case first-diag-err elab.errors of
+        Some err -> SessionCheck [] [] (Some err)
+        None ->
+          let bs = extract-elab-bindings (elaboration-all-bindings elab) []
+              ms = inspect-repl-machines env resolved
+          in SessionCheck bs ms None
+
+find-core-probe: String -> List CoreDefinition -> Option CoreDefinition
+find-core-probe wanted defs = case defs of
+  [] -> None
+  d : rest ->
+    if d.name == wanted || diagnostic-member-name d.name == wanted then Some d
+    else find-core-probe wanted rest
+
+-- | Elaborate and (when `do-eval` is True) evaluate a probe program whose
+-- target expression lives at `repl-probe.__cinch_repl_probe__`.
+check-and-eval-probe:
+  ReplEnv ->
+  String ->
+  Bool ->
+  Program ->
+  Result (Diagnostic, Nat, Nat) ProbeResult
+check-and-eval-probe env raw-expr do-eval prog =
+  case maybe-expand env raw-expr prog of
+    Err errs -> case first-diag-err errs of
+      Some err -> Err err
+      None -> Err (Diagnostic "repl" (default-zero-span) "stage expansion failed", 1, 1)
+    Ok expanded ->
+      let (resolved, res-errs) = resolve-program-with expanded env.re-ifaces in
+      case first-diag-err res-errs of
+        Some err -> Err err
+        None ->
+          let elab = env.re-elab-fn resolved in
+          case first-diag-err elab.errors of
+            Some err -> Err err
+            None ->
+              let sc-opt = case find-core-probe "__cinch_repl_probe__" elab.source-core of
+                    Some cd -> Some cd.scheme
+                    None -> case find-checked-binding "__cinch_repl_probe__" (elaboration-all-bindings elab) of
+                      Some cb -> Some (checked-scheme cb)
+                      None -> None
+              in case sc-opt of
+                None -> Err (Diagnostic "repl" (default-zero-span) "the expression does not elaborate", 1, 1)
+                Some sc ->
+                  let raw-ty = scheme-body sc in
+                  case thunk-parts raw-ty of
+                    Some (_, val-ty) ->
+                      let sc-text = render-repl-scheme (mono val-ty) in
+                      Ok (ProbeResult sc-text val-ty None (Some "effectful expression"))
+                    None ->
+                      let sc-text = render-repl-scheme sc in
+                      if bool/not do-eval then
+                        Ok (ProbeResult sc-text raw-ty None None)
+                      else case find-probe-expr "repl-probe" "__cinch_repl_probe__" expanded of
+                        None -> Ok (ProbeResult sc-text raw-ty None (Some "probe body missing"))
+                        Some body ->
+                          case eval-expr-in-program expanded body of
+                            Ok val -> Ok (ProbeResult sc-text raw-ty (Some (render-value val)) None)
+                            Err errs ->
+                              let msg = case errs of
+                                    d : _ -> d.message
+                                    [] -> "evaluation failed"
+                              in Ok (ProbeResult sc-text raw-ty None (Some msg))
+
+default-zero-span: Span
+default-zero-span = Span 0 0 1 1

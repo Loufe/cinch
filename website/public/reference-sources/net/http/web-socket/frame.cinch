@@ -1,0 +1,1373 @@
+-- | Zero-allocation (`#[no-alloc]`) RFC 6455 / RFC 8441 WebSocket handshake,
+-- incremental frame parser, in-place 128-bit SIMD unmasking, strict streaming
+-- UTF-8 validator, and zero-copy headroom frame encoder.
+--
+-- Built directly over `Engine.Simd.Mask` (`ws-mask-dma-in-place`),
+-- `Engine.Types`, `Net.Http.Types`, `Prim.Atomic`, `Prim.SimdExt`, and
+-- `Data.Wide`.
+--
+-- Strict RFC 6455 / Autobahn conformance enforced in `#[no-alloc]` hot paths:
+--   * RFC 6455 §1.3 / §4.2.2 HTTP/1.1 `101 Switching Protocols` handshake with
+--     zero-alloc register SHA-1 + Base64 `Sec-WebSocket-Accept` computation
+--     directly into caller DMA buffers.
+--   * RFC 8441 Extended `CONNECT` (`:protocol = websocket`) validation and
+--     HPACK (`:status: 200`) / QPACK (`:status: 200`) response helpers for
+--     HTTP/2 and HTTP/3 WebSockets.
+--   * Full 7-bit, 16-bit (`126`), and 64-bit (`127`, MSB=0) payload lengths
+--     with configurable `max-frame-size` guard (`1009 Message Too Big`).
+--   * Rejects RSV1/RSV2/RSV3 when no extension is negotiated (`1002`).
+--   * Rejects unmasked client-to-server frames and masked server-to-client
+--     frames (`1002`).
+--   * Rejects fragmented control frames (`FIN=0` on Close/Ping/Pong) and
+--     control frame payloads `> 125` bytes (`1002`).
+--   * Rejects reserved opcodes `3..7` and `0xB..0xF` (`1002`).
+--   * Rejects invalid Close status codes (`< 1000`, `1004`, `1005`, `1006`,
+--     `1015`, `1016..2999`, `>= 5000`, or 1-byte Close payload) (`1002`) and
+--     invalid UTF-8 Close reason text (`1007`).
+--   * Rejects interleaved data fragments (`Cont` without active fragmented
+--     message, or new `Text`/`Binary` while fragmented message in progress)
+--     (`1002`), while allowing interleaved control frames (`Ping`/`Pong`/`Close`).
+--   * Strict streaming RFC 3629 UTF-8 DFA with 16-byte SIMD ASCII fast path
+--     rejecting overlong encodings, UTF-16 surrogates (`U+D800..U+DFFF`),
+--     codepoints `> U+10FFFF`, and truncated multi-byte sequences on `FIN=1`
+--     (`1007 Invalid frame payload data`).
+
+import data/bool
+import data/bytes hiding (len)
+import data/core
+import data/machine
+import data/nat hiding (rem)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import data/wide
+import engine/simd/mask
+import engine/types
+import net/http/types (method-code-connect, Status, status-ok)
+import prim/atomic
+import prim/simd-ext
+import text/base64
+import text/sha1 as sha1
+
+-- Opcodes, parse statuses, close codes, and defaults
+export op-cont, op-text, op-binary, op-close, op-ping, op-pong
+export Opcode, OpCont, OpText, OpBinary, OpClose, OpPing, OpPong, OpReserved
+export opcode-to-u8, opcode-from-u8, opcode-is-control, opcode-is-data, opcode-is-valid
+export parse-ok, parse-need-more, parse-err-protocol, parse-err-invalid-utf8, parse-err-too-big
+export close-normal, close-going-away, close-protocol-error, close-unsupported-data
+export close-no-status, close-abnormal, close-invalid-payload, close-policy-violation
+export close-message-too-big, close-mandatory-ext, close-internal-error, close-tls-handshake
+export close-code-is-valid, default-max-frame-size
+
+-- RFC 6455 HTTP/1.1 & RFC 8441 HTTP/2 + HTTP/3 handshake helpers
+export guid-byte, compute-accept-dma, compute-accept
+export handshake-validate-h1-key-dma, handshake-write-upgrade-dma
+export rfc8441-is-protocol-websocket-dma, rfc8441-validate-connect-dma
+export rfc8441-write-ok-h2-dma, rfc8441-write-ok-h3-dma, rfc8441-ok-status
+
+-- Strict streaming UTF-8 validator (#[no-alloc] DFA + 16B SIMD ASCII fast path)
+export utf8-accept, utf8-reject
+export utf8-validate-step, utf8-validate-raw
+export utf8-is-valid-final, utf8-is-rejected
+
+-- Incremental RFC 6455 frame parser & state (#[no-alloc])
+export ParserState (..), parser-init-server, parser-init-client, parser-init, parser-apply
+export Header (..), parse-header-dma
+export WsFrameResult (..), parse-frame-dma
+
+-- Zero-alloc headroom & DMA frame encoders
+export header-len, frame-encode-header-dma
+export frame-encode-raw, frame-encode-headroom-raw, frame-encode-masked-raw
+export encode-pong-dma, encode-ping-dma, encode-close-dma
+
+-- =========================================================================
+-- 0. Internal #[no-alloc] boolean & byte helpers
+-- =========================================================================
+
+#[inline(always)]
+#[no-alloc]
+b-true: Bool
+b-true = eq-u32 0 0
+
+#[inline(always)]
+#[no-alloc]
+b-false: Bool
+b-false = eq-u32 0 1
+
+#[inline(always)]
+#[no-alloc]
+both: Bool -> Bool -> Bool
+both a b = if a then b else b-false
+
+#[inline(always)]
+#[no-alloc]
+either: Bool -> Bool -> Bool
+either a b = if a then b-true else b
+
+#[inline(always)]
+#[no-alloc]
+not-b: Bool -> Bool
+not-b a = if a then b-false else b-true
+
+#[inline(always)]
+#[no-alloc]
+load-u8-at: I64 -> U32 -> [MVar] U8
+load-u8-at base off = raw-load-u8 (wrapping-add-i64 base (u32-to-i64 off))
+
+#[inline(always)]
+#[no-alloc]
+store-u8-at: I64 -> U32 -> U8 -> [MVar] U32
+store-u8-at base off val = do
+  _ <- raw-store-u8 (wrapping-add-i64 base (u32-to-i64 off)) val
+  wrapping-add-u32 off 1
+
+#[inline(always)]
+#[no-alloc]
+pack-le4: U8 -> U8 -> U8 -> U8 -> U32
+pack-le4 c0 c1 c2 c3 =
+  bit-or-u32
+    (bit-or-u32 (u8-to-u32 c0) (wrapping-shl-u32 (u8-to-u32 c1) 8))
+    (bit-or-u32 (wrapping-shl-u32 (u8-to-u32 c2) 16) (wrapping-shl-u32 (u8-to-u32 c3) 24))
+
+#[inline(always)]
+#[no-alloc]
+pack-le8: U8 -> U8 -> U8 -> U8 -> U8 -> U8 -> U8 -> U8 -> U64
+pack-le8 c0 c1 c2 c3 c4 c5 c6 c7 =
+  let lo = u32-to-u64 (pack-le4 c0 c1 c2 c3) in
+  let hi = u32-to-u64 (pack-le4 c4 c5 c6 c7) in
+  bit-or-u64 lo (wrapping-shl-u64 hi 32)
+
+#[inline(always)]
+#[no-alloc]
+put4: I64 -> U32 -> U8 -> U8 -> U8 -> U8 -> [MVar] U32
+put4 base pos c0 c1 c2 c3 = do
+  _ <- raw-store-u32 (wrapping-add-i64 base (u32-to-i64 pos)) (pack-le4 c0 c1 c2 c3)
+  wrapping-add-u32 pos 4
+
+#[inline(always)]
+#[no-alloc]
+put8: I64 -> U32 -> U8 -> U8 -> U8 -> U8 -> U8 -> U8 -> U8 -> U8 -> [MVar] U32
+put8 base pos c0 c1 c2 c3 c4 c5 c6 c7 = do
+  _ <- raw-store-u64 (wrapping-add-i64 base (u32-to-i64 pos)) (pack-le8 c0 c1 c2 c3 c4 c5 c6 c7)
+  wrapping-add-u32 pos 8
+
+#[no-alloc]
+dma-copy-loop16: I64 -> I64 -> U32 -> [MVar] Unit
+dma-copy-loop16 dst src rem =
+  if ge-u32 rem 16 then do
+    v <- raw-load-u128 src
+    _ <- raw-store-u128 dst v
+    dma-copy-loop16 (wrapping-add-i64 dst 16) (wrapping-add-i64 src 16) (wrapping-sub-u32 rem 16)
+  else if ge-u32 rem 8 then do
+    v <- raw-load-u64 src
+    _ <- raw-store-u64 dst v
+    dma-copy-loop16 (wrapping-add-i64 dst 8) (wrapping-add-i64 src 8) (wrapping-sub-u32 rem 8)
+  else if ge-u32 rem 4 then do
+    v <- raw-load-u32 src
+    _ <- raw-store-u32 dst v
+    dma-copy-loop16 (wrapping-add-i64 dst 4) (wrapping-add-i64 src 4) (wrapping-sub-u32 rem 4)
+  else if gt-u32 rem 0 then do
+    v <- raw-load-u8 src
+    _ <- raw-store-u8 dst v
+    dma-copy-loop16 (wrapping-add-i64 dst 1) (wrapping-add-i64 src 1) (wrapping-sub-u32 rem 1)
+  else ()
+
+-- =========================================================================
+-- 1. RFC 6455 Opcodes, Parse Statuses, and Close Codes
+-- =========================================================================
+
+#[no-alloc]
+op-cont: U8
+op-cont = 0
+
+#[no-alloc]
+op-text: U8
+op-text = 1
+
+#[no-alloc]
+op-binary: U8
+op-binary = 2
+
+#[no-alloc]
+op-close: U8
+op-close = 8
+
+#[no-alloc]
+op-ping: U8
+op-ping = 9
+
+#[no-alloc]
+op-pong: U8
+op-pong = 10
+
+-- | Canonical RFC 6455 WebSocket frame opcode (auto-niched single-word enum).
+data Opcode
+  | OpCont: Opcode
+  | OpText: Opcode
+  | OpBinary: Opcode
+  | OpClose: Opcode
+  | OpPing: Opcode
+  | OpPong: Opcode
+  | OpReserved: Opcode
+
+#[no-alloc]
+opcode-to-u8: Opcode -> U8
+opcode-to-u8 op = case op of
+  OpCont -> 0
+  OpText -> 1
+  OpBinary -> 2
+  OpClose -> 8
+  OpPing -> 9
+  OpPong -> 10
+  OpReserved -> 15
+
+-- Auto-niched single-word enum: zero runtime heap allocation.
+opcode-from-u8: U8 -> Opcode
+opcode-from-u8 code =
+  if eq-u8 code 0 then OpCont
+  else if eq-u8 code 1 then OpText
+  else if eq-u8 code 2 then OpBinary
+  else if eq-u8 code 8 then OpClose
+  else if eq-u8 code 9 then OpPing
+  else if eq-u8 code 10 then OpPong
+  else OpReserved
+
+#[inline(always)]
+#[no-alloc]
+opcode-is-control: U8 -> Bool
+opcode-is-control op = ne-u8 (bit-and-u8 op 8) 0
+
+#[inline(always)]
+#[no-alloc]
+opcode-is-data: U8 -> Bool
+opcode-is-data op = le-u8 op 2
+
+#[inline(always)]
+#[no-alloc]
+opcode-is-valid: U8 -> Bool
+opcode-is-valid op =
+  either (le-u8 op 2) (both (ge-u8 op 8) (le-u8 op 10))
+
+-- Parse outcome codes
+#[no-alloc]
+parse-ok: U8
+parse-ok = 0
+
+#[no-alloc]
+parse-need-more: U8
+parse-need-more = 1
+
+#[no-alloc]
+parse-err-protocol: U8
+parse-err-protocol = 2
+
+#[no-alloc]
+parse-err-invalid-utf8: U8
+parse-err-invalid-utf8 = 3
+
+#[no-alloc]
+parse-err-too-big: U8
+parse-err-too-big = 4
+
+-- RFC 6455 §7.4.1 Close status codes
+#[no-alloc]
+close-normal: U16
+close-normal = 1000
+
+#[no-alloc]
+close-going-away: U16
+close-going-away = 1001
+
+#[no-alloc]
+close-protocol-error: U16
+close-protocol-error = 1002
+
+#[no-alloc]
+close-unsupported-data: U16
+close-unsupported-data = 1003
+
+#[no-alloc]
+close-no-status: U16
+close-no-status = 1005
+
+#[no-alloc]
+close-abnormal: U16
+close-abnormal = 1006
+
+#[no-alloc]
+close-invalid-payload: U16
+close-invalid-payload = 1007
+
+#[no-alloc]
+close-policy-violation: U16
+close-policy-violation = 1008
+
+#[no-alloc]
+close-message-too-big: U16
+close-message-too-big = 1009
+
+#[no-alloc]
+close-mandatory-ext: U16
+close-mandatory-ext = 1010
+
+#[no-alloc]
+close-internal-error: U16
+close-internal-error = 1011
+
+#[no-alloc]
+close-tls-handshake: U16
+close-tls-handshake = 1015
+
+-- | Default maximum accepted WebSocket frame payload size (16 MiB).
+#[no-alloc]
+default-max-frame-size: U64
+default-max-frame-size = 16777216
+
+-- | RFC 6455 §7.4.2 / Autobahn Close status code validation.
+-- Accepts `1000..1003`, `1007..1014`, and `3000..4999`; rejects `< 1000`,
+-- `1004`, `1005`, `1006`, `1015`, `1016..2999`, and `>= 5000`.
+#[inline(always)]
+#[no-alloc]
+close-code-is-valid: U16 -> Bool
+close-code-is-valid code =
+  if lt-u16 code 1000 then b-false
+  else if le-u16 code 1003 then b-true
+  else if lt-u16 code 1007 then b-false
+  else if le-u16 code 1014 then b-true
+  else if lt-u16 code 3000 then b-false
+  else lt-u16 code 5000
+
+-- | Universally proved over all 2^8 opcodes via LRAT KernelCert directly
+-- against `ws-opcode-is-control` and `ws-opcode-is-data`: strictly disjoint.
+#[rewrite]
+proof ws-opcode-control-data-disjoint: (op: U8) -> both (opcode-is-control op) (opcode-is-data op) == False
+ws-opcode-control-data-disjoint op = by bv_decide
+
+-- | Universally proved over all 2^8 opcodes via LRAT KernelCert: every valid
+-- RFC 6455 opcode is either control or data (no reserved opcode is admitted).
+#[rewrite]
+proof ws-opcode-valid-partition: (op: U8) -> both (opcode-is-valid op) (not-b (either (opcode-is-control op) (opcode-is-data op))) == False
+ws-opcode-valid-partition op = by bv_decide
+
+-- | Universally proved over all 2^16 U16 close codes via LRAT KernelCert:
+-- RFC 6455 §7.4.1 out-of-range (< 1000 or >= 5000) and forbidden wire codes
+-- (1005, 1006, 1015) are never accepted by `ws-close-code-is-valid`.
+#[rewrite]
+proof ws-close-code-rejects-forbidden: (code: U16) -> both (close-code-is-valid code) (either (lt-u16 code 1000) (either (ge-u16 code 5000) (either (eq-u16 code 1005) (either (eq-u16 code 1006) (eq-u16 code 1015))))) == False
+ws-close-code-rejects-forbidden code = by bv_decide
+
+-- =========================================================================
+-- 2. RFC 6455 HTTP/1.1 & RFC 8441 HTTP/2 + HTTP/3 Handshake Helpers
+-- =========================================================================
+
+-- | Byte `idx` (`0..35`) of the RFC 6455 GUID `"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"`.
+#[inline(always)]
+#[no-alloc]
+guid-byte: U32 -> U8
+guid-byte i =
+  if lt-u32 i 18 then
+    if lt-u32 i 9 then
+      if eq-u32 i 0 then 50        -- '2'
+      else if eq-u32 i 1 then 53   -- '5'
+      else if eq-u32 i 2 then 56   -- '8'
+      else if eq-u32 i 3 then 69   -- 'E'
+      else if eq-u32 i 4 then 65   -- 'A'
+      else if eq-u32 i 5 then 70   -- 'F'
+      else if eq-u32 i 6 then 65   -- 'A'
+      else if eq-u32 i 7 then 53   -- '5'
+      else 45                      -- '-'
+    else
+      if eq-u32 i 9 then 69        -- 'E'
+      else if eq-u32 i 10 then 57  -- '9'
+      else if eq-u32 i 11 then 49  -- '1'
+      else if eq-u32 i 12 then 52  -- '4'
+      else if eq-u32 i 13 then 45  -- '-'
+      else if eq-u32 i 14 then 52  -- '4'
+      else if eq-u32 i 15 then 55  -- '7'
+      else if eq-u32 i 16 then 68  -- 'D'
+      else 65                      -- 'A'
+  else
+    if lt-u32 i 27 then
+      if eq-u32 i 18 then 45       -- '-'
+      else if eq-u32 i 19 then 57  -- '9'
+      else if eq-u32 i 20 then 53  -- '5'
+      else if eq-u32 i 21 then 67  -- 'C'
+      else if eq-u32 i 22 then 65  -- 'A'
+      else if eq-u32 i 23 then 45  -- '-'
+      else if eq-u32 i 24 then 67  -- 'C'
+      else if eq-u32 i 25 then 53  -- '5'
+      else 65                      -- 'A'
+    else
+      if eq-u32 i 27 then 66       -- 'B'
+      else if eq-u32 i 28 then 48  -- '0'
+      else if eq-u32 i 29 then 68  -- 'D'
+      else if eq-u32 i 30 then 67  -- 'C'
+      else if eq-u32 i 31 then 56  -- '8'
+      else if eq-u32 i 32 then 53  -- '5'
+      else if eq-u32 i 33 then 66  -- 'B'
+      else if eq-u32 i 34 then 49  -- '1'
+      else 49                      -- '1'
+
+-- Register-only #[no-alloc] SHA-1 over virtual stream `key[0..key-len) || GUID || padding`.
+#[repr(C, value)]
+data Sha1RegState = {
+  sh-h0: U32,
+  sh-h1: U32,
+  sh-h2: U32,
+  sh-h3: U32,
+  sh-h4: U32,
+
+}
+proof ws-sha1-state-abi:
+  Eq (SizeOf Sha1RegState) 20
+  && Eq (AlignOf Sha1RegState) 4
+  && Eq (OffsetOf Sha1RegState sh-h4) 16
+ws-sha1-state-abi = by decide
+
+#[inline(always)]
+#[no-alloc]
+sha1-virtual-byte: I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] U8
+sha1-virtual-byte key-addr key-len msg-len padded-len pos =
+  if lt-u32 pos key-len then raw-load-u8 (wrapping-add-i64 key-addr (u32-to-i64 pos))
+  else if lt-u32 pos msg-len then guid-byte (wrapping-sub-u32 pos key-len)
+  else if eq-u32 pos msg-len then 128
+  else
+    let len-start = wrapping-sub-u32 padded-len 8 in
+    if lt-u32 pos len-start then 0
+    else
+      let bit-len = wrapping-shl-u64 (u32-to-u64 msg-len) 3 in
+      let shift = wrapping-shl-u32 (wrapping-sub-u32 (wrapping-sub-u32 padded-len 1) pos) 3 in
+      wrapping-u64-to-u8 (wrapping-shr-u64 bit-len shift)
+
+#[inline(always)]
+#[no-alloc]
+sha1-virtual-word: I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] U32
+sha1-virtual-word key-addr key-len msg-len padded-len pos = do
+  r0 <- sha1-virtual-byte key-addr key-len msg-len padded-len pos
+  r1 <- sha1-virtual-byte key-addr key-len msg-len padded-len (wrapping-add-u32 pos 1)
+  r2 <- sha1-virtual-byte key-addr key-len msg-len padded-len (wrapping-add-u32 pos 2)
+  r3 <- sha1-virtual-byte key-addr key-len msg-len padded-len (wrapping-add-u32 pos 3)
+  let b0 = u8-to-u32 r0
+  let b1 = u8-to-u32 r1
+  let b2 = u8-to-u32 r2
+  let b3 = u8-to-u32 r3
+  bit-or-u32
+    (bit-or-u32 (wrapping-shl-u32 b0 24) (wrapping-shl-u32 b1 16))
+    (bit-or-u32 (wrapping-shl-u32 b2 8) b3)
+
+#[inline(always)]
+#[no-alloc]
+sha1-virtual-group: I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] U128
+sha1-virtual-group key-addr key-len msg-len padded-len pos = do
+  w0 <- sha1-virtual-word key-addr key-len msg-len padded-len pos
+  w1 <- sha1-virtual-word key-addr key-len msg-len padded-len (wrapping-add-u32 pos 4)
+  w2 <- sha1-virtual-word key-addr key-len msg-len padded-len (wrapping-add-u32 pos 8)
+  w3 <- sha1-virtual-word key-addr key-len msg-len padded-len (wrapping-add-u32 pos 12)
+  let lo = bit-or-u64 (u32-to-u64 w0) (wrapping-shl-u64 (u32-to-u64 w1) 32)
+  let hi = bit-or-u64 (u32-to-u64 w2) (wrapping-shl-u64 (u32-to-u64 w3) 32)
+  simd-u64x2-pack lo hi
+
+#[inline(always)]
+#[no-alloc]
+ws-sha1-lane0: U128 -> U32
+ws-sha1-lane0 g = wrapping-u128-to-u32 g
+
+#[inline(always)]
+#[no-alloc]
+ws-sha1-lane1: U128 -> U32
+ws-sha1-lane1 g = wrapping-u128-to-u32 (wrapping-shr-u128 g 32)
+
+#[inline(always)]
+#[no-alloc]
+ws-sha1-lane2: U128 -> U32
+ws-sha1-lane2 g = wrapping-u128-to-u32 (wrapping-shr-u128 g 64)
+
+#[inline(always)]
+#[no-alloc]
+ws-sha1-lane3: U128 -> U32
+ws-sha1-lane3 g = wrapping-u128-to-u32 (wrapping-shr-u128 g 96)
+
+#[inline(always)]
+#[no-alloc]
+ws-sha1-sched: U128 -> U128 -> U128 -> U128 -> U128
+ws-sha1-sched g0 g1 g2 g3 =
+  let w3 = wrapping-shr-u128 g3 32 in
+  let w14 = bit-or-u128 (wrapping-shr-u128 g0 64) (wrapping-shl-u128 g1 64) in
+  let x = bit-xor-u128 (bit-xor-u128 (bit-xor-u128 w3 g2) w14) g0 in
+  let r = simd-u32x4-rotl x 1 in
+  let fix = wrapping-shl-u128 (u32-to-u128 (rotate-left-u32 (wrapping-u128-to-u32 r) 1)) 96 in
+  bit-xor-u128 r fix
+
+#[inline(always)]
+#[no-alloc]
+ws-sha1-step: U32 -> U32 -> U32 -> U32 -> U32 -> U32
+ws-sha1-step a f e w k =
+  wrapping-add-u32 (wrapping-add-u32 (wrapping-add-u32 (wrapping-add-u32 (rotate-left-u32 a 5) f) e) w) k
+
+#[inline(always)]
+#[no-alloc]
+ws-sha1-ch: U32 -> U32 -> U32 -> U32
+ws-sha1-ch b c d = bit-xor-u32 (bit-and-u32 b c) (bit-and-u32 (bit-not-u32 b) d)
+
+#[inline(always)]
+#[no-alloc]
+ws-sha1-par: U32 -> U32 -> U32 -> U32
+ws-sha1-par b c d = bit-xor-u32 (bit-xor-u32 b c) d
+
+#[inline(always)]
+#[no-alloc]
+ws-sha1-maj: U32 -> U32 -> U32 -> U32
+ws-sha1-maj b c d = bit-or-u32 (bit-or-u32 (bit-and-u32 b c) (bit-and-u32 b d)) (bit-and-u32 c d)
+
+#[no-alloc]
+ws-sha1-rounds: U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32 -> U32
+  -> U128 -> U128 -> U128 -> U128 -> Sha1RegState
+ws-sha1-rounds r h0 h1 h2 h3 h4 a b c d e g0 g1 g2 g3 =
+  if ge-u32 r 80 then
+    Sha1RegState
+      (wrapping-add-u32 h0 a)
+      (wrapping-add-u32 h1 b)
+      (wrapping-add-u32 h2 c)
+      (wrapping-add-u32 h3 d)
+      (wrapping-add-u32 h4 e)
+  else
+    let g4 = if lt-u32 r 64 then ws-sha1-sched g0 g1 g2 g3 else g0 in
+    let next-r = wrapping-add-u32 r 4 in
+    if lt-u32 r 20 then
+      let a0 = ws-sha1-step a (ws-sha1-ch b c d) e (ws-sha1-lane0 g0) 1518500249 in
+      let b0 = rotate-left-u32 b 30 in
+      let a1 = ws-sha1-step a0 (ws-sha1-ch a b0 c) d (ws-sha1-lane1 g0) 1518500249 in
+      let b1 = rotate-left-u32 a 30 in
+      let a2 = ws-sha1-step a1 (ws-sha1-ch a0 b1 b0) c (ws-sha1-lane2 g0) 1518500249 in
+      let b2 = rotate-left-u32 a0 30 in
+      let a3 = ws-sha1-step a2 (ws-sha1-ch a1 b2 b1) b0 (ws-sha1-lane3 g0) 1518500249 in
+      let b3 = rotate-left-u32 a1 30 in
+      ws-sha1-rounds next-r h0 h1 h2 h3 h4 a3 a2 b3 b2 b1 g1 g2 g3 g4
+    else if lt-u32 r 40 then
+      let a0 = ws-sha1-step a (ws-sha1-par b c d) e (ws-sha1-lane0 g0) 1859775393 in
+      let b0 = rotate-left-u32 b 30 in
+      let a1 = ws-sha1-step a0 (ws-sha1-par a b0 c) d (ws-sha1-lane1 g0) 1859775393 in
+      let b1 = rotate-left-u32 a 30 in
+      let a2 = ws-sha1-step a1 (ws-sha1-par a0 b1 b0) c (ws-sha1-lane2 g0) 1859775393 in
+      let b2 = rotate-left-u32 a0 30 in
+      let a3 = ws-sha1-step a2 (ws-sha1-par a1 b2 b1) b0 (ws-sha1-lane3 g0) 1859775393 in
+      let b3 = rotate-left-u32 a1 30 in
+      ws-sha1-rounds next-r h0 h1 h2 h3 h4 a3 a2 b3 b2 b1 g1 g2 g3 g4
+    else if lt-u32 r 60 then
+      let a0 = ws-sha1-step a (ws-sha1-maj b c d) e (ws-sha1-lane0 g0) 2400959708 in
+      let b0 = rotate-left-u32 b 30 in
+      let a1 = ws-sha1-step a0 (ws-sha1-maj a b0 c) d (ws-sha1-lane1 g0) 2400959708 in
+      let b1 = rotate-left-u32 a 30 in
+      let a2 = ws-sha1-step a1 (ws-sha1-maj a0 b1 b0) c (ws-sha1-lane2 g0) 2400959708 in
+      let b2 = rotate-left-u32 a0 30 in
+      let a3 = ws-sha1-step a2 (ws-sha1-maj a1 b2 b1) b0 (ws-sha1-lane3 g0) 2400959708 in
+      let b3 = rotate-left-u32 a1 30 in
+      ws-sha1-rounds next-r h0 h1 h2 h3 h4 a3 a2 b3 b2 b1 g1 g2 g3 g4
+    else
+      let a0 = ws-sha1-step a (ws-sha1-par b c d) e (ws-sha1-lane0 g0) 3395469782 in
+      let b0 = rotate-left-u32 b 30 in
+      let a1 = ws-sha1-step a0 (ws-sha1-par a b0 c) d (ws-sha1-lane1 g0) 3395469782 in
+      let b1 = rotate-left-u32 a 30 in
+      let a2 = ws-sha1-step a1 (ws-sha1-par a0 b1 b0) c (ws-sha1-lane2 g0) 3395469782 in
+      let b2 = rotate-left-u32 a0 30 in
+      let a3 = ws-sha1-step a2 (ws-sha1-par a1 b2 b1) b0 (ws-sha1-lane3 g0) 3395469782 in
+      let b3 = rotate-left-u32 a1 30 in
+      ws-sha1-rounds next-r h0 h1 h2 h3 h4 a3 a2 b3 b2 b1 g1 g2 g3 g4
+
+#[no-alloc]
+#[diverges]
+ws-sha1-blocks: I64 -> U32 -> U32 -> U32 -> U32 -> Sha1RegState -> [MVar] Sha1RegState
+ws-sha1-blocks key-addr key-len msg-len padded-len pos st =
+  if ge-u32 pos padded-len then st
+  else do
+    g0 <- sha1-virtual-group key-addr key-len msg-len padded-len pos
+    g1 <- sha1-virtual-group key-addr key-len msg-len padded-len (wrapping-add-u32 pos 16)
+    g2 <- sha1-virtual-group key-addr key-len msg-len padded-len (wrapping-add-u32 pos 32)
+    g3 <- sha1-virtual-group key-addr key-len msg-len padded-len (wrapping-add-u32 pos 48)
+    let next-st = ws-sha1-rounds 0 st.sh-h0 st.sh-h1 st.sh-h2 st.sh-h3 st.sh-h4 st.sh-h0 st.sh-h1 st.sh-h2 st.sh-h3 st.sh-h4 g0 g1 g2 g3
+    ws-sha1-blocks key-addr key-len msg-len padded-len (wrapping-add-u32 pos 64) next-st
+
+#[inline(always)]
+#[no-alloc]
+ws-b64-char: U8 -> U8
+ws-b64-char v =
+  if lt-u8 v 26 then wrapping-add-u8 v 65
+  else if lt-u8 v 52 then wrapping-add-u8 v 71
+  else if lt-u8 v 62 then wrapping-sub-u8 v 4
+  else if eq-u8 v 62 then 43
+  else 47
+
+#[inline(always)]
+#[no-alloc]
+ws-b64-put-group24: I64 -> U32 -> U32 -> [MVar] U32
+ws-b64-put-group24 dst pos g =
+  let c0 = ws-b64-char (wrapping-u32-to-u8 (bit-and-u32 (wrapping-shr-u32 g 18) 63)) in
+  let c1 = ws-b64-char (wrapping-u32-to-u8 (bit-and-u32 (wrapping-shr-u32 g 12) 63)) in
+  let c2 = ws-b64-char (wrapping-u32-to-u8 (bit-and-u32 (wrapping-shr-u32 g 6) 63)) in
+  let c3 = ws-b64-char (wrapping-u32-to-u8 (bit-and-u32 g 63)) in
+  put4 dst pos c0 c1 c2 c3
+
+-- | Zero-allocation RFC 6455 `Sec-WebSocket-Accept` computation directly in
+-- DMA memory: writes the exact 28-byte Base64(SHA-1(key || GUID)) string to
+-- `dst[0..28)` and returns `28` (or `0` if `key-len == 0` or `key-len > 1024`).
+#[no-alloc]
+compute-accept-dma: I64 -> U32 -> I64 -> [MVar] U32
+compute-accept-dma key-addr key-len dst =
+  if either (eq-u32 key-len 0) (gt-u32 key-len 1024) then 0
+  else do
+    let msg-len = wrapping-add-u32 key-len 36
+    -- Padded length = smallest multiple of 64 >= msg-len + 9
+    let padded-len = bit-and-u32 (wrapping-add-u32 (wrapping-add-u32 msg-len 9) 63) (bit-not-u32 63)
+    let init = Sha1RegState 1732584193 4023233417 2562383102 271733878 3285377520
+    d <- ws-sha1-blocks key-addr key-len msg-len padded-len 0 init
+    let h0 = d.sh-h0
+    let h1 = d.sh-h1
+    let h2 = d.sh-h2
+    let h3 = d.sh-h3
+    let h4 = d.sh-h4
+    let g0 = wrapping-shr-u32 h0 8
+    let g1 = bit-or-u32 (wrapping-shl-u32 (bit-and-u32 h0 255) 16) (wrapping-shr-u32 h1 16)
+    let g2 = bit-or-u32 (wrapping-shl-u32 (bit-and-u32 h1 65535) 8) (wrapping-shr-u32 h2 24)
+    let g3 = bit-and-u32 h2 16777215
+    let g4 = wrapping-shr-u32 h3 8
+    let g5 = bit-or-u32 (wrapping-shl-u32 (bit-and-u32 h3 255) 16) (wrapping-shr-u32 h4 16)
+    p1 <- ws-b64-put-group24 dst 0 g0
+    p2 <- ws-b64-put-group24 dst p1 g1
+    p3 <- ws-b64-put-group24 dst p2 g2
+    p4 <- ws-b64-put-group24 dst p3 g3
+    p5 <- ws-b64-put-group24 dst p4 g4
+    p6 <- ws-b64-put-group24 dst p5 g5
+    let b18 = wrapping-u32-to-u8 (bit-and-u32 (wrapping-shr-u32 h4 8) 255)
+    let b19 = wrapping-u32-to-u8 (bit-and-u32 h4 255)
+    let c0 = ws-b64-char (wrapping-shr-u8 b18 2)
+    let c1 = ws-b64-char (bit-or-u8 (wrapping-shl-u8 (bit-and-u8 b18 3) 4) (wrapping-shr-u8 b19 4))
+    let c2 = ws-b64-char (wrapping-shl-u8 (bit-and-u8 b19 15) 2)
+    put4 dst p6 c0 c1 c2 61
+
+-- | Pure string convenience helper computing RFC 6455 `Sec-WebSocket-Accept`
+-- via `Text.Sha1` + `Text.Base64`.
+compute-accept: String -> String
+compute-accept key =
+  let combined = concat key "258EAFA5-E914-47DA-95CA-C5AB0DC85B11" in
+  encode (sha1/sum (to-bytes combined))
+
+#[inline(always)]
+#[no-alloc]
+is-b64-std-char: U8 -> Bool
+is-b64-std-char c =
+  either
+    (either (both (ge-u8 c 65) (le-u8 c 90)) (both (ge-u8 c 97) (le-u8 c 122)))
+    (either (both (ge-u8 c 48) (le-u8 c 57)) (either (eq-u8 c 43) (eq-u8 c 47)))
+
+#[no-alloc]
+check-b64-prefix22: I64 -> U32 -> [MVar] Bool
+check-b64-prefix22 addr i =
+  if ge-u32 i 22 then b-true
+  else if is-b64-std-char (load-u8-at addr i) then check-b64-prefix22 addr (wrapping-add-u32 i 1)
+  else b-false
+
+-- | Validate an RFC 6455 §4.1 `Sec-WebSocket-Key` (exact 24-byte Base64 of
+-- 16 random bytes: 22 standard Base64 chars followed by `"=="`).
+#[no-alloc]
+handshake-validate-h1-key-dma: I64 -> U32 -> [MVar] Bool
+handshake-validate-h1-key-dma key-addr key-len =
+  if ne-u32 key-len 24 then b-false
+  else
+    both
+      (check-b64-prefix22 key-addr 0)
+      (both (eq-u8 (load-u8-at key-addr 22) 61) (eq-u8 (load-u8-at key-addr 23) 61))
+
+-- | Format a complete RFC 6455 HTTP/1.1 `101 Switching Protocols` response
+-- directly into `dst[pos..cap)` (129 bytes):
+--
+--   HTTP/1.1 101 Switching Protocols\r\n
+--   Upgrade: websocket\r\n
+--   Connection: Upgrade\r\n
+--   Sec-WebSocket-Accept: <28 bytes>\r\n
+--   \r\n
+--
+-- Returns the updated write position (`pos + 129`), or `0` if `key-len == 0`
+-- or insufficient buffer capacity.
+#[no-alloc]
+handshake-write-upgrade-dma: I64 -> U32 -> U32 -> I64 -> U32 -> [MVar] U32
+handshake-write-upgrade-dma dst pos cap key-addr key-len =
+  if either (eq-u32 key-len 0) (gt-u32 key-len 1024) then 0
+  else if lt-u32 cap 129 then 0
+  else if gt-u32 pos (wrapping-sub-u32 cap 129) then 0
+  else do
+    -- "HTTP/1.1 101 Switching Protocols\r\n" (34B)
+    p1 <- put8 dst pos 72 84 84 80 47 49 46 49     -- "HTTP/1.1"
+    p2 <- put8 dst p1 32 49 48 49 32 83 119 105    -- " 101 Swi"
+    p3 <- put8 dst p2 116 99 104 105 110 103 32 80 -- "tching P"
+    p4 <- put8 dst p3 114 111 116 111 99 111 108 115 -- "rotocols"
+    p5 <- store-u8-at dst p4 13
+    p6 <- store-u8-at dst p5 10
+    -- "Upgrade: websocket\r\n" (20B)
+    p7 <- put8 dst p6 85 112 103 114 97 100 101 58 -- "Upgrade:"
+    p8 <- put8 dst p7 32 119 101 98 115 111 99 107 -- " websock"
+    p9 <- put4 dst p8 101 116 13 10                -- "et\r\n"
+    -- "Connection: Upgrade\r\n" (21B)
+    p10 <- put8 dst p9 67 111 110 110 101 99 116 105 -- "Connecti"
+    p11 <- put8 dst p10 111 110 58 32 85 112 103 114 -- "on: Upgr"
+    p12 <- put4 dst p11 97 100 101 13                -- "ade\r"
+    p13 <- store-u8-at dst p12 10                    -- "\n"
+    -- "Sec-WebSocket-Accept: " (22B)
+    p14 <- put8 dst p13 83 101 99 45 87 101 98 83    -- "Sec-WebS"
+    p15 <- put8 dst p14 111 99 107 101 116 45 65 99  -- "ocket-Ac"
+    p16 <- put4 dst p15 99 101 112 116               -- "cept"
+    p17 <- store-u8-at dst p16 58                    -- ":"
+    p18 <- store-u8-at dst p17 32                    -- " "
+    -- 28-byte Base64(SHA-1(key || GUID))
+    let accept-addr = wrapping-add-i64 dst (u32-to-i64 p18)
+    n <- compute-accept-dma key-addr key-len accept-addr
+    case ne-u32 n 28 of
+      True -> 0
+      False ->
+        let p19 = wrapping-add-u32 p18 28 in
+        put4 dst p19 13 10 13 10                             -- "\r\n\r\n"
+
+-- | Exact RFC 8441 `:protocol = websocket` matcher in DMA memory (`#[no-alloc]`).
+#[no-alloc]
+rfc8441-is-protocol-websocket-dma: I64 -> U32 -> U32 -> [MVar] Bool
+rfc8441-is-protocol-websocket-dma base off len =
+  if ne-u32 len 9 then b-false
+  else do
+    let p = wrapping-add-i64 base (u32-to-i64 off)
+    w <- raw-load-u64 p
+    b8 <- raw-load-u8 (wrapping-add-i64 p 8)
+    both (eq-u64 w (pack-le8 119 101 98 115 111 99 107 101)) (eq-u8 b8 116)
+
+#[no-alloc]
+is-scheme-http-or-https: I64 -> U32 -> U32 -> [MVar] Bool
+is-scheme-http-or-https base off len =
+  let p = wrapping-add-i64 base (u32-to-i64 off) in
+  if eq-u32 len 4 then
+    eq-u32 (raw-load-u32 p) (pack-le4 104 116 116 112) -- "http"
+  else if eq-u32 len 5 then
+    both (eq-u32 (raw-load-u32 p) (pack-le4 104 116 116 112)) (eq-u8 (raw-load-u8 (wrapping-add-i64 p 4)) 115) -- "https"
+  else b-false
+
+#[no-alloc]
+is-ws-version13: I64 -> U32 -> U32 -> [MVar] Bool
+is-ws-version13 base off len =
+  if ne-u32 len 2 then b-false
+  else
+    let p = wrapping-add-i64 base (u32-to-i64 off) in
+    both (eq-u8 (raw-load-u8 p) 49) (eq-u8 (raw-load-u8 (wrapping-add-i64 p 1)) 51) -- "13"
+
+-- | Validate an RFC 8441 Extended `CONNECT` request for HTTP/2 & HTTP/3 WebSockets:
+-- requires `:method == CONNECT`, `:protocol == "websocket"`, `:scheme` in
+-- `{"http", "https"}`, non-empty `:authority`, non-empty `:path`, and
+-- `sec-websocket-version == "13"`.
+#[no-alloc]
+rfc8441-validate-connect-dma: U8
+  -> I64 -> U32 -> U32
+  -> I64 -> U32 -> U32
+  -> U32
+  -> U32
+  -> I64 -> U32 -> U32
+  -> [MVar] Bool
+rfc8441-validate-connect-dma method proto-base proto-off proto-len scheme-base scheme-off scheme-len auth-len path-len ver-base ver-off ver-len =
+  both
+    (both (eq-u8 method method-code-connect) (rfc8441-is-protocol-websocket-dma proto-base proto-off proto-len))
+    (both
+      (both (is-scheme-http-or-https scheme-base scheme-off scheme-len) (both (gt-u32 auth-len 0) (gt-u32 path-len 0)))
+      (is-ws-version13 ver-base ver-off ver-len))
+
+-- | Write an RFC 8441 HTTP/2 `200` Extended `CONNECT` response header block
+-- (HPACK static indexed `:status: 200`, index 8 -> single byte `0x88`) directly
+-- into `dst[pos..cap)`. Returns `pos + 1` or `0` on short capacity.
+#[no-alloc]
+rfc8441-write-ok-h2-dma: I64 -> U32 -> U32 -> [MVar] U32
+rfc8441-write-ok-h2-dma dst pos cap =
+  if ge-u32 pos cap then 0
+  else store-u8-at dst pos 136 -- 0x80 | 8 = 0x88 (RFC 7541 Appendix A index 8: :status 200)
+
+-- | Write an RFC 8441 / RFC 9220 HTTP/3 `200` Extended `CONNECT` response
+-- header block (QPACK prefix `0x00 0x00` + static indexed `:status: 200`,
+-- index 25 -> `0xD9`) directly into `dst[pos..cap)`. Returns `pos + 3` or `0`.
+#[no-alloc]
+rfc8441-write-ok-h3-dma: I64 -> U32 -> U32 -> [MVar] U32
+rfc8441-write-ok-h3-dma dst pos cap =
+  if lt-u32 cap 3 then 0
+  else if gt-u32 pos (wrapping-sub-u32 cap 3) then 0
+  else do
+    p1 <- store-u8-at dst pos 0   -- Required Insert Count = 0
+    p2 <- store-u8-at dst p1 0    -- Delta Base = 0
+    store-u8-at dst p2 217              -- 0xC0 | 25 = 0xD9 (RFC 9204 Appendix A index 25: :status 200)
+
+-- | Canonical HTTP `200` status for RFC 8441 Extended `CONNECT` responses.
+#[inline(always)]
+#[no-alloc]
+rfc8441-ok-status: Unit -> Status
+rfc8441-ok-status _ = status-ok ()
+
+-- =========================================================================
+-- 3. Strict Streaming RFC 3629 UTF-8 Validator (#[no-alloc] DFA + SIMD)
+-- =========================================================================
+
+-- | UTF-8 DFA accepting / initial state (valid at message boundaries `FIN=1`).
+#[no-alloc]
+utf8-accept: U8
+utf8-accept = 0
+
+-- | UTF-8 DFA sticky rejection state (triggers WebSocket close `1007`).
+#[no-alloc]
+utf8-reject: U8
+utf8-reject = 1
+
+-- Internal intermediate DFA states:
+--   2: need 1 continuation byte in 0x80..0xBF -> 0
+--   3: need 2 continuation bytes, next in 0x80..0xBF -> 2
+--   4: after 0xE0, need 0xA0..0xBF -> 2 (rejects overlong 3-byte)
+--   5: after 0xED, need 0x80..0x9F -> 2 (rejects UTF-16 surrogates U+D800..U+DFFF)
+--   6: after 0xF1..0xF3, need 0x80..0xBF -> 3
+--   7: after 0xF0, need 0x90..0xBF -> 3 (rejects overlong 4-byte)
+--   8: after 0xF4, need 0x80..0x8F -> 3 (rejects > U+10FFFF)
+
+#[inline(always)]
+#[no-alloc]
+utf8-is-valid-final: U8 -> Bool
+utf8-is-valid-final st = eq-u8 st utf8-accept
+
+#[inline(always)]
+#[no-alloc]
+utf8-is-rejected: U8 -> Bool
+utf8-is-rejected st = eq-u8 st utf8-reject
+
+-- | Single-byte strict RFC 3629 UTF-8 DFA transition (`#[no-alloc]`).
+-- Rejects overlong sequences (`0xC0..0xC1`, `0xE0 0x80..0x9F`, `0xF0 0x80..0x8F`),
+-- UTF-16 surrogates (`0xED 0xA0..0xBF`), codepoints `> U+10FFFF`
+-- (`0xF4 0x90..0xBF`, `0xF5..0xFF`), and unexpected continuation/lead bytes.
+#[inline(always)]
+#[no-alloc]
+utf8-validate-step: U8 -> U8 -> U8
+utf8-validate-step st b =
+  if eq-u8 st 0 then
+    if lt-u8 b 128 then 0                       -- 0x00..0x7F ASCII
+    else if lt-u8 b 194 then 1                  -- 0x80..0xC1 lone cont or overlong 2B
+    else if lt-u8 b 224 then 2                  -- 0xC2..0xDF 2-byte lead
+    else if eq-u8 b 224 then 4                  -- 0xE0 3-byte lead (next 0xA0..0xBF)
+    else if lt-u8 b 237 then 3                  -- 0xE1..0xEC 3-byte lead
+    else if eq-u8 b 237 then 5                  -- 0xED 3-byte lead (next 0x80..0x9F)
+    else if lt-u8 b 240 then 3                  -- 0xEE..0xEF 3-byte lead
+    else if eq-u8 b 240 then 7                  -- 0xF0 4-byte lead (next 0x90..0xBF)
+    else if lt-u8 b 244 then 6                  -- 0xF1..0xF3 4-byte lead
+    else if eq-u8 b 244 then 8                  -- 0xF4 4-byte lead (next 0x80..0x8F)
+    else 1                                      -- 0xF5..0xFF invalid
+  else if eq-u8 st 2 then
+    if both (ge-u8 b 128) (lt-u8 b 192) then 0 else 1
+  else if eq-u8 st 3 then
+    if both (ge-u8 b 128) (lt-u8 b 192) then 2 else 1
+  else if eq-u8 st 4 then
+    if both (ge-u8 b 160) (lt-u8 b 192) then 2 else 1
+  else if eq-u8 st 5 then
+    if both (ge-u8 b 128) (lt-u8 b 160) then 2 else 1
+  else if eq-u8 st 6 then
+    if both (ge-u8 b 128) (lt-u8 b 192) then 3 else 1
+  else if eq-u8 st 7 then
+    if both (ge-u8 b 144) (lt-u8 b 192) then 3 else 1
+  else if eq-u8 st 8 then
+    if both (ge-u8 b 128) (lt-u8 b 144) then 3 else 1
+  else 1
+
+-- | Validate `len` DMA bytes starting at `addr` from streaming DFA state `st`
+-- (`#[no-alloc]`). Uses a 16-byte SIMD ASCII fast path whenever `st == 0`
+-- and falls back to exact byte-by-byte DFA transitions on multi-byte sequences.
+#[no-alloc]
+#[diverges]
+utf8-validate-raw: U8 -> I64 -> U32 -> [MVar] U8
+utf8-validate-raw st addr rem =
+  if eq-u8 st 1 then 1
+  else if eq-u32 rem 0 then st
+  else if both (eq-u8 st 0) (ge-u32 rem 16) then do
+    chunk <- raw-load-u128 addr
+    let ascii = simd-u8x16-cmplt chunk (simd-u8x16-splat 128)
+    case eq-u32 (simd-u8x16-movemask ascii) 65535 of
+      True -> utf8-validate-raw 0 (wrapping-add-i64 addr 16) (wrapping-sub-u32 rem 16)
+      False -> do
+        b0 <- raw-load-u8 addr
+        let next-st = utf8-validate-step 0 b0
+        utf8-validate-raw next-st (wrapping-add-i64 addr 1) (wrapping-sub-u32 rem 1)
+  else do
+    b0 <- raw-load-u8 addr
+    let next-st = utf8-validate-step st b0
+    utf8-validate-raw next-st (wrapping-add-i64 addr 1) (wrapping-sub-u32 rem 1)
+
+-- =========================================================================
+-- 4. Incremental RFC 6455 Frame Parser (#[no-alloc] + SIMD Unmasking)
+-- =========================================================================
+
+-- | 16-byte POD incremental WebSocket parser state tracking active
+-- fragmentation, streaming UTF-8 DFA state, masking direction, allowed RSV
+-- bits, close status, and max frame size guard.
+#[repr(C, value)]
+data ParserState = {
+  ws-ps-frag-opcode: U8,
+  ws-ps-utf8-state: U8,
+  ws-ps-expect-masked: U8,
+  ws-ps-rsv-mask: U8,
+  ws-ps-closed: U8,
+  ws-ps-pad0: U8,
+  ws-ps-pad1: U16,
+  ws-ps-max-frame-size: U64,
+
+}
+-- | Initialize server-side parser state (requires client frames to be masked,
+-- rejects RSV1/2/3).
+#[inline(always)]
+#[no-alloc]
+parser-init-server: U64 -> ParserState
+parser-init-server max-frame-size =
+  ParserState 0 0 1 0 0 0 0 max-frame-size
+
+-- | Initialize client-side parser state (requires server frames to be unmasked,
+-- rejects RSV1/2/3).
+#[inline(always)]
+#[no-alloc]
+parser-init-client: U64 -> ParserState
+parser-init-client max-frame-size =
+  ParserState 0 0 0 0 0 0 0 max-frame-size
+
+-- | Initialize parser state with explicit masking expectation, allowed RSV
+-- bitmask (`0..7`), and maximum frame payload size.
+#[inline(always)]
+#[no-alloc]
+parser-init: Bool -> U8 -> U64 -> ParserState
+parser-init expect-masked rsv-mask max-frame-size =
+  let m = if expect-masked then 1 else 0 in
+  ParserState 0 0 m (bit-and-u8 rsv-mask 7) 0 0 0 max-frame-size
+
+-- | Parsed RFC 6455 frame header (24-byte POD).
+#[repr(C, value)]
+data Header = {
+  status: U8,
+  fin: U8,
+  rsv: U8,
+  opcode: U8,
+  masked: U8,
+  header-len: U8,
+  close-code: U16,
+  mask-key: U32,
+  pad: U32,
+  payload-len: U64,
+
+}
+#[inline(always)]
+#[no-alloc]
+header-err: U8 -> U16 -> Header
+header-err st close-code =
+  Header st 0 0 0 0 0 close-code 0 0 0
+
+-- | Incrementally parse an RFC 6455 frame header from DMA buffer `base[off..end)`.
+-- =========================================================================
+-- 5b. Pure Scalar RFC 6455 Header Pack/Unpack & Masking Proofs
+-- =========================================================================
+
+#[inline(always)]
+#[no-alloc]
+ws-pack-b0: U8 -> U8 -> U8
+ws-pack-b0 fin opcode =
+  bit-or-u8 (wrapping-shl-u8 (bit-and-u8 fin 1) 7) (bit-and-u8 opcode 15)
+
+#[inline(always)]
+#[no-alloc]
+ws-pack-b1: U8 -> U8 -> U8
+ws-pack-b1 masked len7 =
+  bit-or-u8 (wrapping-shl-u8 (bit-and-u8 masked 1) 7) (bit-and-u8 len7 127)
+
+#[inline(always)]
+#[no-alloc]
+ws-unpack-fin: U8 -> U8
+ws-unpack-fin b0 = wrapping-shr-u8 b0 7
+
+#[inline(always)]
+#[no-alloc]
+ws-unpack-rsv: U8 -> U8
+ws-unpack-rsv b0 = bit-and-u8 (wrapping-shr-u8 b0 4) 7
+
+#[inline(always)]
+#[no-alloc]
+ws-unpack-opcode: U8 -> U8
+ws-unpack-opcode b0 = bit-and-u8 b0 15
+
+#[inline(always)]
+#[no-alloc]
+ws-unpack-masked: U8 -> U8
+ws-unpack-masked b1 = wrapping-shr-u8 b1 7
+
+#[inline(always)]
+#[no-alloc]
+ws-unpack-len7: U8 -> U8
+ws-unpack-len7 b1 = bit-and-u8 b1 127
+
+#[inline(always)]
+#[no-alloc]
+ws-mask-word-u32: U32 -> U32 -> U32
+ws-mask-word-u32 word key = bit-xor-u32 word key
+
+#[inline(always)]
+#[no-alloc]
+ws-mask-word-u128: U128 -> U128 -> U128
+ws-mask-word-u128 blk key = bit-xor-u128 blk key
+
+-- Universally proved via `by bv_decide` (LRAT KernelCert) directly against the live
+-- RFC 6455 header byte pack/unpack functions: exact roundtrip with RSV=0 for all
+-- valid `(fin, opcode, masked, len7)` combinations.
+proof ws-header-bytes-roundtrip:
+  (fin: U8) -> (opcode: U8) -> (masked: U8) -> (len7: U8) ->
+  (h1: Eq (le-u8 fin 1) True) -> (h2: Eq (lt-u8 opcode 16) True) ->
+  (h3: Eq (le-u8 masked 1) True) -> (h4: Eq (lt-u8 len7 128) True) ->
+  Eq (ws-unpack-fin (ws-pack-b0 fin opcode)) fin
+  && Eq (ws-unpack-rsv (ws-pack-b0 fin opcode)) 0
+  && Eq (ws-unpack-opcode (ws-pack-b0 fin opcode)) opcode
+  && Eq (ws-unpack-masked (ws-pack-b1 masked len7)) masked
+  && Eq (ws-unpack-len7 (ws-pack-b1 masked len7)) len7
+ws-header-bytes-roundtrip fin opcode masked len7 h1 h2 h3 h4 = by bv_decide
+
+-- Universally proved via `by bv_decide` (LRAT KernelCert): RFC 6455 XOR masking
+-- is an exact involution on 32-bit and 128-bit payload words.
+proof ws-mask-involution:
+  (w: U32) -> (k: U32) -> (blk: U128) -> (k128: U128) ->
+  Eq (ws-mask-word-u32 (ws-mask-word-u32 w k) k) w
+  && Eq (ws-mask-word-u128 (ws-mask-word-u128 blk k128) k128) blk
+ws-mask-involution w k blk k128 = by bv_decide
+
+-- Validates RSV bits, opcode validity, masking direction, control-frame rules,
+-- fragmentation sequencing, 64-bit length MSB=0, and `max-frame-size`.
+#[no-alloc]
+parse-header-dma: ParserState -> I64 -> U32 -> U32 -> [MVar] Header
+parse-header-dma ps base off end =
+  if ge-u32 off end then header-err parse-need-more 0
+  else
+    let avail = wrapping-sub-u32 end off in
+    if lt-u32 avail 2 then header-err parse-need-more 0
+    else do
+      b0 <- load-u8-at base off
+      b1 <- load-u8-at base (wrapping-add-u32 off 1)
+      let fin = ws-unpack-fin b0
+      let rsv = ws-unpack-rsv b0
+      let opcode = ws-unpack-opcode b0
+      let masked = ws-unpack-masked b1
+      let len7 = ws-unpack-len7 b1
+      -- 1. Reject non-negotiated RSV1/RSV2/RSV3 bits
+      case ne-u8 (bit-and-u8 rsv (bit-not-u8 ps.ws-ps-rsv-mask)) 0 of
+        True -> header-err parse-err-protocol close-protocol-error
+        False ->
+          -- 2. Reject reserved opcodes (3..7, 0xB..0xF)
+          if not-b (opcode-is-valid opcode) then
+            header-err parse-err-protocol close-protocol-error
+          -- 3. Reject invalid masking direction (client MUST mask, server MUST NOT)
+          else if ne-u8 masked ps.ws-ps-expect-masked then
+            header-err parse-err-protocol close-protocol-error
+          -- 4. Reject fragmented control frames (FIN=0) or control payload > 125 bytes
+          else if both (opcode-is-control opcode) (either (eq-u8 fin 0) (gt-u8 len7 125)) then
+            header-err parse-err-protocol close-protocol-error
+          -- 5. Reject Cont without active fragmented message
+          else if both (eq-u8 opcode op-cont) (eq-u8 ps.ws-ps-frag-opcode 0) then
+            header-err parse-err-protocol close-protocol-error
+          -- 6. Reject new Text/Binary while fragmented message is in progress
+          else if both (either (eq-u8 opcode op-text) (eq-u8 opcode op-binary)) (ne-u8 ps.ws-ps-frag-opcode 0) then
+            header-err parse-err-protocol close-protocol-error
+          else
+            -- 7. Decode extended payload length (7-bit / 16-bit / 64-bit)
+            let mask-bytes = if eq-u8 masked 1 then 4 else 0 in
+            if lt-u8 len7 126 then
+              let hdr-len = wrapping-add-u32 2 mask-bytes in
+              let plen = u8-to-u64 len7 in
+              if gt-u64 plen ps.ws-ps-max-frame-size then
+                header-err parse-err-too-big close-message-too-big
+              else if lt-u32 avail hdr-len then
+                header-err parse-need-more 0
+              else do
+                mkey <- case eq-u8 masked 1 of
+                  True -> raw-load-u32 (wrapping-add-i64 base (u32-to-i64 (wrapping-add-u32 off 2)))
+                  False -> 0
+                Header parse-ok fin rsv opcode masked (wrapping-u32-to-u8 hdr-len) 0 mkey 0 plen
+            else if eq-u8 len7 126 then
+              let hdr-len = wrapping-add-u32 4 mask-bytes in
+              if lt-u32 avail 4 then header-err parse-need-more 0
+              else do
+                rhi <- load-u8-at base (wrapping-add-u32 off 2)
+                rlo <- load-u8-at base (wrapping-add-u32 off 3)
+                let hi = u8-to-u64 rhi
+                let lo = u8-to-u64 rlo
+                let plen = bit-or-u64 (wrapping-shl-u64 hi 8) lo
+                case gt-u64 plen ps.ws-ps-max-frame-size of
+                  True -> header-err parse-err-too-big close-message-too-big
+                  False ->
+                    if lt-u32 avail hdr-len then
+                      header-err parse-need-more 0
+                    else do
+                      mkey <- case eq-u8 masked 1 of
+                        True -> raw-load-u32 (wrapping-add-i64 base (u32-to-i64 (wrapping-add-u32 off 4)))
+                        False -> 0
+                      Header parse-ok fin rsv opcode masked (wrapping-u32-to-u8 hdr-len) 0 mkey 0 plen
+            else
+              -- len7 == 127: 64-bit network-order length with mandatory MSB == 0 check
+              let hdr-len = wrapping-add-u32 10 mask-bytes in
+              if lt-u32 avail 10 then header-err parse-need-more 0
+              else do
+                raw-be <- raw-load-u64 (wrapping-add-i64 base (u32-to-i64 (wrapping-add-u32 off 2)))
+                let plen = swap-bytes-u64 raw-be
+                -- RFC 6455 §5.2: most significant bit MUST be 0
+                case ne-u64 (bit-and-u64 plen 9223372036854775808) 0 of
+                  True -> header-err parse-err-protocol close-protocol-error
+                  False ->
+                    if gt-u64 plen ps.ws-ps-max-frame-size then
+                      header-err parse-err-too-big close-message-too-big
+                    else if lt-u32 avail hdr-len then
+                      header-err parse-need-more 0
+                    else do
+                      mkey <- case eq-u8 masked 1 of
+                        True -> raw-load-u32 (wrapping-add-i64 base (u32-to-i64 (wrapping-add-u32 off 10)))
+                        False -> 0
+                      Header parse-ok fin rsv opcode masked (wrapping-u32-to-u8 hdr-len) 0 mkey 0 plen
+
+-- | Result of parsing, SIMD-unmasking, and validating one complete RFC 6455
+-- frame in place inside a DMA buffer (24-byte POD).
+#[repr(C, value)]
+data WsFrameResult = {
+  status: U8,
+  fin: U8,
+  opcode: U8,
+  msg-opcode: U8,
+  close-code: U16,
+  header-len: U16,
+  payload-off: U32,
+  payload-len: U32,
+  consumed: U32,
+  next-frag-opcode: U8,
+  next-utf8-state: U8,
+  next-closed: U8,
+  pad: U8,
+
+}
+#[inline(always)]
+#[no-alloc]
+frame-res-err: ParserState -> U8 -> U16 -> WsFrameResult
+frame-res-err ps st close-code =
+  WsFrameResult st 0 0 0 close-code 0 0 0 0 ps.ws-ps-frag-opcode ps.ws-ps-utf8-state ps.ws-ps-closed 0
+
+-- | Advance `WsParserState` using the state transition recorded in `WsFrameResult`.
+#[inline(always)]
+#[no-alloc]
+parser-apply: ParserState -> WsFrameResult -> ParserState
+parser-apply ps res =
+  ParserState
+    res.next-frag-opcode
+    res.next-utf8-state
+    ps.ws-ps-expect-masked
+    ps.ws-ps-rsv-mask
+    res.next-closed
+    0
+    0
+    ps.ws-ps-max-frame-size
+
+-- | Incrementally parse one RFC 6455 frame from `base[off..end)`, unmask its
+-- payload in place via `Engine.Simd.Mask.ws-mask-dma-in-place`, validate
+-- Close status codes and streaming UTF-8 (including across fragmented Text
+-- frames and Close reason text), and return updated parser state fields.
+-- Zero heap allocations (`#[no-alloc]`).
+#[no-alloc]
+parse-frame-dma: ParserState -> I64 -> U32 -> U32 -> [MVar] WsFrameResult
+parse-frame-dma ps base off end = do
+  hdr <- parse-header-dma ps base off end
+  case ne-u8 hdr.status parse-ok of
+    True -> frame-res-err ps hdr.status hdr.close-code
+    False ->
+      let avail = wrapping-sub-u32 end off in
+      let hlen = u8-to-u32 hdr.header-len in
+      let avail-payload = u32-to-u64 (wrapping-sub-u32 avail hlen) in
+      if gt-u64 hdr.payload-len avail-payload then
+        frame-res-err ps parse-need-more 0
+      else do
+        let plen32 = wrapping-u64-to-u32 hdr.payload-len
+        let payload-off = wrapping-add-u32 off hlen
+        let payload-addr = wrapping-add-i64 base (u32-to-i64 payload-off)
+        let consumed = wrapping-add-u32 hlen plen32
+        -- In-place 128-bit SIMD unmasking via LRAT-verified Engine.Simd.Mask kernel
+        _ <- case both (eq-u8 hdr.masked 1) (gt-u32 plen32 0) of
+          True -> ws-dma-in-place payload-addr plen32 hdr.mask-key
+          False -> ()
+        let op = hdr.opcode
+        let fin = hdr.fin
+        case eq-u8 op op-close of
+          True ->
+            if eq-u32 plen32 0 then
+              WsFrameResult parse-ok 1 op op 0 (u8-to-u16 hdr.header-len) payload-off 0 consumed ps.ws-ps-frag-opcode ps.ws-ps-utf8-state 1 0
+            else if eq-u32 plen32 1 then
+              frame-res-err ps parse-err-protocol close-protocol-error
+            else do
+              rchi <- raw-load-u8 payload-addr
+              rclo <- raw-load-u8 (wrapping-add-i64 payload-addr 1)
+              let c-hi = u8-to-u16 rchi
+              let c-lo = u8-to-u16 rclo
+              let ccode = bit-or-u16 (wrapping-shl-u16 c-hi 8) c-lo
+              case not-b (close-code-is-valid ccode) of
+                True -> frame-res-err ps parse-err-protocol close-protocol-error
+                False -> do
+                  let reason-len = wrapping-sub-u32 plen32 2
+                  u-st <- case gt-u32 reason-len 0 of
+                    True -> utf8-validate-raw utf8-accept (wrapping-add-i64 payload-addr 2) reason-len
+                    False -> utf8-accept
+                  case not-b (utf8-is-valid-final u-st) of
+                    True -> frame-res-err ps parse-err-invalid-utf8 close-invalid-payload
+                    False ->
+                      WsFrameResult parse-ok 1 op op ccode (u8-to-u16 hdr.header-len) payload-off plen32 consumed ps.ws-ps-frag-opcode ps.ws-ps-utf8-state 1 0
+          False ->
+            if either (eq-u8 op op-ping) (eq-u8 op op-pong) then
+              -- Control frames preserve active fragmentation & streaming UTF-8 state
+              WsFrameResult parse-ok 1 op op 0 (u8-to-u16 hdr.header-len) payload-off plen32 consumed ps.ws-ps-frag-opcode ps.ws-ps-utf8-state ps.ws-ps-closed 0
+            else
+              -- Data frame: Text, Binary, or Continuation
+              let msg-op = if eq-u8 op op-cont then ps.ws-ps-frag-opcode else op in
+              if eq-u8 msg-op op-text then do
+                let init-u = if eq-u8 op op-cont then ps.ws-ps-utf8-state else utf8-accept
+                u-st <- utf8-validate-raw init-u payload-addr plen32
+                case utf8-is-rejected u-st of
+                  True -> frame-res-err ps parse-err-invalid-utf8 close-invalid-payload
+                  False ->
+                    if eq-u8 fin 1 then
+                      if not-b (utf8-is-valid-final u-st) then
+                        frame-res-err ps parse-err-invalid-utf8 close-invalid-payload
+                      else
+                        WsFrameResult parse-ok 1 op msg-op 0 (u8-to-u16 hdr.header-len) payload-off plen32 consumed 0 utf8-accept ps.ws-ps-closed 0
+                    else
+                      WsFrameResult parse-ok 0 op msg-op 0 (u8-to-u16 hdr.header-len) payload-off plen32 consumed op-text u-st ps.ws-ps-closed 0
+              else
+                -- Binary message / continuation
+                let next-frag = if eq-u8 fin 1 then 0 else op-binary in
+                WsFrameResult parse-ok fin op msg-op 0 (u8-to-u16 hdr.header-len) payload-off plen32 consumed next-frag utf8-accept ps.ws-ps-closed 0
+
+-- =========================================================================
+-- 5. Zero-Alloc Headroom & DMA Frame Encoders
+-- =========================================================================
+
+-- | Compute the exact RFC 6455 wire header length (`2`, `4`, or `10` bytes
+-- for unmasked server frames; `+4` bytes when masked).
+#[inline(always)]
+#[no-alloc]
+header-len: U64 -> Bool -> U32
+header-len payload-len masked =
+  let base = (
+    if le-u64 payload-len 125 then 2
+    else if le-u64 payload-len 65535 then 4
+    else 10) in
+  if masked then wrapping-add-u32 base 4 else base
+
+-- | Write an RFC 6455 frame header directly into `dst[0..cap)`.
+-- Returns header bytes written (`2..14`), or `0` on insufficient capacity.
+#[no-alloc]
+frame-encode-header-dma: I64 -> U32 -> Bool -> U8 -> Bool -> U32 -> U64 -> [MVar] U32
+frame-encode-header-dma dst cap fin opcode masked mask-key payload-len =
+  let hlen = header-len payload-len masked in
+  if lt-u32 cap hlen then 0
+  else do
+    let fin-u8 = if fin then 1 else 0
+    let b0 = ws-pack-b0 fin-u8 opcode
+    let mask-u8 = if masked then 1 else 0
+    _ <- raw-store-u8 dst b0
+    after-len <- case le-u64 payload-len 125 of
+      True -> do
+        _ <- raw-store-u8 (wrapping-add-i64 dst 1) (ws-pack-b1 mask-u8 (wrapping-u64-to-u8 payload-len))
+        2
+      False ->
+        if le-u64 payload-len 65535 then do
+          _ <- raw-store-u8 (wrapping-add-i64 dst 1) (ws-pack-b1 mask-u8 126)
+          _ <- raw-store-u8 (wrapping-add-i64 dst 2) (wrapping-u64-to-u8 (wrapping-shr-u64 payload-len 8))
+          _ <- raw-store-u8 (wrapping-add-i64 dst 3) (wrapping-u64-to-u8 payload-len)
+          4
+        else do
+          _ <- raw-store-u8 (wrapping-add-i64 dst 1) (ws-pack-b1 mask-u8 127)
+          _ <- raw-store-u64 (wrapping-add-i64 dst 2) (swap-bytes-u64 payload-len)
+          10
+    case masked of
+      True -> do
+        _ <- raw-store-u32 (wrapping-add-i64 dst (u32-to-i64 after-len)) mask-key
+        wrapping-add-u32 after-len 4
+      False -> after-len
+
+-- | Zero-alloc server frame encoder: writes the 2/4/10-byte unmasked RFC 6455
+-- header + payload directly into `dst[0..cap)`. Returns total bytes written,
+-- or `0` on insufficient capacity.
+#[no-alloc]
+frame-encode-raw: I64 -> U32 -> Bool -> U8 -> I64 -> U32 -> [MVar] U32
+frame-encode-raw dst cap fin opcode payload-addr payload-len =
+  let hlen = header-len (u32-to-u64 payload-len) b-false in
+  let total = wrapping-add-u32 hlen payload-len in
+  if either (lt-u32 total hlen) (lt-u32 cap total) then 0
+  else do
+    wrote-h <- frame-encode-header-dma dst cap fin opcode b-false 0 (u32-to-u64 payload-len)
+    case eq-u32 wrote-h 0 of
+      True -> 0
+      False -> do
+        _ <- case gt-u32 payload-len 0 of
+          True -> dma-copy-loop16 (wrapping-add-i64 dst (u32-to-i64 wrote-h)) payload-addr payload-len
+          False -> ()
+        total
+
+-- | Zero-copy headroom server frame encoder: writes the 2/4/10-byte RFC 6455
+-- header immediately before `payload-addr` at `payload-addr - hdr-len`
+-- (caller MUST ensure at least 10 bytes of headroom before `payload-addr`).
+-- Returns `hdr-len` so the caller transmits `[payload-addr - hdr-len, hdr-len + payload-len)`
+-- with zero payload copying.
+#[no-alloc]
+frame-encode-headroom-raw: I64 -> U32 -> Bool -> U8 -> [MVar] U32
+frame-encode-headroom-raw payload-addr payload-len fin opcode =
+  let hlen = header-len (u32-to-u64 payload-len) b-false in
+  let hdr-addr = wrapping-sub-i64 payload-addr (u32-to-i64 hlen) in
+  frame-encode-header-dma hdr-addr hlen fin opcode b-false 0 (u32-to-u64 payload-len)
+
+-- | Zero-alloc client (masked) frame encoder: writes masked RFC 6455 header
+-- + copies payload + masks payload in place with `ws-mask-dma-in-place`.
+#[no-alloc]
+frame-encode-masked-raw: I64 -> U32 -> Bool -> U8 -> U32 -> I64 -> U32 -> [MVar] U32
+frame-encode-masked-raw dst cap fin opcode mask-key payload-addr payload-len =
+  let hlen = header-len (u32-to-u64 payload-len) b-true in
+  let total = wrapping-add-u32 hlen payload-len in
+  if either (lt-u32 total hlen) (lt-u32 cap total) then 0
+  else do
+    wrote-h <- frame-encode-header-dma dst cap fin opcode b-true mask-key (u32-to-u64 payload-len)
+    case eq-u32 wrote-h 0 of
+      True -> 0
+      False -> do
+        let out-payload = wrapping-add-i64 dst (u32-to-i64 wrote-h)
+        _ <- case gt-u32 payload-len 0 of
+          True -> do
+            _ <- dma-copy-loop16 out-payload payload-addr payload-len
+            ws-dma-in-place out-payload payload-len mask-key
+          False -> ()
+        total
+
+-- | Encode an unmasked server `Pong` control frame echoing `payload[0..len)` (`len <= 125`).
+#[no-alloc]
+encode-pong-dma: I64 -> U32 -> I64 -> U32 -> [MVar] U32
+encode-pong-dma dst cap payload-addr payload-len =
+  if gt-u32 payload-len 125 then 0
+  else frame-encode-raw dst cap b-true op-pong payload-addr payload-len
+
+-- | Encode an unmasked server `Ping` control frame with `payload[0..len)` (`len <= 125`).
+#[no-alloc]
+encode-ping-dma: I64 -> U32 -> I64 -> U32 -> [MVar] U32
+encode-ping-dma dst cap payload-addr payload-len =
+  if gt-u32 payload-len 125 then 0
+  else frame-encode-raw dst cap b-true op-ping payload-addr payload-len
+
+-- | Encode an unmasked server `Close` control frame with 16-bit big-endian
+-- `status-code` and optional UTF-8 `reason[0..reason-len)` (`reason-len <= 123`).
+#[no-alloc]
+encode-close-dma: I64 -> U32 -> U16 -> I64 -> U32 -> [MVar] U32
+encode-close-dma dst cap status-code reason-addr reason-len =
+  if gt-u32 reason-len 123 then 0
+  else
+    let plen = wrapping-add-u32 2 reason-len in
+    let total = wrapping-add-u32 2 plen in
+    if lt-u32 cap total then 0
+    else do
+      _ <- raw-store-u8 dst (bit-or-u8 128 op-close)
+      _ <- raw-store-u8 (wrapping-add-i64 dst 1) (wrapping-u32-to-u8 plen)
+      _ <- raw-store-u8 (wrapping-add-i64 dst 2) (wrapping-u16-to-u8 (wrapping-shr-u16 status-code 8))
+      _ <- raw-store-u8 (wrapping-add-i64 dst 3) (wrapping-u16-to-u8 status-code)
+      _ <- case gt-u32 reason-len 0 of
+        True -> dma-copy-loop16 (wrapping-add-i64 dst 4) reason-addr reason-len
+        False -> ()
+      total

@@ -3,7 +3,7 @@
 The experiment is separate from the published Fields measurements. Production
 Fields remains `1fe6b9ac…` and UTF8 remains `f1e87cec…`. The source snapshot
 `benchmarks/stdlib/byte-fields-utf8-reassociated.cinch` has hash `f516885a…` and changes
-only the valid, nonempty branch of `utf8-decode-between`:
+only the valid, nonempty branch of `utf8/decode-between`:
 
 ```cinch
 -- Original placement:
@@ -13,7 +13,7 @@ packed-step (hold-source source (decode-raw base size offset))
 ```
 
 Both forms evaluate strictly. `decode-raw` completes its bounded raw loads and
-returns a copied U32. `hold-source` then reads `bytes-len source`, preserving the
+returns a copied U32. `hold-source` then reads `bytes/len source`, preserving the
 owner through that scan. `packed-step` interprets only the copied U32: it masks
 the scalar, validates/converts that number, converts the consumed width and
 selects a status. It accesses no source pointer and invokes no caller callback.

@@ -60,6 +60,7 @@ pub fn emit_smtlib2(obligation: &Obligation) -> String {
     // so shared subexpressions never blow up exponentially!
     let mut visited = HashMap::new();
     let mut order = Vec::new();
+    #[crate::grows_stack]
     fn dfs(
         id: NodeId,
         g: &SemGraph,
@@ -649,26 +650,28 @@ fn parse_smt_counterexample(obligation: &Obligation, stdout: &str) -> Counterexa
             }
         }
     }
+    let mut disagreement = None;
     let validated = if parsed_args.iter().all(|v| v.is_some()) {
         let args: Vec<ConcreteVal> = parsed_args.into_iter().map(|v| v.unwrap()).collect();
+        disagreement = super::sem::primitive_model_disagreement(&obligation.graph, &args);
         match super::sem::validate_counterexample(&obligation.graph, obligation.goal, &args) {
             Some(witnesses) => {
                 inputs.extend(witnesses.into_iter().map(|(slot, value)| (format!("Nat(source slot {slot})"), value)));
-                true
+                disagreement.is_none()
             }
             None => false,
         }
     } else {
         false
     };
-    Counterexample {
-        inputs,
-        validated,
-        summary: format!(
-            "SMT disproved `{}` (evaluator confirmed: {validated})",
+    let summary = match disagreement {
+        Some(disagreement) => format!(
+            "SMT disproved `{}` only under a kernel model that disagrees with the compile-time evaluator: {disagreement}",
             obligation.kind
         ),
-    }
+        None => format!("SMT disproved `{}` (evaluator confirmed: {validated})", obligation.kind),
+    };
+    Counterexample { inputs, validated, summary }
 }
 
 fn extract_sexpr(s: &str) -> Option<String> {
@@ -786,7 +789,7 @@ pub struct AletheCertificate {
     pub proof: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(crate::StackClone, Debug, PartialEq, Eq)]
 enum SExpr {
     Atom(String),
     List(Vec<SExpr>),
@@ -851,6 +854,7 @@ fn parse_sexprs(src: &str) -> Result<Vec<SExpr>, String> {
         }
     }
 
+    #[crate::grows_stack]
     fn parse_one(tokens: &[String], pos: &mut usize) -> Result<SExpr, String> {
         if *pos >= tokens.len() {
             return Err("unexpected end of Alethe S-expression".to_string());

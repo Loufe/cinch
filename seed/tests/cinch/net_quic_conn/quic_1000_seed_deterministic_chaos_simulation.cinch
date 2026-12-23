@@ -1,0 +1,192 @@
+
+import net/quic/endpoint as endpoint
+import data/string as string
+import data/bool
+import data/bytes
+import data/machine
+import data/nat hiding (rem)
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import text/show
+import engine/types
+import engine/sim
+import engine/sim/faults
+import net/quic/types
+import net/quic/stream (slot-none)
+import net/quic/conn (
+  conn-empty, next-timeout-ns, open-stream, stream-find, stream-write, stream-read, stream-fin-reached,
+  send-datagram, state, is-established, migration-count, pkts-tx, pkts-rx)
+import net/quic/endpoint (ep-slot-none, Endpoint, connect, conn-at, active-count, step)
+import prim/atomic
+
+fill-seed-pat: I64 -> U32 -> U32 -> U8 -> [MVar] Unit
+fill-seed-pat addr i n seed =
+  if ge-u32 i n then ()
+  else do
+    let v = wrapping-add-u8 (wrapping-mul-u8 (wrapping-u32-to-u8 i) 53) seed
+    _ <- raw-store-u8 (wrapping-add-i64 addr (u32-to-i64 i)) v
+    fill-seed-pat addr (wrapping-add-u32 i 1) n seed
+
+verify-seed-pat: I64 -> U32 -> U32 -> U8 -> [MVar] Bool
+verify-seed-pat addr i n seed =
+  if ge-u32 i n then True
+  else do
+    got <- raw-load-u8 (wrapping-add-i64 addr (u32-to-i64 i))
+    let exp = wrapping-add-u8 (wrapping-mul-u8 (wrapping-u32-to-u8 i) 53) seed
+    if eq-u8 got exp then verify-seed-pat addr (wrapping-add-u32 i 1) n seed
+      else False
+
+chaos-faults: FaultConfig
+chaos-faults = FaultConfig {
+  udp-drop-ppm = 50000,
+  udp-dup-ppm = 50000,
+  udp-reorder-ppm = 100000,
+  udp-corrupt-ppm = 0,
+  udp-min-delay-ns = 1000000,
+  udp-max-delay-ns = 5000000,
+  tcp-partial-io-ppm = 0,
+  tcp-rst-ppm = 0,
+  disk-write-delay-ns = 0,
+  disk-torn-sector-ppm = 0,
+  disk-bitflip-ppm = 0,
+  partition-mask = 0
+}
+
+-- Step loop for one chaos seed: handshake -> write 4096B stream -> mid-transfer NAT rebind -> verify exact delivery & migration.
+chaos-tick-loop: forall (r: Region). World r -> Fd -> Fd -> Endpoint -> Endpoint -> U32 -> I64 -> I64 -> I64 -> U8 -> U8 -> U32 -> U32 -> U32 -> [IO, IO r, Mut r, MVar] Int
+chaos-tick-loop w cfd sfd cep sep cslot scratch tx-data rx-data sent-done migrated srv-rx-off ticks seed =
+  if eq-u32 ticks 0 then do
+    cli <- conn-at cep cslot
+    srv-act <- active-count sep
+    srv <- if gt-u32 srv-act 0 then conn-at sep 0 else conn-empty ()
+    line <- string/concat "FAIL seed=" (string/concat (show (u32-to-nat seed))
+      (string/concat " now-ms=" (string/concat (show (u32-to-nat (wrapping-u64-to-u32 (div-u64 (world-now-ns w) 1000000))))
+      (string/concat " cli-st=" (string/concat (show (u8-to-nat (state cli)))
+      (string/concat " cli-tx=" (string/concat (show (u32-to-nat (wrapping-u64-to-u32 (pkts-tx cli))))
+      (string/concat " cli-rx=" (string/concat (show (u32-to-nat (wrapping-u64-to-u32 (pkts-rx cli))))
+      (string/concat " srv-st=" (string/concat (if gt-u32 srv-act 0 then show (u8-to-nat (state srv)) else "none")
+      (string/concat " srv-tx=" (string/concat (if gt-u32 srv-act 0 then show (u32-to-nat (wrapping-u64-to-u32 (pkts-tx srv))) else "0")
+      (string/concat " srv-rx=" (string/concat (if gt-u32 srv-act 0 then show (u32-to-nat (wrapping-u64-to-u32 (pkts-rx srv))) else "0")
+      (string/concat " rx-off=" (string/concat (show (u32-to-nat srv-rx-off)) "\n")))))))))))))))))
+    _p <- (ioWrite (to-bytes line))
+    if not (is-established cli) then 213
+      else if eq-u32 srv-act 0 then 216
+      else if lt-u32 srv-rx-off 4096 then 217
+      else do
+        srv <- conn-at sep 0
+        sslot <- stream-find srv (StreamId 0)
+        if eq-u32 sslot slot-none || not (stream-fin-reached srv sslot) then 218
+          else if eq-u64 (migration-count srv) 0 then 219
+          else 220
+  else do
+    _st1 <- step w cfd cep scratch 16
+    _st2 <- step w sfd sep (wrapping-add-i64 scratch 8192) 16
+    cli <- conn-at cep cslot
+    next-sent <- (if eq-u8 sent-done 0 && is-established cli then do
+        st <- open-stream cli 0
+        _wr <- stream-write cli st tx-data 4096 1
+        (1: U8)
+      else sent-done)
+    -- Trigger mid-transfer NAT port rebinding once stream is sent and >= 1 KiB received (or halfway through ticks)
+    next-mig <- (if eq-u8 migrated 0 && ne-u8 next-sent 0 && (ge-u32 srv-rx-off 1024 || le-u32 ticks 400) then do
+        let new-port = wrapping-add-u16 20000 (wrapping-u32-to-u16 (bit-and-u32 seed 8191))
+        _rb <- udp-nat-rebind w cfd new-port
+        (1: U8)
+      else migrated)
+    -- Read any newly reassembled stream bytes on server
+    srv-active <- active-count sep
+    next-rx-off <- (if gt-u32 srv-active 0 then do
+        srv <- conn-at sep 0
+        sslot <- stream-find srv (StreamId 0)
+        if ne-u32 sslot slot-none then
+            let rem = saturating-sub-u32 4096 srv-rx-off in
+            if gt-u32 rem 0 then do
+              got <- stream-read srv sslot (wrapping-add-i64 rx-data (u32-to-i64 srv-rx-off)) rem
+              wrapping-add-u32 srv-rx-off got
+            else srv-rx-off
+          else srv-rx-off
+      else srv-rx-off)
+    -- Check completion: all 4096 bytes + FIN delivered AND NAT migration validated!
+    done <- (if gt-u32 srv-active 0 && eq-u32 next-rx-off 4096 && ne-u8 next-mig 0 then do
+        srv <- conn-at sep 0
+        sslot <- stream-find srv (StreamId 0)
+        ne-u32 sslot slot-none && stream-fin-reached srv sslot && ge-u64 (migration-count srv) 1
+      else False)
+    if done then 0
+      else do
+        -- If stream already delivered after NAT rebind but migration still waiting for a packet from new port, nudge with a small DATAGRAM
+        _nudge <- (if ne-u8 next-mig 0 && eq-u32 next-rx-off 4096 && eq-u32 (bit-and-u32 ticks 3) 0 then do
+            _d <- send-datagram cli tx-data 8
+            ()
+          else ())
+        -- Advance virtual simulation clock: 15ms step when packets are active, or bounded jump toward earliest RFC 9002 timer when quiescent
+        step-ns <- (if eq-u32 _st1 0 && eq-u32 _st2 0 && eq-u64 (world-pending-events w) 0 then
+            if ne-u8 next-mig 0 && eq-u32 next-rx-off 4096 then (50000000: U64)
+            else do
+              now <- world-now-ns w
+              t-cli <- next-timeout-ns cli
+              t-srv <- if gt-u32 srv-active 0 then next-timeout-ns (conn-at sep 0) else 0
+              let tgt-ns = (if eq-u64 t-cli 0 then t-srv
+                else if eq-u64 t-srv 0 then t-cli
+                else if lt-u64 t-cli t-srv then t-cli else t-srv)
+              let diff = if gt-u64 tgt-ns now then saturating-sub-u64 tgt-ns now else (15000000: U64)
+              if gt-u64 diff 500000000 then (500000000: U64) else diff
+          else (15000000: U64))
+        _adv <- world-run-for w step-ns
+        chaos-tick-loop w cfd sfd cep sep cslot scratch tx-data rx-data next-sent next-mig next-rx-off (wrapping-sub-u32 ticks 1) seed
+
+run-one-chaos-seed: forall (r: Region). U32 -> I64 -> [IO, IO r, Mut r, MVar] Int
+run-one-chaos-seed seed dma = do
+  let scratch = dma
+  let tx-data = wrapping-add-i64 dma 16384
+  let rx-data = wrapping-add-i64 dma 24576
+  let s8 = wrapping-u32-to-u8 (wrapping-add-u32 seed 17)
+  _fp <- fill-seed-pat tx-data 0 4096 s8
+  let seed64 = u32-to-u64 seed
+  w <- world-new (wrapping-mul-u64 seed64 0x9e3779b97f4a7c15) chaos-faults
+  case udp-bind w 1 10000 of
+    Err _ -> 103
+    Ok cfd -> case udp-bind w 2 4433 of
+      Err _ -> do
+        _fc <- udp-close w cfd
+        103
+      Ok sfd -> do
+        cep <- endpoint/new (core-id 0) 4 1200 seed64 0x1234
+        sep <- endpoint/new (core-id 1) 4 1200 (wrapping-add-u64 seed64 1) 0x5678
+        if not (endpoint/is-valid cep) || not (endpoint/is-valid sep) then do
+            _dc <- endpoint/destroy cep
+            _ds <- endpoint/destroy sep
+            _fc <- udp-close w cfd
+            _fs <- udp-close w sfd
+            102
+          else do
+            let srv-addr = u32-to-u64 (udp-addr-pack (udp-addr-make 2 4433))
+            cslot <- connect cep srv-addr 0 (wrapping-add-u64 seed64 99)
+            rc <- (if eq-u32 cslot ep-slot-none then 101
+              else chaos-tick-loop w cfd sfd cep sep cslot scratch tx-data rx-data 0 0 0 600 seed)
+            ok-bytes <- if rc == 0 then verify-seed-pat rx-data 0 4096 s8 else False
+            _dc <- endpoint/destroy cep
+            _ds <- endpoint/destroy sep
+            _fc <- udp-close w cfd
+            _fs <- udp-close w sfd
+            if rc /= 0 then rc
+              else if not ok-bytes then 201
+              else 0
+
+#[diverges]
+run-all-seeds: forall (r: Region). U32 -> U32 -> I64 -> [IO, IO r, Mut r, MVar] Int
+run-all-seeds cur total dma =
+  if gt-u32 cur total then 0
+  else do
+    rc <- run-one-chaos-seed cur dma
+    if rc /= 0 then rc
+      else run-all-seeds (wrapping-add-u32 cur 1) total dma
+
+main: forall (r: Region). [IO, IO r, Mut r, MVar] Int
+main = do
+  dma <- engine-dma-alloc 32768 4096
+  if eq-u64 dma 0 then 99
+    else do
+      rc <- run-all-seeds 1 1000 (wrapping-u64-to-i64 dma)
+      _ <- engine-dma-free dma 32768
+      rc

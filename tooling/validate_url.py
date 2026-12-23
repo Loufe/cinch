@@ -54,7 +54,7 @@ def consumer(suite: str) -> str:
     """Render compact exact rows and shallow batches of large public-pipeline checks."""
     fixture = json.loads((ROOT / "seed/tests/fixtures/url-vectors.json").read_text())
     if suite == "pairs":
-        module = (ROOT / "seed/prelude/Text/Url/Codec.cinch").read_text()
+        module = (ROOT / "packages/stdlib/text/url/codec.cinch").read_text()
         start = module.index("  prim hex-pair ::")
         end = module.index("\n  -- |", start)
         return (ROOT / "seed/tests/fixtures/url-pair-kernel.cinch.in").read_text().replace("__KERNEL__", module[start:end]).replace("__HASH__", str(fixture["hex_pair_hash"]))
@@ -94,7 +94,7 @@ def url_consumer() -> str:
                 else: fields.extend([row["base"], str(len(row["elements"])), *row["elements"], row["output"], row["error"], *row["fields"]])
             name = section + "-batch-" + (chr(97 + index) if index < 26 else "a" + chr(97 + index - 26))
             stream = "".join(value + "\0" for value in fields)
-            declarations.append(f"  -- | Check independent {section} rows in one bounded metadata group.\n  {name} :: Unit -> Nat\n  {name} unit = {runner} (string-to-bytes {literal(stream)}) (u32-to-nat (runtime-size 0))")
+            declarations.append(f"  -- | Check independent {section} rows in one bounded metadata group.\n  {name} :: Unit -> Nat\n  {name} unit = {runner} (string/to-bytes {literal(stream)}) (u32-to-nat (runtime-size 0))")
             selection.append(f'    else if name == "{name}" then {name} ()')
             calls.append(name)
     for index, row in enumerate(fixture["query_long"]):
@@ -131,7 +131,7 @@ def source_closure(project: Path, main: Path) -> list[Path]:
         if name in found or name in embedded:
             continue
         found.add(name)
-        original = ROOT / "seed/prelude" / (name.replace(".", "/") + ".cinch")
+        original = ROOT / "packages/stdlib" / (name.replace(".", "/") + ".cinch")
         text = original.read_text()
         path = project / f"{name}.cinch"
         path.write_text(text)

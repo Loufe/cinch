@@ -1,0 +1,1800 @@
+import algebra/semigroup
+import cinch/ast
+import cinch/ast as ast
+import cinch/body-contract
+import cinch/core/bytes (bv-goal-refusal, bv-goal-refusal-with-params, scope-without-proofs)
+import cinch/core/contract-ops (exact-refined-length, reflexive-equality)
+import cinch/core/grind/simplex (machine-proof-goal)
+import cinch/core/ops (ProofScope, copy-out-type, normalize-term-types, task-result-type)
+import cinch/core/reduce (
+  normalize-core-type, prove-bv-erased-goal, prove-erased-goal, prove-grind-check-with,
+  prove-omega-erased-goal, run-tactic-plan, simp-erased-goal-with, verify-tactic-plan
+)
+import cinch/core/syntax (
+  CAlternative, CAlternativesEnd, CApply, CApplyEff, CArgument, CArgumentsEnd, CCase, CCast, CChar,
+  CENeeded, CError, CForget, CIf, CInt, CLambda, CLet, CLocal, CPProof, CPVar, CPWild, CPolyElim,
+  CPolyIntro, CPrimitive, CProofComb, CProofRef, CProofRefl, CProofSearch, CProofTodo, CProved,
+  CQualElim, CQualIntro, CQualifiedUse, CRefineProof, CString, CSymbol, CTuple, CUnit, CUse,
+  CoreEvidence, CoreGiven, CoreTerm, core-effects, core-type, term-children
+)
+import cinch/document
+import cinch/elaboration (CheckedBinding, ConstructorFamilies)
+import cinch/elaboration (MkBodyContext, MkCheckedBinding)
+import cinch/elaboration (MkErasedBinding, MkGivenBinding)
+import cinch/elaboration (MkLocalBinding, MkMemoBinding, MkProofBinding)
+import cinch/elaboration (MkRefinedLocal)
+import cinch/elaboration (MkSyntaxBinding, MkValueBinding)
+import cinch/elaboration (checked-name)
+import cinch/elaboration (checked-role, checked-scheme)
+import cinch/elaboration (core-value-identity)
+import cinch/export-type (diagnostic-member-name)
+import cinch/guarded
+import cinch/index
+import cinch/instance
+import cinch/layout (fixed-array-parts)
+import cinch/math-tactics (
+  FalsifyCounterexample, FalsifyNoCounterexample, FalsifyUnsupported, falsify-diagnostic-suffix,
+  falsify-prop
+)
+import cinch/nominal (
+  global-data-core-cons, global-data-core-nil, global-data-core-option,
+  global-data-fromlist-fromlist-from-list, interface-global, source-global
+)
+import cinch/nominal (GlobalSymbol, definition-home, definition-member)
+import cinch/promote
+import cinch/proof (Proposition)
+import cinch/proof-goals (
+  GoalFailed, GoalHole, GoalHypothesis, GoalProved, GoalSiteKind, GoalStatus, GoalTodo, HypActive,
+  HypFact, HypInvalidated, HypLocal, ProofGoalSnapshot, SiteProofTodo, SiteTactic, SiteValueHole,
+  StepFailed, StepSkipped, StepSucceeded, TacticStepOutcome
+)
+import cinch/report (Diagnostic)
+import cinch/total
+import cinch/type (
+  MkScheme, Requirement, Scheme, arrow-shape, erased-value-arrow, fresh-for-types, mono, open-pi,
+  open-scheme, pi-dependent, record-proof-goal, reduce-types, scheme-body, scheme-requirements,
+  sing-type-parts, store-collect-goals, store-current-decl, substitute-bound, thunk-parts,
+  thunk-type, uquals-list, with-families-and-promoted, with-let-depth
+)
+import cinch/type/pretty (display-type-text, fresh-id, strip-str-prefix, unwrap-app-spine)
+import cinch/type/subst (
+  free-metas, fresh-meta, include-effects, kind-equal, length-carrier, normalize, refinement-view,
+  same-shape, type-kind, unify, union-effects, valid-type
+)
+import cinch/type/syntax (
+  KEffect, KFun, KProp, KRegion, KRow, KType, KValue, Kind, Quant, Store, UApp, UArg, UBound,
+  UCompare, UCon, UEnd, UError, UForall, UFun, UFunEff, UIndex, UIndexMath, UMeta, UPi, UProofFun,
+  UQCons, UQEnd, UQual, UQuals, URefine, URequire, URigid, URow, URowJoin, USigma, UTuple, UType,
+  UUsageArrow, UVia, add-error, cell, index-of-type, mapped, promoted-cons-name, promoted-ctor-name,
+  promoted-nil-name, promoted-str-name, quants-list, store-error-count, strip-ctor-prefix, type-text
+)
+import data/array as array
+import data/bool as bool
+import data/hash-map as hash-map
+import data/list (concat-map, elem, filter, find, map)
+import data/list as list
+import data/nat (to-int)
+import data/string as string
+import text/lex/token (Span)
+import text/scan (
+  join, string-contains, string-drop, string-split-on, string-starts-with, string-strip,
+  string-words
+)
+import text/show (int-to-string, nat-to-string)
+
+import cinch/elaboration (lookup-binding)
+import cinch/elaboration (primitive-type, same-type)
+import cinch/elaboration (zero)
+import cinch/infer/context (
+  RecordShape, TypeContext, codata-name, context-kind, context-records, field, find-refinement,
+  function-type, is-codata-carrier, literal-type, proof-context, proof-param-names,
+  record-proposition-type, root-name
+)
+import cinch/infer/imports (
+  LocalStep, MemoLocal, arrow-parts, bind-pattern, checked-local-signature, comparison-refinement,
+  env-givens, group-signature, pair-types, pattern-names, proof-facts, step-value, term-error
+)
+import cinch/infer/promoted (kind-of, parameters, unfold-refinement)
+import cinch/infer/record (
+  apply-checked-runtime, elaborate-plan-steps, env-proof-lemmas, is-extended-tactic-step,
+  is-synthetic-local-name, lookup-value, matched-proof-citation, par-syntax-name,
+  plan-automatic-simp, plan-cites-lemma, plan-has-reference, plan-simp-cites-lemma,
+  project-comparison, projection-syntax-head, proof-utype-hyps, proof-with-citation,
+  reduce-bisim-utype, render-prop, simp-proof-citation
+)
+import cinch/infer/singleton (
+  MatrixComplete, MatrixIncomplete, MixedFieldBinders, applied-core, contains-meta,
+  coverage-refusal, decision-syntax-head, disproved-predicate, matrix-coverage, memo-demand-term,
+  mixed-field-error, obligation-text, stale-evidence-message, stale-proof-message
+)
+import cinch/infer/type-conv (
+  domains, later-or-clocked-inner, lookup-typed-field, peel-pure-index-arrow, record-storage-name,
+  record-typed-fields, result-type
+)
+import cinch/infer/usefulness (check-match-redundancy)
+
+export CheckThunkHooks (..), PELater, PEObsFun, PEProp, ProofElim, RecordUpdateHooks (..),
+  RecursiveDefinition (..), RecursiveMember (..), active-fact-names, application-spine-spans,
+  apply-unwrapped-sing-args, auto-force-thunk, auto-force-thunk-for, bisim-reflexive-eq,
+  body-covers, check-auto-thunk, check-capability-escape, check-concurrent-forwarder-arity,
+  check-sing-value, clock-quant-pairs, collect-goal-context, core-value-binding,
+  delayed-observations, edges-from, ensure-match-coverage, expression-spine-valid, fixed-array-kind,
+  goal-expr-label, goals-diff, guarded-field-names, has-projection-head, infer-conc-builtin,
+  infer-record-update-with, inferred-lambda-effects, is-core-error, is-nil-list, join-field-path,
+  lambda-arity, last-failure-reason, later-combinator-head, lookup-expression-value,
+  lookup-place-path-type, lookup-record-field-type, measured-case-binding, memo-demand-head,
+  method-arrows, method-callback-slots, obs-elim-outcome, open-recursive-members,
+  or-else-branch-steps, or-else-success-status, order-recursive-members, ordered-recursive-bindings,
+  ownership-syntax-head, ownership-syntax-names, par-map-array-call, par-operation-name,
+  par-syntax-at-head, patterns-names, place-projection-chain, poly-elim-all, proof-spine1,
+  proof-spine2, ptr-decay-pointee, qual-evidence-holes, quotation-global-environment,
+  range-expression, reaches-recursive-member, record-initializer-lets, record-local-name,
+  record-value-arguments, record-value-hole, recursive-callable, recursive-definition-value,
+  recursive-graph, recursive-guard-error, recursive-memo-graph, recursive-memo-names,
+  recursive-names, recursive-observation-order, refl-failure, rigid-region-ids, scheme-expects-sing,
+  scoped-let, search-proof, search-proof-extended, snapshot-proof-goal, spawn-body-check,
+  subsume-term, take-types, task-syntax-at-head, task-syntax-name, task-wanted,
+  thunk-syntax-operation, todo-proof, type-contains-rigid-id, unify-proof-against-expected,
+  winning-step-name, with-region
+
+core-value-binding: String -> list/List CheckedBinding -> Bool
+core-value-binding name env = core-value-identity name && (case lookup-binding name env of Some binding -> checked-role binding == "compiler-core-value"; None -> False)
+quotation-global-environment: list/List CheckedBinding -> list/List CheckedBinding
+quotation-global-environment env = filter (\binding -> case binding of
+    MkLocalBinding name sc id level -> False
+    MkRefinedLocal name old ty id level -> False
+    MkMemoBinding name ty id -> False
+    MkValueBinding name sc id level value -> False
+    MkGivenBinding name ty symbol -> False
+    MkProofBinding origin use predicate -> False
+    MkErasedBinding name ty id origin use -> False
+    other -> True) env
+has-projection-head: list/List CheckedBinding -> Expr -> Bool
+has-projection-head env head = case projection-syntax-head env head of Some operation -> True; None -> False
+ownership-syntax-names: list/List String
+ownership-syntax-names = ["b.borrow", "b.mutBorrow", "b.refSet", "b.withLocal", "b.refAsPtr", "b.mutAsPtr", "b.fixedArrayRepeat", "b.fixedArrayGet", "b.fixedArraySet", "b.fixedArrayRef", "b.fixedArrayMut", "b.fixedArrayLen"]
+ownership-syntax-head: list/List CheckedBinding -> Expr -> Option String
+ownership-syntax-head env head = case head of
+  EVar sp name -> if elem name ownership-syntax-names then
+    (case lookup-binding name env of Some (MkSyntaxBinding symbol) -> if symbol == name then Some name else None; other -> None)
+    else None
+  other -> None
+fixed-array-kind: Kind
+fixed-array-kind = KFun (KValue (UCon "Nat" KType)) (KFun KType KType)
+join-field-path: list/List String -> String
+join-field-path labels = case labels of
+  [] -> ""
+  [x] -> x
+  x : rest -> x <> "." <> join-field-path rest
+place-projection-chain: Expr -> list/List String -> (Expr, list/List String)
+place-projection-chain expr acc = case expr of
+  EProject sp inner label -> place-projection-chain inner (label : acc)
+  other -> (expr, acc)
+lookup-record-field-type: TypeContext -> list/List CheckedBinding -> Span -> UType -> String -> Store -> (Option UType, Store)
+lookup-record-field-type kinds env sp carrier label st =
+  let norm = normalize st carrier in
+  case root-name norm of
+    None -> (None, st)
+    Some owner -> case hash-map/lookup owner (context-records kinds) of
+      Some (RecordShape name fields observations) ->
+        if elem label fields then
+          (case lookup-expression-value sp kinds (record-storage-name (is-some observations) owner) env st of
+            (ctor, opened) ->
+              let unified = unify sp (result-type (core-type ctor)) norm opened in
+              case record-typed-fields fields (domains (normalize unified (core-type ctor))) of
+                Some typed -> (lookup-typed-field label typed, unified)
+                None -> (None, unified))
+        else (None, st)
+      None -> (None, st)
+lookup-place-path-type: TypeContext -> list/List CheckedBinding -> Span -> UType -> list/List String -> Store -> (Option UType, Store)
+lookup-place-path-type kinds env sp carrier labels st = case labels of
+  [] -> (Some (normalize st carrier), st)
+  label : rest -> case lookup-record-field-type kinds env sp carrier label st of
+    (Some fty, s1) -> lookup-place-path-type kinds env sp fty rest s1
+    (None, s1) -> (None, s1)
+ptr-decay-pointee: UType -> UType
+ptr-decay-pointee carrier = case fixed-array-parts carrier of
+  Some (n, elem) -> elem
+  None -> carrier
+thunk-syntax-operation: list/List CheckedBinding -> Expr -> Option String
+thunk-syntax-operation env head = case head of
+  EVar sp name -> if elem name ["b.delay", "b.force"] then
+    (case lookup-binding name env of Some (MkSyntaxBinding symbol) -> if symbol == name then Some name else None; other -> None)
+    else None
+  other -> None
+later-combinator-head: list/List CheckedBinding -> Expr -> Option String
+later-combinator-head env head = case head of
+  EVar sp name -> if elem name ["b.laterPure", "b.laterAp", "b.laterFix", "b.forceClock"] then
+    (case lookup-binding name env of Some (MkSyntaxBinding symbol) -> if symbol == name then Some name else None; other -> None)
+    else None
+  other -> None
+clock-quant-pairs: list/List Quant -> Store -> (list/List (Nat, UType), Store)
+clock-quant-pairs qs st = case qs of
+  [] -> ([], st)
+  q : rest ->
+    let (ty, s1) = (case q.kind of
+          KRegion -> (UCon "Global" KRegion, st)
+          other -> fresh-meta (q.kind) st) in
+    case clock-quant-pairs rest s1 of
+      (more, s2) -> ((q.id, ty) : more, s2)
+rigid-region-ids: list/List (Nat, UType) -> list/List Nat
+rigid-region-ids pairs = case pairs of
+  list/Nil -> list/Nil
+  list/Cons (_, URigid id _ _ KRegion) rest -> list/Cons id (rigid-region-ids rest)
+  list/Cons _ rest -> rigid-region-ids rest
+task-syntax-name: String -> Bool
+task-syntax-name name = elem name ["b.withScope", "b.spawn", "b.joinAllOrCancel", "b.with-background", "b.timeout", "b.race", "b.run-blocking", "b.run-blocking-with-cancel"]
+-- The deterministic pure-parallelism builtins (`design/parallel-evaluation.md`
+-- sections 2.1 to 2.3). Like `spawn` they are kernel syntax rather than
+-- values: their callbacks are read literally at the call site, so a
+-- function-typed parameter or a first-class alias cannot be checked.
+par-syntax-at-head: list/List CheckedBinding -> Expr -> Bool
+par-syntax-at-head env head = case head of
+  EVar sp name -> par-syntax-name name && (case lookup-binding name env of Some (MkSyntaxBinding symbol) -> name == symbol; other -> False)
+  other -> False
+task-syntax-at-head: list/List CheckedBinding -> Expr -> Bool
+task-syntax-at-head env head = case head of
+  EVar sp name -> task-syntax-name name && (case lookup-binding name env of Some (MkSyntaxBinding symbol) -> name == symbol; other -> False)
+  other -> False
+measured-case-binding: list/List CheckedBinding -> Span -> Expr -> Expr -> Option Expr
+measured-case-binding env site scrutinee arms = case scrutinee of
+  EApp decision head (EBin test op (EApp measure (EVar at name) (EApp projection get (EVar use global))) rhs)
+    | (name == "#kernel.length") && elem op ["<", "<=", "==", "/=", ">=", ">"] && decision-syntax-head env head ->
+    (case projection-syntax-head env get of
+      Some intrinsic | (intrinsic == "b.unrefine") -> (case lookup-binding global env of
+        Some (MkCheckedBinding symbol scheme role) ->
+          (case refinement-view (scheme-body scheme) of
+            URefine id display carrier predicate | length-carrier carrier -> (case exact-refined-length (scheme-body scheme) of
+              Some known -> None
+              None -> let local = "#decision-subject" in
+                let subject = EApp projection get (EVar use global)
+                    reading = EApp measure (EVar at name) (EVar projection local)
+                    branch = ECase site (EApp decision head (EBin test op reading rhs)) arms
+                in Some (ELet site (EBinding projection local subject (EBindingsEnd site)) branch))
+            other -> None)
+        other -> None)
+      other -> None)
+  other -> None
+range-expression: list/List CheckedBinding -> Span -> Expr -> Expr
+range-expression env sp fields =
+  let builder = \name -> let source = source-global "data/enum" name in
+        EVar sp (case lookup-binding source env of Some defined -> source; None -> interface-global ("data/enum." <> name)) in
+  let from = EVar sp global-data-fromlist-fromlist-from-list in
+  case fields of
+    EArg a lo (EArg b hi (EArgsEnd end)) -> EApp sp from (EApp sp (EApp sp (builder "from-to") lo) hi)
+    EArg a lo (EArg b next (EArg c hi (EArgsEnd end))) -> EApp sp from (EApp sp (EApp sp (EApp sp (builder "from-then-to") lo) next) hi)
+    other -> EUnmodeled sp "range requires two or three endpoints"
+refinement-constructor-arguments: TypeContext -> list/List TypeParam -> list/List (String, UType) -> UType -> Store -> (UType, Store)
+refinement-constructor-arguments kinds parameters earlier head st = case parameters of
+  [] -> (head, st)
+  parameter : rest -> let (kind, checked) = case parameter.kind of None -> (KType, st); Some annotation -> kind-of False kinds earlier annotation st in
+    (case fresh-meta kind checked of
+      (actual, opened) -> refinement-constructor-arguments kinds rest ((parameter.name, actual) : earlier) (UApp head actual) opened)
+refinement-constructor: Span -> TypeContext -> String -> Store -> (CoreTerm, Store)
+refinement-constructor sp kinds name st = case find-refinement name kinds of
+  Some (DRefine at owner parameters binder predicate) -> (case context-kind name kinds of
+    Some kind -> (case refinement-constructor-arguments kinds parameters [] (UCon name kind) st of
+      (applied, opened) -> (case unfold-refinement sp kinds applied opened of
+        (refined, checked) -> (case refinement-view (normalize checked refined) of
+          URefine id display carrier condition -> (case fresh-for-types [refined] checked of
+            (argument, fresh) -> (case fresh-id fresh of
+              (local, next) -> (case fresh-id next of
+                (proof-id, ready) ->
+                  let row = URow UEnd
+                      formal = UIndex carrier (IBound argument "#refinement-value")
+                      actual = UIndex carrier (IRigid local "#refinement-value" (ready.level))
+                      required = substitute-bound [(id, formal)] condition
+                      opened-required = substitute-bound [(id, actual)] condition
+                      ty = UPi argument "#refinement-value" carrier row (UProofFun required row refined)
+                      payload = CLocal sp carrier local "#refinement-value" []
+                      witness = CProofRef sp opened-required proof-id "#refinement-proof"
+                      body = CRefineProof sp refined witness payload
+                  in (CLambda sp ty (CPVar sp carrier local "#refinement-value")
+                    (CLambda sp (UProofFun opened-required row refined) (CPProof sp opened-required proof-id "#refinement-proof") body), ready))))
+          other -> term-error sp "named refinement has no checked constructor template" checked)))
+    None -> term-error sp "transparent constructor needs its actual defining refinement" st)
+  other -> term-error sp "transparent constructor needs its actual defining refinement" st
+lookup-expression-value: Span -> TypeContext -> String -> list/List CheckedBinding -> Store -> (CoreTerm, Store)
+lookup-expression-value sp kinds name env st = if core-value-binding name env then
+    term-error sp "core-value is a compile-time reflection intrinsic and must be fully applied" st
+  else case lookup-binding name env of
+    Some (MkMemoBinding source ty id) -> let cell = CLocal sp ty id source [] in
+      let borrowed = memo-demand-term sp (normalize st ty) cell in
+      (CPrimitive sp (copy-out-type (core-type borrowed)) "copy-out" (CArgument sp borrowed (CArgumentsEnd sp)), st)
+    Some binding -> lookup-value sp name env st
+    None -> case find-refinement name kinds of
+      Some declaration -> refinement-constructor sp kinds name st
+      None -> if codata-name name kinds then
+        term-error sp "a codata value must use its observed construction form" st
+        else lookup-value sp name env st
+
+-- Every synthesised polytype is instantiated where it is used
+-- (design/rank-n-polymorphism.md section 3): at a variable, an
+-- application head, a projection or a constructor field alike.
+qual-evidence-holes: Span -> list/List CoreGiven -> list/List Requirement -> list/List CoreEvidence
+qual-evidence-holes sp givens reqs = case reqs of
+  [] -> []
+  r : rest -> (CENeeded sp (r.ty) givens) : (qual-evidence-holes sp givens rest)
+#[diverges]
+poly-elim-all: Span -> list/List CheckedBinding -> CoreTerm -> Store -> (CoreTerm, Store)
+poly-elim-all sp env term st = case normalize st (core-type term) of
+  UForall qs inner -> case open-scheme False (MkScheme (quants-list qs) inner) st of
+    (opened, pairs, next) -> poly-elim-all sp env (CPolyElim sp opened term (pair-types pairs)) next
+  UQual qs inner ->
+    let holes = qual-evidence-holes sp (env-givens env) (uquals-list qs) in
+    poly-elim-all sp env (CQualElim sp inner term holes) st
+  other -> (term, st)
+uquals-contains-rigid-id: Nat -> UQuals -> Bool
+uquals-contains-rigid-id wanted qs = case qs of
+  UQEnd -> False
+  UQCons name ty rest -> type-contains-rigid-id wanted ty || uquals-contains-rigid-id wanted rest
+type-contains-rigid-id: Nat -> UType -> Bool
+type-contains-rigid-id wanted ty = case ty of
+  URigid id _ _ _ -> id == wanted
+  UIndex carrier idx -> type-contains-rigid-id wanted carrier || index-contains-rigid-id wanted idx
+  UApp f x -> type-contains-rigid-id wanted f || type-contains-rigid-id wanted x
+  UFun a b -> type-contains-rigid-id wanted a || type-contains-rigid-id wanted b
+  UFunEff a row b -> type-contains-rigid-id wanted a || type-contains-rigid-id wanted row || type-contains-rigid-id wanted b
+  UPi _ _ a row b -> type-contains-rigid-id wanted a || type-contains-rigid-id wanted row || type-contains-rigid-id wanted b
+  USigma _ _ a b -> type-contains-rigid-id wanted a || type-contains-rigid-id wanted b
+  UTuple xs -> type-contains-rigid-id wanted xs
+  UArg a rest -> type-contains-rigid-id wanted a || type-contains-rigid-id wanted rest
+  URow xs -> type-contains-rigid-id wanted xs
+  URowJoin a b -> type-contains-rigid-id wanted a || type-contains-rigid-id wanted b
+  URefine _ _ c p -> type-contains-rigid-id wanted c || type-contains-rigid-id wanted p
+  URequire ps b -> type-contains-rigid-id wanted ps || type-contains-rigid-id wanted b
+  UProofFun p r b -> type-contains-rigid-id wanted p || type-contains-rigid-id wanted r || type-contains-rigid-id wanted b
+  UUsageArrow _ a -> type-contains-rigid-id wanted a
+  UForall _ b -> type-contains-rigid-id wanted b
+  UQual qs b -> uquals-contains-rigid-id wanted qs || type-contains-rigid-id wanted b
+  UIndexMath _ l r -> type-contains-rigid-id wanted l || type-contains-rigid-id wanted r
+  other -> False
+
+index-contains-rigid-id: Nat -> IndexTerm -> Bool
+index-contains-rigid-id wanted idx = case idx of
+  IRigid id _ _ -> id == wanted
+  IAdd l r -> index-contains-rigid-id wanted l || index-contains-rigid-id wanted r
+  ISubtract l r -> index-contains-rigid-id wanted l || index-contains-rigid-id wanted r
+  IMultiply l r -> index-contains-rigid-id wanted l || index-contains-rigid-id wanted r
+  IApply f x -> index-contains-rigid-id wanted f || index-contains-rigid-id wanted x
+  other -> False
+
+find-sing-witness-in-env: list/List CheckedBinding -> UType -> Store -> Option (CoreTerm, UType)
+find-sing-witness-in-env env wanted-val st = case env of
+  [] -> None
+  (MkBodyContext _ _ _ _) : _ -> None
+  (MkLocalBinding name sc id level) : rest ->
+    case sing-type-parts (normalize st (scheme-body sc)) of
+      Some (c, v) ->
+        if same-shape (normalize st v) wanted-val then
+          Some (CLocal zero (normalize st (scheme-body sc)) id name [], normalize st c)
+        else find-sing-witness-in-env rest wanted-val st
+      None -> find-sing-witness-in-env rest wanted-val st
+  (MkRefinedLocal name orig ref id level) : rest ->
+    case sing-type-parts (normalize st ref) of
+      Some (c, v) ->
+        if same-shape (normalize st v) wanted-val then
+          Some (CCast zero (normalize st ref) (CLocal zero orig id name []), normalize st c)
+        else find-sing-witness-in-env rest wanted-val st
+      None -> find-sing-witness-in-env rest wanted-val st
+  _ : rest -> find-sing-witness-in-env rest wanted-val st
+
+lookup-runtime-ctor-for-promoted: list/List CheckedBinding -> String -> Option (String, Scheme)
+lookup-runtime-ctor-for-promoted env promoted-name =
+  if promoted-name == promoted-nil-name then
+    (case lookup-binding global-data-core-nil env of
+      Some b -> Some (checked-name b, checked-scheme b)
+      None -> case lookup-binding "m.data/core.Nil" env of
+        Some b -> Some (checked-name b, checked-scheme b)
+        None -> None)
+  else if promoted-name == promoted-cons-name then
+    (case lookup-binding global-data-core-cons env of
+      Some b -> Some (checked-name b, checked-scheme b)
+      None -> case lookup-binding "m.data/core.Cons" env of
+        Some b -> Some (checked-name b, checked-scheme b)
+        None -> None)
+  else
+    let stripped = strip-ctor-prefix promoted-name
+        ig = interface-global stripped
+        mg = "m." <> stripped
+    in case lookup-binding mg env of
+      Some b -> Some (checked-name b, checked-scheme b)
+      None -> case lookup-binding ig env of
+        Some b -> Some (checked-name b, checked-scheme b)
+        None -> case lookup-binding stripped env of
+          Some b -> Some (checked-name b, checked-scheme b)
+          None -> None
+
+#[diverges]
+synthesize-sing-carrier-term: Span -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> UType -> UType -> Store -> (CoreTerm, Store)
+synthesize-sing-carrier-term sp classes kinds families env raw-carrier raw-val st =
+  let carrier = normalize st raw-carrier
+      val = normalize st raw-val
+  in case find-sing-witness-in-env env val st of
+    Some (witness, wc) -> (CCast sp carrier witness, unify sp carrier wc st)
+    None -> case val of
+      UIndex _ (IInteger n) ->
+        if same-shape carrier (primitive-type "Nat") || same-shape carrier (primitive-type "Int") then
+          (CInt sp carrier (int-to-string n), st)
+        else (CInt sp carrier (int-to-string n), unify sp carrier (primitive-type "Nat") st)
+      UCon name _ ->
+        if name == "ctor:True" then (CUse sp (primitive-type "Bool") (GlobalSymbol "True") "constructor" [], unify sp carrier (primitive-type "Bool") st)
+        else if name == "ctor:False" then (CUse sp (primitive-type "Bool") (GlobalSymbol "False") "constructor" [], unify sp carrier (primitive-type "Bool") st)
+        else if promoted-str-name name then
+          let str-ty = literal-type kinds "String" in
+          (CString sp str-ty (strip-str-prefix name), unify sp carrier str-ty st)
+        else if promoted-ctor-name name then
+          synthesize-sing-ctor sp classes kinds families env carrier name [] st
+        else term-error sp ("cannot synthesize sing: no Sing witness in scope for `" <> type-text val <> "`") st
+      UTuple fields -> case carrier of
+        UTuple cfields -> case synthesize-sing-tuple-fields sp classes kinds families env cfields fields st of
+          (args, s1) -> (CTuple sp carrier args, s1)
+        other -> term-error sp ("cannot synthesize sing tuple against carrier `" <> type-text carrier <> "`") st
+      UApp _ _ -> case unwrap-app-spine val [] of
+        (UCon name _, args) | promoted-ctor-name name ->
+          synthesize-sing-ctor sp classes kinds families env carrier name args st
+        other -> term-error sp ("cannot synthesize sing: no Sing witness in scope for `" <> type-text val <> "`") st
+      other -> term-error sp ("cannot synthesize sing: no Sing witness in scope for `" <> type-text val <> "`") st
+
+#[diverges]
+synthesize-sing-tuple-fields: Span -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> UType -> UType -> Store -> (CoreTerm, Store)
+synthesize-sing-tuple-fields sp classes kinds families env cfields vfields st = case (cfields, vfields) of
+  (UEnd, UEnd) -> (CArgumentsEnd sp, st)
+  (UArg c cr, UArg v vr) ->
+    case synthesize-sing-carrier-term sp classes kinds families env c v st of
+      (t1, s1) -> case synthesize-sing-tuple-fields sp classes kinds families env cr vr s1 of
+        (more, s2) -> (CArgument sp t1 more, s2)
+  other -> (CArgumentsEnd sp, add-error sp "singleton tuple arity mismatch" st)
+
+#[diverges]
+synthesize-sing-ctor: Span -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> UType -> String -> list/List UType -> Store -> (CoreTerm, Store)
+synthesize-sing-ctor sp classes kinds families env carrier promoted-name val-args st =
+  case lookup-runtime-ctor-for-promoted env promoted-name of
+    None -> term-error sp ("cannot synthesize sing: unknown runtime constructor for " <> promoted-name) st
+    Some (cname, sc) ->
+      case open-scheme False sc st of
+        (ctor-ty, pairs, s1) ->
+          let res-ty = result-type ctor-ty
+              s2 = unify sp res-ty carrier s1
+              actuals = map (normalize s2) (pair-types pairs)
+              base-use = CUse sp (normalize s2 ctor-ty) (GlobalSymbol cname) "constructor" actuals
+          in synthesize-sing-ctor-apply sp classes kinds families env base-use (normalize s2 ctor-ty) val-args s2
+
+#[diverges]
+synthesize-sing-ctor-apply: Span -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> CoreTerm -> UType -> list/List UType -> Store -> (CoreTerm, Store)
+synthesize-sing-ctor-apply sp classes kinds families env fn fn-ty val-args st = case val-args of
+  [] -> (fn, st)
+  v : rest -> case arrow-shape (normalize st fn-ty) of
+    UFun dom res ->
+      case synthesize-sing-carrier-term sp classes kinds families env dom v st of
+        (arg-term, s1) -> synthesize-sing-ctor-apply sp classes kinds families env (CApply sp (normalize s1 res) fn arg-term) (normalize s1 res) rest s1
+    other -> term-error sp "singleton constructor arity mismatch" st
+
+check-sing-value: Span -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> UType -> Store -> (CoreTerm, Store)
+check-sing-value sp classes kinds families env expected st =
+  let norm-exp = normalize st expected in
+  case sing-type-parts norm-exp of
+    Some (carrier, val) ->
+      case synthesize-sing-carrier-term sp classes kinds families env carrier val st of
+        (raw-term, s1) ->
+          let final-ty = normalize s1 norm-exp in
+          (CCast sp final-ty raw-term, s1)
+    None -> term-error sp "sing requires an expected `Sing x` type" st
+
+scheme-expects-sing: Scheme -> Bool
+scheme-expects-sing sc = case domains (scheme-body sc) of
+  first : _ -> case sing-type-parts first of Some _ -> True; None -> False
+  [] -> False
+
+#[diverges]
+apply-unwrapped-sing-args: Span -> CoreTerm -> list/List CoreTerm -> list/List (UType, UType) -> Store -> (CoreTerm, Store)
+apply-unwrapped-sing-args sp fn terms cvs st = case (terms, cvs) of
+  ([], []) -> (fn, st)
+  (t : ts, (c, _) : more) -> case arrow-shape (normalize st (core-type fn)) of
+    UFun dom res ->
+      let s1 = unify sp dom c st in
+      apply-unwrapped-sing-args sp (CApply sp (normalize s1 res) fn (CCast sp (normalize s1 dom) t)) ts more s1
+    UFunEff dom row res ->
+      let s1 = include-effects sp row (URow UEnd) (unify sp dom c st) in
+      apply-unwrapped-sing-args sp (CApply sp (normalize s1 res) fn (CCast sp (normalize s1 dom) t)) ts more s1
+    other -> term-error sp "singleton-lifted call arity mismatch" st
+  other -> term-error sp "singleton-lifted call arity mismatch" st
+
+is-nil-list: forall a. list/List a -> Bool
+is-nil-list xs = case xs of [] -> True; other -> False
+
+scoped-let: Span -> (Store -> (CoreTerm, Store)) -> Store -> (CoreTerm, Store)
+scoped-let sp elaborate st =
+  let depth = st.let-depth in
+  if depth >= 128 then term-error sp "let nesting depth limit (128) exceeded" st
+  else case elaborate (with-let-depth (depth + 1) st) of
+    (term, checked) -> (term, with-let-depth depth checked)
+application-spine-spans: Expr -> list/List (Span, Expr) -> (Expr, list/List (Span, Expr))
+application-spine-spans expr args = case expr of
+  EApp sp function argument -> application-spine-spans function ((sp, argument) : args)
+  other -> (expr, args)
+expression-spine-valid: Expr -> Bool
+expression-spine-valid fields = case fields of EArgsEnd sp -> True; EArg sp first rest -> expression-spine-valid rest; other -> False
+subsume-term: Span -> CoreTerm -> UType -> Store -> (CoreTerm, Store)
+subsume-term sp term expected st = case refinement-view (normalize st expected) of
+  URefine id name carrier predicate -> (term, unify sp (core-type term) expected st)
+  UTuple wanted -> (case normalize st (core-type term) of
+    UTuple actual -> (case project-tuple-fields wanted actual of
+      (fields, True) -> let result = UTuple fields in (CForget sp result term, unify sp result expected st)
+      other -> (term, unify sp (core-type term) expected st))
+    other -> let value = project-comparison sp term st in (value, unify sp (core-type value) expected st))
+  other -> case forget-function-result sp term expected st of
+    Some (value, opened) -> (value, unify sp (core-type value) expected opened)
+    None -> let value = project-comparison sp term st in (value, unify sp (core-type value) expected st)
+-- An immutable tuple can forget an element's comparison bounds when a
+-- consumer requests its underlying carrier. Keep all other element types
+-- so ordinary unification still checks widths, identities and tuple arity.
+#[diverges]
+project-tuple-fields: UType -> UType -> (UType, Bool)
+project-tuple-fields wanted actual = case wanted of
+  UArg requested more -> (case actual of
+    UArg field rest -> (case project-tuple-fields more rest of
+      (tail, changed) -> case requested of
+        UTuple expected -> (case refinement-view field of
+          UTuple inputs -> (case project-tuple-fields expected inputs of
+            (fields, nested) -> (UArg (UTuple fields) tail, nested || changed))
+          other -> (UArg field tail, changed))
+        UCon name kind -> (case refinement-view field of
+          URefine id binder base predicate | comparison-refinement field && same-type requested base -> (UArg base tail, True)
+          other -> (UArg field tail, changed))
+        other -> (UArg field tail, changed))
+    other -> (actual, False))
+  other -> (actual, False)
+
+-- A function value whose result is a comparison refinement flows into an
+-- arrow expecting its plain numbers (a plain result or an unsolved one):
+-- eta-expand once, applying the same value and forgetting the result's
+-- refinement. Only value references expand, so no computation is
+-- duplicated or reordered.
+forget-function-result: Span -> CoreTerm -> UType -> Store -> Option (CoreTerm, Store)
+forget-function-result sp term expected st = if bool/not (function-value-reference term) then None else
+  case normalize st (core-type term) of
+    UFun domain result -> (case normalize st expected of
+      UFun wanted-domain wanted -> forgotten-arrow sp term domain (URow UEnd) result wanted st
+      UFunEff wanted-domain wanted-row wanted -> forgotten-arrow sp term domain (URow UEnd) result wanted st
+      other -> None)
+    UFunEff domain row result -> (case normalize st expected of
+      UFunEff wanted-domain wanted-row wanted -> forgotten-arrow sp term domain row result wanted st
+      other -> None)
+    UPi id name domain row result -> (case normalize st expected of
+      UFun wanted-domain wanted -> forgotten-pi sp term id name domain row result wanted st
+      UFunEff wanted-domain wanted-row wanted -> forgotten-pi sp term id name domain row result wanted st
+      other -> None)
+    other -> None
+function-value-reference: CoreTerm -> Bool
+function-value-reference term = case term of
+  CUse s ty _ role actuals -> True
+  CQualifiedUse s ty _ role actuals evidence -> True
+  CLocal s ty id name [] -> True
+  other -> False
+forgotten-arrow: Span -> CoreTerm -> UType -> UType -> UType -> UType -> Store -> Option (CoreTerm, Store)
+forgotten-arrow sp term domain row result wanted st =
+  if bool/not (comparison-refinement result) || is-refined-type wanted then None
+  else case refinement-view result of
+    URefine id name carrier predicate -> (case fresh-id st of
+      (local, fresh) ->
+        let argument = CLocal sp domain local "#forget-argument" [] in
+        let ty = case row of URow UEnd -> UFun domain carrier; other -> UFunEff domain row carrier in
+        Some (CLambda sp ty (CPVar sp domain local "#forget-argument") (CForget sp carrier (applied-core sp result row term argument)), fresh))
+    other -> None
+-- Opening a dependent result gives its comparison predicate an actual
+-- argument before projection. The resulting plain arrow may not mention
+-- that local in either its carrier or its latent effects.
+forgotten-pi: Span -> CoreTerm -> Nat -> String -> UType -> UType -> UType -> UType -> Store -> Option (CoreTerm, Store)
+forgotten-pi sp term id name domain row result wanted st =
+  if bool/not (comparison-refinement result) || is-refined-type wanted then None else case refinement-view result of
+    URefine binder label carrier predicate -> if pi-dependent (UPi id name domain row carrier) then None else
+      (case fresh-id st of
+        (local, fresh) -> let display = "#forget-argument" in
+          let argument = CLocal sp domain local display []
+              index = UIndex domain (IRigid local display (fresh.level))
+          in case open-pi sp (core-type term) index fresh of
+            (opened, effects, checked) -> Some (CLambda sp (function-type domain effects carrier) (CPVar sp domain local display)
+              (CForget sp carrier (applied-core sp opened effects term argument)), checked))
+    other -> None
+is-refined-type: UType -> Bool
+is-refined-type ty = case refinement-view ty of URefine id name carrier predicate -> True; other -> False
+inferred-lambda-effects: Option UType -> Span -> UType -> UType -> Store -> Store
+inferred-lambda-effects owned sp actual allowed st = case normalize st allowed of
+  UMeta id KRow -> let performed = normalize st actual in
+    case owned of
+      Some (UMeta key KRow) | key == id -> unify sp allowed (without-recursive-row id performed) st
+      other -> include-effects sp actual allowed st
+  other -> include-effects sp actual allowed st
+
+-- The least solution to r = effects union r is effects. Only the fresh
+-- latent row of this recursive lambda can be removed, and only as a row
+-- union operand. Rows of callbacks and effects performed locally survive.
+without-recursive-row: Nat -> UType -> UType
+without-recursive-row owned row = case row of
+  UMeta id KRow | id == owned -> URow UEnd
+  URowJoin a b -> union-effects (without-recursive-row owned a) (without-recursive-row owned b)
+  other -> row
+proof-spine1: Span -> CoreTerm -> CoreTerm
+proof-spine1 sp a = CArgument sp a (CArgumentsEnd sp)
+proof-spine2: Span -> CoreTerm -> CoreTerm -> CoreTerm
+proof-spine2 sp a b = CArgument sp a (CArgument sp b (CArgumentsEnd sp))
+
+is-core-error: CoreTerm -> Bool
+is-core-error t = case t of
+  CError _ -> True
+  other -> False
+
+-- -------------------------------------------------- LSP proof goal capture
+
+collect-goal-context-loop: list/List CheckedBinding -> list/List CheckedBinding -> Store -> list/List String -> list/List GoalHypothesis -> list/List String -> Nat -> (list/List GoalHypothesis, list/List String)
+collect-goal-context-loop full env st seen hyps refined fact-idx = case env of
+  (MkBodyContext _ _ _ _) : _ -> (hyps, refined)
+  [] -> (hyps, refined)
+  entry : rest -> case entry of
+    MkErasedBinding name predicate id origin invalidated ->
+      let display = if is-synthetic-local-name name then string/concat "h" (nat-to-string fact-idx) else name in
+      let prop-str = obligation-text (normalize st predicate) in
+      let status = case invalidated of
+            None -> HypActive
+            Some write -> HypInvalidated (stale-evidence-message origin write) (Some origin) (Some write) in
+      let next-hyps = (GoalHypothesis display prop-str HypFact status) : hyps in
+      collect-goal-context-loop full rest st (display : seen) next-hyps refined (fact-idx + 1)
+    MkProofBinding origin invalidated claim ->
+      let display = string/concat "fact_" (nat-to-string fact-idx) in
+      let prop-str = render-prop full claim in
+      let status = case invalidated of
+            None -> HypActive
+            Some write -> HypInvalidated (stale-evidence-message origin write) (Some origin) (Some write) in
+      let next-hyps = (GoalHypothesis display prop-str HypFact status) : hyps in
+      collect-goal-context-loop full rest st seen next-hyps refined (fact-idx + 1)
+    MkRefinedLocal name orig ref id level ->
+      if is-synthetic-local-name name || elem name seen then
+        collect-goal-context-loop full rest st seen hyps refined fact-idx
+      else
+        let ty-str = display-type-text (normalize st ref) in
+        let next-hyps = (GoalHypothesis name ty-str HypLocal HypActive) : hyps in
+        let next-ref = case refinement-view (normalize st ref) of
+              URefine _ _ _ pred -> (concat-all [name, ": ", obligation-text pred]) : refined
+              other -> refined in
+        collect-goal-context-loop full rest st (name : seen) next-hyps next-ref fact-idx
+    MkLocalBinding name sc id level ->
+      if is-synthetic-local-name name || elem name seen then
+        collect-goal-context-loop full rest st seen hyps refined fact-idx
+      else
+        let ty-str = display-type-text (normalize st (scheme-body sc))
+            next-hyps = (GoalHypothesis name ty-str HypLocal HypActive) : hyps
+        in collect-goal-context-loop full rest st (name : seen) next-hyps refined fact-idx
+    MkValueBinding name sc id level value ->
+      if is-synthetic-local-name name || elem name seen then
+        collect-goal-context-loop full rest st seen hyps refined fact-idx
+      else
+        let ty-str = display-type-text (normalize st (scheme-body sc))
+            next-hyps = (GoalHypothesis name ty-str HypLocal HypActive) : hyps
+        in collect-goal-context-loop full rest st (name : seen) next-hyps refined fact-idx
+    other -> collect-goal-context-loop full rest st seen hyps refined fact-idx
+
+collect-goal-context: list/List CheckedBinding -> Store -> (list/List GoalHypothesis, list/List String)
+collect-goal-context env st = collect-goal-context-loop env env st [] [] [] 1
+
+active-fact-names: list/List GoalHypothesis -> list/List String
+active-fact-names hyps = case hyps of
+  [] -> []
+  h : rest -> case (h.hyp-kind, h.hyp-status) of
+    (HypFact, HypActive) -> (h.hyp-name) : (active-fact-names rest)
+    other -> active-fact-names rest
+
+snapshot-proof-goal: Span -> GoalSiteKind -> list/List CheckedBinding -> UType -> Option String -> list/List TacticStepOutcome -> GoalStatus -> Store -> Store
+snapshot-proof-goal sp site-kind env expected tactic-plan steps status st =
+  if bool/not (store-collect-goals st) then st
+  else
+    let norm-goal = normalize st expected in
+    let red-goal = reduce-types (st.type-families) (st.promoted) norm-goal in
+    let goal-str = obligation-text norm-goal in
+    let red-str = obligation-text red-goal in
+    let reduced-opt = if red-str /= goal-str then Some red-str else None in
+    let (hyps, refined) = collect-goal-context env st in
+    let decl = diagnostic-member-name (store-current-decl st) in
+    record-proof-goal (ProofGoalSnapshot sp site-kind decl goal-str reduced-opt hyps refined tactic-plan steps status) st
+
+record-value-hole: Span -> list/List CheckedBinding -> String -> Store -> Store
+record-value-hole sp env ty-str st =
+  if bool/not (store-collect-goals st) then st
+  else
+    let (hyps, refined) = collect-goal-context env st in
+    let decl = diagnostic-member-name (store-current-decl st) in
+    record-proof-goal (ProofGoalSnapshot sp SiteValueHole decl ty-str None hyps refined None [] GoalHole) st
+
+goal-expr-label: Expr -> String
+goal-expr-label expr = case expr of
+  EMacroCall _ name _ -> diagnostic-member-name name
+  EVar _ name -> diagnostic-member-name name
+  EApp _ (EVar _ "b.Proof.search") (ELitStr _ plan) -> plan
+  EApp _ (EVar _ "b.Proof.todo") (ELitStr _ reason) ->
+    if reason == "" then "todo" else concat-all ["todo \"", reason, "\""]
+  EApp _ (EApp _ (EVar _ "b.Proof.orElse") a) b ->
+    concat-all [goal-expr-label a, " <|> ", goal-expr-label b]
+  other -> "proof"
+
+snapshots-todo-reason: list/List ProofGoalSnapshot -> Option (Option String)
+snapshots-todo-reason snaps = case snaps of
+  [] -> None
+  s : rest -> case s.goal-status of
+    GoalTodo reason-opt -> Some reason-opt
+    other -> snapshots-todo-reason rest
+
+or-else-success-status: list/List ProofGoalSnapshot -> String -> list/List String -> GoalStatus
+or-else-success-status added winner used = case snapshots-todo-reason added of
+  Some reason-opt -> GoalTodo reason-opt
+  None -> GoalProved winner used
+
+goals-diff: Nat -> list/List ProofGoalSnapshot -> list/List ProofGoalSnapshot
+goals-diff count gs = if count == 0 then [] else case gs of
+  [] -> []
+  first : rest -> first : (goals-diff (count - 1) rest)
+
+steps-of-snapshots: list/List ProofGoalSnapshot -> list/List TacticStepOutcome
+steps-of-snapshots snaps = case snaps of
+  [] -> []
+  s : rest -> (s.goal-steps) <> steps-of-snapshots rest
+
+or-else-branch-steps: Expr -> list/List ProofGoalSnapshot -> Bool -> list/List TacticStepOutcome
+or-else-branch-steps expr added succeeded =
+  let extracted = steps-of-snapshots added in
+  case extracted of
+    _ : _ -> extracted
+    [] -> [TacticStepOutcome (goal-expr-label expr) (if succeeded then StepSucceeded else StepFailed) None]
+
+winning-step-name: list/List TacticStepOutcome -> String -> String
+winning-step-name steps fallback = case steps of
+  [] -> fallback
+  s : rest -> case s.step-outcome of
+    StepSucceeded -> s.step-tactic
+    other -> winning-step-name rest fallback
+
+last-failure-reason: list/List ProofGoalSnapshot -> list/List Diagnostic -> String
+last-failure-reason snaps errs = case snaps of
+  s : _ -> case s.goal-status of
+    GoalFailed msg -> msg
+    other -> case errs of d : _ -> d.message; [] -> "tactic alternative failed"
+  [] -> case errs of d : _ -> d.message; [] -> "tactic alternative failed"
+
+-- ---------------------------------------------------- coinductive proof reduction & bisimulation
+
+data ProofElim
+  | PEProp: UType -> CoreTerm -> ProofElim
+  | PELater: UType -> CoreTerm -> ProofElim
+  | PEObsFun: UType -> IndexTerm -> IndexTerm -> CoreTerm -> ProofElim
+
+obs-elim-outcome: TypeContext -> Span -> UType -> IndexTerm -> IndexTerm -> CoreTerm -> ProofElim
+obs-elim-outcome kinds sp obs-ty lhs-i rhs-i c =
+  case peel-pure-index-arrow obs-ty of
+    Some _ -> PEObsFun obs-ty lhs-i rhs-i (CProofComb sp obs-ty "bisim-elim" (proof-spine1 sp c))
+    None -> case later-or-clocked-inner obs-ty of
+      Some inner ->
+        let rel = if is-codata-carrier kinds inner then "Bisim" else "Eq"
+            prop = UCompare rel (UIndex inner (IForce lhs-i)) (UIndex inner (IForce rhs-i))
+        in PELater prop (CProofComb sp prop "bisim-elim" (proof-spine1 sp c))
+      None ->
+        let rel = if is-codata-carrier kinds obs-ty then "Bisim" else "Eq"
+            prop = UCompare rel (UIndex obs-ty lhs-i) (UIndex obs-ty rhs-i)
+        in PEProp prop (CProofComb sp prop "bisim-elim" (proof-spine1 sp c))
+
+unify-proof-against-expected: TypeContext -> Span -> UType -> UType -> Store -> (Bool, Store)
+unify-proof-against-expected kinds sp actual expected st =
+  let before = store-error-count st
+      s1 = unify sp actual expected st
+  in if store-error-count s1 == before then (False, s1)
+  else
+    let (red-a, s2) = reduce-bisim-utype kinds actual st in
+    let (red-e, s3) = reduce-bisim-utype kinds expected s2 in
+    let before2 = store-error-count s3
+        s4 = unify sp red-a red-e s3
+    in if store-error-count s4 == before2 then (True, s4)
+    else (False, s1)
+
+bisim-reflexive-eq: UType -> Bool
+bisim-reflexive-eq ty = valid-type ty && (case ty of
+  UCompare rel l r | rel == "Eq" -> same-type l r && (case (index-of-type l, index-of-type r) of
+    (Some li, Some ri) -> (case index-free-metas li of [] -> (case index-free-metas ri of [] -> True; other -> False); other -> False)
+    other -> False)
+  other -> False)
+
+tactic-steps-valid: list/List String -> Bool
+tactic-steps-valid steps = case steps of
+  [] -> True
+  step : rest -> elem step ["assumption", "linear", "refl", "decide", "omega", "simp", "grind", "bv_decide"] && tactic-steps-valid rest
+
+try-bv-decide: Span -> list/List CheckedBinding -> Store -> UType -> Result (Option String) CoreTerm
+try-bv-decide at env st goal =
+  case prove-bv-erased-goal at (proof-context env st) (proof-facts env) goal of
+    Some witness -> Ok witness
+    None -> Err (Some ("bv_decide could not produce an independently checked certificate for this actual Core goal: " <> bv-goal-refusal-with-params (proof-context env st) (proof-param-names env st) (proof-facts env) goal))
+
+-- An assumed definition shadows its signature without supplying tactic
+-- authority. Remember its name even when no lemma is emitted.
+try-single-tactic: Span -> list/List CheckedBinding -> Store -> ProofScope -> list/List Proposition -> UType -> String -> Result (Option String) CoreTerm
+try-single-tactic at env st scope facts goal first =
+  if first == "bv_decide" || (first == "refl" && machine-proof-goal goal && bool/not (reflexive-equality goal)) then
+    try-bv-decide at env st goal
+  else
+    let found = (if first == "refl" then
+          (if reflexive-equality goal then Some (CProofRefl at goal) else None)
+        else if first == "decide" then
+          (if reflexive-equality goal then Some (CProofRefl at goal)
+           else
+             let ground-scope = scope-without-proofs scope in
+             case prove-erased-goal ground-scope [] goal False of
+               Some evidence -> Some (CProofSearch at goal False evidence)
+               None -> None)
+        else if first == "assumption" then
+          (case prove-erased-goal scope facts goal True of
+            Some evidence -> Some (CProofSearch at goal True evidence)
+            None -> None)
+        else if first == "simp" then
+          (if reflexive-equality goal then Some (CProofRefl at goal)
+           else if simp-erased-goal-with (st.promoted) [] scope facts goal then Some (CProofComb at goal "plan:simp" (CArgumentsEnd at))
+           else None)
+        else if first == "grind" then
+          (if reflexive-equality goal then Some (CProofRefl at goal)
+           else if prove-grind-check-with (st.promoted) scope facts goal then Some (CProofComb at goal "grind" (CArgumentsEnd at))
+           else if verify-tactic-plan (st.promoted) [] scope facts goal "grind" then Some (CProofComb at goal "plan:grind" (CArgumentsEnd at))
+           else None)
+        else if first == "omega" then
+          (case prove-omega-erased-goal scope facts goal of
+            Some evidence -> Some (CProofSearch at goal False evidence)
+            None -> None)
+        else
+          (case prove-erased-goal scope facts goal False of
+            Some evidence -> Some (CProofSearch at goal False evidence)
+            None -> None)) in
+    case found of
+      Some witness -> Ok witness
+      None -> Err None
+
+try-proof-tactics: Span -> list/List CheckedBinding -> Store -> ProofScope -> list/List Proposition -> UType -> list/List String -> Option String -> (Option CoreTerm, Option String)
+try-proof-tactics at env st scope facts goal steps cex = case steps of
+  [] -> (None, cex)
+  first : rest -> case try-single-tactic at env st scope facts goal first of
+    Ok witness -> (Some witness, cex)
+    Err (Some detail) -> try-proof-tactics at env st scope facts goal rest (Some detail)
+    Err None -> try-proof-tactics at env st scope facts goal rest cex
+
+skipped-tactic-outcomes: list/List String -> list/List TacticStepOutcome
+skipped-tactic-outcomes steps = map (\s -> TacticStepOutcome s StepSkipped None) steps
+
+try-proof-tactics-traced: Span -> list/List CheckedBinding -> Store -> ProofScope -> list/List Proposition -> UType -> list/List String -> Option String -> list/List TacticStepOutcome -> (Option (String, CoreTerm), Option String, list/List TacticStepOutcome)
+try-proof-tactics-traced at env st scope facts goal steps cex acc = case steps of
+  [] -> (None, cex, reverse acc)
+  first : rest -> case try-single-tactic at env st scope facts goal first of
+    Ok witness -> (Some (first, witness), cex, reverse ((TacticStepOutcome first StepSucceeded None) : acc) <> skipped-tactic-outcomes rest)
+    Err detail ->
+      let next-cex = case detail of Some d -> Some d; None -> cex in
+      try-proof-tactics-traced at env st scope facts goal rest next-cex ((TacticStepOutcome first StepFailed detail) : acc)
+
+todo-proof: Span -> list/List CheckedBinding -> UType -> Expr -> Store -> (CoreTerm, Store)
+todo-proof at env expected argument st = case argument of
+  ELitStr sp reason ->
+    let goal = normalize-core-type (proof-context env st) (normalize st expected) in
+    let (gradual-kind, user-reason) =
+          if string-starts-with "__fuzz__:" reason then (Some "fuzz", string-drop 9 reason)
+          else if string-starts-with "__bounded__:" reason then (Some "bounded", string-drop 12 reason)
+          else (None, reason) in
+    (case gradual-kind of
+      Some kind ->
+        (case falsify-prop (proof-utype-hyps env st) goal True of
+          FalsifyCounterexample assign ->
+            let msg = concat-all ["tactic `", kind, "` disproved `", obligation-text goal, "`: counterexample: ", assign, " falsifies the goal"]
+                s1 = snapshot-proof-goal at SiteProofTodo env expected (Some kind) [TacticStepOutcome kind StepFailed (Some msg)] (GoalFailed msg) st
+            in term-error at msg s1
+          FalsifyNoCounterexample samples ->
+            let eff = if user-reason == "" then concat-all [kind, ": passed ", int-to-string (to-int samples), " samples"]
+                      else concat-all [kind, ": ", user-reason, " (passed ", int-to-string (to-int samples), " samples)"] in
+            let s1 = snapshot-proof-goal at SiteProofTodo env expected (Some kind) [TacticStepOutcome kind StepSucceeded (Some eff)] (GoalTodo (Some eff)) st in
+            (CProofTodo at (normalize st expected) eff, s1)
+          FalsifyUnsupported ->
+            let eff = if user-reason == "" then concat-all [kind, ": unchecked domain"]
+                      else concat-all [kind, ": ", user-reason] in
+            let s1 = snapshot-proof-goal at SiteProofTodo env expected (Some kind) [TacticStepOutcome kind StepSucceeded (Some eff)] (GoalTodo (Some eff)) st in
+            (CProofTodo at (normalize st expected) eff, s1))
+      None ->
+        let reason-opt = if reason == "" then None else Some reason
+            tactic-str = if reason == "" then "todo" else concat-all ["todo \"", reason, "\""]
+            s1 = snapshot-proof-goal at SiteProofTodo env expected (Some tactic-str) [TacticStepOutcome "todo" StepSucceeded reason-opt] (GoalTodo reason-opt) st
+        in (CProofTodo at (normalize st expected) reason, s1))
+  other -> term-error at "Proof.todo expects one literal reason string" st
+
+certify-plan-lemmas: Span -> list/List CheckedBinding -> UType -> String -> list/List (String, Bool, Scheme) -> Store -> (CoreTerm, Store)
+certify-plan-lemmas at env expected plan candidates st = case candidates of
+  [] -> search-proof-certified at env expected plan st
+  (name, automatic, scheme) : rest ->
+    let demanded = plan-cites-lemma plan name in
+    if bool/not demanded && bool/not (automatic && plan-automatic-simp plan) then certify-plan-lemmas at env expected plan rest st
+    else let before = store-error-count st in
+      let reversed = plan-has-reference plan ("<-" <> name) in
+      case (if demanded && plan-simp-cites-lemma plan name then simp-proof-citation at env name reversed expected st else matched-proof-citation at env name reversed expected st) of
+        (actual, checked) ->
+          if store-error-count checked > before then
+            if demanded then (CError at, checked) else certify-plan-lemmas at env expected plan rest st
+          else if bool/not (kind-equal (type-kind (core-type actual)) KProp) then
+            certify-plan-lemmas at env expected plan rest st
+          else case fresh-id checked of
+            (id, next) ->
+              let bound = (MkErasedBinding name (core-type actual) id at None) : env in
+              case certify-plan-lemmas at bound expected plan rest next of
+                (body, done) -> (proof-with-citation at expected id name actual body, done)
+search-proof-extended: Span -> list/List CheckedBinding -> UType -> String -> Store -> (CoreTerm, Store)
+search-proof-extended at env expected plan st =
+  let raw = with-families-and-promoted (st.type-families) [] st in
+  case search-proof-extended-raw at env expected plan raw of
+    (witness, checked) -> (witness, with-families-and-promoted (checked.type-families) (st.promoted) checked)
+search-proof-extended-raw: Span -> list/List CheckedBinding -> UType -> String -> Store -> (CoreTerm, Store)
+search-proof-extended-raw at env expected plan st =
+  let is-seq = string-contains ";" plan
+      stripped = string-strip plan
+      raw-steps = if is-seq then string-split-on ";" plan else if is-extended-tactic-step stripped then [stripped] else string-words plan
+  in if length-nat raw-steps == 0 then search-proof-certified at env expected plan st
+  else case elaborate-plan-steps env raw-steps of
+    Err message -> search-proof-certified at env expected plan st
+    Ok steps -> let canonical = if is-seq then join ";" steps else join " " steps in
+      certify-plan-lemmas at env expected canonical (env-proof-lemmas env) st
+search-proof-certified: Span -> list/List CheckedBinding -> UType -> String -> Store -> (CoreTerm, Store)
+search-proof-certified at env expected plan st =
+  let is-seq = string-contains ";" plan
+      stripped = string-strip plan
+      raw-steps = if is-seq then string-split-on ";" plan else if is-extended-tactic-step stripped then [stripped] else string-words plan
+  in if length-nat raw-steps == 0 then
+    let msg = "tactic plan needs at least 1 valid step"
+        s1 = snapshot-proof-goal at SiteTactic env expected (Some plan) [] (GoalFailed msg) st
+    in term-error at msg s1
+  else case elaborate-plan-steps env raw-steps of
+    Err msg ->
+      let s1 = snapshot-proof-goal at SiteTactic env expected (Some plan) [] (GoalFailed msg) st in
+      term-error at msg s1
+    Ok elab-steps ->
+      let core-plan = if is-seq then join "; " elab-steps else join " " elab-steps in
+      -- The plan owns conversion: eager body reduction here erases the
+      -- checked application which a cited theorem is meant to rewrite.
+      let goal = normalize st expected
+          gamma = proof-context env st
+      in case run-tactic-plan (st.promoted) (env-proof-lemmas env) gamma (proof-facts env) goal core-plan of
+        Ok True ->
+          let witness =
+                if verify-tactic-plan (st.promoted) [] gamma (proof-facts env) goal core-plan then
+                  CProofComb at goal ("plan:" <> core-plan) (CArgumentsEnd at)
+                else
+                  CProofComb at goal "proof-call" (CArgumentsEnd at) in
+          if store-collect-goals st then
+            let (hyps, _) = collect-goal-context env st in
+            let s1 = snapshot-proof-goal at SiteTactic env expected (Some plan) [TacticStepOutcome plan StepSucceeded None] (GoalProved plan (active-fact-names hyps)) st in
+            (witness, s1)
+          else (witness, st)
+        Err msg ->
+          let s1 = snapshot-proof-goal at SiteTactic env expected (Some plan) [TacticStepOutcome plan StepFailed (Some msg)] (GoalFailed msg) st in
+          term-error at msg s1
+        Ok False ->
+          case stale-proof-message env st (\prior -> verify-tactic-plan (st.promoted) (env-proof-lemmas env) gamma prior goal core-plan) of
+            Some message ->
+              let s1 = snapshot-proof-goal at SiteTactic env expected (Some plan) [TacticStepOutcome plan StepFailed (Some message)] (GoalFailed message) st in
+              term-error at message s1
+            None ->
+              let msg = if disproved-predicate gamma goal then "obligation disproved: " <> obligation-text goal
+                    else concat-all ["tactic plan `", plan, "` could not prove `", obligation-text goal, "`", falsify-diagnostic-suffix (proof-utype-hyps env st) goal] in
+              let s1 = snapshot-proof-goal at SiteTactic env expected (Some plan) [TacticStepOutcome plan StepFailed (Some msg)] (GoalFailed msg) st in
+              term-error at msg s1
+
+search-proof: Span -> list/List CheckedBinding -> UType -> Expr -> Store -> (CoreTerm, Store)
+search-proof at env expected argument st = case argument of
+  ELitStr sp plan ->
+    if string-contains ";" plan || string-contains "[" plan || string-contains "(" plan
+      || string-contains "simp" plan || string-strip plan == "split" || string-strip plan == "decide"
+      || string-strip plan == "ring" || string-strip plan == "ring_nf" || string-strip plan == "positivity"
+      || string-strip plan == "linarith" || string-strip plan == "nlinarith" || string-strip plan == "norm_num"
+      || string-strip plan == "intro" || string-strip plan == "intros" || string-strip plan == "constructor"
+      || string-strip plan == "left" || string-strip plan == "right" || string-strip plan == "contradiction"
+      || string-strip plan == "exfalso" || string-strip plan == "by_contra" || string-strip plan == "congr"
+      || string-contains "ring" plan || string-contains "positivity" plan || string-contains "linarith" plan then
+      search-proof-extended at env expected plan st
+    else
+    let steps = string-words plan in
+    if length-nat steps == 0 || length-nat steps > 8 || bool/not (tactic-steps-valid steps) then
+      let msg = "tactic plan needs 1–8 steps: assumption, linear, refl, decide, omega, simp, rw, split, grind, or bv_decide"
+          s1 = snapshot-proof-goal at SiteTactic env expected (Some plan) [] (GoalFailed msg) st
+      in term-error at msg s1
+    else let gamma = proof-context env st in
+      let goal = normalize-core-type gamma (normalize st expected) in
+      if bool/not (store-collect-goals st) then
+        case try-proof-tactics at env st gamma (proof-facts env) goal steps None of
+          (Some witness, _) -> (witness, st)
+          (None, Some detail) ->
+            if string-starts-with "disproved:" detail then
+              term-error at (concat-all ["tactic `bv_decide` ", detail, " (`", obligation-text goal, "`)"]) st
+            else
+              term-error at (concat-all ["tactic `bv_decide` could not prove `", obligation-text goal, "`: ", detail]) st
+          (None, None) -> case stale-proof-message env st (\prior ->
+            case try-proof-tactics at env st gamma prior goal steps None of (Some witness, _) -> True; other -> False) of
+              Some message -> term-error at message st
+              None -> if disproved-predicate gamma goal then term-error at ("obligation disproved: " <> obligation-text goal) st
+                else term-error at (concat-all ["tactic plan `", plan, "` could not prove `", obligation-text goal, "`", falsify-diagnostic-suffix (proof-utype-hyps env st) goal]) st
+      else
+        case try-proof-tactics-traced at env st gamma (proof-facts env) goal steps None [] of
+          (Some (winner, witness), _, traced) ->
+            let (hyps, _) = collect-goal-context env st in
+            let s1 = snapshot-proof-goal at SiteTactic env expected (Some plan) traced (GoalProved winner (active-fact-names hyps)) st in
+            (witness, s1)
+          (None, Some detail, traced) ->
+            let msg = (if string-starts-with "disproved:" detail then
+                  concat-all ["tactic `bv_decide` ", detail, " (`", obligation-text goal, "`)"]
+                else
+                  concat-all ["tactic `bv_decide` could not prove `", obligation-text goal, "`: ", detail]) in
+            let s1 = snapshot-proof-goal at SiteTactic env expected (Some plan) traced (GoalFailed msg) st in
+            term-error at msg s1
+          (None, None, traced) -> case stale-proof-message env st (\prior ->
+            case try-proof-tactics at env st gamma prior goal steps None of (Some witness, _) -> True; other -> False) of
+              Some message ->
+                let s1 = snapshot-proof-goal at SiteTactic env expected (Some plan) traced (GoalFailed message) st in
+                term-error at message s1
+              None ->
+                let msg = if disproved-predicate gamma goal then "obligation disproved: " <> obligation-text goal
+                      else concat-all ["tactic plan `", plan, "` could not prove `", obligation-text goal, "`", falsify-diagnostic-suffix (proof-utype-hyps env st) goal] in
+                let s1 = snapshot-proof-goal at SiteTactic env expected (Some plan) traced (GoalFailed msg) st in
+                term-error at msg s1
+  other -> term-error at "Proof.search expects one literal tactic plan" st
+with-region: UType -> Option UType
+with-region ty = case ty of UApp (UCon name kind) region -> if name == "b.Io" && kind-equal (type-kind region) KRegion then Some region else None; other -> None
+check-capability-escape: Span -> UType -> UType -> Store -> Store
+check-capability-escape sp region result st = case normalize st region of
+  UMeta id kind -> if contains-meta id (free-metas st result) then add-error sp "fresh capability region escapes its scope" st else st
+  other -> st
+memo-demand-head: list/List CheckedBinding -> Expr -> Bool
+memo-demand-head env expression = case expression of
+  EVar sp name -> name == "b.demand" && (case lookup-binding name env of
+    Some (MkSyntaxBinding symbol) -> symbol == name
+    other -> False)
+  other -> False
+data RecursiveMember = {
+  field0: Span,
+  field1: Nat,
+  field2: String,
+  field3: UType,
+  field4: Option UType,
+  field5: Expr,
+}
+data RecursiveDefinition = {
+  field0: Span,
+  field1: Nat,
+  field2: String,
+  field3: Expr,
+  field4: CoreTerm,
+}
+open-recursive-members: TypeContext -> list/List CheckedBinding -> list/List CheckedBinding -> list/List (String, UType) -> list/List (String, TypeExpr) -> Expr -> Store -> (list/List CheckedBinding, list/List RecursiveMember, Store)
+open-recursive-members kinds outer env locals signatures bindings st = case bindings of
+  ELocalStrict sp pattern syntax rest -> (case pattern of
+    PVar at name -> open-recursive-member kinds outer env locals signatures at name syntax rest st
+    PWild at -> open-recursive-member kinds outer env locals signatures at "" syntax rest st
+    other -> (env, [], add-error sp "a letrec binding needs a name equation or a memo binding" st))
+  ELocalSignature sp name ty rest -> open-recursive-members kinds outer env locals signatures rest st
+  ELocalMemo sp name syntax rest -> open-recursive-members kinds outer env locals signatures rest st
+  ELocalEnd sp -> (env, [], st)
+  other -> (env, [], add-error (expr-span bindings) "malformed recursive binding group" st)
+open-recursive-member: TypeContext -> list/List CheckedBinding -> list/List CheckedBinding -> list/List (String, UType) -> list/List (String, TypeExpr) -> Span -> String -> Expr -> Expr -> Store -> (list/List CheckedBinding, list/List RecursiveMember, Store)
+open-recursive-member kinds outer env locals signatures sp name syntax rest st =
+  (case (case group-signature name signatures of
+    Some annotation -> (case checked-local-signature kinds outer locals annotation st of (ty, ready) -> (ty, None, ready))
+    None -> (case syntax of
+      ELam site patterns body -> recursive-lambda-shape patterns st
+      other -> case fresh-meta KType st of (ty, fresh) -> (ty, None, fresh))) of
+    (ty, owned, checked) -> case fresh-id checked of
+      (id, fresh) ->
+        let bound = if name == "" then env else (MkLocalBinding name (mono ty) id (fresh.level)) : env in
+        (case open-recursive-members kinds outer bound locals signatures rest fresh of
+          (all, members, ready) -> (all, (RecursiveMember sp id name ty owned syntax) : members, ready)))
+
+-- Partial application creates a closure. The body runs only at the last
+-- argument, so recursive calls share exactly that arrow's latent row.
+recursive-lambda-shape: list/List Pat -> Store -> (UType, Option UType, Store)
+recursive-lambda-shape patterns st = case patterns of
+  [] -> (case fresh-meta KType st of (ty, ready) -> (ty, None, ready))
+  p : rest -> case fresh-meta KType st of
+    (arg, fresh) -> case recursive-lambda-shape rest fresh of
+      (result, None, ready) -> (case fresh-meta KRow ready of (row, done) -> (UFunEff arg row result, Some row, done))
+      (result, owned, ready) -> (UFun arg result, owned, ready)
+#[diverges]
+recursive-edges: Bool -> CoreTerm -> list/List (Nat, Bool)
+recursive-edges guarded term = case term of
+  CLocal sp ty id name actuals -> [(id, guarded)] <> recursive-child-edges guarded (term-children term)
+  CLambda sp ty pattern body -> recursive-edges True body
+  CPrimitive sp ty op args -> recursive-child-edges (guarded || op == "thunk-delay") (term-children term)
+  other -> recursive-child-edges guarded (term-children term)
+#[diverges]
+recursive-child-edges: Bool -> list/List CoreTerm -> list/List (Nat, Bool)
+recursive-child-edges guarded terms = case terms of
+  [] -> []
+  first : rest -> recursive-edges guarded first <> recursive-child-edges guarded rest
+recursive-graph: list/List RecursiveDefinition -> list/List (Nat, list/List (Nat, Bool))
+recursive-graph definitions = case definitions of
+  [] -> []
+  (RecursiveDefinition sp id name syntax value) : rest ->
+    (id, recursive-edges False value) : (recursive-graph rest)
+edges-from: Nat -> list/List (Nat, list/List (Nat, Bool)) -> list/List (Nat, Bool)
+edges-from id graph = case graph of
+  [] -> []
+  (key, edges) : rest -> if id == key then edges else edges-from id rest
+#[diverges]
+reaches-recursive-member: Nat -> list/List (Nat, Bool) -> list/List (Nat, list/List (Nat, Bool)) -> list/List Nat -> Bool
+reaches-recursive-member wanted pending graph seen = case pending of
+  [] -> False
+  (id, guarded) : rest ->
+    if id == wanted then True
+    else if contains-meta id seen then reaches-recursive-member wanted rest graph seen
+    else reaches-recursive-member wanted (edges-from id graph <> rest) graph (id : seen)
+eager-recursive-edge: Nat -> list/List (Nat, Bool) -> list/List (Nat, list/List (Nat, Bool)) -> Option Nat
+eager-recursive-edge owner edges graph = case edges of
+  [] -> None
+  (id, guarded) : rest ->
+    if bool/not guarded && (id == owner || reaches-recursive-member owner (edges-from id graph) graph []) then Some id
+    else eager-recursive-edge owner rest graph
+recursive-memo-graph: list/List (Nat, LocalStep) -> list/List (Nat, list/List (Nat, Bool))
+recursive-memo-graph initializers = case initializers of
+  [] -> []
+  (id, step) : rest -> case step-value step of
+    CPrimitive sp ty op (CArgument cell-span cell (CArgument callback-span callback (CArgumentsEnd end))) ->
+      (id, recursive-edges True callback) : (recursive-memo-graph rest)
+    other -> recursive-memo-graph rest
+recursive-names: list/List RecursiveDefinition -> list/List (Nat, String)
+recursive-names definitions = map (\d -> case d of RecursiveDefinition sp id name syntax value -> (id, name)) definitions
+recursive-memo-names: list/List MemoLocal -> list/List (Nat, String)
+recursive-memo-names cells = map (\c -> case c of MemoLocal sp name id region row carrier syntax -> (id, name)) cells
+recursive-member-name: Nat -> list/List (Nat, String) -> String
+recursive-member-name id names = case names of
+  [] -> ""
+  (key, name) : rest -> if id == key then name else recursive-member-name id rest
+recursive-guard-error: list/List RecursiveDefinition -> list/List (Nat, String) -> list/List (Nat, list/List (Nat, Bool)) -> Option (Span, String)
+recursive-guard-error pending names graph = case pending of
+  [] -> None
+  (RecursiveDefinition sp id name syntax value) : rest ->
+    (case eager-recursive-edge id (edges-from id graph) graph of
+      Some dependency -> Some (sp, recursive-member-name dependency names)
+      None -> recursive-guard-error rest names graph)
+
+recursive-member-ids: list/List RecursiveDefinition -> list/List Nat
+recursive-member-ids definitions = map (\d -> case d of RecursiveDefinition sp id name syntax value -> id) definitions
+recursive-dependencies-ready: list/List (Nat, Bool) -> list/List Nat -> Bool
+recursive-dependencies-ready edges pending = case edges of
+  [] -> True
+  (id, guarded) : rest -> bool/not (contains-meta id pending) && recursive-dependencies-ready rest pending
+recursive-member-in-order: Nat -> list/List Nat -> Bool
+recursive-member-in-order id order = case order of
+  [] -> True
+  first : rest -> id == first || bool/not (contains-meta id rest)
+advance-recursive-order: Nat -> list/List Nat -> list/List Nat
+advance-recursive-order id order = case order of
+  first : rest | id == first -> rest
+  other -> order
+pick-recursive-member: list/List RecursiveDefinition -> list/List RecursiveDefinition -> list/List Nat -> list/List (Nat, list/List (Nat, Bool)) -> list/List Nat -> Option (RecursiveDefinition, list/List RecursiveDefinition)
+pick-recursive-member definitions before pending graph order = case definitions of
+  [] -> None
+  (RecursiveDefinition sp id name syntax value) : rest ->
+    let member = RecursiveDefinition sp id name syntax value in
+    if recursive-member-in-order id order && recursive-dependencies-ready (edges-from id graph) pending
+    then Some (member, reverse before <> rest)
+    else pick-recursive-member rest (member : before) pending graph order
+#[diverges]
+order-recursive-members: list/List RecursiveDefinition -> list/List (Nat, list/List (Nat, Bool)) -> list/List Nat -> list/List RecursiveDefinition -> Option (list/List RecursiveDefinition)
+order-recursive-members pending graph observations ordered = case pending of
+  [] -> Some (reverse ordered)
+  first : rest -> case pick-recursive-member pending [] (recursive-member-ids pending) graph observations of
+    Some (RecursiveDefinition sp id name syntax value, more) ->
+      order-recursive-members more graph (advance-recursive-order id observations)
+        ((RecursiveDefinition sp id name syntax value) : ordered)
+    None -> None
+-- Borrow reads, writes and opaque calls can observe order even when the
+-- checked effect row is empty. Only stable initializers may move past them.
+-- A group function applied to fewer arguments than it takes only builds
+-- a closure, so the application is stable.
+stable-recursive-initializer: list/List RecursiveDefinition -> CoreTerm -> Bool
+stable-recursive-initializer group value = case value of
+  CInt sp ty text -> True
+  CString sp ty text -> True
+  CChar sp ty text -> True
+  CSymbol sp ty text -> True
+  CUnit sp ty -> True
+  CLocal sp ty id name actuals -> True
+  CLambda sp ty pattern body -> True
+  CUse sp ty _ role actuals -> role == "constructor"
+  CApply sp ty f x -> (stable-recursive-constructor group f || partial-recursive-application group value)
+    && stable-recursive-initializer group x
+  CPrimitive sp ty operation args -> elem operation ["+", "-", "*", "/", "<", "<=", ">", ">=", "==", "/=", "negate"]
+    && stable-recursive-initializer group args
+  CArgument sp value rest -> stable-recursive-initializer group value && stable-recursive-initializer group rest
+  CArgumentsEnd sp -> True
+  CTuple sp ty fields -> stable-recursive-initializer group fields
+  CPolyIntro sp ty poly-ids fields -> stable-recursive-initializer group fields
+  CPolyElim sp ty fields poly-args -> stable-recursive-initializer group fields
+  CQualIntro sp ty givens body -> True
+  CQualElim sp ty val evs -> stable-recursive-initializer group val
+  CLet sp ty id name sc rhs body -> stable-recursive-initializer group rhs && stable-recursive-initializer group body
+  CIf sp ty condition yes no -> stable-recursive-initializer group condition && stable-recursive-initializer group yes && stable-recursive-initializer group no
+  CProved sp ty evidence body -> stable-recursive-initializer group body
+  CForget sp ty body -> stable-recursive-initializer group body
+  other -> False
+stable-recursive-constructor: list/List RecursiveDefinition -> CoreTerm -> Bool
+stable-recursive-constructor group value = case value of
+  CUse sp ty _ role actuals -> role == "constructor"
+  CApply sp ty f x -> stable-recursive-constructor group f && stable-recursive-initializer group x
+  other -> False
+partial-recursive-application: list/List RecursiveDefinition -> CoreTerm -> Bool
+partial-recursive-application group value = case application-head value 0 of
+  (CLocal sp ty id name actuals, applied) -> (case recursive-callable group id 0 [] of
+    Some (callee, remaining) -> applied < remaining
+    None -> False)
+  other -> False
+application-head: CoreTerm -> Nat -> (CoreTerm, Nat)
+application-head term applied = case term of
+  CApply sp ty f x -> application-head f (applied + 1)
+  CApplyEff sp ty row f x -> application-head f (applied + 1)
+  other -> (term, applied)
+lambda-arity: CoreTerm -> Nat
+lambda-arity value = case value of
+  CLambda sp ty pattern body -> 1 + lambda-arity body
+  other -> 0
+recursive-definition-value: Nat -> list/List RecursiveDefinition -> Option CoreTerm
+recursive-definition-value id definitions = case definitions of
+  [] -> None
+  (RecursiveDefinition sp key name syntax value) : rest -> if id == key then Some value else recursive-definition-value id rest
+-- Follow group aliases and partial applications to the group function a
+-- call enters, with the arguments it still needs before its body runs.
+#[diverges]
+recursive-callable: list/List RecursiveDefinition -> Nat -> Nat -> list/List Nat -> Option (Nat, Nat)
+recursive-callable group member arguments seen =
+  if contains-meta member seen then None else case recursive-definition-value member group of
+    None -> None
+    Some value -> case value of
+      CLambda sp ty pattern body -> let arity = lambda-arity value in
+        if arguments < arity then Some (member, arity - arguments) else None
+      other -> case application-head value 0 of
+        (CLocal sp ty alias name actuals, applied) -> recursive-callable group alias (arguments + applied) (member : seen)
+        other -> None
+-- Uses of group members: the target, the number of enclosing suspensions
+-- (lambdas and delays), and the number of arguments applied to it.
+recursive-observation-order: Store -> list/List RecursiveDefinition -> list/List RecursiveDefinition -> list/List Nat
+recursive-observation-order st group definitions = case definitions of
+  [] -> []
+  (RecursiveDefinition sp id name syntax value) : rest ->
+    let effects = normalize st (core-effects (normalize-term-types st value))
+        more = recursive-observation-order st group rest
+    in case effects of
+      URow UEnd -> if stable-recursive-initializer group value then more else id : more
+      other -> id : more
+ordered-recursive-bindings: Span -> list/List RecursiveDefinition -> Expr
+ordered-recursive-bindings sp definitions = case definitions of
+  [] -> ELocalEnd sp
+  (RecursiveDefinition at id name syntax value) : rest ->
+    let pattern = if name == "" then PWild at else PVar at name in
+    ELocalStrict at pattern syntax (ordered-recursive-bindings sp rest)
+patterns-names: list/List Pat -> list/List String
+patterns-names ps = concat-map pattern-names ps
+task-wanted: Option UType -> Store -> (UType, Store)
+task-wanted wanted st = case wanted of Some ty -> (ty, st); None -> fresh-meta KType st
+par-operation-name: String -> String
+par-operation-name name = if name == "b.parBoth" then "par-both"
+  else if name == "b.parTabulate" then "par-tabulate"
+  else "par-map"
+
+-- `design/parallelism-as-a-value.md` section 3: the safety rules are
+-- keyed on the *signature method identity*, which is decided before
+-- instance selection. The owner is compared by its last segment, because
+-- the kernel class is declared as `b.Parallelism` but a module that
+-- mentions it renames the class into its own home; both spellings name
+-- one declaring signature. The slot is what actually pins the method: an
+-- instance cannot invent a slot, because slots are numbered from the
+-- declaring signature's own member list (`source-class-methods`).
+method-callback-slots: String -> list/List Expr -> Option (list/List Nat)
+method-callback-slots spelling args = if spelling == "parBoth" then
+    (case args of f : ([g]) -> Some (0 : ([1])); other -> None)
+  else if spelling == "parTabulate" then (case args of n : ([f]) -> Some ([1]); other -> None)
+  else if spelling == "parMap" then (case args of f : ([xs]) -> Some ([0]); other -> None)
+  else None
+-- The method's parameter arrows, in order, from its checked scheme. The
+-- scheme is already opened (`lookup-value` opened it), so the body is an
+-- arrow spine whose domains are the declaration's own parameter types.
+-- Collect every domain, then the caller picks the callback positions.
+-- A method reached through a `using` requirement carries a `URequire`
+-- prefix (the `#self` dictionary) before its value arrows. The ordinary
+-- application discharges that prefix first (`discharge-checked-call`), so
+-- the arrow walk must skip it too or it sees no arrow at all and one
+-- argument is consumed instead of the declared two.
+method-arrows: UType -> Store -> Nat -> list/List UType -> (list/List UType, Store)
+method-arrows ty st remaining acc = if remaining == 0 then (reverse acc, st) else
+  case method-arrow-domain ty st of
+    (domain, result, one) -> method-arrows result one (remaining - 1) (domain : acc)
+#[diverges]
+method-arrow-domain: UType -> Store -> (UType, UType, Store)
+method-arrow-domain ty st = case normalize st ty of
+  URequire predicates body -> method-arrow-domain body st
+  UProofFun predicate row result -> method-arrow-domain (UFunEff predicate row result) st
+  UPi id name domain row result -> if pi-dependent (normalize st ty) then
+      (UError, UError, add-error (Span 0 0 1 1) "dependent arrow needs an actual argument witness" st)
+    else (domain, result, st)
+  UUsageArrow usage arrow -> method-arrow-domain arrow st
+  UFunEff domain row result -> (domain, result, st)
+  UFun domain result -> (domain, result, st)
+  other -> (case arrow-parts (Span 0 0 1 1) other st of
+    (domain, row, result, one) -> (domain, result, one))
+par-map-array-call: list/List (String, Kind) -> list/List CheckedBinding -> Span -> UType -> UType -> CoreTerm -> CoreTerm -> Store -> (CoreTerm, Store)
+par-map-array-call classes env sp elem out callback xs st =
+  let array-in = UApp (UCon "Array" (KFun KType KType)) elem
+      array-out = UApp (UCon "Array" (KFun KType KType)) out
+  in case prelude-call classes env sp "data/array.from-list" xs st of
+    (Ok converted, one) ->
+      let mapped = CPrimitive sp array-out "par-map" (CArgument sp callback (CArgument sp converted (CArgumentsEnd sp))) in
+      (case prelude-call classes env sp "data/array.to-list" mapped one of
+        (Ok listed, two) -> (listed, two)
+        (Err message, two) -> (CError sp, add-error sp message two))
+    (Err message, one) -> (CError sp, add-error sp message one)
+-- The checked global of a source definition, in the spelling
+-- `cinch/resolve.global-name` gives it: `m.` then the encoded module,
+-- a dot, and the encoded name. `Main.main` is the one exception, and no
+-- prelude definition is `main`.
+-- One application of a prelude definition to an already checked argument,
+-- through the same path an ordinary call takes.
+-- Applies the library function `identity` (its home and name).
+prelude-call: list/List (String, Kind) -> list/List CheckedBinding -> Span -> String -> CoreTerm -> Store -> (Result String CoreTerm, Store)
+prelude-call classes env sp identity argument st =
+  let source = source-global (definition-home identity) (definition-member identity) in
+  let found = case lookup-binding source env of
+        Some _ -> Some source
+        None -> let imported = interface-global identity in
+          case lookup-binding imported env of
+            Some _ -> Some imported
+            None -> None in
+  case found of
+    None -> (Err (concat-all ["the prelude's ", identity, " is unavailable (parMap lowers through it)"]), st)
+    Some chosen -> case lookup-value sp chosen env st of
+      (function, one) -> (case apply-checked-runtime classes sp env function argument one of
+        (applied, two) -> if store-error-count two > store-error-count one
+          then (Err (concat-all ["parMap could not apply the prelude's ", identity]), two)
+          else (Ok applied, two))
+
+-- One parallel callback: checked against `domain ->{e} result`, refused
+-- unless it is written literally at the call site, and restricted to the
+-- parallel-safe row. The captures themselves are classified at the end of
+-- the definition (`cinch/typing`'s `par-definition-error`), where the
+-- checked data declarations that decide Share are in scope.
+body-covers: Expr -> Bool
+body-covers body = case body of
+  ELet sp bindings value -> body-covers value
+  ELetScope sp body -> body-covers body
+  ELocalGroup sp bindings value -> body-covers value
+  ELetRec sp bindings value -> body-covers value
+  EGuarded s guard rhs -> case guard of
+    ECon at name (EArgsEnd end) -> name == "True"
+    other -> False
+  other -> True
+alternative-rows: Bool -> Expr -> list/List (list/List Pat)
+alternative-rows include-guards alts = case alts of
+  EAlt s p body rest -> let more = alternative-rows include-guards rest in
+    if include-guards || body-covers body then [p] : more else more
+  other -> []
+
+has-conditional-alternative: Expr -> Bool
+has-conditional-alternative alts = case alts of
+  EAlt s p body rest -> bool/not (body-covers body) || has-conditional-alternative rest
+  other -> False
+
+-- A constructor-specializing coverage matrix. Nonliteral guards never
+-- cover values; specialization uses a private copy of the store.
+guarded-field-names: ConstructorFamilies -> list/List CheckedBinding -> list/List UType -> list/List (list/List Pat) -> Store -> Store
+guarded-field-names families env types rows st = case matrix-coverage families env types rows st of
+  MixedFieldBinders at name -> mixed-field-error at name st
+  other -> st
+ensure-match-coverage: Span -> ConstructorFamilies -> list/List CheckedBinding -> UType -> Expr -> Store -> Store
+ensure-match-coverage sp families env ty alternatives st =
+  let rows = alternative-rows False alternatives in
+  case matrix-coverage families env [ty] rows st of
+    MatrixComplete ->
+      let st1 = if has-conditional-alternative alternatives then
+            guarded-field-names families env [ty] (alternative-rows True alternatives) st else st in
+      check-match-redundancy families env ty body-covers alternatives st1
+    MixedFieldBinders at name -> mixed-field-error at name st
+    MatrixIncomplete -> coverage-refusal sp families env [ty] rows (alternative-rows True alternatives) "a scrutinee value" st
+
+take-types: Nat -> list/List UType -> list/List UType
+take-types count types = if count == 0 then [] else case types of [] -> []; ty : rest -> ty : (take-types (count - 1) rest)
+refl-failure: ProofScope -> UType -> String
+refl-failure scope predicate = if disproved-predicate scope predicate then
+  "kernel refl requires definitionally equal operands; obligation disproved: " <> obligation-text predicate
+  else "kernel refl requires definitionally equal operands"
+
+record-local-name: String -> String
+record-local-name label = "#record-field:" <> label
+record-value-arguments: Span -> list/List (String, UType) -> list/List (String, Expr) -> list/List Expr
+record-value-arguments sp fields written = case fields of
+  [] -> []
+  (name, ty) : rest ->
+    let argument = (if record-proposition-type ty then record-written-argument sp name written
+      else EVar sp (record-local-name name)) in
+    argument : (record-value-arguments sp rest written)
+record-written-argument: Span -> String -> list/List (String, Expr) -> Expr
+record-written-argument sp wanted written = case written of
+  [] -> EUnmodeled sp "missing record evidence field"
+  (name, value) : rest -> if name == wanted then value else record-written-argument sp wanted rest
+record-initializer-lets: Span -> list/List (Nat, String, Scheme, CoreTerm) -> CoreTerm -> CoreTerm
+record-initializer-lets sp fields result = case fields of
+  [] -> result
+  (id, name, sc, value) : rest -> let body = record-initializer-lets sp rest result in
+    CLet sp (core-type body) id name sc value body
+delayed-observations: list/List (String, Expr) -> list/List (String, Expr)
+delayed-observations fields = case fields of
+  [] -> []
+  (label, value) : rest -> let sp = expr-span value in
+    (label, ELam sp [PWild sp] value) : (delayed-observations rest)
+
+data RecordUpdateHooks = {
+  ru-infer: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> Store -> (CoreTerm, Store),
+  ru-check: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> UType -> Store -> (CoreTerm, Store),
+}
+
+data UpdateTree
+  | ULeaf: Span -> Expr -> UpdateTree
+  | UBranch: list/List (String, UpdateTree) -> UpdateTree
+
+split-record-update: Expr -> list/List Expr -> list/List (Span, list/List String, Expr) -> Result String (list/List Expr, list/List (Span, list/List String, Expr))
+split-record-update spine spreads inits = case spine of
+  EArgsEnd _ -> Ok (reverse spreads, reverse inits)
+  ERecordSpread _ spread rest -> split-record-update rest (spread : spreads) inits
+  ERecordInit sp path (Some val) rest -> case path of
+    [] -> Err "empty field path in record update"
+    _ -> split-record-update rest spreads ((sp, path, val) : inits)
+  ERecordInit sp [label] None rest -> split-record-update rest spreads ((sp, [label], EVar sp label) : inits)
+  ERecordInit _ _ None _ -> Err "field punning in record update only applies to single field names"
+  _ -> Err "record construction has no defining field contract"
+
+insert-update-path: UpdateTree -> list/List String -> Span -> Expr -> Result String UpdateTree
+insert-update-path tree path sp rhs = case (tree, path) of
+  (UBranch children, [label]) -> insert-update-child children label (ULeaf sp rhs) []
+  (UBranch children, label : more) -> insert-update-branch children label more sp rhs []
+  _ -> Err "conflicting record field update path"
+
+insert-update-child: list/List (String, UpdateTree) -> String -> UpdateTree -> list/List (String, UpdateTree) -> Result String UpdateTree
+insert-update-child children label leaf acc = case children of
+  [] -> Ok (UBranch (reverse ((label, leaf) : acc)))
+  (k, existing) : rest ->
+    if k == label then Err (string/concat "duplicate record field update: " label)
+    else insert-update-child rest label leaf ((k, existing) : acc)
+
+insert-update-branch: list/List (String, UpdateTree) -> String -> list/List String -> Span -> Expr -> list/List (String, UpdateTree) -> Result String UpdateTree
+insert-update-branch children label more sp rhs acc = case children of
+  [] -> case insert-update-path (UBranch []) more sp rhs of
+    Err msg -> Err msg
+    Ok sub -> Ok (UBranch (reverse ((label, sub) : acc)))
+  (k, existing) : rest ->
+    if k == label then case insert-update-path existing more sp rhs of
+      Err msg -> Err msg
+      Ok sub -> Ok (UBranch (reverse acc <> ((k, sub) : rest)))
+    else insert-update-branch rest label more sp rhs ((k, existing) : acc)
+
+build-update-tree: list/List (Span, list/List String, Expr) -> UpdateTree -> Result String UpdateTree
+build-update-tree items tree = case items of
+  [] -> Ok tree
+  (sp, path, rhs) : rest -> case insert-update-path tree path sp rhs of
+    Err msg -> Err msg
+    Ok next -> build-update-tree rest next
+
+lookup-update-child: String -> list/List (String, UpdateTree) -> Option UpdateTree
+lookup-update-child label children = case children of
+  [] -> None
+  (k, sub) : rest -> if k == label then Some sub else lookup-update-child label rest
+
+unknown-update-child: list/List (String, UpdateTree) -> list/List String -> Option String
+unknown-update-child children allowed = case find (\pair -> case pair of (k, _) -> bool/not (elem k allowed)) children of
+  Some (k, _) -> Some k
+  None -> None
+
+all-record-local-pats: Span -> list/List String -> list/List Pat
+all-record-local-pats sp fields = case fields of
+  [] -> []
+  f : rest -> (PVar sp (record-local-name f)) : all-record-local-pats sp rest
+
+apply-record-field-terms: list/List (String, Kind) -> Span -> list/List CheckedBinding -> CoreTerm -> list/List CoreTerm -> Store -> (CoreTerm, Store)
+apply-record-field-terms classes sp env fun args st = case args of
+  [] -> (fun, st)
+  arg : rest -> case apply-checked-runtime classes sp env fun arg st of
+    (applied, next) -> apply-record-field-terms classes sp env applied rest next
+
+#[diverges]
+build-updated-fields: RecordUpdateHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List CheckedBinding -> list/List (String, UType) -> Span -> list/List (String, UType) -> list/List (String, UpdateTree) -> Store -> (list/List CoreTerm, Store)
+build-updated-fields hooks classes kinds families env bound-env locals sp typed-fields children st = case typed-fields of
+  [] -> ([], st)
+  (fname, fty) : rest ->
+    let (fval, s1) = case lookup-update-child fname children of
+          None -> lookup-expression-value sp kinds (record-local-name fname) bound-env st
+          Some (ULeaf lsp rhs) -> (hooks.ru-check) classes kinds families env locals rhs fty st
+          Some (UBranch sub-children) ->
+            case lookup-expression-value sp kinds (record-local-name fname) bound-env st of
+              (old-field, s0) -> apply-update-tree hooks classes kinds families env locals sp old-field (core-type old-field) (UBranch sub-children) s0 in
+    case build-updated-fields hooks classes kinds families env bound-env locals sp rest children s1 of
+      (more, s2) -> (fval : more, s2)
+
+#[diverges]
+apply-update-tree: RecordUpdateHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> CoreTerm -> UType -> UpdateTree -> Store -> (CoreTerm, Store)
+apply-update-tree hooks classes kinds families env locals sp scrut scrut-ty tree st = case tree of
+  ULeaf lspan rhs -> (hooks.ru-check) classes kinds families env locals rhs scrut-ty st
+  UBranch children -> case root-name (normalize st scrut-ty) of
+    None -> term-error sp "record update requires a known record type" st
+    Some owner -> case hash-map/lookup owner (context-records kinds) of
+      None -> term-error sp "record update has no defining field contract" st
+      Some (RecordShape _ cur-fields (Some _)) ->
+        term-error sp (concat-all ["codata `", owner, "` observations cannot be updated with record update syntax"]) st
+      Some (RecordShape _ cur-fields None) -> case unknown-update-child children cur-fields of
+        Some bad -> term-error sp (string/concat "unknown record field " bad) st
+        None ->
+          let pat = PCon sp (record-storage-name False owner) (pat-spine sp (all-record-local-pats sp cur-fields)) in
+          case bind-pattern classes kinds families env locals pat scrut-ty st of
+            (bound-env, cpat, s1) -> case lookup-expression-value sp kinds (record-storage-name False owner) bound-env s1 of
+              (ctor-term, s2) ->
+                let s3 = unify sp (result-type (core-type ctor-term)) scrut-ty s2 in
+                case record-typed-fields cur-fields (domains (normalize s3 (core-type ctor-term))) of
+                  None -> term-error sp "record constructor fields disagree with the checked declaration" s3
+                  Some typed-fields -> case build-updated-fields hooks classes kinds families env bound-env locals sp typed-fields children s3 of
+                    (arg-terms, s4) -> case apply-record-field-terms classes sp bound-env ctor-term arg-terms s4 of
+                      (built, s5) -> (CCase sp (core-type built) scrut (CAlternative sp cpat built (CAlternativesEnd sp)), s5)
+
+infer-record-update-with: RecordUpdateHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> String -> list/List String -> Option (list/List (String, TypeExpr)) -> Expr -> Option UType -> Store -> (CoreTerm, Store)
+infer-record-update-with hooks classes kinds families env locals sp owner declared observations fields wanted st =
+  if is-some observations then
+    term-error sp (concat-all ["codata `", owner, "` observations cannot be updated with record update syntax"]) st
+  else case split-record-update fields [] [] of
+    Err msg -> term-error sp msg st
+    Ok ([], _) -> term-error sp "record update requires `{ ..base, ... }` spread" st
+    Ok (_ : _ : _, _) -> term-error sp "record update supports at most one `..base` spread" st
+    Ok ([spread], inits) -> case build-update-tree inits (UBranch []) of
+      Err msg -> term-error sp msg st
+      Ok tree -> case (hooks.ru-infer) classes kinds families env locals spread st of
+        (base-core, s1) -> case lookup-expression-value sp kinds (record-storage-name False owner) env s1 of
+          (ctor-term, s2) ->
+            let s3 = unify sp (core-type base-core) (result-type (core-type ctor-term)) s2 in
+            let s4 = case wanted of None -> s3; Some exp -> unify sp (core-type base-core) exp s3 in
+            case fresh-id s4 of
+              (base-id, s5) ->
+                let base-ty = normalize s5 (core-type base-core)
+                    base-name = "#record-spread-base"
+                    base-sc = mono base-ty
+                    base-local = CLocal sp base-ty base-id base-name []
+                in case apply-update-tree hooks classes kinds families env locals sp base-local base-ty tree s5 of
+                  (body, s6) -> (CLet sp (core-type body) base-id base-name base-sc base-core body, s6)
+
+data CheckThunkHooks = {
+  ct-infer-raw: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> Store -> (CoreTerm, Store),
+  ct-check: list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> UType -> Store -> (CoreTerm, Store),
+}
+
+is-explicit-delay: list/List CheckedBinding -> Expr -> Bool
+is-explicit-delay env expr = case expr of
+  EApp _ f _ -> case thunk-syntax-operation env f of Some op -> op == "b.delay"; None -> False
+  other -> False
+
+is-thunk-forward-candidate: Expr -> Bool
+is-thunk-forward-candidate expr = case expr of
+  EVar _ _ -> True
+  EApp _ _ _ -> True
+  EProject _ _ _ -> True
+  other -> False
+
+auto-force-thunk: Span -> list/List CheckedBinding -> Expr -> CoreTerm -> Store -> (CoreTerm, Store)
+auto-force-thunk sp env expr term st =
+  if is-explicit-delay env expr then (term, st)
+  else case thunk-parts (normalize st (core-type term)) of
+    Some (row, inner) -> (CPrimitive sp inner "thunk-force" (CArgument sp term (CArgumentsEnd sp)), st)
+    None -> (term, st)
+
+auto-force-thunk-for: Span -> list/List CheckedBinding -> Expr -> UType -> CoreTerm -> Store -> (CoreTerm, Store)
+auto-force-thunk-for sp env expr expected term st = case normalize st expected of
+  UMeta _ _ -> (term, st)
+  norm -> case thunk-parts norm of
+    Some _ -> (term, st)
+    None -> auto-force-thunk sp env expr term st
+
+auto-thunk-wrap: CheckThunkHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> UType -> UType -> UType -> Store -> (CoreTerm, Store)
+auto-thunk-wrap hooks classes kinds families env locals sp expr expected row inner st =
+  case (hooks.ct-check) classes kinds families env locals expr inner st of
+    (body, sb) ->
+      let se = inferred-lambda-effects None sp (core-effects body) row sb
+          unit = primitive-type "Unit"
+          lam = CLambda sp (UFunEff unit row inner) (CPWild sp unit) body
+      in (CPrimitive sp expected "thunk-delay" (CArgument sp lam (CArgumentsEnd sp)), se)
+
+check-auto-thunk: CheckThunkHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> UType -> UType -> UType -> Store -> (CoreTerm, Store)
+check-auto-thunk hooks classes kinds families env locals expr expected row inner st =
+  let sp = expr-span expr in
+  if is-explicit-delay env expr then
+    case (hooks.ct-infer-raw) classes kinds families env locals expr st of
+      (term, s1) -> subsume-term sp term expected s1
+  else if is-thunk-forward-candidate expr then
+    case (hooks.ct-infer-raw) classes kinds families env locals expr st of
+      (raw, s1) -> case poly-elim-all sp env raw s1 of
+        (inst, s2) ->
+          let base-errs = store-error-count st in
+          if store-error-count s2 == base-errs then
+            case thunk-parts (normalize s2 (core-type inst)) of
+              Some _ ->
+                let s3 = include-effects sp (core-effects inst) (URow UEnd) s2 in
+                if store-error-count s3 == base-errs then
+                  case subsume-term sp inst expected s3 of
+                    (sub, s4) ->
+                      if store-error-count s4 == base-errs then (sub, s4)
+                      else auto-thunk-wrap hooks classes kinds families env locals sp expr expected row inner st
+                else auto-thunk-wrap hooks classes kinds families env locals sp expr expected row inner st
+              None -> auto-thunk-wrap hooks classes kinds families env locals sp expr expected row inner st
+          else auto-thunk-wrap hooks classes kinds families env locals sp expr expected row inner st
+  else auto-thunk-wrap hooks classes kinds families env locals sp expr expected row inner st
+
+#[diverges]
+spawn-unit-fn-candidate: CheckThunkHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Expr -> Store -> Bool
+spawn-unit-fn-candidate hooks classes kinds families env locals expr st =
+  let base-errs = store-error-count st in
+  let (raw, s1) = (hooks.ct-infer-raw) classes kinds families env locals expr st in
+  if store-error-count s1 /= base-errs then False
+  else
+    let (inst, s2) = poly-elim-all (expr-span expr) env raw s1 in
+    if store-error-count s2 /= base-errs then False
+    else case normalize s2 (core-type inst) of
+      UFun dom _ -> same-type dom (primitive-type "Unit")
+      UFunEff dom _ _ -> same-type dom (primitive-type "Unit")
+      other -> False
+
+#[diverges]
+spawn-body-check: CheckThunkHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> Expr -> UType -> UType -> UType -> Store -> (CoreTerm, Store)
+spawn-body-check hooks classes kinds families env locals sp body row failure value st =
+  let res-ty = task-result-type failure value in
+  let is-fn-body = (case body of
+        ELam _ _ _ -> True
+        EVar _ _ -> spawn-unit-fn-candidate hooks classes kinds families env locals body st
+        EApp _ _ _ -> spawn-unit-fn-candidate hooks classes kinds families env locals body st
+        EProject _ _ _ -> spawn-unit-fn-candidate hooks classes kinds families env locals body st
+        other -> False) in
+  if is-fn-body then (hooks.ct-check) classes kinds families env locals body (UFunEff (primitive-type "Unit") row res-ty) st
+  else case (hooks.ct-check) classes kinds families env locals body (thunk-type row res-ty) st of
+    (checked-body, done) ->
+      let callback = (case checked-body of
+            CPrimitive _ _ "thunk-delay" (CArgument _ lam (CArgumentsEnd _)) -> lam
+            other ->
+              let norm-body-ty = normalize done (core-type checked-body) in
+              let body-row = case thunk-parts norm-body-ty of Some (br, _) -> br; None -> row in
+              let fn-ty = UFunEff (primitive-type "Unit") body-row res-ty in
+              CLambda sp fn-ty (CPWild sp (primitive-type "Unit")) (CPrimitive sp res-ty "thunk-force" (CArgument sp checked-body (CArgumentsEnd sp)))) in
+      (callback, done)
+
+close-open-thunk-row: Span -> UType -> CoreTerm -> Store -> Store
+close-open-thunk-row sp row term st = case normalize st row of
+  UMeta _ KRow ->
+    let actual = (case term of
+          CPrimitive _ _ "thunk-delay" (CArgument _ (CLambda _ _ _ bdy) (CArgumentsEnd _)) -> core-effects bdy
+          other -> URow UEnd) in
+    unify sp row actual st
+  other -> st
+
+#[diverges]
+infer-conc-builtin: CheckThunkHooks -> list/List (String, Kind) -> TypeContext -> ConstructorFamilies -> list/List CheckedBinding -> list/List (String, UType) -> Span -> String -> list/List Expr -> Option UType -> Store -> (CoreTerm, Store)
+infer-conc-builtin hooks classes kinds families env locals sp name args wanted st =
+  if name == "b.timeout" then (case args of
+    [ms-expr, body-expr] ->
+      let (r, one) = fresh-meta KRegion st in
+      let (a, two) = fresh-meta KType one in
+      let (e, three) = fresh-meta KRow two in
+      let (checked-ms, s1) = (hooks.ct-check) classes kinds families env locals ms-expr (primitive-type "Nat") three in
+      let (checked-body, s2) = (hooks.ct-check) classes kinds families env locals body-expr (thunk-type e a) s1 in
+      let rterm = CPrimitive sp (UApp (UCon "b.Io" (KFun KRegion KType)) r) "conc-region" (CArgumentsEnd sp) in
+      let res = UApp (UCon global-data-core-option (KFun KType KType)) a in
+      let done = case wanted of None -> s2; Some expected -> unify sp res expected s2 in
+      (CPrimitive sp res "conc-timeout" (CArgument sp rterm (CArgument sp checked-ms (CArgument sp checked-body (CArgumentsEnd sp)))), done)
+    other -> term-error sp "timeout takes a duration and a computation" st)
+  else if name == "b.race" then (case args of
+    [left-expr, right-expr] ->
+      let (r, one) = fresh-meta KRegion st in
+      let (a, two) = fresh-meta KType one in
+      let (e, three) = fresh-meta KRow two in
+      let (checked-left, s1) = (hooks.ct-check) classes kinds families env locals left-expr (thunk-type e a) three in
+      let (checked-right, s2) = (hooks.ct-check) classes kinds families env locals right-expr (thunk-type e a) s1 in
+      let rterm = CPrimitive sp (UApp (UCon "b.Io" (KFun KRegion KType)) r) "conc-region" (CArgumentsEnd sp) in
+      let done = case wanted of None -> s2; Some expected -> unify sp a expected s2 in
+      (CPrimitive sp a "conc-race" (CArgument sp rterm (CArgument sp checked-left (CArgument sp checked-right (CArgumentsEnd sp)))), done)
+    other -> term-error sp "race takes two computations" st)
+  else if name == "b.with-background" then (case args of
+    [bg-expr, fg-expr] ->
+      let (r, one) = fresh-meta KRegion st in
+      let (a, two) = fresh-meta KType one in
+      let (eb, three) = fresh-meta KRow two in
+      let (ef, four) = fresh-meta KRow three in
+      let (checked-bg, s1) = (hooks.ct-check) classes kinds families env locals bg-expr (thunk-type eb (primitive-type "Unit")) four in
+      let s1-eb = close-open-thunk-row sp eb checked-bg s1 in
+      let (checked-fg, s2) = (hooks.ct-check) classes kinds families env locals fg-expr (thunk-type ef a) s1-eb in
+      let rterm = CPrimitive sp (UApp (UCon "b.Io" (KFun KRegion KType)) r) "conc-region" (CArgumentsEnd sp) in
+      let done = case wanted of None -> s2; Some expected -> unify sp a expected s2 in
+      (CPrimitive sp a "conc-with-background" (CArgument sp rterm (CArgument sp checked-bg (CArgument sp checked-fg (CArgumentsEnd sp)))), done)
+    other -> term-error sp "with-background takes a background computation and a foreground computation" st)
+  else if name == "b.run-blocking" then (case args of
+    [body-expr] ->
+      let (r, one) = fresh-meta KRegion st in
+      let (a, two) = fresh-meta KType one in
+      let (e, three) = fresh-meta KRow two in
+      let blocking-row = URowJoin (URow (UArg (UCon "Blocking" KEffect) UEnd)) e in
+      let (checked-body, s1) = (hooks.ct-check) classes kinds families env locals body-expr (thunk-type blocking-row a) three in
+      let rterm = CPrimitive sp (UApp (UCon "b.Io" (KFun KRegion KType)) r) "conc-region" (CArgumentsEnd sp) in
+      let done = case wanted of None -> s1; Some expected -> unify sp a expected s1 in
+      (CPrimitive sp a "conc-run-blocking" (CArgument sp rterm (CArgument sp checked-body (CArgumentsEnd sp))), done)
+    other -> term-error sp "run-blocking takes one computation" st)
+  else (case args of
+    [cancel-expr, body-expr] ->
+      let (r, one) = fresh-meta KRegion st in
+      let (a, two) = fresh-meta KType one in
+      let (e, three) = fresh-meta KRow two in
+      let io-row = URow (UArg (UCon "#kernel.ForeignIO" KEffect) UEnd) in
+      let blocking-row = URowJoin (URow (UArg (UCon "Blocking" KEffect) UEnd)) e in
+      let (checked-cancel, s1) = (hooks.ct-check) classes kinds families env locals cancel-expr (thunk-type io-row (primitive-type "Unit")) three in
+      let (checked-body, s2) = (hooks.ct-check) classes kinds families env locals body-expr (thunk-type blocking-row a) s1 in
+      let rterm = CPrimitive sp (UApp (UCon "b.Io" (KFun KRegion KType)) r) "conc-region" (CArgumentsEnd sp) in
+      let done = case wanted of None -> s2; Some expected -> unify sp a expected s2 in
+      (CPrimitive sp a "conc-run-blocking-with-cancel" (CArgument sp rterm (CArgument sp checked-cancel (CArgument sp checked-body (CArgumentsEnd sp)))), done)
+    other -> term-error sp "run-blocking-with-cancel takes a cancellation computation and a blocking computation" st)
+
+concurrent-bound-row-ids: list/List Requirement -> list/List Nat
+concurrent-bound-row-ids reqs = case reqs of
+  [] -> []
+  r : rest -> case r.ty of
+    UApp (UCon cls (KFun KRow KType)) (UBound id _ KRow) | cls == "Concurrent" || cls == "ParSafe" ->
+      id : concurrent-bound-row-ids rest
+    other -> concurrent-bound-row-ids rest
+
+#[diverges]
+type-mentions-bound-row: list/List Nat -> UType -> Bool
+type-mentions-bound-row row-ids ty = case ty of
+  UBound id _ KRow -> elem id row-ids
+  UFun a b -> type-mentions-bound-row row-ids a || type-mentions-bound-row row-ids b
+  UFunEff a row b -> type-mentions-bound-row row-ids row || type-mentions-bound-row row-ids a || type-mentions-bound-row row-ids b
+  UPi _ _ a row b -> type-mentions-bound-row row-ids row || type-mentions-bound-row row-ids a || type-mentions-bound-row row-ids b
+  UUsageArrow _ arrow -> type-mentions-bound-row row-ids arrow
+  UApp f x -> type-mentions-bound-row row-ids f || type-mentions-bound-row row-ids x
+  UTuple fs -> type-mentions-bound-row row-ids fs
+  USigma _ _ d b -> type-mentions-bound-row row-ids d || type-mentions-bound-row row-ids b
+  UVia inner _ -> type-mentions-bound-row row-ids inner
+  UArg f rest -> type-mentions-bound-row row-ids f || type-mentions-bound-row row-ids rest
+  URowJoin a b -> type-mentions-bound-row row-ids a || type-mentions-bound-row row-ids b
+  URow labels -> type-mentions-bound-row row-ids labels
+  other -> False
+
+#[diverges]
+last-concurrent-param: list/List Nat -> Nat -> UType -> Option Nat -> Option Nat
+last-concurrent-param row-ids pos ty best =
+  if erased-value-arrow ty then case arrow-shape ty of
+    UUsageArrow _ (UFun _ cod) -> last-concurrent-param row-ids pos cod best
+    UUsageArrow _ (UFunEff _ _ cod) -> last-concurrent-param row-ids pos cod best
+    UUsageArrow _ (UPi _ _ _ _ cod) -> last-concurrent-param row-ids pos cod best
+    UProofFun _ _ cod -> last-concurrent-param row-ids pos cod best
+    other -> best
+  else case arrow-shape ty of
+    UProofFun _ _ cod -> last-concurrent-param row-ids pos cod best
+    UUsageArrow _ arrow -> last-concurrent-param row-ids pos arrow best
+    UFun dom cod ->
+      let next = if type-mentions-bound-row row-ids dom then Some pos else best in
+      last-concurrent-param row-ids (pos + 1) cod next
+    UFunEff dom _ cod ->
+      let next = if type-mentions-bound-row row-ids dom then Some pos else best in
+      last-concurrent-param row-ids (pos + 1) cod next
+    UPi _ _ dom _ cod ->
+      let next = if type-mentions-bound-row row-ids dom then Some pos else best in
+      last-concurrent-param row-ids (pos + 1) cod next
+    other -> best
+
+check-concurrent-forwarder-arity: Span -> String -> list/List CheckedBinding -> Nat -> Store -> Option (CoreTerm, Store)
+check-concurrent-forwarder-arity sp name env call-arity st = case lookup-binding name env of
+  Some binding | checked-role binding == "value" ->
+    let sc = checked-scheme binding
+        row-ids = concurrent-bound-row-ids (scheme-requirements sc)
+    in case row-ids of
+      [] -> None
+      _ -> case last-concurrent-param row-ids 0 (scheme-body sc) None of
+        Some last | call-arity <= last ->
+          Some (term-error sp (concat-all [name, " must be fully applied: its argument ", nat-to-string (last + 1), " carries a `Concurrent` computation, whose captures are checked where it is passed"]) st)
+        other -> None
+  other -> None

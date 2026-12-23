@@ -99,51 +99,51 @@ fn smtp_client_matches_reference_transcripts() {
         let results = r["results"].as_array().unwrap().iter().map(|v| lit(v.as_str().unwrap())).collect::<Vec<_>>().join(", ");
         calls.push(format!("scenario {port} [{steps}] [{results}]"));
     }
-    let main = format!("{HELPERS}\n  -- | Every scenario in order.\n  main :: Unit ->{{IO r}} Int\n  main u = with (io = newIO ()) in checks [{}] 0\n", calls.join(",\n    "));
+    let main = common::cinch_corpus::fill(&common::cinch_corpus::source("lib_smtp", "smtp_client_matches_reference_transcripts"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(calls.join(",\n    ")).to_string())]);
     let dir = common::project("smtp", &[
-        ("Data.Bytes.Build.cinch", include_str!("../prelude/Data/Bytes/Build.cinch")),
-        ("Data.Bytes.Utf8.cinch", include_str!("../prelude/Data/Bytes/Utf8.cinch")),
-        ("Data.Bytes.Word.cinch", include_str!("../prelude/Data/Bytes/Word.cinch")),
-        ("Data.Unicode.Tables.cinch", include_str!("../prelude/Data/Unicode/Tables.cinch")),
-        ("Data.Unicode.Kernel.cinch", include_str!("../prelude/Data/Unicode/Kernel.cinch")),
-        ("Data.IpAddr.cinch", include_str!("../prelude/Data/IpAddr.cinch")),
-        ("Data.NetIp.cinch", include_str!("../prelude/Data/NetIp.cinch")),
-        ("Effect.Stream.cinch", include_str!("../prelude/Effect/Stream.cinch")),
-        ("Effect.Net.cinch", include_str!("../prelude/Effect/Net.cinch")),
-        ("Effect.Random.cinch", include_str!("../prelude/Effect/Random.cinch")),
-        ("Text.Asn1.cinch", include_str!("../prelude/Text/Asn1.cinch")),
-        ("Text.Base64.cinch", include_str!("../prelude/Text/Base64.cinch")),
-        ("Text.Base64.Encoding.cinch", include_str!("../prelude/Text/Base64/Encoding.cinch")),
-        ("Text.Binary.cinch", include_str!("../prelude/Text/Binary.cinch")),
-        ("Text.Digest.cinch", include_str!("../prelude/Text/Digest.cinch")),
-        ("Text.Hex.cinch", include_str!("../prelude/Text/Hex.cinch")),
-        ("Text.Md5.cinch", include_str!("../prelude/Text/Md5.cinch")),
-        ("Text.Pem.cinch", include_str!("../prelude/Text/Pem.cinch")),
-        ("Text.Sha1.cinch", include_str!("../prelude/Text/Sha1.cinch")),
-        ("Text.Sha256.cinch", include_str!("../prelude/Text/Sha256.cinch")),
-        ("Text.Sha512.cinch", include_str!("../prelude/Text/Sha512.cinch")),
-        ("Text.Sha3.cinch", include_str!("../prelude/Text/Sha3.cinch")),
-        ("Crypto.ConstantTime.cinch", include_str!("../prelude/Crypto/ConstantTime.cinch")),
-        ("Crypto.Hmac.cinch", include_str!("../prelude/Crypto/Hmac.cinch")),
-        ("Crypto.Kdf.cinch", include_str!("../prelude/Crypto/Kdf.cinch")),
-        ("Crypto.Cipher.cinch", include_str!("../prelude/Crypto/Cipher.cinch")),
-        ("Crypto.Aes.cinch", include_str!("../prelude/Crypto/Aes.cinch")),
-        ("Crypto.ChaCha20Poly1305.cinch", include_str!("../prelude/Crypto/ChaCha20Poly1305.cinch")),
-        ("Crypto.P256.cinch", include_str!("../prelude/Crypto/P256.cinch")),
-        ("Crypto.P384.cinch", include_str!("../prelude/Crypto/P384.cinch")),
-        ("Crypto.Ecdsa.cinch", include_str!("../prelude/Crypto/Ecdsa.cinch")),
-        ("Crypto.Field25519.cinch", include_str!("../prelude/Crypto/Field25519.cinch")),
-        ("Crypto.Ed25519.cinch", include_str!("../prelude/Crypto/Ed25519.cinch")),
-        ("Crypto.X25519.cinch", include_str!("../prelude/Crypto/X25519.cinch")),
-        ("Crypto.MlKem.cinch", include_str!("../prelude/Crypto/MlKem.cinch")),
-        ("Crypto.MlDsa.cinch", include_str!("../prelude/Crypto/MlDsa.cinch")),
-        ("Crypto.Rsa.cinch", include_str!("../prelude/Crypto/Rsa.cinch")),
-        ("Crypto.Pkix.cinch", include_str!("../prelude/Crypto/Pkix.cinch")),
-        ("Crypto.X509.cinch", include_str!("../prelude/Crypto/X509.cinch")),
-        ("Crypto.Tls.cinch", include_str!("../prelude/Crypto/Tls.cinch")),
-        ("Effect.Tls.cinch", include_str!("../prelude/Effect/Tls.cinch")),
-        ("Text.Smtp.cinch", include_str!("../prelude/Text/Smtp.cinch")),
-        ("Effect.Smtp.cinch", include_str!("../prelude/Effect/Smtp.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/utf8.cinch", include_str!("../../packages/stdlib/data/bytes/utf8.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("data/unicode/tables.cinch", include_str!("../../packages/stdlib/data/unicode/tables.cinch")),
+        ("data/unicode/kernel.cinch", include_str!("../../packages/stdlib/data/unicode/kernel.cinch")),
+        ("data/ip-addr.cinch", include_str!("../../packages/stdlib/data/ip-addr.cinch")),
+        ("data/net-ip.cinch", include_str!("../../packages/stdlib/data/net-ip.cinch")),
+        ("effect/stream.cinch", include_str!("../../packages/stdlib/effect/stream.cinch")),
+        ("effect/net.cinch", include_str!("../../packages/stdlib/effect/net.cinch")),
+        ("effect/random.cinch", include_str!("../../packages/stdlib/effect/random.cinch")),
+        ("text/asn1.cinch", include_str!("../../packages/stdlib/text/asn1.cinch")),
+        ("text/base64.cinch", include_str!("../../packages/stdlib/text/base64.cinch")),
+        ("text/base64/encoding.cinch", include_str!("../../packages/stdlib/text/base64/encoding.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("text/digest.cinch", include_str!("../../packages/stdlib/text/digest.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/md5.cinch", include_str!("../../packages/stdlib/text/md5.cinch")),
+        ("text/pem.cinch", include_str!("../../packages/stdlib/text/pem.cinch")),
+        ("text/sha1.cinch", include_str!("../../packages/stdlib/text/sha1.cinch")),
+        ("text/sha256.cinch", include_str!("../../packages/stdlib/text/sha256.cinch")),
+        ("text/sha512.cinch", include_str!("../../packages/stdlib/text/sha512.cinch")),
+        ("text/sha3.cinch", include_str!("../../packages/stdlib/text/sha3.cinch")),
+        ("crypto/constant-time.cinch", include_str!("../../packages/stdlib/crypto/constant-time.cinch")),
+        ("crypto/hmac.cinch", include_str!("../../packages/stdlib/crypto/hmac.cinch")),
+        ("crypto/kdf.cinch", include_str!("../../packages/stdlib/crypto/kdf.cinch")),
+        ("crypto/cipher.cinch", include_str!("../../packages/stdlib/crypto/cipher.cinch")),
+        ("crypto/aes.cinch", include_str!("../../packages/stdlib/crypto/aes.cinch")),
+        ("crypto/chacha20-poly1305.cinch", include_str!("../../packages/stdlib/crypto/chacha20-poly1305.cinch")),
+        ("crypto/p256.cinch", include_str!("../../packages/stdlib/crypto/p256.cinch")),
+        ("crypto/p384.cinch", include_str!("../../packages/stdlib/crypto/p384.cinch")),
+        ("crypto/ecdsa.cinch", include_str!("../../packages/stdlib/crypto/ecdsa.cinch")),
+        ("crypto/field25519.cinch", include_str!("../../packages/stdlib/crypto/field25519.cinch")),
+        ("crypto/ed25519.cinch", include_str!("../../packages/stdlib/crypto/ed25519.cinch")),
+        ("crypto/x25519.cinch", include_str!("../../packages/stdlib/crypto/x25519.cinch")),
+        ("crypto/ml-kem.cinch", include_str!("../../packages/stdlib/crypto/ml-kem.cinch")),
+        ("crypto/ml-dsa.cinch", include_str!("../../packages/stdlib/crypto/ml-dsa.cinch")),
+        ("crypto/rsa.cinch", include_str!("../../packages/stdlib/crypto/rsa.cinch")),
+        ("crypto/pkix.cinch", include_str!("../../packages/stdlib/crypto/pkix.cinch")),
+        ("crypto/x509.cinch", include_str!("../../packages/stdlib/crypto/x509.cinch")),
+        ("crypto/tls.cinch", include_str!("../../packages/stdlib/crypto/tls.cinch")),
+        ("effect/tls.cinch", include_str!("../../packages/stdlib/effect/tls.cinch")),
+        ("text/smtp.cinch", include_str!("../../packages/stdlib/text/smtp.cinch")),
+        ("effect/smtp.cinch", include_str!("../../packages/stdlib/effect/smtp.cinch")),
         ("Main.cinch", &main),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing scenario; 200 means all passed");
@@ -158,14 +158,14 @@ fn smtp_client_matches_reference_transcripts() {
 #[test]
 fn smtp_replies_and_bodies_parse_and_encode() {
     let dir = common::project("smtp_pure", &[
-        ("Text.Smtp.cinch", include_str!("../prelude/Text/Smtp.cinch")),
-        ("Text.Base64.cinch", include_str!("../prelude/Text/Base64.cinch")),
-        ("Text.Hex.cinch", include_str!("../prelude/Text/Hex.cinch")),
-        ("Text.Md5.cinch", include_str!("../prelude/Text/Md5.cinch")),
-        ("Text.Binary.cinch", include_str!("../prelude/Text/Binary.cinch")),
-        ("Data.Bytes.Build.cinch", include_str!("../prelude/Data/Bytes/Build.cinch")),
-        ("Data.Bytes.Word.cinch", include_str!("../prelude/Data/Bytes/Word.cinch")),
-        ("Main.cinch", PURE),
+        ("text/smtp.cinch", include_str!("../../packages/stdlib/text/smtp.cinch")),
+        ("text/base64.cinch", include_str!("../../packages/stdlib/text/base64.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("text/md5.cinch", include_str!("../../packages/stdlib/text/md5.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("Main.cinch", pure_src()),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 0);
     common::cleanup(&dir);
@@ -174,119 +174,16 @@ fn smtp_replies_and_bodies_parse_and_encode() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn smtp_declarations_have_canonical_documentation() {
-    common::assert_documented("Text.Smtp", include_str!("../prelude/Text/Smtp.cinch"));
-    common::assert_documented("Effect.Smtp", include_str!("../prelude/Effect/Smtp.cinch"));
+    common::assert_documented("Text.Smtp", include_str!("../../packages/stdlib/text/smtp.cinch"));
+    common::assert_documented("Effect.Smtp", include_str!("../../packages/stdlib/effect/smtp.cinch"));
 }
 
 /// Pure checks.
-const PURE: &str = r#"-- | Pure SMTP checks.
-module Main where
-  import Text.Smtp
-  -- | The outcome of feeding lines to a reader.
-  reply :: Nat -> List String -> String
-  reply expect lines = feed (smtp-reply-reader expect) lines
-  -- | Feed lines until the reply completes.
-  feed :: ReplyReader -> List String -> String
-  feed reader lines = case lines of
-    Nil -> "incomplete"
-    Cons line rest -> (case smtp-reply-line reader line of
-      NeedLine next -> feed next rest
-      ReplyDone r -> (case r of
-        Ok x -> string-concat "ok " (smtp-reply-message x)
-        Err e -> smtp-error-message e))
-  -- | The body encoding as text.
-  dots :: String -> String
-  dots s = case string-from-bytes (smtp-dot-encode (string-to-bytes s)) of
-    Some t -> t
-    None -> "?"
-  -- | Run the checks.
-  main :: Int
-  main =
-    if not (reply 250 ["250 ok"] == "ok ok") then 1
-    else if not (reply 250 ["250-a", "250-b", "250 c"] == "ok a\nb\nc") then 2
-    else if not (reply 250 ["550-no", "551 other", "550 end"] == "550 no\n551 other\nend") then 3
-    else if not (reply 25 ["251 forward"] == "ok forward") then 4
-    else if not (reply 2 ["354 go"] == "354 go") then 5
-    else if not (reply 250 ["25"] == "short response: 25") then 6
-    else if not (reply 250 ["2x0 bad"] == "invalid response code: 2x0 bad") then 7
-    else if not (reply 250 ["099 low"] == "invalid response code: 099 low") then 8
-    else if not (reply 0 ["421 bye"] == "ok bye") then 9
-    else if not (dots "a\n.b\r\nc" == "a\r\n..b\r\nc\r\n.\r\n") then 10
-    else if not (dots "" == "\r\n.\r\n") then 11
-    else if not (dots "x\r\n" == "x\r\n.\r\n") then 12
-    else if not (dots "x\r" == "x\r\n.\r\n") then 13
-    else if not (dots ".\r.\r\n.." == "..\r.\r\n...\r\n.\r\n") then 14
-    else 0
-"#;
+fn pure_src() -> &'static str {
+    common::cinch_corpus::source("lib_smtp", "pure")
+}
 
 /// Scenario helpers.
-const HELPERS: &str = r#"-- | Reference SMTP transcript consumers.
-module Main where
-  import Effect.Smtp
-  import Text.Smtp
-  -- | Run each step, collecting its result text (empty for success).
-  run-steps :: forall r. using (io :: Io r) => SmtpClient -> List (String, String) ->{IO r} List String
-  run-steps c steps = case steps of
-    Nil -> Nil
-    Cons s rest -> (case s of
-      (op, arg) -> (case step c op arg of
-        (text, c2) -> Cons text (run-steps c2 rest)))
-  -- | One step.
-  step :: forall r. using (io :: Io r) => SmtpClient -> String -> String ->{IO r} (String, SmtpClient)
-  step c op arg =
-    if op == "hello" then outcome (smtp-hello c arg)
-    else if op == "mail" then outcome (smtp-mail c arg)
-    else if op == "rcpt" then outcome (smtp-rcpt c arg)
-    else if op == "data" then outcome (smtp-data c (string-to-bytes arg))
-    else if op == "plain" then (case words arg of
-      Cons u (Cons p (Cons h rest)) -> outcome (smtp-auth c (SmtpPlainAuth "" u p h))
-      other -> ("bad step", c))
-    else if op == "cram" then (case words arg of
-      Cons u (Cons k rest) -> outcome (smtp-auth c (SmtpCramMd5Auth u k))
-      other -> ("bad step", c))
-    else if op == "verify" then outcome (smtp-verify c arg)
-    else if op == "reset" then outcome (smtp-reset c)
-    else if op == "noop" then outcome (smtp-noop c)
-    else if op == "extension" then (case smtp-extension c arg of
-      (Some v, c2) -> (string-concat "ext " v, c2)
-      (None, c2) -> ("no ext", c2))
-    else outcome (smtp-quit c)
-  -- | A result as text.
-  outcome :: (Result SmtpError Unit, SmtpClient) -> (String, SmtpClient)
-  outcome p = case p of
-    (Ok u, c) -> ("", c)
-    (Err e, c) -> (smtp-error-message e, c)
-  -- | Space-separated words.
-  words :: String -> List String
-  words s = split (string-to-bytes s) 0 0
-  -- | Words from start, scanning at i.
-  split :: Bytes -> Nat -> Nat -> List String
-  split b start i =
-    if i >= bytes-len b then Cons (piece b start i) Nil
-    else if bytes-get b i == 32 then Cons (piece b start i) (split b (i + 1) (i + 1))
-    else split b start (i + 1)
-  -- | Bytes [start, end) as text.
-  piece :: Bytes -> Nat -> Nat -> String
-  piece b start end =
-    let n = if end >= start then end - start else 0 in
-    let out = bytes-new n in
-    let c = (if start + n <= bytes-len b then bytes-copy-range out b 0 start n else ()) in
-    (case string-from-bytes out of
-      Some t -> t
-      None -> "")
-  -- | One scenario: dial, run the steps, and compare every result.
-  scenario :: forall r. using (io :: Io r) => Nat -> List (String, String) -> List String ->{IO r} Bool
-  scenario port steps expected = case smtp-dial "127.0.0.1" port of
-    Err e -> same [smtp-error-message e] expected
-    Ok c -> (case run-steps c steps of
-      results -> same (Cons "" results) expected)
-  -- | Whether two lists of texts are equal.
-  same :: List String -> List String -> Bool
-  same a b = case (a, b) of
-    (Nil, Nil) -> True
-    (Cons x xs, Cons y ys) -> x == y && same xs ys
-    other -> False
-  -- | The index of the first failing scenario, or 200.
-  checks :: List Bool -> Int -> Int
-  checks values i = case values of Nil -> 200; Cons x rest -> if x then checks rest (i + 1) else i
-"#;
+fn helpers_src() -> &'static str {
+    common::cinch_corpus::source("lib_smtp", "helpers")
+}

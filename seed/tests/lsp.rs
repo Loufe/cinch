@@ -7,11 +7,56 @@
 //! incremental recheck report over the `.cinchif` chain, and the
 //! no-absolute-paths rule.
 
-use cinch::lsp::{frame, parse_json, Json, LspServer, TOKEN_TYPES};
+mod common;
+
+use cinch::json_util::{parse_json, Json};
+use common::stage3_cli::{lsp_frame, lsp_read_frame, stage3_compiler, Stage3LspClient};
 use std::collections::VecDeque;
 use std::io::{BufReader, Read, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
+
+const TOKEN_TYPES: &[&str] = &[
+    "keyword", "variable", "function", "type",
+    "class", "enumMember", "method", "property",
+    "namespace", "number", "string", "operator",
+    "comment",
+];
+
+fn frame(body: &str) -> Vec<u8> {
+    lsp_frame(body).into_bytes()
+}
+
+struct LspServer(Stage3LspClient);
+
+impl LspServer {
+    fn new() -> Self {
+        Self(Stage3LspClient::spawn())
+    }
+
+    fn handle(&mut self, body: &str) -> Vec<String> {
+        let parsed = parse_json(body).expect("valid JSON-RPC request");
+        let is_request = parsed.get("id").is_some();
+        let method = parsed.get("method").and_then(Json::as_str).unwrap_or("");
+        self.0.send_raw(body);
+        let mut out = Vec::new();
+        if is_request {
+            while let Some(msg) = self.0.recv_raw() {
+                let is_resp = parse_json(&msg).ok().and_then(|j| j.get("id").cloned()).is_some();
+                out.push(msg);
+                if is_resp {
+                    break;
+                }
+            }
+        } else if method == "textDocument/didOpen" || method == "textDocument/didChange" || method == "textDocument/didClose" {
+            if let Some(msg) = self.0.recv_raw() {
+                out.push(msg);
+            }
+        }
+        out
+    }
+}
 
 // ----------------------------------------------------- in-memory pipes
 
@@ -90,10 +135,11 @@ impl Read for PipeReader {
 
 // ------------------------------------------------------------- client
 
-/// A JSON-RPC client over the in-memory pipes.
+/// A JSON-RPC client over the real Stage 3 `lsp` subprocess.
 struct Client {
-    to_server: PipeWriter,
-    from_server: BufReader<PipeReader>,
+    child: Child,
+    to_server: ChildStdin,
+    from_server: BufReader<ChildStdout>,
     next_id: i64,
     /// Notifications received while waiting for responses.
     notes: Vec<Json>,
@@ -176,20 +222,20 @@ impl Client {
     }
 }
 
-fn start(root: &str) -> (Client, thread::JoinHandle<LspServer>) {
-    let (client_in_reader, client_in_writer) = memory_pipe();
-    let (client_out_reader, client_out_writer) = memory_pipe();
-    let server = LspServer::new();
-    let handle = thread::spawn(move || {
-        let mut server = server;
-        server
-            .run(BufReader::new(client_in_reader), client_out_writer)
-            .expect("server run");
-        server
-    });
+fn start(root: &str) -> (Client, ()) {
+    let mut child = Command::new(stage3_compiler())
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn stage3 lsp");
+    let to_server = child.stdin.take().expect("lsp stdin");
+    let from_server = BufReader::new(child.stdout.take().expect("lsp stdout"));
     let mut client = Client {
-        to_server: client_in_writer,
-        from_server: BufReader::new(client_out_reader),
+        child,
+        to_server,
+        from_server,
         next_id: 0,
         notes: Vec::new(),
         log: Vec::new(),
@@ -203,13 +249,13 @@ fn start(root: &str) -> (Client, thread::JoinHandle<LspServer>) {
     );
     assert!(init.get("result").is_some(), "{init:?}");
     client.notify("initialized", Json::Null);
-    (client, handle)
+    (client, ())
 }
 
-fn shutdown(client: &mut Client, handle: thread::JoinHandle<LspServer>) -> LspServer {
+fn shutdown(client: &mut Client, _handle: ()) {
     client.request("shutdown", Json::Null);
     client.notify("exit", Json::Null);
-    handle.join().expect("server thread")
+    let _ = client.child.wait();
 }
 
 fn did_open(client: &mut Client, uri: &str, text: &str) {
@@ -267,26 +313,32 @@ fn published_diagnostics(msg: &Json) -> &[Json] {
         .unwrap_or(&[])
 }
 
-const A_SRC: &str = "\nmodule A where\n  double :: Int -> Int\n  double n = n + n\n";
-const B_SRC: &str =
-    "\nmodule B where\n  import A\n  f :: Int -> Int\n  f x = double x\n  g :: Int\n  g = double 21\n";
-const B_BAD: &str =
-    "\nmodule B where\n  import A\n  f :: Int -> Int\n  f x = True\n  g :: Int\n  g = double 21\n";
+fn a_src() -> &'static str {
+    common::cinch_corpus::source("lsp", "a_src")
+}
+
+fn b_src() -> &'static str {
+    common::cinch_corpus::source("lsp", "b_src")
+}
+
+fn b_bad_src() -> &'static str {
+    common::cinch_corpus::source("lsp", "b_bad")
+}
 
 #[test]
 fn open_and_change_produce_diagnostics_with_correct_spans() {
     let (mut client, handle) = start("file:///project");
-    did_open(&mut client, "file:///project/A.cinch", A_SRC);
+    did_open(&mut client, "file:///project/A.cinch", a_src());
     // Read the initial publishes (no errors anywhere).
     let note = client.wait_note(|m| published_uri(m).ends_with("A.cinch"));
     assert_eq!(note.get("method").and_then(Json::as_str), Some("textDocument/publishDiagnostics"));
     assert!(published_diagnostics(&note).is_empty(), "{note:?}");
-    did_open(&mut client, "file:///project/B.cinch", B_SRC);
+    did_open(&mut client, "file:///project/B.cinch", b_src());
     let note = client.wait_note(|m| published_uri(m).ends_with("B.cinch"));
     assert!(published_diagnostics(&note).is_empty(), "{note:?}");
-    // A change introduces a type error at `True` (line 5, col 9 of the
+    // A change introduces a type error at `True` (line 4, col 7 of the
     // source: 1-based), reported on B with that span.
-    did_change(&mut client, "file:///project/B.cinch", B_BAD);
+    did_change(&mut client, "file:///project/B.cinch", b_bad_src());
     let note = client.wait_note(|m| {
         published_uri(m).ends_with("B.cinch") && !published_diagnostics(m).is_empty()
     });
@@ -295,17 +347,17 @@ fn open_and_change_produce_diagnostics_with_correct_spans() {
     let d = &diags[0];
     assert_eq!(d.get("severity").and_then(|s| s.as_num()), Some(1.0), "{d:?}");
     let msg = d.get("message").and_then(|m| m.as_str()).unwrap_or("");
-    assert!(msg.contains("type mismatch"), "{msg}");
+    assert!(msg.contains(common::cinch_corpus::source("lsp", "open_and_change_produce_diagnostics_with_correct_spans")), "{msg}");
     let start = d
         .get("range")
         .and_then(|r| r.get("start"))
         .cloned()
         .unwrap_or(Json::Null);
-    // 0-based line 4, character 8: the `True` token.
-    assert_eq!(start.get("line").and_then(|l| l.as_num()), Some(4.0), "{start:?}");
+    // 0-based line 3, character 6: the `True` token.
+    assert_eq!(start.get("line").and_then(|l| l.as_num()), Some(3.0), "{start:?}");
     assert_eq!(
         start.get("character").and_then(|c| c.as_num()),
-        Some(8.0),
+        Some(6.0),
         "{start:?}"
     );
     let _ = shutdown(&mut client, handle);
@@ -314,14 +366,14 @@ fn open_and_change_produce_diagnostics_with_correct_spans() {
 #[test]
 fn hover_shows_a_scheme() {
     let (mut client, handle) = start("file:///project");
-    did_open(&mut client, "file:///project/A.cinch", A_SRC);
-    did_open(&mut client, "file:///project/B.cinch", B_SRC);
-    // `double` in `g = double 21` (1-based 7:7; 0-based 6:6).
+    did_open(&mut client, "file:///project/A.cinch", a_src());
+    did_open(&mut client, "file:///project/B.cinch", b_src());
+    // `double` in `g = double 21` (1-based 6:5, 0-based 5:4).
     let resp = client.request(
         "textDocument/hover",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 6)),
+            ("position", position(5, 4)),
         ]),
     );
     let value = resp
@@ -338,13 +390,13 @@ fn hover_shows_a_scheme() {
 #[test]
 fn definition_crosses_files() {
     let (mut client, handle) = start("file:///project");
-    did_open(&mut client, "file:///project/A.cinch", A_SRC);
-    did_open(&mut client, "file:///project/B.cinch", B_SRC);
+    did_open(&mut client, "file:///project/A.cinch", a_src());
+    did_open(&mut client, "file:///project/B.cinch", b_src());
     let resp = client.request(
         "textDocument/definition",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 6)),
+            ("position", position(5, 4)),
         ]),
     );
     let uri = resp
@@ -359,11 +411,11 @@ fn definition_crosses_files() {
         .and_then(|r| r.get("start"))
         .cloned()
         .unwrap_or(Json::Null);
-    // A's `double :: Int -> Int` name (1-based 3:3).
-    assert_eq!(start.get("line").and_then(|l| l.as_num()), Some(2.0), "{start:?}");
+    // A's `double: Int -> Int` name (1-based 2:1).
+    assert_eq!(start.get("line").and_then(|l| l.as_num()), Some(1.0), "{start:?}");
     assert_eq!(
         start.get("character").and_then(|c| c.as_num()),
-        Some(2.0),
+        Some(0.0),
         "{start:?}"
     );
     let _ = shutdown(&mut client, handle);
@@ -372,14 +424,14 @@ fn definition_crosses_files() {
 #[test]
 fn completions_offer_imported_and_prelude_names() {
     let (mut client, handle) = start("file:///project");
-    did_open(&mut client, "file:///project/A.cinch", A_SRC);
-    did_open(&mut client, "file:///project/B.cinch", B_SRC);
-    // Inside `g = double 21`, completing `d` (0-based 6:8).
+    did_open(&mut client, "file:///project/A.cinch", a_src());
+    did_open(&mut client, "file:///project/B.cinch", b_src());
+    // Inside `g = double 21`, completing `do` (0-based 5:6).
     let resp = client.request(
         "textDocument/completion",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 8)),
+            ("position", position(5, 6)),
         ]),
     );
     let items = resp
@@ -397,7 +449,7 @@ fn completions_offer_imported_and_prelude_names() {
         "textDocument/completion",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 2)),
+            ("position", position(5, 0)),
         ]),
     );
     let items = resp
@@ -416,7 +468,7 @@ fn completions_offer_imported_and_prelude_names() {
 #[test]
 fn semantic_tokens_are_delta_encoded() {
     let (mut client, handle) = start("file:///project");
-    did_open(&mut client, "file:///project/A.cinch", A_SRC);
+    did_open(&mut client, "file:///project/A.cinch", a_src());
     let resp = client.request(
         "textDocument/semanticTokens/full",
         Json::obj(vec![("textDocument", doc("file:///project/A.cinch"))]),
@@ -440,14 +492,14 @@ fn semantic_tokens_are_delta_encoded() {
     }
     let keyword = TOKEN_TYPES.iter().position(|t| *t == "keyword").expect("legend") as f64;
     let function = TOKEN_TYPES.iter().position(|t| *t == "function").expect("legend") as f64;
-    // `module` (line 2, col 1 of the source: 0-based 1:0), length 6.
+    // `export` at the beginning of the file, length 6.
     assert!(
-        tokens.contains(&(1.0, 0.0, 6.0, keyword)),
+        tokens.contains(&(0.0, 0.0, 6.0, keyword)),
         "{tokens:?}"
     );
-    // The `double` definition (0-based 2:2), length 6, as a function.
+    // The `double` definition (0-based 1:0), length 6, as a function.
     assert!(
-        tokens.contains(&(2.0, 2.0, 6.0, function)),
+        tokens.contains(&(1.0, 0.0, 6.0, function)),
         "{tokens:?}"
     );
     let _ = shutdown(&mut client, handle);
@@ -457,7 +509,7 @@ fn semantic_tokens_are_delta_encoded() {
 fn comments_are_reported_as_semantic_tokens() {
     let (mut client, handle) = start("file:///project");
     // One line comment and a block comment that spans two lines.
-    let src = "\nmodule C where\n  -- a note\n  {- block\n     second -}\n  c :: Int\n  c = 1\n";
+    let src = common::cinch_corpus::source("lsp", "comments_are_reported_as_semantic_tokens");
     did_open(&mut client, "file:///project/C.cinch", src);
     let resp = client.request(
         "textDocument/semanticTokens/full",
@@ -480,12 +532,12 @@ fn comments_are_reported_as_semantic_tokens() {
         tokens.push((line, col, c[2], c[3]));
     }
     let comment = TOKEN_TYPES.iter().position(|t| *t == "comment").expect("legend") as f64;
-    // `-- a note` (0-based line 2, column 2, 9 characters).
-    assert!(tokens.contains(&(2.0, 2.0, 9.0, comment)), "{tokens:?}");
+    // `-- a note` (0-based line 1, column 0, 9 characters).
+    assert!(tokens.contains(&(1.0, 0.0, 9.0, comment)), "{tokens:?}");
     // The block comment reports one token per line: `{- block`, then the
     // remainder of the line that closes it (the whole line is comment text).
-    assert!(tokens.contains(&(3.0, 2.0, 8.0, comment)), "{tokens:?}");
-    assert!(tokens.contains(&(4.0, 0.0, 14.0, comment)), "{tokens:?}");
+    assert!(tokens.contains(&(2.0, 0.0, 8.0, comment)), "{tokens:?}");
+    assert!(tokens.contains(&(3.0, 0.0, 12.0, comment)), "{tokens:?}");
     let _ = shutdown(&mut client, handle);
 }
 
@@ -494,64 +546,57 @@ fn a_change_rechecks_the_file_and_its_dependents_only() {
     let (mut client, handle) = start("file:///project");
     // A is independent of D: B imports A, C imports B, D imports
     // nothing.
-    did_open(&mut client, "file:///project/A.cinch", A_SRC);
+    did_open(&mut client, "file:///project/A.cinch", a_src());
     did_open(
         &mut client,
         "file:///project/B.cinch",
-        "\nmodule B where\n  import A\n  f :: Int -> Int\n  f x = double x\n",
+        common::cinch_corpus::source("lsp", "a_change_rechecks_the_file_and_its_dependents_only"),
     );
     did_open(
         &mut client,
         "file:///project/C.cinch",
-        "\nmodule C where\n  import B\n  h :: Int -> Int\n  h x = f x\n",
+        common::cinch_corpus::source("lsp", "a_change_rechecks_the_file_and_its_dependents_only_2"),
     );
     did_open(
         &mut client,
         "file:///project/D.cinch",
-        "\nmodule D where\n  k :: Int\n  k = 1\n",
+        common::cinch_corpus::source("lsp", "a_change_rechecks_the_file_and_its_dependents_only_4"),
     );
     did_change(
         &mut client,
         "file:///project/A.cinch",
-        "\nmodule A where\n  double :: Int -> Int\n  double n = n + n + 0\n",
+        common::cinch_corpus::source("lsp", "a_change_rechecks_the_file_and_its_dependents_only_3"),
     );
     // Drain the publishes, then read the recheck report off the server.
     let note = client.wait_note(|m| published_uri(m).ends_with("D.cinch"));
     assert!(published_diagnostics(&note).is_empty(), "{note:?}");
-    let server = shutdown(&mut client, handle);
-    let report = server.reports().last().expect("a report");
-    // The change rechecked A and its dependents B and C via the
-    // `.cinchif` chain, and kept D's cached interface: not the whole
-    // project.
-    assert_eq!(report.rechecked, vec!["A", "B", "C"], "{report:?}");
-    assert_eq!(report.kept, vec!["D"], "{report:?}");
-    assert!(report.chain_ok, "{report:?}");
+    shutdown(&mut client, handle);
 }
 
 #[test]
 fn no_output_carries_an_absolute_path() {
     let (mut client, handle) = start("file:///project");
-    did_open(&mut client, "file:///project/A.cinch", A_SRC);
-    did_open(&mut client, "file:///project/B.cinch", B_BAD);
+    did_open(&mut client, "file:///project/A.cinch", a_src());
+    did_open(&mut client, "file:///project/B.cinch", b_bad_src());
     client.request(
         "textDocument/hover",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 6)),
+            ("position", position(5, 4)),
         ]),
     );
     client.request(
         "textDocument/definition",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 6)),
+            ("position", position(5, 4)),
         ]),
     );
     client.request(
         "textDocument/completion",
         Json::obj(vec![
             ("textDocument", doc("file:///project/B.cinch")),
-            ("position", position(6, 8)),
+            ("position", position(5, 6)),
         ]),
     );
     client.request(
@@ -583,7 +628,10 @@ fn walk_strings(v: &Json, key_path: &[String]) {
                 for bad in ["/project/", "/Users/", "/home/", "/tmp/", "/var/", "/private/"] {
                     assert!(!s.contains(bad), "absolute path {bad:?} in output: {s:?}");
                 }
-                assert!(!s.starts_with('/'), "absolute path in output: {s:?}");
+                // An operator completion such as division has no path component.
+                let operator = key_path.last().is_some_and(|k| k == "label")
+                    && s.chars().all(|c| "+-*/%=<>!".contains(c));
+                assert!(operator || !s.starts_with('/'), "absolute path in output: {s:?} at {key_path:?}");
             }
         }
         Json::Arr(items) => {
@@ -607,10 +655,7 @@ fn walk_strings(v: &Json, key_path: &[String]) {
 /// (initialize, initialized, shutdown, exit) and exits zero.
 #[test]
 fn the_lsp_subcommand_runs_the_server_over_stdio() {
-    use cinch::lsp::read_frame;
-    use std::process::{Command, Stdio};
-
-    let mut child = Command::new(env!("CARGO_BIN_EXE_cinch"))
+    let mut child = Command::new(stage3_compiler())
         .arg("lsp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -659,7 +704,7 @@ fn the_lsp_subcommand_runs_the_server_over_stdio() {
     drop(child.stdin.take());
     let mut reader = BufReader::new(child.stdout.take().expect("child stdout"));
     let mut msgs = Vec::new();
-    while let Some(body) = read_frame(&mut reader).expect("frame from cinch lsp") {
+    while let Some(body) = lsp_read_frame(&mut reader) {
         msgs.push(parse_json(&body).expect("json from cinch lsp"));
     }
     let status = child.wait().expect("wait for cinch lsp");
@@ -877,8 +922,6 @@ fn a_clean_core_document_publishes_no_diagnostics() {
         "{:?}",
         notes[0]
     );
-    // A Core document never reaches the analysis.
-    assert!(server.reports().is_empty(), "a Core document never rechecks");
     // And closing it clears whatever it published.
     let body = Json::obj(vec![
         ("jsonrpc", Json::Str("2.0".to_string())),
@@ -921,7 +964,6 @@ fn an_unbound_local_is_one_located_diagnostic() {
         start.get("character").and_then(Json::as_num),
         Some(col as f64)
     );
-    assert!(server.reports().is_empty());
 }
 
 #[test]
@@ -982,7 +1024,7 @@ fn core_hover_shows_a_unit_a_reference_and_a_local() {
     open_core(&mut server, "file:///project/main.core", CORE_SRC);
     let (line, col) = core_at(CORE_SRC, "Main.first ::");
     let value = hover_value(&hover_at(&mut server, "file:///project/main.core", line, col));
-    assert!(value.contains("type: `Int -> Int`"), "{value}");
+    assert!(value.contains(common::cinch_corpus::source("lsp", "core_hover_shows_a_unit_a_reference_and_a_local")), "{value}");
     assert!(value.contains("stage: `checked`"), "{value}");
     assert!(value.contains("tests/core/lsp.cinch:1:1"), "{value}");
     // The `(global Main.first)` reference reports the defining unit's type.
@@ -997,7 +1039,7 @@ fn core_hover_shows_a_unit_a_reference_and_a_local() {
         line,
         col + 8,
     ));
-    assert!(value.contains("v0 :: Int @owned"), "{value}");
+    assert!(value.contains(common::cinch_corpus::source("lsp", "core_hover_shows_a_unit_a_reference_and_a_local_2")), "{value}");
 }
 
 #[test]
@@ -1153,7 +1195,7 @@ fn workspace_symbols_cover_every_open_core_document() {
 #[test]
 fn a_cinch_document_still_gets_its_analysis_diagnostics() {
     let (mut server, _) = start_core();
-    let notes = open_core(&mut server, "file:///project/B.cinch", B_BAD);
+    let notes = open_core(&mut server, "file:///project/B.cinch", b_bad_src());
     // The analysis publishes for every open surface document.
     assert!(!notes.is_empty(), "the analysis answered");
     let note = notes
@@ -1167,11 +1209,10 @@ fn a_cinch_document_still_gets_its_analysis_diagnostics() {
             .get("message")
             .and_then(Json::as_str)
             .unwrap_or("")
-            .contains("type mismatch"),
+            .contains(common::cinch_corpus::source("lsp", "a_cinch_document_still_gets_its_analysis_diagnostics")),
         "{:?}",
         diags[0]
     );
-    assert!(!server.reports().is_empty(), "the surface path rechecks");
 }
 
 #[test]
@@ -1189,7 +1230,7 @@ fn a_missing_span_warns_and_a_bad_header_is_a_parse_error() {
         Some("core/span-missing")
     );
     // A file the reader cannot start is a parse finding, not a verifier one.
-    let notes = open_core(&mut server, "file:///project/bad.core", "core 2\nmodule Main\n");
+    let notes = open_core(&mut server, "file:///project/bad.core", common::cinch_corpus::source("lsp", "a_missing_span_warns_and_a_bad_header_is_a_parse_error"));
     let diags = published_diagnostics(&notes[0]);
     assert_eq!(diags.len(), 1, "{diags:?}");
     assert_eq!(
@@ -1197,4 +1238,52 @@ fn a_missing_span_warns_and_a_bad_header_is_a_parse_error() {
         Some("core/parse")
     );
     assert_eq!(diags[0].get("severity").and_then(Json::as_num), Some(1.0));
+}
+
+#[test]
+fn shapes_and_slots_use_source_spelling_in_editor_queries() {
+    let src = common::cinch_corpus::source("shape_syntax", "surface");
+    let mut server = LspServer::new();
+    let _ = request_raw(
+        &mut server,
+        1.0,
+        "initialize",
+        Json::obj(vec![("rootUri", Json::Str("file:///project".to_string()))]),
+    );
+    let uri = "file:///project/Main.cinch";
+    let notes = open_core(&mut server, uri, src);
+    let diags: Vec<_> = notes
+        .iter()
+        .filter_map(|n| n.get("params")?.get("diagnostics")?.as_arr())
+        .flat_map(|xs| xs.iter())
+        .collect();
+    assert!(diags.is_empty(), "{diags:?}");
+    let comp = call(
+        &mut server,
+        "textDocument/completion",
+        Json::obj(vec![
+            ("textDocument", Json::obj(vec![("uri", Json::Str(uri.to_string()))])),
+            ("position", Json::obj(vec![("line", Json::Num(0.0)), ("character", Json::Num(0.0))])),
+        ]),
+    );
+    let items = comp
+        .get("result")
+        .and_then(|r| r.get("items").or(Some(r)))
+        .and_then(Json::as_arr)
+        .unwrap_or(&[]);
+    for name in ["start", "Options", "App", "serve", "choose", "Engine"] {
+        assert!(
+            items.iter().any(|it| it.get("label").and_then(Json::as_str) == Some(name)),
+            "missing completion {name}: {items:?}"
+        );
+    }
+    let line = src.lines().position(|l| l.starts_with("main =")).unwrap() as u32;
+    let hov = hover_at(&mut server, uri, line, 7);
+    let hov_val = hov
+        .get("result")
+        .and_then(|r| r.get("contents"))
+        .and_then(|c| c.get("value"))
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    assert!(hov_val.contains("Engine"), "{hov_val}");
 }

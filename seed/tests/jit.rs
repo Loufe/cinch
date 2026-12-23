@@ -1,5 +1,7 @@
 #![cfg(feature = "jit")]
 
+mod common;
+
 use std::process::Command;
 
 #[test]
@@ -9,7 +11,7 @@ fn cinch_jit_runs_a_checked_program() {
     let main = dir.join("Main.cinch");
     std::fs::write(
         &main,
-        "module Main where\n  data Pair where\n    Pair :: Int -> Int -> Pair\n  main :: Int\n  main = case Pair 20 22 of\n    Pair x y -> x + y\n",
+        common::cinch_corpus::source("jit", "cinch_jit_runs_a_checked_program"),
     )
     .expect("Main.cinch");
     let output = Command::new(env!("CARGO_BIN_EXE_cinch"))
@@ -46,24 +48,7 @@ fn native_jit_runs_and_recovers_after_an_edit() {
     }
 
     let program = |status| {
-        format!(
-            r#"module Main where
-  import Data.List
-  import Data.Result
-  import Effect.Process
-  check-word :: String -> Int
-  check-word word = if word == "two words" then {status} else 98
-  main :: Unit ->{{IO r}} Int
-  main _ = with (io = newIO ()) in case process-args () of
-    Ok (Cons first (Cons second Nil)) ->
-      if second == "--literal" then
-        case map check-word (Cons first Nil) of
-          Cons result Nil -> result
-          other -> 97
-      else 98
-    other -> 99
-"#
-        )
+        common::cinch_corpus::fill(&common::cinch_corpus::source("jit", "native_jit_runs_and_recovers_after_an_edit"), &[("status", &(status).to_string())])
     };
     fs::write(&source, program(17)).unwrap();
     let output = Command::new(command.get_program())
@@ -108,7 +93,7 @@ fn native_jit_runs_and_recovers_after_an_edit() {
     }
     fs::write(
         &source,
-        "module Main where\n  main :: Int\n  main = missing-name\n",
+        common::cinch_corpus::source("jit", "native_jit_runs_and_recovers_after_an_edit_2"),
     )
     .unwrap();
     input.write_all(b"\n").unwrap();

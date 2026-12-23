@@ -13,6 +13,40 @@ use cinch_bootstrap::sha256;
 use cinch_bootstrap::sys::{self, TempDir};
 
 #[test]
+fn profiles_travel_between_lanes_but_training_paths_do_not() {
+    let dir = TempDir::new("pgo-lanes-").unwrap();
+    let mut ctx = BootstrapContext::from_env();
+    ctx.shared_cache = Some(dir.path().join("shared"));
+    let setup = |ctx: &mut BootstrapContext, lane: &str| {
+        ctx.root = dir.path().join(lane);
+        for name in pgo::TOOLKIT {
+            let file = ctx.root.join(format!("packages/stdlib/{name}.cinch"));
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, name).unwrap();
+        }
+        let (path, hash) = ctx.pgo_workload("seed").unwrap();
+        assert!(fs::read_to_string(&path).unwrap().contains(ctx.root.to_str().unwrap()));
+        (path, hash)
+    };
+    let (a, first) = setup(&mut ctx, "build-a");
+    let (b, second) = setup(&mut ctx, "build-b");
+    assert_ne!(a, b);
+    assert_eq!(first, second);
+    let src = ctx.root.join(format!("packages/stdlib/{}.cinch", pgo::TOOLKIT[0]));
+    fs::write(src, "changed workload").unwrap();
+    let local = ctx.pgo_workload("seed").unwrap().1;
+    assert_ne!(first, local);
+
+    ctx.override_library_snapshot = Some(dir.path().join("build-a"));
+    ctx.override_library_lock = Some(Json::Null);
+    let (manifest, pinned) = ctx.pgo_workload("cinch").unwrap();
+    assert_eq!(pinned, first);
+    assert_eq!(manifest, a);
+    ctx.library_artifact = Some(dir.path().join("checkout-provider.json"));
+    assert_eq!(ctx.pgo_workload("cinch").unwrap().1, local);
+}
+
+#[test]
 fn pgo_load_latest_reuses_newest_valid_profile_and_retains_recent_profiles() {
     let dir = TempDir::new("pgo-reuse-").unwrap();
     let pgo_root = dir.path().join("pgo");
@@ -81,7 +115,7 @@ fn shared_cache_publishes_and_hydrates_stage0_and_stage3_seed_across_lanes() {
     ctx_a.shared_cache = Some(shared.clone());
 
     // Populate a verified stage0 + seed-sources in lane A and publish.
-    let (lock, _) = ctx_a.seed_inputs().unwrap();
+    let lock = ctx_a.seed_inputs().unwrap();
     let snapshot_id = sha256::digest(lock.to_python_default().as_bytes());
     fs::create_dir_all(lane_a_build.join("seed-sources").join(&snapshot_id)).unwrap();
     fs::write(
@@ -225,7 +259,7 @@ fn stage3_fails_fast_before_clang_link_when_ir_diverges_from_stage2() {
     ctx.provider_hook = Some(Arc::new(move || Ok(provider.clone())));
 
     let mut files = BTreeMap::new();
-    files.insert("Main.cinch".into(), b"module Main where\n  main = 0\n".to_vec());
+    files.insert("Main.cinch".into(), b"main: Int\nmain = 0\n".to_vec());
 
     let res = ctx.build_self_checked(
         &builder,
@@ -238,7 +272,7 @@ fn stage3_fails_fast_before_clang_link_when_ir_diverges_from_stage2() {
         false,
         None,
         None,
-        Some(&stage2_dir),
+        Some(bootstrap::PreviousStage::Compare(&stage2_dir)),
     );
     std::env::remove_var("CINCH_CLANG");
     let err = res.unwrap_err();
@@ -500,7 +534,7 @@ fn stale_non_pinned_roots_are_pruned_and_target_stub_is_keyed() {
 
     let graph = cinch_bootstrap::module_build::module_graph(BTreeMap::from([
         ("ModA.cinch".into(), b"module ModA where\n  keep = 42\n".to_vec()),
-        ("Main.cinch".into(), b"module Main where\n  import ModA\n  main = keep\n".to_vec()),
+        ("Main.cinch".into(), b"import mod-a\nmain: Int\nmain = keep\n".to_vec()),
     ]))
     .unwrap();
     let obj_cache = Arc::new(
@@ -519,9 +553,13 @@ fn stale_non_pinned_roots_are_pruned_and_target_stub_is_keyed() {
         clang: fake_clang.to_string_lossy().into_owned(),
         clang_flags: Vec::new(),
         output_bin: Some(out_bin.clone()),
+        prebuilt_stage: None,
         extra_roots: Vec::new(),
         compare_modules: None,
         compare_main_ir: None,
+        target_triple: None,
+        skip_link: false,
+        link_flags: Vec::new(),
     };
     let env_map: BTreeMap<String, String> = std::env::vars().collect();
     let summary = cinch_bootstrap::module_build::run_pass(

@@ -1,0 +1,730 @@
+-- | cinch/lint/hlint: Pillar 3 (`idiom/*`) wholesale upstream HLint AST passes
+-- + algebraic/stdlib & MWB rules adapted to strict, effectful, `%1`-linear, and
+-- `NaN`-aware Cinch (`design/hlint-catalog.md`).
+--
+-- Honors `[lints.style]` and excludes deferred `Hint.Stutter` and `acronym-casing`.
+
+import algebra/semigroup ((<>))
+import cinch/ast (
+  DData, DExport, DFun, DGeneratedGroup, DImport, DRecord, Decl, EAlt, EApp, EArg, EBin, EBind,
+  ECase, ECon, EDo, EIf, ELam, ELet, ELetRec, EList, ELitInt, ELitStr, ETuple, EVar, ExportFull,
+  ExportModule, ExportName, Expr, PCon, PCons, PList, PVar, PWild, Pat, alts-of, decls-of,
+  expr-span, exprs-of, module-decls, pats-of
+)
+import cinch/lint/context (
+  LintContext, LintUnit, RecordInfo, collect-expr-calls, is-syntactically-pure?, last-seg,
+  render-atomic-expr, span-line-nat
+)
+import cinch/lint/perf (fold-exprs)
+import cinch/lint/types (
+  AppChainStyle, ChainPreferDollar, ChainPreferPipe, ChainPreserve, CodemodFix, FixLineReplace,
+  LintFinding, PfAggressive, PfLambdasOnly, PfOff, PointFreeStyle, SevHint, SevWarning, StyleConfig
+)
+import cinch/report/picture (Architectural, FixPolicy, SafeAuto, Suggested)
+import cinch/soa/index (nat-to-u64-clamped)
+import data/bool (not)
+import data/char (is-ascii-lower, is-ascii-upper)
+import data/hash-map as hash-map
+import data/list (List, any, elem, filter, foldl, map, reverse)
+import data/list as list
+import data/nat (saturating-sub)
+import data/option (None, Option, Some)
+import data/string (pack, unpack)
+import text/lex/token (Span)
+import text/scan (
+  join, string-contains, string-lines, string-split-on, string-starts-with, string-strip
+)
+
+export check-hlint-pack
+
+check-hlint-pack: LintContext -> List LintFinding
+check-hlint-pack ctx =
+  list/concat-map (check-unit-hlint ctx) ctx.lctx-units
+
+check-unit-hlint: LintContext -> LintUnit -> List LintFinding
+check-unit-hlint ctx u =
+  let ds = module-decls u.lu-ast
+      dollar-fs = if ctx.lctx-config.lc-style.sc-app-chains == ChainPreferPipe
+                  then check-dollar-chain-lines u (string-lines u.lu-source) 1 []
+                  else []
+  in check-imports-exports u ds
+       <> check-newtypes ctx u
+       <> dollar-fs
+       <> check-decls-hlint ctx u ds []
+
+check-dollar-chain-lines: LintUnit -> List String -> Nat -> List LintFinding -> List LintFinding
+check-dollar-chain-lines u lines ln acc = case lines of
+  [] -> reverse acc
+  raw : rest ->
+    let code-part = case string-split-on "--" raw of h : _ -> h; _ -> raw
+        parts = string-split-on " $ " code-part
+        acc1 =
+          if not (string-starts-with "--" (string-strip raw)) && list/length-nat parts >= 3 then
+            let sp = Span 0 0 (nat-to-u64-clamped ln) 1
+            in mk-idiom u "line" "idiom/application-chain-style" Suggested sp
+                 "chained `$` application violates `[lints.style] application_chains = \"prefer-pipe\"`"
+                 "rewrite `f $ g $ x` as `x |> g |> f`"
+                 None : acc
+          else acc
+    in check-dollar-chain-lines u rest (ln + 1) acc1
+
+check-imports-exports: LintUnit -> List Decl -> List LintFinding
+check-imports-exports u ds =
+  let used = collect-used-names-decls ds []
+  in check-imp-exp-loop u ds used [] [] []
+
+#[diverges]
+check-imp-exp-loop:
+  LintUnit -> List Decl -> List String -> List String -> List String -> List LintFinding -> List LintFinding
+check-imp-exp-loop u ds used seen-imps seen-exps acc = case ds of
+  [] -> reverse acc
+  DImport sp path _ None members hidden args : rest ->
+    let items = map (\(m, _) -> m) members
+        acc1 =
+          if list/is-empty items && list/is-empty hidden && list/is-empty args && elem path seen-imps then
+            LintFinding
+              { lf-code = "idiom/duplicate-import"
+              , lf-pack = "idiom"
+              , lf-severity = SevWarning
+              , lf-policy = SafeAuto
+              , lf-file = u.lu-display-file
+              , lf-module = u.lu-module
+              , lf-span = sp
+              , lf-key = u.lu-module <> "::dup-import(" <> path <> ")"
+              , lf-message = "duplicate `import " <> path <> "`"
+              , lf-guidance = "merge or remove the duplicate import line"
+              , lf-picture = None
+              , lf-fix = None
+              } : acc
+          else acc
+        seen-imps1 = if list/is-empty items && list/is-empty hidden && list/is-empty args then path : seen-imps else seen-imps
+        acc2 = foldl (\a item ->
+          let is-val = case unpack item of c : _ -> is-ascii-lower c; _ -> False
+          in if is-val && not (elem item used) then
+               LintFinding
+                 { lf-code = "idiom/unused-import"
+                 , lf-pack = "idiom"
+                 , lf-severity = SevWarning
+                 , lf-policy = Suggested
+                 , lf-file = u.lu-display-file
+                 , lf-module = u.lu-module
+                 , lf-span = sp
+                 , lf-key = u.lu-module <> "::unused-import(" <> path <> "::" <> item <> ")"
+                 , lf-message = "imported binding `" <> item <> "` from `" <> path <> "` is never used"
+                 , lf-guidance = "remove unused import item (`cinch fix imports`)"
+                 , lf-picture = None
+                 , lf-fix = None
+                 } : a
+             else a) acc1 items
+    in check-imp-exp-loop u rest used seen-imps1 seen-exps acc2
+  DExport _ _ items : rest ->
+    let (seen-exps1, acc1) = foldl (\(se, a) it ->
+          let (lbl, sp) = case it of
+                ExportName s segs -> (join "/" segs, s)
+                ExportFull s segs -> (join "/" segs <> " (..)", s)
+                ExportModule s m -> ("module " <> m, s)
+          in if elem lbl se then
+               (se, LintFinding
+                 { lf-code = "idiom/duplicate-export"
+                 , lf-pack = "idiom"
+                 , lf-severity = SevWarning
+                 , lf-policy = SafeAuto
+                 , lf-file = u.lu-display-file
+                 , lf-module = u.lu-module
+                 , lf-span = sp
+                 , lf-key = u.lu-module <> "::dup-export(" <> lbl <> ")"
+                 , lf-message = "duplicate export item `" <> lbl <> "`"
+                 , lf-guidance = "list each exported item once"
+                 , lf-picture = None
+                 , lf-fix = None
+                 } : a)
+             else (lbl : se, a)) (seen-exps, acc) items
+    in check-imp-exp-loop u rest used seen-imps seen-exps1 acc1
+  DGeneratedGroup _ _ _ inner : rest ->
+    check-imp-exp-loop u (decls-of inner <> rest) used seen-imps seen-exps acc
+  _ : rest -> check-imp-exp-loop u rest used seen-imps seen-exps acc
+
+#[diverges]
+collect-used-names-decls: List Decl -> List String -> List String
+collect-used-names-decls ds acc = case ds of
+  [] -> acc
+  DFun _ _ clauses : rest ->
+    let acc1 = foldl (\a (_, body) -> case collect-expr-calls body a 0 of (cs, _) -> cs) acc clauses
+    in collect-used-names-decls rest acc1
+  DExport _ _ items : rest ->
+    let acc1 = foldl (\a it -> case it of
+          ExportName _ segs -> (case reverse segs of h : _ -> h : a; _ -> a)
+          _ -> a) acc items
+    in collect-used-names-decls rest acc1
+  DGeneratedGroup _ _ _ inner : rest ->
+    collect-used-names-decls (decls-of inner <> rest) acc
+  _ : rest -> collect-used-names-decls rest acc
+
+check-newtypes: LintContext -> LintUnit -> List LintFinding
+check-newtypes ctx u =
+  list/filter-map (\rec ->
+    if rec.ri-owner-mod == u.lu-module && rec.ri-single-unannotated then
+      Some (LintFinding
+        { lf-code = "idiom/single-field-record"
+        , lf-pack = "idiom"
+        , lf-severity = SevHint
+        , lf-policy = Suggested
+        , lf-file = u.lu-display-file
+        , lf-module = u.lu-module
+        , lf-span = rec.ri-span
+        , lf-key = u.lu-module <> "::" <> rec.ri-type-name
+        , lf-message = "single-field wrapper record `" <> rec.ri-type-name <> "` carries boxed record layout unless marked transparent"
+        , lf-guidance = "add `#[repr(transparent)]` (zero-overhead unboxed newtype representation)"
+        , lf-picture = None
+        , lf-fix = None
+        })
+    else None) ctx.lctx-records
+
+#[diverges]
+check-decls-hlint: LintContext -> LintUnit -> List Decl -> List LintFinding -> List LintFinding
+check-decls-hlint ctx u ds acc = case ds of
+  [] -> reverse acc
+  DGeneratedGroup _ owner _ inner : rest ->
+    if owner == "__cinch_derive_req__" then check-decls-hlint ctx u rest acc
+    else check-decls-hlint ctx u (decls-of inner <> rest) acc
+  DData sp tname _ _ : rest ->
+    check-decls-hlint ctx u rest (reverse (check-type-naming u tname sp) <> acc)
+  DRecord sp tname _ _ : rest ->
+    check-decls-hlint ctx u rest (reverse (check-type-naming u tname sp) <> acc)
+  DFun sp fname clauses : rest ->
+    let mod-tail = last-seg u.lu-module
+        qual = u.lu-module <> "::" <> fname
+        (has-flt, has-lin) = case hash-map/lookup qual ctx.lctx-fn-map of
+          Some fn -> (fn.fs-has-float, fn.fs-has-linear)
+          None -> (False, False)
+        is-test = string-contains "test" u.lu-module || string-contains "tests/" u.lu-display-file
+        naming-fs = check-value-naming u mod-tail fname sp
+        clause-fs = list/concat-map (\(ps, body) ->
+          check-list-rec-map u fname body sp
+            <> check-nesting-smell u fname body 0
+            <> reverse (fold-exprs (\a e ->
+                 reverse (check-expr-hlint u fname e ctx.lctx-config.lc-style has-flt has-lin is-test) <> a) [] body)) clauses
+    in check-decls-hlint ctx u rest (reverse (naming-fs <> clause-fs) <> acc)
+  _ : rest -> check-decls-hlint ctx u rest acc
+
+check-type-naming: LintUnit -> String -> Span -> List LintFinding
+check-type-naming u tname sp =
+  if string-contains "-" tname || string-contains "_" tname then
+    [mk-idiom u "type" "idiom/naming-convention" Suggested sp
+      ("type `" <> tname <> "` should use `PascalCase` without hyphens or underscores")
+      "use `PascalCase` for types, constructors, signatures, and effects"
+      None]
+  else []
+
+-- `Hint.Naming`: kebab-case values & `idiom/type-prefixed-name` (retires `naming_audit.py`).
+-- Explicitly excludes deferred `type-qualifier-stutter` and `acronym-casing`!
+check-value-naming: LintUnit -> String -> String -> Span -> List LintFinding
+check-value-naming u mod-tail fname sp =
+  let chars = unpack fname
+      starts-alpha = case chars of c : _ -> is-ascii-lower c || is-ascii-upper c; _ -> False
+  in if not starts-alpha || string-starts-with "_" fname then []
+     else
+       let case-f =
+             if string-contains "_" fname then
+               [mk-idiom u fname "idiom/naming-convention" Suggested sp
+                 ("function `" <> fname <> "` uses `snake_case`; Cinch values use `kebab-case`")
+                 ("rename `" <> fname <> "` to `" <> join "-" (string-split-on "_" fname) <> "`")
+                 None]
+             else if any is-ascii-upper chars && not (string-contains "-" fname) then
+               [mk-idiom u fname "idiom/naming-convention" Suggested sp
+                 ("function `" <> fname <> "` uses `camelCase`; Cinch values use `kebab-case`")
+                 "use lowercase `kebab-case` for value bindings"
+                 None]
+             else []
+           pfx = mod-tail <> "-"
+           stutter-f =
+             if list/length-nat (unpack mod-tail) >= 3
+                && mod-tail /= "main" && mod-tail /= "Main" && mod-tail /= "cli" && mod-tail /= "test" && mod-tail /= "tests"
+                && string-starts-with pfx fname then
+               let rest-name = join pfx (case string-split-on pfx fname of _ : t -> t; _ -> [])
+               in if rest-name /= "" then
+                    [mk-idiom u fname "idiom/type-prefixed-name" Suggested sp
+                      ("`" <> fname <> "` stutters its owning module `" <> u.lu-module <> "` (callers qualify as `" <> mod-tail <> "/" <> rest-name <> "`)")
+                      ("prefer unprefixed `" <> rest-name <> "` inside `" <> u.lu-module <> "`")
+                      None]
+                  else []
+             else []
+       in case-f <> stutter-f
+
+check-list-rec-map: LintUnit -> String -> Expr -> Span -> List LintFinding
+check-list-rec-map u fname body sp = case body of
+  ECase _ _ alts-spine ->
+    case alts-of alts-spine of
+      [(PList _ p0, EList _ e0), (PCons _ _ (PVar _ tail-v), EBin _ ":" _ rec-call)]
+        | pats-empty? p0 && list/is-empty (exprs-of e0) && calls-self-on-tail? fname tail-v rec-call ->
+          [mk-idiom u fname "idiom/use-map" Suggested sp
+            ("explicit recursive list traversal `" <> fname <> "` can be expressed via `list/map`")
+            "replace manual `[]` / `x : xs` recursion with `list/map`"
+            None]
+      _ -> []
+  _ -> []
+
+pats-empty?: Pat -> Bool
+pats-empty? p = list/is-empty (pats-of p)
+
+calls-self-on-tail?: String -> String -> Expr -> Bool
+calls-self-on-tail? fname tail-v expr = case expr of
+  EApp _ (EVar _ fn) (EVar _ arg) -> fn == fname && arg == tail-v
+  EApp _ inner (EVar _ arg) | arg == tail-v -> expr-mentions-var? inner fname
+  _ -> False
+
+#[diverges]
+check-nesting-smell: LintUnit -> String -> Expr -> Nat -> List LintFinding
+check-nesting-smell u fname expr depth = case expr of
+  ECase sp s alts ->
+    let next = depth + 1
+    in if next == 5 then
+         [mk-idiom u fname "idiom/deeply-nested-control" Architectural sp
+           ("`" <> fname <> "` nests `case`/`if` branches 5+ levels deep")
+           "flatten with `do` (`OptionSequencing`/`ResultSequencing`), pattern guards, or named helpers"
+           None]
+       else
+         check-nesting-smell u fname s depth
+           <> list/concat-map (\(_, b) -> check-nesting-smell u fname b next) (alts-of alts)
+  EIf sp c t f ->
+    let next = depth + 1
+    in if next == 5 then
+         [mk-idiom u fname "idiom/deeply-nested-control" Architectural sp
+           ("`" <> fname <> "` nests `if`/`case` branches 5+ levels deep")
+           "use `case` with guards or `do` sequencing instead of sprawling `if-else` ladders"
+           None]
+       else
+         check-nesting-smell u fname c depth
+           <> check-nesting-smell u fname t next
+           <> check-nesting-smell u fname f next
+  ELam _ _ b -> check-nesting-smell u fname b depth
+  ELet _ _ b -> check-nesting-smell u fname b depth
+  ELetRec _ _ b -> check-nesting-smell u fname b depth
+  _ -> []
+
+check-expr-hlint:
+  LintUnit -> String -> Expr -> StyleConfig -> Bool -> Bool -> Bool -> List LintFinding
+check-expr-hlint u fname expr style has-flt has-lin is-test = case expr of
+  -- `Hint.Lambda`: `\x -> x` -> `id`, `\x -> f x` -> `f`, `\_ -> c` -> `const c` (pure!)
+  ELam sp [PVar _ v] body | not has-lin ->
+    case body of
+      EVar _ bv | bv == v ->
+        [mk-idiom u fname "idiom/identity-lambda" SafeAuto sp
+          ("`\\" <> v <> " -> " <> v <> "` is `id`")
+          "replace with `id`"
+          None]
+      EApp _ fn-head (EVar _ av)
+        | av == v && style.sc-point-free /= PfOff && is-syntactically-pure? fn-head && not (expr-mentions-var? fn-head v) ->
+          (case render-atomic-expr fn-head of
+            Some ftxt ->
+              [mk-idiom u fname "idiom/eta-reduce" SafeAuto sp
+                ("eta-reducible lambda `\\" <> v <> " -> " <> ftxt <> " " <> v <> "`")
+                ("simplify to `" <> ftxt <> "`")
+                None]
+            None -> [])
+      _ -> []
+  ELam sp [PWild _] body | not has-lin && style.sc-point-free == PfAggressive ->
+    case render-atomic-expr body of
+      Some btxt ->
+        [mk-idiom u fname "idiom/const-lambda" Suggested sp
+          ("`\\_ -> " <> btxt <> "` can be written `const " <> btxt <> "`")
+          ("use `const " <> btxt <> "`")
+          None]
+      None -> []
+
+  -- `Hint.Monad`: single-line `do`, `x <- m; pure x` -> `m`
+  EDo sp stmts-spine ->
+    let stmts = exprs-of stmts-spine
+        single-f =
+          if not style.sc-allow-single-line-do && list/length-nat stmts == 1 then
+            [mk-idiom u fname "idiom/redundant-do" SafeAuto sp
+              "single-expression `do` block requires no sequencing"
+              "unwrap the `do` keyword"
+              None]
+          else []
+        ret-f =
+          case reverse stmts of
+            EApp _ (EVar _ pfn) (EVar _ rv) : EBind _ bv _ : _
+              | (last-seg pfn == "pure" || last-seg pfn == "return") && rv == bv ->
+                [mk-idiom u fname "idiom/redundant-return" SafeAuto sp
+                  ("`" <> bv <> " <- ...; pure " <> bv <> "` is redundant monadic identity")
+                  "end the `do` block directly with the bound action"
+                  None]
+            _ -> []
+    in single-f <> ret-f
+
+  -- `Hint.Match` & `Hint.Duplicate`: `if c then True else False` -> `c`, etc.
+  EIf sp cond th el ->
+    case (expr-bool-lit th, expr-bool-lit el) of
+      (Some True, Some False) ->
+        let fix = case render-atomic-expr cond of
+              Some c -> exact-line-fix u sp ("if " <> c <> " then True else False") c "remove redundant `if ... then True else False`"
+              None -> None
+        in [mk-idiom u fname "idiom/if-to-bool" SafeAuto sp
+             "`if c then True else False` simplifies to `c`"
+             "use the boolean condition directly"
+             fix]
+      (Some False, Some True) ->
+        let fix = case render-atomic-expr cond of
+              Some c -> exact-line-fix u sp ("if " <> c <> " then False else True") ("not " <> c) "replace with `not`"
+              None -> None
+        in [mk-idiom u fname "idiom/if-to-bool" SafeAuto sp
+             "`if c then False else True` simplifies to `not c`"
+             "replace with `not c`"
+             fix]
+      (Some True, None) ->
+        [mk-idiom u fname "idiom/if-to-bool" SafeAuto sp
+          "`if c then True else b` simplifies to `c || b`"
+          "replace with `c || b`"
+          None]
+      (None, Some False) ->
+        [mk-idiom u fname "idiom/if-to-bool" SafeAuto sp
+          "`if c then a else False` simplifies to `c && a`"
+          "replace with `c && a`"
+          None]
+      _ ->
+        case (render-atomic-expr th, render-atomic-expr el) of
+          (Some t1, Some t2) | t1 == t2 && is-syntactically-pure? cond ->
+            [mk-idiom u fname "idiom/duplicate-branch" Suggested sp
+              ("both branches of `if` evaluate to identical `" <> t1 <> "`")
+              "collapse duplicate branches or inspect for copy-paste bug"
+              None]
+          _ -> []
+
+  -- `Hint.Match`: `case` over `True`/`False` when `prefer_explicit_case = false`
+  ECase sp scrut alts-spine ->
+    let alts = alts-of alts-spine
+    in case alts of
+      [(PWild _, _)] | is-syntactically-pure? scrut ->
+        [mk-idiom u fname "idiom/redundant-case" Suggested sp
+          "`case` with a single wildcard `_ ->` arm over a pure scrutinee is redundant"
+          "evaluate the arm body directly"
+          None]
+      [(PCon _ c1 a1, _), (PCon _ c2 a2, _)]
+        | not style.sc-prefer-explicit-case && pats-empty? a1 && pats-empty? a2
+          && ((c1 == "True" && c2 == "False") || (c1 == "False" && c2 == "True")) ->
+          [mk-idiom u fname "idiom/case-bool" Suggested sp
+            "`case` over `True`/`False` can be written `if ... then ... else ...`"
+            "use `if` (or set `prefer_explicit_case = true` in `[lints.style]`)"
+            None]
+      _ -> []
+
+  -- Infix rules (`:`, `<>`, `==`, `/=`, `>`, and house-style `|>` vs `$`)
+  EBin sp op lhs rhs ->
+    check-infix-hlint u fname sp op lhs rhs style has-flt
+
+  -- Curried applications (`not`, `reverse`, `concat`, `map`, `to-list`, `is-some`, `pack`, `join`, `fst`/`snd`, partial fns)
+  EApp sp _ _ ->
+    check-app-hlint u fname sp expr has-flt has-lin is-test
+
+  _ -> []
+
+check-infix-hlint:
+  LintUnit -> String -> Span -> String -> Expr -> Expr -> StyleConfig -> Bool -> List LintFinding
+check-infix-hlint u fname sp op lhs rhs style has-flt =
+  let style-f = case (style.sc-app-chains, op) of
+        (ChainPreserve, _) -> []
+        (ChainPreferPipe, "$") ->
+          (case rhs of
+            EBin _ "$" _ _ ->
+              [mk-idiom u fname "idiom/application-chain-style" Suggested sp
+                "chained `$` application violates `[lints.style] application_chains = \"prefer-pipe\"`"
+                "rewrite `f $ g $ x` as `x |> g |> f`"
+                None]
+            _ -> [])
+        (ChainPreferDollar, "|>") ->
+          (case lhs of
+            EBin _ "|>" _ _ ->
+              [mk-idiom u fname "idiom/application-chain-style" Suggested sp
+                "chained `|>` pipeline violates `[lints.style] application_chains = \"prefer-dollar\"`"
+                "rewrite `x |> g |> f` as `f $ g $ x`"
+                None]
+            _ -> [])
+        _ -> []
+      alg-f =
+        if op == ":" then
+          case rhs of
+            EList _ xs | list/is-empty (exprs-of xs) ->
+              let fix = case render-atomic-expr lhs of
+                    Some x -> exact-line-fix u sp (x <> " : []") ("[" <> x <> "]") "use list literal `[x]`"
+                    None -> None
+              in [mk-idiom u fname "idiom/list-literal" SafeAuto sp
+                   "`x : []` simplifies to `[x]`"
+                   "replace `x : []` with `[x]`"
+                   fix]
+            _ -> []
+        else if op == "<>" then
+          case (lhs, rhs) of
+            (ELitStr _ "", _) ->
+              let fix = case render-atomic-expr rhs of
+                    Some r -> exact-line-fix u sp ("\"\" <> " <> r) r "drop empty string prefix"
+                    None -> None
+              in [mk-idiom u fname "idiom/monoid-identity" SafeAuto sp
+                   "`\"\" <> s` is `s` (left monoid identity)"
+                   "remove `\"\" <>`"
+                   fix]
+            (_, ELitStr _ "") ->
+              let fix = case render-atomic-expr lhs of
+                    Some l -> exact-line-fix u sp (l <> " <> \"\"") l "drop empty string suffix"
+                    None -> None
+              in [mk-idiom u fname "idiom/monoid-identity" SafeAuto sp
+                   "`s <> \"\"` is `s` (right monoid identity)"
+                   "remove `<> \"\"`"
+                   fix]
+            (EList _ xs, _) | list/is-empty (exprs-of xs) ->
+              [mk-idiom u fname "idiom/monoid-identity" SafeAuto sp
+                "appending empty list `[]` is a no-op"
+                "remove `[] <>`"
+                None]
+            (_, EList _ ys) | list/is-empty (exprs-of ys) ->
+              [mk-idiom u fname "idiom/monoid-identity" SafeAuto sp
+                "appending empty list `[]` is a no-op"
+                "remove `<> []`"
+                None]
+            (EList _ xs, _) ->
+              (case exprs-of xs of
+                [single] ->
+                  let fix = case (render-atomic-expr single, render-atomic-expr rhs) of
+                        (Some x, Some r) -> exact-line-fix u sp ("[" <> x <> "] <> " <> r) (x <> " : " <> r) "use `:` cons"
+                        _ -> None
+                  in [mk-idiom u fname "idiom/cons-over-singleton-append" SafeAuto sp
+                       "`[x] <> xs` allocates a singleton list; prefer `x : xs`"
+                       "replace `[x] <> xs` with `x : xs`"
+                       fix]
+                _ -> [])
+            _ -> []
+        else if (op == "==" || op == "/=") && not has-flt then
+          case expr-bool-lit rhs of
+            Some b ->
+              let want-id = (op == "==" && b) || (op == "/=" && not b)
+                  desc = if want-id then "x" else "not x"
+                  fix = case render-atomic-expr lhs of
+                    Some x ->
+                      let bstr = if b then "True" else "False"
+                          repl = if want-id then x else "not " <> x
+                      in exact-line-fix u sp (x <> " " <> op <> " " <> bstr) repl "simplify boolean equality"
+                    None -> None
+              in [mk-idiom u fname "idiom/redundant-bool-eq" SafeAuto sp
+                   ("comparing boolean with `" <> op <> "` simplifies to `" <> desc <> "`")
+                   ("use `" <> desc <> "`")
+                   fix]
+            None ->
+              case (lhs, rhs) of
+                (EApp _ (EVar _ lfn) _, ELitInt _ "0") | last-seg lfn == "length" ->
+                  let hint = if op == "==" then "is-empty xs" else "not (is-empty xs)"
+                  in [mk-idiom u fname "idiom/null-over-length" Suggested sp
+                       ("`length xs " <> op <> " 0` traverses the entire list in O(n)")
+                       ("use O(1) `" <> hint <> "`")
+                       None]
+                _ -> []
+        else if op == ">" && not has-flt then
+          case (lhs, rhs) of
+            (EApp _ (EVar _ lfn) _, ELitInt _ "0") | last-seg lfn == "length" ->
+              [mk-idiom u fname "idiom/null-over-length" Suggested sp
+                "`length xs > 0` traverses the entire list in O(n)"
+                "use O(1) `not (is-empty xs)`"
+                None]
+            _ -> []
+        else []
+  in style-f <> alg-f
+
+check-app-hlint:
+  LintUnit -> String -> Span -> Expr -> Bool -> Bool -> Bool -> List LintFinding
+check-app-hlint u fname sp expr has-flt has-lin is-test =
+  let (hopt, args) = unwind-app expr []
+  in case hopt of
+    None -> []
+    Some hname ->
+      let short = last-seg hname
+          f-partial =
+            if not is-test && (hname == "list/unsafe-head" || hname == "list/unsafe-tail" || hname == "list/unsafe-last" || hname == "option/unwrap" || hname == "result/unwrap" || hname == "unsafe-unwrap") then
+              [mk-idiom u fname "idiom/avoid-partial-function" Architectural sp
+                ("partial function `" <> hname <> "` traps at runtime on empty/error inputs")
+                "match explicitly or use total `list/head` (`Option`), `data/non-empty`, or `option/from`"
+                None]
+            else []
+          f-not =
+            if short == "not" then
+              case args of
+                [EApp _ (EVar _ inner-fn) inner-arg] | last-seg inner-fn == "not" ->
+                  let fix = case render-atomic-expr inner-arg of
+                        Some x -> exact-line-fix u sp ("not (not " <> x <> ")") x "eliminate double negation"
+                        None -> None
+                  in [mk-idiom u fname "idiom/double-negation" SafeAuto sp
+                       "`not (not x)` simplifies to `x`"
+                       "remove double `not`"
+                       fix]
+                [EBin _ cop a b] | not has-flt ->
+                  (case invert-cmp-op cop of
+                    Some inv ->
+                      let fix = case (render-atomic-expr a, render-atomic-expr b) of
+                            (Some at, Some bt) -> exact-line-fix u sp ("not (" <> at <> " " <> cop <> " " <> bt <> ")") (at <> " " <> inv <> " " <> bt) "push negation into comparison"
+                            _ -> None
+                      in [mk-idiom u fname "idiom/negated-comparison" SafeAuto sp
+                           ("`not (a " <> cop <> " b)` simplifies to `a " <> inv <> " b`")
+                           ("use `" <> inv <> "` directly")
+                           fix]
+                    None -> [])
+                _ -> []
+            else []
+          f-rev =
+            if short == "reverse" then
+              case args of
+                [EApp _ (EVar _ r2) x] | last-seg r2 == "reverse" ->
+                  let fix = case render-atomic-expr x of
+                        Some xt -> exact-line-fix u sp ("reverse (reverse " <> xt <> ")") xt "eliminate `reverse (reverse x)`"
+                        None -> None
+                  in [mk-idiom u fname "idiom/reverse-reverse" SafeAuto sp
+                       "`reverse (reverse xs)` allocates two intermediate lists to compute `xs`"
+                       "use `xs` directly"
+                       fix]
+                _ -> []
+            else []
+          f-cmap =
+            if (short == "concat" || short == "flatten") then
+              case args of
+                [EApp _ (EApp _ (EVar _ mfn) farg) xs] | last-seg mfn == "map" ->
+                  let fix = case (render-atomic-expr farg, render-atomic-expr xs) of
+                        (Some ft, Some xst) -> exact-line-fix u sp (hname <> " (map " <> ft <> " " <> xst <> ")") ("concat-map " <> ft <> " " <> xst) "use `concat-map`"
+                        _ -> None
+                  in [mk-idiom u fname "idiom/concat-map" SafeAuto sp
+                       "`concat (map f xs)` allocates an intermediate list of lists"
+                       "use `concat-map f xs`"
+                       fix]
+                _ -> []
+            else []
+          f-fuse =
+            if short == "map" then
+              case args of
+                [f1, EApp _ (EApp _ (EVar _ m2) f2) _]
+                  | last-seg m2 == "map" && is-syntactically-pure? f1 && is-syntactically-pure? f2 ->
+                    [mk-idiom u fname "idiom/map-fusion" Suggested sp
+                      "`map f (map g xs)` traverses `xs` twice and allocates an intermediate list"
+                      "fuse into a single `map (\\x -> f (g x)) xs`"
+                      None]
+                _ -> []
+            else []
+          f-tolist =
+            if (short == "length" || short == "is-empty" || short == "foldl" || short == "foldr" || short == "any" || short == "all" || short == "elem" || short == "sum" || short == "for-each")
+               && (case reverse args of EApp _ (EVar _ tl) _ : _ -> last-seg tl == "to-list"; _ -> False) then
+              [mk-idiom u fname "idiom/redundant-to-list" SafeAuto sp
+                ("`" <> hname <> " (... (to-list c))` materializes an intermediate `List`")
+                ("apply `" <> short <> "` (`category/foldable`) directly to `c`")
+                None]
+            else []
+          f-opt =
+            if (short == "is-some" || short == "is-none") then
+              case args of
+                [EApp _ (EApp _ (EVar _ ffn) _) _] | last-seg ffn == "find" ->
+                  let repl = if short == "is-some" then "any p xs" else "not (any p xs)"
+                  in [mk-idiom u fname "idiom/any-over-is-some-find" SafeAuto sp
+                       ("`" <> short <> " (find p xs)` simplifies to `" <> repl <> "`")
+                       ("replace with `" <> repl <> "`")
+                       None]
+                _ -> []
+            else if (hname == "option/join" || short == "flatten-option") then
+              case args of
+                [EApp _ (EApp _ (EVar _ mfn) _) _] | mfn == "option/map" || mfn == "map" ->
+                  [mk-idiom u fname "idiom/option-and-then" SafeAuto sp
+                    "`option/join (option/map f opt)` is `option/and-then f opt`"
+                    "use `option/and-then`"
+                    None]
+                _ -> []
+            else []
+          f-text =
+            if short == "pack" then
+              case args of
+                [EApp _ (EVar _ ufn) s] | last-seg ufn == "unpack" ->
+                  let fix = case render-atomic-expr s of
+                        Some st -> exact-line-fix u sp ("pack (unpack " <> st <> ")") st "remove `pack (unpack ...)`"
+                        None -> None
+                  in [mk-idiom u fname "idiom/pack-unpack-roundtrip" SafeAuto sp
+                       "`pack (unpack s)` roundtrips a `String` through a `List Char`"
+                       "use `s` directly"
+                       fix]
+                _ -> []
+            else if short == "join" then
+              case args of
+                [ELitStr _ "", _] ->
+                  [mk-idiom u fname "idiom/concat-over-join-empty" SafeAuto sp
+                    "`join \"\" xs` simplifies to `string/concat xs`"
+                    "use `string/concat`"
+                    None]
+                _ -> []
+            else []
+          f-tuple =
+            if (short == "fst" || short == "snd") && not has-lin then
+              case args of
+                [ETuple _ elems-sp] ->
+                  (case exprs-of elems-sp of
+                    [a, b] ->
+                      let discarded = if short == "fst" then b else a
+                      in if is-syntactically-pure? discarded then
+                           [mk-idiom u fname "idiom/fst-snd-pair" SafeAuto sp
+                             ("`" <> short <> " (a, b)` constructs and immediately projects a tuple")
+                             "evaluate the kept component directly"
+                             None]
+                         else []
+                    _ -> [])
+                _ -> []
+            else []
+      in f-partial <> f-not <> f-rev <> f-cmap <> f-fuse <> f-tolist <> f-opt <> f-text <> f-tuple
+
+invert-cmp-op: String -> Option String
+invert-cmp-op op = case op of
+  "==" -> Some "/="
+  "/=" -> Some "=="
+  "<" -> Some ">="
+  "<=" -> Some ">"
+  ">" -> Some "<="
+  ">=" -> Some "<"
+  _ -> None
+
+unwind-app: Expr -> List Expr -> (Option String, List Expr)
+unwind-app e acc = case e of
+  EApp _ f a -> unwind-app f (a : acc)
+  EVar _ n -> (Some n, acc)
+  _ -> (None, acc)
+
+expr-bool-lit: Expr -> Option Bool
+expr-bool-lit e = case e of
+  ECon _ "True" args | list/is-empty (exprs-of args) -> Some True
+  ECon _ "False" args | list/is-empty (exprs-of args) -> Some False
+  _ -> None
+
+expr-mentions-var?: Expr -> String -> Bool
+expr-mentions-var? expr v =
+  let (calls, _) = collect-expr-calls expr [] 0
+  in elem v calls
+
+exact-line-fix: LintUnit -> Span -> String -> String -> String -> Option CodemodFix
+exact-line-fix u sp target repl desc =
+  let ln = span-line-nat sp
+      lines = string-lines u.lu-source
+  in case nth-line lines (saturating-sub ln 1) of
+    Some ltxt | string-contains target ltxt ->
+      Some (FixLineReplace u.lu-display-file ln target repl desc)
+    _ -> None
+
+nth-line: List String -> Nat -> Option String
+nth-line ls idx = case ls of
+  [] -> None
+  h : rest -> if idx == 0 then Some h else nth-line rest (saturating-sub idx 1)
+
+mk-idiom:
+  LintUnit -> String -> String -> FixPolicy -> Span -> String -> String -> Option CodemodFix -> LintFinding
+mk-idiom u fname code pol sp msg guid fix =
+  LintFinding
+    { lf-code = code
+    , lf-pack = "idiom"
+    , lf-severity = SevHint
+    , lf-policy = pol
+    , lf-file = u.lu-display-file
+    , lf-module = u.lu-module
+    , lf-span = sp
+    , lf-key = u.lu-module <> "::" <> fname <> "::" <> code
+    , lf-message = msg
+    , lf-guidance = guid
+    , lf-picture = None
+    , lf-fix = fix
+    }

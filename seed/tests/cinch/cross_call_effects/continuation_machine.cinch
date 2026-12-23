@@ -1,0 +1,144 @@
+-- expect: run 0
+import data/nat
+import data/list
+import data/result hiding (map)
+import data/string hiding (sb-is-empty, from-int, length, from-i64, concat)
+import effect/process (args)
+
+effect Ask
+  ask: Nat -> [Ask] Nat
+
+#[decreases(n)]
+walk: Nat -> Nat -> [Ask] Nat
+walk n x = if n == 0 then x else do
+  y <- ask x
+  walk (n - 1) y
+
+-- Same operation, different continuations. Adding before resumption
+-- would change the replies observed by the computation.
+pending: Nat -> Nat
+pending n = handle (walk n 7) with (handler Ask
+    return x -> x
+    ask a resume k -> 1 + k a)
+
+-- Keep the generic driver covered even if the closed handler specializes.
+fallback: Nat -> Nat
+fallback n = handle (walk n 7) with (handler Ask
+    return x -> x + 2
+    ask a resume k -> 1 + k a)
+
+-- Changing the payload before calling k is observable here. Replay
+-- must start from the final reply and apply every pending frame.
+deferred: Nat -> Nat
+deferred n = handle (walk n 1) with (handler Ask
+    return x -> x
+    ask a resume k -> let r = k (a + a) in if r < 20 then r + 5 else 0)
+
+direct: Nat -> Nat
+direct n = handle (walk n 7) with (handler Ask
+    return x -> x
+    ask a resume k -> k (a + 1))
+
+#[decreases(n)]
+accumulate: Nat -> Nat -> Nat
+accumulate n x = if n == 0 then x else accumulate (n - 1) (x + 1)
+
+-- A two-loop reference preserves which value is supplied at each reply.
+#[decreases(n)]
+save-returns: Nat -> Nat -> Nat -> Nat
+save-returns n x saved =
+  if n == 0 then accumulate saved x else save-returns (n - 1) x (saved + 1)
+
+combine: Nat -> Nat -> Nat
+combine a r = if a < r then r - a else a + 1
+
+ordered: Nat -> Nat
+ordered n = handle (walk n 7) with (handler Ask
+    return x -> x
+    ask a resume k -> let r = k (a + 1) in if a < r then r - a else a + 1)
+
+unwind: List Nat -> Nat -> Nat
+unwind frames x = case frames of
+  Nil -> x
+  Cons a rest -> unwind rest (combine a x)
+
+#[decreases(n)]
+manual: Nat -> Nat -> List Nat -> Nat
+manual n x frames = if n == 0 then unwind frames x else
+  manual (n - 1) (x + 1) (Cons x frames)
+
+effect Pick
+  #[multishot]
+  pick: Nat -> [Pick] Nat
+
+choose: [Pick] Nat
+choose = do
+  a <- pick 0
+  b <- pick a
+  b
+
+-- Every invocation gets the same captured suffix. The return clause
+-- runs for each leaf. Left and right have different weights.
+branch: Nat
+branch = handle choose with (handler Pick
+    return x -> x + 3
+    pick a resume k -> 10 * k (a + 1) + k (a + 2))
+
+-- The driver must export the pending returns when an enclosing handler
+-- captures. Both branches replay the whole suffix, including the first
+-- caller outside the driver. Aborting instead discards all 257 additions.
+cross: [Pick] Nat
+cross = handle (do
+    x <- walk 257 7
+    pick x) with (handler Ask
+      return x -> x
+      ask a resume k -> 1 + k a)
+
+replayed: Nat
+replayed = handle cross with (handler Pick
+    return x -> x
+    pick a resume k -> 10 * k (a + 1) + k (a + 2))
+
+abandoned: Nat
+abandoned = handle cross with (handler Pick
+    return x -> x
+    pick a -> a)
+
+-- Check operand order through both the vtable and captured dispatcher.
+effect PairOp
+  join-digits: Nat -> Nat -> [PairOp] Nat
+
+digits: Nat -> [PairOp] Nat
+digits x = do
+  y <- join-digits x (x + 1)
+  y + 3
+
+pair-direct: Nat
+pair-direct = handle (digits 4) with (handler PairOp
+    return x -> x * 2
+    join-digits a b resume k -> k (10 * a + b))
+
+pair-pending: Nat
+pair-pending = handle (digits 4) with (handler PairOp
+    return x -> x * 2
+    join-digits a b resume k -> a + k (10 * a + b))
+
+check: String -> Nat -> Bool
+check mode n =
+  if mode == "direct" then direct n == (n + 7) else
+  if mode == "pending" then pending n == (n + 7) else
+  if mode == "saved" then save-returns n 7 0 == (n + 7) else
+  if mode == "accumulate" then accumulate n 7 == (n + 7) else
+  if mode == "ordered" then ordered n == 8 else
+  if mode == "manual" then manual n 7 Nil == 8 else False
+
+main: [IO] Int
+main = case args of
+  Ok (Cons mode Nil) -> if check mode 100000 then 0 else 1
+  Ok (Cons mode (Cons _ Nil)) -> if check mode 1000000 then 0 else 1
+  Ok Nil ->
+    if deferred 0 == 1 && deferred 3 == 23 && deferred 4 == 10 && fallback 100000 == 100009 &&
+      pair-direct == 96 && pair-pending == 100 &&
+      replayed == 2916 && abandoned == 7 && branch == 627 && ordered 13 == manual 13 7 Nil &&
+      check "pending" 100000 && check "ordered" 100000 && check "direct" 100000 then 0 else 1
+  _ -> 2

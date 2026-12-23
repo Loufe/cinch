@@ -9,6 +9,7 @@ impl Checker {
         Ok(())
     }
 
+    #[crate::grows_stack]
     fn erased_computation(
         &self, expression: &ECore, locals: &HashMap<LocalId, ECore>,
         visiting: &mut Vec<GlobalId>, span: ast::Span,
@@ -16,6 +17,7 @@ impl Checker {
         self.erased_computation_in(expression, locals, visiting, span, &[], &mut Vec::new())
     }
 
+    #[crate::grows_stack]
     fn erased_computation_in<'a>(
         &self, expression: &'a ECore, locals: &HashMap<LocalId, ECore>,
         visiting: &mut Vec<GlobalId>, span: ast::Span,
@@ -150,17 +152,6 @@ impl Checker {
                         }
                         self.erased_computation(body, &nested, visiting, span)
                     }
-                    ECore::DictProj(dictionary, slot, _, _) => {
-                        self.erased_computation_in(dictionary, locals, visiting, span, joins, jumping)?;
-                        let ECore::InstDict(id, contexts, types, _) = &**dictionary else {
-                            return Err(unsupported());
-                        };
-                        if !contexts.is_empty() || !types.is_empty() {
-                            return Err(unsupported());
-                        }
-                        let method = self.closed_comparison_method(id, *slot).ok_or_else(unsupported)?;
-                        self.erased_call(method, &arguments, locals, visiting, span)
-                    }
                     // Higher-order values without a checked body must not
                     // become a new termination axiom through erasure.
                     _ => Err(unsupported()),
@@ -186,6 +177,7 @@ impl Checker {
         Some(cur)
     }
 
+    #[crate::grows_stack]
     fn ecore_result_ty(&self, expr: &ECore) -> Option<Ty> {
         match expr {
             ECore::Proj(_, _, ty, _) => Some(self.uni.zonk(ty)),
@@ -205,13 +197,14 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn erased_call(
         &self, id: &GlobalId, arguments: &[&ECore], locals: &HashMap<LocalId, ECore>,
         visiting: &mut Vec<GlobalId>, span: ast::Span,
     ) -> Result<()> {
         let unsupported = || Error::at(span, format!(
-            "an erased proof let must terminate: {} has no checked termination argument", id.0));
-        if let Some((module, name)) = id.0.rsplit_once('.') {
+            "an erased proof let must terminate: {} has no checked termination argument", id.symbol()));
+        if let Some((module, name)) = id.parts() {
             if self.corec.contains(&(module.to_string(), name.to_string())) {
                 // Productive `corec` definitions construct one codata layer in finite steps.
                 return Ok(());
@@ -220,7 +213,7 @@ impl Checker {
         if let Some(unit) = self.fns.iter().find(|unit| unit.id == *id) {
             if unit.ctor.is_some()
                 || unit.prim.is_some_and(|op| total_primitive(op).is_some())
-                || (unit.meta.prim_body && self.lookup_prim(&unit.id.0).is_some_and(|p| p.pure))
+                || (unit.meta.prim_body && self.lookup_prim(&unit.id.symbol()).is_some_and(|p| p.pure))
             {
                 return Ok(());
             }
@@ -230,7 +223,7 @@ impl Checker {
         // mistake a verified first-order call for arbitrary overapplication.
         if arguments.len() < parameters.len() { return Ok(()) }
         if arguments.len() > parameters.len() { return Err(unsupported()); }
-        self.check_termination(id, parameters, body, span, &id.0)?;
+        self.check_termination(id, parameters, body, span, &id.symbol())?;
         if visiting.last() == Some(id) { return Ok(()) }
         if visiting.contains(id) { return Err(unsupported()); }
         visiting.push(id.clone());

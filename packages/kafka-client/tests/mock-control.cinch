@@ -1,0 +1,238 @@
+-- Test-process-only controls for the native single-owner wire broker.
+
+import data/bool
+import data/bytes hiding (get-u8)
+import data/bytes-builder as BB
+import data/core
+import data/list hiding (Cons, List, Nil)
+import data/machine
+import data/nat
+import data/option hiding (from-list, map)
+import data/path (from-string)
+import data/result hiding (from, map)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import effect/process (command, run)
+import kafka/common
+import kafka/errors (ConnectError, NetworkError, mk-kafka-error)
+import kafka/errors as errors
+import kafka/network/connection (BrokerConnection, conn-send-rpc)
+import kafka/protocol/message
+import kafka/protocol/primitives
+import kafka/protocol/wire (
+  InvalidData, InvalidLength, InvalidUtf8, error-message, get-i16-be, get-i32-be, get-raw-bytes,
+  put-i16-be, put-i32-be, run-put-with
+)
+import kafka/protocol/wire as wire
+import kafka/protocol/wire/primitives
+
+export address-from-env
+export reset, add-topic, inject-fault
+export drop-end-txn-acks, drop-produce-acks
+export set-topic-config, clear-faults
+export relocate
+export Request, Reset, AddTopic, InjectFault
+export DropEndTxnAcks, SetTopicConfig, DropProduceAcks, ClearFaults
+export Relocate
+export decode-mock-control, string
+
+data Request
+  | Reset: String -> String -> I32 -> Request
+  | AddTopic: String -> I32 -> Request
+  | InjectFault: I16 -> I16 -> I32 -> Request
+  | DropEndTxnAcks: I32 -> Request
+  | SetTopicConfig: String -> String -> String -> Request
+  | DropProduceAcks: I32 -> Request
+  | ClearFaults: Request
+  | Relocate: String -> I32 -> Request
+
+control-meta: Meta
+control-meta = Meta { api-key = 32767, min-version = 0, max-version = 0, flexible-version = None }
+
+wire-next: forall a b. Result wire/Error a -> (a -> Result wire/Error b) -> Result wire/Error b
+wire-next result next = case result of Err error -> Err error; Ok value -> next value
+
+-- Unlike the general nullable Kafka string codec, controls reject every
+-- negative length, invalid UTF-8 sequence and truncated byte range.
+string: Bytes -> I64 -> I64 -> Result wire/Error (String, I64)
+string body pos end =
+  wire-next (get-i16-be body pos end) (\(size, start) ->
+    if lt-i16 size 0 then Err (InvalidLength "null control string")
+    else wire-next (get-raw-bytes body start end (i16-to-i64 size)) (\(raw, next) ->
+      case from-bytes raw of
+        None -> Err (InvalidUtf8 "control string")
+        Some value -> Ok (value, next)))
+
+finish-control: I64 -> I64 -> Request -> Result wire/Error Request
+finish-control end pos request =
+  if eq-i64 end pos then Ok request else Err (InvalidData "trailing control body")
+
+decode-mock-control: Bytes -> Result wire/Error Request
+decode-mock-control body =
+  let end = len-i64 body in
+  wire-next (get-i16-be body 0 end) (\(opcode, pos) ->
+    if eq-i16 opcode 0 then
+      wire-next (string body pos end) (\(cluster, p1) ->
+      wire-next (string body p1 end) (\(host, p2) ->
+      wire-next (get-i32-be body p2 end) (\(port, p3) ->
+      finish-control end p3 (Reset cluster host port))))
+    else if eq-i16 opcode 1 then
+      wire-next (string body pos end) (\(topic, p1) ->
+      wire-next (get-i32-be body p1 end) (\(count, p2) ->
+      finish-control end p2 (AddTopic topic count)))
+    else if eq-i16 opcode 2 then
+      wire-next (get-i16-be body pos end) (\(api, p1) ->
+      wire-next (get-i16-be body p1 end) (\(code, p2) ->
+      wire-next (get-i32-be body p2 end) (\(count, p3) ->
+      finish-control end p3 (InjectFault api code count))))
+    else if eq-i16 opcode 3 then
+      wire-next (get-i32-be body pos end) (\(count, p1) -> finish-control end p1 (DropEndTxnAcks count))
+    else if eq-i16 opcode 4 then
+      wire-next (string body pos end) (\(topic, p1) ->
+      wire-next (string body p1 end) (\(key, p2) ->
+      wire-next (string body p2 end) (\(value, p3) ->
+      finish-control end p3 (SetTopicConfig topic key value))))
+    else if eq-i16 opcode 5 then
+      wire-next (get-i32-be body pos end) (\(count, p1) -> finish-control end p1 (DropProduceAcks count))
+    else if eq-i16 opcode 6 then finish-control end pos ClearFaults
+    else if eq-i16 opcode 7 then
+      wire-next (string body pos end) (\(host, p1) ->
+      wire-next (get-i32-be body p1 end) (\(port, p2) ->
+      finish-control end p2 (Relocate host port)))
+    else Err (InvalidData "unknown control opcode"))
+
+valid-string: String -> Bool
+valid-string value = le-i64 (len-i64 (to-bytes value)) 32767
+
+invalid-control: Result errors/Error Unit
+invalid-control = Err (errors/from-code 42 "invalid native Mock control argument")
+
+send-control: forall (r: Region). BrokerConnection r -> Bytes -> [IO, Mut r, Cancel r] Result errors/Error Unit
+send-control conn body = case conn-send-rpc conn control-meta 0 body of
+  Err error -> Err error
+  Ok response ->
+    let end = len-i64 response in
+    case get-i16-be response 0 end of
+      Err error -> Err (mk-kafka-error NetworkError (error-message error))
+      Ok (code, pos) -> case string response pos end of
+        Err error -> Err (mk-kafka-error NetworkError (error-message error))
+        Ok (message, next) ->
+          if ne-i64 next end then Err (mk-kafka-error NetworkError "trailing control response")
+          else if ne-i16 code 0 then Err (errors/from-code code message)
+          else if ne-i64 (len-i64 (to-bytes message)) 0 then Err (mk-kafka-error NetworkError "nonempty control success message")
+          else Ok ()
+
+put-mock-control: BB/BytesBuilder %1 -> Request -> BB/BytesBuilder
+put-mock-control bb request = case request of
+  Reset cluster host port ->
+    let bb0 = put-i16-be bb 0 in
+    let bb1 = put-kafka-string bb0 (mk-kafka-string cluster) in
+    let bb2 = put-kafka-string bb1 (mk-kafka-string host) in
+    put-i32-be bb2 port
+  AddTopic topic count ->
+    let bb0 = put-i16-be bb 1 in
+    let bb1 = put-kafka-string bb0 (mk-kafka-string topic) in
+    put-i32-be bb1 count
+  InjectFault api code count ->
+    let bb0 = put-i16-be bb 2 in
+    let bb1 = put-i16-be bb0 api in
+    let bb2 = put-i16-be bb1 code in
+    put-i32-be bb2 count
+  DropEndTxnAcks count ->
+    let bb0 = put-i16-be bb 3 in put-i32-be bb0 count
+  SetTopicConfig topic key value ->
+    let bb0 = put-i16-be bb 4 in
+    let bb1 = put-kafka-string bb0 (mk-kafka-string topic) in
+    let bb2 = put-kafka-string bb1 (mk-kafka-string key) in
+    put-kafka-string bb2 (mk-kafka-string value)
+  DropProduceAcks count ->
+    let bb0 = put-i16-be bb 5 in put-i32-be bb0 count
+  ClearFaults -> put-i16-be bb 6
+  Relocate host port ->
+    let bb0 = put-i16-be bb 7 in
+    let bb1 = put-kafka-string bb0 (mk-kafka-string host) in
+    put-i32-be bb1 port
+
+reset: forall (r: Region). BrokerConnection r -> String -> BrokerAddress -> [IO, Mut r, Cancel r] Result errors/Error Unit
+reset conn cluster address =
+  if not (valid-string cluster && valid-string address.host) || le-i32 address.port 0 || gt-i32 address.port 65535 || eq-i64 (len-i64 (to-bytes address.host)) 0 then invalid-control
+  else send-control conn (run-put-with put-mock-control (Reset cluster address.host address.port))
+
+add-topic: forall (r: Region). BrokerConnection r -> String -> I32 -> [IO, Mut r, Cancel r] Result errors/Error Unit
+add-topic conn topic count =
+  if not (valid-string topic) || le-i32 count 0 then invalid-control
+  else send-control conn (run-put-with put-mock-control (AddTopic topic count))
+
+inject-fault: forall (r: Region). BrokerConnection r -> I16 -> I16 -> I32 -> [IO, Mut r, Cancel r] Result errors/Error Unit
+inject-fault conn api code count =
+  if lt-i32 count 0 then invalid-control
+  else send-control conn (run-put-with put-mock-control (InjectFault api code count))
+
+drop-end-txn-acks: forall (r: Region). BrokerConnection r -> I32 -> [IO, Mut r, Cancel r] Result errors/Error Unit
+drop-end-txn-acks conn count =
+  if lt-i32 count 0 then invalid-control
+  else send-control conn (run-put-with put-mock-control (DropEndTxnAcks count))
+
+set-topic-config: forall (r: Region). BrokerConnection r -> String -> String -> String -> [IO, Mut r, Cancel r] Result errors/Error Unit
+set-topic-config conn topic key value =
+  if not (valid-string topic && valid-string key && valid-string value) then invalid-control
+  else send-control conn (run-put-with put-mock-control (SetTopicConfig topic key value))
+
+drop-produce-acks: forall (r: Region). BrokerConnection r -> I32 -> [IO, Mut r, Cancel r] Result errors/Error Unit
+drop-produce-acks conn count =
+  if lt-i32 count 0 then invalid-control
+  else send-control conn (run-put-with put-mock-control (DropProduceAcks count))
+
+clear-faults: forall (r: Region). BrokerConnection r -> [IO, Mut r, Cancel r] Result errors/Error Unit
+clear-faults conn = send-control conn (run-put-with put-mock-control ClearFaults)
+
+-- Fixture-only opcode 7 changes the real broker advertisement without
+-- resetting logs, groups, transactions, identities, or fault counters.
+relocate: forall (r: Region). BrokerConnection r -> BrokerAddress -> [IO, Mut r, Cancel r] Result errors/Error Unit
+relocate conn address =
+  if not (valid-string address.host) || le-i32 address.port 0 || gt-i32 address.port 65535 then invalid-control
+  else send-control conn (run-put-with put-mock-control (Relocate address.host address.port))
+
+-- The production library deliberately has no environment-read capability.
+-- printenv's portable interface takes one name, including on Darwin.
+-- Read both real inherited values without a shell or compiled endpoint.
+address-from-env: [IO] Result errors/Error BrokerAddress
+address-from-env = case read-native-env "CINCH_KAFKA_MOCK_HOST" of
+  Err error -> Err error
+  Ok host -> case read-native-env "CINCH_KAFKA_MOCK_PORT" of
+    Err error -> Err error
+    Ok port -> parse-env-host host port 0
+
+read-native-env: String -> [IO] Result errors/Error Bytes
+read-native-env name = case run (command (from-string "/usr/bin/printenv") [name]) "" of
+  Err _ -> Err (mk-kafka-error ConnectError "cannot read native Mock environment")
+  Ok (status, output) ->
+    if not (status == 0) then Err (mk-kafka-error ConnectError "native Mock endpoint environment is missing")
+    else Ok output
+
+parse-env-host: Bytes -> Bytes -> Nat -> Result errors/Error BrokerAddress
+parse-env-host output port pos =
+  if pos >= len output then Err (mk-kafka-error ConnectError "invalid native Mock host")
+  else if get output pos == 10 then
+    if pos == 0 || not (pos + 1 == len output) then Err (mk-kafka-error ConnectError "invalid native Mock host")
+    else
+      let raw = new pos in
+      let copied = copy-range raw output 0 0 pos in
+      case from-bytes raw of
+        None -> Err (mk-kafka-error ConnectError "native Mock host is not UTF-8")
+        Some host -> parse-env-port host port 0 0 0
+  else parse-env-host output port (pos + 1)
+
+parse-env-port: String -> Bytes -> Nat -> I32 -> Nat -> Result errors/Error BrokerAddress
+parse-env-port host output pos port digits =
+  if pos >= len output then Err (mk-kafka-error ConnectError "unterminated native Mock port")
+  else let byte = get output pos in
+    if byte == 10 then
+      if digits == 0 || not (pos + 1 == len output) || le-i32 port 0 then Err (mk-kafka-error ConnectError "invalid native Mock port")
+      else Ok (BrokerAddress { host = host, port = port })
+    else if byte < 48 || byte > 57 || digits >= 5 then Err (mk-kafka-error ConnectError "invalid native Mock port")
+    else let next = wrapping-add-i32 (wrapping-mul-i32 port 10) (wrapping-i64-to-i32 (to-i64 (byte - 48))) in
+      if gt-i32 next 65535 then Err (mk-kafka-error ConnectError "native Mock port out of range")
+      else parse-env-port host output (pos + 1) next (digits + 1)

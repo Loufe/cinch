@@ -15,7 +15,6 @@ pub(crate) use writer::{encode_interfaces, publish, publish_interfaces};
 const HEADER: usize = 88;
 const MODULE_ROW: usize = 36;
 const BODY_ROW: usize = 32;
-const MAX_DEPTH: usize = 256;
 
 type Decode<T> = Result<T, ParseError>;
 pub(crate) type Identities = BTreeMap<String, (u32, String)>;
@@ -38,6 +37,7 @@ fn words<const N: usize>(data: &[u8], at: usize) -> Decode<[u32; N]> {
     Ok(words)
 }
 
+#[crate::grows_stack]
 fn span(area: &[u8], start: u32, length: u32) -> Decode<&[u8]> {
     let start = start as usize;
     let end = start
@@ -47,6 +47,7 @@ fn span(area: &[u8], start: u32, length: u32) -> Decode<&[u8]> {
         .ok_or_else(|| invalid("package span outside its section"))
 }
 
+#[crate::grows_stack]
 fn text(area: &[u8], start: u32, length: u32) -> Decode<&str> {
     std::str::from_utf8(span(area, start, length)?)
         .map_err(|_| invalid("invalid UTF-8 in interface package"))
@@ -74,6 +75,7 @@ impl<'a> Strings<'a> {
         })
     }
 
+    #[crate::grows_stack]
     fn get(self, id: u32) -> Decode<&'a str> {
         let row = (id as usize)
             .checked_mul(8)
@@ -92,6 +94,7 @@ impl<'a> Strings<'a> {
 }
 
 struct Package<'a> {
+    is_pk4: bool,
     contract_strings: Strings<'a>,
     all_strings: Strings<'a>,
     modules: &'a [u8],
@@ -101,13 +104,18 @@ struct Package<'a> {
 }
 
 pub(crate) fn read_abi(path: &Path) -> Result<JsonValue, crate::Error> {
-    read_package(path, |bytes| Package::open(bytes.bytes())?.abi())
+    read_package(path, |bytes| {
+        let package = Package::open(bytes.bytes())?;
+        let defs = package.bodies.check(Arc::clone(bytes))?;
+        package.abi(Some(&defs))
+    })
 }
 
 pub(crate) fn read_abi_and_identities(path: &Path) -> Result<(JsonValue, Identities), crate::Error> {
     read_package(path, |bytes| {
         let package = Package::open(bytes.bytes())?;
-        Ok((package.abi()?, package.identities(bytes)?))
+        let defs = package.bodies.check(Arc::clone(bytes))?;
+        Ok((package.abi(Some(&defs))?, package.identities(bytes)?))
     })
 }
 
@@ -129,9 +137,12 @@ impl PackedBody {
 }
 
 impl<'a> Package<'a> {
+    #[crate::grows_stack]
     fn open(file: &'a [u8]) -> Decode<Self> {
         let [length, format] = words(file, 8)?;
-        if file.get(..8) != Some(b"CINCHPK4") || length as usize != file.len() || format != 4 {
+        let is_pk1 = file.get(..8) == Some(b"CINCHPK1") && format == 1;
+        let is_pk4 = file.get(..8) == Some(b"CINCHPK4") && format == 4;
+        if (!is_pk1 && !is_pk4) || length as usize != file.len() {
             return Err(invalid("invalid interface package header"));
         }
         let mut sections = [&file[..0]; 9];
@@ -161,6 +172,7 @@ impl<'a> Package<'a> {
             all_strings
         };
         Ok(Self {
+            is_pk4,
             contract_strings,
             all_strings,
             modules,
@@ -170,14 +182,14 @@ impl<'a> Package<'a> {
         })
     }
 
-    fn abi(&self) -> Decode<JsonValue> {
+    fn abi(&self, definitions: Option<&Arc<flat::CheckedTable>>) -> Decode<JsonValue> {
         let value = self.abi.get(4..).ok_or_else(|| invalid("missing structured package ABI"))?;
-        Document::decode(self.all_strings, value, None)
+        Document::decode(self.all_strings, value, definitions)
     }
 
     fn identities(&self, bytes: &Arc<PackageBytes>) -> Decode<Identities> {
         let mut interfaces = BTreeMap::new();
-        self.visit_contracts(bytes, |hash, iface| {
+        let _ = self.visit_contracts(bytes, |hash, iface| {
             if interfaces.insert(iface.module, (iface.runtime_abi, hash)).is_some() {
                 return Err(invalid("duplicate package module"));
             }
@@ -190,7 +202,7 @@ impl<'a> Package<'a> {
         &self,
         bytes: &Arc<PackageBytes>,
         mut visit: impl FnMut(String, Iface) -> Decode<()>,
-    ) -> Decode<()> {
+    ) -> Decode<Arc<flat::CheckedTable>> {
         let definitions = self.bodies.check(Arc::clone(bytes))?;
         let count = self.modules.len() / MODULE_ROW;
         let mut seen = vec![false; count];
@@ -209,13 +221,13 @@ impl<'a> Package<'a> {
             let hash = text(self.contract_strings.data, hash_at, hash_len)?;
             let input = span(self.documents, doc_at, doc_len)?;
             let value = Document::decode(self.contract_strings, input, Some(&definitions))?;
-            let iface = Iface::from_document(&value)?;
-            if iface.module != name || iface.iface_hash() != hash {
+            let iface = Iface::from_document_with_legacy(&value, self.is_pk4)?;
+            if iface.module != name || iface.package_hash(value) != hash {
                 return Err(invalid("package interface identity mismatch"));
             }
             visit(hash.into(), iface)?;
         }
-        Ok(())
+        Ok(definitions)
     }
 }
 
@@ -238,7 +250,7 @@ impl<'a> Document<'a> {
             definitions,
             at: 0,
         };
-        let value = state.value(MAX_DEPTH)?;
+        let value = state.value()?;
         if state.at != source.len() {
             return Err(invalid("trailing bytes in structured contract"));
         }
@@ -265,12 +277,9 @@ impl<'a> Document<'a> {
         self.strings.get(id)
     }
 
-    fn value(&mut self, depth: usize) -> Decode<JsonValue> {
-        if depth == 0 {
-            return Err(invalid("over-nested structured contract"));
-        }
+    #[crate::grows_stack]
+    fn value(&mut self) -> Decode<JsonValue> {
         let [tag] = self.take()?;
-        let depth = depth - 1;
         Ok(match tag {
             0 => JsonValue::Null,
             1 => JsonValue::Bool(false),
@@ -284,7 +293,7 @@ impl<'a> Document<'a> {
                 let count = self.count(4)?;
                 JsonValue::Arr(
                     (0..count)
-                        .map(|_| self.value(depth))
+                        .map(|_| self.value())
                         .collect::<Decode<_>>()?,
                 )
             }
@@ -298,7 +307,7 @@ impl<'a> Document<'a> {
                         return Err(invalid("unordered or duplicate structured contract field"));
                     }
                     previous = Some(name);
-                    fields.insert(name.to_owned(), self.value(depth)?);
+                    fields.insert(name.to_owned(), self.value()?);
                 }
                 JsonValue::Obj(fields)
             }
@@ -403,6 +412,15 @@ pub(crate) fn read_interfaces_with_abi(path: &Path) -> crate::Result<(Vec<(Iface
     read_contract_package(path, true, None)
 }
 
+#[cfg(test)]
+pub(crate) fn read_meta_units(path: &Path) -> crate::Result<Option<JsonValue>> {
+    let (_, abi) = read_interfaces_with_abi(path)?;
+    Ok(abi.and_then(|v| match v {
+        JsonValue::Obj(mut map) => map.remove("meta_units"),
+        _ => None,
+    }))
+}
+
 pub(crate) fn read_cached_interfaces(path: &Path, digest: &str) -> crate::Result<Vec<(Iface, String)>> {
     read_contract_package(path, false, Some(digest)).map(|(rows, _)| rows)
 }
@@ -423,7 +441,7 @@ fn read_contract_package(
         }
         let package = Package::open(bytes.bytes())?;
         let mut contracts = Vec::with_capacity(package.modules.len() / MODULE_ROW);
-        package.visit_contracts(bytes, |hash, iface| {
+        let definitions = package.visit_contracts(bytes, |hash, iface| {
             contracts.push((iface, hash));
             Ok(())
         })?;
@@ -431,7 +449,9 @@ fn read_contract_package(
         if names.len() != contracts.len() {
             return Err(invalid("duplicate package module"));
         }
-        let abi = (include_abi && !package.abi.is_empty()).then(|| package.abi()).transpose()?;
+        let abi = (include_abi && !package.abi.is_empty())
+            .then(|| package.abi(Some(&definitions)))
+            .transpose()?;
         Ok((contracts, abi))
     })
 }
@@ -441,11 +461,11 @@ pub(crate) fn read_verified_contracts(path: &Path) -> crate::Result<(Vec<(Iface,
     read_package(path, |bytes| {
         let package = Package::open(bytes.bytes())?;
         let mut contracts = Vec::new();
-        package.visit_contracts(bytes, |hash, iface| {
+        let definitions = package.visit_contracts(bytes, |hash, iface| {
             contracts.push((iface, hash));
             Ok(())
         })?;
-        Ok((contracts, package.abi()?))
+        Ok((contracts, package.abi(Some(&definitions))?))
     })
 }
 
@@ -470,4 +490,192 @@ fn read_package<T>(path: &Path, decode: impl FnOnce(&Arc<PackageBytes>) -> Decod
         Arc::new(PackageBytes(owned))
     };
     decode(&bytes).map_err(|e| error(&e))
+}
+
+#[cfg(test)]
+mod m1_3b_tests {
+    use super::*;
+    use crate::interface::{
+        CallSummaryExport, FlowEdgeExport, Iface, IfaceRef, MetaFactExport, MetaRuleExport,
+        MetaSchemaExport, OpenVariantExport, QuantifierExport, ResolvedScheme, ValueExport,
+        SCHEMA_VERSION,
+    };
+
+    #[test]
+    fn cinchpk1_v11_binary_roundtrip_quantifiers_meta_units_and_scc() {
+        let dir = tempfile::tempdir().unwrap();
+        let cpk_path = dir.path().join("test_v11.cpk");
+
+        let mut iface_a = Iface::new("A", "src_a");
+        iface_a.schema = SCHEMA_VERSION;
+        iface_a.scc_hash = Some("scc_ab_digest".to_string());
+        iface_a.imports.push(IfaceRef {
+            module: "B".to_string(),
+            in_scc: true,
+            iface_hash: "hash_b".to_string(),
+        });
+        iface_a.exports.values.push(ValueExport {
+            name: "poly-fn".to_string(),
+            total_body: None,
+            keyed_ordering: None,
+            kernel: None,
+            scheme: "forall {a} b. a -> b".to_string(),
+            resolved: Some(ResolvedScheme {
+                measures: vec![],
+                scheme: "forall {a} b. a -> b".to_string(),
+                nominals: vec![],
+                quantifiers: vec![
+                    QuantifierExport {
+                        name: "a".to_string(),
+                        slot_kind: "Type".to_string(),
+                        slot_index: 0,
+                        specific: false,
+                    },
+                    QuantifierExport {
+                        name: "b".to_string(),
+                        slot_kind: "Type".to_string(),
+                        slot_index: 1,
+                        specific: true,
+                    },
+                ],
+            }),
+            symbol: "A.poly-fn".to_string(),
+            arity: 1,
+        });
+        iface_a.meta_schemas.push(MetaSchemaExport {
+            name: "user/A/Tag".to_string(),
+            kind: "SetTable".to_string(),
+            scope: "Package".to_string(),
+            primary_key: vec!["sym".to_string()],
+            columns: vec![
+                ("sym".to_string(), "Symbol".to_string()),
+                ("score".to_string(), "Nat".to_string()),
+            ],
+            lattice_kind: None,
+            widen_after: None,
+            is_private: false,
+        });
+        iface_a.meta_facts.push(MetaFactExport::from_serde(
+            "user/A/Tag",
+            vec![serde_json::json!(["A.poly-fn", 7])],
+            false,
+        ));
+        iface_a.meta_rules.push(MetaRuleExport::from_serde(
+            "A",
+            "world-rule",
+            false,
+            "Step4World",
+            false,
+            &serde_json::json!({"op": "Scan", "table": "world/meta/modules"}),
+            vec!["world/meta/modules".to_string()],
+            vec!["compiler/Diagnostic".to_string()],
+        ));
+        iface_a.open_variants.push(OpenVariantExport {
+            type_identity: "A.Ext".to_string(),
+            ctor_name: "MkExt".to_string(),
+            ctor_symbol: "A.MkExt".to_string(),
+            tag_hint: 42,
+            fields: vec!["Int".to_string()],
+            resolved: None,
+        });
+        iface_a.call_summary = CallSummaryExport {
+            calls: vec![("A.poly-fn".to_string(), "B.helper".to_string(), true)],
+            method_calls: vec![],
+            effect_ops: vec![],
+            handler_bindings: vec![],
+            param_calls: vec![("A.poly-fn".to_string(), 0, false)],
+            arg_fns: vec![],
+            fn_allocs: vec![("A.poly-fn".to_string(), false)],
+            flow_summary: vec![(
+                "A.poly-fn".to_string(),
+                vec![FlowEdgeExport {
+                    param_index: 0,
+                    param_path: vec!["x".to_string()],
+                    ret_path: vec![],
+                    kind: "Direct".to_string(),
+                }],
+            )],
+            summary_digest: String::new(),
+        };
+        iface_a.call_summary.canonicalize_and_digest();
+
+        let h_a = iface_a.iface_hash();
+        let meta_def = crate::total::Definition {
+            identity: "A.meta_helper".to_string(),
+            parameters: vec![crate::total::Sort::Nat],
+            result: crate::total::Sort::Nat,
+            body: crate::total::Expr::Local(0),
+        };
+        let meta_graph = crate::total::CheckedGraph::check(vec![meta_def])
+            .expect("valid checked graph")
+            .closure(["A.meta_helper"])
+            .expect("closure");
+        let abi = JsonValue::Obj(
+            [
+                ("schema".to_string(), JsonValue::Num(11)),
+                (
+                    "meta_units".to_string(),
+                    JsonValue::Arr(vec![JsonValue::Obj(
+                        [
+                            ("unit".to_string(), JsonValue::Str("A.meta_helper".to_string())),
+                            ("symbol".to_string(), JsonValue::Str("A.meta_helper".to_string())),
+                            ("total_body".to_string(), JsonValue::PackedGraph(meta_graph)),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    )]),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        publish(&cpk_path, &[(&iface_a, h_a.as_str())], &abi).expect("publish CINCHPK1 v11");
+
+        let bytes = std::fs::read(&cpk_path).expect("read cpk");
+        assert!(bytes.starts_with(b"CINCHPK1"), "magic must be CINCHPK1");
+        assert!(!bytes.windows(8).any(|w| w == b"CINCHPK4"));
+
+        let (ifaces, abi_back) = read_interfaces_with_abi(&cpk_path).expect("read_interfaces_with_abi");
+        assert_eq!(ifaces.len(), 1);
+        let (back, hash_back) = &ifaces[0];
+        assert_eq!(hash_back, &h_a);
+        assert_eq!(back.schema, SCHEMA_VERSION);
+        assert_eq!(back.scc_hash.as_deref(), Some("scc_ab_digest"));
+        assert_eq!(back.imports.len(), 1);
+        assert!(back.imports[0].in_scc);
+        assert_eq!(back.meta_schemas.len(), 1);
+        assert_eq!(back.meta_facts.len(), 1);
+        assert_eq!(back.meta_rules.len(), 1);
+        assert_eq!(back.open_variants.len(), 1);
+        assert_eq!(back.call_summary.flow_summary.len(), 1);
+        assert_eq!(
+            back.call_summary.summary_digest,
+            iface_a.call_summary.summary_digest
+        );
+        let q_back = &back.exports.values[0]
+            .resolved
+            .as_ref()
+            .expect("resolved scheme")
+            .quantifiers;
+        assert_eq!(q_back.len(), 2);
+        assert!(!q_back[0].specific);
+        assert!(q_back[1].specific);
+        let meta_units = read_meta_units(&cpk_path)
+            .expect("read_meta_units")
+            .expect("meta_units present");
+        let JsonValue::Arr(units_arr) = meta_units else {
+            panic!("expected meta_units array");
+        };
+        assert_eq!(units_arr.len(), 1);
+        let JsonValue::Obj(ref unit_map) = units_arr[0] else {
+            panic!("expected meta_units entry object");
+        };
+        match unit_map.get("total_body") {
+            Some(JsonValue::PackedBody(pb)) => {
+                assert_eq!(pb.root(), "A.meta_helper");
+            }
+            other => panic!("expected native PackedBody in meta_units, got: {other:?}"),
+        }
+        assert!(abi_back.is_some());
+    }
 }

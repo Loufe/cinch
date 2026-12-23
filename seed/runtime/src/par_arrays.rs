@@ -8,8 +8,10 @@
 //! [`cinch_array_set_exec_mode`]) selects the scalar reference evaluator so
 //! tests can verify agreement against the multicore CPU engine and Metal GPU.
 
-use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::cell::{Cell, UnsafeCell};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::{abi, arrays, par, rc, task};
 
@@ -174,31 +176,75 @@ pub fn reduce_mode_name(op: i64) -> &'static str {
 // ---------------------------------------------------------------------------
 // Low-latency persistent parallel-for pool (zero OS thread spawn per kernel)
 // ---------------------------------------------------------------------------
+//
+// A kernel is cut into tasks, each a contiguous index range, and every thread
+// in the job claims tasks from one atomic counter until none are left. Two
+// properties matter for kernels that finish in a few hundred microseconds:
+//
+// - The caller never waits for a worker that has not started. A worker that
+//   wakes late, or sits on a slower core, or is preempted, claims fewer tasks;
+//   it does not hold up the kernel the way a fixed per-thread share does.
+// - A worker that has just finished a job spins briefly before it parks, so
+//   back-to-back kernels find the pool awake and wake nobody through the OS.
+//   The spin is 50 microseconds: on an 18-core M5 Max sharing the machine with
+//   other work, 200 microseconds and up made every kernel slower, not faster.
+//   `CINCH_ARRAY_SPIN_US` overrides it and `0` parks at once.
 
-struct JobFn {
-    func: fn(usize, usize, usize, usize), // (tid, num_threads, env_ptr, total)
-    env: usize,
+/// Tasks per participating thread for [`parallel_tasks`], and the ceiling that
+/// lets callers keep per-task partial results in a fixed array.
+const TASKS_PER_THREAD: usize = 4;
+pub const MAX_TASKS: usize = 64;
+
+struct Job {
+    /// `run(env, task, ntasks, total)`.
+    run: unsafe fn(*const (), usize, usize, usize),
+    env: *const (),
     total: usize,
-    active_threads: usize,
+    ntasks: usize,
+    /// Workers `1..=helpers` take part; the rest stay idle.
+    helpers: usize,
 }
 
-struct PoolState {
-    generation: u64,
-    job: Option<JobFn>,
+struct Worker {
+    parked: AtomicBool,
+    thread: OnceLock<std::thread::Thread>,
 }
 
 struct FastPool {
     max_workers: usize,
-    state: Mutex<PoolState>,
-    wake: Condvar,
-    done_count: AtomicUsize,
-    done_lock: Mutex<()>,
-    done_cv: Condvar,
+    /// Odd while a job is open for claiming, even otherwise. Each job gets a
+    /// fresh odd value, so a worker can tell a new job from one it has drained.
+    epoch: AtomicU64,
+    /// Written by the dispatcher only while `epoch` is even and `inside` is 0.
+    job: UnsafeCell<Job>,
+    next_task: AtomicUsize,
+    /// Workers between entering and leaving the open job.
+    inside: AtomicUsize,
+    /// Indexed by worker id; slot 0 stands for the dispatching thread.
+    workers: Box<[Worker]>,
+    spin: Duration,
 }
+
+// `job` is only read by threads counted in `inside` under an odd `epoch`, and
+// only written when neither holds; see `dispatch` and `worker_loop`.
+unsafe impl Sync for FastPool {}
 
 struct PoolHandle(&'static FastPool);
 
 static POOL_HANDLE: OnceLock<PoolHandle> = OnceLock::new();
+
+thread_local! {
+    /// Set on a thread that is running pool tasks: a kernel launched from
+    /// inside one runs its tasks inline instead of waiting on the pool.
+    static IN_JOB: Cell<bool> = const { Cell::new(false) };
+}
+
+fn spin_budget() -> Duration {
+    let us = crate::heap::env_bytes(c"CINCH_ARRAY_SPIN_US")
+        .and_then(|v| std::str::from_utf8(v).ok()?.parse::<u64>().ok())
+        .unwrap_or(50);
+    Duration::from_micros(us)
+}
 
 fn pool() -> &'static FastPool {
     POOL_HANDLE
@@ -206,49 +252,101 @@ fn pool() -> &'static FastPool {
             let hw = std::thread::available_parallelism()
                 .map(usize::from)
                 .unwrap_or(1)
-                .clamp(1, 64);
+                .clamp(1, MAX_TASKS);
             let pool: &'static FastPool = Box::leak(Box::new(FastPool {
                 max_workers: hw,
-                state: Mutex::new(PoolState {
-                    generation: 0,
-                    job: None,
+                epoch: AtomicU64::new(0),
+                job: UnsafeCell::new(Job {
+                    run: |_, _, _, _| {},
+                    env: std::ptr::null(),
+                    total: 0,
+                    ntasks: 0,
+                    helpers: 0,
                 }),
-                wake: Condvar::new(),
-                done_count: AtomicUsize::new(0),
-                done_lock: Mutex::new(()),
-                done_cv: Condvar::new(),
+                next_task: AtomicUsize::new(0),
+                inside: AtomicUsize::new(0),
+                workers: (0..hw)
+                    .map(|_| Worker { parked: AtomicBool::new(false), thread: OnceLock::new() })
+                    .collect(),
+                spin: spin_budget(),
             }));
-            for tid in 1..hw {
+            if hw > 1 {
+                crate::small::disable_fast_sole();
+            }
+            for id in 1..hw {
                 let _ = std::thread::Builder::new()
-                    .name(format!("cinch-arr-{tid}"))
-                    .spawn(move || worker_loop(pool, tid));
+                    .name(format!("cinch-arr-{id}"))
+                    .spawn(move || worker_loop(pool, id));
             }
             PoolHandle(pool)
         })
         .0
 }
 
-fn worker_loop(p: &'static FastPool, tid: usize) {
-    let mut seen_gen = 0u64;
-    loop {
-        let job = {
-            let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
-            while st.generation == seen_gen {
-                st = p.wake.wait(st).unwrap_or_else(|e| e.into_inner());
-            }
-            seen_gen = st.generation;
-            st.job.as_ref().map(|j| (j.func, j.env, j.total, j.active_threads))
-        };
-        if let Some((func, env, total, active_threads)) = job {
-            if tid < active_threads {
-                func(tid, active_threads, env, total);
-                let prev = p.done_count.fetch_add(1, Ordering::AcqRel);
-                if prev + 1 == active_threads - 1 {
-                    let _g = p.done_lock.lock().unwrap_or_else(|e| e.into_inner());
-                    p.done_cv.notify_one();
-                }
+/// Wake the parked workers below `id` in the wake tree. Every thread that
+/// joins a job does this, so a cold pool comes up in logarithmic time while
+/// the dispatcher is already working.
+fn wake_children(p: &FastPool, id: usize, helpers: usize) {
+    for child in [2 * id + 1, 2 * id + 2] {
+        if child <= helpers && p.workers[child].parked.load(Ordering::SeqCst) {
+            if let Some(t) = p.workers[child].thread.get() {
+                t.unpark();
             }
         }
+    }
+}
+
+/// Claim and run tasks of the open job until none are left.
+fn drain(p: &FastPool, job: &Job) {
+    loop {
+        let task = p.next_task.fetch_add(1, Ordering::Relaxed);
+        if task >= job.ntasks {
+            break;
+        }
+        unsafe { (job.run)(job.env, task, job.ntasks, job.total) };
+    }
+}
+
+fn worker_loop(p: &'static FastPool, id: usize) {
+    IN_JOB.set(true);
+    let me = &p.workers[id];
+    let _ = me.thread.set(std::thread::current());
+    let is_new = |epoch: u64, seen: u64| epoch & 1 == 1 && epoch != seen;
+    let mut seen = 0u64;
+    let mut idle_since = Instant::now();
+    let mut spins = 0u32;
+    loop {
+        let epoch = p.epoch.load(Ordering::SeqCst);
+        if is_new(epoch, seen) {
+            seen = epoch;
+            // Entering is announced before the epoch is checked again, and the
+            // dispatcher closes the epoch before it reads `inside`, so one of
+            // the two always sees the other.
+            p.inside.fetch_add(1, Ordering::SeqCst);
+            if p.epoch.load(Ordering::SeqCst) == epoch {
+                let job = unsafe { &*p.job.get() };
+                if id <= job.helpers {
+                    wake_children(p, id, job.helpers);
+                    drain(p, job);
+                    idle_since = Instant::now();
+                }
+            }
+            p.inside.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
+        spins = spins.wrapping_add(1);
+        if spins & 63 != 0 || idle_since.elapsed() < p.spin {
+            std::hint::spin_loop();
+            continue;
+        }
+        // Park. The flag goes up before the last look at the epoch, and the
+        // dispatcher publishes the epoch before it reads the flag.
+        me.parked.store(true, Ordering::SeqCst);
+        if !is_new(p.epoch.load(Ordering::SeqCst), seen) {
+            std::thread::park();
+        }
+        me.parked.store(false, Ordering::SeqCst);
+        idle_since = Instant::now();
     }
 }
 
@@ -263,65 +361,97 @@ pub fn active_threads(work_items: usize, min_per_thread: usize) -> usize {
     budget.min(needed).max(1)
 }
 
-/// Serialize concurrent top-level dispatches so nested or multi-caller usage
-/// never races on the shared pool slot.
-static DISPATCH_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+/// Serialize concurrent top-level dispatches so multi-caller usage never
+/// races on the shared job slot.
+static DISPATCH_LOCK: Mutex<()> = Mutex::new(());
 
-/// Run `f(tid, num_threads, start, end)` across `num_threads` threads partitioning `0..total`.
+/// The index range of task `task` when `0..total` is cut into `ntasks` runs.
+#[inline]
+fn task_range(task: usize, ntasks: usize, total: usize) -> (usize, usize) {
+    let chunk = (total + ntasks - 1) / ntasks;
+    let start = (task * chunk).min(total);
+    (start, (start + chunk).min(total))
+}
+
+/// Run `f(task, ntasks, start, end)` once for every task, on `threads` threads.
+fn dispatch<F>(total: usize, ntasks: usize, threads: usize, f: &F)
+where
+    F: Fn(usize, usize, usize, usize) + Sync,
+{
+    unsafe fn run<F: Fn(usize, usize, usize, usize) + Sync>(
+        env: *const (),
+        task: usize,
+        ntasks: usize,
+        total: usize,
+    ) {
+        let f = unsafe { &*env.cast::<F>() };
+        let (start, end) = task_range(task, ntasks, total);
+        f(task, ntasks, start, end);
+    }
+    if threads <= 1 || IN_JOB.get() {
+        for task in 0..ntasks {
+            let (start, end) = task_range(task, ntasks, total);
+            f(task, ntasks, start, end);
+        }
+        return;
+    }
+    let _dispatch = DISPATCH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let p = pool();
+    let job = Job {
+        run: run::<F>,
+        env: (f as *const F).cast(),
+        total,
+        ntasks,
+        helpers: threads - 1,
+    };
+    unsafe { *p.job.get() = job };
+    p.next_task.store(0, Ordering::SeqCst);
+    let epoch = p.epoch.load(Ordering::SeqCst) + 1;
+    p.epoch.store(epoch, Ordering::SeqCst);
+    IN_JOB.set(true);
+    wake_children(p, 0, threads - 1);
+    drain(p, unsafe { &*p.job.get() });
+    IN_JOB.set(false);
+    // Every task is claimed. Close the job, then wait out the workers that are
+    // still inside one; `f` must not be touched after this returns.
+    p.epoch.store(epoch + 1, Ordering::SeqCst);
+    let mut spins = 0u32;
+    while p.inside.load(Ordering::SeqCst) != 0 {
+        spins = spins.wrapping_add(1);
+        if spins & 1023 == 0 {
+            std::thread::yield_now();
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Run `f(tid, num_threads, start, end)` over `num_threads` contiguous runs
+/// partitioning `0..total`, and return `num_threads`.
+///
+/// Each `tid` in `0..num_threads` is passed exactly once with the same range
+/// for the same `total` and thread budget, so callers may index per-`tid`
+/// state and pair two calls. Which OS thread runs a given `tid` is not fixed.
 pub fn parallel_chunks<F>(total: usize, min_per_thread: usize, f: F) -> usize
 where
     F: Fn(usize, usize, usize, usize) + Sync,
 {
     let nthreads = active_threads(total, min_per_thread);
-    if nthreads <= 1 {
-        f(0, 1, 0, total);
-        return 1;
-    }
-    let _dispatch = DISPATCH_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let p = pool();
-    fn trampoline<F: Fn(usize, usize, usize, usize) + Sync>(
-        tid: usize,
-        nt: usize,
-        env: usize,
-        total: usize,
-    ) {
-        let f = unsafe { &*(env as *const F) };
-        let chunk = (total + nt - 1) / nt;
-        let start = (tid * chunk).min(total);
-        let end = (start + chunk).min(total);
-        f(tid, nt, start, end);
-    }
-    p.done_count.store(0, Ordering::Release);
-    {
-        let mut st = p.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.job = Some(JobFn {
-            func: trampoline::<F>,
-            env: (&f as *const F) as usize,
-            total,
-            active_threads: nthreads,
-        });
-        st.generation += 1;
-        p.wake.notify_all();
-    }
-    // Main thread executes tid = 0
-    trampoline::<F>(0, nthreads, (&f as *const F) as usize, total);
-    // Spin briefly before parking on condvar
-    let mut spins = 0u32;
-    while p.done_count.load(Ordering::Acquire) < nthreads - 1 {
-        if spins < 256 {
-            std::hint::spin_loop();
-            spins += 1;
-        } else {
-            let g = p.done_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if p.done_count.load(Ordering::Acquire) < nthreads - 1 {
-                let _g = p.done_cv.wait(g);
-            }
-        }
-    }
+    dispatch(total, nthreads, nthreads, &f);
     nthreads
+}
+
+/// Like [`parallel_chunks`], but cut into several tasks per thread (at most
+/// [`MAX_TASKS`]) so faster cores take more of the work. `f` receives
+/// `(task, ntasks, start, end)`; returns `(threads, ntasks)`.
+pub fn parallel_tasks<F>(total: usize, min_per_thread: usize, f: F) -> (usize, usize)
+where
+    F: Fn(usize, usize, usize, usize) + Sync,
+{
+    let nthreads = active_threads(total, min_per_thread);
+    let ntasks = if nthreads <= 1 { 1 } else { (nthreads * TASKS_PER_THREAD).min(MAX_TASKS) };
+    dispatch(total, ntasks, nthreads, &f);
+    (nthreads, ntasks)
 }
 
 // ---------------------------------------------------------------------------
@@ -1158,6 +1288,33 @@ pub unsafe extern "C" fn cinch_array_reduce_f64(a: i64, op: i64) -> i64 {
 // Fused producer-consumer kernels (zero intermediate allocation!)
 // ---------------------------------------------------------------------------
 
+/// Relaxed dot product of two equal-length slices: sixteen independent
+/// partial sums, which is four NEON or two AVX2 accumulators.
+#[inline]
+fn dot_f32_relaxed(xs: &[f32], ys: &[f32]) -> f32 {
+    const LANES: usize = 16;
+    let mut acc = [0.0f32; LANES];
+    let mut xc = xs.chunks_exact(LANES);
+    let mut yc = ys.chunks_exact(LANES);
+    for (x, y) in (&mut xc).zip(&mut yc) {
+        for l in 0..LANES {
+            acc[l] += x[l] * y[l];
+        }
+    }
+    let mut width = LANES;
+    while width > 1 {
+        width /= 2;
+        for l in 0..width {
+            acc[l] += acc[l + width];
+        }
+    }
+    let mut s = acc[0];
+    for (x, y) in xc.remainder().iter().zip(yc.remainder()) {
+        s += x * y;
+    }
+    s
+}
+
 /// Fused dot product over packed `Array F32`: allocates ZERO product vector.
 /// `float_mode`: 0 = `F32AddExactTree`, 1 = `F32AddRelaxed`.
 #[unsafe(no_mangle)]
@@ -1172,64 +1329,15 @@ pub unsafe extern "C" fn cinch_array_dot_f32(a: i64, b: i64, float_mode: i64) ->
     } else if exact {
         parallel_f32_exact_tree(n, |i| xs[i] * ys[i])
     } else if mode_ref || n < 16384 {
-        let mut a0 = 0.0f32;
-        let mut a1 = 0.0f32;
-        let mut a2 = 0.0f32;
-        let mut a3 = 0.0f32;
-        let mut a4 = 0.0f32;
-        let mut a5 = 0.0f32;
-        let mut a6 = 0.0f32;
-        let mut a7 = 0.0f32;
-        let mut i = 0;
-        while i + 8 <= n {
-            a0 += xs[i] * ys[i];
-            a1 += xs[i + 1] * ys[i + 1];
-            a2 += xs[i + 2] * ys[i + 2];
-            a3 += xs[i + 3] * ys[i + 3];
-            a4 += xs[i + 4] * ys[i + 4];
-            a5 += xs[i + 5] * ys[i + 5];
-            a6 += xs[i + 6] * ys[i + 6];
-            a7 += xs[i + 7] * ys[i + 7];
-            i += 8;
-        }
-        let mut s = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-        while i < n {
-            s += xs[i] * ys[i];
-            i += 1;
-        }
-        (s, 1)
+        (dot_f32_relaxed(&xs[..n], &ys[..n]), 1)
     } else {
-        let mut partials = [0.0f32; 64];
+        let mut partials = [0.0f32; MAX_TASKS];
         let p_ptr = partials.as_mut_ptr() as usize;
-        let t = parallel_chunks(n, 8192, |tid, _, lo, hi| {
-            let mut a0 = 0.0f32;
-            let mut a1 = 0.0f32;
-            let mut a2 = 0.0f32;
-            let mut a3 = 0.0f32;
-            let mut a4 = 0.0f32;
-            let mut a5 = 0.0f32;
-            let mut a6 = 0.0f32;
-            let mut a7 = 0.0f32;
-            let mut i = lo;
-            while i + 8 <= hi {
-                a0 += xs[i] * ys[i];
-                a1 += xs[i + 1] * ys[i + 1];
-                a2 += xs[i + 2] * ys[i + 2];
-                a3 += xs[i + 3] * ys[i + 3];
-                a4 += xs[i + 4] * ys[i + 4];
-                a5 += xs[i + 5] * ys[i + 5];
-                a6 += xs[i + 6] * ys[i + 6];
-                a7 += xs[i + 7] * ys[i + 7];
-                i += 8;
-            }
-            let mut s = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-            while i < hi {
-                s += xs[i] * ys[i];
-                i += 1;
-            }
-            unsafe { *(p_ptr as *mut f32).add(tid) = s };
+        let (t, ntasks) = parallel_tasks(n, 8192, |task, _, lo, hi| {
+            let s = dot_f32_relaxed(&xs[lo..hi], &ys[lo..hi]);
+            unsafe { *(p_ptr as *mut f32).add(task) = s };
         });
-        (partials[..t].iter().copied().sum(), t)
+        (partials[..ntasks].iter().copied().sum(), t)
     };
     record_report(LaunchReport {
         backend: if mode_ref { "reference" } else { "cpu" },
@@ -2362,6 +2470,33 @@ pub unsafe extern "C" fn cinch_array_scatter_combine_i32(
 
 /// Histogram over packed `U8` pixels -> packed `Array U32` of length `num_bins`.
 /// Uses thread-local privatized bin arrays so hot-bin contention never stalls.
+/// Count every byte value of `src` into `out`.
+///
+/// Four tables take alternate bytes, so a run of equal bytes does not chain
+/// each increment through the store-to-load forwarding of the one before.
+#[inline]
+fn count_bytes(src: &[u8], out: &mut [u32; 256]) {
+    let mut t = [[0u32; 256]; 4];
+    let mut words = src.chunks_exact(8);
+    for w in &mut words {
+        let w = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+        t[0][(w & 0xff) as usize] += 1;
+        t[1][((w >> 8) & 0xff) as usize] += 1;
+        t[2][((w >> 16) & 0xff) as usize] += 1;
+        t[3][((w >> 24) & 0xff) as usize] += 1;
+        t[0][((w >> 32) & 0xff) as usize] += 1;
+        t[1][((w >> 40) & 0xff) as usize] += 1;
+        t[2][((w >> 48) & 0xff) as usize] += 1;
+        t[3][(w >> 56) as usize] += 1;
+    }
+    for &b in words.remainder() {
+        t[0][b as usize] += 1;
+    }
+    for b in 0..256 {
+        out[b] = t[0][b].wrapping_add(t[1][b]).wrapping_add(t[2][b]).wrapping_add(t[3][b]);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cinch_array_histogram_u8(data: i64, num_bins: i64) -> i64 {
     let bins = num_bins.max(0) as usize;
@@ -2373,34 +2508,26 @@ pub unsafe extern "C" fn cinch_array_histogram_u8(data: i64, num_bins: i64) -> i
     }
     let dst = unsafe { slice_u32_mut(out) };
     let mode_ref = is_reference_mode();
+    // A byte has 256 values: count them all, then keep the bins asked for.
+    let kept = bins.min(256);
     let (threads, temp_bytes) = if mode_ref || n < 32768 {
-        for &px in src {
-            let b = px as usize;
-            if b < bins {
-                dst[b] = dst[b].wrapping_add(1);
-            }
-        }
+        let mut counts = [0u32; 256];
+        count_bytes(src, &mut counts);
+        dst[..kept].copy_from_slice(&counts[..kept]);
         (1, 0)
     } else {
-        let nt = active_threads(n, 16384);
-        let mut priv_bins = vec![0u32; nt * bins];
-        let p_ptr = priv_bins.as_mut_ptr() as usize;
-        parallel_chunks(n, 16384, |tid, _, lo, hi| {
-            let local = unsafe { std::slice::from_raw_parts_mut((p_ptr as *mut u32).add(tid * bins), bins) };
-            for &px in &src[lo..hi] {
-                let b = px as usize;
-                if b < bins {
-                    local[b] = local[b].wrapping_add(1);
-                }
-            }
+        let mut per_task = vec![[0u32; 256]; MAX_TASKS];
+        let p_ptr = per_task.as_mut_ptr() as usize;
+        let (nt, ntasks) = parallel_tasks(n, 16384, |task, _, lo, hi| {
+            let counts = unsafe { &mut *(p_ptr as *mut [u32; 256]).add(task) };
+            count_bytes(&src[lo..hi], counts);
         });
-        for t in 0..nt {
-            let local = &priv_bins[t * bins..(t + 1) * bins];
-            for b in 0..bins {
-                dst[b] = dst[b].wrapping_add(local[b]);
+        for counts in &per_task[..ntasks] {
+            for b in 0..kept {
+                dst[b] = dst[b].wrapping_add(counts[b]);
             }
         }
-        (nt, nt * bins * 4)
+        (nt, ntasks * 256 * 4)
     };
     record_report(LaunchReport {
         backend: if mode_ref { "reference" } else { "cpu" },
@@ -3038,6 +3165,27 @@ pub unsafe extern "C" fn cinch_array_segmented_reduce_f32(
     out
 }
 
+/// One relaxed CSR row: `sum(vals[k] * x[cols[k]])` over four independent
+/// partial sums. A column outside `x` contributes zero.
+#[inline]
+fn spmv_row_relaxed(vals: &[f32], cols: &[u32], xv: &[f32]) -> f32 {
+    let at = |c: u32| xv.get(c as usize).copied().unwrap_or(0.0);
+    let mut acc = [0.0f32; 4];
+    let mut vc = vals.chunks_exact(4);
+    let mut cc = cols.chunks_exact(4);
+    for (v, c) in (&mut vc).zip(&mut cc) {
+        acc[0] += v[0] * at(c[0]);
+        acc[1] += v[1] * at(c[1]);
+        acc[2] += v[2] * at(c[2]);
+        acc[3] += v[3] * at(c[3]);
+    }
+    let mut s = (acc[0] + acc[1]) + (acc[2] + acc[3]);
+    for (v, &c) in vc.remainder().iter().zip(cc.remainder()) {
+        s += v * at(c);
+    }
+    s
+}
+
 /// Fused CSR SpMV: `y[r] = reduce_{k in row_offsets[r]..row_offsets[r+1]} values[k] * x[col_indices[k]]`.
 /// Handles empty rows (`row_offsets[r] == row_offsets[r+1]`) by writing `0.0`.
 #[unsafe(no_mangle)]
@@ -3060,7 +3208,7 @@ pub unsafe extern "C" fn cinch_array_spmv_csr_f32(
     let dst = unsafe { slice_f32_mut(out) };
     let exact = float_mode == 0 || float_mode == REDUCE_F32_ADD_EXACT_TREE;
     let d_ptr = dst.as_mut_ptr() as usize;
-    let threads = parallel_chunks(nrows, 256, |_, _, r_lo, r_hi| {
+    let (threads, _) = parallel_tasks(nrows, 256, |_, _, r_lo, r_hi| {
         let d = unsafe { std::slice::from_raw_parts_mut(d_ptr as *mut f32, nrows) };
         for r in r_lo..r_hi {
             let s = (offs[r] as usize).min(vals.len());
@@ -3073,12 +3221,7 @@ pub unsafe extern "C" fn cinch_array_spmv_csr_f32(
                     vals[k] * if c < xv.len() { xv[c] } else { 0.0 }
                 });
             } else {
-                let mut acc = 0.0f32;
-                for k in s..e {
-                    let c = cols[k] as usize;
-                    acc += vals[k] * if c < xv.len() { xv[c] } else { 0.0 };
-                }
-                d[r] = acc;
+                d[r] = spmv_row_relaxed(&vals[s..e], &cols[s..e], xv);
             }
         }
     });

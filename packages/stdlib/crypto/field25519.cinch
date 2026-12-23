@@ -1,0 +1,409 @@
+-- | Constant-time arithmetic in the field of integers modulo 2^255 - 19, shared by X25519 and Ed25519.
+-- An element is five 51-bit limbs (little-endian radix 2^51). Each product
+-- column accumulates its five 64x64-bit products in a 128-bit `U128` register,
+-- so a multiplication is five independent wide columns and two parallel carry rounds;
+-- additions and subtractions carry immediately, keeping every limb below 2^52
+-- so the next product cannot overflow. Every operation is free of
+-- data-dependent branches and memory access: conditional swaps and selections
+-- use masks, inversion is a fixed number of division steps (Crypto.Modinv),
+-- and comparisons reduce to the canonical encoding first.
+
+import algebra/arithmetic
+import algebra/bits
+import crypto/modinv
+import data/bytes hiding (set)
+import data/machine
+import data/wide
+
+export Fe (..), fe-zero, fe-one, fe-from-u64, fe-square, fe-mul-small
+export Loose, fe-loose, fe-sum, fe-difference, loose-mul, loose-square, loose-scale
+export fe-invert, fe-pow22523, fe-swap, fe-select, fe-from-bytes, fe-from-halves, fe-to-bytes,
+  fe-is-negative, fe-is-zero, fe-equal, fe-limbs
+
+-- | A field element as five limbs, each normally below 2^52.
+-- Limbs from least to most significant, radix 2^51. A value record: an element
+-- lives in registers and on the stack, never on the heap.
+#[repr(C, value)]
+data Fe = {
+  limb0: U64,
+  limb1: U64,
+  limb2: U64,
+  limb3: U64,
+  limb4: U64,
+}
+
+-- | Zero.
+fe-zero: Unit -> Fe
+fe-zero _ = Fe 0 0 0 0 0
+
+-- | One.
+fe-one: Unit -> Fe
+fe-one _ = Fe 1 0 0 0 0
+
+-- | A small element below 2^51.
+fe-from-u64: U64 -> Fe
+fe-from-u64 value = Fe (value & 2251799813685247) 0 0 0 0
+
+-- | The five limbs, for constant tables and tests.
+fe-limbs: Fe -> (U64, U64, U64, U64, U64)
+fe-limbs a = case a of Fe a0 a1 a2 a3 a4 -> (a0, a1, a2, a3, a4)
+
+-- | One round of carries, every limb at once: each limb keeps its low 51 bits
+-- and takes the excess of the limb below (the top limb's excess wraps to the
+-- bottom through 19). Even full words give limbs below 2^51 + 19 * 2^13.
+weak-carry: U64 -> U64 -> U64 -> U64 -> U64 -> Fe
+weak-carry a0 a1 a2 a3 a4 =
+  with (add = WrappingAddU64) in with (mul = WrappingMulU64) in
+  Fe (low51 a0 + (a4 >> (51: U32)) * 19) (low51 a1 + (a0 >> (51: U32))) (low51 a2 + (a1 >> (51: U32)))
+    (low51 a3 + (a2 >> (51: U32))) (low51 a4 + (a3 >> (51: U32)))
+
+-- | The low 51 bits.
+low51: U64 -> U64
+low51 value = value & 2251799813685247
+
+-- Arithmetic is the operators: `a + b`, `a - b`, `a * b` and `negate a`. The
+-- instances name their arguments because a method bound to a bare function
+-- name is called through a closure, which puts every result on the heap.
+
+-- | Sum modulo p.
+instance FeAdd: Add Fe
+  (+) a b = fe-add a b
+
+-- | Difference modulo p.
+instance FeSub: Sub Fe
+  (-) a b = fe-sub a b
+
+-- | Product modulo p.
+instance FeMul: Mul Fe
+  (*) a b = fe-mul a b
+
+-- | The additive inverse modulo p.
+instance FeNeg: Neg Fe
+  negate a = fe-neg a
+
+-- | Sum with one round of carries.
+fe-add: Fe -> Fe -> Fe
+fe-add a b =
+  with (add = WrappingAddU64) in
+  case a of
+    Fe a0 a1 a2 a3 a4 -> case b of
+      Fe b0 b1 b2 b3 b4 -> weak-carry (a0 + b0) (a1 + b1) (a2 + b2) (a3 + b3) (a4 + b4)
+
+-- | Difference, computed as a + 4p - b so no limb underflows, with one round of carries.
+fe-sub: Fe -> Fe -> Fe
+fe-sub a b =
+  with (add = WrappingAddU64) in with (sub = WrappingSubU64) in
+  case a of
+    Fe a0 a1 a2 a3 a4 -> case b of
+      Fe b0 b1 b2 b3 b4 ->
+        weak-carry ((a0 + 9007199254740916) - b0) ((a1 + 9007199254740988) - b1)
+          ((a2 + 9007199254740988) - b2) ((a3 + 9007199254740988) - b3)
+          ((a4 + 9007199254740988) - b4)
+
+-- | Negation.
+fe-neg: Fe -> Fe
+fe-neg a = fe-sub (fe-zero ()) a
+
+-- | A sum or difference of two elements whose carries have not been taken:
+-- limbs below 2^54, which a product or a square accepts and reduces. It is a
+-- type of its own so that it can only be multiplied, squared or scaled. Adding
+-- two of them, or subtracting one from an element, would overflow the bound,
+-- and neither is expressible. The X25519 ladder is built from these: eight
+-- carries a step is a tenth of its time.
+#[repr(C, value)]
+data Loose = {
+  loose0: U64,
+  loose1: U64,
+  loose2: U64,
+  loose3: U64,
+  loose4: U64,
+}
+
+-- | Widen the limb bound without changing the value.
+fe-loose: Fe -> Loose
+fe-loose a = case a of Fe a0 a1 a2 a3 a4 -> Loose a0 a1 a2 a3 a4
+
+-- | a + b, carries pending.
+fe-sum: Fe -> Fe -> Loose
+fe-sum a b =
+  with (add = WrappingAddU64) in
+  case a of
+    Fe a0 a1 a2 a3 a4 -> case b of
+      Fe b0 b1 b2 b3 b4 -> Loose (a0 + b0) (a1 + b1) (a2 + b2) (a3 + b3) (a4 + b4)
+
+-- | a - b as a + 4p - b, carries pending.
+fe-difference: Fe -> Fe -> Loose
+fe-difference a b =
+  with (add = WrappingAddU64) in with (sub = WrappingSubU64) in
+  case a of
+    Fe a0 a1 a2 a3 a4 -> case b of
+      Fe b0 b1 b2 b3 b4 ->
+        Loose ((a0 + 9007199254740916) - b0) ((a1 + 9007199254740988) - b1)
+          ((a2 + 9007199254740988) - b2) ((a3 + 9007199254740988) - b3)
+          ((a4 + 9007199254740988) - b4)
+
+-- | The product accepts either tight or loose bounds on the inputs.
+fe-mul: Fe -> Fe -> Fe
+fe-mul a b = loose-mul (fe-loose a) (fe-loose b)
+
+-- | The reduced square of a pending value.
+loose-square: Loose -> Fe
+loose-square a = case a of Loose a0 a1 a2 a3 a4 -> fe-square (Fe a0 a1 a2 a3 a4)
+
+-- | A pending value times a constant below 2^17, reduced.
+loose-scale: Loose -> U64 -> Fe
+loose-scale a k = case a of Loose a0 a1 a2 a3 a4 -> fe-mul-small (Fe a0 a1 a2 a3 a4) k
+
+-- | Product: five 128-bit columns, then two carry rounds. Limbs of either
+-- operand may be as large as 2^54. The terms that wrap past 2^255 carry a
+-- factor of 19, applied to the limbs of b before the wide multiplies so it
+-- costs four 64-bit products instead of four 128-bit ones.
+#[inline(always)]
+loose-mul: Loose -> Loose -> Fe
+loose-mul a b =
+  with (add = WrappingAddU128) in with (mul = WrappingMulU64) in
+  case a of
+    Loose a0 a1 a2 a3 a4 -> case b of
+      Loose b0 b1 b2 b3 b4 ->
+        let
+          c1 = b1 * 19
+          c2 = b2 * 19
+          c3 = b3 * 19
+          c4 = b4 * 19
+          t0 = wide-mul a0 b0 + wide-mul a1 c4 + wide-mul a2 c3 + wide-mul a3 c2 + wide-mul a4 c1
+          t1 = wide-mul a0 b1 + wide-mul a1 b0 + wide-mul a2 c4 + wide-mul a3 c3 + wide-mul a4 c2
+          t2 = wide-mul a0 b2 + wide-mul a1 b1 + wide-mul a2 b0 + wide-mul a3 c4 + wide-mul a4 c3
+          t3 = wide-mul a0 b3 + wide-mul a1 b2 + wide-mul a2 b1 + wide-mul a3 b0 + wide-mul a4 c4
+          t4 = wide-mul a0 b4 + wide-mul a1 b3 + wide-mul a2 b2 + wide-mul a3 b1 + wide-mul a4 b0
+        in
+        settle t0 t1 t2 t3 t4
+
+-- | Square: 15 wide multiplies instead of 25, the doubled cross products and
+-- the factors of 19 folded into 64-bit limbs first. Limbs may be as large as 2^54.
+fe-square: Fe -> Fe
+fe-square a =
+  with (add = WrappingAddU128) in with (mul = WrappingMulU64) in
+  case a of
+    Fe a0 a1 a2 a3 a4 ->
+      let
+        d0 = a0 * 2
+        d1 = a1 * 2
+        e3 = a3 * 19
+        e4 = a4 * 19
+        f3 = a3 * 38
+        f4 = a4 * 38
+        t0 = wide-mul a0 a0 + wide-mul a1 f4 + wide-mul a2 f3
+        t1 = wide-mul d0 a1 + wide-mul a2 f4 + wide-mul a3 e3
+        t2 = wide-mul d0 a2 + wide-mul a1 a1 + wide-mul a3 f4
+        t3 = wide-mul d0 a3 + wide-mul d1 a2 + wide-mul a4 e4
+        t4 = wide-mul d0 a4 + wide-mul d1 a3 + wide-mul a2 a2
+      in
+      settle t0 t1 t2 t3 t4
+
+-- | Split each column independently instead of rippling a carry through
+-- five wide sums. With inputs below 2^54, each column is below 77 * 2^108
+-- and the top one below 5 * 2^108. Thus even the wrapped sum is below
+-- 2^51 + 95 * 2^57 < 2^64. One more round suffices for the field bound.
+settle: U128 -> U128 -> U128 -> U128 -> U128 -> Fe
+settle t0 t1 t2 t3 t4 =
+  with (add = WrappingAddU64) in with (mul = WrappingMulU64) in
+  let
+    r0 = low-limb t0 + high-limb t4 * 19
+    r1 = low-limb t1 + high-limb t0
+    r2 = low-limb t2 + high-limb t1
+    r3 = low-limb t3 + high-limb t2
+    r4 = low-limb t4 + high-limb t3
+  in
+  weak-carry r0 r1 r2 r3 r4
+
+-- | The low 51 bits of a column.
+low-limb: U128 -> U64
+low-limb value = low51 (wrapping-u128-to-u64 value)
+
+-- | The carry out of a column.
+high-limb: U128 -> U64
+high-limb value = wrapping-u128-to-u64 (value >> (51: U32))
+
+-- | Multiply by a constant below 2^17 (such as 121665). Each product
+-- has fewer than 2^20 carry units, so a single parallel round suffices.
+fe-mul-small: Fe -> U64 -> Fe
+fe-mul-small a k =
+  with (add = WrappingAddU64) in with (mul = WrappingMulU64) in
+  case a of
+    Fe a0 a1 a2 a3 a4 ->
+      let
+        t0 = wide-mul a0 k
+        t1 = wide-mul a1 k
+        t2 = wide-mul a2 k
+        t3 = wide-mul a3 k
+        t4 = wide-mul a4 k
+      in
+      Fe (low-limb t0 + high-limb t4 * 19) (low-limb t1 + high-limb t0)
+        (low-limb t2 + high-limb t1) (low-limb t3 + high-limb t2) (low-limb t4 + high-limb t3)
+
+-- | Full 128-bit product of two words.
+wide-mul: U64 -> U64 -> U128
+wide-mul a b =
+  with (mul = WrappingMulU128) in
+  u64-to-u128 a * u64-to-u128 b
+
+-- | Square n times.
+square-times: Fe -> Nat -> Fe
+square-times a n = if n == 0 then a else square-times (fe-square a) (n - 1)
+
+-- | a^(2^250 - 1), the long prefix of the square-root chain.
+chain250: Fe -> Fe
+chain250 z =
+  let
+    z2 = fe-square z
+    z9 = square-times z2 2 * z
+    z11 = z9 * z2
+    z5 = fe-square z11 * z9
+    z10 = square-times z5 5 * z5
+    z20 = square-times z10 10 * z10
+    z40 = square-times z20 20 * z20
+    z50 = square-times z40 10 * z10
+    z100 = square-times z50 50 * z50
+    z200 = square-times z100 100 * z100
+    z250 = square-times z200 50 * z50
+  in
+  z250
+
+-- | Multiplicative inverse; the inverse of zero is zero. The canonical value
+-- is repacked from 51-bit limbs into 64-bit words and inverted by division
+-- steps, which take the same operations for every input.
+fe-invert: Fe -> Fe
+fe-invert z = case canonical z of
+  Fe a0 a1 a2 a3 a4 ->
+    case invert (modulus (Words 18446744073709551597 18446744073709551615 18446744073709551615 9223372036854775807))
+        (Words (a0 | (a1 << (51: U32))) ((a1 >> (13: U32)) | (a2 << (38: U32)))
+          ((a2 >> (26: U32)) | (a3 << (25: U32))) ((a3 >> (39: U32)) | (a4 << (12: U32)))) of
+      Words b0 b1 b2 b3 ->
+        Fe (low51 b0) (low51 ((b0 >> (51: U32)) | (b1 << (13: U32)))) (low51 ((b1 >> (38: U32)) | (b2 << (26: U32))))
+          (low51 ((b2 >> (25: U32)) | (b3 << (39: U32)))) (b3 >> (12: U32))
+
+-- | a^((p - 5) / 8), used to compute square roots.
+fe-pow22523: Fe -> Fe
+fe-pow22523 z = square-times (chain250 z) 2 * z
+
+-- | All-ones when the bit is set, zero otherwise.
+mask: U64 -> U64
+mask bit =
+  with (sub = WrappingSubU64) in
+  (0: U64) - (bit & 1)
+
+-- | Swap two elements when the low bit of choice is set, without branching.
+fe-swap: U64 -> Fe -> Fe -> (Fe, Fe)
+fe-swap choice a b = case a of
+  Fe a0 a1 a2 a3 a4 -> case b of
+    Fe b0 b1 b2 b3 b4 ->
+      let
+        m = mask choice
+        d0 = m & (a0 ^ b0)
+        d1 = m & (a1 ^ b1)
+        d2 = m & (a2 ^ b2)
+        d3 = m & (a3 ^ b3)
+        d4 = m & (a4 ^ b4)
+      in
+      (Fe (a0 ^ d0) (a1 ^ d1) (a2 ^ d2) (a3 ^ d3) (a4 ^ d4),
+       Fe (b0 ^ d0) (b1 ^ d1) (b2 ^ d2) (b3 ^ d3) (b4 ^ d4))
+
+-- | Choose b when the low bit of choice is set and a otherwise, without branching.
+fe-select: U64 -> Fe -> Fe -> Fe
+fe-select choice a b = case a of
+  Fe a0 a1 a2 a3 a4 -> case b of
+    Fe b0 b1 b2 b3 b4 ->
+      let m = mask choice in
+      Fe (a0 ^ (m & (a0 ^ b0))) (a1 ^ (m & (a1 ^ b1))) (a2 ^ (m & (a2 ^ b2))) (a3 ^ (m & (a3 ^ b3))) (a4 ^ (m & (a4 ^ b4)))
+
+-- | Decode 32 little-endian bytes at an offset, ignoring the top bit. Out-of-range input reads as zero.
+fe-from-bytes: Bytes -> Nat -> Fe
+fe-from-bytes input at =
+  if at + 32 <= len input then
+    let
+      w0 = load-le64 input at
+      w1 = load-le64 input (at + 8)
+      w2 = load-le64 input (at + 16)
+      w3 = load-le64 input (at + 24)
+    in
+    Fe (low51 w0) (low51 ((w0 >> (51: U32)) | (w1 << (13: U32))))
+      (low51 ((w1 >> (38: U32)) | (w2 << (26: U32))))
+      (low51 ((w2 >> (25: U32)) | (w3 << (39: U32))))
+      (low51 (w3 >> (12: U32)))
+  else (fe-zero ())
+
+-- | The element whose 255-bit little-endian value is lo + 2^128 hi (the top bit
+-- of hi is ignored): the two halves of a 32-byte encoding read as wide words.
+fe-from-halves: U128 -> U128 -> Fe
+fe-from-halves lo hi =
+  Fe (low51 (wrapping-u128-to-u64 lo)) (low51 (wrapping-u128-to-u64 (lo >> (51: U32))))
+    (low51 (wrapping-u128-to-u64 ((lo >> (102: U32)) | (hi << (26: U32)))))
+    (low51 (wrapping-u128-to-u64 (hi >> (25: U32))))
+    (low51 (wrapping-u128-to-u64 (hi >> (76: U32))))
+
+-- | Sequential carries with the top carry folded back through 19.
+full: Fe -> Fe
+full a =
+  with (add = WrappingAddU64) in with (mul = WrappingMulU64) in
+  case a of
+    Fe a0 a1 a2 a3 a4 ->
+      let
+        b1 = a1 + (a0 >> (51: U32))
+        b2 = a2 + (b1 >> (51: U32))
+        b3 = a3 + (b2 >> (51: U32))
+        b4 = a4 + (b3 >> (51: U32))
+      in
+      Fe (low51 a0 + (19: U64) * (b4 >> (51: U32))) (low51 b1) (low51 b2) (low51 b3) (low51 b4)
+
+-- | Sequential carries that discard the carry out of the top limb (a multiple of 2^255).
+partial: Fe -> Fe
+partial a =
+  with (add = WrappingAddU64) in
+  case a of
+    Fe a0 a1 a2 a3 a4 ->
+      let
+        b1 = a1 + (a0 >> (51: U32))
+        b2 = a2 + (b1 >> (51: U32))
+        b3 = a3 + (b2 >> (51: U32))
+        b4 = a4 + (b3 >> (51: U32))
+      in
+      Fe (low51 a0) (low51 b1) (low51 b2) (low51 b3) (low51 b4)
+
+-- | Fully reduce into [0, p) without branching: carry twice into [0, 2^255), add 19 and carry,
+-- which exceeds 2^255 exactly when the value was at least p, then add 2^255 - 19 and drop 2^255.
+canonical: Fe -> Fe
+canonical a =
+  with (add = WrappingAddU64) in
+  case full (full a) of
+    Fe a0 a1 a2 a3 a4 -> case full (Fe (a0 + 19) a1 a2 a3 a4) of
+      Fe b0 b1 b2 b3 b4 ->
+        partial (Fe (b0 + 2251799813685229) (b1 + 2251799813685247) (b2 + 2251799813685247)
+          (b3 + 2251799813685247) (b4 + 2251799813685247))
+
+-- | Encode the canonical value as 32 little-endian bytes in fresh storage.
+fe-to-bytes: Fe -> Bytes
+fe-to-bytes a = case canonical a of
+  Fe a0 a1 a2 a3 a4 -> do
+    let out = new 32
+    store-le64 out 0 (a0 | (a1 << (51: U32)))
+    store-le64 out 8 ((a1 >> (13: U32)) | (a2 << (38: U32)))
+    store-le64 out 16 ((a2 >> (26: U32)) | (a3 << (25: U32)))
+    store-le64 out 24 ((a3 >> (39: U32)) | (a4 << (12: U32)))
+    out
+
+-- | Whether the canonical value is odd (the sign used by point encodings).
+fe-is-negative: Fe -> U64
+fe-is-negative a = case canonical a of Fe a0 a1 a2 a3 a4 -> a0 & 1
+
+-- | One when the value is zero modulo p, otherwise zero, computed without branching.
+fe-is-zero: Fe -> U64
+fe-is-zero a =
+  with (sub = WrappingSubU64) in
+  case canonical a of
+    Fe a0 a1 a2 a3 a4 ->
+      let any = a0 | a1 | a2 | a3 | a4 in
+      ((any | ((0: U64) - any)) >> (63: U32)) ^ 1
+
+-- | One when the two values are equal modulo p, otherwise zero.
+fe-equal: Fe -> Fe -> U64
+fe-equal a b = fe-is-zero (a - b)

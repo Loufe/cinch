@@ -1,0 +1,190 @@
+-- | TerminalUi.Key: Charm `bubbles/key` declarative keybindings and
+-- `bubbles/help` single-line & multi-column keybinding help renderer.
+
+import algebra/arithmetic
+import data/bool
+import data/list
+import data/nat
+import data/option hiding (map)
+import data/string hiding (concat, from-i64, from-int, length, sb-is-empty)
+import relation/eq
+import relation/ord
+import terminal-ui/ansi
+import terminal-ui/color (ansi256)
+import terminal-ui/event
+import terminal-ui/layout (align-top)
+import terminal-ui/style (Style, apply-inline, bold, fg, join-horizontal)
+import terminal-ui/style as style
+
+export Binding (..), binding, binding-with-help, set-enabled, is-enabled
+export matches, matches-event, help-pair
+export HelpModel (..), help-new, help-width, help-show-all, help-separator
+export help-short-view, help-full-view, help-view
+
+-- ------------------------------------------------------------------
+-- KeyBinding (bubbles/key)
+-- ------------------------------------------------------------------
+
+data Binding = {
+  keys: List String,
+  help-key: String,
+  help-desc: String,
+  enabled: Bool,
+}
+-- | Create an enabled keybinding matching any of the canonical key strings
+-- (e.g. `["q", "ctrl+c"]`, `["up", "k"]`).
+binding: List String -> Binding
+binding keys = Binding
+  { keys = keys
+  , help-key = join keys "/"
+  , help-desc = ""
+  , enabled = True
+  }
+
+binding-with-help: List String -> String -> String -> Binding
+binding-with-help keys hk hd = Binding
+  { keys = keys
+  , help-key = hk
+  , help-desc = hd
+  , enabled = True
+  }
+
+set-enabled: Bool -> Binding -> Binding
+set-enabled en kb = Binding
+  { keys = kb.keys
+  , help-key = kb.help-key
+  , help-desc = kb.help-desc
+  , enabled = en
+  }
+
+is-enabled: Binding -> Bool
+is-enabled kb = kb.enabled
+
+help-pair: Binding -> (String, String)
+help-pair kb = (kb.help-key, kb.help-desc)
+
+list-contains-str: String -> List String -> Bool
+list-contains-str needle xs = case xs of
+  Nil -> False
+  Cons x rest -> if x == needle then True else list-contains-str needle rest
+
+-- | Whether `ke` matches an enabled `KeyBinding`.
+matches: KeyEvent -> Binding -> Bool
+matches ke kb =
+  if not kb.enabled then False
+  else list-contains-str (key-event-to-string ke) kb.keys
+
+matches-event: Event -> Binding -> Bool
+matches-event ev kb = case ev of
+  Key ke -> matches ke kb
+  _ -> False
+
+-- ------------------------------------------------------------------
+-- Help renderer (bubbles/help)
+-- ------------------------------------------------------------------
+
+data HelpModel = {
+  width: Nat,
+  show-all: Bool,
+  short-sep: String,
+  full-sep: String,
+  ellipsis: String,
+  key-style: Style,
+  desc-style: Style,
+  sep-style: Style,
+}
+help-new: HelpModel
+help-new = HelpModel
+  { width = 80
+  , show-all = False
+  , short-sep = " • "
+  , full-sep = "    "
+  , ellipsis = "…"
+  , key-style = style/new |> fg (ansi256 245) |> bold True
+  , desc-style = style/new |> fg (ansi256 241)
+  , sep-style = style/new |> fg (ansi256 238)
+  }
+
+help-width: Nat -> HelpModel -> HelpModel
+help-width w h = HelpModel
+  { width = w, show-all = h.show-all, short-sep = h.short-sep
+  , full-sep = h.full-sep, ellipsis = h.ellipsis
+  , key-style = h.key-style, desc-style = h.desc-style, sep-style = h.sep-style
+  }
+
+help-show-all: Bool -> HelpModel -> HelpModel
+help-show-all v h = HelpModel
+  { width = h.width, show-all = v, short-sep = h.short-sep
+  , full-sep = h.full-sep, ellipsis = h.ellipsis
+  , key-style = h.key-style, desc-style = h.desc-style, sep-style = h.sep-style
+  }
+
+help-separator: String -> HelpModel -> HelpModel
+help-separator sep h = HelpModel
+  { width = h.width, show-all = h.show-all, short-sep = sep
+  , full-sep = h.full-sep, ellipsis = h.ellipsis
+  , key-style = h.key-style, desc-style = h.desc-style, sep-style = h.sep-style
+  }
+
+filter-enabled: List Binding -> List Binding
+filter-enabled xs = case xs of
+  Nil -> Nil
+  Cons kb rest ->
+    if kb.enabled && byte-length kb.help-desc > 0 then
+      Cons kb (filter-enabled rest)
+    else filter-enabled rest
+
+render-short-entry: HelpModel -> Binding -> String
+render-short-entry h kb =
+  concat-all
+    [apply-inline h.key-style kb.help-key
+    , " "
+    , apply-inline h.desc-style kb.help-desc
+    ]
+
+-- | Render a single-line short help bar truncated cleanly to `hm-width`.
+help-short-view: HelpModel -> List Binding -> String
+help-short-view h bindings =
+  let active = filter-enabled bindings in
+  let sep = apply-inline h.sep-style h.short-sep in
+  let raw = join (map (render-short-entry h) active) sep in
+  if h.width > 0 then truncate h.width h.ellipsis raw else raw
+
+max-key-width: List Binding -> Nat -> Nat
+max-key-width xs best = case xs of
+  Nil -> best
+  Cons kb rest ->
+    let w = visible-width kb.help-key in
+    max-key-width rest (if w > best then w else best)
+
+render-help-column: HelpModel -> List Binding -> String
+render-help-column h col =
+  let active = filter-enabled col in
+  let kw = max-key-width active 0 in
+  let lines = map (\kb ->
+        concat-all
+          [apply-inline h.key-style (pad-right kw kb.help-key)
+          , "  "
+          , apply-inline h.desc-style kb.help-desc
+          ]) active
+  in
+  join-lines lines
+
+intersperse-str: String -> List String -> List String
+intersperse-str sep xs = case xs of
+  Nil -> Nil
+  Cons x Nil -> [x]
+  Cons x rest -> Cons x (Cons sep (intersperse-str sep rest))
+
+-- | Render multi-column full help (one column per inner list of bindings).
+help-full-view: HelpModel -> List (List Binding) -> String
+help-full-view h groups =
+  let cols = map (render-help-column h) groups in
+  let spaced = intersperse-str h.full-sep cols in
+  join-horizontal align-top spaced
+
+-- | Render either `help-short-view` or `help-full-view` based on `hm-show-all`.
+help-view: HelpModel -> List Binding -> List (List Binding) -> String
+help-view h short-keys full-groups =
+  if h.show-all then help-full-view h full-groups
+  else help-short-view h short-keys

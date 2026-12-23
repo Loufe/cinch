@@ -87,11 +87,12 @@ impl Shape {
             Core::DictProj(value, ..) | Core::Proj(value, _)
             | Core::Demand(value, _) | Core::LazyInit(_, value)
             | Core::BoxInit(_, value, _) | Core::BoxGet(value, _)
-            | Core::BoxClear(value, _) | Core::RefSet(_, value, _) => {
+            | Core::BoxClear(value, _) | Core::RefSet(_, value, _)
+            | Core::ClosureIs { closure: value, .. } | Core::ClosureEnv { closure: value, .. } => {
                 self.visit(value, false, scope);
             }
-            Core::Dup(_, _, body) | Core::Drop(_, _, body)
-            | Core::Release { body, .. } => self.visit(body, tail, scope),
+            Core::Dup(_, _, body) | Core::Drop(_, _, body) => self.visit(body, tail, scope),
+            Core::Release(rel) => self.visit(&rel.body, tail, scope),
             Core::Quote { holes, body, .. } => {
                 for hole in holes {
                     self.visit(hole, false, scope);
@@ -127,15 +128,15 @@ impl Shape {
 fn choose_shape(source: &str) -> Shape {
     let program = cinch::driver::check_sources(source, "<shared-fallback-core>")
         .expect("the real source checker lowers the covered matrix to Core");
-    let choose = program.fns.iter().find(|unit| unit.id.0 == "Main.choose")
-        .expect("the actual checked Main.choose unit exists");
+    let choose = program.fns.iter().find(|unit| unit.id.symbol() == "main.choose")
+        .expect("the actual checked main.choose unit exists");
     Shape::of(&choose.body)
 }
 
 fn boolean_matrix(arity: usize) -> String {
     let names: Vec<_> = (0..arity).map(|i| format!("x{i}")).collect();
     let mut source = format!(
-        "module Main where\n  choose :: {}Int\n  choose gate {} = case ({}) of\n",
+        "choose: {}Int\nchoose gate {} = case ({}) of\n",
         "Bool -> ".repeat(arity + 1), names.join(" "), names.join(", "),
     );
     for row in 0..arity {
@@ -143,7 +144,7 @@ fn boolean_matrix(arity: usize) -> String {
             .map(|column| if column == row { "True" } else { "_" }).collect();
         source.push_str(&format!("    ({}) | gate -> {row}\n", patterns.join(", ")));
     }
-    source.push_str(&format!("    _ -> {arity}\n  main :: Int\n  main = 0\n"));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "boolean_matrix"), &[("_n_arity", &(arity).to_string())]));
     source
 }
 
@@ -172,23 +173,7 @@ fn every_guarded_row_result_occurs_once_in_linear_scoped_core() {
 }
 
 fn owned_capture_program() -> String {
-    let mut source = String::from(r#"
-module Main where
-  import Data.String
-  choose :: String -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> String
-  choose payload ga gb gc a b c = case (a, b, c) of
-    (True, _, _) | ga -> string-concat payload ":0"
-    (_, True, _) | gb -> string-concat payload ":1"
-    (_, _, True) | gc -> string-concat payload ":2"
-    _ -> string-concat payload ":3"
-  agrees :: String -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool -> Bool
-  agrees payload ga gb gc a b c =
-    let expected = if a && ga then string-concat payload ":0" else if b && gb then string-concat payload ":1" else if c && gc then string-concat payload ":2" else string-concat payload ":3" in
-    choose payload ga gb gc a b c == expected
-  check-flags :: Bool -> Bool -> Bool -> Bool
-  check-flags a b c =
-    let payload = string-concat "owned" "-capture" in
-"#);
+    let mut source = String::from(common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "owned_capture_program"));
     let triples: Vec<_> = (0..8).map(|bits| {
         (0..3).map(|bit| if bits & (1 << bit) != 0 { "True" } else { "False" })
             .collect::<Vec<_>>().join(" ")
@@ -196,7 +181,7 @@ module Main where
     source.push_str("    ");
     source.push_str(&triples.iter().map(|gates| format!("agrees payload {gates} a b c"))
         .collect::<Vec<_>>().join(" && "));
-    source.push_str("\n  main :: Int\n  main = if ");
+    source.push_str(common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "owned_capture_program_2"));
     source.push_str(&triples.iter().map(|flags| format!("check-flags {flags}"))
         .collect::<Vec<_>>().join(" && "));
     source.push_str(" then 0 else 1\n");
@@ -212,19 +197,7 @@ fn shared_fallback_preserves_all_guard_and_column_truth_combinations_with_owned_
 
 #[test]
 fn numeric_guard_refutation_remains_available_to_later_fallback() {
-    let source = r#"
-module Main where
-  small :: using (x < 5) => (x :: Nat) -> Nat
-  small x = x
-  choose :: Bool -> Bool -> Bool -> Nat -> Nat
-  choose gate a b x = case (a, b) of
-    (True, _) | gate -> 10
-    (_, True) | gate -> 11
-    _ | x >= 5 -> 12
-    _ -> small x
-  main :: Int
-  main = if choose False True True 3 == 3 && choose False True False 7 == 12 && choose False False True 4 == 4 && choose False False False 8 == 12 && choose True True True 9 == 10 && choose True False True 9 == 11 && choose True False False 2 == 2 then 0 else 1
-"#;
+    let source = common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "numeric_guard_refutation_remains_available_to_later_fallback");
     // Evidence-bearing guards may conservatively retain the old path. This
     // tests their consumer, not whether an ineligible path acquired a join.
     assert_eq!(run_source(source).expect("numeric false facts reach the actual fallback obligation"), 0);
@@ -232,15 +205,7 @@ module Main where
 
 #[test]
 fn shared_suffix_cannot_export_an_earlier_rows_pattern_alias() {
-    let source = r#"
-module Main where
-  choose :: Bool -> Bool -> Bool -> Bool -> Int
-  choose gate a b c = case (a, b, c) of
-    (True, rowOnlyPatternAlias, _) | gate -> if rowOnlyPatternAlias then 0 else 1
-    (_, True, _) | gate -> 2
-    (_, _, True) -> if rowOnlyPatternAlias then 3 else 4
-    _ -> 5
-"#;
+    let source = common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "shared_suffix_cannot_export_an_earlier_rows_pattern_alias");
     let error = check_sources(source, "<shared-fallback-alias>")
         .expect_err("a shared later suffix has no earlier row's alias in scope");
     assert!(error.contains("unknown name rowOnlyPatternAlias"),
@@ -249,26 +214,10 @@ module Main where
 
 #[test]
 fn shared_suffix_does_not_launder_linear_capture_use_counts() {
-    let valid = r#"
-module Main where
-  choose :: Bool -> Bool -> Bool -> Bool -> Nat %1 -> Nat
-  choose gate a b c value = case (a, b, c) of
-    (True, _, _) | gate -> value
-    (_, True, _) | gate -> value
-    (_, _, True) -> value
-    _ -> value
-"#;
+    let valid = common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "shared_suffix_does_not_launder_linear_capture_use_counts");
     check_sources(valid, "<shared-fallback-linear>")
         .expect("exclusive incoming edges may each transfer the owned value once");
-    let invalid = r#"
-module Main where
-  choose :: Bool -> Bool -> Bool -> Bool -> Nat %1 -> Nat
-  choose gate a b c value = case (a, b, c) of
-    (True, _, _) | gate -> value
-    (_, True, _) | gate -> value
-    (_, _, True) -> value + value
-    _ -> value
-"#;
+    let invalid = common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "shared_suffix_does_not_launder_linear_capture_use_counts_2");
     let error = check_sources(invalid, "<shared-fallback-linear-duplicate>")
         .expect_err("the shared suffix still consumes its captured linear value twice");
     assert!(error.contains("multiplicity %1") && error.contains("1 to 2 time"),
@@ -277,39 +226,9 @@ module Main where
 
 #[test]
 fn effectful_suffix_preserves_old_scrutinee_but_invalidates_mutable_evidence() {
-    let snapshot = r#"
-module Main where
-  write-false :: forall r. Mut r Nat -> Bool
-  write-false cell = let written = refSet cell 9 in False
-  choose :: forall r. Mut r Nat -> Bool -> Bool -> Bool -> Bool -> Int
-  choose cell gate a b c = case (a, b, c, copyOut cell) of
-    (True, _, _, _) | gate -> 0
-    (_, True, _, _) | gate -> 1
-    (_, _, True, _) | write-false cell -> 2
-    (_, _, _, 0) -> 3
-    _ -> 4
-  exercise :: forall r. Mut r Nat -> Int
-  exercise cell = let result = choose cell False True True True in if result == 3 && copyOut cell == 9 then 0 else 1
-  main :: Int
-  main = exercise (mutBorrow 0)
-"#;
+    let snapshot = common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "effectful_suffix_preserves_old_scrutinee_but_invalidates_mutable_evidence");
     assert_eq!(run_source(snapshot).expect("the shared suffix matches the strict pre-guard snapshot"), 0);
-    let stale = r#"
-module Main where
-  small :: using (x < 5) => (x :: Nat) -> Nat
-  small x = x
-  write-false :: forall r. Mut r Nat -> Bool
-  write-false cell = let written = refSet cell 9 in False
-  choose :: forall r. Mut r Nat -> Bool -> Bool -> Bool -> Bool -> Nat
-  choose cell gate a b c =
-    if copyOut cell < 5 then
-      (case (a, b, c) of
-        (True, _, _) | gate -> 0
-        (_, True, _) | gate -> 1
-        (_, _, True) | write-false cell -> 2
-        _ -> small (copyOut cell))
-    else 0
-"#;
+    let stale = common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "effectful_suffix_preserves_old_scrutinee_but_invalidates_mutable_evidence_2");
     let error = check_sources(stale, "<shared-fallback-stale>")
         .expect_err("sharing cannot resurrect evidence invalidated by a guard write");
     assert!(error.contains("stale evidence") && error.contains("invalidated by the write"),
@@ -318,7 +237,7 @@ module Main where
 
 #[test]
 fn suffix_column_elimination_still_rejects_duplicate_source_binders() {
-    let source = "module Main where\n  choose :: Bool -> Bool -> Bool -> Int\n  choose gate a b = case (a, b) of\n    (True, _) | gate -> 1\n    (alias, alias) -> 2\n";
+    let source = common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "suffix_column_elimination_still_rejects_duplicate_source_binders");
     let error = check_sources(source, "<shared-suffix-duplicate-binder>")
         .expect_err("factoring the first column must not hide a duplicate binder");
     assert!(error.contains("alias") && error.contains("bound twice"), "{error}");
@@ -326,22 +245,19 @@ fn suffix_column_elimination_still_rejects_duplicate_source_binders() {
 
 fn constructor_pair_matrix(constructors: usize) -> String {
     let variants: Vec<_> = (0..constructors)
-        .map(|index| format!("    Variant{index} :: Bool -> Bool -> Shape")).collect();
-    let mut source = format!(
-        "module Main where\n  data Shape where\n{}\n  choose :: Shape -> Shape -> Int\n  choose left right = case (left, right) of\n",
-        variants.join("\n"),
-    );
+        .map(|index| format!("  | Variant{index}: Bool -> Bool -> Shape")).collect();
+    let mut source = common::cinch_corpus::fill(&common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "constructor_pair_matrix"), &[("_p0", &(variants.join("\n")).to_string())]);
     for row in 0..constructors {
-        source.push_str(&format!("    (Variant{row} _ _, Variant{row} _ _) -> {row}\n"));
+        source.push_str(&format!("  (Variant{row} _ _, Variant{row} _ _) -> {row}\n"));
     }
-    source.push_str(&format!("    _ -> {constructors}\n"));
+    source.push_str(&format!("  _ -> {constructors}\n"));
     let checks: Vec<_> = (0..constructors).flat_map(|left| {
         (0..constructors).map(move |right| format!(
             "choose (Variant{left} True False) (Variant{right} False True) == {}",
             if left == right { left } else { constructors },
         ))
     }).collect();
-    source.push_str(&format!("  main :: Int\n  main = if {} then 0 else 1\n", checks.join(" && ")));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "constructor_pair_matrix_2"), &[("_p0", &(checks.join(" && ")).to_string())]));
     source
 }
 
@@ -361,7 +277,7 @@ fn unguarded_constructor_pairs_share_the_real_irrefutable_suffix() {
 
 #[test]
 fn unguarded_prefix_cannot_hide_a_later_explicit_invalid_pattern() {
-    let source = "module Main where\n  choose :: Bool -> Bool -> Int\n  choose left right = case (left, right) of\n    (True, _) -> 0\n    (_, UnknownMatrixConstructor) -> 1\n    _ -> 2\n";
+    let source = common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "unguarded_prefix_cannot_hide_a_later_explicit_invalid_pattern");
     let error = check_sources(source, "<unguarded-suffix-pattern-validation>")
         .expect_err("sharing a suffix must preserve actual constructor validation");
     assert!(error.contains("UnknownMatrixConstructor"), "{error}");
@@ -369,17 +285,6 @@ fn unguarded_prefix_cannot_hide_a_later_explicit_invalid_pattern() {
 
 #[test]
 fn actual_package_body_scope_keeps_owned_fallback_captures_alive() {
-    let source = format!("{}\n{}", include_str!("../../compiler/Cinch.BodyScope.cinch"), r#"
-module Main where
-  import Cinch.BodyScope (body-scope-from-list, body-slot)
-  main :: Int
-  main =
-    let first = string-concat "first" "-owned" in
-    let scope = body-scope-from-list [first, "second", "third", "fourth"] in
-    case (body-slot 0 scope, body-slot 1 scope, body-slot 2 scope, body-slot 3 scope, body-slot 4 scope) of
-      (Some a, Some b, Some c, Some d, None) ->
-        if a == first && b == "second" && c == "third" && d == "fourth" then 0 else 1
-      other -> 2
-"#);
+    let source = format!("{}\n{}", include_str!("../../compiler/cinch/body-scope.cinch"), common::cinch_corpus::source("pattern_matrix_shared_fallbacks", "actual_package_body_scope_keeps_owned_fallback_captures_alive"));
     assert_eq!(run_source(&source).expect("actual package lexical scope reader with owned captures"), 0);
 }

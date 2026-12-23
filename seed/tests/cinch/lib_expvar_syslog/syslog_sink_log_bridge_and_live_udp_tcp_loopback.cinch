@@ -1,0 +1,116 @@
+-- | Live UDP, TCP, sink, and Effect.Log bridge tests for Effect.Syslog.
+import effect/syslog as syslog
+import effect/fs as fs
+import data/bool
+import data/bytes
+import data/list
+import data/machine
+import data/option hiding (from-list, map)
+import data/path (from-string)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, load-le64-at, length, get-u8-at, concat, compare)
+import effect/fs (read)
+import effect/log (Info, Warn, Error, fields, num, flag)
+import effect/net (InvalidArgument)
+import effect/syslog (
+  LogLocal0, LogLocal1, LogLocal2, Rfc3164, Rfc5424, NetError, Closed, dial-udp, dial-tcp, with-sink,
+  with-format, with-hostname, with-pid, with-msgid, close, emerg, alert, crit, err, warning, notice,
+  info, debug, emit-log-record)
+
+-- | Check whether haystack contains needle.
+contains-str: String -> String -> Bool
+contains-str hay needle =
+  let bh = to-bytes hay in
+  let bn = to-bytes needle in
+  contains-loop bh bn 0
+
+-- | Linear substring search over bytes.
+contains-loop: Bytes -> Bytes -> Nat -> Bool
+contains-loop bh bn i =
+  let nh = len bh in
+  let nn = len bn in
+  if nn == 0 then True
+  else if i + nn > nh then False
+  else
+    let sub = new nn in
+    let u = copy-range sub bh 0 i nn in
+    if eq-i64 (compare sub bn) 0 then True
+    else contains-loop bh bn (i + 1)
+
+-- | Append one captured syslog line to a file under IO r.
+append-sink-line: forall (r: Region). String -> String -> [IO r] Result syslog/Error Unit
+append-sink-line path-str line =
+  let p = from-string path-str in
+  let prev = (case read p of
+    Ok bs -> (case from-bytes bs of Some s -> s; None -> "")
+    Err _ -> "") in
+  let next = concat-all [prev, line, "\n"] in
+  case fs/write p (to-bytes next) of
+    Ok _ -> Ok ()
+    Err _ -> Err Closed
+
+-- | Exercise sink, UDP, TCP, close, and Effect.Log bridge.
+main: forall (r: Region). [IO r] Int
+main = let sink-path = "{{sink_path_str}}" in
+  let w-sink = with-pid 777 (with-hostname "node1" (with-sink LogLocal1 "svc" Rfc3164 (append-sink-line sink-path))) in
+  let r1 = emerg w-sink "e0" in
+  let r2 = alert w-sink "e1" in
+  let r3 = crit w-sink "e2" in
+  let r4 = err w-sink "e3" in
+  let r5 = warning w-sink "e4" in
+  let r6 = notice w-sink "e5" in
+  let r7 = info w-sink "e6" in
+  let r8 = debug w-sink "e7" in
+  let w-sink-rfc5424 = with-msgid "LOG1" (with-format Rfc5424 w-sink) in
+  let r9 = emit-log-record w-sink-rfc5424 Warn "slow query" (fields [("ms", num 250), ("ok", flag False)]) in
+  let sink-ok = (case read (from-string sink-path) of
+    Err _ -> False
+    Ok bs -> case from-bytes bs of
+      None -> False
+      Some txt ->
+        contains-str txt "<136>"
+        && contains-str txt "node1 svc[777]: e0"
+        && contains-str txt "<137>"
+        && contains-str txt "<138>"
+        && contains-str txt "<139>"
+        && contains-str txt "<140>"
+        && contains-str txt "<141>"
+        && contains-str txt "<142>"
+        && contains-str txt "<143>"
+        && contains-str txt "node1 svc[777]: e7"
+        && contains-str txt "<140>1 "
+        && contains-str txt " node1 svc 777 LOG1 - {\"fields\":{\"ms\":250,\"ok\":false},\"level\":\"warn\",\"message\":\"slow query\"}") in
+  let bad-udp = (case dial-udp "127.0.0.1" 0 LogLocal0 "app" of
+    Err (NetError InvalidArgument) -> True
+    _ -> False) in
+  let bad-udp2 = (case dial-udp "127.0.0.1" 70000 LogLocal0 "app" of
+    Err (NetError InvalidArgument) -> True
+    _ -> False) in
+  let udp-ok = (case dial-udp "127.0.0.1" {{udp_port}} LogLocal0 "udptest" of
+    Err _ -> False
+    Ok wu0 ->
+      let wu1 = with-pid 1234 (with-hostname "udphost" wu0) in
+      let a = info wu1 "udp-rfc3164-msg" in
+      let wu2 = with-msgid "U54" (with-format Rfc5424 wu1) in
+      let b = err wu2 "udp-rfc5424-msg" in
+      let c = emit-log-record wu2 Error "udp-log-bridge" (fields [("code", num 500)]) in
+      let d = close wu2 in
+      (case (a, b, c, d) of (Ok _, Ok _, Ok _, Ok _) -> True; _ -> False)) in
+  let tcp-ok = (case dial-tcp "127.0.0.1" {{tcp_port}} LogLocal2 "tcptest" of
+    Err _ -> False
+    Ok wt0 ->
+      let wt1 = with-pid 5678 (with-hostname "tcphost" wt0) in
+      let a = notice wt1 "tcp-first\nline" in
+      let wt2 = with-msgid "T54" (with-format Rfc5424 wt1) in
+      let b = emit-log-record wt2 Info "tcp-started" (fields [("port", num 8080)]) in
+      let c = close wt2 in
+      let after-close = (case info wt2 "should-fail" of
+        Err Closed -> True
+        _ -> False) in
+      (case (a, b, c) of (Ok _, Ok _, Ok _) -> after-close; _ -> False)) in
+  if not sink-ok then 10
+  else if not bad-udp then 11
+  else if not bad-udp2 then 12
+  else if not udp-ok then 13
+  else if not tcp-ok then 14
+  else 0

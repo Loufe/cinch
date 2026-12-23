@@ -6,7 +6,7 @@ passed on source revision `97515d7d` in 63.25 seconds. Focused tests and Native
 family gates have not run. No provider, runtime, interface schema or pinned
 revision changes.
 
-The preserved Map producer exported `MutableMap` with `r :: Type` while its
+The preserved Map producer exported `map/Map` with `r :: Type` while its
 closed mutation functions quantified the same parameter as `r :: Region`.
 `nominal_params` previously had no Region role, and nominal headers and private
 resolved contracts both used its default Type classification. Rewriting the
@@ -71,7 +71,7 @@ positive fixture; it is now an ordinary lowercase explicit identity. The next
 run passed all seven genuine source-absent consumers, then correctly rejected a
 public-header mutation at elaboration status 4 rather than the assumed loader
 status 90. Both complete failed epochs and the exact kind diagnostics are
-preserved under `compiler/repros/nominal-region-*`. The maintained test now
+preserved under `3a498ab51:compiler/repros/nominal-region-*`. The maintained test now
 distinguishes this header-authority refusal from contradictory private nominal
 mentions; no compiler or loader check was relaxed. The corrected complete
 focused target passed all seven tests in 272.31 seconds, including both distinct

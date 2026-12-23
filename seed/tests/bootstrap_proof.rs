@@ -7,8 +7,8 @@ fn arithmetic_search_requires_independently_rechecked_evidence() {
         "proof",
         &[
             (
-                "Cinch.Proof.cinch",
-                include_str!("../../compiler/Cinch.Proof.cinch"),
+                "cinch/proof.cinch",
+                include_str!("../../compiler/cinch/proof.cinch"),
             ),
             (
                 "Main.cinch",
@@ -130,7 +130,7 @@ fn arithmetic_search_requires_independently_rechecked_evidence() {
             4,
         ),
     ];
-    // Captured from a valid source byte write where n = bytes-len payload.
+    // Captured from a valid source byte write where n = bytes/len payload.
     // Input order, redundant ranges and aliases used to exhaust search even
     // though 2 < allocated follows from allocated = n + 4 and n >= 0.
     let v = |name: &str| format!(r#"["var","{name}"]"#);
@@ -200,8 +200,8 @@ fn arithmetic_search_requires_independently_rechecked_evidence() {
     ));
     let disjunction = format!(r#"["or",["lt",{x},["int",0]],["gt",{x},["int",0]]]"#);
     let goal = format!(r#"["ne",{x},["int",0]]"#);
-    let left = r#"["farkas",[[1,["case",0,0]],[1,["goal",1]]]]"#;
-    let right = r#"["farkas",[[1,["case",0,0]],[1,["goal",0]]]]"#;
+    let left = r#"["farkas",[[1,["case",0,0]],[1,["goal",0]]]]"#;
+    let right = r#"["farkas",[[1,["case",0,0]],[1,["goal",1]]]]"#;
     packets.push((
         "both split contexts",
         packet(

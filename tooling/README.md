@@ -8,17 +8,18 @@
 | --- | --- |
 | `bootstrap.sh` | Four-stage self-hosting ladder driver (`build`, `smoke`, `check`, `status`, `hydrate`, `cache status\|gc\|clear`, `add-roots`), backed by `tools/cinch-bootstrap` |
 | `shard-ir.sh` | Per-module LLVM IR partitioner and deterministic IR splitter for parallel Clang compilation and linking |
-| `module-build.sh` | Fast incremental, per-module parallel builder (`--fixpoint`, shared cache reuse) for `compiler/*.cinch` |
+| `module-build.sh` | Fast incremental, per-module parallel builder (`--fixpoint`, shared cache reuse) for `compiler/cinch/**/*.cinch` |
 | `setup-git-drivers.sh`, `merge-roots-driver.sh` | One-time git config installer and 3-way set-merge driver for `compiler/pins/*-roots.json` |
 | `integration-train.sh` | CI release train / integration-wave driver (`assemble`, `land`, `status`, `board`, `dispatch`) |
 | `verify-bootstrap.sh` | Frozen-snapshot end-to-end verification across compiler, runtime, tooling, and Stage 3 |
-| `run-bootstrap-ladder.sh` | Type-checks `compiler/*.cinch` modules or runs individual `compiler/programs/Run.*.cinch` rungs |
+| `run-bootstrap-ladder.sh` | Type-checks `compiler/cinch/**/*.cinch` modules or runs individual `compiler/programs/Run.*.cinch` rungs |
 | `run-stage-targets.sh` | Routes portable Rust integration suites through a staged Cinch compiler; `--filter TEST` selects a focused test |
 | `check-compiler-layout.sh` | Guards `compiler/` top-level layout, evidence categories, and stale path references |
 | `profile-build.sh`, `bench-compiler.sh` | Stage build profiler and compiler latency regression harness |
 | `stdlib-bench.sh`, `stdlib-bench-compare.sh` | Native standard-library benchmark driver and paired interleaved comparison tool |
 | `base32-bench.sh`, `compare-base32-encoding.sh` | Base32 benchmark and comparison with byte-frozen source closures |
 | `generate-html-entities.sh`, `render-pem-consumer.sh`, `render-pem-kernels.sh` | Reproducible generated tables and corpus consumers |
+| `strip_redundant_diverges.py` | Removes base library `#[diverges]` markers the seed proves unnecessary, to a fixed point; run `tooling/bootstrap.sh check` afterwards, since the pinned stage 0 seed must still accept the modules the compiler imports |
 | `build_base_artifact.sh` | Builds and admits a current-source base library receipt for staged tests |
 | `generate_unicode_tables.sh`, `generate_unicode_names.sh` | Native Unicode model/source generation and freshness checks |
 | `audit-stdlib-surface.sh` | Audits `design/stdlib-surface.json` against a reference Go SDK |
@@ -39,13 +40,29 @@
 ### Per-module compilation across all stages
 Stages 1, 2, and 3 compile one `.ll` / `.o` unit per compiler module in parallel (without string-bundling `compiler.cinch` or injecting synthetic `CompilerSource` imports):
 
-- **Stage 1 (`seed` → Stage 1):** invokes `seed emit-ir --per-module` to partition LLVM IR by Cinch module (`ir-modules/<Mod>.ll`), compiles modules in parallel with content-addressed `.o` caching, and tracks `base_prelude_sha256` in `stage1/stage.json` so edits to disk-loaded `seed/prelude/` invalidate Stage 1 automatically.
+- **Stage 1 (`seed` → Stage 1):** invokes `seed emit-ir --per-module` to partition LLVM IR by Cinch module (`ir-modules/<Mod>.ll`), compiles modules in parallel with content-addressed `.o` caching, and tracks `base_prelude_sha256` in `stage1/stage.json` so edits to disk-loaded `packages/stdlib/` invalidate Stage 1 automatically.
 - **Stages 2 and 3 (self-hosted):** runs `cinch_bootstrap::module_build` as a parallel DAG of per-module `--emit-object` compiles with `modules.json` receipts. Stage 3 compares each module's `unit.ll` and `layer.cpk` digest against Stage 2 and fails fast before Clang linking if any module diverges.
 - **Decoupled frontend & backend caching:** frontend outputs (`unit.ll`, `layer.cpk`, `delta.json`) are keyed only by compiler binary, base provider identity, module source, roots, and dependency interface/ABI deltas (independent of `-O` level, Clang version, or PGO flags), while compiled `.o` lists are keyed separately per backend (`objects.<backend_key>.json`). Switching `-O1` ↔ `-O2` or `-fprofile-generate` → `-fprofile-use` gets a 0-frontend cache hit.
 
 ```sh
 CINCH_HEAP_LIMIT=2G tooling/bootstrap.sh check -j 2
 ```
+
+### Import scalar provider bitcode
+
+Set `CINCH_SCALAR_IMPORTS=1` for an experimental optimized Stage 2 or 3 build.
+The bootstrap driver verifies the selected provider's LLVM against the receipt
+and package, then uses Clang to make a temporary bitcode module of pure,
+always-inline integer functions and their single-call wrappers. Clang imports
+the implementations it needs while compiling the normal module IR. Calls to
+other functions still link against the provider object. The selected Clang
+must support `-mlink-builtin-bitcode`.
+
+The stage receipt records the mode. Object cache keys include the bitcode
+digest, so changing the mode keeps frontend artifacts reusable when the
+compiler and its inputs are unchanged. Leave the variable unset for the
+ordinary build. Compare cold builds with separate shard caches and the
+same provider, thread count and PGO profile.
 
 ### Shared cross-lane cache and cleanup
 Bootstrap stages and `module-build.sh` automatically share content-addressed artifacts across worktrees/lanes via `CINCH_SHARED_CACHE` (default `~/.cache/cinch-bootstrap`; pass `--no-shared-cache` or `CINCH_SHARED_CACHE=0` to isolate a run). It stores pin-keyed `stage0`/`library-provider` builds, per-module frontend/backend cache entries (`module-cache/`), Clang `.o` objects (`shard-cache/`), reusable PGO profiles (`pgo/`), and the latest verified Stage 3 N-1 seed (`stage3-seed/`).
@@ -74,7 +91,7 @@ CINCH_HEAP_LIMIT=2G tooling/bootstrap.sh build --stage 3 --no-pgo
 Profiles train on the `Text.{Lex,Scan,Parse,Json,Builder}` toolkit workload, merge with `llvm-profdata`, and reuse the newest compatible profile in the shared PGO cache across minor source edits (`--retrain-pgo` forces a fresh profile; `--no-pgo-reuse` requires an exact source-hash match). When a profile is trained from scratch, decoupled frontend caching avoids re-running the Cinch frontend between `-fprofile-generate` and `-fprofile-use`.
 
 ### Fast development builds & N-1 Stage 3 seeding
-For iterating on `compiler/*.cinch` in a feature lane before running a full cold `tooling/bootstrap.sh check` on `main`:
+For iterating on `compiler/cinch/**/*.cinch` in a feature lane before running a full cold `tooling/bootstrap.sh check` on `main`:
 
 ```sh
 # Fast inner-loop per-module build (reuses unchanged modules & .o files from CINCH_SHARED_CACHE)
@@ -89,6 +106,15 @@ tooling/bootstrap.sh --seed-stage3 auto check
 ```
 
 ### Roots management & conflict-free git merge driver
+When a new stdlib API needs a specialization that the pinned library
+does not define, add the request with
+`tooling/bootstrap.sh add-roots requested-roots.json --into compiler/pins/current-library-object-roots.json`.
+The current-base artifact merges these requests with the ordinary roots
+and verifies the merged bytes on admission. The pinned producer still
+reads only `library-object-roots.json`. When the provider advances to a
+revision that implements the API, merge the supported requests into the
+ordinary roots and remove them from the current-only file.
+
 Missing specialization roots discovered during modular builds are recorded in `<out>/discovered-roots.json` (and shared across lanes in `CINCH_SHARED_CACHE/module-roots.json`), and stale non-pinned roots are automatically pruned if a module refuses them. Add newly required roots and install the 3-way set-merge driver once per clone to avoid merge conflicts on `compiler/pins/*-roots.json`:
 
 ```sh

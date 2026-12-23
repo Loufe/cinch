@@ -45,15 +45,12 @@ fn assert_exhausted(out: &Output, line: &str) {
 }
 
 /// Non-tail recursion: each call keeps its frame while `1 + _` waits.
-const DEEP: &str = r#"
-  deep :: Int -> Int
-  deep n = if n == 0 then 0 else 1 + deep (n - 1)
-"#;
+fn deep_src() -> &'static str {
+    common::cinch_corpus::source("exhaustion", "deep")
+}
 
 fn deep_main(depth: &str) -> String {
-    format!(
-        "module Main where\n{DEEP}\n  main :: Int\n  main = if deep {depth} == {depth} then 0 else 1\n"
-    )
+    common::cinch_corpus::fill(&common::cinch_corpus::source("exhaustion", "deep_main"), &[("_n_DEEP", &(deep_src()).to_string()), ("_n_depth", &(depth).to_string())])
 }
 
 #[test]
@@ -90,21 +87,7 @@ fn deep_recursion_inside_a_task_exits_exhausted_stack() {
     // task is a fiber: the fault is recognised on whichever thread is
     // running it, a worker by default and the program's own thread when
     // the budget is one thread.
-    let src = format!(
-        r#"
-module Main where
-{DEEP}
-  work :: forall r. using (io :: Io r) => Unit ->{{Async r, Cancel r, Diverge}} Result LoadError Int
-  work u = withScope $ \s -> do
-    h <- spawn s (\() -> Ok (deep 1000000000000))
-    joinAllOrCancel s h
-
-  main :: Unit ->{{Async r, Cancel r, Diverge}} Int
-  main u = with (io = newIO ()) in case work () of
-    Ok n -> 0
-    Err e -> 2
-"#
-    );
+    let src = common::cinch_corpus::fill(&common::cinch_corpus::source("exhaustion", "deep_recursion_inside_a_task_exits_exhausted_stack"), &[("DEEP", &(deep_src()).to_string())]);
     let (dir, exe) = built("exh_task", &src);
     let out = run_with(&exe, &[]);
     assert_exhausted(&out, "cinch: exhausted: stack");
@@ -115,16 +98,7 @@ module Main where
 
 #[test]
 fn unbounded_allocation_exits_exhausted_heap() {
-    let src = r#"
-module Main where
-  import Data.List
-
-  grow :: Int -> List Int -> Int
-  grow n acc = grow (n + 1) (Cons n acc)
-
-  main :: Unit -> Int
-  main u = grow 0 Nil
-"#;
+    let src = common::cinch_corpus::source("exhaustion", "unbounded_allocation_exits_exhausted_heap");
     let (dir, exe) = built("exh_heap", src);
     let out = run_with(&exe, &[("CINCH_HEAP_LIMIT", "32M")]);
     let stderr = String::from_utf8_lossy(&out.stderr);

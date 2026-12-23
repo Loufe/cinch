@@ -1,20 +1,28 @@
 //! Fresh embedded-family base artifacts; never substitute pinned or shadow sources.
 use std::{collections::{BTreeMap, BTreeSet}, fs, path::{Path, PathBuf}};
-use crate::{bootstrap::{self, BootstrapContext}, bootstrap_interfaces::content_hash, bootstrap_objects::{self, ARTIFACT_ENTRY}, json::{self, Json}, sha256, sys};
+use crate::{bootstrap::{self, BootstrapContext}, bootstrap_interfaces::content_hash, bootstrap_objects::{self}, json::{self, Json}, sha256, sys, toml};
 fn string(value: impl AsRef<Path>) -> Json { Json::Str(value.as_ref().to_string_lossy().into_owned()) }
 fn hash(path: &Path) -> Result<Json, String> { sha256::file_hash(path).map(Json::Str).map_err(|e| format!("hash {}: {e}", path.display())) }
 fn copy(source: &Path, destination: &Path) -> Result<(), String> { if let Some(parent) = destination.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; } fs::copy(source, destination).map(|_| ()).map_err(|e| format!("copy {} -> {}: {e}", source.display(), destination.display())) }
 pub fn missing_list_object_variant(name: &str, code: i32, diagnostics: &str) -> bool {
-    name == "list-string-O" && code == 5 && bootstrap_objects::requested_roots(diagnostics).get("units").and_then(Json::as_array).map_or(false, |units| units.iter().any(|unit| unit.get_str("symbol") == Some("Data.List.is-empty") && unit.get_str("classes") == Some("O")))
+    name == "list-string-O" && code == 5 && bootstrap_objects::requested_roots(diagnostics).get("units").and_then(Json::as_array).map_or(false, |units| units.iter().any(|unit| matches!(unit.get_str("symbol"), Some("data/list.is-empty" | "Data.List.is-empty")) && unit.get_str("classes") == Some("O")))
 }
 /// Build and admit a self-contained current-source epoch in a newly created directory.
 pub fn build(ctx: &BootstrapContext, output: &Path, cargo_target: &Path) -> Result<PathBuf, String> {
+    build_with_compiler(ctx, output, cargo_target, None)
+}
+
+/// Build and admit a current-source epoch, optionally reusing a prebuilt Seed compiler.
+pub fn build_with_compiler(ctx: &BootstrapContext, output: &Path, cargo_target: &Path, prebuilt_compiler: Option<&Path>) -> Result<PathBuf, String> {
     let output = sys::resolve_path(output); let cargo_target = sys::resolve_path(cargo_target);
     if let Some(parent) = output.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
     fs::create_dir(&output).map_err(|e| format!("new artifact directory {}: {e}", output.display()))?;
     let source_files = ctx.override_seed_sources.clone().map(Ok).unwrap_or_else(|| ctx.seed_sources(&ctx.root))?;
     let source_hash = bootstrap::source_hash(&source_files);
-    let environment = BTreeMap::from([("RUST_MIN_STACK".into(), "67108864".into())]);
+    let environment = BTreeMap::from([
+        ("RUST_MIN_STACK".into(), "67108864".into()),
+        ("CINCH_BASE".into(), output.join("base").to_string_lossy().into_owned()),
+    ]);
     let mut commands = Vec::new();
     let mut execute = |command: Vec<String>, cwd: &Path, log: &Path| -> Result<(), String> {
         commands.push(json::obj([("command", Json::Array(command.iter().cloned().map(Json::Str).collect())), ("cwd", string(cwd)), ("log", string(log))]));
@@ -23,21 +31,56 @@ pub fn build(ctx: &BootstrapContext, output: &Path, cargo_target: &Path) -> Resu
     };
     let seed = bootstrap::seed_source_root(&ctx.root);
     let arg = |path: &Path| path.to_string_lossy().into_owned();
-    execute(vec!["cargo".into(), "build".into(), "--locked".into(), "--release".into(), "--bin".into(), "cinch".into(), "--target-dir".into(), arg(&cargo_target)], &seed, &output.join("compiler-build.log"))?;
-    copy(&cargo_target.join("release/cinch"), &output.join("cinch"))?;
-    let package_path = seed.join("prelude/cinch-base.cinchpkg");
-    let package = json::parse_unique(&fs::read_to_string(&package_path).map_err(|e| e.to_string())?).map_err(|e| e.0)?;
+    if let Some(compiler) = prebuilt_compiler {
+        let compiler = sys::resolve_path(compiler);
+        fs::write(output.join("compiler-build.log"), format!("prebuilt compiler: {}\n", compiler.display())).map_err(|e| e.to_string())?;
+        copy(&compiler, &output.join("cinch"))?;
+    } else {
+        execute(vec!["cargo".into(), "build".into(), "--locked".into(), "--release".into(), "--bin".into(), "cinch".into(), "--target-dir".into(), arg(&cargo_target)], &seed, &output.join("compiler-build.log"))?;
+        copy(&cargo_target.join("release/cinch"), &output.join("cinch"))?;
+    }
+    let package_path = bootstrap::base_library_root(&ctx.root).join("package.toml");
+    let package = toml::parse(&fs::read_to_string(&package_path).map_err(|e| e.to_string())?).map_err(|e| e.0)?;
     let mut sources = BTreeMap::new();
     for module in package.get("modules").and_then(Json::as_array).ok_or("base package has no modules")? {
-        let name = module.get_str("name").ok_or("base module has no name")?; let path = module.get_str("path").ok_or("base module has no path")?;
+        let path = module.get_str("path").ok_or("base module has no path")?; let name = module.get_str("name").unwrap_or_else(|| path.strip_suffix(".cinch").unwrap_or(path));
         let relative = format!("base/{path}"); let destination = output.join(&relative);
         copy(&package_path.parent().unwrap().join(path), &destination)?;
         sources.insert(name.to_owned(), json::obj([("path", Json::Str(relative)), ("sha256", hash(&destination)?)]));
     }
-    copy(&package_path, &output.join("base/cinch-base.cinchpkg"))?;
-    let roots = output.join("roots.json"); copy(&ctx.root.join("compiler/pins/library-object-roots.json"), &roots)?;
+    copy(&package_path, &output.join("base/package.toml"))?;
+    let roots = output.join("roots.json");
+    fs::write(&roots, bootstrap_objects::current_library_roots(&ctx.root)?).map_err(|e| e.to_string())?;
+    let roots_doc = json::parse_unique(&fs::read_to_string(&roots).map_err(|e| e.to_string())?).map_err(|e| e.0)?;
+    let base_mods: BTreeSet<String> = sources.keys().cloned().collect();
+    let mut compiler_sources = BTreeMap::new();
+    let comp_cinch_dir = ctx.root.join("compiler/cinch");
+    if comp_cinch_dir.is_dir() {
+        for path in sys::walk_files(&comp_cinch_dir).map_err(|e| format!("walk {}: {e}", comp_cinch_dir.display()))? {
+            if path.extension().and_then(|s| s.to_str()) == Some("cinch") {
+                if let Ok(bytes) = fs::read(&path) {
+                    compiler_sources.insert(path.to_string_lossy().into_owned(), bytes);
+                }
+            }
+        }
+    }
+    let comp_main = ctx.root.join("compiler/Main.cinch");
+    if comp_main.is_file() {
+        if let Ok(bytes) = fs::read(&comp_main) {
+            compiler_sources.insert(comp_main.to_string_lossy().into_owned(), bytes);
+        }
+    }
+    let compiler_sources = if !compiler_sources.is_empty()
+        && ctx.root.join("packages/stdlib/package.toml").is_file()
+    {
+        crate::stdlib_closure::resolve_stdlib_closure(&ctx.root, &compiler_sources)?
+    } else {
+        compiler_sources
+    };
     let library = output.join("library"); fs::create_dir(&library).map_err(|e| e.to_string())?;
-    let entry = library.join("CinchBaseObject.cinch"); fs::write(&entry, ARTIFACT_ENTRY).map_err(|e| e.to_string())?;
+    let entry = library.join("CinchBaseObject.cinch");
+    let entry_bytes = bootstrap_objects::artifact_entry_for_roots(&roots_doc, &base_mods, &compiler_sources);
+    fs::write(&entry, &entry_bytes).map_err(|e| e.to_string())?;
     execute(vec![arg(&output.join("cinch")), "emit-object".into(), arg(&entry), "--object-roots".into(), arg(&roots), "--interface-package-only".into(), "--interface-package-private".into(), "CinchBaseObject".into(), "--opt-level".into(), "2".into(), "-o".into(), arg(&output.join("library.o"))], &library, &output.join("object-build.log"))?;
     let current = ctx.override_seed_sources.clone().map(Ok).unwrap_or_else(|| ctx.seed_sources(&ctx.root))?;
     if bootstrap::source_hash(&current) != source_hash { return Err("compiler/base sources changed during the artifact build".into()); }
@@ -46,7 +89,7 @@ pub fn build(ctx: &BootstrapContext, output: &Path, cargo_target: &Path) -> Resu
     let runtime_authority = crate::runtime_build::build_native_runtime(
         &ctx.root, &runtime_sources, &metadata, &output.join("libcinchruntime.a"),
     )?;
-    let mut retained: BTreeSet<String> = ["cinch", "libcinchruntime.a", "library.o", "library.ll", "library.cpk", "base/cinch-base.cinchpkg", "roots.json", "library/CinchBaseObject.cinch", "compiler-build.log", "runtime-build.log", "object-build.log"].into_iter().map(str::to_owned).collect();
+    let mut retained: BTreeSet<String> = ["cinch", "libcinchruntime.a", "library.o", "library.ll", "library.cpk", "base/package.toml", "roots.json", "library/CinchBaseObject.cinch", "compiler-build.log", "runtime-build.log", "object-build.log"].into_iter().map(str::to_owned).collect();
     for row in sources.values() { retained.insert(row.get_str("path").unwrap().into()); }
     let mut artifacts = BTreeMap::new(); for name in retained { artifacts.insert(name.clone(), hash(&output.join(name))?); }
     let receipt = json::obj([("schema", Json::Int(1)), ("kind", Json::Str("current-base-artifact".into())), ("host", ctx.host.clone()), ("target", metadata.get("target").cloned().ok_or("metadata has no target")?), ("runtime_abi", metadata.get("runtime_abi").cloned().ok_or("metadata has no runtime ABI")?), ("producer", json::obj([("compiler_sha256", artifacts["cinch"].clone()), ("source_sha256", Json::Str(source_hash.clone())), ("mode", Json::Str("fresh-embedded".into())), ("commands", Json::Array(commands)), ("builder_script_sha256", Json::Str(sha256::digest(include_bytes!("base_artifact.rs"))))])), ("runtime", json::obj([("runtime_abi", metadata.get("runtime_abi").unwrap().clone()), ("sha256", artifacts["libcinchruntime.a"].clone()), ("source_sha256", Json::Str(bootstrap::source_hash(&runtime_sources)))])), ("sources", Json::Object(sources.clone())), ("artifacts", Json::Object(artifacts))]);
@@ -55,16 +98,20 @@ pub fn build(ctx: &BootstrapContext, output: &Path, cargo_target: &Path) -> Resu
         .and_then(Json::as_object_mut).expect("provider runtime")
         .insert("build".into(), runtime_authority.receipt().to_json());
     let path = output.join("provider.json"); bootstrap::write_json(&path, &receipt)?; bootstrap_objects::artifact_provider(ctx, &path)?;
-    let string = sources.get("Data.String").ok_or("base has no Data.String")?;
+    let string = sources
+        .get("data/string")
+        .or_else(|| sources.get("Data.String"))
+        .ok_or("base has no data/string (or Data.String)")?;
     let string_bytes = fs::read(output.join(string.get_str("path").unwrap())).map_err(|e| e.to_string())?;
     bootstrap::write_json(&output.join("source-proof.json"), &json::obj([("compiler_source_sha256", Json::Str(source_hash)), ("string_sha256", string.get("sha256").unwrap().clone()), ("string_source_hash", Json::Str(content_hash(&string_bytes))), ("provider_receipt_sha256", hash(&path)?), ("source_shadow_used", Json::Bool(false))]))?;
     Ok(path)
 }
 
 pub fn cli(args: &[String]) -> Result<(), String> {
-    let mut output = None; let mut cargo_target = None; let mut iter = args.iter();
-    while let Some(flag) = iter.next() { match flag.as_str() { "--output" => output = Some(PathBuf::from(iter.next().ok_or("--output requires a path")?)), "--cargo-target" => cargo_target = Some(PathBuf::from(iter.next().ok_or("--cargo-target requires a path")?)), "--help" | "-h" => { println!("Build an admitted fresh embedded current-base artifact\nUsage: build-base-artifact --output NEW_DIRECTORY --cargo-target DIRECTORY"); return Ok(()); }, _ => return Err(format!("unknown argument: {flag}")) } }
-    let path = build(&BootstrapContext::from_env(), &output.ok_or("--output is required")?, &cargo_target.ok_or("--cargo-target is required")?)?; println!("{}", path.display()); Ok(())
+    let mut output = None; let mut cargo_target = None; let mut compiler = None; let mut iter = args.iter();
+    while let Some(flag) = iter.next() { match flag.as_str() { "--output" => output = Some(PathBuf::from(iter.next().ok_or("--output requires a path")?)), "--cargo-target" => cargo_target = Some(PathBuf::from(iter.next().ok_or("--cargo-target requires a path")?)), "--compiler" => compiler = Some(PathBuf::from(iter.next().ok_or("--compiler requires a path")?)), "--help" | "-h" => { println!("Build an admitted fresh embedded current-base artifact\nUsage: build-base-artifact --output NEW_DIRECTORY [--cargo-target DIRECTORY] [--compiler PATH]"); return Ok(()); }, _ => return Err(format!("unknown argument: {flag}")) } }
+    let cargo_target = match cargo_target { Some(p) => p, None if compiler.is_some() => PathBuf::from("."), None => return Err("--cargo-target is required".into()) };
+    let path = build_with_compiler(&BootstrapContext::from_env(), &output.ok_or("--output is required")?, &cargo_target, compiler.as_deref())?; println!("{}", path.display()); Ok(())
 }
 
 #[derive(Debug)]
@@ -197,6 +244,10 @@ pub struct LibraryIr {
 
 /// Authenticate provider LLVM against both its retained receipt and packed object ABI.
 pub fn library_ir(provider: &crate::bootstrap::ProviderInfo) -> Result<LibraryIr, String> {
+    library_ir_bytes(provider).map(|(ir, _)| ir)
+}
+
+pub(crate) fn library_ir_bytes(provider: &crate::bootstrap::ProviderInfo) -> Result<(LibraryIr, Vec<u8>), String> {
     let directory = provider.object.parent().ok_or("invalid provider object path")?;
     let path = sys::resolve_path(&directory.join("library.ll"));
     let expected = provider.identity.get("artifacts").and_then(|a| a.get_str("library.ll"))
@@ -210,5 +261,5 @@ pub fn library_ir(provider: &crate::bootstrap::ProviderInfo) -> Result<LibraryIr
     if metadata.get_str("ir_content_hash") != Some(content_hash(&bytes).as_str()) {
         return Err("selected library LLVM differs from its object ABI".into());
     }
-    Ok(LibraryIr { path, sha256: expected.into() })
+    Ok((LibraryIr { path, sha256: expected.into() }, bytes))
 }

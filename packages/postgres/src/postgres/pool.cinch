@@ -1,0 +1,503 @@
+-- | Dependently-versioned (`ver: Nat`) and access-mode-typed (`access`:
+-- `ReadWrite`, `ReadOnly`, `Replica`) PostgreSQL 19 STM connection pool
+-- (`Pool (r: Region) (ver: Nat) access`) wired onto `effect/sql/backend.Pool`
+-- and `postgres/kernel.decide-pg-checkin`.
+--
+-- Safety highlights:
+--   * Separate typed pool constructors `open-pg-pool-rw`, `open-pg-pool-ro`,
+--     and `open-pg-pool-replica` verify both `min_ver <= actual_ver` AND
+--     `in_hot_standby` / `default_transaction_read_only` on every opened slot!
+--   * Read queries (`pg-pool-query*`) require `PgReadable access =>` (callable
+--     on primary, read-only, and replica pools), while writes (`pg-pool-exec*`,
+--     `pg-with-rw-tx`, `pg-with-serializable-retry`, `pg-pool-repack`) require
+--     `Writable access =>` (compile-time error on `ReadOnly` and `Replica`!).
+--   * `pg-with-ro-tx` runs `BEGIN ... READ ONLY` on any `PgReadable` pool and
+--     yields a `ReadOnlyTx r ver` whose connection is typed `Conn r ver ReadOnly`,
+--     statically preventing any write statement inside a read-only transaction!
+--   * Causal primary-to-replica routing (`pg-replica-read-after`): takes a
+--     `Pool r ver Replica` with `(190000 <= ver) =>` and a `CausalToken Postgres`
+--     from a primary write, runs `WAIT FOR LSN` on the checked-out replica slot,
+--     and executes the read callback on that exact synchronized replica connection!
+
+import algebra/semigroup ((<>))
+import category/functor ((<$>))
+import data/array as array
+import data/bool
+import data/bytes (len-i64)
+import data/bytes-builder (finish, new, push-bytes)
+import data/list
+import data/machine
+import data/nat
+import data/option hiding (map, or-else)
+import data/result (Err, Ok, Result)
+import data/sql/dialect (DoubleQuoteIdent, quote-ident)
+import data/string hiding (concat, from-i64, from-int, length, sb-is-empty)
+import effect/sql/backend (
+  BadConn, CacheEntry, CausalToken, Error, NoRows, Ops, PoolStats, PooledSlot, ProtocolError,
+  RowDecoder, ServerError, StmtCache, TxHandle, bump-schema-epoch, close-pool, insert-stmt,
+  lookup-stmt, open-pool, pool-stats, tx-conn, with-conn, with-savepoint, with-tx
+)
+import effect/sql/backend as backend
+import effect/stm (STM, atomically, tvar-read-io, tvar-write)
+import postgres/conn (
+  Conn, Isolation, Param, PgReadable, PreparedStmt, ReadOnly, ReadWrite, Replica, Serializable,
+  Standby, StmtKey, TxConfig, Writable, alloc-stmt-name, as-readonly, close-pg, connect-pg-replica,
+  connect-pg-ro, connect-pg-rw, exec-prepared, query-prepared, render-begin-sql, wait-for-lsn
+)
+import postgres/conn as conn
+import postgres/io
+import postgres/kernel (
+  ConnState, DestroyConn, DiscardAllAndKeep, ExecDiscardAll, KeepClean, RecvReadyFailed,
+  RecvReadyIdle, RecvReadyTx, ResetGucAndKeep, RollbackAndDiscard, SendPipelineStep, SendSync,
+  TxFailed, TxIdle, TxInBlock, UnlistenAndKeep, decide-pg-checkin, step-wire
+)
+import postgres/types (Postgres)
+import postgres/wire (
+  MsgReadyForQuery, decode-backend-frame, encode-close-stmt, encode-sync, is-serialization-failure
+)
+import postgres/wire as wire
+import relation/eq ((/=), (==))
+import relation/ord ((<), (<=), (>), (>=))
+
+export Pool, Slot, Tx, ReadOnlyTx (..), ro-tx-conn
+export open-pg-rw, open-pg-ro, open-pg-replica
+export close-pg, stats
+export query, query-opt, query-one
+export query-versioned, exec, exec-versioned
+export with-rw-tx, with-ro-tx, with-savepoint, with-serializable-retry
+export replica-read-after, repack
+
+-- | Pooled slot specialization for `Postgres` at dependent version `ver` and access mode `access`.
+type Slot (r: Region) (ver: Nat) access =
+  PooledSlot {
+    conn = Conn r ver access,
+    stmt-key = StmtKey,
+    prepared = PreparedStmt,
+    cancel-token = CancelToken,
+  }
+
+-- | Verified STM connection pool indexed by dependent server version `ver: Nat` and access capability `access`.
+type Pool (r: Region) (ver: Nat) access =
+  backend/Pool {
+    dialect = Postgres,
+    region = r,
+    conn = Conn r ver access,
+    cfg = ConnectConfig r,
+    stmt-key = StmtKey,
+    prepared = PreparedStmt,
+    exec-meta = ExecMeta,
+    server-error = wire/ServerError,
+    tx-opts = TxConfig,
+    cancel-token = CancelToken,
+  }
+
+-- | Active transaction handle on a `Pool r ver access`.
+type Tx (r: Region) (ver: Nat) access =
+  TxHandle {
+    dialect = Postgres,
+    region = r,
+    conn = Conn r ver access,
+    cfg = ConnectConfig r,
+    stmt-key = StmtKey,
+    prepared = PreparedStmt,
+    exec-meta = ExecMeta,
+    server-error = wire/ServerError,
+    tx-opts = TxConfig,
+    cancel-token = CancelToken,
+  }
+
+-- | Narrowed read-only transaction handle whose connection is statically typed `Conn r ver ReadOnly`!
+data ReadOnlyTx (r: Region) (ver: Nat) = {
+  conn: Conn r ver ReadOnly,
+}
+
+-- | Borrow the `Conn r ver ReadOnly` inside a `ReadOnlyTx r ver`.
+ro-tx-conn: forall (r: Region) (ver: Nat). ReadOnlyTx r ver -> Conn r ver ReadOnly
+ro-tx-conn h = h.conn
+
+-- | Close a server-side prepared statement via `'C'` (`Close Statement`) + `'S'` (`Sync`).
+#[diverges]
+close-pg-prepared-on-wire:
+  forall (r: Region) (ver: Nat) access.
+  Conn r ver access ->
+  PreparedStmt ->
+  [IO, STM] Result (Error wire/ServerError) Unit
+close-pg-prepared-on-wire conn prep =
+  let raw = conn/raw conn in
+  if raw-conn-is-broken raw then Ok ()
+  else do
+    cur <- tvar-read-io raw.kstate
+    case step-wire cur SendPipelineStep of
+      None -> Ok ()
+      Some s1 ->
+        case step-wire s1 SendSync of
+          None -> Ok ()
+          Some s2 -> do
+            _ <- atomically (tvar-write raw.kstate s2)
+            let pkt = finish (encode-sync (encode-close-stmt prep.wire-name (new ())))
+            case raw.stream.write-all pkt of
+              Err e -> Err e
+              Ok _ -> drain-until-rfq-loop raw
+
+-- | Read wire frames until `MsgReadyForQuery` restores `WireReady` via `step-wire`.
+#[diverges]
+drain-until-rfq-loop: forall (r: Region). RawConn r -> [IO, STM] Result (Error wire/ServerError) Unit
+drain-until-rfq-loop raw = do
+  buf <- tvar-read-io raw.rx-buf
+  off <- tvar-read-io raw.rx-off
+  case decode-backend-frame buf off of
+    Err msg -> Err (ProtocolError msg)
+    Ok (Some (frame, next-off)) -> do
+      _ <- atomically (tvar-write raw.rx-off next-off)
+      case frame of
+        MsgReadyForQuery tx-st -> do
+          let evt = case tx-st of
+                TxIdle -> RecvReadyIdle
+                TxInBlock -> RecvReadyTx
+                TxFailed -> RecvReadyFailed
+          cur <- tvar-read-io raw.kstate
+          case step-wire cur evt of
+            Some next -> do
+              _ <- atomically (tvar-write raw.kstate next)
+              Ok ()
+            None -> Err (ProtocolError "pg pool: unexpected ReadyForQuery state")
+        _ -> drain-until-rfq-loop raw
+    Ok None ->
+      case raw.stream.read-chunk 4096 of
+        Err e -> Err e
+        Ok chunk ->
+          if len-i64 chunk == 0 then
+            Err (BadConn "pg pool: EOF draining CloseComplete")
+          else do
+            prev <- tvar-read-io raw.rx-buf
+            let merged = finish (push-bytes (push-bytes (new ()) prev) chunk)
+            _ <- atomically (tvar-write raw.rx-buf merged)
+            drain-until-rfq-loop raw
+
+-- | Reset dirty `LISTEN` channels and/or session GUCs strictly following `postgres/kernel.decide-pg-checkin`!
+#[diverges]
+reset-pg-session: forall (r: Region) (ver: Nat) access. Conn r ver access -> [IO, STM] Result (Error wire/ServerError) Unit
+reset-pg-session conn = do
+  let raw = conn/raw conn
+  st <- tvar-read-io raw.kstate
+  let verdict = decide-pg-checkin False st
+  let sql-opt = case verdict of
+        KeepClean -> None
+        UnlistenAndKeep -> Some "UNLISTEN *"
+        ResetGucAndKeep -> Some "RESET ALL"
+        DiscardAllAndKeep -> Some "UNLISTEN *; RESET ALL"
+        RollbackAndDiscard -> Some "ROLLBACK; UNLISTEN *; RESET ALL"
+        DestroyConn -> None
+  case sql-opt of
+    None -> Ok ()
+    Some reset-sql ->
+      case raw-simple-exec raw reset-sql of
+        Err e -> Err e
+        Ok _ -> do
+          cur <- tvar-read-io raw.kstate
+          let cleaned = case step-wire cur ExecDiscardAll of
+                Some next -> next
+                None -> ConnState { ..cur, dirty-listen = False, dirty-guc = False }
+          _ <- atomically (tvar-write raw.kstate cleaned)
+          Ok ()
+
+-- | Construct a `BackendOps` dictionary parameterized by a typed `connect-fn` enforcing `(min_ver, access)` at handshake!
+#[diverges]
+make-pg-backend-ops:
+  forall (r: Region) (ver: Nat) access.
+  (ConnectConfig r -> [IO, STM] Result (Error wire/ServerError) (Conn r ver access, CancelToken)) ->
+  Ops {
+    dialect = Postgres,
+    region = r,
+    conn = Conn r ver access,
+    cfg = ConnectConfig r,
+    stmt-key = StmtKey,
+    prepared = PreparedStmt,
+    exec-meta = ExecMeta,
+    server-error = wire/ServerError,
+    tx-opts = TxConfig,
+    cancel-token = CancelToken,
+  }
+make-pg-backend-ops connect-fn = Ops {
+  dialect = Postgres,
+  connect = connect-fn,
+  ping = \conn -> (\_ -> ()) <$> raw-simple-exec (conn/raw conn) "SELECT 1",
+  close-conn = \conn -> conn/close-pg conn,
+  close-prepared = \conn prep -> close-pg-prepared-on-wire conn prep,
+  begin-tx = \conn tx-cfg -> (\_ -> ()) <$> raw-simple-exec (conn/raw conn) (render-begin-sql tx-cfg),
+  commit-tx = \conn -> (\_ -> ()) <$> raw-simple-exec (conn/raw conn) "COMMIT",
+  rollback-tx = \conn -> (\_ -> ()) <$> raw-simple-exec (conn/raw conn) "ROLLBACK",
+  savepoint = \conn sp -> (\_ -> ()) <$> raw-simple-exec (conn/raw conn) ("SAVEPOINT " <> quote-ident DoubleQuoteIdent sp),
+  rollback-to = \conn sp -> (\_ -> ()) <$> raw-simple-exec (conn/raw conn) ("ROLLBACK TO SAVEPOINT " <> quote-ident DoubleQuoteIdent sp),
+  release-savepoint = \conn sp -> (\_ -> ()) <$> raw-simple-exec (conn/raw conn) ("RELEASE SAVEPOINT " <> quote-ident DoubleQuoteIdent sp),
+  reset-session = \conn -> reset-pg-session conn,
+  cancel-query = \tok -> cancel-pg-query tok,
+  conn-is-broken = \conn -> raw-conn-is-broken (conn/raw conn),
+  conn-tx-phase = \conn -> raw-conn-tx-phase (conn/raw conn),
+  conn-session-dirty = \conn -> raw-conn-is-dirty (conn/raw conn),
+}
+
+-- | Open a verified **primary read-write** pool (`Pool r min-ver ReadWrite`) enforcing `server_version_num >= min-ver`
+-- and `in_hot_standby = off` on every physical connection!
+#[diverges]
+open-pg-rw:
+  forall (r: Region).
+  (min-ver: Nat) ->
+  ConnectConfig r ->
+  U64 ->
+  U64 ->
+  U64 ->
+  [STM] Pool r min-ver ReadWrite
+open-pg-rw min-ver cfg max-open max-idle stmt-cache-cap =
+  open-pool (make-pg-backend-ops (\c -> connect-pg-rw min-ver c None)) cfg max-open max-idle stmt-cache-cap
+
+-- | Open a verified **read-only** pool (`Pool r min-ver ReadOnly`) enforcing `server_version_num >= min-ver`
+-- and `TRANSACTION READ ONLY` on every physical connection!
+#[diverges]
+open-pg-ro:
+  forall (r: Region).
+  (min-ver: Nat) ->
+  ConnectConfig r ->
+  U64 ->
+  U64 ->
+  U64 ->
+  [STM] Pool r min-ver ReadOnly
+open-pg-ro min-ver cfg max-open max-idle stmt-cache-cap =
+  open-pool (make-pg-backend-ops (\c -> connect-pg-ro min-ver c None)) cfg max-open max-idle stmt-cache-cap
+
+-- | Open a verified **hot-standby replica** pool (`Pool r min-ver Replica`) enforcing `server_version_num >= min-ver`
+-- and `in_hot_standby = on` on every physical connection!
+#[diverges]
+open-pg-replica:
+  forall (r: Region).
+  (min-ver: Nat) ->
+  ConnectConfig r ->
+  U64 ->
+  U64 ->
+  U64 ->
+  [STM] Pool r min-ver Replica
+open-pg-replica min-ver cfg max-open max-idle stmt-cache-cap =
+  open-pool (make-pg-backend-ops (\c -> connect-pg-replica min-ver c None)) cfg max-open max-idle stmt-cache-cap
+
+-- | Close all idle and active slots in `pool`.
+#[diverges]
+close-pg: forall (r: Region) (ver: Nat) access. Pool r ver access -> [IO, STM] Unit
+close-pg pool = close-pool pool
+
+-- | Read consistent `PoolStats` metrics from `pool`.
+stats: forall (r: Region) (ver: Nat) access. Pool r ver access -> [STM] PoolStats
+stats pool = pool-stats pool
+
+-- | Resolve or prepare `(sql, param_oids)` in `slot.stmt-cache`, closing any LRU-evicted statement on the wire!
+#[diverges]
+prepare-in-slot:
+  forall (r: Region) (ver: Nat) access.
+  Slot r ver access ->
+  String ->
+  List Param ->
+  [IO, STM] (String, Bool)
+prepare-in-slot slot sql params = do
+  let key = StmtKey { sql = sql, param-oids = array/from-list ((\p -> (p: Param).oid) <$> params) }
+  cache0 <- tvar-read-io slot.stmt-cache
+  case cache0.capacity == 0 of
+    True -> ("", True)
+    False ->
+      case lookup-stmt key cache0 of
+        (Some hit, promoted) -> do
+          _ <- atomically (tvar-write slot.stmt-cache promoted)
+          (hit.wire-name, False)
+        (None, _) -> do
+          wname <- alloc-stmt-name slot.conn
+          let prep = PreparedStmt { wire-name = wname, sql = sql, param-oids = key.param-oids }
+          case insert-stmt key prep cache0 of
+            (cache1, evicted-opt) -> do
+              _ <- atomically (tvar-write slot.stmt-cache cache1)
+              _ <- case evicted-opt of
+                Some old-p -> ignore (close-pg-prepared-on-wire slot.conn old-p)
+                None -> ()
+              (wname, True)
+
+-- | Execute a cached read-only binary Extended Query on any `PgReadable` pool (`ReadWrite`, `ReadOnly`, or `Replica`).
+#[diverges]
+query:
+  forall a (r: Region) (ver: Nat) access.
+  PgReadable access =>
+  Pool r ver access ->
+  String ->
+  List Param ->
+  RowDecoder Postgres a ->
+  [IO, STM] Result (Error wire/ServerError) (List a)
+query pool sql params decoder =
+  with-conn pool (\slot ->
+    case prepare-in-slot slot sql params of
+      (wname, needs-parse) -> do
+        res <- query-prepared slot.conn wname sql needs-parse params decoder
+        _ <- case res of
+          Err (ServerError se) | se.sqlstate == "0A000" -> ignore (bump-schema-epoch pool)
+          _ -> ()
+        res)
+
+-- | Execute a cached read-only binary Extended Query returning `Option a` (`ZeroOrOne`).
+#[diverges]
+query-opt:
+  forall a (r: Region) (ver: Nat) access.
+  PgReadable access =>
+  Pool r ver access ->
+  String ->
+  List Param ->
+  RowDecoder Postgres a ->
+  [IO, STM] Result (Error wire/ServerError) (Option a)
+query-opt pool sql params decoder =
+  case query pool sql params decoder of
+    Err e -> Err e
+    Ok Nil -> Ok None
+    Ok (Cons first _) -> Ok (Some first)
+
+-- | Execute a cached read-only binary Extended Query returning `a` (`ExactlyOne`, or `Err NoRows`).
+#[diverges]
+query-one:
+  forall a (r: Region) (ver: Nat) access.
+  PgReadable access =>
+  Pool r ver access ->
+  String ->
+  List Param ->
+  RowDecoder Postgres a ->
+  [IO, STM] Result (Error wire/ServerError) a
+query-one pool sql params decoder =
+  case query pool sql params decoder of
+    Err e -> Err e
+    Ok Nil -> Err NoRows
+    Ok (Cons first _) -> Ok first
+
+-- | Version-gated cached read query (`PgReadable access =>`, `(req-ver <= ver) =>`).
+#[diverges]
+query-versioned:
+  forall a (r: Region) (ver: Nat) access.
+  PgReadable access =>
+  (req-ver <= ver) =>
+  (req-ver: Nat) ->
+  Pool r ver access ->
+  String ->
+  List Param ->
+  RowDecoder Postgres a ->
+  [IO, STM] Result (Error wire/ServerError) (List a)
+query-versioned _ pool sql params decoder =
+  query pool sql params decoder
+
+-- | Execute a cached mutating statement (`Writable access =>` - compile-time error on `ReadOnly` and `Replica` pools!).
+#[diverges]
+exec:
+  forall (r: Region) (ver: Nat) access.
+  Writable access =>
+  Pool r ver access ->
+  String ->
+  List Param ->
+  [IO, STM] Result (Error wire/ServerError) ExecMeta
+exec pool sql params =
+  with-conn pool (\slot ->
+    case prepare-in-slot slot sql params of
+      (wname, needs-parse) -> exec-prepared slot.conn wname sql needs-parse params)
+
+-- | Version-gated cached mutating statement (`Writable access =>`, `(req-ver <= ver) =>`).
+#[diverges]
+exec-versioned:
+  forall (r: Region) (ver: Nat) access.
+  Writable access =>
+  (req-ver <= ver) =>
+  (req-ver: Nat) ->
+  Pool r ver access ->
+  String ->
+  List Param ->
+  [IO, STM] Result (Error wire/ServerError) ExecMeta
+exec-versioned _ pool sql params =
+  exec pool sql params
+
+-- | Execute `body` inside a read-write database transaction (`Writable access =>` - rejected on `ReadOnly` and `Replica`!).
+#[diverges]
+with-rw-tx:
+  forall a (r: Region) (ver: Nat) access.
+  Writable access =>
+  Pool r ver access ->
+  Isolation ->
+  (Tx r ver access -> [IO, STM] Result (Error wire/ServerError) a) ->
+  [IO, STM] Result (Error wire/ServerError) a
+with-rw-tx pool iso body =
+  let cfg = TxConfig { isolation = iso, read-only = False, deferrable = False } in
+  with-tx pool cfg False body
+
+-- | Execute `body` inside a `BEGIN ... READ ONLY` transaction on any `PgReadable` pool (`ReadWrite`, `ReadOnly`, or `Replica`),
+-- exposing ONLY a `ReadOnlyTx r ver` (`Conn r ver ReadOnly`) so writes inside `body` fail at compile time!
+#[diverges]
+with-ro-tx:
+  forall a (r: Region) (ver: Nat) access.
+  PgReadable access =>
+  Pool r ver access ->
+  Isolation ->
+  Bool ->
+  (ReadOnlyTx r ver -> [IO, STM] Result (Error wire/ServerError) a) ->
+  [IO, STM] Result (Error wire/ServerError) a
+with-ro-tx pool iso deferrable body =
+  let cfg = TxConfig { isolation = iso, read-only = True, deferrable = deferrable } in
+  with-tx pool cfg True (\txh ->
+    let ro-h = ReadOnlyTx { conn = as-readonly (tx-conn txh) } in
+    body ro-h)
+
+-- | Execute `body` inside a nested `SAVEPOINT` on `txh`, recovering `'E'` poisoned blocks on `Err`.
+#[diverges]
+with-savepoint:
+  forall a (r: Region) (ver: Nat) access.
+  Tx r ver access ->
+  (Tx r ver access -> [IO, STM] Result (Error wire/ServerError) a) ->
+  [IO, STM] Result (Error wire/ServerError) a
+with-savepoint txh body = backend/with-savepoint txh body
+
+-- | Execute `body` in a `SERIALIZABLE READ WRITE` transaction (`Writable access =>`), retrying up to `max-attempts` times
+-- on retryable SSI serialization failure (`40001`) or deadlock (`40P01`).
+#[diverges]
+with-serializable-retry:
+  forall a (r: Region) (ver: Nat) access.
+  Writable access =>
+  Pool r ver access ->
+  Nat ->
+  (Tx r ver access -> [IO, STM] Result (Error wire/ServerError) a) ->
+  [IO, STM] Result (Error wire/ServerError) a
+with-serializable-retry pool max-attempts body =
+  case with-rw-tx pool Serializable body of
+    Ok v -> Ok v
+    Err (ServerError se) ->
+      if is-serialization-failure se && max-attempts > 1 then
+        with-serializable-retry pool (max-attempts - 1) body
+      else Err (ServerError se)
+    Err other -> Err other
+
+-- | Causal read-your-writes standby routing (`Standby access =>`, `(190000 <= ver) =>`):
+-- checks out a `Replica` connection on a PostgreSQL 19+ standby pool, runs `WAIT FOR LSN '<lsn>'`
+-- against `causal-tok`, and runs `body` on that synchronized `Conn r ver ReadOnly`!
+#[diverges]
+replica-read-after:
+  forall a (r: Region) (ver: Nat) access.
+  Standby access =>
+  PgReadable access =>
+  (190000 <= ver) =>
+  Pool r ver access ->
+  CausalToken Postgres ->
+  (Conn r ver ReadOnly -> [IO, STM] Result (Error wire/ServerError) a) ->
+  [IO, STM] Result (Error wire/ServerError) a
+replica-read-after replica-pool causal-tok body =
+  with-conn replica-pool (\slot ->
+    case wait-for-lsn slot.conn causal-tok of
+      Err e -> Err e
+      Ok _ -> body (as-readonly slot.conn))
+
+-- | Run PostgreSQL 19 `REPACK` on a `Writable` primary pool (`(190000 <= ver) =>`)!
+#[diverges]
+repack:
+  forall (r: Region) (ver: Nat) access.
+  Writable access =>
+  (190000 <= ver) =>
+  Pool r ver access ->
+  Option String ->
+  Option String ->
+  [IO, STM] Result (Error wire/ServerError) ExecMeta
+repack pool tbl-opt idx-opt =
+  with-conn pool (\slot -> conn/repack slot.conn tbl-opt idx-opt)

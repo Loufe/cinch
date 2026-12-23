@@ -17,6 +17,11 @@ assert len(rows) == 79
 
 header = r'''-- | Independent addressability observations exercise the same method/category decision through every container boundary.
 module Main where
+  import data/array as array
+  import text/json/dynamic as dynamic
+  import data/bytes as bytes
+  import data/string as string
+  import text/json/codec as codec
   import Text.Json.Codec
   import Text.Json.Value
   import Text.Json.Dynamic
@@ -32,27 +37,27 @@ module Main where
 
   -- | Compare a successful complete encoding against an independently observed spelling.
   matches :: Result JsonError Bytes -> String -> Bool
-  matches result expected = case result of Err error -> False; Ok output -> eq-i64 (bytes-compare output (string-to-bytes expected)) 0
+  matches result expected = case result of Err error -> False; Ok output -> eq-i64 (bytes/compare output (string/to-bytes expected)) 0
 
   -- | Count each callback through a private test buffer without storing library continuation state.
   called :: Bytes -> Unit
   called counter =
-    if bytes-len counter > 0 then
-      let count = bytes-get counter 0 in
-      if count < 255 then bytes-set counter 0 (count + 1) else ()
+    if bytes/len counter > 0 then
+      let count = bytes/get counter 0 in
+      if count < 255 then bytes/set counter 0 (count + 1) else ()
     else ()
 
   -- | Model an explicitly addressable-only JSON method over an ordinary bool.
   method-type :: Bytes -> JsonType Bool
-  method-type counter = json-type-with-addressable-encoder json-bool-type (\options value -> let counted = called counter in Ok (string-to-bytes "\"pointer-json\""))
+  method-type counter = codec/type-with-addressable-encoder codec/bool-type (\options value -> let counted = called counter in Ok (string/to-bytes "\"pointer-json\""))
 
   -- | Seal one application field while preserving the containing addressability context.
   record-type :: Bool -> Bytes -> JsonType Bool
-  record-type quoted counter = json-record-type "MethodRecord" (\unit -> False) not [json-field-with "value" (json-field-options False False quoted 0 False JsonFieldDefaultMatch) (method-type counter) (\value -> value) (\next prior -> next)]
+  record-type quoted counter = codec/record-type "MethodRecord" (\unit -> False) not [json-field-with "value" (codec/field-options False False quoted 0 False codec/FieldDefaultMatch) (method-type counter) (\value -> value) (\next prior -> next)]
 
   -- | Select independent method, reporting and quoted-field policies without changing defaults.
-  options :: Bool -> Bool -> Bool -> JsonWriteOptions
-  options methods reporting stringify = json-write-options True False "" "" (json-policies [json-addressable-methods-only methods, json-continue-after-type-errors reporting, json-quote-scalar-fields stringify])
+  options :: Bool -> Bool -> Bool -> codec/WriteOptions
+  options methods reporting stringify = codec/write-options True False "" "" (codec/policies [codec/addressable-methods-only methods, codec/continue-after-type-errors reporting, codec/quote-scalar-fields stringify])
 
 '''
 
@@ -64,16 +69,16 @@ def boolean(value):
 
 def expression(context):
     return {
-        'value': 'json-marshal-with (method-type counter) config value',
-        'pointer': 'json-marshal-with (json-nullable-type (method-type counter)) config (Some value)',
-        'record': 'json-marshal-with (record-type False counter) config value',
-        'record_pointer': 'json-marshal-with (json-nullable-type (record-type False counter)) config (Some value)',
-        'quoted': 'json-marshal-with (record-type True counter) config value',
-        'quoted_pointer': 'json-marshal-with (json-nullable-type (record-type True counter)) config (Some value)',
-        'array': 'json-marshal-with (json-fixed-array-type (method-type counter) 1) config (array-from-list [value])',
-        'array_pointer': 'json-marshal-with (json-nullable-type (json-fixed-array-type (method-type counter) 1)) config (Some (array-from-list [value]))',
-        'slice': 'json-marshal-with (json-list-type (method-type counter)) config [value]',
-        'map': 'json-marshal-with (json-map-type json-string-key (method-type counter)) config (json-map-from-list json-string-key [("value", value)])',
+        'value': 'codec/marshal-with (method-type counter) config value',
+        'pointer': 'codec/marshal-with (codec/nullable-type (method-type counter)) config (Some value)',
+        'record': 'codec/marshal-with (record-type False counter) config value',
+        'record_pointer': 'codec/marshal-with (codec/nullable-type (record-type False counter)) config (Some value)',
+        'quoted': 'codec/marshal-with (record-type True counter) config value',
+        'quoted_pointer': 'codec/marshal-with (codec/nullable-type (record-type True counter)) config (Some value)',
+        'array': 'codec/marshal-with (codec/fixed-array-type (method-type counter) 1) config (array/from-list [value])',
+        'array_pointer': 'codec/marshal-with (codec/nullable-type (codec/fixed-array-type (method-type counter) 1)) config (Some (array/from-list [value]))',
+        'slice': 'codec/marshal-with (codec/list-type (method-type counter)) config [value]',
+        'map': 'codec/marshal-with (json-map-type codec/string-key (method-type counter)) config (codec/map-from-list codec/string-key [("value", value)])',
     }[context]
 
 pieces = [header]
@@ -81,18 +86,18 @@ for at, row in enumerate(rows):
     expected = bytes.fromhex(row['output_hex']).decode()
     pieces.append(f'  -- | Reference observation {at + 1}: {row["context"]}, method/reporting/quoted policies {row["legacy_methods"]}/{row["legacy_errors"]}/{row["legacy_stringify"]}.\n')
     pieces.append(f'  observe{at} :: Unit -> Bool\n  observe{at} unit =\n')
-    pieces.append('    let value = runtime-bool True in\n    let counter = bytes-new 1 in\n')
+    pieces.append('    let value = runtime-bool True in\n    let counter = bytes/new 1 in\n')
     pieces.append(f'    let config = options {boolean(row["legacy_methods"])} {boolean(row["legacy_errors"])} {boolean(row["legacy_stringify"])} in\n')
-    pieces.append(f'    let output = {expression(row["context"])} in\n    matches output {literal(expected)} && (if bytes-len counter > 0 then bytes-get counter 0 == {len(row["calls"])} else False)\n\n')
+    pieces.append(f'    let output = {expression(row["context"])} in\n    matches output {literal(expected)} && (if bytes/len counter > 0 then bytes/get counter 0 == {len(row["calls"])} else False)\n\n')
 # Typed payloads are an explicit interface boundary even when their parent options are addressable.
 pieces.append(r'''  -- | Opaque typed values do not inherit the containing reference's addressability.
   interface-boundary :: Unit -> Bool
   interface-boundary unit =
-    let counter = bytes-new 1 in
-    let payload = json-any-typed (method-type counter) (runtime-bool True) in
-    matches (json-marshal-with json-any-type (json-write-with-addressability json-default-write-options True) payload) "true"
-      && matches (json-marshal-with json-any-type (options False True True) payload) "\"pointer-json\""
-      && (if bytes-len counter > 0 then bytes-get counter 0 == 1 else False)
+    let counter = bytes/new 1 in
+    let payload = dynamic/any-typed (method-type counter) (runtime-bool True) in
+    matches (codec/marshal-with json-any-type (codec/write-with-addressability codec/default-write-options True) payload) "true"
+      && matches (codec/marshal-with json-any-type (options False True True) payload) "\"pointer-json\""
+      && (if bytes/len counter > 0 then bytes/get counter 0 == 1 else False)
 
 ''')
 for group in range(5):

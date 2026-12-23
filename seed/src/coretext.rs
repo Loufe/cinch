@@ -34,7 +34,7 @@
 //! tag), and dictionary slots by slot number. Two runs over the same program
 //! produce identical bytes.
 
-use crate::core::{CPat, Core, FnDef, ForeignPlan, InstanceDef, LocalId, PrimTier, Program, TargetProfile};
+use crate::core::{CPat, Core, FnDef, ForeignPlan, GlobalId, InstanceDef, LocalId, PrimTier, Program, TargetProfile};
 use crate::interface::Iface;
 use crate::repr::Class;
 use sha2::{Digest, Sha256};
@@ -62,6 +62,7 @@ pub enum Stage {
 impl Stage {
     /// Parse a `--stage`/`--dump-core` value. `elaborated` and `solved` are
     /// aliases of `checked` because this compiler's checker fuses the two.
+    #[crate::grows_stack]
     pub fn parse(text: &str) -> Option<Stage> {
         match text {
             "checked" | "elaborated" | "solved" => Some(Stage::Checked),
@@ -124,22 +125,27 @@ impl Signatures {
 
     /// The module a unit belongs to: the longest dotted prefix that is a
     /// declared module, falling back to everything before the last dot.
+    #[crate::grows_stack]
     pub fn module_of(&self, unit: &str) -> String {
         module_of(unit, &self.modules)
     }
 
+    #[crate::grows_stack]
     pub fn insert(&mut self, unit: impl Into<String>, ty: impl Into<String>) {
         self.units.insert(unit.into(), canonical_type(&ty.into()));
     }
 
+    #[crate::grows_stack]
     pub fn get(&self, unit: &str) -> Option<&str> {
         self.units.get(unit).map(String::as_str)
     }
 
+    #[crate::grows_stack]
     pub fn len(&self) -> usize {
         self.units.len()
     }
 
+    #[crate::grows_stack]
     pub fn is_empty(&self) -> bool {
         self.units.is_empty()
     }
@@ -155,7 +161,9 @@ impl Signatures {
             }
             for ty in &iface.exports.types {
                 for ctor in &ty.ctors {
-                    signatures.insert(format!("{}.{}", iface.module, ctor.name), &ctor.scheme);
+                    if !ctor.private {
+                        signatures.insert(format!("{}.{}", iface.module, ctor.name), &ctor.scheme);
+                    }
                 }
             }
         }
@@ -223,6 +231,7 @@ pub struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
+    #[crate::grows_stack]
     pub fn new(stage: Stage, profile: &'a TargetProfile, source_digest: &'a str) -> Context<'a> {
         Context {
             stage,
@@ -244,11 +253,13 @@ impl<'a> Context<'a> {
     }
 }
 
+#[crate::grows_stack]
 fn empty_signatures() -> &'static Signatures {
     static EMPTY: std::sync::LazyLock<Signatures> = std::sync::LazyLock::new(Signatures::empty);
     &EMPTY
 }
 
+#[crate::grows_stack]
 fn empty_rewrites() -> &'static BTreeMap<String, Vec<String>> {
     static EMPTY: std::sync::LazyLock<BTreeMap<String, Vec<String>>> = std::sync::LazyLock::new(BTreeMap::new);
     &EMPTY
@@ -273,8 +284,8 @@ pub fn module_of(unit: &str, modules: &BTreeSet<String>) -> String {
     let _ = end;
     match best {
         Some(prefix) => prefix.to_string(),
-        None => match unit.rsplit_once('.') {
-            Some((module, _)) => module.to_string(),
+        None => match crate::core::QualifiedName::parse(unit) {
+            Some(name) => name.module.to_string(),
             None => String::new(),
         },
     }
@@ -352,7 +363,7 @@ pub fn print_with(program: &Program, ctx: &Context) -> String {
 struct Printer<'a> {
     program: &'a Program,
     ctx: &'a Context<'a>,
-    fns: BTreeMap<String, &'a FnDef>,
+    fns: BTreeMap<GlobalId, &'a FnDef>,
     /// The printed name of every binder in the unit being printed: its
     /// parameters' own names where the artifact records one, and `t<n>` for
     /// every other binder, numbered in first-appearance order.
@@ -362,7 +373,7 @@ struct Printer<'a> {
     next_name: usize,
     /// The unit being printed, for the facts keyed by unit name (its frame
     /// allocation decision).
-    unit: String,
+    unit: Option<GlobalId>,
 }
 
 /// One record of the module body: a function, a dictionary, or a foreign
@@ -374,10 +385,11 @@ enum Record<'a> {
 }
 
 impl<'a> Printer<'a> {
+    #[crate::grows_stack]
     fn new(program: &'a Program, ctx: &'a Context<'a>) -> Self {
         let mut fns = BTreeMap::new();
         for f in &program.fns {
-            fns.entry(f.id.0.clone()).or_insert(f);
+            fns.entry(f.id).or_insert(f);
         }
         Printer {
             program,
@@ -386,34 +398,34 @@ impl<'a> Printer<'a> {
             names: BTreeMap::new(),
             used: BTreeSet::new(),
             next_name: 0,
-            unit: String::new(),
+            unit: None,
         }
     }
 
     fn run(&mut self) -> String {
-        let mut records: Vec<(String, Record<'a>)> = Vec::new();
+        let mut records: Vec<(GlobalId, Record<'a>)> = Vec::new();
         for f in &self.program.fns {
-            if self.ctx.in_scope(&f.id.0) {
-                records.push((f.id.0.clone(), Record::Fn(f)));
+            if self.ctx.in_scope(f.id.as_str()) {
+                records.push((f.id, Record::Fn(f)));
             }
         }
         for instance in &self.program.instances {
-            if self.ctx.in_scope(&instance.id.0) {
-                records.push((instance.id.0.clone(), Record::Instance(instance)));
+            if self.ctx.in_scope(instance.id.as_str()) {
+                records.push((instance.id, Record::Instance(instance)));
             }
         }
         for plan in self.program.foreigns.values() {
             if self.ctx.in_scope(&plan.unit) {
-                records.push((plan.unit.clone(), Record::Foreign(plan)));
+                records.push((GlobalId::new(&plan.unit), Record::Foreign(plan)));
             }
         }
         records.sort_by(|a, b| a.0.cmp(&b.0));
         records.dedup_by(|a, b| a.0 == b.0);
 
-        let printed: BTreeSet<String> = records.iter().map(|(name, _)| name.clone()).collect();
+        let printed: BTreeSet<GlobalId> = records.iter().map(|(name, _)| *name).collect();
         let mut modules: BTreeSet<String> = BTreeSet::new();
         for name in &printed {
-            let module = self.ctx.signatures.module_of(name);
+            let module = self.ctx.signatures.module_of(name.as_str());
             if !module.is_empty() {
                 modules.insert(module);
             }
@@ -439,7 +451,7 @@ impl<'a> Printer<'a> {
         }
         for name in &referenced {
             out.push_str("global ");
-            out.push_str(&ident(name));
+            out.push_str(&ident(name.as_str()));
             out.push('\n');
         }
         for (_, record) in &records {
@@ -454,18 +466,18 @@ impl<'a> Printer<'a> {
 
     /// Names the printed bodies reference but the dump does not define: a
     /// filtered dump declares them so every reference still resolves.
-    fn referenced(&mut self, records: &[(String, Record<'a>)], printed: &BTreeSet<String>) -> BTreeSet<String> {
-        let mut referenced: BTreeSet<String> = BTreeSet::new();
+    fn referenced(&mut self, records: &[(GlobalId, Record<'a>)], printed: &BTreeSet<GlobalId>) -> BTreeSet<GlobalId> {
+        let mut referenced: BTreeSet<GlobalId> = BTreeSet::new();
         for (_, record) in records {
             match record {
                 Record::Fn(f) => {
                     walk_units(&f.body, &mut |name| {
-                        referenced.insert(name.to_string());
+                        referenced.insert(name);
                     });
                 }
                 Record::Instance(instance) => {
                     for method in &instance.methods {
-                        referenced.insert(method.0.clone());
+                        referenced.insert(*method);
                     }
                 }
                 Record::Foreign(_) => {}
@@ -478,13 +490,13 @@ impl<'a> Printer<'a> {
     /// The frame site of local `id` in the unit being printed, when the
     /// stack allocation pass gave it one.
     fn frame_site(&self, id: LocalId) -> Option<&crate::stack::Site> {
-        self.program.frame.get(&self.unit).and_then(|plan| plan.site(id.0))
+        self.program.frame.get(self.unit?.as_str()).and_then(|plan| plan.site(id.0))
     }
 
     fn fn_unit(&mut self, f: &FnDef, out: &mut String) {
         self.reset_names(f);
-        let ty = self.ctx.signatures.get(&f.id.0).unwrap_or("-").to_string();
-        out.push_str(&format!("unit {} :: {}\n", ident(&f.id.0), ty));
+        let ty = self.ctx.signatures.get(&f.id.symbol()).unwrap_or("-").to_string();
+        out.push_str(&format!("unit {} :: {}\n", ident(f.id.as_str()), ty));
         let mut lines = self.fn_annotations(f);
         if !f.params.is_empty() {
             lines.push((rank("params"), format!("@params {}", self.params_line(f))));
@@ -517,7 +529,7 @@ impl<'a> Printer<'a> {
 
     fn body(&mut self, f: &FnDef) -> Node {
         if f.meta.prim_body {
-            if let Some(plan) = self.program.prims.iter().find(|p| p.unit == f.id.0) {
+            if let Some(plan) = self.program.prims.iter().find(|p| p.unit == f.id.symbol()) {
                 if let Some(body) = plan.bodies.get(plan.selected) {
                     return Node::list("prim-body")
                         .child(Node::atom(ident(&body.family)))
@@ -539,7 +551,7 @@ impl<'a> Printer<'a> {
             anns.push((rank("ctor"), format!("@ctor({tag}, {arity}, {data})")));
         }
         if f.meta.prim_body {
-            if let Some(plan) = self.program.prims.iter().find(|p| p.unit == f.id.0) {
+            if let Some(plan) = self.program.prims.iter().find(|p| p.unit == f.id.symbol()) {
                 let tier = match plan.tier {
                     PrimTier::Verified => "verified",
                     PrimTier::Justified => "justified",
@@ -553,7 +565,7 @@ impl<'a> Printer<'a> {
         // `@borrowed` annotation below is `Program::lent`, which is the
         // lending convention a call site uses and is populated for the units
         // this artifact calls through a worker, not for every lending unit.
-        if let Some(modes) = self.program.borrowed.get(&f.id.0) {
+        if let Some(modes) = self.program.borrowed.get(f.id.as_str()) {
             let lendable: Vec<String> = modes
                 .iter()
                 .enumerate()
@@ -564,7 +576,7 @@ impl<'a> Printer<'a> {
                 anns.push((rank("borrow-modes"), format!("@borrow-modes({})", lendable.join(","))));
             }
         }
-        if let Some(lent) = self.program.lent.get(&f.id.0) {
+        if let Some(lent) = self.program.lent.get(f.id.as_str()) {
             let borrowed: Vec<String> = lent
                 .iter()
                 .enumerate()
@@ -575,7 +587,7 @@ impl<'a> Printer<'a> {
                 anns.push((rank("borrowed"), format!("@borrowed({})", borrowed.join(","))));
             }
         }
-        if let Some(plan) = self.program.frame.get(&f.id.0).filter(|p| !p.is_empty()) {
+        if let Some(plan) = self.program.frame.get(f.id.as_str()).filter(|p| !p.is_empty()) {
             // Frame allocation (design/stack-allocation.md): the slots this
             // unit reserves and the bytes they add to its frame.
             anns.push((
@@ -583,7 +595,7 @@ impl<'a> Printer<'a> {
                 format!("@frame({} slot{}, {} bytes)", plan.slot_count(), plural(plan.slot_count()), plan.bytes),
             ));
         }
-        if let Some(facts) = self.program.inline.get(&f.id.0) {
+        if let Some(facts) = self.program.inline.get(f.id.as_str()) {
             // The inliner's copies in this unit (`inline` rule): the sites
             // and the callees their bodies came from.
             let mut callees = facts.callees.clone();
@@ -600,10 +612,10 @@ impl<'a> Printer<'a> {
                 ),
             ));
         }
-        if let Some((base, letters)) = specialisation(&f.id.0) {
+        if let Some((base, letters)) = specialisation(f.id.as_str()) {
             anns.push((rank("specialised"), format!("@specialised({letters}) from {}", ident(&base))));
         }
-        if let Some(rules) = self.ctx.rewrites.get(&f.id.0) {
+        if let Some(rules) = self.ctx.rewrites.get(f.id.as_str()) {
             let mut unique = rules.clone();
             unique.sort();
             unique.dedup();
@@ -640,7 +652,7 @@ impl<'a> Printer<'a> {
     /// guess.
     fn param_types(&self, f: &FnDef) -> Vec<String> {
         let unknown = vec!["-".to_string(); f.params.len()];
-        let Some(scheme) = self.ctx.signatures.get(&f.id.0) else {
+        let Some(scheme) = self.ctx.signatures.get(&f.id.symbol()) else {
             return unknown;
         };
         let Some(domains) = arrow_domains(scheme) else {
@@ -670,7 +682,7 @@ impl<'a> Printer<'a> {
     }
 
     fn instance_unit(&self, instance: &InstanceDef, out: &mut String) {
-        out.push_str(&format!("unit {} :: {}\n", ident(&instance.id.0), instance.class));
+        out.push_str(&format!("unit {} :: {}\n", ident(instance.id.as_str()), instance.class));
         out.push_str(&format!(
             "  @instance(tparams {}, subdicts {})\n",
             instance.tparams, instance.subdict_count
@@ -680,7 +692,7 @@ impl<'a> Printer<'a> {
             .methods
             .iter()
             .enumerate()
-            .map(|(slot, method)| format!("{slot} = {}", ident(&method.0)))
+            .map(|(slot, method)| format!("{slot} = {}", ident(method.as_str())))
             .collect();
         out.push_str(&format!("  static {{{}}}\n", slots.join(", ")));
         out.push_str("end\n");
@@ -695,6 +707,7 @@ impl<'a> Printer<'a> {
         out.push_str("end\n");
     }
 
+    #[crate::grows_stack]
     fn expr(&mut self, e: &Core) -> Node {
         match e {
             Core::Int(value) => Node::list("int").child(Node::atom(value.to_string())),
@@ -713,15 +726,15 @@ impl<'a> Printer<'a> {
             Core::Unit => Node::list("unit"),
             Core::Var(id) => Node::list("local").child(Node::atom(self.local(*id))),
             Core::SpliceVal(index) => Node::list("splice").child(Node::atom(index.to_string())),
-            Core::Global(id, classes) => classes_mark(Node::list("global").child(Node::atom(ident(&id.0))), classes),
+            Core::Global(id, classes) => classes_mark(Node::list("global").child(Node::atom(ident(id.as_str()))), classes),
             Core::Ctor(id, classes) => {
-                let (tag, arity) = match self.fns.get(&id.0).and_then(|f| f.ctor) {
+                let (tag, arity) = match self.fns.get(id).and_then(|f| f.ctor) {
                     Some((tag, arity)) => (tag.to_string(), arity.to_string()),
                     None => ("-".to_string(), "-".to_string()),
                 };
                 classes_mark(
                     Node::list("ctor")
-                        .child(Node::atom(ident(&id.0)))
+                        .child(Node::atom(ident(id.as_str())))
                         .child(Node::atom(tag))
                         .child(Node::atom(arity)),
                     classes,
@@ -743,16 +756,28 @@ impl<'a> Printer<'a> {
                 .child(self.expr(record))
                 .child(Node::atom(field.slot.to_string()))
                 .mark(format!("@class({})", class_text(field.class))),
-            Core::ClosureIs { closure, fn_id, env_len } => Node::list("closure-is")
-                .child(self.expr(closure))
-                .child(Node::atom(ident(&fn_id.0)))
-                .child(Node::atom(env_len.to_string())),
-            Core::ClosureEnv { closure, index, class } => Node::list("closure-env")
-                .child(self.expr(closure))
-                .child(Node::atom(index.to_string()))
-                .mark(format!("@class({})", class_text(*class))),
+            Core::ClosureIs { closure, fn_id, env_len, check_env_len } => {
+                let mut node = Node::list("closure-is")
+                    .child(self.expr(closure))
+                    .child(Node::atom(ident(fn_id.as_str())))
+                    .child(Node::atom(env_len.to_string()));
+                if !*check_env_len {
+                    node = node.mark("@fn-only");
+                }
+                node
+            }
+            Core::ClosureEnv { closure, index, class, borrowed } => {
+                let mut node = Node::list("closure-env")
+                    .child(self.expr(closure))
+                    .child(Node::atom(index.to_string()))
+                    .mark(format!("@class({})", class_text(*class)));
+                if *borrowed {
+                    node = node.mark("@borrowed");
+                }
+                node
+            }
             Core::InstDict(id, args, classes) => {
-                let mut node = Node::list("instdict").child(Node::atom(ident(&id.0)));
+                let mut node = Node::list("instdict").child(Node::atom(ident(id.as_str())));
                 for arg in args {
                     node = node.child(self.expr(arg));
                 }
@@ -770,7 +795,7 @@ impl<'a> Printer<'a> {
                 // unit's next `t<n>`: a closure's parameter can never share a
                 // name with a binder of the unit that builds it. The hoisted
                 // unit's own `@params` line numbers its formals within itself.
-                let arity = match self.fns.get(&fn_id.0) {
+                let arity = match self.fns.get(fn_id) {
                     Some(f) => f.params.len().saturating_sub(env.len()),
                     None => 0,
                 };
@@ -876,7 +901,7 @@ impl<'a> Printer<'a> {
                 }
                 let mut node = Node::list("reuse")
                     .child(Node::atom(self.local(*token)))
-                    .child(Node::atom(ident(&ctor.0)))
+                    .child(Node::atom(ident(ctor.as_str())))
                     .child(arglist);
                 if !already_set.is_empty() {
                     let kept: Vec<String> = already_set.iter().map(|i| i.to_string()).collect();
@@ -884,7 +909,8 @@ impl<'a> Printer<'a> {
                 }
                 node
             }
-            Core::Release { block, moved, rest, token, body } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
                 let mut movedlist = Node::list("moved");
                 for (id, _) in moved {
                     movedlist = movedlist.child(Node::atom(self.local(*id)));
@@ -960,7 +986,7 @@ impl<'a> Printer<'a> {
     /// first-appearance order. Two binders of one unit never share a name, so
     /// a shadowed source binder prints as two distinct `t<n>`.
     fn reset_names(&mut self, f: &FnDef) {
-        self.unit.clone_from(&f.id.0);
+        self.unit = Some(f.id);
         self.names.clear();
         self.used.clear();
         let naming = parameter_naming(f);
@@ -1275,7 +1301,7 @@ fn outermost(text: &str) -> Option<&str> {
 /// A printed node: an atom, or a bracketed form with a head, its `@` marks
 /// and its children. Marks print after the head and before the children so a
 /// node's annotations never look like arguments.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(crate::StackClone, Debug, PartialEq)]
 enum Node {
     Atom(String),
     List { head: String, marks: Vec<String>, tail: Vec<Node> },
@@ -1308,6 +1334,7 @@ impl Node {
     /// (after the head when it has none), so a form's name and its `@`
     /// annotations never trade places: `(global Data.List.map @classes(TT))`,
     /// `(let n1 @class(owned) value body)`.
+    #[crate::grows_stack]
     fn flat(&self) -> String {
         match self {
             Node::Atom(text) => text.clone(),
@@ -1338,6 +1365,7 @@ impl Node {
 /// The widest a node may print on one line, indentation included.
 const LINE_WIDTH: usize = 100;
 
+#[crate::grows_stack]
 fn render(node: &Node, depth: usize, out: &mut String) {
     let pad = "  ".repeat(depth);
     let flat = node.flat();
@@ -1401,24 +1429,25 @@ fn render_body(node: &Node) -> String {
 
 /// Every top-level unit a body references: globals, constructors, foreign
 /// wrappers, hoisted lambdas and dictionary units.
-fn walk_units(body: &Core, f: &mut impl FnMut(&str)) {
+#[crate::grows_stack]
+fn walk_units(body: &Core, f: &mut impl FnMut(GlobalId)) {
     match body {
-        Core::Global(id, _) | Core::Ctor(id, _) => f(&id.0),
+        Core::Global(id, _) | Core::Ctor(id, _) => f(*id),
         Core::Reuse { ctor, args, .. } => {
-            f(&ctor.0);
+            f(*ctor);
             for arg in args {
                 walk_units(arg, f);
             }
         }
-        Core::Foreign(unit) => f(unit),
+        Core::Foreign(unit) => f(GlobalId::new(unit)),
         Core::InstDict(id, args, _) => {
-            f(&id.0);
+            f(*id);
             for arg in args {
                 walk_units(arg, f);
             }
         }
         Core::Lam { fn_id, env, .. } => {
-            f(&fn_id.0);
+            f(*fn_id);
             for value in env {
                 walk_units(value, f);
             }
@@ -1450,7 +1479,7 @@ fn walk_units(body: &Core, f: &mut impl FnMut(&str)) {
             walk_units(dict, f)
         }
         Core::ClosureIs { closure, fn_id, .. } => {
-            f(&fn_id.0);
+            f(*fn_id);
             walk_units(closure, f);
         }
         Core::App(callee, args) => {
@@ -1487,7 +1516,7 @@ fn walk_units(body: &Core, f: &mut impl FnMut(&str)) {
             walk_units(value, f)
         }
         Core::RefSet(_, value, _) => walk_units(value, f),
-        Core::Release { body, .. } => walk_units(body, f),
+        Core::Release(rel) => { let body = &rel.body; walk_units(body, f) },
         Core::Quote { holes, body, .. } => {
             for hole in holes {
                 walk_units(hole, f);
@@ -1535,6 +1564,7 @@ struct Parsed {
 
 /// Read a Core file's structure. Every violation the reader finds becomes an
 /// [`Error`]; `None` means the file was not readable at all.
+#[crate::grows_stack]
 fn parse(text: &str, errors: &mut Vec<Error>) -> Option<Parsed> {
     let lines: Vec<&str> = text.lines().collect();
     // The reader reports the line it rejects, so every finding carries the
@@ -1850,6 +1880,7 @@ fn parse_params(text: &str, unit: &str, errors: &mut Vec<Error>) -> Vec<String> 
     names
 }
 
+#[crate::grows_stack]
 fn parse_statics(text: &str, unit: &str, errors: &mut Vec<Error>) -> Vec<(u64, String)> {
     let text = text.trim();
     let Some(inner) = text.strip_prefix('{').and_then(|rest| rest.strip_suffix('}')) else {
@@ -1950,6 +1981,7 @@ impl Sx {
         self.chars[self.pos.min(self.chars.len())..].iter().collect()
     }
 
+    #[crate::grows_stack]
     fn node(&mut self) -> Result<Node, String> {
         self.skip();
         match self.peek() {
@@ -2227,6 +2259,7 @@ pub struct Error {
 }
 
 impl Error {
+    #[crate::grows_stack]
     fn new(unit: &str, path: &str, message: impl Into<String>) -> Error {
         Error {
             unit: unit.to_string(),
@@ -2449,6 +2482,7 @@ struct JoinScope {
 /// somewhere else is refused. A jump never crosses a lambda or a quotation's
 /// retained body: both are separate code units, and their joins are not in
 /// scope.
+#[crate::grows_stack]
 fn check_joins(
     node: &Node,
     joins: &mut Vec<JoinScope>,
@@ -2598,6 +2632,7 @@ struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
+    #[crate::grows_stack]
     fn expr(&mut self, node: &Node, scope: &mut Vec<String>, unit: &str, path: &str, errors: &mut Vec<Error>) {
         self.report.expressions += 1;
         let Node::List { head, marks, tail } = node else {
@@ -2848,6 +2883,7 @@ impl<'a> Checker<'a> {
     /// A dictionary projection: its dictionary operand, slot and class. When
     /// the operand is a static `instdict`, the slot must exist in that unit's
     /// printed slot table and the class must be the one that unit implements.
+    #[crate::grows_stack]
     fn dictproj(&mut self, tail: &[Node], scope: &mut Vec<String>, unit: &str, path: &str, errors: &mut Vec<Error>) {
         self.report.projections += 1;
         let Some(Node::List { head, tail: dict, .. }) = tail.first() else {
@@ -2942,6 +2978,7 @@ fn atom_at<'a>(
     }
 }
 
+#[crate::grows_stack]
 fn pattern_binders(pattern: &Node, scope: &mut Vec<String>) {
     match pattern {
         Node::Atom(text) if text == "_" => {}
@@ -3119,6 +3156,7 @@ fn diff_body(path: &str, left: Option<&Node>, right: Option<&Node>) -> Option<St
     }
 }
 
+#[crate::grows_stack]
 fn diff_node(left: &Node, right: &Node, path: String) -> Option<String> {
     match (left, right) {
         (Node::Atom(a), Node::Atom(b)) => {
@@ -3195,6 +3233,7 @@ pub struct Rng {
 }
 
 impl Rng {
+    #[crate::grows_stack]
     pub fn new(start: Pos, end: Pos) -> Rng {
         Rng { start, end }
     }
@@ -3243,7 +3282,7 @@ impl HeaderKind {
 }
 
 /// One header line and the value it declares.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub struct HeaderLine {
     pub kind: HeaderKind,
     pub value: String,
@@ -3280,14 +3319,14 @@ pub struct Atom {
 }
 
 /// A child of a form: a nested form, or an atom.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub enum Item {
     Atom(Atom),
     Form(Box<Form>),
 }
 
 /// One expression node: a form's keyword, its marks and its children.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub struct Form {
     /// The form's keyword (`app`, `let`, `local`, ...); for an atom node, the
     /// atom's text.
@@ -3324,6 +3363,7 @@ impl Form {
     }
 
     /// This node and every nested form, in source order.
+    #[crate::grows_stack]
     pub fn walk<'a>(&'a self, out: &mut Vec<&'a Form>) {
         out.push(self);
         for child in &self.children {
@@ -3379,7 +3419,7 @@ impl RefKind {
 
 /// A `(local x)`, `(global X)`, `(ctor X ...)`, `(prim p)` or
 /// `(foreign "s")` reference.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub struct Ref {
     pub kind: RefKind,
     /// The name the reference prints, quoted atoms unquoted.
@@ -3428,7 +3468,7 @@ impl LiteralKind {
 }
 
 /// A printed literal and its text.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub struct Literal {
     pub kind: LiteralKind,
     /// The printed payload (`1`, `"abc"`, `true`), quotes included.
@@ -3456,7 +3496,7 @@ pub struct ClassOccurrence {
 }
 
 /// A `@params` entry: `name :: type @class`.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub struct Param {
     pub name: String,
     pub name_range: Rng,
@@ -3474,7 +3514,7 @@ pub struct StaticSlot {
 }
 
 /// One `unit NAME :: TYPE` record and the body it prints.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 pub struct Unit {
     pub name: String,
     pub name_range: Rng,
@@ -3516,7 +3556,7 @@ impl Unit {
 }
 
 /// Everything the server reads from one Core file.
-#[derive(Clone, Debug, Default)]
+#[derive(crate::StackClone, Debug, Default)]
 pub struct Syntax {
     pub header: Vec<HeaderLine>,
     pub units: Vec<Unit>,
@@ -3598,6 +3638,7 @@ fn annotation_in(message: &str) -> Option<String> {
 }
 
 /// The range of the form whose structural path is `path`.
+#[crate::grows_stack]
 fn find_path(form: &Form, path: &str) -> Option<Rng> {
     if form.path == path {
         return Some(form.range);
@@ -3623,6 +3664,7 @@ struct Source {
 }
 
 impl Source {
+    #[crate::grows_stack]
     fn new(text: &str) -> Source {
         let chars: Vec<char> = text.chars().collect();
         let mut starts = vec![0usize];
@@ -3729,6 +3771,7 @@ struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
+    #[crate::grows_stack]
     fn new(src: &'a Source, line: usize, col: usize) -> Cursor<'a> {
         Cursor { src, line, col }
     }
@@ -3754,6 +3797,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    #[crate::grows_stack]
     fn offset(&self) -> usize {
         self.src.offset(self.line, self.col)
     }
@@ -3866,6 +3910,7 @@ fn parse_mark(src: &Source, cursor: &mut Cursor) -> Mark {
 
 /// Read one expression node. `path` is the structural path the verifier gives
 /// the node's position.
+#[crate::grows_stack]
 fn parse_form(
     src: &Source,
     syn: &mut Syntax,
@@ -4320,7 +4365,7 @@ pub struct Hover {
 }
 
 /// A local a body binds, with the annotation the printer gave it.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 struct Binder {
     name: String,
     detail: String,
@@ -4372,6 +4417,7 @@ pub fn hover(text: &str, line: u32, column: u32) -> Option<Hover> {
 }
 
 /// The hover for a node, given the locals its enclosing forms bind.
+#[crate::grows_stack]
 fn hover_form(
     syn: &Syntax,
     unit: &Unit,
@@ -4626,6 +4672,7 @@ fn binder_markdown(name: &str, binder: Option<&Binder>) -> String {
 /// The locals a pattern binds, by the rule the verifier uses: a `con` pattern
 /// binds its fields, an `int`/`nat` pattern binds nothing, and any other list
 /// head is a variable.
+#[crate::grows_stack]
 fn form_pattern_binders(pattern: &Form, unit: &Unit, out: &mut Vec<Binder>) {
     if pattern.atom {
         if pattern.head != "_" {
@@ -4865,7 +4912,7 @@ mod tests {
     #[test]
     fn parameter_names_keep_meaningful_names_and_number_the_rest() {
         let unit = |params: &[&str]| FnDef {
-            id: crate::core::GlobalId("Main.f".to_string()),
+            id: crate::core::GlobalId::new("Main.f"),
             params: params.iter().map(|name| name.to_string()).collect(),
             body: Core::Unit,
             prim: None,
@@ -4891,9 +4938,10 @@ mod tests {
 
     #[test]
     fn shadowed_binders_print_as_distinct_dense_names() {
-        let (text, _) = checked_dump(
-            "module Main where\n  shadow :: Int -> Int\n  shadow x = let x = x + 1 in case x of\n    n -> let n = n + 1 in n\n  main :: Int\n  main = shadow 1\n",
-        );
+        let (text, _) = checked_dump(crate::cinch_corpus::source(
+            "src_coretext",
+            "shadowed_binders_print_as_distinct_dense_names",
+        ));
         // The parameter is `t0`, and the two shadowing binders are `t1` and
         // `t2`: one name per binder, numbered by first appearance.
         assert!(text.contains("@params t0 :: Int @obj"), "{text}");
@@ -4956,7 +5004,7 @@ mod tests {
             .spawn(move || {
                 let (program, ifaces) =
                     crate::driver::check_sources_ifaces(&src, "test.cinch").expect("check");
-                let modules: BTreeSet<String> = ["Main".to_string()].into_iter().collect();
+                let modules: BTreeSet<String> = ["main".to_string()].into_iter().collect();
                 let profile = TargetProfile::native();
                 let text = dump(
                     &program,
@@ -4976,15 +5024,16 @@ mod tests {
 
     #[test]
     fn a_checked_dump_prints_the_header_units_and_sorted_records() {
-        let (text, _ifaces) = checked_dump(
-            "module Main where\n  zed :: Int\n  zed = 1\n  alpha :: Int\n  alpha = zed\n  main :: Int\n  main = alpha\n",
-        );
+        let (text, _ifaces) = checked_dump(crate::cinch_corpus::source(
+            "src_coretext",
+            "a_checked_dump_prints_the_header_units_and_sorted_records",
+        ));
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "core 1");
-        assert_eq!(lines[1], "module Main");
+        assert_eq!(lines[1], "module main");
         assert!(lines[2].starts_with("source sha256:"), "{}", lines[2]);
         assert_eq!(lines[2].len(), "source sha256:".len() + 64);
-        // Sorted by canonical name: Main.alpha before Main.main before Main.zed.
+        // Sorted by canonical name: main.alpha before main.main before main.zed.
         let units: Vec<&str> = lines
             .iter()
             .filter_map(|line| line.strip_prefix("unit "))
@@ -4993,11 +5042,12 @@ mod tests {
         let mut sorted = units.clone();
         sorted.sort();
         assert_eq!(units, sorted);
-        assert!(units.contains(&"Main.alpha"));
+        assert!(units.contains(&"main.alpha"));
         // Determinism: printing the same program twice is the same text.
-        let (again, _) = checked_dump(
-            "module Main where\n  zed :: Int\n  zed = 1\n  alpha :: Int\n  alpha = zed\n  main :: Int\n  main = alpha\n",
-        );
+        let (again, _) = checked_dump(crate::cinch_corpus::source(
+            "src_coretext",
+            "a_checked_dump_prints_the_header_units_and_sorted_records_2",
+        ));
         assert_eq!(text, again);
         // And the reader accepts it.
         let report = verify(&text).expect("the dump verifies");
@@ -5008,7 +5058,10 @@ mod tests {
     #[test]
     fn print_without_signatures_leaves_the_type_slot_empty() {
         let (program, ifaces) = {
-            let src = "module Main where\n  main :: Int\n  main = 0\n";
+            let src = crate::cinch_corpus::source(
+                "src_coretext",
+                "print_without_signatures_leaves_the_type_slot_empty",
+            );
             std::thread::Builder::new()
                 .stack_size(64 * 1024 * 1024)
                 .spawn(move || crate::driver::check_sources_ifaces(src, "test.cinch").expect("check"))
@@ -5017,11 +5070,11 @@ mod tests {
                 .expect("thread")
         };
         let profile = TargetProfile::native();
-        let modules: BTreeSet<String> = ["Main".to_string()].into_iter().collect();
+        let modules: BTreeSet<String> = ["main".to_string()].into_iter().collect();
         let mut ctx = Context::new(Stage::Checked, &profile, "digest");
         ctx.modules = Some(&modules);
         let text = print_with(&program, &ctx);
-        assert!(text.contains("unit Main.main :: -\n"), "{text}");
+        assert!(text.contains("unit main.main :: -\n"), "{text}");
         let digest = source_digest(&ifaces, &modules);
         assert_eq!(digest.len(), 64);
         assert_ne!(digest, source_digest(&ifaces, &BTreeSet::new()));

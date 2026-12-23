@@ -9,25 +9,9 @@ fn quote(text:&str)->String {
 #[test]
 fn private_observations_close_over_the_kernel_and_actual_buffer_identity() {
     let source=common::project("observation_contract_producer",&[
-        ("A.cinch",r#"module A where
-  export take-at, copy-size, make-positive, read-positive, not-portable
-  foreign import ccall "cinch.runtime.bytesLen" extent :: Bytes -> Nat
-  take-at :: using (i < extent b) => (b :: Bytes) -> (i :: Nat) -> Nat
-  take-at b i = i
-  copy-size :: (b :: Bytes) -> refined (r == extent b) Nat
-  copy-size b = extent b
-  type PositiveBytes = refine (b :: Bytes) with extent b > 0
-  make-positive :: using (extent b > 0) => (b :: Bytes) -> PositiveBytes
-  make-positive b = b
-  read-positive :: PositiveBytes -> refined (r > 0) Nat
-  read-positive b = extent b
-  bytes-len :: Nat -> Nat
-  bytes-len n = n
-  not-portable :: using (bytes-len n > 0) => (n :: Nat) -> Nat
-  not-portable n = n
-"#),
-        ("Facade.cinch","module Facade where\n  import A (take-at as at, copy-size, make-positive, read-positive)\n  export at, copy-size, make-positive, read-positive\n"),
-        ("Main.cinch","module Main where\n  import Facade\n  main :: Int\n  main = 0\n"),
+        ("A.cinch",common::cinch_corpus::source("interface_byte_observations", "private_observations_close_over_the_kernel_and_actual_buffer_identity")),
+        ("Facade.cinch",common::cinch_corpus::source("interface_byte_observations", "private_observations_close_over_the_kernel_and_actual_buffer_identity_10")),
+        ("Main.cinch",common::cinch_corpus::source("interface_byte_observations", "private_observations_close_over_the_kernel_and_actual_buffer_identity_2")),
     ]);
     common::check_library_fixture_native(&source,"Main.cinch").expect("check and emit real observation contracts");
     let a=Iface::from_json(&std::fs::read_to_string(source.join("build/A.cinchif" )).unwrap()).unwrap();
@@ -43,15 +27,15 @@ fn private_observations_close_over_the_kernel_and_actual_buffer_identity() {
     let measure=&ordinary.measures[0];
     assert_eq!(measure.identity,"A.bytes-len");
     assert_eq!(measure.resolved.scheme,"(Nat -> Nat)");
-    assert!(a.exports.values.iter().all(|v|v.name!="bytes-len"),"private measure body does not grant a source name");
+    assert!(a.exports.values.iter().all(|v|v.name!="len"),"private measure body does not grant a source name");
     assert_eq!(measure.total_body.get("A.bytes-len").unwrap().body,cinch::total::Expr::Local(0));
     let dir=common::project("observation_contract_consumer",&[
-        ("Cinch.Check.cinch",include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.Resolve.cinch",include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Contracts.cinch",include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch",include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Interface.cinch",include_str!("../../compiler/Cinch.Interface.cinch")),
-        ("Cinch.Inputs.cinch",include_str!("../../compiler/Cinch.Inputs.cinch")),
+        ("cinch/check.cinch",include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/resolve.cinch",include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/contracts.cinch",include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch",include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/interface.cinch",include_str!("../../compiler/cinch/interface.cinch")),
+        ("cinch/inputs.cinch",include_str!("../../compiler/cinch/inputs.cinch")),
         ("Main.cinch",include_str!("../../compiler/programs/Run.ImportedPreconditions.cinch")),
     ]);
     let mut rows=Vec::new();
@@ -65,16 +49,16 @@ fn private_observations_close_over_the_kernel_and_actual_buffer_identity() {
     rows.sort();std::fs::write(dir.join("interfaces.json"),format!("{{\"schema\":1,\"interfaces\":[{}]}}",rows.join(","))).unwrap();
     let exe=common::build(&dir,"Main.cinch","observation-contracts").expect("build real imported observation contract checker");
     for (name,body,status) in [
-        ("checked result closes private primitive","safe :: Bytes -> Nat -> Nat\n  safe b i = let n = copy-size b in if i < n then at b i else 0",0),
-        ("wrong buffer cannot borrow size","bad :: Bytes -> Bytes -> Nat -> Nat\n  bad b c i = let n = copy-size c in if i < n then at b i else 0",4),
-        ("unchecked bound cannot discharge condition","bad :: Bytes -> Nat\n  bad b = at b 0",4),
-        ("private buffer refinement survives facade","safe :: Bytes -> Nat\n  safe b = let n = copy-size b in if n > 0 then read-positive (make-positive b) else 0",0),
-        ("private refinement requires its proof","bad :: Bytes -> Nat\n  bad b = read-positive (make-positive b)",4),
-        ("private primitive remains hidden","bad :: Bytes -> Nat\n  bad b = extent b",4),
-        ("private type remains hidden","bad :: PositiveBytes -> Nat\n  bad b = 0",4),
-        ("wire operation is not source binding","bad :: (b :: Bytes) -> refined (out == b.bytesLen b) Nat\n  bad b = 0",4),
+        ("checked result closes private primitive",common::cinch_corpus::source("interface_byte_observations", "private_observations_close_over_the_kernel_and_actual_buffer_identity_11"),0),
+        ("wrong buffer cannot borrow size",common::cinch_corpus::source("interface_byte_observations", "private_observations_close_over_the_kernel_and_actual_buffer_identity_12"),4),
+        ("unchecked bound cannot discharge condition",common::cinch_corpus::source("interface_byte_observations", "private_observations_close_over_the_kernel_and_actual_buffer_identity_3"),4),
+        ("private buffer refinement survives facade",common::cinch_corpus::source("interface_byte_observations", "private_observations_close_over_the_kernel_and_actual_buffer_identity_4"),0),
+        ("private refinement requires its proof",common::cinch_corpus::source("interface_byte_observations", "private_observations_close_over_the_kernel_and_actual_buffer_identity_5"),4),
+        ("private primitive remains hidden",common::cinch_corpus::source("interface_byte_observations", "private_observations_close_over_the_kernel_and_actual_buffer_identity_6"),4),
+        ("private type remains hidden",common::cinch_corpus::source("interface_byte_observations", "private_observations_close_over_the_kernel_and_actual_buffer_identity_7"),4),
+        ("wire operation is not source binding",common::cinch_corpus::source("interface_byte_observations", "private_observations_close_over_the_kernel_and_actual_buffer_identity_8"),4),
     ]{
-        let input=format!("module Main where\n  import Facade (at, copy-size, make-positive, read-positive)\n  {body}\n  main :: Int\n  main = 0\n");
+        let input=common::cinch_corpus::fill(&common::cinch_corpus::source("interface_byte_observations", "private_observations_close_over_the_kernel_and_actual_buffer_identity_9"), &[("_n_body", &(body).to_string())]);
         std::fs::write(dir.join("source.cinch"),&input).unwrap();
         let result=std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
         let report=common::read_output(&dir,"imported-report.txt");

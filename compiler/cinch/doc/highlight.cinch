@@ -1,0 +1,139 @@
+-- | cinch/doc/highlight: HTML syntax highlighting for Cinch source snippets
+-- and fenced code blocks in Markdown documentation.
+
+import algebra/semigroup ((<>))
+import data/bool (not)
+import data/char (is-ascii-alpha, is-ascii-alpha-numeric, is-ascii-digit)
+import data/list (List, map, reverse)
+import data/string (pack, unpack)
+import text/scan (join, string-drop, string-lines, string-starts-with, string-strip)
+
+export highlight-cinch-html, highlight-markdown-html, escape-html
+
+is-keyword: String -> Bool
+is-keyword word = case word of
+  "module" -> True
+  "import" -> True
+  "export" -> True
+  "data" -> True
+  "codata" -> True
+  "effect" -> True
+  "class" -> True
+  "instance" -> True
+  "where" -> True
+  "let" -> True
+  "in" -> True
+  "case" -> True
+  "of" -> True
+  "if" -> True
+  "then" -> True
+  "else" -> True
+  "do" -> True
+  "with" -> True
+  "forall" -> True
+  "using" -> True
+  "foreign" -> True
+  "prim" -> True
+  "proof" -> True
+  "refine" -> True
+  "machine" -> True
+  "contract" -> True
+  "refines" -> True
+  "spec" -> True
+  "law" -> True
+  "meta" -> True
+  "rule" -> True
+  "lint" -> True
+  _ -> False
+
+escape-html: String -> String
+escape-html s = pack (reverse (escape-chars (unpack s) []))
+
+escape-chars: List Char -> List Char -> List Char
+escape-chars cs acc = case cs of
+  [] -> acc
+  c : rest ->
+    if c == '&' then escape-chars rest (';' : 'p' : 'm' : 'a' : '&' : acc)
+    else if c == '<' then escape-chars rest (';' : 't' : 'l' : '&' : acc)
+    else if c == '>' then escape-chars rest (';' : 't' : 'g' : '&' : acc)
+    else if c == '"' then escape-chars rest (';' : 't' : 'o' : 'u' : 'q' : '&' : acc)
+    else escape-chars rest (c : acc)
+
+highlight-line: String -> String
+highlight-line line =
+  let trimmed = string-strip line in
+  if string-starts-with "--" trimmed then
+    "<span class=\"tok-comment\">" <> escape-html line <> "</span>"
+  else
+    join "" (reverse (scan-tokens (unpack line) []))
+
+#[diverges]
+scan-tokens: List Char -> List String -> List String
+scan-tokens cs acc = case cs of
+  [] -> acc
+  c : rest ->
+    if c == '-' then case rest of
+      c2 : more | c2 == '-' ->
+        let comment = pack ('-' : '-' : more)
+        in ("<span class=\"tok-comment\">" <> escape-html comment <> "</span>") : acc
+      _ -> scan-tokens rest (escape-html (pack [c]) : acc)
+    else if c == '"' then
+      let (lit, after) = take-string-lit rest ['"']
+      in scan-tokens after (("<span class=\"tok-str\">" <> escape-html lit <> "</span>") : acc)
+    else if is-ascii-digit c then
+      let (num, after) = take-while-chars is-ascii-digit rest [c]
+      in scan-tokens after (("<span class=\"tok-num\">" <> num <> "</span>") : acc)
+    else if is-ascii-alpha c || c == '_' then
+      let (ident, after) = take-ident rest [c]
+          span-html =
+            if is-keyword ident then "<span class=\"tok-kw\">" <> ident <> "</span>"
+            else escape-html ident
+      in scan-tokens after (span-html : acc)
+    else scan-tokens rest (escape-html (pack [c]) : acc)
+
+take-string-lit: List Char -> List Char -> (String, List Char)
+take-string-lit cs acc = case cs of
+  [] -> (pack (reverse acc), [])
+  c0 : rest ->
+    if c0 == '\\' then case rest of
+      c : more -> take-string-lit more (c : '\\' : acc)
+      [] -> (pack (reverse ('\\' : acc)), [])
+    else if c0 == '"' then (pack (reverse ('"' : acc)), rest)
+    else take-string-lit rest (c0 : acc)
+
+take-while-chars: (Char -> Bool) -> List Char -> List Char -> (String, List Char)
+take-while-chars pred cs acc = case cs of
+  c : rest | pred c -> take-while-chars pred rest (c : acc)
+  _ -> (pack (reverse acc), cs)
+
+take-ident: List Char -> List Char -> (String, List Char)
+take-ident cs acc = case cs of
+  c : rest | is-ascii-alpha-numeric c || c == '_' || c == '-' -> take-ident rest (c : acc)
+  _ -> (pack (reverse acc), cs)
+
+highlight-cinch-html: String -> String
+highlight-cinch-html src =
+  "<pre class=\"cinch-code\"><code>"
+    <> join "\n" (map highlight-line (string-lines src))
+    <> "</code></pre>\n"
+
+highlight-markdown-html: String -> String
+highlight-markdown-html md =
+  join "\n" (reverse (process-md-lines (string-lines md) False [] []))
+
+process-md-lines: List String -> Bool -> List String -> List String -> List String
+process-md-lines lines in-cinch fence-acc out = case lines of
+  [] ->
+    if in-cinch then highlight-cinch-html (join "\n" (reverse fence-acc)) : out
+    else out
+  ln : rest ->
+    let t = string-strip ln in
+    if not in-cinch && string-starts-with "```cinch" t then
+      process-md-lines rest True [] out
+    else if in-cinch && t == "```" then
+      let block = highlight-cinch-html (join "\n" (reverse fence-acc))
+      in process-md-lines rest False [] (block : out)
+    else if in-cinch then
+      process-md-lines rest True (ln : fence-acc) out
+    else
+      process-md-lines rest False [] (escape-html ln : out)

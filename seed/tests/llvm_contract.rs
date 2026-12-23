@@ -184,11 +184,6 @@ fn load_meta_of(ir: &str, body: &str, width: &str, kind: &str) -> Option<String>
     None
 }
 
-/// The metadata node definition attached as `!range` to the first
-/// `i64` word load of `body` (a `Word` field), if any.
-fn word_range_of(ir: &str, body: &str) -> Option<String> {
-    load_meta_of(ir, body, "i64", "range")
-}
 
 fn expect_err(name: &str, src: &str, needle: &str) {
     match common::source_frontend::check_sources(src, "<test>") {
@@ -209,19 +204,17 @@ fn expect_err(name: &str, src: &str, needle: &str) {
 fn pure_definitions_carry_memory_none_and_speculatable() {
     let ir = ir_of(
         "pure-attrs",
-        r#"
-module Main where
-  pick :: Bool -> U8 -> U8 -> U8
-  pick b x y = if b then x else y
-
-  main :: Int
-  main = if pick True 1 2 == 1 then 0 else 1
-"#,
+        common::cinch_corpus::source("llvm_contract", "pure_definitions_carry_memory_none_and_speculatable"),
     );
-    let attrs = attrs_of(&ir, "Main.pick");
+    let keep_attrs = attrs_of(&ir, "main.keepFirst");
     assert!(
-        attrs.contains("memory(none)") && attrs.contains("speculatable"),
-        "Main.pick: expected memory(none) speculatable in {attrs:?}\n{ir}"
+        keep_attrs.contains("memory(none)") && keep_attrs.contains("speculatable"),
+        "main.keepFirst: expected memory(none) speculatable in {keep_attrs:?}\n{ir}"
+    );
+    let pick_attrs = attrs_of(&ir, "main.pick");
+    assert!(
+        pick_attrs.contains("memory(none)") && !pick_attrs.contains("speculatable"),
+        "main.pick: expected memory(none) without speculatable in {pick_attrs:?}\n{ir}"
     );
 }
 
@@ -229,15 +222,7 @@ module Main where
 fn io_definitions_carry_no_purity_claims() {
     let ir = ir_of(
         "io-attrs",
-        r#"
-module Main where
-  ioAct :: forall r. using (io :: Io r) => Nat ->{IO r} Unit
-  ioAct n = ioWrite (bytes-new 1)
-
-  main :: Unit ->{IO r} Int
-  main _ = with (io = newIO ()) in case ioAct 1 of
-    _ -> 0
-"#,
+        common::cinch_corpus::source("llvm_contract", "io_definitions_carry_no_purity_claims"),
     );
     let attrs = attrs_of(&ir, "Main.ioAct");
     assert!(
@@ -254,22 +239,7 @@ module Main where
 fn no_alloc_and_totality_rows_restate_as_nofree_and_willreturn() {
     let ir = ir_of(
         "row-attrs",
-        r#"
-module Main where
-  #[no-alloc]
-  twice :: U8 -> U8
-  twice x = wrapping-mul-u8 x x
-
-  #[recursion("none")]
-  stepper :: U8 -> U8
-  stepper x = wrapping-add-u8 x 1
-
-  plain :: U8 -> U8
-  plain x = wrapping-add-u8 x 1
-
-  main :: Int
-  main = if twice 3 == 9 then if stepper 2 == 3 then 0 else 1 else 2
-"#,
+        common::cinch_corpus::source("llvm_contract", "no_alloc_and_totality_rows_restate_as_nofree_and_willreturn"),
     );
     // `nofree` restates P20's `#[no-alloc]` row (never guessed).
     assert!(
@@ -298,14 +268,7 @@ module Main where
 fn nocapture_marks_only_non_escaping_borrows() {
     let ir = ir_of(
         "captures",
-        r#"
-module Main where
-  foreign import ccall "fix_borrow" borrowPtr :: Borrowed (RawPtr U8) ->{Foreign Fix, Diverge} Unit
-  foreign import ccall "fix_take" takePtr :: RawPtr U8 ->{Foreign Fix, Diverge} Unit
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("llvm_contract", "nocapture_marks_only_non_escaping_borrows"),
     );
     // Spelled `nocapture`, which every supported LLVM reads and 21 onwards
     // upgrades to `captures(none)` (`driver::CLANG_MIN_MAJOR`).
@@ -331,20 +294,7 @@ module Main where
 fn range_facts_state_bounded_returns_and_calls() {
     let ir = ir_of(
         "range-returns",
-        r#"
-module Main where
-  idU8 :: U8 -> U8
-  idU8 x = x
-
-  idBool :: Bool -> Bool
-  idBool x = x
-
-  idInt :: Int -> Int
-  idInt x = x
-
-  main :: Int
-  main = if idU8 3 == 3 then if idBool True then if idInt 5 == 5 then 0 else 1 else 3 else 2
-"#,
+        common::cinch_corpus::source("llvm_contract", "range_facts_state_bounded_returns_and_calls"),
     );
     // A word-typed bounded result states its range; the unbounded one
     // states nothing (`Int` words span the `i64` space).
@@ -408,32 +358,7 @@ module Main where
 fn typed_loads_state_only_statable_ranges() {
     let ir = ir_of(
         "range-loads",
-        r#"
-module Main where
-  #[repr(C)]
-  record Ch where
-    c :: Char
-
-  #[repr(C)]
-  record Fl where
-    b :: Bool
-
-  #[repr(C)]
-  record Wd where
-    x :: U32
-
-  getC :: Ch -> Char
-  getC r = r.c
-
-  getB :: Fl -> Bool
-  getB r = r.b
-
-  getX :: Wd -> U32
-  getX r = r.x
-
-  main :: Int
-  main = if getX (Wd { x = 7 }) == 7 then 0 else 1
-"#,
+        common::cinch_corpus::source("llvm_contract", "typed_loads_state_only_statable_ranges"),
     );
     // `Char`'s literal range is narrower than the load's width.
     assert_eq!(
@@ -461,27 +386,7 @@ module Main where
 fn borrow_field_loads_state_their_pointee_alignment() {
     let ir = ir_of(
         "align-loads",
-        r#"
-module Main where
-  #[repr(C)]
-  record Bp where
-    p :: Borrowed (RawPtr U32)
-
-  #[repr(C)]
-  record Rp where
-    p :: RawPtr U8
-
-  getBp :: Bp -> Unit
-  getBp r = case r.p of
-    _ -> ()
-
-  getRp :: Rp -> Unit
-  getRp r = case r.p of
-    _ -> ()
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("llvm_contract", "borrow_field_loads_state_their_pointee_alignment"),
     );
     // A borrow asserts its pointee's alignment (`!align` on the load);
     // a `RawPtr` asserts nothing ("not claimed to be valid, aligned,
@@ -504,22 +409,7 @@ module Main where
 fn checked_params_restate_as_assumes() {
     let ir = ir_of(
         "assume",
-        r#"
-module Main where
-  #[checked-params]
-  validated :: U8 -> U8
-  validated x = case x of
-    0 -> 1
-    _ -> x
-
-  unchecked :: U8 -> U8
-  unchecked x = case x of
-    0 -> 1
-    _ -> x
-
-  main :: Int
-  main = if validated 3 == 3 then 0 else 1
-"#,
+        common::cinch_corpus::source("llvm_contract", "checked_params_restate_as_assumes"),
     );
     let checked = body_of(&ir, "Main.validated");
     assert!(
@@ -536,22 +426,7 @@ module Main where
 fn boundary_facts_restate_as_assume_bundles() {
     let ir = ir_of(
         "boundary-assumes",
-        r#"
-module Main where
-  #[repr(C)]
-  record Big where
-    a :: I64
-    b :: I64
-    c :: I64
-
-  #[byval]
-  foreign import ccall "sum_big" sumBig :: Big ->{Foreign Fix, Diverge} I64
-
-  foreign import ccall "fix_take" takePtr :: RawPtr U8 ->{Foreign Fix, Diverge} Unit
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("llvm_contract", "boundary_facts_restate_as_assume_bundles"),
     );
     // The recorded layout of a boundary buffer restates as its
     // `align`/`dereferenceable` bundles (the plan note's item 4: repr
@@ -577,26 +452,7 @@ module Main where
 fn untrusted_boundary_reads_freeze() {
     let ir = ir_of(
         "freeze",
-        r#"
-module Main where
-  #[repr(C)]
-  record Pp where
-    p :: RawPtr U8
-
-  foreign import ccall "fix_null" nullPtr :: () ->{Foreign Fix, Diverge} RawPtr U8
-
-  takePp :: Pp -> I64
-  takePp r = case r.p of
-    _ -> 1
-
-  foreign export ccall "fix_take_pp" takePp :: Pp -> I64
-
-  idU8 :: U8 -> U8
-  idU8 x = x
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("llvm_contract", "untrusted_boundary_reads_freeze"),
     );
     // A foreign result read back at the boundary freezes.
     assert!(
@@ -628,13 +484,7 @@ module Main where
 fn fault_paths_are_noreturn_and_leave_their_successor_dead() {
     let ir = ir_of(
         "faults",
-        r#"
-module Main where
-  foreign import ccall "fix_take" takePtr :: RawPtr U8 ->{Foreign Fix, Diverge} Unit
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("llvm_contract", "fault_paths_are_noreturn_and_leave_their_successor_dead"),
     );
     assert!(
         declare_of(&ir, "cinch_panic").contains(" noreturn")
@@ -672,23 +522,7 @@ module Main where
 
 #[test]
 fn byval_and_sret_spell_the_aggregate_boundary() {
-    let src = r#"
-module Main where
-  #[repr(C)]
-  record Big where
-    a :: I64
-    b :: I64
-    c :: I64
-
-  #[byval]
-  foreign import ccall "sum_big" sumBig :: Big ->{Foreign Fix, Diverge} I64
-
-  #[sret]
-  foreign import ccall "mk_big" mkBig :: I64 ->{Foreign Fix, Diverge} Big
-
-  main :: Unit ->{Foreign Fix, Diverge} Int
-  main _ = if sumBig (mkBig 5) == 18 then 0 else 1
-"#;
+    let src = common::cinch_corpus::source("llvm_contract", "byval_and_sret_spell_the_aggregate_boundary");
     // A 24-byte struct is past every register rule. System V passes it
     // as a stack copy (`byval`, with its layout); AAPCS64 passes a
     // pointer to the caller's copy, a plain `ptr`. Both return it through
@@ -717,19 +551,7 @@ module Main where
     // crossing states no layout and no result-out buffer.
     let plain = ir_of(
         "byval-default",
-        r#"
-module Main where
-  #[repr(C)]
-  record Big where
-    a :: I64
-    b :: I64
-    c :: I64
-
-  foreign import ccall "fix_read_big" readBig :: Big ->{Foreign Fix, Diverge} I64
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("llvm_contract", "byval_and_sret_spell_the_aggregate_boundary_2"),
     );
     let read = declare_of(&plain, "fix_read_big");
     assert!(
@@ -767,37 +589,7 @@ struct Big mk_big(long a) { struct Big p; p.a = a; p.b = a + 1; p.c = a + 2; ret
         .expect("run clang");
     assert!(status.success(), "clang failed to compile the C fixture");
 
-    let src = r#"
-module Main where
-  #[repr(C)]
-  record Big where
-    a :: I64
-    b :: I64
-    c :: I64
-
-  #[byval]
-  foreign import ccall "sum_big" sumBig :: Big ->{Foreign Fix, Diverge} I64
-
-  #[byval]
-  foreign import ccall "clobber_big" clobberBig :: Big ->{Foreign Fix, Diverge} I64
-
-  #[sret]
-  foreign import ccall "mk_big" mkBig :: I64 ->{Foreign Fix, Diverge} Big
-
-  getA :: Big -> I64
-  getA r = r.a
-
-  main :: Unit ->{Foreign Fix, Diverge} Int
-  main _ =
-    let m = mkBig 5 in
-    if getA m == 5 then
-      (if sumBig m == 18 then
-        (if clobberBig m == 112 then
-          (if getA m == 5 then 0 else 4)
-        else 3)
-      else 2)
-    else 1
-"#;
+    let src = common::cinch_corpus::source("llvm_contract", "byval_and_sret_cross_a_real_c_boundary");
     // The round trip: the `sret` result-out buffer boxes correctly
     // (`getA m == 5`), the by-value parameter crosses to the C copy
     // (`sumBig m == 18`), and the callee's by-value copy is its own
@@ -862,77 +654,7 @@ long long call_back(long a) {
         .expect("run clang");
     assert!(status.success(), "clang failed to compile the C fixture");
 
-    let src = r#"
-module Main where
-  #[repr(C)]
-  record Pair where
-    a :: I64
-    b :: I64
-
-  #[repr(C)]
-  record Mix where
-    x :: F64
-    n :: I64
-
-  #[repr(C)]
-  record F3 where
-    a :: F32
-    b :: F32
-    c :: F32
-
-  #[repr(C)]
-  record D3 where
-    a :: F64
-    b :: F64
-    c :: F64
-
-  #[sret]
-  foreign import ccall "mk_pair" mkPair :: I64 ->{Foreign Fix, Diverge} Pair
-  #[byval]
-  foreign import ccall "sum_pair" sumPair :: Pair ->{Foreign Fix, Diverge} I64
-  #[sret]
-  foreign import ccall "mk_mix" mkMix :: I64 ->{Foreign Fix, Diverge} Mix
-  #[byval]
-  foreign import ccall "read_mix" readMix :: Mix ->{Foreign Fix, Diverge} I64
-  #[sret]
-  foreign import ccall "mk_f3" mkF3 :: I64 ->{Foreign Fix, Diverge} F3
-  #[byval]
-  foreign import ccall "read_f3" readF3 :: F3 ->{Foreign Fix, Diverge} I64
-  #[sret]
-  foreign import ccall "mk_d3" mkD3 :: I64 ->{Foreign Fix, Diverge} D3
-  #[byval]
-  foreign import ccall "read_d3" readD3 :: D3 ->{Foreign Fix, Diverge} I64
-  #[byval]
-  foreign import ccall "late_pair" latePair :: I64 -> I64 -> I64 -> I64 -> I64 -> Pair -> I64 ->{Foreign Fix, Diverge} I64
-  foreign import ccall "call_back" callBack :: I64 ->{Foreign Fix, Diverge} I64
-
-  cinchSumPair :: Pair -> I64
-  cinchSumPair p = wrapping-add-i64 p.a p.b
-
-  #[byval]
-  foreign export ccall "cinch_sum_pair" cinchSumPair :: Pair -> I64
-
-  cinchSwap :: Pair -> Pair
-  cinchSwap p = Pair { a = p.b, b = p.a }
-
-  #[byval]
-  #[sret]
-  foreign export ccall "cinch_swap" cinchSwap :: Pair -> Pair
-
-  main :: Unit ->{Foreign Fix, Diverge} Int
-  main _ =
-    if sumPair (mkPair 5) == 11 then
-      (if readMix (mkMix 3) == 73 then
-        (if readF3 (mkF3 1) == 15 then
-          (if readD3 (mkD3 1) == 15 then
-            (if latePair 1 2 3 4 5 (mkPair 7) 9 == 98715 then
-              (if callBack 3 == 963 then 0 else 6)
-            else 5)
-          else 4)
-        else 3)
-      else 2)
-    else 1
-"#;
+    let src = common::cinch_corpus::source("llvm_contract", "small_aggregates_cross_in_the_registers_c_uses");
     // The expected values: 5+6; (3.5*2)*10+3; (1+1.25+1.5)*4 twice;
     // 15 + 7*100 + 8*1000 + 9*10000; (3+6)*100 + 6*10 + 3.
     let o = o_path.to_string_lossy().into_owned();
@@ -947,41 +669,7 @@ fn small_aggregates_spell_each_conventions_registers() {
     // The same declarations per target, without running them: the
     // spelling is a function of the convention, and both are checked on
     // any host.
-    let src = r#"
-module Main where
-  #[repr(C)]
-  record Pair where
-    a :: I64
-    b :: I64
-
-  #[repr(C)]
-  record F3 where
-    a :: F32
-    b :: F32
-    c :: F32
-
-  #[repr(C)]
-  record D3 where
-    a :: F64
-    b :: F64
-    c :: F64
-
-  #[byval]
-  foreign import ccall "sum_pair" sumPair :: Pair ->{Foreign Fix, Diverge} I64
-  #[sret]
-  foreign import ccall "mk_pair" mkPair :: I64 ->{Foreign Fix, Diverge} Pair
-  #[byval]
-  foreign import ccall "read_f3" readF3 :: F3 ->{Foreign Fix, Diverge} I64
-  #[byval]
-  foreign import ccall "read_d3" readD3 :: D3 ->{Foreign Fix, Diverge} I64
-  #[sret]
-  foreign import ccall "mk_d3" mkD3 :: I64 ->{Foreign Fix, Diverge} D3
-  #[sret]
-  foreign import ccall "mk_f3" mkF3 :: I64 ->{Foreign Fix, Diverge} F3
-
-  main :: Unit ->{Foreign Fix, Diverge} Int
-  main _ = if sumPair (mkPair 1) == readF3 (mkF3 1) then 0 else if readD3 (mkD3 1) == 0 then 1 else 2
-"#;
+    let src = common::cinch_corpus::source("llvm_contract", "small_aggregates_spell_each_conventions_registers");
     let sysv = ir_for("small-sysv", src, "x86_64", "unknown", "linux");
     let expect = |ir: &str, symbol: &str, spelled: &str| {
         let d = declare_of(ir, symbol);
@@ -1006,55 +694,22 @@ module Main where
 fn byval_and_sret_are_claimed_only_at_aggregate_boundaries() {
     expect_err(
         "byval-without-aggregate",
-        r#"
-module Main where
-  #[byval]
-  foreign import ccall "fix_neg" neg :: CInt ->{Foreign Fix, Fail} CInt
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("llvm_contract", "byval_and_sret_are_claimed_only_at_aggregate_boundaries"),
         "this binding marshals no aggregate parameter",
     );
     expect_err(
         "sret-without-aggregate",
-        r#"
-module Main where
-  #[sret]
-  foreign import ccall "fix_neg" neg :: CInt ->{Foreign Fix, Fail} CInt
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("llvm_contract", "byval_and_sret_are_claimed_only_at_aggregate_boundaries_2"),
         "this binding's result is not an aggregate",
     );
     expect_err(
         "aggregate-result-without-sret",
-        r#"
-module Main where
-  #[repr(C)]
-  record Big where
-    a :: I64
-    b :: I64
-    c :: I64
-
-  foreign import ccall "mk_big" mkBig :: I64 ->{Foreign Fix, Diverge} Big
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("llvm_contract", "byval_and_sret_are_claimed_only_at_aggregate_boundaries_3"),
         "or spell the by-value crossing `#[sret]`",
     );
     expect_err(
         "byval-on-an-intrinsic",
-        r#"
-module Main where
-  #[byval]
-  foreign import ccall "cinch.prim.eqU8" eqU8 :: U8 -> U8 -> Bool
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("llvm_contract", "byval_and_sret_are_claimed_only_at_aggregate_boundaries_4"),
         "a compiler intrinsic marshals no aggregate",
     );
 }
@@ -1070,30 +725,7 @@ fn norecurse_is_absent_from_units_that_reach_themselves() {
     // recursion is real in the IR.
     let ir = ir_of(
         "norecurse-recursive",
-        r#"
-module Main where
-  data List3 a where
-    Nil3 :: List3 a
-    Cons3 :: a -> List3 a -> List3 a
-
-  len3 :: forall a. List3 a -> Nat
-  len3 xs = case xs of
-    Nil3 -> 0
-    Cons3 _ rest -> 1 + len3 rest
-
-  ping :: List3 Nat -> Nat
-  ping xs = case xs of
-    Nil3 -> 0
-    Cons3 _ rest -> pong rest
-
-  pong :: List3 Nat -> Nat
-  pong xs = case xs of
-    Nil3 -> 1
-    Cons3 _ rest -> ping rest
-
-  main :: Int
-  main = if len3 (Cons3 (1 :: Nat) Nil3) == 1 then 0 else 1
-"#,
+        common::cinch_corpus::source("llvm_contract", "norecurse_is_absent_from_units_that_reach_themselves"),
     );
     // Every emitted unit that calls itself, directly or through a partner,
     // must not carry `norecurse`. The check is over the IR rather than a
@@ -1124,15 +756,7 @@ fn norecurse_is_claimed_on_a_non_recursive_unit() {
     // the fix narrows the attribute rather than dropping it.
     let ir = ir_of(
         "norecurse-plain",
-        r#"
-module Main where
-  #[inline(never)]
-  plain :: U8 -> U8
-  plain x = x
-
-  main :: Int
-  main = if plain 7 == 7 then 0 else 1
-"#,
+        common::cinch_corpus::source("llvm_contract", "norecurse_is_claimed_on_a_non_recursive_unit"),
     );
     let attrs = attrs_of(&ir, "Main.plain");
     assert!(
@@ -1150,19 +774,7 @@ fn a_body_with_no_returning_path_claims_noreturn() {
     // second one through the call graph, not just the local walk.
     let ir = ir_of(
         "noreturn",
-        r#"
-module Main where
-  spin :: forall a b. a ->{Diverge} b
-  spin x = spin x
-
-  die :: I64 ->{Diverge} I64
-  die n = spin n
-
-  foreign export ccall "fix_die" die :: I64 ->{Diverge} I64
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("llvm_contract", "a_body_with_no_returning_path_claims_noreturn"),
     );
     // `emit` keeps every unit and does not specialize, so the unit keeps
     // its source name here; `emit-ir` over a program with an export
@@ -1188,14 +800,7 @@ fn a_returning_unit_never_claims_noreturn() {
     // totality row proves it.
     let ir = ir_of(
         "noreturn-sound",
-        r#"
-module Main where
-  pick :: Bool -> U8 -> U8 -> U8
-  pick b x y = if b then x else y
-
-  main :: Int
-  main = if pick True 1 2 == 1 then 0 else 1
-"#,
+        common::cinch_corpus::source("llvm_contract", "a_returning_unit_never_claims_noreturn"),
     );
     let attrs = attrs_of(&ir, "Main.pick");
     assert!(
@@ -1216,13 +821,70 @@ module Main where
 }
 
 #[test]
+fn returning_multi_arm_switch_and_partial_noreturn_never_claim_noreturn() {
+    let ir = ir_of(
+        "noreturn-switch-and-partial",
+        common::cinch_corpus::source("llvm_contract", "returning_multi_arm_switch_and_partial_noreturn_never_claim_noreturn"),
+    );
+    let count_attrs = attrs_of(&ir, "Main.count");
+    assert!(
+        !count_attrs.contains("noreturn"),
+        "Main.count: exhaustive multi-arm switch must not claim noreturn, got {count_attrs:?}\n{ir}"
+    );
+    if ir.contains("@\"Main.count#tail\"(") {
+        let count_tail_attrs = attrs_of(&ir, "Main.count#tail");
+        assert!(
+            !count_tail_attrs.contains("noreturn"),
+            "Main.count#tail: exhaustive multi-arm switch must not claim noreturn, got {count_tail_attrs:?}\n{ir}"
+        );
+    }
+    let spin_attrs = attrs_of(&ir, "Main.spin");
+    assert!(
+        spin_attrs.contains("noreturn"),
+        "Main.spin: diverging unit must still claim noreturn, got {spin_attrs:?}\n{ir}"
+    );
+    let maybe_die_attrs = attrs_of(&ir, "Main.maybeDie");
+    assert!(
+        !maybe_die_attrs.contains("noreturn"),
+        "Main.maybeDie: returning branch must prevent noreturn, got {maybe_die_attrs:?}\n{ir}"
+    );
+}
+
+#[test]
 fn foreign_scalar_declarations_preserve_the_c_abi_parameter_types() {
-    let ir = ir_of("foreign-scalars", r#"
-module Main where
-  foreign import ccall "native_mix" mix :: I64 -> F64 ->{Foreign Native, IO} I64
-  main :: Unit ->{Foreign Native, IO} Int
-  main _ = 0
-"#);
+    let ir = ir_of("foreign-scalars", common::cinch_corpus::source("llvm_contract", "foreign_scalar_declarations_preserve_the_c_abi_parameter_types"));
     let declaration = declare_of(&ir, "native_mix");
     assert!(declaration.contains("(i64 noundef, double noundef)"), "{declaration}");
+}
+
+#[test]
+fn speculatable_never_combines_with_noundef_params() {
+    let src = common::cinch_corpus::source("llvm_contract", "speculatable_never_combines_with_noundef_params");
+    let ir = ir_of("speculatable-noundef", src);
+    let groups: HashMap<&str, &str> = ir
+        .lines()
+        .filter_map(|l| {
+            let (n, text) = l.strip_prefix("attributes #")?.split_once(" = { ")?;
+            Some((n, text.strip_suffix(" }")?))
+        })
+        .collect();
+    for line in ir.lines() {
+        if !(line.starts_with("define ") || line.starts_with("declare ")) {
+            continue;
+        }
+        if !line.contains(" noundef %") && !line.contains("(noundef ") && !line.contains(" noundef,") && !line.contains(" noundef)") {
+            continue;
+        }
+        if let Some(n) = group_ref(line) {
+            let attrs = groups.get(n).copied().unwrap_or("");
+            assert!(
+                !attrs.contains("speculatable"),
+                "noundef parameter must never combine with speculatable:\n{line}\nattrs: {attrs}"
+            );
+        }
+    }
+    match run_source_objects(src, &[]) {
+        Ok(code) => assert_eq!(code, 0, "expected exit 0 without SIGTRAP, got {code}"),
+        Err(e) => panic!("compilation failed: {e}"),
+    }
 }

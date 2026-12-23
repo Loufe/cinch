@@ -17,8 +17,9 @@ use crate::types::Ty;
 
 /// One word's representation class.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Class {
-    /// Never counted: machine scalars, `Bool`, `Char`, `Unit`, `Sym`,
+    /// Never counted: machine scalars, `Bool`, `Char`, `Unit`, `Symbol`,
     /// runtime handles and capabilities, erased evidence.
     Raw,
     /// A counted pointer to a heap or static block: constructor blocks,
@@ -282,6 +283,7 @@ pub enum AdtRepr {
 
 /// Whether `ty` is a POD unboxed value type (`#[repr(value)]` record or
 /// `FixedArray n a`) whose `Ref`/`Mut` borrows are uncounted native pointers.
+#[crate::grows_stack]
 pub fn is_value_ty(ty: &Ty, types: &dyn TypeReprs) -> bool {
     match ty {
         Ty::Adt(name, args) => match name.as_str() {
@@ -322,6 +324,7 @@ pub trait TypeReprs {
     }
 }
 
+#[crate::grows_stack]
 fn idx_int_const(t: &crate::types::ITerm) -> Option<i128> {
     use crate::types::{ITerm, IdxOp};
     match t {
@@ -355,6 +358,7 @@ fn merge_hi(a: Option<i128>, b: Option<i128>) -> Option<i128> {
 
 /// Extract conservative inclusive `[lo, hi]` bounds on `binder` from a
 /// refinement predicate conjunction.
+#[crate::grows_stack]
 pub fn extract_pred_bounds(binder: &str, pred: &crate::types::PTerm) -> (Option<i128>, Option<i128>) {
     use crate::types::{ITerm, IdxCmp, PTerm};
     match pred {
@@ -410,6 +414,7 @@ pub fn extract_pred_bounds(binder: &str, pred: &crate::types::PTerm) -> (Option<
 pub fn extract_pred_exclusions(binder: &str, pred: &crate::types::PTerm) -> Vec<i128> {
     use crate::types::{ITerm, IdxCmp, PTerm, PredFn};
     let mut out = Vec::new();
+    #[crate::grows_stack]
     fn go(binder: &str, pred: &PTerm, out: &mut Vec<i128>) {
         match pred {
             PTerm::And(a, b) => {
@@ -497,6 +502,7 @@ pub fn refinement_fits_immediate(
 /// Termination of the collector rests on the `App`, `Adt` and `Tuple`
 /// cases: a constructor-applied type is `Obj` whatever its arguments, so
 /// a class vector never grows with the type.
+#[crate::grows_stack]
 pub fn repr_of(ty: &Ty, params: &[String], types: &dyn TypeReprs, miss: &mut dyn FnMut(&Ty)) -> Class {
     if let Some(carrier) = types.represent_carrier(ty) {
         return repr_of(&carrier, params, types, miss);
@@ -506,7 +512,7 @@ pub fn repr_of(ty: &Ty, params: &[String], types: &dyn TypeReprs, miss: &mut dyn
         Ty::Prim(s) if s.is_wide() => Class::Wide,
         Ty::Bool | Ty::Unit | Ty::Sym | Ty::Prim(_) | Ty::Region(_) | Ty::Ptr { .. } => Class::Raw,
         // Erased evidence and types occupy no counted word.
-        Ty::Sort(_) | Ty::Idx(_) | Ty::Prp(_) => Class::Raw,
+        Ty::Sort(_) | Ty::Idx(_) | Ty::Prp(_) | Ty::Row(_) => Class::Raw,
         Ty::Bytes => Class::Obj,
         Ty::Param(n) => match params.iter().position(|p| p == n) {
             Some(i) => Class::Param(i as u16),
@@ -572,7 +578,7 @@ pub fn repr_of(ty: &Ty, params: &[String], types: &dyn TypeReprs, miss: &mut dyn
             "Same" => Class::Obj,
             // Capability evidence and structured-concurrency handles are
             // runtime-owned words.
-            "Io" | "Scope" | "Task" | "IoCap" | "FileReadCap" | "FileWriteCap" | "ProcCap"
+            "Runtime" | "Scope" | "Task" | "IoCap" | "FileReadCap" | "FileWriteCap" | "ProcCap"
             | "Secret" | "SchemaSnapshot" | "Database" | "SchemaRead" => Class::Raw,
             _ => match types.adt(name, args) {
                 AdtRepr::Obj => Class::Obj,

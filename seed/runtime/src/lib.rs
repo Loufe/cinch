@@ -98,7 +98,7 @@
 //!
 //! | bits | field | meaning |
 //! |------|-------|---------|
-//! | 0..40 | `rc`, signed | 0 immortal (static blocks, interned `Sym` cells, `KIND_BYTES_STATIC` buffers); 1 when allocated; > 0 a single-threaded count up to `RC_MAX` (2^39 - 1); `-n` an atomic count of `n`, for a block marked when a task body reached it (changed only by atomic read-modify-writes, never unmarked). A count cannot overflow: the heap is capped below 8 * 2^40 bytes, so no increment needs a check, and there is no sticky state |
+//! | 0..40 | `rc`, signed | 0 immortal (static blocks, interned `Symbol` cells, `KIND_BYTES_STATIC` buffers); 1 when allocated; > 0 a single-threaded count up to `RC_MAX` (2^39 - 1); `-n` an atomic count of `n`, for a block marked when a task body reached it (changed only by atomic read-modify-writes, never unmarked). A count cannot overflow: the heap is capped below 8 * 2^40 bytes, so no increment needs a check, and there is no sticky state |
 //! | 40..48 | `kind: u8` | [`block`]`::KIND_*`: ctor 1, closure 2, dictionary 3, memo 4, knot 5, nat 6, int 7, bytes 8, bytes-static 9, sym 10, code 11, boxed scalar 12, raw 13, array 14, multidimensional array 15, columnar 16, freed 255 (0 is never a live block) |
 //! | 48..64 | `layout: u16` | a constructor block's layout id; a closure's or dictionary's shape index; for every other kind, the payload size in 64-bit words. `0xFFFF` (`LAYOUT_BIG`) is the escape: the word at offset -16 holds an escaped descriptor (the three shaped kinds), or another kind's payload byte size (a payload of at least 0xFFFF words) |
 //!
@@ -421,9 +421,11 @@
 //!   conversion out copies.
 //! * `cinch_bytes_compare(a, b: i64) -> i64`: the lexicographic order of
 //!   the two contents as -1/0/1, read in place (`string-compare`).
+//! * `cinch_bytes_eq(a, b: i64) -> i64`: length-first, pointer-aliasing,
+//!   branchless XOR/SIMD byte-buffer equality returning 0 or 1 (`bytes-eq`).
 //! * `cinch_bytes_data(word: i64) -> i64`, `cinch_bytes_from_data(ptr: *const
 //!   u8, len: i64) -> i64`: the pointer-length crossing for buffer
-//!   contents (the UTF-8 and symbol intrinsics and the canonical ABI
+//!   contents (the symbol intrinsics and the canonical ABI
 //!   glue).
 //!
 //! Interned symbols (primitive types specification section 9; see
@@ -444,9 +446,6 @@
 //!
 //! * `cinch_text_sha256(word: i64) -> i64`: the SHA-256 digest (FIPS
 //!   180-4) of the buffer in `word`, as a fresh 32-byte `Bytes` word.
-//! * `cinch_text_nat_to_decimal(word: i64) -> i64` and
-//!   `cinch_text_int_to_decimal(word: i64) -> i64`: canonical ASCII decimal
-//!   text from a borrowed number word, as a fresh `Bytes` word.
 //! * `cinch_text_f64_to_decimal(v: f64) -> i64`: one float's shortest
 //!   round-trip decimal text (`{:e}` scientific form) as a fresh
 //!   `Bytes` word.
@@ -584,6 +583,7 @@ mod cycle;
 pub mod bytes;
 pub mod arrays;
 pub mod par_arrays;
+pub mod device_recycle;
 pub mod metal;
 pub mod opencl;
 pub mod cuda;
@@ -620,6 +620,7 @@ pub mod platform;
 #[cfg(not(target_os = "unknown"))]
 pub mod pty;
 pub mod rc;
+pub mod finalized;
 pub mod sched;
 pub mod slots;
 mod small;
@@ -630,6 +631,8 @@ pub mod mvar;
 pub mod atomic;
 pub mod rwlock;
 pub mod channel;
+pub mod conc;
+pub mod dragonbox;
 pub mod sym;
 pub mod sys;
 pub mod task;

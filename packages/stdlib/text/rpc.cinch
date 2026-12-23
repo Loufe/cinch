@@ -1,0 +1,881 @@
+-- | Pure sans-I/O RPC framing and wire codecs for JSON-RPC 1.0, JSON-RPC 2.0, and binary gob-RPC.
+-- Provides request and response models, standard JSON-RPC 2.0 error codes, single and batch
+-- JSON-RPC encoding and decoding with automatic version detection and notification handling,
+-- 4-byte big-endian length-prefixed binary framing with configurable size limits, and typed
+-- gob-RPC request/response framing over Text.Gob values.
+
+import data/bool
+import data/bytes
+import data/bytes/build as build
+import data/int
+import data/json
+import data/list
+import data/machine
+import data/nat hiding (
+  add, add-assoc, add-comm, add-zero-left, add-zero-right, checked-to-i64, cmp, div, from-i64, mul,
+  mul-assoc, mul-comm, mul-distrib, mul-one-left, mul-one-right, mul-zero-left, mul-zero-right, rem,
+  sub, to-i64
+)
+import data/nat as nat
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new, slice-bytes
+)
+import data/string as string
+import text/gob (
+  FieldCons, FieldEnd, FieldTypes, GobArray, GobBool, GobBytes, GobComplex, GobFieldTypeCons,
+  GobFieldTypesEnd, GobFloat, GobInt, GobMap, GobSlice, GobString, GobStruct, GobType, GobUint,
+  MapCons, MapEnd, StructFields, TArray, TBool, TBytes, TComplex, TFloat, TInt, TMap, TSlice,
+  TString, TStruct, TUint, Value, ValueCons, ValueEnd, ValueList, decode, decode-as, encode,
+  field-bool, field-bytes, field-int, field-string, struct, type-struct
+)
+import text/gob as gob
+import text/json (ordered-bytes, parse-json, print)
+import text/json as text-json
+import text/parse (Failed, Outcome, Parsed)
+import text/show (int-to-string, nat-to-string)
+
+export Id, RpcIdInt, RpcIdString, RpcIdNull, id-eq, id-to-json, id-from-json
+export CodecKind, CodecJson1, CodecJson2, CodecGob, codec-eq
+export Error, Detail, error, error-with-data
+export err-parse-error, err-invalid-request, err-method-not-found, err-invalid-params,
+  err-internal-error
+export parse-error, invalid-request, method-not-found, invalid-params, internal-error
+export error-code, error-message, rpc-error-data, error-eq
+export FrameError, FrameIncomplete, FrameTooLarge, FrameMalformed, frame-error-message
+export default-max-frame-bytes
+export Request (..), Request (..), request, request-v1, notification
+export request-method, request-params, request-id, request-codec, request-is-notification,
+  request-eq
+export Response (..), Response (..), response-ok, response-err, response-id, response-result,
+  response-eq
+export jsonrpc-encode-request, jsonrpc-decode-request
+export jsonrpc-encode-response, jsonrpc-encode-response-with, jsonrpc-decode-response
+export jsonrpc-encode-batch, jsonrpc-decode-batch, jsonrpc-decode-batch-items
+export jsonrpc-encode-batch-responses, jsonrpc-decode-batch-responses, jsonrpc-is-batch
+export frame-encode, frame-decode
+export GobRpcRequest (..), GobRpcRequest (..), gobrpc-request-method, gobrpc-request-seq,
+  gobrpc-request-body
+export GobRpcResponse (..), GobRpcResponse (..), gobrpc-response-seq, gobrpc-response-result
+export gob-infer-type
+export gobrpc-encode-request, gobrpc-encode-request-limit, gobrpc-decode-request,
+  gobrpc-decode-request-payload
+export gobrpc-encode-response, gobrpc-encode-response-limit, gobrpc-decode-response,
+  gobrpc-decode-response-payload
+
+-- ---------------------------------------------------------------------
+-- Core identifiers, codec kinds, and standard RPC error values.
+-- ---------------------------------------------------------------------
+
+-- | Correlation identifier matching an RPC response back to its originating request.
+data Id
+  -- | Signed 64-bit integer request identifier.
+  | RpcIdInt: I64 -> Id
+  -- | UTF-8 string request identifier.
+  | RpcIdString: String -> Id
+  -- | Explicit null identifier used when no request identifier could be determined.
+  | RpcIdNull: Id
+
+-- | Compare two RPC correlation identifiers for exact equality.
+id-eq: Id -> Id -> Bool
+id-eq a b = case a of
+  RpcIdInt x -> case b of RpcIdInt y -> eq-i64 x y; _ -> False
+  RpcIdString x -> case b of RpcIdString y -> x == y; _ -> False
+  RpcIdNull -> case b of RpcIdNull -> True; _ -> False
+
+-- | Convert an RpcId into its wire Json representation.
+id-to-json: Id -> Json
+id-to-json rid = case rid of
+  RpcIdInt n -> JNum (from-i64 n)
+  RpcIdString s -> JStr s
+  RpcIdNull -> JNull
+
+-- | Parse a Json scalar into an RpcId, rejecting floats, booleans, arrays, and objects.
+id-from-json: Json -> Option Id
+id-from-json val = case val of
+  JNull -> Some RpcIdNull
+  JStr s -> Some (RpcIdString s)
+  JNum n -> case checked-to-i64 n of
+    Some i -> Some (RpcIdInt i)
+    None -> None
+  _ -> None
+
+-- | Wire protocol and serialization format for an RPC channel or message.
+data CodecKind
+  -- | Newline-delimited JSON-RPC 1.0 codec.
+  | CodecJson1: CodecKind
+  -- | Newline-delimited JSON-RPC 2.0 codec.
+  | CodecJson2: CodecKind
+  -- | Length-prefixed binary gob-RPC codec.
+  | CodecGob: CodecKind
+
+-- | Compare two RPC codec kinds for equality.
+codec-eq: CodecKind -> CodecKind -> Bool
+codec-eq a b = case a of
+  CodecJson1 -> case b of CodecJson1 -> True; _ -> False
+  CodecJson2 -> case b of CodecJson2 -> True; _ -> False
+  CodecGob -> case b of CodecGob -> True; _ -> False
+
+-- | Standard JSON-RPC 2.0 parse error code (-32700).
+err-parse-error: I64
+err-parse-error = wrapping-neg-i64 32700
+
+-- | Standard JSON-RPC 2.0 invalid request error code (-32600).
+err-invalid-request: I64
+err-invalid-request = wrapping-neg-i64 32600
+
+-- | Standard JSON-RPC 2.0 method not found error code (-32601).
+err-method-not-found: I64
+err-method-not-found = wrapping-neg-i64 32601
+
+-- | Standard JSON-RPC 2.0 invalid params error code (-32602).
+err-invalid-params: I64
+err-invalid-params = wrapping-neg-i64 32602
+
+-- | Standard JSON-RPC 2.0 internal error code (-32603).
+err-internal-error: I64
+err-internal-error = wrapping-neg-i64 32603
+
+-- | Structured RPC error carrying a numeric error code, message, and optional JSON detail payload.
+data Error
+  -- | Construct an RPC error from its signed 64-bit code, message text, and optional detail payload.
+  | Detail: I64 -> String -> Option Json -> Error
+
+-- | Construct an RpcError with no attached detail payload.
+error: I64 -> String -> Error
+error code msg = Detail code msg None
+
+-- | Construct an RpcError with an attached JSON detail payload.
+error-with-data: I64 -> String -> Json -> Error
+error-with-data code msg detail = Detail code msg (Some detail)
+
+-- | Construct a standard JSON-RPC 2.0 parse error (-32700).
+parse-error: String -> Error
+parse-error msg = Detail err-parse-error msg None
+
+-- | Construct a standard JSON-RPC 2.0 invalid request error (-32600).
+invalid-request: String -> Error
+invalid-request msg = Detail err-invalid-request msg None
+
+-- | Construct a standard JSON-RPC 2.0 method not found error (-32601).
+method-not-found: String -> Error
+method-not-found method = Detail err-method-not-found (string/concat "method not found: " method) None
+
+-- | Construct a standard JSON-RPC 2.0 invalid params error (-32602).
+invalid-params: String -> Error
+invalid-params msg = Detail err-invalid-params msg None
+
+-- | Construct a standard JSON-RPC 2.0 internal error (-32603).
+internal-error: String -> Error
+internal-error msg = Detail err-internal-error msg None
+
+-- | Return the signed 64-bit error code of an RpcError.
+error-code: Error -> I64
+error-code err = case err of Detail code _ _ -> code
+
+-- | Return the human-readable error message of an RpcError.
+error-message: Error -> String
+error-message err = case err of Detail _ msg _ -> msg
+
+-- | Return the optional JSON detail payload of an RpcError.
+rpc-error-data: Error -> Option Json
+rpc-error-data err = case err of Detail _ _ detail -> detail
+
+-- | Compare two Option Json values for structural equality.
+opt-json-eq: Option Json -> Option Json -> Bool
+opt-json-eq a b = case a of
+  None -> case b of None -> True; Some _ -> False
+  Some x -> case b of None -> False; Some y -> text-json/eq x y
+
+-- | Compare two RpcError values for structural equality.
+error-eq: Error -> Error -> Bool
+error-eq a b = case a of
+  Detail c1 m1 d1 -> case b of
+    Detail c2 m2 d2 -> eq-i64 c1 c2 && m1 == m2 && opt-json-eq d1 d2
+
+-- | Named errors produced by binary frame encoding, frame decoding, or gob-RPC serialization.
+data FrameError
+  -- | The input buffer contains fewer bytes than required for the frame header or body.
+  | FrameIncomplete: FrameError
+  -- | The frame length exceeds the configured maximum byte limit or 32-bit wire bound.
+  | FrameTooLarge: Nat -> FrameError
+  -- | The frame body violates gob-RPC envelope or payload structure.
+  | FrameMalformed: String -> FrameError
+
+-- | Render a readable diagnostic message for an RpcFrameError.
+frame-error-message: FrameError -> String
+frame-error-message err = case err of
+  FrameIncomplete -> "rpc frame: incomplete frame"
+  FrameTooLarge n -> string/concat "rpc frame: frame size exceeds limit: " (nat-to-string n)
+  FrameMalformed detail -> string/concat "rpc frame: malformed payload: " detail
+
+-- | Default maximum binary frame size in bytes (16 MiB).
+default-max-frame-bytes: Nat
+default-max-frame-bytes = 16777216
+
+-- ---------------------------------------------------------------------
+-- JSON-RPC request and response values.
+-- ---------------------------------------------------------------------
+
+-- | A JSON-RPC request or notification carrying method name, parameters, optional id, and codec kind.
+data Request
+  -- | Construct an RPC request with method name, JSON params, optional id (None for notification), and codec kind.
+  | Request: String -> Json -> Option Id -> CodecKind -> Request
+
+-- | Construct a JSON-RPC 2.0 request with an explicit correlation identifier.
+request: String -> Json -> Id -> Request
+request method params rid = Request method params (Some rid) CodecJson2
+
+-- | Construct a JSON-RPC 1.0 request with an explicit correlation identifier.
+request-v1: String -> Json -> Id -> Request
+request-v1 method params rid = Request method params (Some rid) CodecJson1
+
+-- | Construct a JSON-RPC 2.0 notification (carrying no correlation identifier).
+notification: String -> Json -> Request
+notification method params = Request method params None CodecJson2
+
+-- | Return the method name of an RpcRequest.
+request-method: Request -> String
+request-method req = case req of Request m _ _ _ -> m
+
+-- | Return the JSON parameters payload of an RpcRequest.
+request-params: Request -> Json
+request-params req = case req of Request _ p _ _ -> p
+
+-- | Return the optional correlation identifier of an RpcRequest (None indicates a notification).
+request-id: Request -> Option Id
+request-id req = case req of Request _ _ rid _ -> rid
+
+-- | Return the wire codec kind associated with an RpcRequest.
+request-codec: Request -> CodecKind
+request-codec req = case req of Request _ _ _ c -> c
+
+-- | Return True when the request is a notification expecting no response.
+request-is-notification: Request -> Bool
+request-is-notification req = case request-id req of
+  None -> True
+  Some _ -> False
+
+-- | Compare two Option RpcId values for equality.
+opt-id-eq: Option Id -> Option Id -> Bool
+opt-id-eq a b = case a of
+  None -> case b of None -> True; Some _ -> False
+  Some x -> case b of None -> False; Some y -> id-eq x y
+
+-- | Compare two RpcRequest values for structural equality.
+request-eq: Request -> Request -> Bool
+request-eq a b = case a of
+  Request m1 p1 id1 c1 -> case b of
+    Request m2 p2 id2 c2 ->
+      m1 == m2 && text-json/eq p1 p2 && opt-id-eq id1 id2 && codec-eq c1 c2
+
+-- | A JSON-RPC response carrying a correlation identifier and either an error or JSON result.
+data Response
+  -- | Construct an RPC response from its correlation identifier and result outcome.
+  | Response: Id -> Result Error Json -> Response
+
+-- | Construct a successful RpcResponse carrying a JSON result value.
+response-ok: Id -> Json -> Response
+response-ok rid val = Response rid (Ok val)
+
+-- | Construct an error RpcResponse carrying a structured RpcError.
+response-err: Id -> Error -> Response
+response-err rid err = Response rid (Err err)
+
+-- | Return the correlation identifier of an RpcResponse.
+response-id: Response -> Id
+response-id resp = case resp of Response rid _ -> rid
+
+-- | Return the Result outcome of an RpcResponse.
+response-result: Response -> Result Error Json
+response-result resp = case resp of Response _ res -> res
+
+-- | Compare two RpcResponse values for structural equality.
+response-eq: Response -> Response -> Bool
+response-eq a b = case a of
+  Response id1 r1 -> case b of
+    Response id2 r2 ->
+      id-eq id1 id2 && (case r1 of
+        Ok v1 -> case r2 of Ok v2 -> text-json/eq v1 v2; Err _ -> False
+        Err e1 -> case r2 of Err e2 -> error-eq e1 e2; Ok _ -> False)
+
+-- ---------------------------------------------------------------------
+-- Internal byte and JSON helpers.
+-- ---------------------------------------------------------------------
+
+-- | Copy bytes in the half-open interval [start, stop) into a fresh buffer.
+slice-bytes: Bytes -> Nat -> Nat -> Bytes
+slice-bytes buf start stop =
+  if start <= stop && stop <= len buf then
+    let out = new (stop - start) in
+    let copied = copy-range out buf 0 start (stop - start) in
+    out
+  else new 0
+
+-- | Single ASCII newline byte buffer.
+newline-bytes: Bytes
+newline-bytes = from-list [10]
+
+-- | Append a trailing newline to a UTF-8 rendered JSON value.
+json-line-bytes: Json -> Bytes
+json-line-bytes val = build/concat [ordered-bytes val, newline-bytes]
+
+-- | Look up a named member in a JSON object spine.
+json-obj-get: String -> Json -> Option Json
+json-obj-get key obj = case obj of
+  JObj k v rest -> if k == key then Some v else json-obj-get key rest
+  _ -> None
+
+-- | Check whether a JSON value is an object (empty or non-empty).
+is-json-object: Json -> Bool
+is-json-object val = case val of
+  JObj _ _ _ -> True
+  JObjEnd -> True
+  _ -> False
+
+-- | Check whether a JSON value is an array (empty or non-empty).
+is-json-array: Json -> Bool
+is-json-array val = case val of
+  JArr _ _ -> True
+  JArrEnd -> True
+  _ -> False
+
+-- | Check whether a JSON value is a structured container (array or object).
+is-json-structured: Json -> Bool
+is-json-structured val = is-json-array val || is-json-object val
+
+-- | Check whether a byte is JSON insignificant whitespace (space, tab, LF, CR).
+is-json-ws: Nat -> Bool
+is-json-ws b = b == 32 || b == 9 || b == 10 || b == 13
+
+-- | Advance past leading JSON whitespace bytes.
+skip-ws-pos: Bytes -> Nat -> Nat
+skip-ws-pos buf pos =
+  if pos < len buf then
+    if is-json-ws (get buf pos) then skip-ws-pos buf (pos + 1)
+    else pos
+  else pos
+
+-- | Return True when the first non-whitespace byte of the payload is '[' (indicating a JSON-RPC batch).
+jsonrpc-is-batch: Bytes -> Bool
+jsonrpc-is-batch buf =
+  let pos = skip-ws-pos buf 0 in
+  if pos < len buf then get buf pos == 91 else False
+
+-- | Convert a list of Json values into a JArr spine.
+list-to-jarr: List Json -> Json
+list-to-jarr xs = case xs of
+  Nil -> JArrEnd
+  Cons x rest -> JArr x (list-to-jarr rest)
+
+-- | Convert a JArr spine into a List Json.
+jarr-to-list: Json -> Option (List Json)
+jarr-to-list val = case val of
+  JArrEnd -> Some Nil
+  JArr x rest -> case jarr-to-list rest of
+    None -> None
+    Some tail -> Some (Cons x tail)
+  _ -> None
+
+-- | Encode an RpcError into a standard JSON-RPC error object.
+error-to-json: Error -> Json
+error-to-json err = case err of
+  Detail code msg opt-detail ->
+    let tail = (case opt-detail of
+      None -> JObjEnd
+      Some d -> JObj "data" d JObjEnd) in
+    JObj "code" (JNum (from-i64 code)) (JObj "message" (JStr msg) tail)
+
+-- | Decode a standard JSON-RPC 2.0 error object into an RpcError.
+error-from-json2: Json -> Result Error Error
+error-from-json2 val =
+  if not (is-json-object val) then Err (invalid-request "error member must be a JSON object")
+  else case json-obj-get "code" val of
+    Some (JNum code-int) -> case checked-to-i64 code-int of
+      None -> Err (invalid-request "error code out of 64-bit integer range")
+      Some code -> case json-obj-get "message" val of
+        Some (JStr msg) ->
+          let detail = json-obj-get "data" val in
+          Ok (Detail code msg detail)
+        _ -> Err (invalid-request "error object missing string message")
+    _ -> Err (invalid-request "error object missing integer code")
+
+-- | Decode a JSON-RPC 1.0 error value (either a string, a structured error object, or arbitrary JSON).
+error-from-json1: Json -> Error
+error-from-json1 val = case val of
+  JStr msg -> Detail err-internal-error msg None
+  _ -> case error-from-json2 val of
+    Ok parsed -> parsed
+    Err _ -> Detail err-internal-error (print val) (Some val)
+
+-- ---------------------------------------------------------------------
+-- JSON-RPC 1.0 and 2.0 encoding and decoding.
+-- ---------------------------------------------------------------------
+
+-- | Convert an RpcRequest into its wire Json object according to its codec kind.
+request-to-json: Request -> Json
+request-to-json req = case req of
+  Request method params opt-id codec -> case codec of
+    CodecJson1 ->
+      let wire-params = (if is-json-array params then params
+        else case params of
+          JNull -> JArrEnd
+          other -> JArr other JArrEnd) in
+      let wire-id = (case opt-id of
+        None -> JNull
+        Some rid -> id-to-json rid) in
+      JObj "method" (JStr method) (JObj "params" wire-params (JObj "id" wire-id JObjEnd))
+    _ ->
+      let with-id = (case opt-id of
+        None -> JObjEnd
+        Some rid -> JObj "id" (id-to-json rid) JObjEnd) in
+      let with-params = (case params of
+        JNull -> with-id
+        other -> JObj "params" other with-id) in
+      JObj "jsonrpc" (JStr "2.0") (JObj "method" (JStr method) with-params)
+
+-- | Encode an RpcRequest as newline-delimited JSON-RPC 1.0 or 2.0 bytes.
+jsonrpc-encode-request: Request -> Bytes
+jsonrpc-encode-request req = json-line-bytes (request-to-json req)
+
+-- | Decode a parsed Json value into an RpcRequest, auto-detecting JSON-RPC 1.0 vs 2.0.
+decode-request-json: Json -> Result Error Request
+decode-request-json val =
+  if not (is-json-object val) then Err (invalid-request "request must be a JSON object")
+  else case json-obj-get "method" val of
+    Some (JStr method) -> case json-obj-get "jsonrpc" val of
+      Some ver -> case ver of
+        JStr ver-str ->
+          if ver-str == "2.0" then decode-request-v2 method val
+          else Err (invalid-request "unsupported jsonrpc version")
+        _ -> Err (invalid-request "unsupported jsonrpc version")
+      None -> decode-request-v1 method val
+    _ -> Err (invalid-request "request missing string method")
+
+-- | Validate and decode the remaining fields of a JSON-RPC 2.0 request object.
+decode-request-v2: String -> Json -> Result Error Request
+decode-request-v2 method obj =
+  let params-res = (case json-obj-get "params" obj of
+    None -> Ok JNull
+    Some p ->
+      if is-json-structured p then Ok p
+      else Err (invalid-request "JSON-RPC 2.0 params must be an array or object")) in
+  case params-res of
+    Err err -> Err err
+    Ok params -> case json-obj-get "id" obj of
+      None -> Ok (Request method params None CodecJson2)
+      Some raw-id -> case id-from-json raw-id of
+        Some rid -> Ok (Request method params (Some rid) CodecJson2)
+        None -> Err (invalid-request "invalid JSON-RPC 2.0 request id")
+
+-- | Validate and decode the remaining fields of a JSON-RPC 1.0 request object.
+decode-request-v1: String -> Json -> Result Error Request
+decode-request-v1 method obj =
+  let params-res = (case json-obj-get "params" obj of
+    Some p ->
+      if is-json-array p then Ok p
+      else case p of
+        JNull -> Ok JArrEnd
+        _ -> Err (invalid-request "JSON-RPC 1.0 params must be an array")
+    None -> Err (invalid-request "JSON-RPC 1.0 request missing params")) in
+  case params-res of
+    Err err -> Err err
+    Ok params -> case json-obj-get "id" obj of
+      None -> Err (invalid-request "JSON-RPC 1.0 request missing id")
+      Some raw-id -> case raw-id of
+        JNull -> Ok (Request method params None CodecJson1)
+        _ -> case id-from-json raw-id of
+          Some rid -> Ok (Request method params (Some rid) CodecJson1)
+          None -> Err (invalid-request "invalid JSON-RPC 1.0 request id")
+
+-- | Decode a single JSON-RPC 1.0 or 2.0 request from UTF-8 JSON bytes.
+jsonrpc-decode-request: Bytes -> Result Error Request
+jsonrpc-decode-request src = case parse-json "jsonrpc" src of
+  Failed _ -> Err (parse-error "invalid JSON")
+  Parsed val _ -> decode-request-json val
+
+-- | Convert an RpcResponse into its wire Json object for the specified codec kind.
+response-to-json: CodecKind -> Response -> Json
+response-to-json codec resp = case resp of
+  Response rid outcome -> case codec of
+    CodecJson1 -> case outcome of
+      Ok val -> JObj "id" (id-to-json rid) (JObj "result" val (JObj "error" JNull JObjEnd))
+      Err err -> JObj "id" (id-to-json rid) (JObj "result" JNull (JObj "error" (error-to-json err) JObjEnd))
+    _ -> case outcome of
+      Ok val -> JObj "jsonrpc" (JStr "2.0") (JObj "result" val (JObj "id" (id-to-json rid) JObjEnd))
+      Err err -> JObj "jsonrpc" (JStr "2.0") (JObj "error" (error-to-json err) (JObj "id" (id-to-json rid) JObjEnd))
+
+-- | Encode an RpcResponse as newline-delimited JSON-RPC 2.0 bytes.
+jsonrpc-encode-response: Response -> Bytes
+jsonrpc-encode-response resp = json-line-bytes (response-to-json CodecJson2 resp)
+
+-- | Encode an RpcResponse using either JSON-RPC 1.0 or JSON-RPC 2.0 wire format.
+jsonrpc-encode-response-with: CodecKind -> Response -> Bytes
+jsonrpc-encode-response-with codec resp = json-line-bytes (response-to-json codec resp)
+
+-- | Decode a parsed Json value into an RpcResponse, supporting both JSON-RPC 1.0 and 2.0 shapes.
+decode-response-json: Json -> Result Error Response
+decode-response-json val =
+  if not (is-json-object val) then Err (invalid-request "response must be a JSON object")
+  else case json-obj-get "id" val of
+    None -> Err (invalid-request "response missing id")
+    Some raw-id -> case id-from-json raw-id of
+      None -> Err (invalid-request "invalid response id")
+      Some rid -> case json-obj-get "jsonrpc" val of
+        Some ver -> case ver of
+          JStr ver-str ->
+            if ver-str == "2.0" then decode-response-v2 rid val
+            else Err (invalid-request "unsupported jsonrpc response version")
+          _ -> Err (invalid-request "unsupported jsonrpc response version")
+        None -> decode-response-v1 rid val
+
+-- | Decode the result or error member of a JSON-RPC 2.0 response object.
+decode-response-v2: Id -> Json -> Result Error Response
+decode-response-v2 rid obj =
+  let has-res = json-obj-get "result" obj in
+  let has-err = json-obj-get "error" obj in
+  case (has-res, has-err) of
+    (Some res, None) -> Ok (Response rid (Ok res))
+    (None, Some err-val) -> case error-from-json2 err-val of
+      Err bad -> Err bad
+      Ok rpc-err -> Ok (Response rid (Err rpc-err))
+    _ -> Err (invalid-request "JSON-RPC 2.0 response must contain exactly one of result or error")
+
+-- | Decode the result or error member of a JSON-RPC 1.0 response object.
+decode-response-v1: Id -> Json -> Result Error Response
+decode-response-v1 rid obj =
+  let has-err = json-obj-get "error" obj in
+  let has-res = json-obj-get "result" obj in
+  case has-err of
+    Some err-val -> case err-val of
+      JNull -> case has-res of
+        Some res -> Ok (Response rid (Ok res))
+        None -> Err (invalid-request "JSON-RPC 1.0 response missing result")
+      other -> Ok (Response rid (Err (error-from-json1 other)))
+    None -> case has-res of
+      Some res -> Ok (Response rid (Ok res))
+      None -> Err (invalid-request "JSON-RPC 1.0 response missing result and error")
+
+-- | Decode a single JSON-RPC 1.0 or 2.0 response from UTF-8 JSON bytes.
+jsonrpc-decode-response: Bytes -> Result Error Response
+jsonrpc-decode-response src = case parse-json "jsonrpc" src of
+  Failed _ -> Err (parse-error "invalid JSON")
+  Parsed val _ -> decode-response-json val
+
+-- | Encode a list of JSON-RPC requests into a newline-terminated JSON-RPC 2.0 batch array.
+jsonrpc-encode-batch: List Request -> Bytes
+jsonrpc-encode-batch reqs = json-line-bytes (list-to-jarr (map request-to-json reqs))
+
+-- | Decode every element of a JSON array into per-item request decode results.
+decode-batch-item-list: List Json -> List (Result Error Request) -> List (Result Error Request)
+decode-batch-item-list items acc = case items of
+  Nil -> reverse acc
+  Cons item rest -> decode-batch-item-list rest (Cons (decode-request-json item) acc)
+
+-- | Decode a JSON-RPC 2.0 batch array preserving per-item validation errors for server dispatch.
+-- Returns Parse error on invalid JSON and Invalid Request on empty arrays or non-array inputs.
+jsonrpc-decode-batch-items: Bytes -> Result Error (List (Result Error Request))
+jsonrpc-decode-batch-items src = case parse-json "jsonrpc-batch" src of
+  Failed _ -> Err (parse-error "invalid JSON")
+  Parsed val _ -> case val of
+    JArrEnd -> Err (invalid-request "empty JSON-RPC batch")
+    JArr _ _ -> case jarr-to-list val of
+      None -> Err (invalid-request "malformed JSON array")
+      Some items -> Ok (decode-batch-item-list items Nil)
+    _ -> Err (invalid-request "expected JSON array for batch")
+
+-- | Collapse a list of per-item request results, failing on the first invalid element.
+collect-batch-requests: List (Result Error Request) -> List Request -> Result Error (List Request)
+collect-batch-requests items acc = case items of
+  Nil -> Ok (reverse acc)
+  Cons item rest -> case item of
+    Err err -> Err err
+    Ok req -> collect-batch-requests rest (Cons req acc)
+
+-- | Decode a non-empty JSON-RPC 2.0 batch array where every element must be a valid request.
+jsonrpc-decode-batch: Bytes -> Result Error (List Request)
+jsonrpc-decode-batch src = case jsonrpc-decode-batch-items src of
+  Err err -> Err err
+  Ok items -> collect-batch-requests items Nil
+
+-- | Encode a list of JSON-RPC 2.0 responses into a newline-terminated JSON batch array.
+jsonrpc-encode-batch-responses: List Response -> Bytes
+jsonrpc-encode-batch-responses resps =
+  json-line-bytes (list-to-jarr (map (\r -> response-to-json CodecJson2 r) resps))
+
+-- | Decode every element of a JSON response array into RpcResponse values.
+decode-batch-resp-list: List Json -> List Response -> Result Error (List Response)
+decode-batch-resp-list items acc = case items of
+  Nil -> Ok (reverse acc)
+  Cons item rest -> case decode-response-json item of
+    Err err -> Err err
+    Ok resp -> decode-batch-resp-list rest (Cons resp acc)
+
+-- | Decode a JSON-RPC 2.0 batch response array from UTF-8 JSON bytes.
+jsonrpc-decode-batch-responses: Bytes -> Result Error (List Response)
+jsonrpc-decode-batch-responses src = case parse-json "jsonrpc-batch-resp" src of
+  Failed _ -> Err (parse-error "invalid JSON")
+  Parsed val _ -> case val of
+    JArrEnd -> Ok Nil
+    JArr _ _ -> case jarr-to-list val of
+      None -> Err (invalid-request "malformed JSON array")
+      Some items -> decode-batch-resp-list items Nil
+    _ -> Err (invalid-request "expected JSON array for batch response")
+
+-- ---------------------------------------------------------------------
+-- 4-byte big-endian length-prefixed framing.
+-- ---------------------------------------------------------------------
+
+-- | Maximum payload length representable in a 32-bit unsigned big-endian length prefix.
+max-u32-frame-len: Nat
+max-u32-frame-len = 4294967295
+
+-- | Wrap a payload in a 4-byte big-endian length-prefixed frame, enforcing max-size (0 disables custom cap).
+frame-encode: Nat -> Bytes -> Result FrameError Bytes
+frame-encode max-size payload =
+  let n = len payload in
+  if n > max-u32-frame-len then Err (FrameTooLarge n)
+  else if max-size > 0 && n > max-size then Err (FrameTooLarge n)
+  else
+    let out = new (4 + n) in
+    let w0 = set out 0 (nat/rem (nat/div n 16777216) 256) in
+    let w1 = set out 1 (nat/rem (nat/div n 65536) 256) in
+    let w2 = set out 2 (nat/rem (nat/div n 256) 256) in
+    let w3 = set out 3 (nat/rem n 256) in
+    let copied = copy-range out payload 4 0 n in
+    Ok out
+
+-- | Decode one 4-byte big-endian length-prefixed frame from a streaming byte buffer, enforcing max-size.
+-- Returns the extracted payload paired with any trailing unread bytes.
+frame-decode: Nat -> Bytes -> Result FrameError (Bytes, Bytes)
+frame-decode max-size buf =
+  let total = len buf in
+  if total < 4 then Err FrameIncomplete
+  else
+    let b0 = get buf 0 in
+    let b1 = get buf 1 in
+    let b2 = get buf 2 in
+    let b3 = get buf 3 in
+    let frame-len = b0 * 16777216 + b1 * 65536 + b2 * 256 + b3 in
+    if max-size > 0 && frame-len > max-size then Err (FrameTooLarge frame-len)
+    else if total < 4 + frame-len then Err FrameIncomplete
+    else
+      let payload = slice-bytes buf 4 (4 + frame-len) in
+      let rest = slice-bytes buf (4 + frame-len) total in
+      Ok (payload, rest)
+
+-- ---------------------------------------------------------------------
+-- Gob-framed RPC requests and responses over Text.Gob.
+-- ---------------------------------------------------------------------
+
+-- | A binary gob-framed RPC request carrying method name, sequence number, and argument GobValue.
+data GobRpcRequest
+  -- | Construct a gob-RPC request from method name, sequence identifier, and argument value.
+  | GobRpcRequest: String -> I64 -> Value -> GobRpcRequest
+
+-- | Return the method name of a GobRpcRequest.
+gobrpc-request-method: GobRpcRequest -> String
+gobrpc-request-method req = case req of GobRpcRequest m _ _ -> m
+
+-- | Return the sequence identifier of a GobRpcRequest.
+gobrpc-request-seq: GobRpcRequest -> I64
+gobrpc-request-seq req = case req of GobRpcRequest _ seq _ -> seq
+
+-- | Return the argument GobValue of a GobRpcRequest.
+gobrpc-request-body: GobRpcRequest -> Value
+gobrpc-request-body req = case req of GobRpcRequest _ _ body -> body
+
+-- | A binary gob-framed RPC response carrying sequence number and either an RpcError or result GobValue.
+data GobRpcResponse
+  -- | Construct a gob-RPC response from sequence identifier and result outcome.
+  | GobRpcResponse: I64 -> Result Error Value -> GobRpcResponse
+
+-- | Return the sequence identifier of a GobRpcResponse.
+gobrpc-response-seq: GobRpcResponse -> I64
+gobrpc-response-seq resp = case resp of GobRpcResponse seq _ -> seq
+
+-- | Return the result outcome of a GobRpcResponse.
+gobrpc-response-result: GobRpcResponse -> Result Error Value
+gobrpc-response-result resp = case resp of GobRpcResponse _ res -> res
+
+-- | Count elements in a GobValueList spine.
+gob-val-list-len: ValueList -> Nat -> Nat
+gob-val-list-len xs acc = case xs of
+  ValueEnd -> acc
+  ValueCons _ rest -> gob-val-list-len rest (acc + 1)
+
+-- | Infer field type descriptors from a GobStructFields value spine.
+infer-struct-field-types: StructFields -> FieldTypes
+infer-struct-field-types fields = case fields of
+  FieldEnd -> GobFieldTypesEnd
+  FieldCons fname fval rest ->
+    GobFieldTypeCons fname (gob-infer-type fval) (infer-struct-field-types rest)
+
+-- | Infer a compatible GobType descriptor directly from a runtime GobValue.
+gob-infer-type: Value -> GobType
+gob-infer-type val = case val of
+  GobBool _ -> TBool
+  GobInt _ -> TInt
+  GobUint _ -> TUint
+  GobFloat _ -> TFloat
+  GobBytes _ -> TBytes
+  GobString _ -> TString
+  GobComplex _ _ -> TComplex
+  GobSlice items -> case items of
+    ValueEnd -> TSlice TBytes
+    ValueCons first _ -> TSlice (gob-infer-type first)
+  GobArray items ->
+    let elem-ty = (case items of
+      ValueEnd -> TBytes
+      ValueCons first _ -> gob-infer-type first) in
+    TArray elem-ty (gob-val-list-len items 0)
+  GobMap entries -> case entries of
+    MapEnd -> TMap TString TBytes
+    MapCons k v _ -> TMap (gob-infer-type k) (gob-infer-type v)
+  GobStruct name fields -> TStruct name (infer-struct-field-types fields)
+
+-- | Static gob struct descriptor for the gob-RPC request envelope.
+gobrpc-req-wire-type: GobType
+gobrpc-req-wire-type = type-struct "RpcRequest" [
+  ("Method", TString),
+  ("Seq", TInt),
+  ("Body", TBytes)]
+
+-- | Static gob struct descriptor for the gob-RPC response envelope.
+gobrpc-resp-wire-type: GobType
+gobrpc-resp-wire-type = type-struct "RpcResponse" [
+  ("Seq", TInt),
+  ("HasError", TBool),
+  ("ErrorCode", TInt),
+  ("ErrorMessage", TString),
+  ("HasErrorData", TBool),
+  ("ErrorData", TBytes),
+  ("Body", TBytes)]
+
+-- | Lift a GobError into an RpcFrameError with a descriptive message.
+lift-gob-error: gob/Error -> FrameError
+lift-gob-error err = FrameMalformed (gob/error-message err)
+
+-- | Encode a GobRpcRequest into a 4-byte length-prefixed gob frame with the default maximum frame size.
+gobrpc-encode-request: GobRpcRequest -> Result FrameError Bytes
+gobrpc-encode-request req = gobrpc-encode-request-limit default-max-frame-bytes req
+
+-- | Encode a GobRpcRequest into a 4-byte length-prefixed gob frame enforcing max-size.
+gobrpc-encode-request-limit: Nat -> GobRpcRequest -> Result FrameError Bytes
+gobrpc-encode-request-limit max-size req = case req of
+  GobRpcRequest method seq body ->
+    case encode (gob-infer-type body) body of
+      Err err -> Err (lift-gob-error err)
+      Ok body-bytes ->
+        let env = struct "RpcRequest" [
+          ("Method", GobString method),
+          ("Seq", GobInt seq),
+          ("Body", GobBytes body-bytes)] in
+        case encode gobrpc-req-wire-type env of
+          Err err -> Err (lift-gob-error err)
+          Ok raw -> frame-encode max-size raw
+
+-- | Decode a single already-deframed GobRpcRequest gob payload.
+gobrpc-decode-request-payload: Bytes -> Result FrameError GobRpcRequest
+gobrpc-decode-request-payload frame = case decode-as gobrpc-req-wire-type frame of
+  Err err -> Err (lift-gob-error err)
+  Ok env -> case field-string "Method" env of
+    Err err -> Err (lift-gob-error err)
+    Ok method -> case field-int "Seq" env of
+      Err err -> Err (lift-gob-error err)
+      Ok seq -> case field-bytes "Body" env of
+        Err err -> Err (lift-gob-error err)
+        Ok body-bytes -> case decode body-bytes of
+          Err err -> Err (lift-gob-error err)
+          Ok (_, body-val) -> Ok (GobRpcRequest method seq body-val)
+
+-- | Decode one 4-byte length-prefixed GobRpcRequest frame from a buffer, enforcing max-size.
+-- Returns the decoded request paired with any remaining unread bytes.
+gobrpc-decode-request: Nat -> Bytes -> Result FrameError (GobRpcRequest, Bytes)
+gobrpc-decode-request max-size buf = case frame-decode max-size buf of
+  Err err -> Err err
+  Ok (frame, rest) -> case gobrpc-decode-request-payload frame of
+    Err err -> Err err
+    Ok req -> Ok (req, rest)
+
+-- | Encode a GobRpcResponse into a 4-byte length-prefixed gob frame with the default maximum frame size.
+gobrpc-encode-response: GobRpcResponse -> Result FrameError Bytes
+gobrpc-encode-response resp = gobrpc-encode-response-limit default-max-frame-bytes resp
+
+-- | Encode a GobRpcResponse into a 4-byte length-prefixed gob frame enforcing max-size.
+gobrpc-encode-response-limit: Nat -> GobRpcResponse -> Result FrameError Bytes
+gobrpc-encode-response-limit max-size resp = case resp of
+  GobRpcResponse seq outcome -> case outcome of
+    Ok val -> case encode (gob-infer-type val) val of
+      Err err -> Err (lift-gob-error err)
+      Ok body-bytes ->
+        let env = struct "RpcResponse" [
+          ("Seq", GobInt seq),
+          ("HasError", GobBool False),
+          ("ErrorCode", GobInt 0),
+          ("ErrorMessage", GobString ""),
+          ("HasErrorData", GobBool False),
+          ("ErrorData", GobBytes (new 0)),
+          ("Body", GobBytes body-bytes)] in
+        case encode gobrpc-resp-wire-type env of
+          Err err -> Err (lift-gob-error err)
+          Ok raw -> frame-encode max-size raw
+    Err rpc-err -> case rpc-err of
+      Detail code msg opt-detail ->
+        let has-detail = (case opt-detail of Some _ -> True; None -> False) in
+        let detail-bytes = (case opt-detail of
+          None -> new 0
+          Some d -> ordered-bytes d) in
+        let env = struct "RpcResponse" [
+          ("Seq", GobInt seq),
+          ("HasError", GobBool True),
+          ("ErrorCode", GobInt code),
+          ("ErrorMessage", GobString msg),
+          ("HasErrorData", GobBool has-detail),
+          ("ErrorData", GobBytes detail-bytes),
+          ("Body", GobBytes (new 0))] in
+        case encode gobrpc-resp-wire-type env of
+          Err err -> Err (lift-gob-error err)
+          Ok raw -> frame-encode max-size raw
+
+-- | Decode a single already-deframed GobRpcResponse gob payload.
+gobrpc-decode-response-payload: Bytes -> Result FrameError GobRpcResponse
+gobrpc-decode-response-payload frame = case decode-as gobrpc-resp-wire-type frame of
+  Err err -> Err (lift-gob-error err)
+  Ok env -> case field-int "Seq" env of
+    Err err -> Err (lift-gob-error err)
+    Ok seq -> case field-bool "HasError" env of
+      Err err -> Err (lift-gob-error err)
+      Ok has-err ->
+        if has-err then
+          case field-int "ErrorCode" env of
+            Err err -> Err (lift-gob-error err)
+            Ok code -> case field-string "ErrorMessage" env of
+              Err err -> Err (lift-gob-error err)
+              Ok msg -> case field-bool "HasErrorData" env of
+                Err err -> Err (lift-gob-error err)
+                Ok has-detail ->
+                  if has-detail then
+                    case field-bytes "ErrorData" env of
+                      Err err -> Err (lift-gob-error err)
+                      Ok detail-bytes -> case parse-json "gobrpc-err-data" detail-bytes of
+                        Failed _ -> Err (FrameMalformed "invalid JSON in gob-RPC error data")
+                        Parsed d _ -> Ok (GobRpcResponse seq (Err (Detail code msg (Some d))))
+                  else Ok (GobRpcResponse seq (Err (Detail code msg None)))
+        else
+          case field-bytes "Body" env of
+            Err err -> Err (lift-gob-error err)
+            Ok body-bytes -> case decode body-bytes of
+              Err err -> Err (lift-gob-error err)
+              Ok (_, body-val) -> Ok (GobRpcResponse seq (Ok body-val))
+
+-- | Decode one 4-byte length-prefixed GobRpcResponse frame from a buffer, enforcing max-size.
+-- Returns the decoded response paired with any remaining unread bytes.
+gobrpc-decode-response: Nat -> Bytes -> Result FrameError (GobRpcResponse, Bytes)
+gobrpc-decode-response max-size buf = case frame-decode max-size buf of
+  Err err -> Err err
+  Ok (frame, rest) -> case gobrpc-decode-response-payload frame of
+    Err err -> Err err
+    Ok resp -> Ok (resp, rest)

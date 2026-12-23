@@ -1,0 +1,776 @@
+-- | cinch/cxx/exports: C-callable exports and C++ classes whose
+-- implementations live in Cinch, matching `seed/src/cxx/exports.rs`.
+
+import algebra/semigroup ((<>))
+import cinch/cxx/godot (
+  GodotBridge, godot-base-header, godot-bridge, godot-c-type, godot-field-scalar-initial,
+  godot-initial, godot-logical, godot-low, godot-needs-copy, godot-read, godot-rich,
+  godot-scripts-cpp, godot-ty, godot-variant-kind, godot-write
+)
+import cinch/cxx/schema (
+  Bindings, CxxFunction, ExportClass, ExportField, ExportFunction, ExportHook, ExportMethod,
+  ExportSignal, GodotSpec, capitalize-word, file-stem-of, fn-type-str, has-bad-header-char,
+  heap-name, is-reserved-opaque, is-valid-cpp-name, is-valid-ident, qualified-function,
+  symbol-stem-of, validate-direct-declaration
+)
+import cinch/soa/index (nat-to-u64-clamped)
+import data/bool (not)
+import data/list (List, any, elem, filter, indexed, length-nat, map, nub, reverse, sort-by)
+import data/machine (eq-i64, lt-i64)
+import data/nat (saturating-sub)
+import data/option (None, Option, Some)
+import data/ordering (EQ, GT, LT, Ordering)
+import data/string (compare, length)
+import text/scan (
+  join, string-contains, string-ends-with, string-lines, string-split-on, string-starts-with,
+  string-take
+)
+import text/show (nat-to-string)
+
+export ExportGenerated (..)
+export generate-exports, extra-export-files
+
+data ExportGenerated = {
+  eg-names: List (String, Bool),
+  eg-api: String,
+  eg-cpp: String,
+  eg-header: String,
+  eg-c-header: String,
+  eg-exports: String,
+  eg-symbols: List String,
+}
+
+data ExpCtx = {
+  cx-imports: List (String, String),
+  cx-proxies: String,
+  cx-prototypes: String,
+  cx-next: Nat,
+  cx-symbols: List String,
+  cx-godot: Bool,
+}
+
+native-call-effs: List String
+native-call-effs = ["Foreign Cxx", "IO"]
+
+empty-generated: ExportGenerated
+empty-generated = ExportGenerated [] "" "" "" "" "" []
+
+has-str-assoc: String -> List (String, String) -> Option String
+has-str-assoc k xs = case xs of
+  [] -> None
+  (k1, v) : rest -> if k1 == k then Some v else has-str-assoc k rest
+
+reserve-sym: String -> ExpCtx -> Result String ExpCtx
+reserve-sym sym cx =
+  if elem sym cx.cx-symbols then
+    Err ("C++ bindings: duplicate generated export symbol `" <> sym <> "`")
+  else
+    Ok (ExpCtx { ..cx, cx-symbols = sym : cx.cx-symbols })
+
+has-rich-in-export-fn: ExportFunction -> Bool
+has-rich-in-export-fn f = godot-rich f.ef-result || any godot-rich f.ef-params
+
+has-rich-in-method: ExportMethod -> Bool
+has-rich-in-method m = godot-rich m.em-result || any godot-rich m.em-params
+
+has-rich-in-native: CxxFunction -> Bool
+has-rich-in-native m = godot-rich m.cf-result || any godot-rich m.cf-params
+
+has-rich-in-class: ExportClass -> Bool
+has-rich-in-class c =
+  (case c.ec-script of Some _ -> True; None -> False)
+    || (case c.ec-signals of [] -> False; _ -> True)
+    || any (\f -> godot-rich (f: ExportField).efd-ty) c.ec-fields
+    || any has-rich-in-method c.ec-methods
+    || any has-rich-in-native c.ec-native-methods
+
+check-no-godot-leak: Bindings -> Result String Unit
+check-no-godot-leak bd = case bd.b-godot of
+  Some _ -> Ok ()
+  None ->
+    if any has-rich-in-export-fn bd.b-exports || any has-rich-in-class bd.b-export-classes then
+      Err "C++ bindings: Godot value types, scripts, and signals require godot output"
+    else Ok ()
+
+append-unique-effects: List String -> List String -> List String
+append-unique-effects base extra = case extra of
+  [] -> base
+  e : rest ->
+    if elem e base then append-unique-effects base rest
+    else append-unique-effects (base <> [e]) rest
+
+add-callback-read-params: Bool -> List (Nat, String) -> (List String, List String)
+add-callback-read-params is-godot ps = case ps of
+  [] -> ([], [])
+  (i, t) : rest ->
+    let arg = "a" <> nat-to-string i
+        (rbody, rpass) = add-callback-read-params is-godot rest
+    in if is-godot && (godot-needs-copy t || t == "Bool") then
+         let v = "v" <> nat-to-string i
+         in (("  " <> v <> " <- " <> godot-read t arg) : rbody, v : rpass)
+       else (rbody, arg : rpass)
+
+c-proto-params: List (Nat, String) -> Result String (List String)
+c-proto-params ps = case ps of
+  [] -> Ok []
+  (i, t) : rest ->
+    if t == "Unit" then c-proto-params rest
+    else case (godot-c-type t, c-proto-params rest) of
+      (Ok ct, Ok rs) -> Ok ((ct <> " a" <> nat-to-string i) : rs)
+      (Err e, _) -> Err e
+      (_, Err e) -> Err e
+
+emit-callback: String -> String -> List String -> String -> List String -> ExpCtx -> Result String ExpCtx
+emit-callback sym target params res effs cx = case reserve-sym sym cx of
+  Err e -> Err e
+  Ok cx1 -> case qualified-function target of
+    Err e -> Err e
+    Ok (mod-path, fn-name) ->
+      let (alias, imports1) = case has-str-assoc mod-path cx1.cx-imports of
+            Some a -> (a, cx1.cx-imports)
+            None ->
+              let a = "export-module" <> nat-to-string (length-nat cx1.cx-imports)
+              in (a, cx1.cx-imports <> [(mod-path, a)])
+          qtarget = alias <> "/" <> fn-name
+          mapped = cx1.cx-godot && (godot-rich res || any godot-rich params)
+          native-params = if cx1.cx-godot then map (\t -> godot-low t False) params else params
+          native-res = if cx1.cx-godot then godot-low res True else res
+          native-effs = if mapped then append-unique-effects effs native-call-effs else effs
+          entry-params = case native-params of [] -> ["Unit"]; xs -> xs
+          ty-str = fn-type-str entry-params native-res native-effs
+      in case validate-direct-declaration "probe" sym ty-str of
+        Err e -> Err e
+        Ok _ ->
+          let proxy = "export" <> nat-to-string cx1.cx-next
+              arg-names = map (\(i, _) -> "a" <> nat-to-string i) (indexed entry-params)
+              (read-stmts, pass-args) = add-callback-read-params cx1.cx-godot (indexed params)
+              call = case pass-args of [] -> qtarget; _ -> qtarget <> " " <> join " " pass-args
+              ret-expr = if cx1.cx-godot then godot-write res "result" else "result"
+              is-eff = case native-effs of [] -> False; _ -> True
+              body = if is-eff then
+                       let call-stmt = if mapped || (case effs of [] -> False; _ -> True) then "  result <- " <> call else "  let result = " <> call
+                       in "do\n" <> join "\n" (read-stmts <> [call-stmt, "  " <> ret-expr])
+                     else
+                       "let result = " <> call <> " in " <> ret-expr
+              proxy-src = proxy <> ": " <> ty-str <> "\n" <> proxy <> " " <> join " " arg-names <> " = " <> body
+                          <> "\nforeign export ccall \"" <> sym <> "\" " <> proxy <> ": " <> ty-str <> "\n"
+          in case (godot-c-type native-res, c-proto-params (indexed native-params)) of
+            (Err e, _) -> Err e
+            (_, Err e) -> Err e
+            (Ok cret, Ok cparams) ->
+              let proto = "extern \"C\" " <> cret <> " " <> sym <> "(" <> join ", " cparams <> ") noexcept;\n"
+              in Ok (ExpCtx
+                { cx-imports = imports1
+                , cx-proxies = cx1.cx-proxies <> proxy-src
+                , cx-prototypes = cx1.cx-prototypes <> proto
+                , cx-next = cx1.cx-next + 1
+                , cx-symbols = cx1.cx-symbols
+                , cx-godot = cx1.cx-godot
+                })
+
+cpp-arg-list: List (Nat, String) -> Result String (List String)
+cpp-arg-list ps = case ps of
+  [] -> Ok []
+  (i, ty) : rest ->
+    if ty == "Unit" then Err "C++ bindings: Unit parameters must be elided"
+    else case (godot-c-type ty, cpp-arg-list rest) of
+      (Ok ct, Ok rs) ->
+        let decl = case godot-ty ty of
+              Some _ -> "const " <> ct <> "& a" <> nat-to-string i
+              None -> ct <> " a" <> nat-to-string i
+        in Ok (decl : rs)
+      (Err e, _) -> Err e
+      (_, Err e) -> Err e
+
+ffi-arg-list: Bool -> List (Nat, String) -> Result String (List String)
+ffi-arg-list is-godot ps = case ps of
+  [] -> Ok []
+  (i, ty) : rest ->
+    let low = if is-godot then godot-low ty False else ty
+    in case (godot-c-type low, ffi-arg-list is-godot rest) of
+      (Ok ct, Ok rs) -> Ok ((ct <> " a" <> nat-to-string i) : rs)
+      (Err e, _) -> Err e
+      (_, Err e) -> Err e
+
+cpp-arg-expr: Bool -> String -> String -> String
+cpp-arg-expr is-godot ty arg =
+  if is-godot then
+    case godot-ty ty of
+      Some t -> "(*static_cast<" <> t.gt-cpp <> "*>(" <> arg <> "))"
+      None ->
+        if ty == "Bool" then "(" <> arg <> "!=0)"
+        else if ty == "Object" then "static_cast<godot::Object*>(" <> arg <> ")"
+        else arg
+  else arg
+
+cpp-ret-expr: Bool -> String -> String -> String
+cpp-ret-expr is-godot ty expr =
+  if is-godot then
+    case godot-ty ty of
+      Some t -> "return new " <> t.gt-cpp <> "(" <> expr <> ");"
+      None ->
+        if ty == "Bool" then "return (" <> expr <> ")?1:0;"
+        else if ty == "Unit" then expr <> "; return;"
+        else "return " <> expr <> ";"
+  else if ty == "Unit" then expr <> "; return;"
+  else "return " <> expr <> ";"
+
+cpp-callback-body: Bool -> String -> List String -> List String -> String -> String
+cpp-callback-body is-godot sym initial params res =
+  let (prep, pass-rest) = build-cb-args is-godot (indexed params)
+      call = sym <> "(" <> join ", " (initial <> pass-rest) <> ")"
+      tail = if is-godot then
+          case godot-ty res of
+            Some t -> "std::unique_ptr<" <> t.gt-cpp <> "> result(static_cast<" <> t.gt-cpp <> "*>(" <> call <> ")); return *result;"
+            None ->
+              if res == "Bool" then "return " <> call <> "!=0;"
+              else if res == "Object" then "return static_cast<godot::Object*>(" <> call <> ");"
+              else if res == "Unit" then call <> "; return;"
+              else "return " <> call <> ";"
+        else if res == "Unit" then call <> "; return;"
+        else "return " <> call <> ";"
+  in prep <> tail
+
+build-cb-args: Bool -> List (Nat, String) -> (String, List String)
+build-cb-args is-godot ps = case ps of
+  [] -> ("", [])
+  (i, p) : rest ->
+    let si = nat-to-string i
+        (rprep, rpass) = build-cb-args is-godot rest
+    in if is-godot then
+         case godot-ty p of
+           Some t -> (t.gt-cpp <> " native" <> si <> "=a" <> si <> "; " <> rprep, ("&native" <> si) : rpass)
+           None ->
+             if p == "Bool" then (rprep, ("(a" <> si <> "?1:0)") : rpass)
+             else (rprep, ("a" <> si) : rpass)
+       else (rprep, ("a" <> si) : rpass)
+
+emit-api-import: Bool -> String -> String -> List String -> String -> (List (String, Bool), String) -> Result String (List (String, Bool), String)
+emit-api-import is-godot name sym params res (names, api) =
+  let has-rich = is-godot && (godot-rich res || any godot-rich params)
+  in if not has-rich then
+    case validate-direct-declaration name sym (fn-type-str params res native-call-effs) of
+      Err e -> Err e
+      Ok decl -> Ok (names <> [(name, False)], api <> decl)
+  else
+    let raw = "raw" <> capitalize-word name
+        native-ps = map (\p -> godot-low p False) params
+        native-r = godot-low res True
+        logical-ps = map (\p -> godot-logical p False) params
+        logical-r = godot-logical res True
+    in case validate-direct-declaration raw sym (fn-type-str native-ps native-r native-call-effs) of
+      Err e -> Err e
+      Ok raw-decl ->
+        let args = map (\(i, _) -> "a" <> nat-to-string i) (indexed params)
+            (prep, pass, dels) = build-api-wrap (indexed params)
+            call = case pass of [] -> raw; _ -> raw <> " " <> join " " pass
+            res-stmts = case godot-ty res of
+              Some t ->
+                if godot-needs-copy res then
+                  ["  result <- " <> godot-read res "nativeResult"
+                  , "  _ <- gd" <> t.gt-name <> "Delete nativeResult"
+                  ]
+                else ["  let result = nativeResult"]
+              None ->
+                if res == "Bool" then ["  let result = gdWordBool nativeResult"]
+                else ["  let result = nativeResult"]
+            body = "do\n" <> join "\n" (prep <> ["  nativeResult <- " <> call] <> res-stmts <> dels <> ["  result"])
+            head = join " " (name : args)
+            fn-src = name <> ": " <> fn-type-str logical-ps logical-r native-call-effs <> "\n" <> head <> " = " <> body <> "\n"
+        in Ok (names <> [(name, False), (raw, False)], api <> raw-decl <> fn-src)
+
+build-api-wrap: List (Nat, String) -> (List String, List String, List String)
+build-api-wrap ps = case ps of
+  [] -> ([], [], [])
+  (i, p) : rest ->
+    let si = nat-to-string i
+        arg = "a" <> si
+        (rp, rpass, rdel) = build-api-wrap rest
+    in if godot-needs-copy p then
+         case godot-ty p of
+           Some t ->
+             let nat-nm = "native" <> si
+             in (("  " <> nat-nm <> " <- " <> godot-write p arg) : rp, nat-nm : rpass, ("  _ <- gd" <> t.gt-name <> "Delete " <> nat-nm) : rdel)
+           None -> (rp, arg : rpass, rdel)
+       else if p == "Bool" then (rp, ("(gdBoolWord " <> arg <> ")") : rpass, rdel)
+       else (rp, arg : rpass, rdel)
+
+data ClassAcc = {
+  ca-names: List (String, Bool),
+  ca-api: String,
+  ca-bodies: String,
+  ca-api-bodies: String,
+  ca-cx: ExpCtx,
+}
+
+process-free-exports: String -> List ExportFunction -> List String -> String -> ExpCtx -> Result String (List String, String, ExpCtx)
+process-free-exports prefix fns free-names bodies cx = case fns of
+  [] -> Ok (reverse free-names, bodies, cx)
+  f : rest ->
+    if not (is-valid-ident False f.ef-name) || elem f.ef-name free-names then
+      Err "C++ bindings: invalid or duplicate exported function name"
+    else
+      let sym = case f.ef-symbol of
+            Some s -> s
+            None -> prefix <> "_" <> f.ef-name
+      in if not (is-valid-cpp-name sym) || string-contains "::" sym then
+           Err "C++ bindings: an export symbol in a generated header must be a C identifier"
+         else case emit-callback sym f.ef-function f.ef-params f.ef-result f.ef-effects cx of
+           Err e -> Err e
+           Ok cx1 -> case (cpp-arg-list (indexed f.ef-params), godot-c-type f.ef-result) of
+             (Err e, _) -> Err e
+             (_, Err e) -> Err e
+             (Ok args, Ok cret) ->
+               let extra = case f.ef-symbol of
+                     Some _ -> ""
+                     None ->
+                       let body = cpp-callback-body cx1.cx-godot sym [] f.ef-params f.ef-result
+                       in "inline " <> cret <> " " <> f.ef-name <> "(" <> join ", " args <> ") noexcept { " <> body <> " }\n"
+               in process-free-exports prefix rest (f.ef-name : free-names) (bodies <> extra) cx1
+
+process-class-allocs: String -> String -> ExportClass -> ClassAcc -> Result String ClassAcc
+process-class-allocs mod-path prefix c acc =
+  if acc.ca-cx.cx-godot then Ok acc
+  else
+    let owner = "Owned " <> heap-name mod-path c.ec-name <> " " <> c.ec-name
+        new-name = "new" <> c.ec-name
+        del-name = "delete" <> c.ec-name
+        new-sym = prefix <> "_" <> c.ec-name <> "_new"
+        del-sym = prefix <> "_" <> c.ec-name <> "_delete"
+    in case reserve-sym new-sym acc.ca-cx of
+      Err e -> Err e
+      Ok cx1 -> case reserve-sym del-sym cx1 of
+        Err e -> Err e
+        Ok cx2 ->
+          let new-r = validate-direct-declaration new-name new-sym (fn-type-str [] owner native-call-effs)
+              del-r = validate-direct-declaration del-name del-sym (fn-type-str [owner] "Unit" native-call-effs)
+          in case (new-r, del-r) of
+            (Err e, _) -> Err e
+            (_, Err e) -> Err e
+            (Ok new-d, Ok del-d) ->
+              let protos = "extern \"C\" void* " <> new-sym <> "() noexcept;\nextern \"C\" void " <> del-sym <> "(void* self) noexcept;\n"
+                  bodies = "extern \"C\" void* " <> new-sym <> "() noexcept { try { return new " <> c.ec-cpp <> "; } catch (...) { std::terminate(); } }\n"
+                           <> "extern \"C\" void " <> del-sym <> "(void* self) noexcept { delete static_cast<" <> c.ec-cpp <> "*>(self); }\n"
+                  cx3 = ExpCtx { ..cx2, cx-prototypes = cx2.cx-prototypes <> protos }
+              in Ok (ClassAcc
+                { ca-names = acc.ca-names <> [(new-name, False), (del-name, False)]
+                , ca-api = acc.ca-api <> new-d <> del-d
+                , ca-bodies = acc.ca-bodies
+                , ca-api-bodies = acc.ca-api-bodies <> bodies
+                , ca-cx = cx3
+                })
+
+process-field-accessor: Bool -> String -> ExportClass -> ExportField -> String -> ClassAcc -> Result String ClassAcc
+process-field-accessor is-set prefix c f borrowed acc =
+  let is-godot = acc.ca-cx.cx-godot
+      verb = if is-set then "set" else "get"
+      name = verb <> c.ec-name <> capitalize-word f.efd-name
+      sym = prefix <> "_" <> c.ec-name <> "_" <> verb <> "_" <> f.efd-name
+      params = if is-set then [borrowed, f.efd-ty] else [borrowed]
+      res = if is-set then "Unit" else f.efd-ty
+      ret-low = if is-godot then godot-low res True else res
+  in case reserve-sym sym acc.ca-cx of
+    Err e -> Err e
+    Ok cx1 -> case emit-api-import is-godot name sym params res (acc.ca-names, acc.ca-api) of
+      Err e -> Err e
+      Ok (names1, api1) -> case (ffi-arg-list is-godot (indexed params), godot-c-type ret-low) of
+        (Err e, _) -> Err e
+        (_, Err e) -> Err e
+        (Ok cparams, Ok cret) ->
+          let action = if is-set then "self->field_" <> f.efd-name <> " = " <> cpp-arg-expr is-godot f.efd-ty "a1" <> ";"
+                       else cpp-ret-expr is-godot f.efd-ty ("self->field_" <> f.efd-name)
+              body = "extern \"C\" " <> cret <> " " <> sym <> "(" <> join ", " cparams <> ") noexcept { auto* self = static_cast<" <> c.ec-cpp <> "*>(a0); " <> action <> " }\n"
+          in Ok (ClassAcc { ca-names = names1, ca-api = api1, ca-bodies = acc.ca-bodies, ca-api-bodies = acc.ca-api-bodies <> body, ca-cx = cx1 })
+
+process-fields: String -> String -> ExportClass -> List ExportField -> List String -> String -> String -> String -> ClassAcc -> Result String (List String, String, String, String, ClassAcc)
+process-fields prefix short c fs members flds-cpp mths-cpp binds acc = case fs of
+  [] -> Ok (members, flds-cpp, mths-cpp, binds, acc)
+  f : rest ->
+    let is-godot = acc.ca-cx.cx-godot
+        borrowed = "Borrowed " <> c.ec-name
+        get-nm = "get_" <> f.efd-name
+        set-nm = "set_" <> f.efd-name
+    in if not (is-valid-ident False f.efd-name) || elem f.efd-name members || f.efd-ty == "Unit" then
+         Err "C++ bindings: invalid or duplicate exported field"
+       else if elem get-nm members || elem set-nm members then
+         Err "C++ bindings: field accessor collides with a member"
+       else
+         let init-r = if is-godot && godot-rich f.efd-ty then godot-initial f.efd-ty f.efd-initial
+                      else godot-field-scalar-initial f
+         in case (godot-c-type f.efd-ty, init-r) of
+           (Err e, _) -> Err e
+           (_, Err e) -> Err e
+           (Ok ty, Ok init-expr) ->
+             let f-line = "  " <> ty <> " field_" <> f.efd-name <> " = static_cast<" <> ty <> ">(" <> init-expr <> ");\n"
+                 m-line = "  " <> ty <> " get_" <> f.efd-name <> "() const noexcept { return field_" <> f.efd-name <> "; }\n"
+                          <> "  void set_" <> f.efd-name <> "(" <> ty <> " value) noexcept { field_" <> f.efd-name <> " = value; }\n"
+                 is-script = case c.ec-script of Some _ -> True; None -> False
+                 bind-r = if is-godot && not is-script then
+                            case godot-variant-kind f.efd-ty of
+                              Err e -> Err e
+                              Ok kind ->
+                                let usage = if f.efd-ty == "Variant" then ", godot::PROPERTY_HINT_NONE, \"\", godot::PROPERTY_USAGE_DEFAULT | godot::PROPERTY_USAGE_NIL_IS_VARIANT" else ""
+                                in Ok ("    godot::ClassDB::bind_method(godot::D_METHOD(\"get_" <> f.efd-name <> "\"), &" <> short <> "::get_" <> f.efd-name <> ");\n"
+                                       <> "    godot::ClassDB::bind_method(godot::D_METHOD(\"set_" <> f.efd-name <> "\", \"value\"), &" <> short <> "::set_" <> f.efd-name <> ");\n"
+                                       <> "    ADD_PROPERTY(godot::PropertyInfo(godot::Variant::" <> kind <> ", \"" <> f.efd-name <> "\"" <> usage <> "), \"set_" <> f.efd-name <> "\", \"get_" <> f.efd-name <> "\");\n")
+                          else Ok ""
+             in case bind-r of
+               Err e -> Err e
+               Ok bind-line -> case process-field-accessor False prefix c f borrowed acc of
+                 Err e -> Err e
+                 Ok acc1 -> case process-field-accessor True prefix c f borrowed acc1 of
+                   Err e -> Err e
+                   Ok acc2 -> process-fields prefix short c rest (set-nm : get-nm : f.efd-name : members) (flds-cpp <> f-line) (mths-cpp <> m-line) (binds <> bind-line) acc2
+
+process-methods: String -> String -> ExportClass -> List ExportMethod -> List String -> String -> String -> ClassAcc -> Result String (List String, String, String, ClassAcc)
+process-methods prefix short c ms members mths-cpp binds acc = case ms of
+  [] -> Ok (members, mths-cpp, binds, acc)
+  m : rest ->
+    let is-godot = acc.ca-cx.cx-godot
+        has-base = case c.ec-base of Some _ -> True; None -> False
+        is-script = case c.ec-script of Some _ -> True; None -> False
+        borrowed = "Borrowed " <> c.ec-name
+    in if not (is-valid-cpp-name m.em-name) || string-contains "::" m.em-name || elem m.em-name members then
+         Err "C++ bindings: invalid or duplicate exported method"
+       else if m.em-override && not has-base then
+         Err "C++ bindings: an override requires a base class"
+       else
+         let sym = prefix <> "_" <> c.ec-name <> "_" <> m.em-name
+         in case emit-callback sym m.em-function (borrowed : m.em-params) m.em-result m.em-effects acc.ca-cx of
+           Err e -> Err e
+           Ok cx1 -> case (cpp-arg-list (indexed m.em-params), godot-c-type m.em-result) of
+             (Err e, _) -> Err e
+             (_, Err e) -> Err e
+             (Ok args, Ok cret) ->
+               let body = cpp-callback-body is-godot sym ["this"] m.em-params m.em-result
+                   ov = if m.em-override && not is-script then " override" else ""
+                   m-line = "  " <> cret <> " " <> m.em-name <> "(" <> join ", " args <> ") noexcept" <> ov <> " { " <> body <> " }\n"
+                   bind-line = if is-godot && not is-script && not m.em-override then
+                                 let barg = join "" (map (\(i, _) -> ", \"arg" <> nat-to-string i <> "\"") (indexed m.em-params))
+                                 in "    godot::ClassDB::bind_method(godot::D_METHOD(\"" <> m.em-name <> "\"" <> barg <> "), &" <> short <> "::" <> m.em-name <> ");\n"
+                               else ""
+               in process-methods prefix short c rest (m.em-name : members) (mths-cpp <> m-line) (binds <> bind-line) (ClassAcc { ..acc, ca-cx = cx1 })
+
+process-native-methods: String -> ExportClass -> List CxxFunction -> ClassAcc -> Result String ClassAcc
+process-native-methods prefix c ms acc = case ms of
+  [] -> Ok acc
+  m : rest ->
+    let is-godot = acc.ca-cx.cx-godot
+        borrowed = "Borrowed " <> c.ec-name
+        is-script = case c.ec-script of Some _ -> True; None -> False
+    in if not (is-valid-ident False m.cf-name) || not (is-valid-cpp-name m.cf-cpp) || string-contains "::" m.cf-cpp then
+         Err "C++ bindings: invalid native receiver method"
+       else
+         let name = m.cf-name <> c.ec-name
+             sym = prefix <> "_" <> c.ec-name <> "_native_" <> m.cf-name
+             params = borrowed : m.cf-params
+             ret-low = if is-godot then godot-low m.cf-result True else m.cf-result
+         in case reserve-sym sym acc.ca-cx of
+           Err e -> Err e
+           Ok cx1 -> case emit-api-import is-godot name sym params m.cf-result (acc.ca-names, acc.ca-api) of
+             Err e -> Err e
+             Ok (names1, api1) -> case (ffi-arg-list is-godot (indexed params), godot-c-type ret-low) of
+               (Err e, _) -> Err e
+               (_, Err e) -> Err e
+               (Ok args, Ok cret) ->
+                 let vals = map (\(i, t) -> cpp-arg-expr is-godot t ("a" <> nat-to-string (i + 1))) (indexed m.cf-params)
+                     recv = if is-script then
+                              let b = case c.ec-base of Some x -> x; None -> "godot::Object"
+                              in "godot::Object::cast_to<" <> b <> ">(static_cast<" <> c.ec-cpp <> "*>(a0)->_cinch_owner)"
+                            else "static_cast<" <> c.ec-cpp <> "*>(a0)"
+                     act = cpp-ret-expr is-godot m.cf-result ("receiver->" <> m.cf-cpp <> "(" <> join ", " vals <> ")")
+                     body = "extern \"C\" " <> cret <> " " <> sym <> "(" <> join ", " args <> ") noexcept { auto* receiver=" <> recv <> "; if(!receiver)std::terminate(); " <> act <> " }\n"
+                 in process-native-methods prefix c rest (ClassAcc { ca-names = names1, ca-api = api1, ca-bodies = acc.ca-bodies, ca-api-bodies = acc.ca-api-bodies <> body, ca-cx = cx1 })
+
+process-godot-signals: String -> ExportClass -> List String -> String -> List ExportSignal -> List String -> String -> ClassAcc -> Result String (String, ClassAcc)
+process-godot-signals prefix c members owner sigs seen binds acc = case sigs of
+  [] -> Ok (binds, acc)
+  sig : rest ->
+    let is-script = case c.ec-script of Some _ -> True; None -> False
+        borrowed = "Borrowed " <> c.ec-name
+    in if not (is-valid-cpp-name sig.es-name) || string-contains "::" sig.es-name
+          || elem sig.es-name members || elem "Unit" sig.es-params || elem sig.es-name seen then
+         Err "C++ bindings: invalid or duplicate Godot signal"
+       else
+         let name = "emit" <> c.ec-name <> capitalize-word sig.es-name
+             sym = prefix <> "_" <> c.ec-name <> "_signal_" <> sig.es-name
+             params = borrowed : sig.es-params
+         in case reserve-sym sym acc.ca-cx of
+           Err e -> Err e
+           Ok cx1 -> case emit-api-import True name sym params "Unit" (acc.ca-names, acc.ca-api) of
+             Err e -> Err e
+             Ok (names1, api1) -> case ffi-arg-list True (indexed params) of
+               Err e -> Err e
+               Ok args ->
+                 let vals = ("\"" <> sig.es-name <> "\"") : map (\(i, t) -> cpp-arg-expr True t ("a" <> nat-to-string (i + 1))) (indexed sig.es-params)
+                     body = "extern \"C\" void " <> sym <> "(" <> join ", " args <> ") noexcept { auto* owner=static_cast<godot::Object*>(" <> owner <> "); if(!owner)cinch_gd_bridge::fault(); auto status=owner->emit_signal(" <> join ", " vals <> "); if(status!=godot::OK && status!=godot::ERR_UNAVAILABLE)cinch_gd_bridge::fault(); }\n"
+                     bind-r = if not is-script then
+                                case build-signal-prop-info (indexed sig.es-params) of
+                                  Err e -> Err e
+                                  Ok ps-info -> Ok ("    ADD_SIGNAL(godot::MethodInfo(" <> join ", " (("\"" <> sig.es-name <> "\"") : ps-info) <> "));\n")
+                              else Ok ""
+                 in case bind-r of
+                   Err e -> Err e
+                   Ok bl -> process-godot-signals prefix c members owner rest (sig.es-name : seen) (binds <> bl) (ClassAcc { ca-names = names1, ca-api = api1, ca-bodies = acc.ca-bodies, ca-api-bodies = acc.ca-api-bodies <> body, ca-cx = cx1 })
+
+build-signal-prop-info: List (Nat, String) -> Result String (List String)
+build-signal-prop-info ps = case ps of
+  [] -> Ok []
+  (i, t) : rest -> case (godot-variant-kind t, build-signal-prop-info rest) of
+    (Ok kind, Ok rs) ->
+      let usage = if t == "Variant" then ", godot::PROPERTY_HINT_NONE, \"\", godot::PROPERTY_USAGE_DEFAULT | godot::PROPERTY_USAGE_NIL_IS_VARIANT" else ""
+      in Ok (("godot::PropertyInfo(godot::Variant::" <> kind <> ", \"arg" <> nat-to-string i <> "\"" <> usage <> ")") : rs)
+    (Err e, _) -> Err e
+    (_, Err e) -> Err e
+
+process-hook: String -> ExportClass -> String -> Option ExportHook -> ExpCtx -> Result String (String, ExpCtx)
+process-hook prefix c verb hook-opt cx = case hook-opt of
+  None -> Ok ("", cx)
+  Some hook ->
+    let sym = prefix <> "_" <> c.ec-name <> "_" <> verb
+    in case emit-callback sym hook.eh-function ["Borrowed " <> c.ec-name] "Unit" hook.eh-effects cx of
+      Err e -> Err e
+      Ok cx1 -> Ok (sym <> "(this);", cx1)
+
+last-cpp-part: List String -> String
+last-cpp-part parts = case reverse parts of
+  x : _ -> x
+  [] -> ""
+
+drop-last-cpp-part: List String -> List String
+drop-last-cpp-part parts = case reverse parts of
+  _ : rest -> reverse rest
+  [] -> []
+
+process-godot-owner: Bool -> Bool -> String -> ExportClass -> List String -> String -> ClassAcc -> Result String (String, ClassAcc)
+process-godot-owner is-godot is-script prefix c members2 binds1 acc4 =
+  if not is-godot then Ok (binds1, acc4)
+  else
+    let owner-name = "get" <> c.ec-name <> "Object"
+        id-name = "get" <> c.ec-name <> "ObjectId"
+        owner-sym = prefix <> "_" <> c.ec-name <> "_object"
+        owner-expr = if is-script then "static_cast<" <> c.ec-cpp <> "*>(a0)->_cinch_owner" else "static_cast<" <> c.ec-cpp <> "*>(a0)"
+    in case reserve-sym owner-sym acc4.ca-cx of
+      Err e -> Err e
+      Ok cxo -> case emit-api-import True id-name owner-sym ["Borrowed " <> c.ec-name] "U64" (acc4.ca-names, acc4.ca-api) of
+        Err e -> Err e
+        Ok (nameso, apio) ->
+          let wrap = owner-name <> ": Borrowed " <> c.ec-name <> " -> [Foreign Cxx, IO] MaybeNull (RawPtr GDObject)\n"
+                     <> owner-name <> " self = gdObjectFromId (" <> id-name <> " self)\n"
+              cbody = "extern \"C\" uint64_t " <> owner-sym <> "(void* a0) noexcept { auto* owner=static_cast<godot::Object*>(" <> owner-expr <> "); return owner ? owner->get_instance_id() : 0; }\n"
+              acco = ClassAcc { ca-names = nameso <> [(owner-name, False)], ca-api = apio <> wrap, ca-bodies = acc4.ca-bodies, ca-api-bodies = acc4.ca-api-bodies <> cbody, ca-cx = cxo }
+          in process-godot-signals prefix c members2 owner-expr c.ec-signals [] binds1 acco
+
+process-export-class: String -> String -> List String -> ExportClass -> List String -> List String -> ClassAcc -> Result String (List String, List String, ClassAcc)
+process-export-class mod-path prefix free-names c cpp-classes gd-bases acc =
+  let is-godot = acc.ca-cx.cx-godot
+      is-script = case c.ec-script of Some _ -> True; None -> False
+      parts = string-split-on "::" c.ec-cpp
+      short = last-cpp-part parts
+  in if is-reserved-opaque c.ec-name then Err ("C++ bindings: opaque name `" <> c.ec-name <> "` shadows a boundary type")
+     else if not (is-valid-ident True c.ec-name) || not (is-valid-cpp-name c.ec-cpp) || elem c.ec-cpp cpp-classes then
+       Err "C++ bindings: invalid or duplicate exported C++ class"
+     else if is-godot && not is-script && short /= c.ec-name then
+       Err "C++ bindings: a Godot class's C++ and Cinch names must match"
+     else if elem short free-names then
+       Err "C++ bindings: an exported function and class cannot share a C++ name"
+     else
+       let base-r = case c.ec-base of
+             Some b ->
+               if not (is-valid-cpp-name b) then Err "C++ bindings: invalid C++ base class"
+               else if is-godot then
+                 case godot-base-header b of
+                   Err e -> Err e
+                   Ok h -> Ok (Some b, if elem h gd-bases then gd-bases else h : gd-bases)
+               else Ok (Some b, gd-bases)
+             None ->
+               if is-godot then Err "C++ bindings: a Godot class needs a godot:: base"
+               else Ok (None, gd-bases)
+       in case base-r of
+         Err e -> Err e
+         Ok (base-opt, gd-bases1) ->
+           let acc0 = ClassAcc { ..acc, ca-names = acc.ca-names <> [(c.ec-name, True)], ca-api = acc.ca-api <> "opaque type " <> c.ec-name <> ": Type\n" }
+           in case process-class-allocs mod-path prefix c acc0 of
+             Err e -> Err e
+             Ok acc1 -> case process-fields prefix short c c.ec-fields [] "" "" "" acc1 of
+               Err e -> Err e
+               Ok (members1, flds-cpp, mths-cpp0, binds0, acc2) -> case process-methods prefix short c c.ec-methods members1 mths-cpp0 binds0 acc2 of
+                 Err e -> Err e
+                 Ok (members2, mths-cpp1, binds1, acc3) -> case process-native-methods prefix c c.ec-native-methods acc3 of
+                   Err e -> Err e
+                   Ok acc4 ->
+                     case process-godot-owner is-godot is-script prefix c members2 binds1 acc4 of
+                       Err e -> Err e
+                       Ok (binds2, acc5) -> case process-hook prefix c "create" c.ec-ctor acc5.ca-cx of
+                         Err e -> Err e
+                         Ok (create-call, cx6) -> case process-hook prefix c "destroy" c.ec-dtor cx6 of
+                           Err e -> Err e
+                           Ok (destroy-call, cx7) ->
+                             let ns = drop-last-cpp-part parts
+                                 ns-open = join "" (map (\n -> "namespace " <> n <> " {\n") ns)
+                                 ns-close = join "" (map (\_ -> "}\n") ns)
+                                 inherit = if is-script then "" else (case base-opt of Some b -> " : public " <> b; None -> "")
+                                 gdclass = if is-godot && not is-script then (case base-opt of Some b -> "  GDCLASS(" <> short <> ", " <> b <> ");\n"; None -> "") else ""
+                                 assigns = if is-godot && not is-script then "" else "  " <> short <> "& operator=(const " <> short <> "&) = delete;\n  " <> short <> "& operator=(" <> short <> "&&) = delete;\n"
+                                 ctor = if is-script then short <> "(godot::Object* owner) noexcept : _cinch_owner(owner) { " <> create-call <> " }"
+                                        else short <> "() noexcept { " <> create-call <> " }"
+                                 owner-fld = if is-script then "  godot::Object* _cinch_owner;\n" else ""
+                                 bind-blk = if is-godot && not is-script then "protected:\n  static void _bind_methods() {\n" <> binds2 <> "  }\n" else ""
+                                 cls-cpp = ns-open <> "class " <> short <> inherit <> " {\n" <> gdclass
+                                           <> "public:\n" <> owner-fld <> flds-cpp <> "  " <> ctor <> "\n"
+                                           <> "  ~" <> short <> "() noexcept { " <> destroy-call <> " }\n"
+                                           <> "  " <> short <> "(const " <> short <> "&) = delete;\n"
+                                           <> "  " <> short <> "(" <> short <> "&&) = delete;\n"
+                                           <> assigns <> mths-cpp1 <> bind-blk <> "};\n" <> ns-close
+                             in Ok (c.ec-cpp : cpp-classes, gd-bases1, ClassAcc { ..acc5, ca-bodies = acc5.ca-bodies <> cls-cpp, ca-cx = cx7 })
+
+process-all-classes: String -> String -> List String -> List ExportClass -> List String -> List String -> ClassAcc -> Result String (List String, ClassAcc)
+process-all-classes mod-path prefix free-names cls cpp-classes gd-bases acc = case cls of
+  [] -> Ok (gd-bases, acc)
+  c : rest -> case process-export-class mod-path prefix free-names c cpp-classes gd-bases acc of
+    Err e -> Err e
+    Ok (cpps1, gdb1, acc1) -> process-all-classes mod-path prefix free-names rest cpps1 gdb1 acc1
+
+build-header-includes: List String -> Bool -> List String -> Result String String
+build-header-includes exp-hdrs is-godot gd-bases = case check-export-headers exp-hdrs of
+  Err e -> Err e
+  Ok () ->
+    let base = "#pragma once\n#include <cstdint>\n" <> join "" (map (\h -> "#include \"" <> h <> "\"\n") exp-hdrs)
+    in if not is-godot then Ok base
+       else
+         let gd = "#include <godot_cpp/core/class_db.hpp>\n#include <godot_cpp/godot.hpp>\n"
+                  <> "#include <memory>\n#include <godot_cpp/variant/variant.hpp>\n#include <godot_cpp/variant/string.hpp>\n"
+                  <> "#include <godot_cpp/variant/string_name.hpp>\n#include <godot_cpp/variant/array.hpp>\n"
+                  <> "#include <godot_cpp/variant/dictionary.hpp>\n#include <godot_cpp/variant/vector2.hpp>\n"
+                  <> "#include <godot_cpp/variant/vector3.hpp>\n#include <godot_cpp/variant/vector4.hpp>\n"
+                  <> "#include <godot_cpp/variant/vector2i.hpp>\n#include <godot_cpp/variant/vector3i.hpp>\n"
+                  <> "#include <godot_cpp/variant/vector4i.hpp>\n#include <godot_cpp/variant/color.hpp>\n"
+             sorted-bases = sort-by (\a b -> let c = compare a b in if lt-i64 c 0 then LT else if eq-i64 c 0 then EQ else GT) gd-bases
+             base-incs = join "" (map (\b -> "#include <godot_cpp/classes/" <> b <> ".hpp>\n") sorted-bases)
+         in Ok (base <> gd <> base-incs)
+
+check-export-headers: List String -> Result String Unit
+check-export-headers hs = case hs of
+  [] -> Ok ()
+  h : rest ->
+    if h == "" || has-bad-header-char h then Err "C++ bindings: invalid export header path"
+    else check-export-headers rest
+
+replace-all: String -> String -> String -> String
+replace-all needle repl s = join repl (string-split-on needle s)
+
+replace-suffix: String -> String -> String -> String
+replace-suffix suf repl s =
+  if string-ends-with suf s then
+    let keep = saturating-sub (length s) (length suf)
+    in string-take (nat-to-u64-clamped keep) s <> repl
+  else s
+
+format-c-prototypes: String -> String
+format-c-prototypes raw =
+  let lines = filter (\l -> l /= "") (string-lines raw)
+      fmt = \l ->
+        let s1 = replace-all "extern \"C\" " "" l
+            s2 = replace-all "std::" "" s1
+            s3 = replace-all "()" "(void)" s2
+            s4 = replace-suffix " noexcept;" " CINCH_FFI_NOEXCEPT;" s3
+        in "CINCH_FFI_EXPORT " <> s4
+  in join "\n" (map fmt lines)
+
+format-export-imports: List (String, String) -> String
+format-export-imports imps = case imps of
+  [] -> ""
+  (mod-path, alias) : rest -> "import " <> mod-path <> " as " <> alias <> "\n" <> format-export-imports rest
+
+finalize-godot-cpp: Bindings -> ExpCtx -> String -> Result String String
+finalize-godot-cpp bd cx base-cpp = case bd.b-godot of
+  None -> Ok base-cpp
+  Some gd -> case reserve-sym gd.gs-entry-symbol cx of
+    Err e -> Err e
+    Ok _ ->
+      if not (is-valid-cpp-name gd.gs-entry-symbol) || string-contains "::" gd.gs-entry-symbol || (case bd.b-export-classes of [] -> True; _ -> False) then
+        Err "C++ bindings: invalid Godot entry or missing class"
+      else case godot-scripts-cpp bd of
+        Err e -> Err e
+        Ok scripts-cpp ->
+          let regs = join "" (map (\c ->
+                case c.ec-script of
+                  Some _ -> ""
+                  None ->
+                    let reg = if c.ec-tool then "register_class" else "register_runtime_class"
+                    in "  godot::ClassDB::" <> reg <> "<" <> c.ec-cpp <> ">();\n") bd.b-export-classes)
+              init-cpp = "\nstatic void cinch_godot_initialize(godot::ModuleInitializationLevel level) {\n"
+                         <> "  if (level == godot::MODULE_INITIALIZATION_LEVEL_EDITOR) {\ncinch_scripts::initialize_editor();\nreturn; }\n"
+                         <> "  if (level != godot::MODULE_INITIALIZATION_LEVEL_SCENE) return;\n"
+                         <> regs <> "cinch_scripts::initialize();\n}\n"
+                         <> "static void cinch_godot_terminate(godot::ModuleInitializationLevel level) {\n"
+                         <> "if(level==godot::MODULE_INITIALIZATION_LEVEL_EDITOR)cinch_scripts::terminate_editor();\n"
+                         <> "if(level==godot::MODULE_INITIALIZATION_LEVEL_SCENE)cinch_scripts::terminate();\n}\n"
+                         <> "extern \"C\" GDExtensionBool GDE_EXPORT " <> gd.gs-entry-symbol
+                         <> "(GDExtensionInterfaceGetProcAddress get_proc, GDExtensionClassLibraryPtr library, GDExtensionInitialization* initialization) {\n"
+                         <> "  godot::GDExtensionBinding::InitObject init(get_proc, library, initialization);\n"
+                         <> "  init.register_initializer(cinch_godot_initialize);\n"
+                         <> "  init.register_terminator(cinch_godot_terminate);\n"
+                         <> "  init.set_minimum_library_initialization_level(godot::MODULE_INITIALIZATION_LEVEL_SCENE);\n"
+                         <> "  return init.init();\n}\n"
+          in Ok (base-cpp <> scripts-cpp <> init-cpp)
+
+-- | Validate and generate export artifacts for `spec`.
+generate-exports: Bindings -> Result String ExportGenerated
+generate-exports bd =
+  case (bd.b-exports, bd.b-export-classes) of
+    ([], []) -> case bd.b-godot of
+      Some _ -> Err "C++ bindings: Godot output requires at least one exported class"
+      None -> Ok empty-generated
+    _ -> case check-no-godot-leak bd of
+      Err e -> Err e
+      Ok () -> case godot-bridge bd of
+        Err e -> Err e
+        Ok bridge ->
+          let is-godot = case bd.b-godot of Some _ -> True; None -> False
+              prefix = "cinch_export_" <> symbol-stem-of bd.b-module
+              cx0 = ExpCtx [] "" "" 0 [] is-godot
+          in case process-free-exports prefix bd.b-exports [] "" cx0 of
+            Err e -> Err e
+            Ok (free-names, bodies0, cx1) ->
+              let acc0 = ClassAcc bridge.gb-names bridge.gb-api bodies0 "" cx1
+              in case process-all-classes bd.b-module prefix free-names bd.b-export-classes [] [] acc0 of
+                Err e -> Err e
+                Ok (gd-bases, acc-f) -> case build-header-includes bd.b-export-headers is-godot gd-bases of
+                  Err e -> Err e
+                  Ok includes ->
+                    let stem = file-stem-of bd.b-module
+                        c-header = "#pragma once\n#include <stdint.h>\n#if defined(__GNUC__)\n#define CINCH_FFI_EXPORT __attribute__((visibility(\"default\")))\n#else\n#define CINCH_FFI_EXPORT\n#endif\n#ifdef __cplusplus\nextern \"C\" {\n#define CINCH_FFI_NOEXCEPT noexcept\n#else\n#define CINCH_FFI_NOEXCEPT\n#endif\n"
+                                   <> format-c-prototypes acc-f.ca-cx.cx-prototypes
+                                   <> "\n#ifdef __cplusplus\n}\n#endif\n#undef CINCH_FFI_NOEXCEPT\n#undef CINCH_FFI_EXPORT\n"
+                        header = includes <> "\n#include \"" <> stem <> ".h\"\n" <> acc-f.ca-bodies
+                        raw-cpp = bridge.gb-cpp <> "\n#include \"" <> stem <> ".hpp\"\n#include <exception>\n" <> acc-f.ca-api-bodies
+                    in case finalize-godot-cpp bd acc-f.ca-cx raw-cpp of
+                      Err e -> Err e
+                      Ok cpp ->
+                        let exports-mod = "-- Generated native export entries.\nimport " <> bd.b-module <> "\n"
+                                          <> format-export-imports acc-f.ca-cx.cx-imports
+                                          <> acc-f.ca-cx.cx-proxies
+                        in Ok (ExportGenerated
+                          { eg-names = acc-f.ca-names
+                          , eg-api = acc-f.ca-api
+                          , eg-cpp = cpp
+                          , eg-header = header
+                          , eg-c-header = c-header
+                          , eg-exports = exports-mod
+                          , eg-symbols = reverse acc-f.ca-cx.cx-symbols
+                          })
+
+-- | Extra files written beside `<module>.cinch` when exports are present.
+extra-export-files: Bindings -> Result String (List (String, String))
+extra-export-files bd = case generate-exports bd of
+  Err e -> Err e
+  Ok g ->
+    if g.eg-header == "" then Ok []
+    else
+      let stem = file-stem-of bd.b-module
+      in Ok
+        [(stem <> ".h", g.eg-c-header)
+        , (stem <> ".hpp", g.eg-header)
+        , (bd.b-module <> "/exports.cinch", g.eg-exports)
+        ]

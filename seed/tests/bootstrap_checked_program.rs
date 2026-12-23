@@ -2,16 +2,16 @@
 mod common;
 fn files() -> Vec<(&'static str, &'static str)> {
     vec![
-        ("Cinch.Ast.cinch", include_str!("../../compiler/Cinch.Ast.cinch")),
-        ("Cinch.Report.cinch", include_str!("../../compiler/Cinch.Report.cinch")),
-        ("Cinch.Check.cinch", include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.Resolve.cinch", include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
-        ("Cinch.Builtin.cinch", include_str!("../../compiler/Cinch.Builtin.cinch")),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
-        ("Cinch.Ir.cinch", include_str!("../../compiler/Cinch.Ir.cinch")),
+        ("cinch/ast.cinch", include_str!("../../compiler/cinch/ast.cinch")),
+        ("cinch/report.cinch", include_str!("../../compiler/cinch/report.cinch")),
+        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/resolve.cinch", include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
+        ("cinch/builtin.cinch", include_str!("../../compiler/cinch/builtin.cinch")),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
+        ("cinch/ir.cinch", include_str!("../../compiler/cinch/ir.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.CheckedProgram.cinch")),
     ]
 }
@@ -19,7 +19,7 @@ fn files() -> Vec<(&'static str, &'static str)> {
 fn checked_program_retains_runtime_source_core_and_its_typed_emitter_boundary() {
     let dir = common::project("checked_program", &files());
     let exe = common::build_executable(&dir, "Main.cinch", "checked-program").expect("build actual Cinch checked boundary probe");
-    let valid = "module Main where\n  data Box a where\n    Box :: a -> Box a\n  identity :: forall a. a -> a\n  identity x = x\n  unwrap :: forall a. Box a -> a\n  unwrap (Box value) = identity value\n  main :: Int\n  main = 0\n";
+    let valid = common::cinch_corpus::source("bootstrap_checked_program", "checked_program_retains_runtime_source_core_and_its_typed_emitter_boundary");
     for (source, expected) in [(valid.to_owned(), 0), (valid.replace("identity value", "identity True"), 4)] {
         std::fs::write(dir.join("input.cinch"), source).unwrap();
         let output = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
@@ -31,7 +31,7 @@ fn checked_program_retains_runtime_source_core_and_its_typed_emitter_boundary() 
 fn checked_program_constructor_is_not_an_external_authority_bypass() {
     let mut project = files();
     project.retain(|(name, _)| *name != "Main.cinch");
-    project.push(("Main.cinch", "module Main where\n  import Cinch.Ast\n  import Cinch.Infer (Elaboration)\n  import Cinch.Check\n  forge :: Program -> Elaboration -> CheckedProgram\n  forge surface typed = MkCheckedProgram surface typed\n  main :: Int\n  main = 0\n"));
+    project.push(("Main.cinch", common::cinch_corpus::source("bootstrap_checked_program", "checked_program_constructor_is_not_an_external_authority_bypass")));
     let dir = common::project("checked_program_private", &project);
     let error = common::check(&dir, "Main.cinch").expect_err("private checked constructor must be inaccessible");
     assert!(error.contains("MkCheckedProgram"), "{error}");

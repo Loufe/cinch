@@ -13,9 +13,10 @@ use crate::bootstrap::{self, BootstrapContext};
 use crate::bootstrap_objects;
 use crate::build_slots;
 use crate::json::{self, Json};
-use crate::pack_interfaces::{self, PackedInterfaces, STRUCTURED_ABI_MAGIC};
+use crate::pack_interfaces::{self, PackedInterfaces};
 use crate::sha256;
 use crate::sys::{self, flock_file, LOCK_EX, LOCK_NB, LOCK_SH};
+use crate::toml;
 
 pub const PROFILE_FLAGS: &[&str] = &[
     "--clear-features",
@@ -43,12 +44,8 @@ pub fn publish_interfaces(manifest: &Path, source: &Path, prefix: &Path) -> Resu
         .join("build");
     fs::create_dir_all(&build).map_err(|e| format!("create {}: {e}", build.display()))?;
     let data = fs::read(manifest).map_err(|e| format!("read {}: {e}", manifest.display()))?;
-    if data.starts_with(STRUCTURED_ABI_MAGIC) {
-        let mut packed = PackedInterfaces::parse(&data)?;
-        for (name, _, doc) in packed.documents()? {
-            fs::write(build.join(format!("{name}.cinchif")), pack_interfaces::canonical(&doc))
-                .map_err(|e| format!("write {name}.cinchif: {e}"))?;
-        }
+    if pack_interfaces::is_packed_magic(&data) {
+        PackedInterfaces::parse(&data)?.write_documents(&build)?;
     } else {
         let text = String::from_utf8_lossy(&data);
         let parsed = json::parse(&text).map_err(|e| format!("parse manifest: {e}"))?;
@@ -57,7 +54,8 @@ pub fn publish_interfaces(manifest: &Path, source: &Path, prefix: &Path) -> Resu
                 if let Some(items) = row.as_array() {
                     if items.len() == 3 {
                         if let (Some(name), Some(path)) = (items[0].as_str(), items[2].as_str()) {
-                            fs::copy(path, build.join(format!("{name}.cinchif")))
+                            let dest = pack_interfaces::contract_path(&build, name)?;
+                            fs::copy(path, &dest)
                                 .map_err(|e| format!("copy {path}: {e}"))?;
                         }
                     }
@@ -70,12 +68,7 @@ pub fn publish_interfaces(manifest: &Path, source: &Path, prefix: &Path) -> Resu
         prefix.file_name().unwrap().to_string_lossy()
     ));
     let pkg_data = fs::read(&package).map_err(|e| format!("read {}: {e}", package.display()))?;
-    let mut packed = PackedInterfaces::parse(&pkg_data)?;
-    for (name, _, doc) in packed.documents()? {
-        fs::write(build.join(format!("{name}.cinchif")), pack_interfaces::canonical(&doc))
-            .map_err(|e| format!("write {name}.cinchif: {e}"))?;
-    }
-    Ok(())
+    PackedInterfaces::parse(&pkg_data)?.write_documents(&build)
 }
 
 /// Adapt the shared Rust test harness to the staged frontend and linker.
@@ -210,7 +203,11 @@ where
             }
             return result;
         }
-        if matches!(mode, "--emit-ir-with-interfaces" | "--check" | "--check-types") {
+        if matches!(
+            mode,
+            "--emit-ir-with-interfaces" | "--check" | "--check-types" | "--emit-core"
+                | "--emit-interfaces"
+        ) {
             let mut cmd = vec![compiler.to_string()];
             cmd.extend(profile);
             cmd.extend(args.iter().cloned());
@@ -230,14 +227,7 @@ where
                 let package = build.join(format!("{stem}.cpk"));
                 let pkg_bytes =
                     fs::read(&package).map_err(|e| format!("read {}: {e}", package.display()))?;
-                let mut packed = PackedInterfaces::parse(&pkg_bytes)?;
-                for (name, _, doc) in packed.documents()? {
-                    fs::write(
-                        build.join(format!("{name}.cinchif")),
-                        pack_interfaces::canonical(&doc),
-                    )
-                    .map_err(|e| format!("write {name}.cinchif: {e}"))?;
-                }
+                PackedInterfaces::parse(&pkg_bytes)?.write_documents(&build)?;
             }
             return Ok(code);
         }
@@ -399,6 +389,10 @@ fn checked_json(path: &Path) -> Result<Json, String> {
     json::parse_unique(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))
 }
 
+fn checked_toml(path: &Path) -> Result<Json, String> {
+    toml::read_file(path)
+}
+
 fn selected_provider_identity(objects: &Path, receipt_path: &Path) -> Result<Json, String> {
     let receipt = checked_json(receipt_path)?;
     if receipt.get_str("status") != Some("built") {
@@ -524,14 +518,23 @@ pub fn test_target_inputs(
     let producer = native.join("cinch");
     let roots = native.join("roots.json");
     let current = identity.get_str("kind") == Some("current-base-artifact");
-    let entry = if current { bootstrap_objects::ARTIFACT_ENTRY } else { bootstrap_objects::ENTRY };
+    let entry_owned;
+    let p = native.join("library/CinchBaseObject.cinch");
+    let entry: &[u8] = if p.is_file() {
+        entry_owned = fs::read(&p).map_err(|e| format!("read {}: {e}", p.display()))?;
+        &entry_owned
+    } else if current {
+        bootstrap_objects::ARTIFACT_ENTRY
+    } else {
+        bootstrap_objects::ENTRY
+    };
     let (package, producer_base) = if current {
         let base_dir = native.join("base");
-        (checked_json(&base_dir.join("cinch-base.cinchpkg"))?, base_dir)
+        (checked_toml(&base_dir.join("package.toml"))?, base_dir)
     } else {
         let snapshot = bootstrap_objects::source_snapshot(ctx, identity.get("producer").ok_or("missing producer lock")?)?;
-        let prelude_dir = bootstrap::seed_source_root(&snapshot).join("prelude");
-        (checked_json(&prelude_dir.join("cinch-base.cinchpkg"))?, prelude_dir)
+        let prelude_dir = bootstrap::base_library_root(&snapshot);
+        (checked_toml(&prelude_dir.join("package.toml"))?, prelude_dir)
     };
     let clang_name = env::var("CINCH_CLANG").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "clang".into());
     let clang = sys::which(&clang_name).ok_or("missing clang for the requested target")?;

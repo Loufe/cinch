@@ -1,0 +1,45 @@
+
+import data/machine
+import engine/types
+import stream/log/partition (
+  record-header-size, default-index-interval, sparse-index-lookup, Partition, index, produce-stage,
+  fetch-splice-plan, splice-sqe-file-to-pipe, splice-sqe-pipe-to-sock)
+import stream/log/broker (
+  wire-header-size, flag-auto-commit, partition-for-key, owner-core, StreamBroker, commit-offset,
+  consumer-offset, wire-encode-produce, wire-decode-produce, wire-encode-fetch, wire-decode-fetch,
+  wire-encode-commit, wire-decode-commit)
+
+#[no-alloc]
+probe-partition-no-alloc: Partition -> I64 -> I64 -> [MVar] U64
+probe-partition-no-alloc part kbuf vbuf = do
+  off <- produce-stage part (time-ns-of 1000) kbuf 4 vbuf 8
+  pidx <- index part
+  lk <- sparse-index-lookup pidx 0
+  sp <- fetch-splice-plan part 0 4096
+  let _sq1 = splice-sqe-file-to-pipe sp (fd-of 10) (io-token-pack op-code-splice 1 1)
+  let _sq2 = splice-sqe-pipe-to-sock sp (fd-of 11) (fd-of 12) (io-token-pack op-code-splice 1 2)
+  wrapping-add-u64 off (u32-to-u64 lk.byte-pos)
+
+#[no-alloc]
+probe-broker-no-alloc: StreamBroker -> I64 -> I64 -> I64 -> [MVar] U32
+probe-broker-no-alloc b kbuf vbuf wire-buf = do
+  pid <- partition-for-key kbuf 4 4
+  let own-core = owner-core pid 2
+  _st <- commit-offset b 0 pid 10
+  co <- consumer-offset b 0 pid
+  n1 <- wire-encode-produce wire-buf 256 1 pid flag-auto-commit (time-ns-of 42) kbuf 4 vbuf 8
+  pr <- wire-decode-produce wire-buf n1
+  n2 <- wire-encode-fetch wire-buf 256 2 pid co.offset 4096 16
+  fr <- wire-decode-fetch wire-buf n2
+  n3 <- wire-encode-commit wire-buf 256 3 pid 0 11
+  cr <- wire-decode-commit wire-buf n3
+  wrapping-add-u32 (wrapping-add-u32 (u16-to-u32 own-core) (u16-to-u32 pr.status))
+    (wrapping-add-u32 (u16-to-u32 fr.status) (u16-to-u32 cr.status))
+
+main: Int
+main =
+  if eq-u32 record-header-size 24
+    && eq-u32 default-index-interval 4096
+    && eq-u32 wire-header-size 24
+    && eq-u16 (owner-core 3 2) 1
+  then 0 else 1

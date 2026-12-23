@@ -78,6 +78,8 @@
 mod arrays_codegen;
 #[path = "slots_codegen.rs"]
 mod slots_codegen;
+#[path = "managed_codegen.rs"]
+mod managed_codegen;
 #[path = "mvar_codegen.rs"]
 mod mvar_codegen;
 #[path = "sync_codegen.rs"]
@@ -86,7 +88,7 @@ mod sync_codegen;
 use crate::core::{
     AbiClass, AbiParam, ArithMode, ArithOp, BitOp, BitScanOp, BytesOp, CAlt, CBranch, CPat, Class,
     CmpOp, ConcOp, ConvMode, Core, CtorLayout, FieldAccess, FieldShape, FnDef, ForeignPlan, JoinId, LocalId, NetOp, PlatformOp, PrimAbiTy, PrimOp, PrimPlan, ProcOp,
-    Program, PtyOp, ShiftOp, SymOp, TextOp, Utf8Op, symbol_in_modules,
+    Program, PtyOp, ShiftOp, SymOp, TextOp, symbol_in_modules,
 };
 use crate::types::Scalar;
 use crate::Result;
@@ -135,6 +137,7 @@ impl LowerCx {
 /// program contains, reachable from an entry or not, so a caller can
 /// read any unit's body. A whole-program *build* goes through
 /// [`emit_for`], which drops the units no entry point reaches.
+#[crate::grows_stack]
 pub fn emit(program: &Program) -> Result<String> {
     Ok(emit_module(&crate::core::TargetProfile::native(), program, EmissionKind::Executable, &[], false)?.ir)
 }
@@ -148,6 +151,23 @@ pub fn emit_for(profile: &crate::core::TargetProfile, program: &Program) -> Resu
     Ok(emit_module(profile, program, EmissionKind::Executable, &[], true)?.ir)
 }
 
+/// Owned variant of [`emit_for`] that releases `program.fns` as soon as every
+/// unit's IR has been lowered, before assembling the final module text.
+pub fn emit_for_owned(profile: &crate::core::TargetProfile, program: Program) -> Result<String> {
+    Ok(emit_module_cow(profile, std::borrow::Cow::Owned(program), EmissionKind::Executable, &[], true, None)?.ir)
+}
+
+/// Streaming variant of [`emit_for_owned`] that writes the assembled LLVM IR
+/// directly to `writer` without ever holding the full module text in memory.
+pub fn emit_for_owned_to_writer(
+    profile: &crate::core::TargetProfile,
+    program: Program,
+    writer: &mut dyn std::io::Write,
+) -> Result<()> {
+    emit_module_cow(profile, std::borrow::Cow::Owned(program), EmissionKind::Executable, &[], true, Some(writer))?;
+    Ok(())
+}
+
 /// Emit executable IR for only `modules`; every other module is an external
 /// declaration resolved by a separately produced object at link time. The
 /// layout table still covers the checked program.
@@ -157,6 +177,28 @@ pub fn emit_for_modules(
     modules: &[String],
 ) -> Result<String> {
     Ok(emit_module(profile, program, EmissionKind::Executable, modules, false)?.ir)
+}
+
+/// Owned variant of [`emit_for_modules`] that releases `program.fns` before
+/// assembling the final module text.
+pub fn emit_for_modules_owned(
+    profile: &crate::core::TargetProfile,
+    program: Program,
+    modules: &[String],
+) -> Result<String> {
+    Ok(emit_module_cow(profile, std::borrow::Cow::Owned(program), EmissionKind::Executable, modules, false, None)?.ir)
+}
+
+/// Streaming variant of [`emit_for_modules_owned`] that writes the assembled
+/// LLVM IR directly to `writer`.
+pub fn emit_for_modules_owned_to_writer(
+    profile: &crate::core::TargetProfile,
+    program: Program,
+    modules: &[String],
+    writer: &mut dyn std::io::Write,
+) -> Result<()> {
+    emit_module_cow(profile, std::borrow::Cow::Owned(program), EmissionKind::Executable, modules, false, Some(writer))?;
+    Ok(())
 }
 
 /// Emit the live library units for IR inspection without producing object ABI
@@ -274,6 +316,25 @@ pub(crate) fn emit_packed_object(
     emit_module(profile, program, EmissionKind::Object, modules, false)
 }
 
+/// Parallel CoW object emission for an intra-package module SCC member using `Arc<Program>`.
+pub(crate) fn emit_packed_object_shared(
+    profile: &crate::core::TargetProfile,
+    program: std::sync::Arc<Program>,
+    modules: &[String],
+) -> Result<EmittedModule> {
+    if program.main.is_some() {
+        return err("object emission requires a library program without a process entry");
+    }
+    emit_module_cow(
+        profile,
+        std::borrow::Cow::Borrowed(program.as_ref()),
+        EmissionKind::Object,
+        modules,
+        false,
+        None,
+    )
+}
+
 /// The `target datalayout` string for a profile's target, in clang's own
 /// spelling for that triple: `e` little endian, `m:o` Mach-O, `m:e` ELF,
 /// `p` pointer width, and the integer, float, and vector alignments the
@@ -362,6 +423,175 @@ enum EmissionKind {
     LibraryIr,
 }
 
+struct IrSink<'a> {
+    writer: &'a mut dyn std::io::Write,
+    seen_blk: HashSet<String>,
+    needles: [(&'static str, bool); 7],
+}
+
+impl<'a> IrSink<'a> {
+    #[crate::grows_stack]
+    fn new(writer: &'a mut dyn std::io::Write) -> Self {
+        Self {
+            writer,
+            seen_blk: HashSet::new(),
+            needles: [
+                ("@cinch.rc.dup.obj(", false),
+                ("@cinch.rc.drop.obj(", false),
+                ("@cinch.rc.dup.tobj(", false),
+                ("@cinch.rc.drop.tobj(", false),
+                ("@cinch.rc.unique(", false),
+                ("@cinch.view.force(", false),
+                ("declare void @cinch_mark_mt(", false),
+            ],
+        }
+    }
+
+    fn write_chunk(&mut self, chunk: &str) -> Result<()> {
+        for (needle, found) in &mut self.needles {
+            if !*found && chunk.contains(*needle) {
+                *found = true;
+            }
+        }
+        if !chunk.contains(".blk#h\" = internal constant") {
+            self.writer
+                .write_all(chunk.as_bytes())
+                .map_err(|e| crate::Error::plain(format!("write IR: {e}")))?;
+            return Ok(());
+        }
+        for line in chunk.split_inclusive('\n') {
+            if line.starts_with('@') && line.contains(".blk#h\" = internal constant") {
+                if let Some(first) = line.find('"') {
+                    let last = line[first + 1..]
+                        .find('"')
+                        .map(|second| first + 1 + second)
+                        .unwrap_or(first);
+                    let symbol = &line[1..last];
+                    if !self.seen_blk.contains(symbol) {
+                        self.seen_blk.insert(symbol.to_string());
+                    } else {
+                        continue;
+                    }
+                }
+            }
+            self.writer
+                .write_all(line.as_bytes())
+                .map_err(|e| crate::Error::plain(format!("write IR: {e}")))?;
+        }
+        Ok(())
+    }
+
+    fn synthetic_marker_str(&self) -> String {
+        let mut s = String::new();
+        for (needle, found) in &self.needles {
+            if *found {
+                s.push_str(needle);
+                s.push('\n');
+            }
+        }
+        s
+    }
+
+    #[crate::grows_stack]
+    fn flush(&mut self) -> Result<()> {
+        self.writer
+            .flush()
+            .map_err(|e| crate::Error::plain(format!("flush IR: {e}")))
+    }
+}
+
+/// Temporary disk store for `EmittedUnit` IR strings during streaming codegen.
+/// `classify_units` and `reachable_units` only inspect `name`, `scan`,
+/// `lang_facts`, and `hints`, so spilling the 7 IR text fields to a temp file
+/// drops `units: Vec<EmittedUnit>` from ~1.2 GiB to ~30 MiB.
+struct UnitSpill {
+    writer: std::io::BufWriter<std::fs::File>,
+    offset: u64,
+}
+
+impl UnitSpill {
+    fn new() -> Result<Self> {
+        let file = tempfile::tempfile()
+            .map_err(|e| crate::Error::plain(format!("create unit spill file: {e}")))?;
+        Ok(Self {
+            writer: std::io::BufWriter::with_capacity(256 * 1024, file),
+            offset: 0,
+        })
+    }
+
+    fn write_str(&mut self, s: &mut String) -> Result<()> {
+        use std::io::Write;
+        let len = s.len() as u32;
+        self.writer
+            .write_all(&len.to_le_bytes())
+            .map_err(|e| crate::Error::plain(format!("spill unit len: {e}")))?;
+        self.writer
+            .write_all(s.as_bytes())
+            .map_err(|e| crate::Error::plain(format!("spill unit bytes: {e}")))?;
+        self.offset += 4 + len as u64;
+        *s = String::new();
+        Ok(())
+    }
+
+    fn spill(&mut self, u: &mut EmittedUnit) -> Result<()> {
+        let start = self.offset;
+        self.write_str(&mut u.globals)?;
+        self.write_str(&mut u.header)?;
+        self.write_str(&mut u.allocas)?;
+        self.write_str(&mut u.code)?;
+        self.write_str(&mut u.stub)?;
+        self.write_str(&mut u.clo)?;
+        self.write_str(&mut u.wrapper)?;
+        u.spill_offset = Some(start);
+        Ok(())
+    }
+
+    fn into_reader(mut self) -> Result<std::fs::File> {
+        use std::io::Write;
+        self.writer
+            .flush()
+            .map_err(|e| crate::Error::plain(format!("flush unit spill file: {e}")))?;
+        self.writer
+            .into_inner()
+            .map_err(|e| crate::Error::plain(format!("finish unit spill file: {e}")))
+    }
+
+    fn read_str(file: &mut std::fs::File) -> Result<String> {
+        use std::io::Read;
+        let mut len_buf = [0u8; 4];
+        file.read_exact(&mut len_buf)
+            .map_err(|e| crate::Error::plain(format!("read spilled unit len: {e}")))?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len == 0 {
+            return Ok(String::new());
+        }
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf)
+            .map_err(|e| crate::Error::plain(format!("read spilled unit bytes: {e}")))?;
+        String::from_utf8(buf)
+            .map_err(|e| crate::Error::plain(format!("utf8 spilled unit: {e}")))
+    }
+
+    fn hydrate(file: &mut std::fs::File, u: &mut EmittedUnit) -> Result<()> {
+        use std::io::{Seek, SeekFrom};
+        let Some(off) = u.spill_offset else {
+            return Ok(());
+        };
+        file.seek(SeekFrom::Start(off))
+            .map_err(|e| crate::Error::plain(format!("seek spilled unit: {e}")))?;
+        u.globals = Self::read_str(file)?;
+        u.header = Self::read_str(file)?;
+        u.allocas = Self::read_str(file)?;
+        u.code = Self::read_str(file)?;
+        u.stub = Self::read_str(file)?;
+        u.clo = Self::read_str(file)?;
+        u.wrapper = Self::read_str(file)?;
+        u.spill_offset = None;
+        Ok(())
+    }
+}
+
+#[crate::grows_stack]
 fn emit_module(
     profile: &crate::core::TargetProfile,
     program: &Program,
@@ -369,14 +599,31 @@ fn emit_module(
     emit_modules: &[String],
     prune: bool,
 ) -> Result<EmittedModule> {
+    emit_module_cow(profile, std::borrow::Cow::Borrowed(program), kind, emit_modules, prune, None)
+}
+
+#[crate::grows_stack]
+fn emit_module_cow(
+    profile: &crate::core::TargetProfile,
+    mut program_cow: std::borrow::Cow<'_, Program>,
+    kind: EmissionKind,
+    emit_modules: &[String],
+    prune: bool,
+    sink: Option<&mut dyn std::io::Write>,
+) -> Result<EmittedModule> {
     let object = matches!(kind, EmissionKind::Object | EmissionKind::LibraryIr);
     let shared = kind == EmissionKind::SharedLibrary;
     // Inspection emission can receive checked Core without ownership
     // planning. Keep the same strict stages before its wide edges too.
-    let program: &Program = &crate::applications::with_boundaries(program);
+    if let std::borrow::Cow::Owned(staged) = crate::applications::with_boundaries(program_cow.as_ref()) {
+        program_cow = std::borrow::Cow::Owned(staged);
+    }
     // The wide edges (`crate::wide`): already inserted when reference
     // counting ran, inserted here when it did not.
-    let program: &Program = &crate::wide::with_edges(program);
+    if let std::borrow::Cow::Owned(edged) = crate::wide::with_edges(program_cow.as_ref()) {
+        program_cow = std::borrow::Cow::Owned(edged);
+    }
+    let program: &Program = program_cow.as_ref();
     refuse_unlowered_wide(program)?;
     // `emit_modules` names what this artifact ships; its private modules
     // (`Program::private_modules`) are defined here too, with internal
@@ -392,7 +639,7 @@ fn emit_module(
     // units are roots. No callee is replaced by an opaque external declaration.
     if kind == EmissionKind::LibraryIr && !shipped_modules.is_empty() {
         for function in &program.fns {
-            if let Some((module, _)) = function.id.0.rsplit_once('.') {
+            if let Some((module, _)) = function.id.parts() {
                 defined.insert(module.to_string());
             }
         }
@@ -403,13 +650,19 @@ fn emit_module(
         }
     }
     let emit_modules = &defined;
-    let private_modules: HashSet<&str> = program.private_modules.iter().map(String::as_str).collect();
+    let private_modules: HashSet<String> = program.private_modules.iter().cloned().collect();
     let is_external_val_spec = |name: &str| {
         !shipped_modules.is_empty()
             && !symbol_in_modules(name, &shipped_modules)
             && crate::repr::is_val_specialization(name)
     };
-    let private = |name: &str| symbol_in_modules(name, &private_modules) || is_external_val_spec(name);
+    let private = |name: &str| {
+        name.starts_with("<builtin>.inline_prim.")
+            || symbol_in_modules(name, &private_modules)
+            || is_external_val_spec(name)
+    };
+    let odr_units: HashSet<String> = program.odr_units.iter().cloned().collect();
+    let odr = |name: &str| symbol_in_modules(name, &odr_units);
     let cx = LowerCx {
         usize_bits: profile.word_size,
         coop_tasks: cooperative_task_backend(profile.artifact),
@@ -426,7 +679,8 @@ fn emit_module(
     let tail_conv = profile.word_size == 64
         && matches!(profile.arch.as_str(), "x86_64" | "aarch64");
     let tail_groups = OnceCell::new();
-    let mut reg = Registry::build(program, (profile.word_size / 8) as usize, tail_conv, &tail_groups)?;
+    let mut reg = Registry::build(program, (profile.word_size / 8) as usize, tail_conv.then_some(profile.arch.as_str()), &tail_groups)?;
+    reg.coop_tasks = cx.coop_tasks;
     // An apply stub's prefix data holds the tail twin's address as an
     // absolute integer, and Mach-O cannot encode an absolute address in a
     // code section: the assembler emits it as a text relocation, which the
@@ -469,20 +723,25 @@ fn emit_module(
                 f.prim.is_none()
                     && f.ctor.is_none()
                     && !f.meta.prim_body
-                    && !reg.tail_width.contains_key(&f.id.0)
-                    && emitted_symbol(&f.id.0, emit_modules)
+                    && !reg.tail_width.contains_key(f.id.as_str())
+                    // A unit with a by-value parameter or result keeps its
+                    // own header under its own symbol, so it has no
+                    // separate body to wrap.
+                    && !reg.val_sigs.contains_key(f.id.as_str())
+                    && emitted_symbol(&f.id.symbol(), emit_modules)
             })
-            .map(|f| f.id.0.clone())
+            .map(|f| f.id.to_string())
             .collect();
         if !profile.no_cpr {
             reg.products = product_ctors(program, &reg);
             reg.cpr = cpr_units(program, &reg);
             reg.sum_ctors = uniform_sum_ctors(program, &reg);
-            reg.csr = csr_units(program, &reg);
+            reg.csr = csr_units(program, &reg, emit_modules);
         }
         reg.tailcc = tail_units(program, &reg, &profile.arch);
     }
     reg.rc_debug = profile.rc_debug;
+    reg.native_typed_alloc = cx.native && reg.pointer_bytes == 8 && !reg.rc_debug;
     reg.convention = crate::cabi::Convention::of(profile);
     reg.reclaim = profile.reclaim;
     reg.emit_modules = emit_modules.clone();
@@ -491,24 +750,32 @@ fn emit_module(
     // the call. A whole-program module emits every constructor unit, so a use
     // there is the address.
     reg.partial_module = object || !emit_modules.is_empty();
+    if object {
+        // An object publishes non-escaping parameter summaries, so an external
+        // caller may pass `RC_FRAME` stack blocks into its units even when the
+        // object itself makes no stack allocations.
+        reg.frame_received = true;
+        reg.object = true;
+    }
     reg.lent = program.lent.clone();
     reg.modes = program.borrowed.clone();
-    let reg = reg;
+    let mut reg = reg;
     // A program with `foreign export` entries may be linked as a library
     // with the C side supplying `main` (foreign function interface
     // specification section 1; decision D65).
-    let main_exit = match &program.main {
-        Some(m) => Some(m),
+    let owns_entry = |plan: &ForeignPlan| plan.export && emitted_symbol(&plan.unit, &shipped_modules);
+    let main_exit: Option<crate::core::GlobalId> = match &program.main {
+        Some(m) => Some(m.clone()),
         None if object || shared => None,
-        None if program.foreigns.values().any(|p| p.export) => None,
+        None if program.foreigns.values().any(owns_entry) => None,
         None => {
             return err(format!(
                 "this program has no `main`; `emit-ir`, `build`, and `run` need `main :: Int` in the entry module"
             ))
         }
     };
-    if let Some(main_exit) = main_exit {
-        let main_unit = &main_exit.0;
+    if let Some(ref main_exit) = main_exit {
+        let main_unit = &main_exit.symbol();
         let main_arity = reg.arity_of(main_unit)?;
         if main_arity != 0 {
             return err(format!(
@@ -545,7 +812,7 @@ fn emit_module(
             if let Some(desc) = reg.ctor_descs.get(name).copied() {
                 let symbol = format!("{name}.blk");
                 if reg.emitted_blocks.borrow_mut().insert(symbol.clone()) {
-                    out.push_str(&static_ctor_block(reg.pointer_bytes, &symbol, desc, &[]));
+                    out.push_str(&static_ctor_block_reg(&reg, &symbol, desc, &[]));
                 }
             }
         }
@@ -627,6 +894,7 @@ fn emit_module(
         // sinking past any drop/free (unlike `readnone`) while allowing CSE/LICM.
         crate::runtime_abi::source_manifest::RuntimeCAbiOperation::NatCmp.descriptor().llvm_declaration,
         "declare i64 @cinch_nat_from_decimal(ptr, i64) nounwind",
+        "declare i64 @cinch_integer_literal(ptr, ptr, i64, i64) nounwind",
         "declare i64 @cinch_int_from_i64(i64) nounwind",
         "declare i64 @cinch_int_to_i64(i64) nounwind willreturn memory(read)",
         "declare i64 @cinch_int_from_nat(i64) nounwind",
@@ -637,6 +905,10 @@ fn emit_module(
         "declare i64 @cinch_int_div(i64, i64) nounwind",
         "declare i64 @cinch_int_rem(i64, i64) nounwind",
         "declare i64 @cinch_int_neg(i64) nounwind",
+        "declare i64 @cinch_nat_word_count(i64) nounwind willreturn memory(read)",
+        "declare i64 @cinch_nat_word_at(i64, i64) nounwind willreturn memory(read)",
+        "declare i64 @cinch_int_word_count(i64) nounwind willreturn memory(read)",
+        "declare i64 @cinch_int_word_at(i64, i64) nounwind willreturn memory(read)",
         "declare noundef range(i64 -1, 2) i64 @cinch_int_cmp(i64, i64) nounwind willreturn memory(read)",
         "declare i64 @cinch_int_from_decimal(ptr, i64) nounwind",
         "declare i64 @cinch_array_from_list(i64, i64)",
@@ -681,6 +953,7 @@ fn emit_module(
         "declare i64 @cinch_channel_is_closed(i64)",
         "declare i64 @cinch_channel_send(i64, i64, ptr)",
         "declare i64 @cinch_channel_recv(i64, ptr)",
+        "declare i64 @cinch_channel_recv_or_cancel(i64, ptr)",
         "declare i64 @cinch_select_new()",
         "declare i64 @cinch_select_add_recv(i64, i64)",
         "declare i64 @cinch_select_add_send(i64, i64, i64)",
@@ -697,6 +970,10 @@ fn emit_module(
         crate::slots::DECLARES[5],
         crate::slots::DECLARES[6],
         crate::slots::DECLARES[7],
+        crate::managed::DECLARES[0],
+        crate::managed::DECLARES[1],
+        crate::managed::DECLARES[2],
+        crate::managed::DECLARES[3],
         "declare i64 @cinch_tensor_reshape(i64, i64)",
         "declare i64 @cinch_tensor_shape(i64)",
         "declare i64 @cinch_tensor_data(i64)",
@@ -719,6 +996,7 @@ fn emit_module(
         crate::runtime_abi::source_manifest::RuntimeCAbiOperation::BytesSet.descriptor().llvm_declaration,
         "declare i64 @cinch_bytes_copy(i64, i64, i64, i64, i64) nounwind",
         "declare noundef range(i64 -1, 2) i64 @cinch_bytes_compare(i64, i64) nounwind willreturn memory(read)",
+        "declare noundef range(i64 0, 2) i64 @cinch_bytes_eq(i64, i64) nounwind willreturn memory(read)",
         // A fresh `Bytes` from a pointer-length span: the constant
         // `Bytes` emission (the P14 constant-emission path) and the
         // canonical ABI glue both materialise buffers through it.
@@ -728,10 +1006,6 @@ fn emit_module(
         // symbol intrinsics read buffer contents through it.
         "declare i64 @cinch_bytes_data(i64) nounwind willreturn memory(read)",
         // UTF-8 SIMD runtime operations (`seed/runtime/src/string.rs`).
-        "declare i64 @cinch_utf8_validate(i64, i64) nounwind willreturn memory(read)",
-        "declare i64 @cinch_utf8_count_chars(i64, i64) nounwind willreturn memory(read)",
-        "declare i64 @cinch_utf8_decode_at(i64, i64, i64)",
-        "declare i64 @cinch_utf8_encode(i64, i64, i64)",
         // The interned symbol table (`seed/runtime/src/sym.rs`):
         // cells in and out as words, names over the pointer-length
         // crossing above.
@@ -744,13 +1018,7 @@ fn emit_module(
         // formatting and parsing of `F64` (JSON and canonical
         // serialization).
         "declare i64 @cinch_text_sha256(i64)",
-        "declare i64 @cinch_text_sha512(i64)",
-        "declare i64 @cinch_text_sha1(i64)",
-        "declare i64 @cinch_text_md5(i64)",
-        "declare i64 @cinch_text_hmac_sha256(i64, i64)",
         "declare i64 @cinch_text_f64_to_decimal(double)",
-        "declare i64 @cinch_text_nat_to_decimal(i64)",
-        "declare i64 @cinch_text_int_to_decimal(i64)",
         "declare double @cinch_text_f64_from_decimal(i64)",
         // The platform operations beyond the clock/fs-read/process homes
         // (`seed/runtime/src/platform.rs`): the mutating filesystem,
@@ -803,6 +1071,17 @@ fn emit_module(
         "declare i64 @cinch_ev_entry_slot_aborts(ptr, i64)",
         "declare i64 @cinch_ev_entry_slot_mode(ptr, i64)",
         "declare i64 @cinch_ev_abort(i64, i64, i64)",
+        "declare i64 @cinch_ev_trace_index(ptr, i32)",
+        "declare i64 @cinch_ev_trace_tail(ptr, i32, i64)",
+        "declare i64 @cinch_ev_cleanup_index(ptr, i32)",
+        "declare i64 @cinch_ev_take_trace()",
+        "declare i64 @cinch_ev_restore_trace(i64)",
+        "declare i64 @cinch_ev_trace_prompt()",
+        "declare i64 @cinch_ev_begin_attachment()",
+        "declare i64 @cinch_ev_end_cleanup()",
+        "declare i64 @cinch_ev_attach(i64)",
+        "declare i64 @cinch_ev_enter_cause(i64)",
+        "declare i64 @cinch_ev_leave_cause()",
         "declare i64 @cinch_ev_capture(i64, i64, i64)",
         "declare i64 @cinch_ev_is_yielding()",
         "declare i64 @cinch_ev_is_caught(i64)",
@@ -895,19 +1174,31 @@ fn emit_module(
         "declare i64 @cinch_scope_open()",
         "declare i64 @cinch_scope_close(i64)",
         "declare i64 @cinch_task_spawn(i64, i64)",
+        "declare i64 @cinch_task_spawn_unique(i64, i64)",
         "declare i64 @cinch_task_join_all_or_cancel(i64, i64, i64, i64)",
         "declare i64 @cinch_task_poll_cancel()",
         "declare i64 @cinch_io_write(i64)",
         "declare i64 @cinch_io_read(i64)",
         "declare i64 @cinch_io_sleep(i64)",
+        "declare i64 @cinch_with_background(i64, i64)",
+        "declare i64 @cinch_timeout(i64, i64, ptr)",
+        "declare i64 @cinch_race(i64, i64)",
+        "declare i64 @cinch_run_blocking_with_cancel(i64, i64)",
+        "declare i64 @cinch_run_blocking_or_abandon(i64, ptr)",
         // The cooperative single-threaded task backend (WebAssembly and
         // WASI specification section 7): the Wasm profile's task ABI.
         "declare i64 @cinch_coop_scope_open()",
         "declare i64 @cinch_coop_scope_close(i64)",
         "declare i64 @cinch_coop_task_spawn(i64, i64)",
+        "declare i64 @cinch_coop_task_spawn_unique(i64, i64)",
         "declare i64 @cinch_coop_task_join_all_or_cancel(i64, i64, i64, i64)",
         "declare i64 @cinch_coop_task_poll_cancel()",
         "declare i64 @cinch_coop_io_sleep(i64)",
+        "declare i64 @cinch_coop_with_background(i64, i64)",
+        "declare i64 @cinch_coop_timeout(i64, i64, ptr)",
+        "declare i64 @cinch_coop_race(i64, i64)",
+        "declare i64 @cinch_coop_run_blocking_with_cancel(i64, i64)",
+        "declare i64 @cinch_coop_run_blocking_or_abandon(i64, ptr)",
         // Runtime evaluation of a reified quotation (supercompilation
         // and JIT specification section 7).
         "declare i64 @cinch_eval(i64)",
@@ -926,6 +1217,10 @@ fn emit_module(
     ] {
         out.push_str(f);
         out.push('\n');
+    }
+    out.push_str(&bytes_eq_helper_ir(size_ty));
+    if reg.native_typed_alloc {
+        out.push_str(&typed_alloc_ctor_helpers_ir(&reg));
     }
     // Deterministic pure parallelism (design/parallel-evaluation.md
     // section 3; `seed/runtime/src/par.rs`): the work-stealing entries,
@@ -1051,6 +1346,7 @@ fn emit_module(
             ));
         }
     }
+    let mut declared_sched_blocking = false;
     if !program.foreigns.is_empty() {
         out.push_str(&format!(
             "@__cinch_ffi_nn = internal constant [{} x i8] c\"{}\"\n",
@@ -1078,6 +1374,25 @@ fn emit_module(
                     out.push_str(&format!("declare i64 @{entry}()\n"));
                 }
             }
+            declared_sched_blocking = true;
+        }
+        out.push('\n');
+    }
+    if !cx.coop_tasks
+        && !declared_sched_blocking
+        && reg.prims.iter().any(|op| {
+            matches!(
+                op,
+                PrimOp::Conc(
+                    ConcOp::RunBlocking
+                        | ConcOp::RunBlockingWithCancel
+                        | ConcOp::RunBlockingOrAbandon
+                )
+            )
+        })
+    {
+        for entry in ["cinch_sched_blocking_enter", "cinch_sched_blocking_exit"] {
+            out.push_str(&format!("declare i64 @{entry}()\n"));
         }
         out.push('\n');
     }
@@ -1146,42 +1461,178 @@ fn emit_module(
         }
     }
 
+    let mut declared: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     if !emit_modules.is_empty() {
-        let mut declared: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for f in &program.fns {
-            if emitted_symbol(&f.id.0, emit_modules) || primitive_symbols.contains(&f.id.0) {
+            if emitted_symbol(&f.id.symbol(), emit_modules) || primitive_symbols.contains(f.id.as_str()) {
                 continue;
             }
-            if !declared.insert(f.id.0.clone()) {
+            if !declared.insert(f.id.to_string()) {
                 continue;
             }
             // A unit another module defines is declared with the
             // boundary its definition has, narrowed or not.
-            if let Some(vsig) = reg.val_sigs.get(&f.id.0) {
-                let sig = reg.narrow_sigs.get(&f.id.0);
-                out.push_str(&format!("{}\n", fn_declare_val(&f.id.0, f.arity(), sig, vsig)));
+            if let Some(vsig) = reg.val_sigs.get(f.id.as_str()) {
+                let sig = reg.narrow_sigs.get(f.id.as_str());
+                out.push_str(&format!("{}\n", fn_declare_val(&f.id.symbol(), f.arity(), sig, vsig)));
             } else {
-                let sig = reg.narrow_sigs.get(&f.id.0);
+                let sig = reg.narrow_sigs.get(f.id.as_str());
                 let params = (0..f.arity())
                     .map(|i| sig.map_or(Cross::WORD, |s| s.param(i)).ty())
                     .collect::<Vec<_>>()
                     .join(", ");
                 let ret = sig.map_or(Cross::WORD, |s| s.ret).ty();
-                out.push_str(&format!("declare {ret} @{}({params})\n", quote(&f.id.0)));
+                out.push_str(&format!("declare {ret} @{}({params})\n", quote(&f.id.symbol())));
             }
             // Its worker, which this module's direct calls reach when the
             // unit is widened or lends parameters across the boundary.
-            if let Some(&width) = reg.tail_width.get(&f.id.0) {
+            if let Some(&width) = reg.tail_width.get(f.id.as_str()) {
                 let words = vec!["i64"; width].join(", ");
-                out.push_str(&format!("declare i64 @{}({words})\n", quote(&tail_worker(&f.id.0))));
+                out.push_str(&format!("declare i64 @{}({words})\n", quote(&tail_worker(&f.id.symbol()))));
             }
             out.push_str(&format!(
                 "declare i64 @{}()\n",
-                quote(&format!("{}.object-closure", f.id.0))
+                quote(&format!("{}.object-closure", f.id.symbol()))
             ));
         }
+    }
+    let mut imported_inline_plans: Vec<PrimPlan> = Vec::new();
+    let mut imported_value_uses: HashSet<String> = HashSet::new();
+    if !object && (!emit_modules.is_empty() || !reg.external_units.is_empty()) {
+        let mut direct_calls: HashSet<(String, usize)> = HashSet::new();
+        fn scan_prim_refs(
+            e: &Core,
+            quoted: bool,
+            direct_calls: &mut HashSet<(String, usize)>,
+            value_uses: &mut HashSet<String>,
+        ) {
+            match e {
+                Core::Global(g, _) => {
+                    value_uses.insert(g.to_string());
+                }
+                Core::ClosureIs { fn_id, .. } => {
+                    value_uses.insert(fn_id.to_string());
+                }
+                Core::App(head, args) => {
+                    match &**head {
+                        Core::Global(g, _) if !quoted => {
+                            direct_calls.insert((g.to_string(), args.len()));
+                        }
+                        other => scan_prim_refs(other, quoted, direct_calls, value_uses),
+                    }
+                    for a in args {
+                        scan_prim_refs(a, quoted, direct_calls, value_uses);
+                    }
+                    return;
+                }
+                Core::Quote { holes, body, .. } => {
+                    for h in holes {
+                        scan_prim_refs(h, quoted, direct_calls, value_uses);
+                    }
+                    if let Some(b) = body {
+                        scan_prim_refs(b, true, direct_calls, value_uses);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+            for child in crate::core::child_slots_imm(e) {
+                scan_prim_refs(child, quoted, direct_calls, value_uses);
+            }
+        }
+        for f in &program.fns {
+            if !f.meta.prim_body
+                && f.prim.is_none()
+                && f.ctor.is_none()
+                && (emit_modules.is_empty() || emitted_symbol(f.id.as_str(), emit_modules))
+            {
+                scan_prim_refs(&f.body, false, &mut direct_calls, &mut imported_value_uses);
+            }
+        }
         for inst in &program.instances {
-            let name = format!("{}.mk", inst.id.0);
+            if emit_modules.is_empty() || emitted_symbol(inst.id.as_str(), emit_modules) {
+                for m in &inst.methods {
+                    imported_value_uses.insert(m.to_string());
+                }
+            }
+        }
+        for plan in program.prims.iter().chain(&program.imported_prims) {
+            let is_imported = (emit_modules.is_empty()
+                && reg.external_units.contains(plan.unit.as_str()))
+                || (!emit_modules.is_empty() && !emitted_symbol(&plan.unit, emit_modules));
+            if !is_imported
+                || plan.required_isa != 0
+                // The clone holds one body, so it cannot keep a dispatch.
+                || !plan.runtime_variants.is_empty()
+                || !direct_calls.contains(&(plan.unit.clone(), plan.arity))
+                || reg.imported_inline_prims.contains_key(plan.unit.as_str())
+            {
+                continue;
+            }
+            let Some(sel) = plan.bodies.get(plan.selected) else {
+                continue;
+            };
+            if sel.family != "llvm" && !(sel.family == "asm" && cx.native) {
+                continue;
+            }
+            let inline_name = format!("<builtin>.inline_prim.{}", plan.unit);
+            if !reg.arity.contains_key(inline_name.as_str()) {
+                reg.add_unit(&inline_name, plan.arity)?;
+            }
+            if let Some(sig) = reg.narrow_sigs.get(plan.unit.as_str()).cloned() {
+                reg.narrow_sigs.insert(inline_name.clone(), sig);
+            }
+            let mut inline_plan = plan.clone();
+            inline_plan.unit = inline_name.clone();
+            inline_plan.family_units = vec![(sel.family.clone(), plan.selected)];
+            reg.imported_inline_prims.insert(plan.unit.clone(), inline_name);
+            imported_inline_plans.push(inline_plan);
+        }
+    }
+    if !emit_modules.is_empty() || !reg.external_units.is_empty() {
+        for (sym, u) in &program.imported_units {
+            let is_external = reg.external_units.contains(sym.as_str());
+            if (!is_external && (emit_modules.is_empty() || emitted_symbol(sym, emit_modules)))
+                || primitive_symbols.contains(sym.as_str())
+                || (reg.imported_inline_prims.contains_key(sym.as_str())
+                    && !imported_value_uses.contains(sym.as_str()))
+                || !declared.insert(sym.clone())
+            {
+                continue;
+            }
+            if let Some(vsig) = reg.val_sigs.get(sym.as_str()) {
+                let sig = reg.narrow_sigs.get(sym.as_str());
+                out.push_str(&format!("{}\n", fn_declare_val(sym, u.params.len(), sig, vsig)));
+            } else {
+                let sig = reg.narrow_sigs.get(sym.as_str());
+                let params = (0..u.params.len())
+                    .map(|i| sig.map_or(Cross::WORD, |s| s.param(i)).ty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let ret = sig.map_or(Cross::WORD, |s| s.ret).ty();
+                out.push_str(&format!("declare {ret} @{}({params})\n", quote(sym)));
+            }
+            if let Some(&width) = reg.tail_width.get(sym.as_str()) {
+                let words = vec!["i64"; width].join(", ");
+                out.push_str(&format!("declare i64 @{}({words})\n", quote(&tail_worker(sym))));
+            }
+            out.push_str(&format!(
+                "declare i64 @{}()\n",
+                quote(&format!("{sym}.object-closure"))
+            ));
+        }
+    }
+    for sym in &declared {
+        if reg.csr.contains_key(sym) {
+            let arity = reg.arity[sym];
+            let entry = tailcc_body(&reg.tail_sig(sym, arity).0);
+            let words = vec!["i64"; arity].join(", ");
+            out.push_str(&format!("declare i64 @{}({words})\n", quote(&entry)));
+        }
+    }
+    if !emit_modules.is_empty() {
+        for inst in &program.instances {
+            let name = format!("{}.mk", inst.id.symbol());
             if emitted_symbol(&name, emit_modules) || !declared.insert(name.clone()) {
                 continue;
             }
@@ -1190,6 +1641,12 @@ fn emit_module(
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!("declare i64 @{}({params})\n", quote(&name)));
+            // A dictionary factory is a unit like any other: its object
+            // publishes an `object-closure` accessor for it.
+            out.push_str(&format!(
+                "declare i64 @{}()\n",
+                quote(&format!("{name}.object-closure"))
+            ));
         }
         for (name, plan) in &reg.foreigns {
             if plan.export || emitted_symbol(name, emit_modules) || !declared.insert(name.clone()) {
@@ -1200,6 +1657,13 @@ fn emit_module(
                 .collect::<Vec<_>>()
                 .join(", ");
             out.push_str(&format!("declare i64 @{}({params})\n", quote(name)));
+            // A foreign import's wrapper is a unit of its module, so the
+            // defining object publishes its closure through the same
+            // accessor (`unit_value` reaches it there).
+            out.push_str(&format!(
+                "declare i64 @{}()\n",
+                quote(&format!("{name}.object-closure"))
+            ));
         }
         out.push('\n');
     }
@@ -1209,6 +1673,12 @@ fn emit_module(
     // effect/usage-derived attributes are transitive through calls
     // (design/llvm-contract-attributes.md).
     let mut units: Vec<EmittedUnit> = Vec::new();
+    let mut unit_spill = if sink.is_some() {
+        Some(UnitSpill::new()?)
+    } else {
+        None
+    };
+    let mut spilled_up_to: usize = 0;
     for op in &reg.prims {
         units.push(build_unit(
             &cx,
@@ -1229,7 +1699,23 @@ fn emit_module(
             )?);
         }
     }
-    for f in &program.fns {
+    if let Some(ref mut sp) = unit_spill {
+        for u in &mut units[spilled_up_to..] {
+            sp.spill(u)?;
+        }
+        spilled_up_to = units.len();
+    }
+    let owned_fns = if kind != EmissionKind::Object {
+        let _ = program;
+        match program_cow {
+            std::borrow::Cow::Owned(ref mut owned) => Some(std::mem::take(&mut owned.fns)),
+            std::borrow::Cow::Borrowed(_) => None,
+        }
+    } else {
+        None
+    };
+    let program: &Program = program_cow.as_ref();
+    let mut lower_fn = |f: &FnDef, unit_spill: &mut Option<UnitSpill>, spilled_up_to: &mut usize| -> Result<()> {
         match (f.prim, f.ctor) {
             (Some(_), Some(_)) => {
                 return err(format!(
@@ -1249,7 +1735,7 @@ fn emit_module(
                 units.push(build_unit(
                     &cx,
                     &reg,
-                    &f.id.0,
+                    &f.id.symbol(),
                     f.arity(),
                     UnitBody::Prim(op),
                 )?);
@@ -1265,7 +1751,7 @@ fn emit_module(
                 units.push(build_unit(
                     &cx,
                     &reg,
-                    &f.id.0,
+                    &f.id.symbol(),
                     f.arity(),
                     UnitBody::Ctor(fields),
                 )?);
@@ -1282,26 +1768,56 @@ fn emit_module(
                     // arities runs its body in a worker of the group's
                     // width (`crate::core::tail_widths`); its own symbol
                     // stays the entry closures and exports call.
-                    if let Some(&width) = reg.tail_width.get(&f.id.0) {
+                    if let Some(&width) = reg.tail_width.get(f.id.as_str()) {
                         units.push(build_unit(
                             &cx,
                             &reg,
-                            &tail_worker(&f.id.0),
+                            &tail_worker(&f.id.symbol()),
                             width,
                             UnitBody::TailWorker(f),
                         )?);
                     }
-                    units.push(build_unit(&cx, &reg, &f.id.0, f.arity(), UnitBody::Fn(f))?);
+                    units.push(build_unit(&cx, &reg, &f.id.symbol(), f.arity(), UnitBody::Fn(f))?);
                 }
             }
         }
+        if let Some(ref mut sp) = unit_spill {
+            for u in &mut units[*spilled_up_to..] {
+                sp.spill(u)?;
+            }
+            *spilled_up_to = units.len();
+        }
+        Ok(())
+    };
+    if let Some(fns) = owned_fns {
+        for (idx, f) in fns.into_iter().enumerate() {
+            lower_fn(&f, &mut unit_spill, &mut spilled_up_to)?;
+            drop(f);
+            if idx % 2048 == 2047 {
+                crate::driver::trim_allocator();
+            }
+        }
+        crate::driver::trim_allocator();
+    } else {
+        for f in &program.fns {
+            lower_fn(f, &mut unit_spill, &mut spilled_up_to)?;
+        }
+    }
+    for inline_plan in &imported_inline_plans {
+        prim_decl_units_plan(
+            &mut units,
+            &cx,
+            &reg,
+            inline_plan,
+            crate::core::FnHints::default(),
+        )?;
     }
     for inst in &program.instances {
         let info = reg
             .insts
-            .get(&inst.id.0)
+            .get(inst.id.as_str())
             .expect("instance registered in Registry::build");
-        let name = format!("{}.mk", inst.id.0);
+        let name = format!("{}.mk", inst.id.symbol());
         units.push(build_unit(
             &cx,
             &reg,
@@ -1310,6 +1826,15 @@ fn emit_module(
             UnitBody::Mk(info),
         )?);
     }
+    if let Some(ref mut sp) = unit_spill {
+        for u in &mut units[spilled_up_to..] {
+            sp.spill(u)?;
+        }
+    }
+    let mut spill_reader = match unit_spill {
+        Some(sp) => Some(sp.into_reader()?),
+        None => None,
+    };
     let classes = classify_units(&units);
     // A whole program is emitted closed: every unit is reachable from an
     // entry point, and a unit no entry point reaches is dead. Emitting the
@@ -1320,45 +1845,86 @@ fn emit_module(
     // A private module is emitted only as far as the artifact's own units
     // reach it, whatever the artifact is: its units are not exported, so
     // nothing outside can need one that nothing here calls.
-    let reachable = if kind == EmissionKind::LibraryIr {
+    let reachable: Option<HashSet<String>> = if kind == EmissionKind::LibraryIr {
         let roots: Vec<_> = units.iter()
             .filter(|unit| emitted_symbol(&unit.name, &shipped_modules))
             .map(|unit| unit.name.as_str()).collect();
-        Some(reachable_units(&units, &reg, program, None, &roots))
+        Some(reachable_units(&units, &reg, program, None, &roots).into_iter().map(str::to_string).collect())
     } else if prune && !object && emit_modules.is_empty() {
-        Some(reachable_units(&units, &reg, program, main_exit.map(|e| e.0.as_str()), &[]))
+        Some(reachable_units(&units, &reg, program, main_exit.as_ref().map(|e| e.as_str()), &[]).into_iter().map(str::to_string).collect())
     } else if !program.private_modules.is_empty() {
         let own: Vec<&str> = units
             .iter()
             .filter(|u| emitted_symbol(&u.name, &shipped_modules) && !private(&u.name))
             .map(|u| u.name.as_str())
             .collect();
-        Some(reachable_units(&units, &reg, program, main_exit.map(|e| e.0.as_str()), &own))
+        Some(reachable_units(&units, &reg, program, main_exit.as_ref().map(|e| e.as_str()), &own).into_iter().map(str::to_string).collect())
     } else {
         None
     };
+    let has_private_modules = !program.private_modules.is_empty();
+    let _ = program;
+    if kind != EmissionKind::Object {
+        if let std::borrow::Cow::Owned(ref mut owned) = program_cow {
+            owned.fns.clear();
+            owned.fns.shrink_to_fit();
+            crate::driver::trim_allocator();
+        }
+    }
+    let program: &Program = program_cow.as_ref();
     // A unit needs its apply stub and static closure only when something
     // takes it as a value, which shows up as a reference to `<unit>.clo`
     // or `<unit>.app`. `refs` already records those, so the set is one
     // pass over the units. A program that only ever calls its functions
     // directly emits no stubs at all, and a stub is the largest single
     // piece of a small unit's output.
-    let mut closure_taken: HashSet<&str> = HashSet::new();
-    for u in &units {
-        closure_taken.extend(u.scan.closures_taken.iter().map(String::as_str));
+    let mut stream_sink = sink.map(IrSink::new);
+    if let Some(ref mut s) = stream_sink {
+        s.write_chunk(&out)?;
+        out.clear();
+    } else {
+        let mut estimated_bytes: usize = 0;
+        for u in &units {
+            estimated_bytes += u.globals.len()
+                + u.header.len()
+                + u.allocas.len()
+                + u.code.len()
+                + u.stub.len()
+                + u.clo.len()
+                + u.wrapper.len()
+                + 64;
+        }
+        out.reserve(estimated_bytes);
     }
+    let mut closure_taken: HashSet<String> = HashSet::new();
     for u in &units {
+        closure_taken.extend(u.scan.closures_taken.iter().cloned());
+    }
+    for mut u in units {
         let primitive = primitive_symbols.contains(&u.name);
-        if !emitted_symbol(&u.name, emit_modules) && !primitive {
+        // A downstream specialization can introduce a runtime ISA check
+        // after LLVM has optimized away every use in this package. Keep
+        // these helpers in the object, coalescing copies at final link.
+        let exported_check = object && primitive && u.name.starts_with("__cinch.cpu_has_isa_");
+        // A unit's tail worker (`name#tail`) is defined, and private, with
+        // its unit: a private copy named by symbol covers its worker too.
+        let owner = u.name.strip_suffix("#tail").unwrap_or(&u.name).to_string();
+        if !emitted_symbol(&owner, emit_modules)
+            && !primitive
+            && !owner.starts_with("<builtin>.inline_prim.")
+        {
             continue;
         }
         if let Some(reachable) = &reachable {
             // A subset build keeps every primitive wrapper, as it did before
             // private modules were pruned by reach.
-            let kept = primitive && !program.private_modules.is_empty();
+            let kept = primitive && has_private_modules;
             if !reachable.contains(u.name.as_str()) && !kept {
                 continue;
             }
+        }
+        if let Some(ref mut r) = spill_reader {
+            UnitSpill::hydrate(r, &mut u)?;
         }
         let group = reg.attr_group(
             u.hints,
@@ -1370,9 +1936,9 @@ fn emit_module(
         );
         assemble_unit(
             &mut out,
-            u,
+            &u,
             group,
-            if private(&u.name) {
+            if private(&owner) {
                 Some("internal")
             } else if !shared && reg.elfv1_tail_groups.as_ref().is_some_and(|groups| {
                 groups.contains_key(u.name.strip_suffix("#tail").unwrap_or(&u.name))
@@ -1380,6 +1946,8 @@ fn emit_module(
                 // Calls within the recursive group bind in this link image.
                 // Its entry points stay externally visible in a static object.
                 Some("dso_local")
+            } else if exported_check || odr(&owner) {
+                Some("weak_odr")
             } else {
                 (object && primitive).then_some("linkonce_odr")
             },
@@ -1400,19 +1968,27 @@ fn emit_module(
             // that belongs to this module.
             out.push_str(&format!(
                 "define {}i64 @{}() {{\nentry:\n  ret i64 ptrtoint (ptr {} to i64)\n}}\n",
-                if primitive { "linkonce_odr " } else { "" },
+                if exported_check || odr(&u.name) { "weak_odr " } else if primitive { "linkonce_odr " } else { "" },
                 quote(&format!("{}.object-closure", u.name)),
                 static_payload(&format!("{}.clo", u.name), reg.closure_desc(&u.name))
             ));
         }
+        if let Some(ref mut s) = stream_sink {
+            s.write_chunk(&out)?;
+            out.clear();
+        }
     }
+    drop(closure_taken);
+    crate::driver::trim_allocator();
+    let marker_probe = stream_sink.as_ref().map(IrSink::synthetic_marker_str);
+    let helper_haystack: &str = marker_probe.as_deref().unwrap_or(&out);
     // The count helpers a body actually calls. Emitting all four into
     // every module put roughly 120 lines of unreachable IR into a program
     // that counts nothing (`main = 0` was 696 lines, 121 of them these).
     // They are `internal`, so the assembler deleted them anyway: this is
     // IR size and the assembler's parse, not code size.
-    if reg.reclaim && !reg.rc_debug {
-        // Static thread-locality specialization (parity with `Cinch.Ownership.program-uses-concurrency`):
+    let rc_helpers_ir = if reg.reclaim && !reg.rc_debug {
+        // Static thread-locality specialization (parity with `cinch/ownership/program-uses-concurrency`):
         // a closed executable with no concurrency primitives or C exports never marks any block
         // atomic, so header loads stay plain non-atomic loads and MT branches are omitted.
         let concurrent = object
@@ -1430,21 +2006,33 @@ fn emit_module(
                         | PrimOp::Atomic { .. }
                 )
             });
-        out.push_str(&rc_helpers(frame, concurrent, reg.has_view_proxies, &out));
+        Some(rc_helpers(frame, concurrent, reg.has_view_proxies, helper_haystack))
+    } else {
+        None
+    };
+    let view_force_ir = if reg.has_view_proxies && helper_haystack.contains(&format!("@{VIEW_FORCE}(")) {
+        Some(view_force_helper(profile.reclaim, helper_haystack))
+    } else {
+        None
+    };
+    if let Some(helpers) = rc_helpers_ir {
+        out.push_str(&helpers);
     }
-    if reg.has_view_proxies && out.contains(&format!("@{VIEW_FORCE}(")) {
-        out.push_str(&view_force_helper(profile.reclaim, &out));
+    if let Some(vf) = view_force_ir {
+        out.push_str(&vf);
     }
     // The C-callable entries (foreign function interface specification
     // section 2).
     for plan in reg.foreigns.values() {
-        if plan.export {
+        // The contract is visible to every consumer, but only the
+        // artifact shipping the defining module owns the C entry.
+        if owns_entry(plan) {
             export_entry(&mut out, plan, &reg, &cx)?;
         }
     }
 
     if let Some(main_exit) = main_exit {
-        let main_unit = &main_exit.0;
+        let main_unit = &main_exit.symbol();
         let alloc_init = match &program.global_allocator {
             crate::core::GlobalAllocatorPlan::Default => String::new(),
             crate::core::GlobalAllocatorPlan::System => {
@@ -1509,12 +2097,65 @@ fn emit_module(
     // constructor that turns counting on. An object leaves the latter to
     // the program that links it.
     out.push_str(&reg.descs.borrow().globals());
+    // Emit Step-4 sealed `world` open-data tag + descriptor definitions once in the root unit,
+    // or external declarations for unsealed library/non-root units.
+    {
+        let define_here = !program.open_world_sealed_defs.is_empty()
+            && (emit_modules.is_empty()
+                || program
+                    .open_world_seal_module
+                    .as_ref()
+                    .is_some_and(|m| emit_modules.contains(m)));
+        let mut defined_syms: HashSet<String> = HashSet::new();
+        if define_here {
+            let mut sorted = program.open_world_sealed_defs.clone();
+            sorted.sort_by(|a, b| a.tag_sym.cmp(&b.tag_sym));
+            for ow in &sorted {
+                let tag = ow.sealed_tag.unwrap_or(ow.placeholder_tag);
+                if defined_syms.insert(ow.tag_sym.clone()) {
+                    out.push_str(&format!(
+                        "@{} = constant i64 {}, align 8\n",
+                        ow.tag_sym, tag
+                    ));
+                }
+                if defined_syms.insert(ow.desc_sym.clone()) {
+                    out.push_str(&format!(
+                        "@{} = constant [3 x i64] [i64 {}, i64 {}, i64 {}], align 8\n",
+                        ow.desc_sym, tag, ow.fields, ow.counted_mask as i64
+                    ));
+                }
+            }
+        }
+        let mut ext_tags: Vec<String> = reg.open_external_tag_syms.iter().cloned().collect();
+        ext_tags.sort();
+        for tsym in ext_tags {
+            if !defined_syms.contains(&tsym) {
+                out.push_str(&format!("@{tsym} = external global i64, align 8\n"));
+            }
+        }
+        let mut ext_descs: Vec<String> = reg.descs.borrow().open_external_syms.clone();
+        ext_descs.sort();
+        ext_descs.dedup();
+        for dsym in ext_descs {
+            if !defined_syms.contains(&dsym) {
+                out.push_str(&format!("@{dsym} = external global [3 x i64], align 8\n"));
+            }
+        }
+    }
     if !object {
         out.push_str(&reclaim_init(reg.reclaim));
     }
     // Function attribute groups and metadata nodes (the branch weights
     // of attribute annotations specification section 3.1).
     out.push_str(&reg.finish_meta());
+    if let Some(mut s) = stream_sink {
+        s.write_chunk(&out)?;
+        s.flush()?;
+        return Ok(EmittedModule {
+            ir: String::new(),
+            abi: crate::interface::JsonValue::Null,
+        });
+    }
     // Use the same deduplicated IR to compute the ABI identity and to write
     // the object, so the recorded hash describes the bytes actually emitted.
     let ir = dedupe_static_blocks(out);
@@ -1605,10 +2246,28 @@ fn canonical_instance_info<'a>(instance: &crate::core::InstanceDef,
             function.repr.result.unwrap_or(Class::Raw)
         } else { Class::Obj });
         values.push(function.repr.dictionary_values.clone());
-        methods.push((function.id.0.clone(), arity));
+        methods.push((function.id.to_string(), arity));
     }
     Ok(InstInfo { subdict_count: instance.subdict_count, method_count: instance.method_count,
         methods, fields, values })
+}
+
+/// [`canonical_instance_info`] for an instance whose method units a linked
+/// package object defines: its published dictionary row, which must name
+/// the units the instance's header gives.
+fn imported_instance_info(instance: &crate::core::InstanceDef, row: &crate::core::ImportedDictionaryAbi) -> Result<InstInfo> {
+    let names_agree = row.methods.len() == instance.methods.len()
+        && row.methods.iter().zip(&instance.methods).all(|((name, _), id)| name.as_str() == &*id.symbol());
+    if !names_agree || row.context_arity != instance.subdict_count || instance.methods.len() != instance.method_count {
+        return err(format!("instance {} does not match the dictionary its package object publishes", instance.id));
+    }
+    Ok(InstInfo {
+        subdict_count: instance.subdict_count,
+        method_count: instance.method_count,
+        methods: row.methods.clone(),
+        fields: row.fields.clone(),
+        values: row.values.clone(),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1649,7 +2308,7 @@ pub(crate) fn native_dictionary_emission(program: &Program, caller: &FnDef, site
     let mut defined: HashSet<String> = modules.iter().cloned().collect();
     if !defined.is_empty() { defined.extend(program.private_modules.iter().cloned()); }
     let direct_static = info.static_storage() && emitted_symbol(&format!("{id}.mk"), &defined);
-    let storage = info.static_storage().then(|| static_dict_name(&id.0));
+    let storage = info.static_storage().then(|| static_dict_name(&id.symbol()));
     Ok(NativeDictionaryEmission { instance: id.clone(), info, direct_static, storage,
         pointer_bytes: (profile.word_size / 8) as usize })
 }
@@ -1697,6 +2356,10 @@ struct Registry {
     /// absent here crosses entirely in words, which is every unit a proof
     /// did not reach and every unit whose proved widths are all the slot.
     narrow_sigs: HashMap<String, NarrowSig>,
+    /// Imported `prim` units mapped to local `internal alwaysinline` clones
+    /// (`<builtin>.inline_prim.<unit>`) for saturated direct calls in
+    /// whole-program builds.
+    imported_inline_prims: HashMap<String, String>,
     /// Constructor units' `(tag, fields)` by unit name (the block words
     /// `ctor_body` writes; a string constant emits the same shape).
     ctors: HashMap<String, (usize, usize)>,
@@ -1775,6 +2438,8 @@ struct Registry {
     /// registers (`{ i8, i64 }` or `{ i8, i64, i64 }`, [`csr_units`]).
     csr: HashMap<String, Csr>,
     /// Uniform constructors with 0..=2 non-wide fields eligible for small-sum CSR.
+    open_tag_syms_by_placeholder: HashMap<usize, String>,
+    open_external_tag_syms: HashSet<String>,
     sum_ctors: HashMap<String, Cpr>,
     /// Each unit's parameter classes (concrete after the collector): the
     /// classes of the words a closure over the unit saves.
@@ -1786,6 +2451,10 @@ struct Registry {
     /// Count operations call the out-of-line runtime entries
     /// ([`crate::core::TargetProfile::rc_debug`]).
     rc_debug: bool,
+    /// Native 64-bit non-debug modules route 8/16/24-byte constructor
+    /// allocations through `@cinch.typed.alloc.ctor.{8,16,24}` (inline
+    /// freelist pop + bump pointer).
+    native_typed_alloc: bool,
     /// The target's C convention for aggregates crossing by value
     /// ([`crate::cabi`]); `None` where this compiler has no rule, and a
     /// by-value crossing there is refused.
@@ -1830,6 +2499,15 @@ struct Registry {
     frame_receivers: BTreeSet<String>,
     /// Per unit, `Core::Release` block locals statically proven unique (`rc == 1`).
     unique_releases: BTreeMap<String, BTreeSet<usize>>,
+    /// Lifted `spawn` closure worker units whose counted captures are all `DeepUnique`.
+    deep_unique_spawn_closures: BTreeSet<String>,
+    /// True when targeting the single-threaded cooperative task backend (Wasm).
+    coop_tasks: bool,
+    /// External units imported from `.cpk` package objects without local definitions.
+    external_units: HashSet<String>,
+    /// True when emitting a linkable object file whose callers live outside
+    /// this compilation unit.
+    object: bool,
 }
 
 impl Registry {
@@ -1923,7 +2601,7 @@ impl Registry {
         let mut results: HashMap<&str, Class> = p
             .fns
             .iter()
-            .filter_map(|f| f.repr.result.map(|result| (f.id.0.as_str(), result)))
+            .filter_map(|f| f.repr.result.map(|result| (f.id.as_str(), result)))
             .collect();
         for plan in &p.prims {
             results.insert(plan.unit.as_str(), inline_prim_class(&plan.res));
@@ -1951,6 +2629,17 @@ impl Registry {
                 ));
             }
         }
+        let non_escape = crate::stack::compute_non_escape_summaries(p);
+        let exported_lss_units: HashSet<&str> = names
+            .iter()
+            .filter(|name| {
+                !self.ctors.contains_key(name.as_str())
+                    && !primitives.contains_key(name.as_str())
+                    && !name.ends_with(".mk")
+            })
+            .map(|name| name.as_str())
+            .collect();
+        let lss_summaries = crate::lambda_set::compute_lss_summaries(p, &exported_lss_units);
         let mut units = Vec::new();
         for name in names {
             let params = self.unit_params.get(name).ok_or_else(|| {
@@ -1978,6 +2667,19 @@ impl Registry {
                 ("params", classes(params)?),
                 ("result", result.map(class).transpose()?.unwrap_or(J::Null)),
             ];
+            // Offer the same word worker only when a consumer can call it
+            // with the published word parameters and C calling convention.
+            if let Some(csr) = self.csr.get(name.as_str()).filter(|_| {
+                !self.tailcc.contains(name.as_str()) && !self.narrow_sigs.contains_key(name.as_str())
+                    && params.iter().all(|c| matches!(c, Class::Raw | Class::Obj | Class::TObj))
+            }) {
+                if let Some((tag, sentinel)) = csr.niche {
+                    row.push(("result_niche", J::Arr(vec![
+                        csr.arms[tag].ctor.clone().into(), csr.arms[1 - tag].ctor.clone().into(),
+                        (tag as u64).into(), (sentinel < 0).into(), sentinel.unsigned_abs().into(),
+                    ])));
+                }
+            }
             // The lent convention a separately compiled caller may use
             // instead of the owned symbol: which parameters the worker only
             // borrows, and the worker's symbol and width.
@@ -1987,6 +2689,44 @@ impl Registry {
                     row.push(("lent_entry", tail_worker(name).into()));
                     row.push(("lent_width", (width as u64).into()));
                 }
+            }
+            if let Some(ne) = non_escape.get(name.as_str()) {
+                if ne.len() == params.len() && ne.iter().any(|&b| b) {
+                    row.push(("non_escape", J::Arr(ne.iter().map(|b| J::from(*b)).collect())));
+                }
+            }
+            if let Some(lss) = lss_summaries.get(name.as_str()) {
+                let lss_obj = J::Obj(
+                    [
+                        (
+                            "called_params".to_string(),
+                            J::Arr(lss.called_params.iter().map(|b| J::from(*b)).collect()),
+                        ),
+                        ("ret_closed".to_string(), J::from(lss.ret_closed)),
+                        (
+                            "ret_params".to_string(),
+                            J::Arr(lss.ret_params.iter().map(|i| J::from(*i as u64)).collect()),
+                        ),
+                        (
+                            "ret_targets".to_string(),
+                            J::Arr(
+                                lss.ret_targets
+                                    .iter()
+                                    .map(|(sym, env_len, arity)| {
+                                        J::Arr(vec![
+                                            J::from(sym.as_str()),
+                                            J::from(*env_len as u64),
+                                            J::from(*arity as u64),
+                                        ])
+                                    })
+                                    .collect(),
+                            ),
+                        ),
+                    ]
+                    .into_iter()
+                    .collect(),
+                );
+                row.push(("lss", lss_obj));
             }
             units.push(J::Obj(row.into_iter().map(|(k, v)| (k.to_string(), v)).collect()));
         }
@@ -2027,12 +2767,12 @@ impl Registry {
         }
         let mut dictionaries = BTreeMap::new();
         for inst in &p.instances {
-            if !emitted_symbol(&inst.id.0, modules) {
+            if !emitted_symbol(&inst.id.symbol(), modules) {
                 continue;
             }
-            let info = &self.insts[&inst.id.0];
+            let info = &self.insts[inst.id.as_str()];
             dictionaries.insert(
-                inst.id.0.clone(),
+                inst.id.to_string(),
                 J::obj([
                     ("class", inst.class.as_str().into()),
                     ("context_arity", (info.subdict_count as u64).into()),
@@ -2046,6 +2786,18 @@ impl Registry {
                         ),
                     ),
                     ("fields", classes(&info.fields)?),
+                    // What a program that knows this instance only by its
+                    // header needs to build or read the dictionary.
+                    (
+                        "arities",
+                        J::Arr(info.methods.iter().map(|(_, arity)| J::from(*arity as u64)).collect()),
+                    ),
+                    (
+                        "values",
+                        J::Arr(info.values.iter()
+                            .map(|slots| J::Arr(slots.iter().map(|slot| J::from(*slot as u64)).collect()))
+                            .collect()),
+                    ),
                 ]),
             );
         }
@@ -2298,11 +3050,12 @@ impl Registry {
     fn build(
         p: &Program,
         pointer_bytes: usize,
-        tail_conv: bool,
+        tail_arch: Option<&str>,
         tail_groups: &OnceCell<Vec<(crate::core::TailGroup, Option<usize>)>>,
     ) -> Result<Registry> {
         let groups = || tail_groups.get_or_init(|| crate::core::tail_groups(p));
         let mut reg = Registry::default();
+        let tail_conv = tail_arch.is_some();
         reg.tail_conv = tail_conv;
         // Set first: the narrowed signatures below resolve `csize`
         // crossings against it.
@@ -2311,30 +3064,38 @@ impl Registry {
         reg.frame_received = !p.stack.receives_frame.is_empty();
         reg.frame_receivers = p.stack.receives_frame.clone();
         reg.unique_releases = p.unique_releases.clone();
+        reg.deep_unique_spawn_closures = p.deep_unique_spawn_closures.clone();
         let mut fn_definitions: HashMap<&str, &FnDef> = HashMap::new();
         for f in &p.fns {
-            if fn_definitions.insert(f.id.0.as_str(), f).is_some() {
+            if fn_definitions.insert(f.id.as_str(), f).is_some() {
                 return err(format!("duplicate function unit {}", f.id));
             }
-            reg.add_unit(&f.id.0, f.arity())?;
+            reg.add_unit(&f.id.symbol(), f.arity())?;
         }
         for inst in &p.instances {
-            if reg.insts.contains_key(&inst.id.0) {
+            if reg.insts.contains_key(inst.id.as_str()) {
                 return err(format!("duplicate instance {}", inst.id));
             }
-            let info = canonical_instance_info(inst, |method| {
-                fn_definitions.get(method.0.as_str()).copied().ok_or_else(||
-                    crate::Error::plain(format!("instance {} method {} is not a defined function", inst.id, method)))
-            })?;
-            let name = format!("{}.mk", inst.id.0);
+            // An instance checked against its package's interface has no
+            // method units here; its object published the dictionary.
+            let imported = p.imported_dictionaries.get(inst.id.as_str())
+                .filter(|_| inst.methods.iter().any(|method| !fn_definitions.contains_key(method.as_str())));
+            let info = match imported {
+                Some(row) => imported_instance_info(inst, row)?,
+                None => canonical_instance_info(inst, |method| {
+                    fn_definitions.get(method.as_str()).copied().ok_or_else(||
+                        crate::Error::plain(format!("instance {} method {} is not a defined function", inst.id, method)))
+                })?,
+            };
+            let name = format!("{}.mk", inst.id.symbol());
             reg.add_unit(&name, inst.subdict_count)?;
-            reg.insts.insert(inst.id.0.clone(), info);
+            reg.insts.insert(inst.id.to_string(), info);
         }
         // Only the primitives the program mentions get synthesized units.
         for f in &p.fns {
             collect_prims(&f.body, &mut reg.prims, &mut reg.has_view_proxies);
             if let Some(spec) = f.ctor {
-                reg.ctors.insert(f.id.0.clone(), spec);
+                reg.ctors.insert(f.id.to_string(), spec);
             }
         }
         let used: Vec<(String, usize)> = reg
@@ -2358,6 +3119,15 @@ impl Registry {
                 reg.add_unit(name, plan.arity())?;
             }
         }
+        for (sym, u) in &p.imported_units {
+            if !fn_definitions.contains_key(sym.as_str())
+                && !sym.ends_with(".mk")
+                && !reg.arity.contains_key(sym.as_str())
+            {
+                reg.add_unit(sym, u.params.len())?;
+                reg.external_units.insert(sym.clone());
+            }
+        }
         // The `!range`/`range` facts: primitive units by their result
         // type, primitive aliases by their intrinsic's, and checked
         // definitions by their result range (the plan note's item 3).
@@ -2372,7 +3142,7 @@ impl Registry {
                 None => f.meta.contract.result_range,
             };
             if let Some(r) = r {
-                reg.ranges.insert(f.id.0.clone(), r);
+                reg.ranges.insert(f.id.to_string(), r);
             }
         }
         // The narrowed boundary signatures, from the same contract the
@@ -2398,7 +3168,7 @@ impl Registry {
         // widened: its calls are ordinary calls, and a self tail call is
         // still a loop.
         let is_wide_unit = |f: &FnDef| f.repr.result == Some(Class::Wide) || f.repr.params.contains(&Class::Wide);
-        let wide_units: HashSet<&str> = p.fns.iter().filter(|f| is_wide_unit(f)).map(|f| f.id.0.as_str()).collect();
+        let wide_units: HashSet<&str> = p.fns.iter().filter(|f| is_wide_unit(f)).map(|f| f.id.as_str()).collect();
         if !wide_units.is_empty() {
             for (group, _) in groups() {
                 if group.members.iter().any(|m| wide_units.contains(m.as_str())) {
@@ -2411,7 +3181,26 @@ impl Registry {
         for f in p.fns.iter().filter(|f| is_wide_unit(f)) {
             let base = NarrowSig::of(&f.meta.contract, reg.pointer_bytes);
             let sig = base.with_wide(&f.repr.params, f.repr.result);
-            reg.narrow_sigs.insert(f.id.0.clone(), sig);
+            reg.narrow_sigs.insert(f.id.to_string(), sig);
+        }
+        for (sym, u) in &p.imported_units {
+            if !reg.narrow_sigs.contains_key(sym.as_str())
+                && (u.result == Some(Class::Wide) || u.params.contains(&Class::Wide))
+            {
+                let sig = NarrowSig {
+                    params: u
+                        .params
+                        .iter()
+                        .map(|c| if *c == Class::Wide { Cross::WIDE } else { Cross::WORD })
+                        .collect(),
+                    ret: if u.result == Some(Class::Wide) {
+                        Cross::WIDE
+                    } else {
+                        Cross::WORD
+                    },
+                };
+                reg.narrow_sigs.insert(sym.clone(), sig);
+            }
         }
         for op in &reg.prims {
             if let Some(sig) = NarrowSig::of_wide_prim(*op) {
@@ -2465,10 +3254,23 @@ impl Registry {
                     })
                 });
             if params.iter().any(|v| v.is_some()) || ret.is_some() {
-                reg.val_sigs.insert(f.id.0.clone(), ValueSig { params, ret });
-                reg.tail_width.remove(&f.id.0);
-                reg.tailcc.remove(&f.id.0);
-                reg.cpr.remove(&f.id.0);
+                reg.val_sigs.insert(f.id.to_string(), ValueSig { params, ret });
+                reg.tail_width.remove(f.id.as_str());
+                reg.tailcc.remove(f.id.as_str());
+                reg.cpr.remove(f.id.as_str());
+            }
+        }
+        for (sym, u) in &p.imported_units {
+            if reg.val_sigs.contains_key(sym.as_str()) {
+                continue;
+            }
+            let params: Vec<Option<(u64, u64)>> = u.params.iter().map(|c| c.val_layout()).collect();
+            let ret = u.result.and_then(|c| c.val_layout());
+            if params.iter().any(|v| v.is_some()) || ret.is_some() {
+                reg.val_sigs.insert(sym.clone(), ValueSig { params, ret });
+                reg.tail_width.remove(sym.as_str());
+                reg.tailcc.remove(sym.as_str());
+                reg.cpr.remove(sym.as_str());
             }
         }
         // A foreign import's wrapper takes and gives a `__int128` as `i128`
@@ -2509,6 +3311,24 @@ impl Registry {
                 reg.narrow_sigs.insert(name.clone(), sig);
             }
         }
+        // A mixed-arity cycle cannot use tailcc on just the register-only
+        // side. Give every member the same C worker prototype, including
+        // the widest one, so even a short member with other tail edges
+        // cannot be selected for a tailcc body. Only word signatures can
+        // use the existing padding ABI.
+        if tail_arch == Some("aarch64") {
+            for (group, width) in groups() {
+                let Some(width) = *width else { continue };
+                if width <= AARCH64_ARG_REGS || group.members.iter().any(|m| {
+                    wide_units.contains(m.as_str()) || reg.val_sigs.contains_key(m)
+                }) {
+                    continue;
+                }
+                for member in &group.members {
+                    reg.tail_width.insert(member.clone(), width);
+                }
+            }
+        }
         let widened: HashSet<String> = reg.tail_width.keys().cloned().collect();
         // A unit whose public symbol must stay owned runs its lent body in
         // a word-typed worker: one of its own tail width, or for another
@@ -2535,8 +3355,8 @@ impl Registry {
                 }
             }
             for f in &p.fns {
-                if reg.owned_entry.contains(&f.id.0) && !matches!(p.lent_entries.get(&f.id.0), Some(crate::core::LentEntry::Imported { .. })) {
-                    reg.tail_width.entry(f.id.0.clone()).or_insert(f.arity());
+                if reg.owned_entry.contains(f.id.as_str()) && !matches!(p.lent_entries.get(f.id.as_str()), Some(crate::core::LentEntry::Imported { .. })) {
+                    reg.tail_width.entry(f.id.to_string()).or_insert(f.arity());
                 }
             }
         }
@@ -2544,16 +3364,16 @@ impl Registry {
             if f.prim.is_some()
                 || f.ctor.is_some()
                 || f.meta.prim_body
-                || f.id.0.contains("$proxy_step")
-                || widened.contains(&f.id.0)
+                || f.id.as_str().contains("$proxy_step")
+                || widened.contains(f.id.as_str())
                 || p.main.as_ref() == Some(&f.id)
-                || wide_units.contains(f.id.0.as_str())
+                || wide_units.contains(f.id.as_str())
             {
                 continue;
             }
             let sig = NarrowSig::of(&f.meta.contract, reg.pointer_bytes);
             if !sig.is_word() {
-                reg.narrow_sigs.insert(f.id.0.clone(), sig);
+                reg.narrow_sigs.insert(f.id.to_string(), sig);
             }
         }
         // A recursive group's tail calls are `musttail` (decision D104),
@@ -2610,7 +3430,7 @@ impl Registry {
         // and must not collide with the runtime helpers.
         let mut globals: HashSet<String> = HashSet::new();
         for unit in reg.arity.keys() {
-            for suffix in ["", ".app", ".tapp", ".clo", ".blk", ".clo#h", ".blk#h", "#tail", "#cc"] {
+            for suffix in ["", ".app", ".tapp", ".clo", ".blk", ".clo#h", ".blk#h", "#tail", "#cc", "#borrow"] {
                 let full = format!("{unit}{suffix}");
                 for reserved in ["main", "__apply", "malloc", "memcpy"] {
                     if full == reserved {
@@ -2685,6 +3505,8 @@ impl Registry {
         // calls the C wrapper, which boxes it.
         if self.tailcc.contains(unit) && !self.cpr.contains_key(unit) && !self.csr.contains_key(unit) {
             (tailcc_body(unit), "tailcc ")
+        } else if self.partial_module && self.lent.contains_key(unit) {
+            (format!("{unit}#borrow"), "")
         } else {
             (sym, "")
         }
@@ -2707,13 +3529,13 @@ impl Registry {
             };
             // A constructor copied for a class vector (`Cons@T`) lays out
             // with its type at that vector.
-            let base = crate::repr::base_unit(&f.id.0);
-            let suffix = &f.id.0[base.len()..];
+            let base = crate::repr::base_unit(f.id.as_str());
+            let suffix = &f.id.symbol()[base.len()..];
             let key = match &f.repr.data {
                 Some(d) => format!("{d}{suffix}"),
-                None => f.id.0.clone(),
+                None => f.id.to_string(),
             };
-            let map = match self.plan_of(&f.id.0) {
+            let map = match self.plan_of(&f.id.symbol()) {
                 Some(plan) => boundary_map(plan, &f.repr.fields),
                 // One class per payload word: a wide field is two raw
                 // words (design/wide-scalars.md section 2).
@@ -2722,21 +3544,44 @@ impl Registry {
                 // index family's): never counted.
                 None => vec![Class::Raw; fields],
             };
-            if types
-                .entry(key.clone())
-                .or_default()
-                .insert(tag, (f.id.0.clone(), map))
-                .is_some()
+            if !p.open_world_ctors.contains_key(f.id.as_str())
+                && types
+                    .entry(key.clone())
+                    .or_default()
+                    .insert(tag, (f.id.to_string(), map.clone()))
+                    .is_some()
             {
                 return err(format!(
                     "data type {key} has two constructor units of tag {tag}"
                 ));
             }
+            if let Some(ow) = p.open_world_ctors.get(f.id.as_str()) {
+                let desc = self
+                    .descs
+                    .borrow_mut()
+                    .describe_open_external(ow.desc_sym.clone());
+                self.ctor_descs.insert(f.id.to_string(), desc);
+                self.open_tag_syms_by_placeholder
+                    .insert(tag, ow.tag_sym.clone());
+                self.open_tag_syms_by_placeholder
+                    .insert(ow.placeholder_tag, ow.tag_sym.clone());
+                self.open_external_tag_syms.insert(ow.tag_sym.clone());
+            }
+        }
+        // Populate placeholder tag symbols for all imported/sealed `world` `open data` ctors too.
+        for ow in p.open_world_ctors.values() {
+            self.open_tag_syms_by_placeholder
+                .entry(ow.placeholder_tag)
+                .or_insert_with(|| ow.tag_sym.clone());
+            self.open_external_tag_syms.insert(ow.tag_sym.clone());
         }
         // Every constructor describes itself by its tag and the counted
         // mask of its fields (design/self-describing-blocks.md).
         for ctors in types.values() {
             for (tag, (unit, map)) in ctors {
+                if p.open_world_ctors.contains_key(unit) {
+                    continue;
+                }
                 let desc = self
                     .descs
                     .borrow_mut()
@@ -2850,10 +3695,12 @@ pub(crate) fn prim_result_class(op: PrimOp) -> Option<Class> {
         PrimOp::RwLock { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Channel { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Slots { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
+        PrimOp::Managed { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Alloc { op, classes } => Some(subst(op.params(), &op.sig().1, &classes)),
         PrimOp::Ev { op, class } => Some(match op {
             crate::core::EvOp::VtableSlot
             | crate::core::EvOp::IdClosure
+            | crate::core::EvOp::TakeTrace
             | crate::core::EvOp::TakeYieldCont => Class::Obj,
             crate::core::EvOp::TakeYieldArg => class,
             _ => Class::Raw,
@@ -2904,6 +3751,14 @@ pub(crate) fn prim_param_classes(op: PrimOp) -> Vec<Class> {
                 .collect()
         }
         PrimOp::Slots { op, classes } => {
+            let params = op.params();
+            op.sig()
+                .0
+                .iter()
+                .map(|t| crate::repr::repr_of(t, &params, &SigTypes, &mut |_| {}).subst(&classes))
+                .collect()
+        }
+        PrimOp::Managed { op, classes } => {
             let params = op.params();
             op.sig()
                 .0
@@ -2966,7 +3821,8 @@ pub(crate) fn prim_param_classes(op: PrimOp) -> Vec<Class> {
             crate::core::EvOp::Push => vec![Class::Raw, Class::Raw, Class::Obj, Class::Raw],
             crate::core::EvOp::PushEx => vec![Class::Raw, Class::Raw, Class::Obj, Class::Raw, Class::Raw],
             crate::core::EvOp::Abort | crate::core::EvOp::Capture => vec![Class::Raw, Class::Raw, class],
-            crate::core::EvOp::YieldExtend => vec![Class::Obj],
+            crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite => vec![Class::Obj, Class::Raw, Class::Raw],
+            crate::core::EvOp::YieldExtend | crate::core::EvOp::RestoreTrace | crate::core::EvOp::Attach | crate::core::EvOp::EnterCause => vec![Class::Obj],
             crate::core::EvOp::YieldRehandle | crate::core::EvOp::TakeYieldCont => {
                 vec![Class::Raw, Class::Obj, Class::Obj, Class::Raw, Class::Raw]
             }
@@ -3006,6 +3862,7 @@ pub(crate) fn prim_consumes(op: PrimOp, i: usize) -> bool {
         PrimOp::Channel { op, .. } => op.consumes(i),
         PrimOp::Select(op) => op.consumes(i),
         PrimOp::Slots { op, .. } => op.consumes(i),
+        PrimOp::Managed { op, .. } => op.consumes(i),
         PrimOp::Array {
             op: crate::arrays::ArrayOp::Set
                 | crate::arrays::ArrayOp::EnsureUnique
@@ -3015,7 +3872,7 @@ pub(crate) fn prim_consumes(op: PrimOp, i: usize) -> bool {
         PrimOp::Platform(crate::core::PlatformOp::BytesEnsureUnique) => i == 0,
         PrimOp::Conc(operation) => operation.consumes(i),
         PrimOp::Ev { op: crate::core::EvOp::Abort | crate::core::EvOp::Capture, .. } => i == 2,
-        PrimOp::Ev { op: crate::core::EvOp::YieldExtend, .. } => i == 0,
+        PrimOp::Ev { op: crate::core::EvOp::YieldExtend | crate::core::EvOp::RestoreTrace | crate::core::EvOp::Attach | crate::core::EvOp::EnterCause, .. } => i == 0,
         PrimOp::ViewProxyNew { .. } => i == 0,
         PrimOp::WordOp { op: crate::core::WordOp::TagOr | crate::core::WordOp::Untag } => true,
         _ => false,
@@ -3049,11 +3906,17 @@ fn prim_payload_classes(op: PrimOp) -> Vec<Class> {
     if let PrimOp::Channel { op, classes } = op {
         return if op.returns_option() { vec![classes[0]] } else { vec![] };
     }
-    if matches!(op, PrimOp::Stm { .. } | PrimOp::Slots { .. } | PrimOp::Alloc { .. }) {
+    if matches!(op, PrimOp::Stm { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Alloc { .. }) {
         return vec![];
     }
     if op == PrimOp::Conc(ConcOp::IoRead) {
         return vec![Class::Obj];
+    }
+    if matches!(
+        op,
+        PrimOp::Conc(ConcOp::Timeout | ConcOp::RecvOrCancel | ConcOp::RunBlockingOrAbandon)
+    ) {
+        return vec![Class::TObj];
     }
     match prim_sig(op).map(|(_, t)| t) {
         Some(crate::types::Ty::Adt(name, args)) if name == crate::known::OPTION || name == crate::known::RESULT => {
@@ -3119,7 +3982,7 @@ fn unit_param_classes(p: &Program, reg: &Registry) -> HashMap<String, Vec<Class>
             Some(op) if cs.len() != arity => prim_param_classes(op),
             _ => fit(cs, arity),
         };
-        out.insert(f.id.0.clone(), classes);
+        out.insert(f.id.to_string(), classes);
     }
     for plan in &p.prims {
         out.insert(plan.unit.clone(), plan.args.iter().map(inline_prim_class).collect());
@@ -3134,9 +3997,13 @@ fn unit_param_classes(p: &Program, reg: &Registry) -> HashMap<String, Vec<Class>
     }
     for inst in &p.instances {
         out.insert(
-            format!("{}.mk", inst.id.0),
+            format!("{}.mk", inst.id.symbol()),
             vec![Class::Obj; inst.subdict_count],
         );
+    }
+    for (sym, u) in &p.imported_units {
+        out.entry(sym.clone())
+            .or_insert_with(|| fit(&u.params, u.params.len()));
     }
     out
 }
@@ -3145,19 +4012,19 @@ fn unit_param_classes(p: &Program, reg: &Registry) -> HashMap<String, Vec<Class>
 /// in hand: the `Option` results of primitives, the `Result` outcomes of
 /// the platform and task units, and the `Ordering` of comparisons. Each
 /// row is the data type and its constructor identities and runtime field
-/// counts in tag order, exactly the prelude's declarations (`prelude/Data/Core.cinch`,
-/// `prelude/Data/Ordering.cinch`). Those blocks take anonymous shapes
+/// counts in tag order, exactly the prelude's declarations (`prelude/data/core.cinch`,
+/// `prelude/data/ordering.cinch`). Those blocks take anonymous shapes
 /// (`Layouts::shape_desc`) with the same tags, so a program that declares
 /// the types otherwise is refused rather than miscompiled.
 /// A wide scalar remains one field even though it occupies two payload words.
 const BUILT_TYPES: [(&str, &[(&str, usize)]); 3] = [
     (
         crate::known::OPTION,
-        &[("Data.Core.None", 0), ("Data.Core.Some", 1)],
+        &[("data/core.None", 0), ("data/core.Some", 1)],
     ),
     (
         crate::known::RESULT,
-        &[("Data.Core.Err", 1), ("Data.Core.Ok", 1)],
+        &[("data/core.Err", 1), ("data/core.Ok", 1)],
     ),
     (
         crate::known::ORDERING,
@@ -3175,7 +4042,7 @@ fn builtin_constructor(f: &FnDef) -> Result<Option<(String, (String, usize, usiz
     let Some((tag, fields)) = f.ctor else {
         return Ok(None);
     };
-    let base = crate::repr::base_unit(&f.id.0);
+    let base = crate::repr::base_unit(f.id.as_str());
     let schema = BUILT_TYPES
         .iter()
         .find(|(data, _)| Some(*data) == f.repr.data.as_deref())
@@ -3263,7 +4130,7 @@ pub(crate) fn check_builtin_constructors(
         if inventory.get(&base) != Some(&actual) {
             return err(format!(
                 "prelude constructor {} differs from its original checked inventory: {actual:?}",
-                f.id.0
+                f.id.symbol()
             ));
         }
     }
@@ -3333,11 +4200,13 @@ fn scan_code(c: Class) -> u64 {
 /// header layout field (`block::shape_field`, below 2^24), or
 /// [`DESC_ESCAPED`] with the index of an escaped block's static descriptor
 /// in this module ([`Descs`], emitted as the private constant
-/// [`desc_symbol`] names). Blocks describe themselves
+/// [`local_desc_symbol`] names, or an external symbol via [`desc_symbol_for`]).
+/// Blocks describe themselves
 /// (design/self-describing-blocks.md): there is no layout table and no
 /// layout id, so nothing about a description depends on the rest of the
 /// program or on another artifact.
 const DESC_ESCAPED: u64 = 1 << 63;
+const DESC_OPEN_EXTERNAL: u64 = 1 << 62;
 
 /// Whether a description is escaped (its block points to a descriptor).
 fn desc_escaped(desc: u64) -> bool {
@@ -3353,17 +4222,27 @@ fn desc_field(desc: u64) -> u32 {
     }
 }
 
-/// The symbol of an escaped description's static descriptor.
-fn desc_symbol(desc: u64) -> String {
-    format!("@{}", quote(&format!("cinch.desc.{}", desc & !DESC_ESCAPED)))
+/// The symbol of a module-local escaped description's static descriptor.
+fn local_desc_symbol(idx: usize) -> String {
+    format!("@{}", quote(&format!("cinch.desc.{idx}")))
+}
+
+fn desc_symbol_for(descs: &Descs, desc: u64) -> String {
+    if desc & DESC_OPEN_EXTERNAL != 0 {
+        let idx = (desc & !(DESC_ESCAPED | DESC_OPEN_EXTERNAL)) as usize;
+        if let Some(sym) = descs.open_external_syms.get(idx) {
+            return format!("@{sym}");
+        }
+    }
+    local_desc_symbol((desc & !DESC_ESCAPED) as usize)
 }
 
 /// A description as one word operand (`block::inline_description`, or the
 /// descriptor's address), for the consumers that take either through one
 /// slot: the quote evaluator's nodes and a columnar zip's pair.
-fn description_word(desc: u64) -> String {
+fn description_word(descs: &Descs, desc: u64) -> String {
     if desc_escaped(desc) {
-        format!("ptrtoint (ptr {} to i64)", desc_symbol(desc))
+        format!("ptrtoint (ptr {} to i64)", desc_symbol_for(descs, desc))
     } else {
         (block::inline_description(desc as u32) as i64).to_string()
     }
@@ -3375,9 +4254,18 @@ fn description_word(desc: u64) -> String {
 struct Descs {
     list: Vec<Vec<u64>>,
     index: HashMap<Vec<u64>, usize>,
+    open_external_syms: Vec<String>,
 }
 
 impl Descs {
+    fn describe_open_external(&mut self, sym: String) -> u64 {
+        if let Some(idx) = self.open_external_syms.iter().position(|s| s == &sym) {
+            return DESC_ESCAPED | DESC_OPEN_EXTERNAL | (idx as u64);
+        }
+        let idx = self.open_external_syms.len();
+        self.open_external_syms.push(sym);
+        DESC_ESCAPED | DESC_OPEN_EXTERNAL | (idx as u64)
+    }
     /// The description of a shaped block of `kind` and `tag` whose fields
     /// (after the kind's prefix words) have the classes `fields`: inline
     /// when the tag, the counted mask and the size fit the header, escaped
@@ -3423,7 +4311,7 @@ impl Descs {
             let words: Vec<String> = d.iter().map(|w| format!("i64 {}", *w as i64)).collect();
             out.push_str(&format!(
                 "{} = private unnamed_addr constant [{} x i64] [{}], align 8\n",
-                desc_symbol(DESC_ESCAPED | i as u64),
+                local_desc_symbol(i),
                 d.len(),
                 words.join(", ")
             ));
@@ -3475,10 +4363,15 @@ fn same_inline_ctor_desc(old_tag: usize, old_classes: &[Class], new_desc: u64) -
 /// The call that allocates a constructor block of `bytes` payload bytes
 /// with description `desc` into `dst`: its layout field inline, or its
 /// static descriptor when it is escaped.
-fn ctor_alloc_call(dst: &str, bytes: impl std::fmt::Display, desc: u64) -> String {
+fn ctor_alloc_call(reg: &Registry, dst: &str, bytes: impl std::fmt::Display, desc: u64) -> String {
     let b = bytes.to_string();
     if desc_escaped(desc) {
-        format!("{dst} = call ptr @cinch_alloc_ctor_desc(i64 {b}, ptr {})", desc_symbol(desc))
+        let sym = desc_symbol_for(&reg.descs.borrow(), desc);
+        format!("{dst} = call ptr @cinch_alloc_ctor_desc(i64 {b}, ptr {sym})")
+    } else if reg.native_typed_alloc && matches!(b.as_str(), "8" | "16" | "24") {
+        format!("{dst} = call ptr @cinch.typed.alloc.ctor.{b}(i64 {})", desc_field(desc))
+    } else if reg.native_typed_alloc {
+        format!("{dst} = call ptr @cinch.typed.alloc.ctor(i64 {b}, i64 {})", desc_field(desc))
     } else if b == "8" {
         format!("{dst} = call ptr @cinch_alloc_ctor_8(i64 {})", desc_field(desc))
     } else if b == "16" {
@@ -3490,17 +4383,25 @@ fn ctor_alloc_call(dst: &str, bytes: impl std::fmt::Display, desc: u64) -> Strin
     }
 }
 
+fn ctor_alloc_call_reg(reg: &Registry, dst: &str, bytes: impl std::fmt::Display, desc: u64) -> String {
+    ctor_alloc_call(reg, dst, bytes, desc)
+}
+
 /// Allocate a constructor block with descriptor `desc` holding the words
 /// `fields` in order, and return the block word.
-fn ctor_block_word(b: &mut Builder, desc: u64, fields: &[String]) -> String {
+fn ctor_block_word(b: &mut Builder, reg: &Registry, desc: u64, fields: &[String]) -> String {
     let p = b.reg();
-    b.line(&ctor_alloc_call(&p, 8 * fields.len(), desc));
+    b.line(&ctor_alloc_call(reg, &p, 8 * fields.len(), desc));
     for (i, f) in fields.iter().enumerate() {
         b.store_at(&p, 8 * i, f);
     }
     let w = b.reg();
     b.line(&format!("{w} = ptrtoint ptr {p} to i64"));
     w
+}
+
+fn ctor_block_word_reg(b: &mut Builder, reg: &Registry, desc: u64, fields: &[String]) -> String {
+    ctor_block_word(b, reg, desc, fields)
 }
 
 /// The prelude `String` block (`StrBuf`, one field) over the `Bytes`
@@ -3510,7 +4411,7 @@ fn string_block_word(b: &mut Builder, reg: &Registry, bytes: &str) -> String {
         Some(d) => *d,
         None => reg.shape_desc(&[Class::Obj], 0),
     };
-    ctor_block_word(b, desc, &[bytes.to_string()])
+    ctor_block_word(b, reg, desc, &[bytes.to_string()])
 }
 
 /// The counted mask, over payload words, of an anonymous block whose
@@ -3560,8 +4461,56 @@ fn ctor_tag(b: &mut Builder, p: &str, _escapes: bool) -> String {
 
 /// An immortal static constructor block with descriptor `desc` and
 /// payload `words` (`static_shaped_block`).
-fn static_ctor_block(pointer_bytes: usize, sym: &str, desc: u64, words: &[StaticWord]) -> String {
-    static_shaped_block(pointer_bytes, sym, block::KIND_CTOR, desc, words)
+fn static_ctor_block_reg(reg: &Registry, sym: &str, desc: u64, words: &[StaticWord]) -> String {
+    let field = desc_field(desc);
+    let hdr = block::static_header(block::KIND_CTOR, field) as i64;
+    let mut init: Vec<StaticWord> = Vec::new();
+    if desc_escaped(desc) {
+        init.push(StaticWord::Ptr(desc_symbol_for(&reg.descs.borrow(), desc)));
+    }
+    init.push(StaticWord::Int(hdr));
+    init.extend(words.iter().map(|w| match w {
+        StaticWord::Int(v) => StaticWord::Int(*v),
+        StaticWord::Ptr(p) => StaticWord::Ptr(p.clone()),
+    }));
+    if reg.pointer_bytes == 4 {
+        let mut halves: Vec<String> = Vec::with_capacity(init.len() * 2);
+        for w in &init {
+            match w {
+                StaticWord::Int(v) => {
+                    halves.push(format!("i32 {}", *v as u64 as u32 as i32));
+                    halves.push(format!("i32 {}", ((*v as u64) >> 32) as u32 as i32));
+                }
+                StaticWord::Ptr(p) => {
+                    halves.push(format!("i32 ptrtoint (ptr {p} to i32)"));
+                    halves.push("i32 0".to_string());
+                }
+            }
+        }
+        return format!(
+            "@{storage} = internal constant [{len} x i32] [{init}], align 8\n\n",
+            storage = quote(&format!("{sym}#h")),
+            len = halves.len(),
+            init = halves.join(", "),
+        );
+    }
+    let items: Vec<String> = init
+        .iter()
+        .map(|w| match w {
+            StaticWord::Int(v) => format!("i64 {v}"),
+            StaticWord::Ptr(p) => format!("i64 ptrtoint (ptr {p} to i64)"),
+        })
+        .collect();
+    format!(
+        "@{storage} = internal constant [{len} x i64] [{init}]\n\n",
+        storage = quote(&format!("{sym}#h")),
+        len = items.len(),
+        init = items.join(", "),
+    )
+}
+
+fn static_ctor_block(reg: &Registry, sym: &str, desc: u64, words: &[StaticWord]) -> String {
+    static_shaped_block(reg, sym, block::KIND_CTOR, desc, words)
 }
 
 /// One word of a static block's payload.
@@ -3593,17 +4542,18 @@ impl StaticWord {
 /// the same on a little-endian target, so the runtime reads the block
 /// unchanged, and the pointer occupies the half the linker can fill.
 fn static_shaped_block(
-    pointer_bytes: usize,
+    reg: &Registry,
     sym: &str,
     kind: u8,
     desc: u64,
     words: &[StaticWord],
 ) -> String {
+    let pointer_bytes = reg.pointer_bytes;
     let field = desc_field(desc);
     let hdr = block::static_header(kind, field) as i64;
     let mut init: Vec<StaticWord> = Vec::new();
     if desc_escaped(desc) {
-        init.push(StaticWord::Ptr(desc_symbol(desc)));
+        init.push(StaticWord::Ptr(desc_symbol_for(&reg.descs.borrow(), desc)));
     }
     init.push(StaticWord::Int(hdr));
     init.extend(words.iter().map(|w| match w {
@@ -3683,7 +4633,7 @@ fn static_payload(sym: &str, desc: u64) -> String {
 fn ensure_static_ctor(b: &mut Builder, reg: &Registry, name: &str, desc: u64) {
     let symbol = format!("{name}.blk");
     if reg.emitted_blocks.borrow_mut().insert(symbol.clone()) {
-        b.global(static_ctor_block(b.pointer_bytes, &symbol, desc, &[]));
+        b.global(static_ctor_block_reg(reg, &symbol, desc, &[]));
     }
 }
 
@@ -3738,6 +4688,13 @@ struct UnitScan {
     /// An instruction that can produce poison for some inputs
     /// (division, an unmasked shift, float-to-integer narrowing).
     poison: bool,
+    /// An instruction that exhibits immediate UB if executed speculatively on
+    /// `undef`/`poison` inputs (`br i1`, `switch`, `llvm.assume`), forbidding
+    /// `speculatable` without disqualifying `willreturn`.
+    ub_on_undef: bool,
+    /// Whether the unit header carries any `noundef` parameter attribute.
+    /// Captured before `UnitSpill::spill` clears `u.header`.
+    has_noundef_param: bool,
     /// A call that may free memory allocated before the call (scope
     /// teardown, task joins).
     frees: bool,
@@ -3760,6 +4717,128 @@ struct UnitScan {
     /// closure nobody takes needs no apply stub, which is the largest
     /// single piece of a small unit's output.
     closures_taken: BTreeSet<String>,
+    /// Compact control-flow summary extracted before `UnitSpill` clears
+    /// `allocas`/`code`, so interprocedural `noreturn` classification works
+    /// identically on spilled and in-memory units without retaining IR text.
+    cfg: BodyCfg,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CfgBlock {
+    calls: Vec<String>,
+    returns: bool,
+    succ: Vec<u32>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct BodyCfg {
+    blocks: Vec<CfgBlock>,
+}
+
+impl BodyCfg {
+    fn from_text(text: &str, units: &HashSet<String>, extra: Option<&str>) -> Self {
+        fn intern<'a>(
+            lbl: &'a str,
+            map: &mut HashMap<&'a str, u32>,
+            blks: &mut Vec<CfgBlock>,
+        ) -> u32 {
+            if let Some(&id) = map.get(lbl) {
+                id
+            } else {
+                let id = blks.len() as u32;
+                map.insert(lbl, id);
+                blks.push(CfgBlock::default());
+                id
+            }
+        }
+        let mut label_to_idx: HashMap<&str, u32> = HashMap::new();
+        let mut blocks: Vec<CfgBlock> = Vec::new();
+        let mut current = intern("entry", &mut label_to_idx, &mut blocks);
+        let mut dead = false;
+        let mut in_switch = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if let Some(label) = line.strip_suffix(':') {
+                current = intern(label, &mut label_to_idx, &mut blocks);
+                dead = false;
+                in_switch = false;
+                continue;
+            }
+            if dead {
+                continue;
+            }
+            if line == "unreachable" {
+                dead = true;
+                continue;
+            }
+            if line.contains("call ") {
+                if let Some(sym) = callee_symbol(line) {
+                    if matches!(sym.as_str(), "cinch_panic" | "exit" | "__cinch_blackhole") {
+                        dead = true;
+                        continue;
+                    }
+                    if (units.contains(&sym) || extra == Some(sym.as_str()))
+                        && !blocks[current as usize].calls.iter().any(|c| c == &sym)
+                    {
+                        blocks[current as usize].calls.push(sym);
+                    }
+                }
+            }
+            if line.starts_with("ret ") || line == "ret void" {
+                blocks[current as usize].returns = true;
+            }
+            if in_switch
+                || line.starts_with("br label %")
+                || line.starts_with("br i1")
+                || line.starts_with("switch ")
+            {
+                for part in line.split("label %").skip(1) {
+                    if let Some(target) = part
+                        .split(|c: char| c == ',' || c == ']' || c.is_whitespace())
+                        .next()
+                        .filter(|t| !t.is_empty())
+                    {
+                        let tid = intern(target, &mut label_to_idx, &mut blocks);
+                        blocks[current as usize].succ.push(tid);
+                    }
+                }
+                if line.starts_with("switch ") && line.contains('[') && !line.contains(']') {
+                    in_switch = true;
+                } else if in_switch && line.contains(']') {
+                    in_switch = false;
+                }
+            }
+        }
+        Self { blocks }
+    }
+
+    fn never_returns(&self, noreturn_callees: &HashSet<&str>) -> bool {
+        if self.blocks.is_empty() {
+            return true;
+        }
+        let mut seen = vec![false; self.blocks.len()];
+        let mut stack = vec![0u32];
+        while let Some(idx) = stack.pop() {
+            let i = idx as usize;
+            if seen[i] {
+                continue;
+            }
+            seen[i] = true;
+            let block = &self.blocks[i];
+            if block
+                .calls
+                .iter()
+                .any(|c| noreturn_callees.contains(c.as_str()))
+            {
+                continue;
+            }
+            if block.returns {
+                return false;
+            }
+            stack.extend(block.succ.iter().copied());
+        }
+        true
+    }
 }
 
 /// The memory class of one unit (the `memory(...)` function attribute).
@@ -3865,6 +4944,7 @@ struct EmittedUnit {
     wrapper_group: bool,
     scan: UnitScan,
     lang_facts: UnitLang,
+    spill_offset: Option<u64>,
 }
 
 /// What one call target does to memory, for the unit scan.
@@ -3896,7 +4976,18 @@ fn classify_callee(sym: &str, units: &HashSet<String>, extra: Option<&str>) -> C
         return Callee::Unit;
     }
     match sym {
-        "cinch_alloc_raw" | "cinch_alloc_ctor" | "cinch_alloc_ctor_8" | "cinch_alloc_ctor_16" | "cinch_alloc_ctor_24" | "cinch_alloc_shaped" => Callee::Alloc,
+        "cinch_alloc_raw"
+        | "cinch_alloc_ctor"
+        | "cinch_alloc_ctor_8"
+        | "cinch_alloc_ctor_16"
+        | "cinch_alloc_ctor_24"
+        | "cinch_alloc_shaped"
+        | "cinch.typed.alloc.ctor"
+        | "cinch.typed.alloc.closure"
+        | "cinch.typed.alloc.dict"
+        | "cinch.typed.alloc.ctor.8"
+        | "cinch.typed.alloc.ctor.16"
+        | "cinch.typed.alloc.ctor.24" => Callee::Alloc,
         "memcpy" => Callee::Copy,
         // A dup writes a header (design/reclamation.md section 11, item 9);
         // the uniqueness test reads one, and its unit also frees.
@@ -3982,7 +5073,11 @@ fn callee_symbol(line: &str) -> Option<String> {
         let end = rest.find('(')?;
         &rest[..end]
     };
-    Some(sym.strip_suffix("#cc").unwrap_or(sym).to_string())
+    let base = sym
+        .strip_suffix("#cc")
+        .or_else(|| sym.strip_suffix("#borrow"))
+        .unwrap_or(sym);
+    Some(base.to_string())
 }
 
 /// Every symbol `text` references: each `@name` or `@"name"` token, in
@@ -4140,6 +5235,9 @@ fn scan_body(text: &str, units: &HashSet<String>, extra: Option<&str>) -> UnitSc
         }
         if line.contains("call ") {
             if let Some(sym) = callee_symbol(line) {
+                if sym == "llvm.assume" {
+                    scan.ub_on_undef = true;
+                }
                 match classify_callee(&sym, units, extra) {
                     Callee::Unit => {
                         scan.callees.insert(sym);
@@ -4190,6 +5288,9 @@ fn scan_body(text: &str, units: &HashSet<String>, extra: Option<&str>) -> UnitSc
             scan.faults = true;
             continue;
         }
+        if line.starts_with("br i1 ") || line.starts_with("switch ") {
+            scan.ub_on_undef = true;
+        }
         let poison_op = [
             "= sdiv ", "= udiv ", "= srem ", "= urem ", "= fptosi", "= fptoui",
         ]
@@ -4210,82 +5311,8 @@ fn scan_body(text: &str, units: &HashSet<String>, extra: Option<&str>) -> UnitSc
             scan.poison = true;
         }
     }
+    scan.cfg = BodyCfg::from_text(text, units, extra);
     scan
-}
-
-/// Whether the lowered body has no returning path, for `noreturn`.
-///
-/// The proof is a reachability walk over the body's own blocks: start at
-/// `entry`, follow every successor of every reachable terminator, and ask
-/// whether any reachable block ends in `ret`. A body whose every
-/// reachable path ends in `unreachable` (or in a call the module marks
-/// `noreturn`, which the emitter always follows with `unreachable`)
-/// never returns, so the attribute restates the control flow rather than
-/// a claim about it.
-///
-/// The walk reads the emitted text because that is the artifact the
-/// attribute describes. `Builder` already guarantees every block is
-/// terminated (`start` clears the flag and `line` sets it on a
-/// terminator), so a successor set is complete: a `br` names all of its
-/// targets, a `switch` names every case and its default, and a `ret` or
-/// `unreachable` names none.
-fn body_never_returns(text: &str) -> bool {
-    use std::collections::HashMap;
-    // One entry per block: the successors its terminator names, and
-    // whether that terminator is a return.
-    let mut succ: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut returns: HashMap<&str, bool> = HashMap::new();
-    // The emitted body starts in `entry`, and `Builder::finish` writes
-    // that label explicitly. A body with no further labels is one block,
-    // so `entry` is the current block from the first line: an
-    // instruction before any label belongs to it.
-    let mut current: &str = "entry";
-    succ.entry("entry").or_default();
-    returns.entry("entry").or_insert(false);
-    for line in text.lines() {
-        let line = line.trim();
-        if let Some(label) = line.strip_suffix(':') {
-            // A label opens a block. Register it even when it has no
-            // terminator, so a branch to it cannot be mistaken for a
-            // missing block.
-            current = label;
-            succ.entry(label).or_default();
-            returns.entry(label).or_insert(false);
-            continue;
-        }
-        let block = current;
-        if line.starts_with("ret ") || line == "ret void" {
-            returns.insert(block, true);
-        }
-        if line.starts_with("br label %") {
-            if let Some((_, target)) = line.split_once("label %") {
-                succ.entry(block).or_default().push(target);
-            }
-        } else if line.starts_with("br i1") || line.starts_with("switch ") {
-            for part in line.split("label %").skip(1) {
-                let target = part.split(|c: char| c == ',' || c.is_whitespace()).next();
-                if let Some(target) = target {
-                    succ.entry(block).or_default().push(target);
-                }
-            }
-        }
-    }
-    // Reachability from the entry block.
-    let mut seen: HashSet<&str> = HashSet::new();
-    let mut stack: Vec<&str> = vec!["entry"];
-    while let Some(block) = stack.pop() {
-        if !seen.insert(block) {
-            continue;
-        }
-        if returns.get(block).copied().unwrap_or(false) {
-            // A live return: some input reaches it.
-            return false;
-        }
-        if let Some(next) = succ.get(block) {
-            stack.extend(next.iter().copied());
-        }
-    }
-    true
 }
 
 /// The units that may call themselves back, for `norecurse`.
@@ -4375,13 +5402,24 @@ fn recursive_units(units: &[EmittedUnit]) -> HashSet<String> {
 fn classify_units(units: &[EmittedUnit]) -> HashMap<String, UnitClass> {
     let mut out: HashMap<String, UnitClass> = HashMap::new();
     let recursive = recursive_units(units);
-    // A unit whose body has no returning path at all. This is the local
-    // half of `noreturn`; the call-graph half is a call to a callee that
-    // itself never returns, which the fixed point below folds in.
-    let local_noreturn: HashMap<&str, bool> = units
-        .iter()
-        .map(|u| (u.name.as_str(), body_never_returns(&format!("{}{}", u.allocas, u.code))))
-        .collect();
+    // Compute `noreturn` as a control-flow-sensitive interprocedural fixed
+    // point using each unit's pre-extracted compact CFG summary (immune to
+    // `UnitSpill` disk spilling and without duplicating body strings in RAM).
+    let mut noreturn_units: HashSet<&str> = HashSet::new();
+    loop {
+        let mut added = false;
+        for u in units {
+            if !noreturn_units.contains(u.name.as_str())
+                && u.scan.cfg.never_returns(&noreturn_units)
+            {
+                noreturn_units.insert(u.name.as_str());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
     for u in units {
         let mem = if u.scan.writes {
             MemClass::ReadWrite
@@ -4391,24 +5429,34 @@ fn classify_units(units: &[EmittedUnit]) -> HashMap<String, UnitClass> {
             MemClass::None
         };
         let clean = !u.scan.faults && !u.scan.poison && !u.scan.indirect && !u.scan.externs;
+        let has_noundef_param = u.scan.has_noundef_param;
         // A body with no returning path contradicts both claims: it does
         // not return, so `willreturn` is false, and `speculatable` is
         // false too because executing it is not a finite, side-effect
         // free step the optimizer may repeat or sink.
-        let returns = !local_noreturn[u.name.as_str()];
+        let is_noreturn = noreturn_units.contains(u.name.as_str());
+        let returns = !is_noreturn;
         out.insert(
             u.name.clone(),
             UnitClass {
                 mem,
                 externs: u.scan.externs,
                 recursive: recursive.contains(&u.name),
-                speculatable: clean && !u.scan.frees && returns,
+                // LLVM IR forbids `speculatable` on any function that can exhibit UB on
+                // `undef`/`poison` inputs: a `noundef` parameter causes immediate UB if
+                // LLVM hoists a call onto a branch where an argument (e.g. an unused CPR
+                // payload slot) is `undef`, and `br i1`/`switch`/`llvm.assume` do too.
+                speculatable: clean
+                    && !u.scan.frees
+                    && returns
+                    && !has_noundef_param
+                    && !u.scan.ub_on_undef,
                 willreturn: clean && !u.scan.frees && returns,
                 // The scan cannot see through an opaque call, and a
                 // fault path's `noreturn` never frees observably: only
                 // a body free of both can claim `nofree`.
                 nofree: !u.scan.frees && !u.scan.faults && !u.scan.externs && !u.scan.indirect,
-                noreturn: local_noreturn[u.name.as_str()],
+                noreturn: is_noreturn,
             },
         );
     }
@@ -4425,18 +5473,12 @@ fn classify_units(units: &[EmittedUnit]) -> HashMap<String, UnitClass> {
                 c.speculatable = c.speculatable && gc.speculatable;
                 c.willreturn = c.willreturn && (g == &u.name || gc.willreturn);
                 c.nofree = c.nofree && gc.nofree;
-                // A body that would return only after a callee returns
-                // never returns when that callee never does. This is the
-                // one direction the local walk cannot see: the walk stops
-                // at the call, so the callee's answer has to fold in.
-                c.noreturn = c.noreturn || gc.noreturn;
             }
             if c.mem != out[&u.name].mem
                 || c.externs != out[&u.name].externs
                 || c.speculatable != out[&u.name].speculatable
                 || c.willreturn != out[&u.name].willreturn
                 || c.nofree != out[&u.name].nofree
-                || c.noreturn != out[&u.name].noreturn
             {
                 out.insert(u.name.clone(), c);
                 changed = true;
@@ -4508,6 +5550,7 @@ fn assemble_unit(
     // The function attribute group precedes metadata attachments on the
     // `define` line (`define ... #4 !immarg !0 {`).
     let header = match linkage {
+        _ if u.header.starts_with("define private ") => Cow::Borrowed(u.header.as_str()),
         Some(linkage) => Cow::Owned(u.header.replacen("define ", &format!("define {linkage} "), 1)),
         None => Cow::Borrowed(u.header.as_str()),
     };
@@ -4582,14 +5625,21 @@ fn reachable_units<'a>(
     // emitted, as it was before pruning: selection is recorded in the
     // manifest, and an inspection of the IR sees both.
     let mut families: HashMap<String, BTreeSet<String>> = HashMap::new();
-    for plan in &program.prims {
-        families.insert(
-            plan.unit.clone(),
-            plan.family_units
+    for plan in program.prims.iter().chain(&program.imported_prims) {
+        let fams: BTreeSet<String> = plan
+            .family_units
+            .iter()
+            .map(|(fam, _)| format!("{}.{}", plan.unit, fam))
+            .collect();
+        if let Some(inline_unit) = reg.imported_inline_prims.get(plan.unit.as_str()) {
+            let inline_fams = plan
+                .family_units
                 .iter()
-                .map(|(fam, _)| format!("{}.{}", plan.unit, fam))
-                .collect(),
-        );
+                .map(|(fam, _)| format!("{inline_unit}.{fam}"))
+                .collect();
+            families.insert(inline_unit.clone(), inline_fams);
+        }
+        families.insert(plan.unit.clone(), fams);
     }
     let mut roots = extra.to_vec();
     if let Some(main) = main {
@@ -4668,9 +5718,11 @@ impl Cpr {
 
 /// Small-sum constructed result: two uniform constructors with distinct tags
 /// (`0..=255`) and `0..=2` non-wide fields each, returned unboxed in registers
-/// as `{ i8, i64 }` or `{ i8, i64, i64 }`.
+/// as one niche word or a tag followed by one or two payload words.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Csr {
+    /// Nullary constructor tag and its reserved payload word.
+    niche: Option<(usize, i64)>,
     arms: [Cpr; 2],
     words: usize,
 }
@@ -4687,15 +5739,37 @@ impl Csr {
         if !(1..=2).contains(&words) {
             return None;
         }
-        Some(Csr { arms: [a, b], words })
+        Some(Csr { niche: None, arms: [a, b], words })
     }
 
     fn ty(&self) -> &'static str {
-        if self.words == 1 {
+        if self.niche.is_some() {
+            "i64"
+        } else if self.words == 1 {
             "{ i8, i64 }"
         } else {
             "{ i8, i64, i64 }"
         }
+    }
+
+    // Keep ownership, matching and boxing common to both result layouts.
+    fn unpack(&self, b: &mut Builder, r: &str) -> (String, Vec<String>) {
+        let tag = b.reg();
+        if let Some((empty, sentinel)) = self.niche {
+            let high_tag = b.reg();
+            let cmp = if empty == 0 { "ne" } else { "eq" };
+            b.line(&format!("{high_tag} = icmp {cmp} i64 {r}, {sentinel}"));
+            b.line(&format!("{tag} = zext i1 {high_tag} to i8"));
+            return (tag, vec![r.to_string()]);
+        }
+        let ty = self.ty();
+        b.line(&format!("{tag} = extractvalue {ty} {r}, 0"));
+        let vals = (1..=self.words).map(|i| {
+            let word = b.reg();
+            b.line(&format!("{word} = extractvalue {ty} {r}, {i}"));
+            word
+        }).collect();
+        (tag, vals)
     }
 
     fn arm(&self, ctor: &str) -> Option<&Cpr> {
@@ -4714,6 +5788,39 @@ impl Csr {
 /// return the aggregate through memory, which is no better than the block.
 /// AArch64 returns eight, so the bound is the portable one.
 const CPR_MAX_FIELDS: usize = 3;
+
+const AARCH64_ARG_REGS: usize = 8;
+
+/// LLVM's AArch64 backend miscompiles `musttail call tailcc` when a function's
+/// arguments spill past the 8 integer argument registers (`x0..x7`) onto the
+/// stack: under `-O0` (GlobalISel), callee-pops stack argument copy corrupts
+/// stack-passed `i128` (`Class::Wide`) slots, and under `-O1`/`-O2` (Apple Clang
+/// 21 / LLVM), sibling tail branches out of a stack-spilled `tailcc` function
+/// fail to pop the incoming `tailcc` stack-argument bytes while callers still
+/// adjust `sp`, corrupting `fp`/`lr`. Keeping units with any stack-spilled
+/// parameter on the C convention on AArch64 preserves both correctness and
+/// constant stack via widened `#tail` workers.
+fn has_stack_param_on_aarch64(f: &FnDef, reg: &Registry, arch: &str) -> bool {
+    if arch != "aarch64" {
+        return false;
+    }
+    let sig = reg.call_sig(&f.id.symbol());
+    let mut regs = 0usize;
+    for i in 0..f.arity() {
+        let is_wide = sig.is_some_and(|s| s.param(i).is_wide())
+            || f.repr.params.get(i).copied() == Some(Class::Wide);
+        if is_wide {
+            regs = (regs + 1) & !1;
+            regs += 2;
+        } else {
+            regs += 1;
+        }
+        if regs > AARCH64_ARG_REGS {
+            return true;
+        }
+    }
+    false
+}
 
 /// The units whose body runs under `tailcc`, which are exactly the units
 /// whose tail calls are guaranteed (`musttail`). A unit is one when it
@@ -4737,40 +5844,12 @@ const CPR_MAX_FIELDS: usize = 3;
 /// A self tail call is a jump and counts for neither rule. An apply twin
 /// enters a unit outside the set with an ordinary call, which adds one
 /// frame that the next call does not grow.
-/// LLVM's AArch64 `-O0` (GlobalISel) backend miscompiles `musttail call tailcc`
-/// when `i128` (`Class::Wide`) arguments spill past the 8 integer argument
-/// registers (`x0..x7`) onto the stack: the callee-pops stack argument copy
-/// corrupts stack-passed `i128` slots even between identical prototypes, while
-/// the C convention lowers the same `musttail` cleanly. Keep units with a
-/// stack-spilled `Wide` parameter on the C convention on AArch64.
-fn has_stack_wide_param(f: &FnDef, reg: &Registry, arch: &str) -> bool {
-    if arch != "aarch64" {
-        return false;
-    }
-    let sig = reg.call_sig(&f.id.0);
-    let mut regs = 0usize;
-    for i in 0..f.arity() {
-        let is_wide = sig.is_some_and(|s| s.param(i).is_wide())
-            || f.repr.params.get(i).copied() == Some(Class::Wide);
-        if is_wide {
-            regs = (regs + 1) & !1;
-            if regs + 2 > 8 {
-                return true;
-            }
-            regs += 2;
-        } else {
-            regs += 1;
-        }
-    }
-    false
-}
-
 fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
     let blocked: HashSet<&str> = p
         .fns
         .iter()
-        .filter(|f| has_stack_wide_param(f, reg, arch))
-        .map(|f| f.id.0.as_str())
+        .filter(|f| has_stack_param_on_aarch64(f, reg, arch))
+        .map(|f| f.id.as_str())
         .collect();
     fn result(reg: &Registry, unit: &str) -> (Option<String>, Option<(String, String)>, &'static str) {
         (
@@ -4781,17 +5860,19 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
     }
     /// The unit's known tail callees that could be guaranteed, and whether
     /// it makes an unknown tail call.
+    #[crate::grows_stack]
     fn walk(e: &Core, unit: &str, reg: &Registry, blocked: &HashSet<&str>, known: &mut Vec<String>, unknown: &mut bool) {
         match e {
             Core::App(head, args) => match &**head {
                 Core::Global(g, _) => {
-                    if g.0 != unit
-                        && !blocked.contains(g.0.as_str())
-                        && reg.arity.get(&g.0) == Some(&args.len())
-                        && reg.fn_units.contains(&g.0)
-                        && result(reg, &g.0) == result(reg, unit)
+                    if g.symbol() != unit
+                        && !blocked.contains(g.as_str())
+                        && !reg.val_sigs.contains_key(g.as_str())
+                        && reg.arity.get(g.as_str()) == Some(&args.len())
+                        && reg.fn_units.contains(g.as_str())
+                        && result(reg, &g.symbol()) == result(reg, unit)
                     {
-                        known.push(g.0.clone());
+                        known.push(g.to_string());
                     }
                 }
                 Core::Ctor(..) | Core::Prim(_) | Core::Foreign(_) => {}
@@ -4805,7 +5886,7 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
                 }
             },
             Core::Let(_, _, _, b) | Core::Dup(_, _, b) | Core::Drop(_, _, b) => walk(b, unit, reg, blocked, known, unknown),
-            Core::Release { body, .. } => walk(body, unit, reg, blocked, known, unknown),
+            Core::Release(rel) => { let body = &rel.body; walk(body, unit, reg, blocked, known, unknown) },
             Core::If(_, a, b) => {
                 walk(&a.body, unit, reg, blocked, known, unknown);
                 walk(&b.body, unit, reg, blocked, known, unknown);
@@ -4824,13 +5905,22 @@ fn tail_units(p: &Program, reg: &Registry, arch: &str) -> HashSet<String> {
     }
     let mut edges: HashMap<&str, (Vec<String>, bool)> = HashMap::new();
     for f in &p.fns {
-        if !reg.fn_units.contains(&f.id.0) || blocked.contains(f.id.0.as_str()) {
+        if !reg.fn_units.contains(f.id.as_str()) || blocked.contains(f.id.as_str()) {
+            continue;
+        }
+        // A unit that passes or returns a value record keeps its own
+        // signature (the record travels by reference under the C
+        // convention), so it has no `tailcc` body and is neither a member
+        // nor a callee a member can reach by a guaranteed tail call. Counting
+        // it as one emitted the unit twice: once with its value signature
+        // and once as a wrapper around a `#cc` body that does not exist.
+        if reg.val_sigs.contains_key(f.id.as_str()) {
             continue;
         }
         let (mut known, mut unknown) = (Vec::new(), false);
-        walk(&f.body, &f.id.0, reg, &blocked, &mut known, &mut unknown);
+        walk(&f.body, &f.id.symbol(), reg, &blocked, &mut known, &mut unknown);
         if unknown || !known.is_empty() {
-            edges.insert(f.id.0.as_str(), (known, unknown));
+            edges.insert(f.id.as_str(), (known, unknown));
         }
     }
     let mut out: HashSet<String> = edges.keys().map(|u| u.to_string()).collect();
@@ -4861,7 +5951,10 @@ fn product_ctors(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
         .iter()
         .filter_map(|f| {
             f.ctor?;
-            let ctor = f.id.0.as_str();
+            let ctor = f.id.as_str();
+            if p.open_world_ctors.contains_key(ctor) {
+                return None;
+            }
             let (tag, n) = *reg.ctors.get(ctor)?;
             let fields = &f.repr.fields;
             // Measure both field count and register words: a `Class::Wide` field
@@ -4902,26 +5995,33 @@ fn cpr_units(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
         Ctor(String),
         Call(String),
     }
+    #[crate::grows_stack]
     fn leaves(e: &Core, unit: &str, reg: &Registry, out: &mut Vec<Leaf>) -> bool {
         match e {
             Core::Let(_, _, _, b) | Core::Dup(_, _, b) | Core::Drop(_, _, b) => leaves(b, unit, reg, out),
-            Core::Release { body, .. } => leaves(body, unit, reg, out),
+            Core::Release(rel) => { let body = &rel.body; leaves(body, unit, reg, out) },
             Core::If(_, a, b) => leaves(&a.body, unit, reg, out) && leaves(&b.body, unit, reg, out),
             Core::Case { alts, .. } => alts.iter().all(|a| leaves(&a.body, unit, reg, out)),
             Core::Join { body, rest, .. } => leaves(body, unit, reg, out) && leaves(rest, unit, reg, out),
             Core::Jump { .. } | Core::Fault => true,
             Core::Reuse { ctor, args, .. } => {
-                out.push(Leaf::Ctor(ctor.0.clone()));
-                reg.ctors.get(&ctor.0).map(|c| c.1) == Some(args.len())
+                // Returning a bare i128 would settle the reuse token (freeing
+                // the cell), then box it again for every boxed caller. Keep the
+                // owned update in place. Fresh products can still use CPR.
+                if reg.unit_params.get(ctor.as_str()).is_some_and(|cs| cs.as_slice() == [Class::Wide]) {
+                    return false;
+                }
+                out.push(Leaf::Ctor(ctor.to_string()));
+                reg.ctors.get(ctor.as_str()).map(|c| c.1) == Some(args.len())
             }
             Core::App(head, args) => match &**head {
-                Core::Ctor(id, _) if reg.ctors.get(&id.0).map(|c| c.1) == Some(args.len()) => {
-                    out.push(Leaf::Ctor(id.0.clone()));
+                Core::Ctor(id, _) if reg.ctors.get(id.as_str()).map(|c| c.1) == Some(args.len()) => {
+                    out.push(Leaf::Ctor(id.to_string()));
                     true
                 }
-                Core::Global(g, _) if reg.arity.get(&g.0) == Some(&args.len()) => {
-                    if g.0 != unit {
-                        out.push(Leaf::Call(g.0.clone()));
+                Core::Global(g, _) if reg.arity.get(g.as_str()) == Some(&args.len()) => {
+                    if g.symbol() != unit {
+                        out.push(Leaf::Call(g.to_string()));
                     }
                     true
                 }
@@ -4935,11 +6035,11 @@ fn cpr_units(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
     let mut out: HashMap<String, Cpr> = HashMap::new();
     let mut open: Vec<String> = Vec::new();
     for f in &p.fns {
-        let name = &f.id.0;
-        if !reg.fn_units.contains(name) || p.main.as_ref() == Some(&f.id) {
+        let name = &f.id.symbol();
+        if !reg.fn_units.contains(name.as_str()) || p.main.as_ref() == Some(&f.id) {
             continue;
         }
-        if reg.narrow_sigs.get(name).is_some_and(|s| !s.ret.is_word()) {
+        if reg.narrow_sigs.get(name.as_str()).is_some_and(|s| !s.ret.is_word()) {
             continue;
         }
         let mut found = Vec::new();
@@ -4964,14 +6064,14 @@ fn cpr_units(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
         match ctor {
             Some(k) => match product(k) {
                 Some(cpr) => {
-                    out.insert(name.clone(), cpr);
+                    out.insert(name.to_string(), cpr);
                 }
                 None => continue,
             },
             None if called.is_empty() => continue,
-            None => open.push(name.clone()),
+            None => open.push(name.to_string()),
         }
-        calls.insert(name.clone(), called);
+        calls.insert(name.to_string(), called);
     }
     // A unit whose leaves only call takes its product from a callee.
     loop {
@@ -5015,6 +6115,7 @@ fn cpr_units(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
 /// returning it ([`Registry::cpr`]), a jump to a join inside the value, or
 /// the fault path, and at least one leaf builds or calls.
 fn product_leaves(e: &Core, reg: &Registry) -> Option<Cpr> {
+    #[crate::grows_stack]
     fn go<'r>(e: &Core, reg: &'r Registry, found: &mut Option<&'r Cpr>) -> bool {
         let mut agree = |c: &'r Cpr| match found {
             Some(k) => *k == c,
@@ -5025,18 +6126,18 @@ fn product_leaves(e: &Core, reg: &Registry) -> Option<Cpr> {
         };
         match e {
             Core::Let(_, _, _, b) | Core::Dup(_, _, b) | Core::Drop(_, _, b) => go(b, reg, found),
-            Core::Release { body, .. } => go(body, reg, found),
+            Core::Release(rel) => { let body = &rel.body; go(body, reg, found) },
             Core::If(_, a, b) => go(&a.body, reg, found) && go(&b.body, reg, found),
             Core::Case { alts, .. } => alts.iter().all(|a| go(&a.body, reg, found)),
             Core::Join { body, rest, .. } => go(body, reg, found) && go(rest, reg, found),
             Core::Jump { .. } | Core::Fault => true,
             Core::Reuse { ctor, args, .. } => {
-                reg.products.get(&ctor.0).is_some_and(|c| c.fields.len() == args.len() && agree(c))
+                reg.products.get(ctor.as_str()).is_some_and(|c| c.fields.len() == args.len() && agree(c))
             }
             Core::App(head, args) => match &**head {
-                Core::Ctor(id, _) => reg.products.get(&id.0).is_some_and(|c| c.fields.len() == args.len() && agree(c)),
+                Core::Ctor(id, _) => reg.products.get(id.as_str()).is_some_and(|c| c.fields.len() == args.len() && agree(c)),
                 Core::Global(g, _) => {
-                    reg.arity.get(&g.0) == Some(&args.len()) && reg.cpr.get(&g.0).is_some_and(|c| agree(c))
+                    reg.arity.get(g.as_str()) == Some(&args.len()) && reg.cpr.get(g.as_str()).is_some_and(|c| agree(c))
                 }
                 _ => false,
             },
@@ -5057,6 +6158,7 @@ fn product_uses_only_take_apart(body: &Core, x: LocalId, cpr: &Cpr) -> bool {
     // `inside` is whether `e` is under an alternative of a `case` on `x`: a
     // `Release` of `x` drops the alternative's unused binders, so it is only
     // understood where they are bound.
+    #[crate::grows_stack]
     fn visit(e: &Core, x: LocalId, cpr: &Cpr, inside: bool, allowed: &mut usize, ok: &mut bool) {
         match e {
             Core::Case { scrut, alts } => {
@@ -5080,7 +6182,8 @@ fn product_uses_only_take_apart(body: &Core, x: LocalId, cpr: &Cpr) -> bool {
                     visit(&a.body, x, cpr, inside || on_x, allowed, ok);
                 }
             }
-            Core::Release { block, body, .. } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, body, ..  } = &**rel;
                 if *block == x {
                     *allowed += 1;
                     if !inside {
@@ -5131,7 +6234,10 @@ fn uniform_sum_ctors(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
         .iter()
         .filter_map(|f| {
             f.ctor?;
-            let ctor = f.id.0.as_str();
+            let ctor = f.id.as_str();
+            if p.open_world_ctors.contains_key(ctor) {
+                return None;
+            }
             let (tag, n) = *reg.ctors.get(ctor)?;
             let fields = &f.repr.fields;
             (fields.len() <= 2
@@ -5147,35 +6253,36 @@ fn uniform_sum_ctors(p: &Program, reg: &Registry) -> HashMap<String, Cpr> {
 /// Units whose every tail leaf builds one of two uniform constructors (with
 /// distinct tags and 0..=2 non-wide fields, at least one having >=1 field),
 /// returned unboxed in registers as `{ i8, i64 }` or `{ i8, i64, i64 }`.
-fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
+fn csr_units(p: &Program, reg: &Registry, emit_modules: &HashSet<String>) -> HashMap<String, Csr> {
     enum Leaf {
         Ctor(String),
         Call(String),
     }
+    #[crate::grows_stack]
     fn leaves(e: &Core, unit: &str, reg: &Registry, out: &mut Vec<Leaf>) -> bool {
         match e {
             Core::Let(_, _, _, b) | Core::Dup(_, _, b) | Core::Drop(_, _, b) => leaves(b, unit, reg, out),
-            Core::Release { body, .. } => leaves(body, unit, reg, out),
+            Core::Release(rel) => { let body = &rel.body; leaves(body, unit, reg, out) },
             Core::If(_, a, b) => leaves(&a.body, unit, reg, out) && leaves(&b.body, unit, reg, out),
             Core::Case { alts, .. } => alts.iter().all(|a| leaves(&a.body, unit, reg, out)),
             Core::Join { body, rest, .. } => leaves(body, unit, reg, out) && leaves(rest, unit, reg, out),
             Core::Jump { .. } | Core::Fault => true,
-            Core::Ctor(id, _) if reg.ctors.get(&id.0).map(|c| c.1) == Some(0) => {
-                out.push(Leaf::Ctor(id.0.clone()));
+            Core::Ctor(id, _) if reg.ctors.get(id.as_str()).map(|c| c.1) == Some(0) => {
+                out.push(Leaf::Ctor(id.to_string()));
                 true
             }
             Core::Reuse { ctor, args, .. } => {
-                out.push(Leaf::Ctor(ctor.0.clone()));
-                reg.ctors.get(&ctor.0).map(|c| c.1) == Some(args.len())
+                out.push(Leaf::Ctor(ctor.to_string()));
+                reg.ctors.get(ctor.as_str()).map(|c| c.1) == Some(args.len())
             }
             Core::App(head, args) => match &**head {
-                Core::Ctor(id, _) if reg.ctors.get(&id.0).map(|c| c.1) == Some(args.len()) => {
-                    out.push(Leaf::Ctor(id.0.clone()));
+                Core::Ctor(id, _) if reg.ctors.get(id.as_str()).map(|c| c.1) == Some(args.len()) => {
+                    out.push(Leaf::Ctor(id.to_string()));
                     true
                 }
-                Core::Global(g, _) if reg.arity.get(&g.0) == Some(&args.len()) => {
-                    if g.0 != unit {
-                        out.push(Leaf::Call(g.0.clone()));
+                Core::Global(g, _) if reg.arity.get(g.as_str()) == Some(&args.len()) => {
+                    if g.symbol() != unit {
+                        out.push(Leaf::Call(g.to_string()));
                     }
                     true
                 }
@@ -5187,25 +6294,49 @@ fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
     let mut calls: HashMap<String, Vec<String>> = HashMap::new();
     let mut single_ctor: HashMap<String, String> = HashMap::new();
     let mut out: HashMap<String, Csr> = HashMap::new();
+    // Import only explicitly advertised workers. The boxed closure entry is
+    // still used for partial applications and objects without this contract.
+    for (name, abi) in &p.imported_units {
+        let Some((empty, payload, tag, sentinel)) = &abi.result_niche else { continue };
+        if *tag < 2 && (reg.external_units.contains(name) || !emitted_symbol(name, emit_modules))
+            && reg.arity.get(empty) == Some(&0) && reg.arity.get(payload) == Some(&1)
+            && !reg.narrow_sigs.contains_key(name)
+            && reg.tail_width.get(name).is_none_or(|&w| w == abi.params.len())
+        {
+            let a = Cpr { ctor: empty.clone(), tag: *tag, fields: vec![] };
+            let b = Cpr { ctor: payload.clone(), tag: 1 - tag, fields: vec![Class::Raw] };
+            if let Some(mut csr) = Csr::from_pair(a, b) {
+                csr.niche = Some((*tag, *sentinel));
+                out.insert(name.clone(), csr);
+            }
+        }
+    }
     let mut open: Vec<String> = Vec::new();
     for f in &p.fns {
-        let name = &f.id.0;
-        if !reg.fn_units.contains(name)
-            || reg.cpr.contains_key(name)
+        let name = &f.id.symbol();
+        let lent = emitted_symbol(name, emit_modules) && f.meta.contract.result_niche.is_some()
+            && reg.owned_entry.contains(name.as_str())
+            && reg.tail_width.get(name.as_str()) == Some(&f.arity())
+            && !reg.narrow_sigs.contains_key(name.as_str())
+            && !reg.val_sigs.contains_key(name.as_str())
+            && !matches!(p.lent_entries.get(name.as_str()), Some(crate::core::LentEntry::Imported { .. }));
+        if (!reg.fn_units.contains(name.as_str()) && !lent)
+            || reg.cpr.contains_key(name.as_str())
             || p.main.as_ref() == Some(&f.id)
         {
             continue;
         }
-        if reg.narrow_sigs.get(name).is_some_and(|s| !s.ret.is_word()) {
+        if reg.narrow_sigs.get(name.as_str()).is_some_and(|s| !s.ret.is_word()) {
             continue;
         }
         // Skip units that call themselves in non-tail position (e.g. recursive
         // list/tree builders like `Cons h (step t)`): returning an unboxed sum
         // would force boxing on every recursive frame.
+        #[crate::grows_stack]
         fn has_nontail_self_call(e: &Core, unit: &str, in_tail: bool) -> bool {
             match e {
                 Core::App(head, args) => {
-                    let is_self = matches!(&**head, Core::Global(g, _) if g.0 == unit);
+                    let is_self = matches!(&**head, Core::Global(g, _) if g.symbol() == unit);
                     if is_self && !in_tail {
                         return true;
                     }
@@ -5216,7 +6347,7 @@ fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
                     has_nontail_self_call(v, unit, false) || has_nontail_self_call(b, unit, in_tail)
                 }
                 Core::Dup(_, _, b) | Core::Drop(_, _, b) => has_nontail_self_call(b, unit, in_tail),
-                Core::Release { body, .. } => has_nontail_self_call(body, unit, in_tail),
+                Core::Release(rel) => { let body = &rel.body; has_nontail_self_call(body, unit, in_tail) },
                 Core::If(c, a, b) => {
                     has_nontail_self_call(c, unit, false)
                         || has_nontail_self_call(&a.body, unit, in_tail)
@@ -5291,22 +6422,26 @@ fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
                 let (Some(ca), Some(cb)) = (reg.sum_ctors.get(*a), reg.sum_ctors.get(*b)) else {
                     continue;
                 };
-                let Some(csr) = Csr::from_pair(ca.clone(), cb.clone()) else {
+                let Some(mut csr) = Csr::from_pair(ca.clone(), cb.clone()) else {
                     continue;
                 };
-                out.insert(name.clone(), csr);
+                csr.niche = f.meta.contract.result_niche.filter(|&(tag, _)| {
+                    tag < 2 && csr.arms[0].tag == 0 && csr.arms[1].tag == 1
+                        && csr.arms[tag].fields.is_empty() && csr.arms[1 - tag].fields == [Class::Raw]
+                });
+                out.insert(name.to_string(), csr);
             }
             [a] if !called.is_empty() => {
                 if !reg.sum_ctors.contains_key(*a) {
                     continue;
                 }
-                single_ctor.insert(name.clone(), (*a).to_string());
-                open.push(name.clone());
+                single_ctor.insert(name.to_string(), (*a).to_string());
+                open.push(name.to_string());
             }
-            [] if !called.is_empty() => open.push(name.clone()),
+            [] if !called.is_empty() => open.push(name.to_string()),
             _ => continue,
         }
-        calls.insert(name.clone(), called);
+        calls.insert(name.to_string(), called);
     }
     loop {
         let mut progress = false;
@@ -5332,7 +6467,7 @@ fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
     loop {
         let bad: Vec<String> = out
             .iter()
-            .filter(|(u, csr)| calls[*u].iter().any(|g| out.get(g) != Some(csr)))
+            .filter(|(u, csr)| calls.get(*u).is_some_and(|gs| gs.iter().any(|g| out.get(g) != Some(csr))))
             .map(|(u, _)| u.clone())
             .collect();
         if bad.is_empty() {
@@ -5346,6 +6481,7 @@ fn csr_units(p: &Program, reg: &Registry) -> HashMap<String, Csr> {
 
 /// The small sum a value-position expression always builds, when it does.
 fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
+    #[crate::grows_stack]
     fn go<'r>(
         e: &Core,
         reg: &'r Registry,
@@ -5354,12 +6490,12 @@ fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
     ) -> bool {
         match e {
             Core::Let(_, _, _, b) | Core::Dup(_, _, b) | Core::Drop(_, _, b) => go(b, reg, ctors, csrs),
-            Core::Release { body, .. } => go(body, reg, ctors, csrs),
+            Core::Release(rel) => { let body = &rel.body; go(body, reg, ctors, csrs) },
             Core::If(_, a, b) => go(&a.body, reg, ctors, csrs) && go(&b.body, reg, ctors, csrs),
             Core::Case { alts, .. } => alts.iter().all(|a| go(&a.body, reg, ctors, csrs)),
             Core::Join { body, rest, .. } => go(body, reg, ctors, csrs) && go(rest, reg, ctors, csrs),
             Core::Jump { .. } | Core::Fault => true,
-            Core::Ctor(id, _) => match reg.sum_ctors.get(&id.0) {
+            Core::Ctor(id, _) => match reg.sum_ctors.get(id.as_str()) {
                 Some(c) if c.fields.is_empty() => {
                     if !ctors.iter().any(|k| k.ctor == c.ctor) {
                         ctors.push(c);
@@ -5368,7 +6504,7 @@ fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
                 }
                 _ => false,
             },
-            Core::Reuse { ctor, args, .. } => match reg.sum_ctors.get(&ctor.0) {
+            Core::Reuse { ctor, args, .. } => match reg.sum_ctors.get(ctor.as_str()) {
                 Some(c) if c.fields.len() == args.len() => {
                     if !ctors.iter().any(|k| k.ctor == c.ctor) {
                         ctors.push(c);
@@ -5378,7 +6514,7 @@ fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
                 _ => false,
             },
             Core::App(head, args) => match &**head {
-                Core::Ctor(id, _) => match reg.sum_ctors.get(&id.0) {
+                Core::Ctor(id, _) => match reg.sum_ctors.get(id.as_str()) {
                     Some(c) if c.fields.len() == args.len() => {
                         if !ctors.iter().any(|k| k.ctor == c.ctor) {
                             ctors.push(c);
@@ -5387,11 +6523,11 @@ fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
                     }
                     _ => false,
                 },
-                Core::Global(g, _) if reg.arity.get(&g.0) == Some(&args.len()) => {
-                    if let Some(s) = reg.csr.get(&g.0) {
+                Core::Global(g, _) if reg.arity.get(g.as_str()) == Some(&args.len()) => {
+                    if let Some(s) = reg.csr.get(g.as_str()) {
                         csrs.push(s);
                         true
-                    } else if let Some(c) = reg.cpr.get(&g.0).and_then(|p| reg.sum_ctors.get(&p.ctor)) {
+                    } else if let Some(c) = reg.cpr.get(g.as_str()).and_then(|p| reg.sum_ctors.get(&p.ctor)) {
                         if !ctors.iter().any(|k| k.ctor == c.ctor) {
                             ctors.push(c);
                         }
@@ -5428,6 +6564,7 @@ fn sum_leaves(e: &Core, reg: &Registry) -> Option<Csr> {
 
 /// Whether `body` uses small-sum local `x` only to take it apart (`Case`, `Release`, `Drop`).
 fn sum_uses_only_take_apart(body: &Core, x: LocalId, csr: &Csr) -> bool {
+    #[crate::grows_stack]
     fn visit(e: &Core, x: LocalId, csr: &Csr, inside: bool, allowed: &mut usize, ok: &mut bool) {
         match e {
             Core::Case { scrut, alts } => {
@@ -5457,7 +6594,8 @@ fn sum_uses_only_take_apart(body: &Core, x: LocalId, csr: &Csr) -> bool {
                     visit(&a.body, x, csr, inside || on_x, allowed, ok);
                 }
             }
-            Core::Release { block, body, .. } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, body, ..  } = &**rel;
                 if *block == x {
                     if inside {
                         *allowed += 1;
@@ -5499,23 +6637,16 @@ fn sum_uses_only_take_apart(body: &Core, x: LocalId, csr: &Csr) -> bool {
 
 /// Box a small-sum aggregate `{ i8, i64 }` / `{ i8, i64, i64 }` into its heap/static block.
 fn box_sum(b: &mut Builder, csr: &Csr, r: &str) -> String {
-    let ty = csr.ty();
-    let tag = b.reg();
-    b.line(&format!("{tag} = extractvalue {ty} {r}, 0"));
+    let (tag, vals) = csr.unpack(b, r);
     let is0 = b.reg();
     b.line(&format!("{is0} = icmp eq i8 {tag}, {}", csr.arms[0].tag));
     let l0 = b.label();
     let l1 = b.label();
     let lj = b.label();
     b.line(&format!("br i1 {is0}, label %{l0}, label %{l1}"));
-    let mut emit_arm = |b: &mut Builder, arm: &Cpr, lbl: &str| -> String {
+    let emit_arm = |b: &mut Builder, arm: &Cpr, lbl: &str| -> String {
         b.start(lbl);
-        let mut words = Vec::with_capacity(arm.fields.len());
-        for i in 0..arm.fields.len() {
-            let w = b.reg();
-            b.line(&format!("{w} = extractvalue {ty} {r}, {}", i + 1));
-            words.push(format!("i64 {w}"));
-        }
+        let words: Vec<_> = vals.iter().take(arm.fields.len()).map(|w| format!("i64 {w}")).collect();
         let blk = b.reg();
         b.line(&format!("{blk} = call i64 @{}({})", quote(&arm.ctor), words.join(", ")));
         b.line(&format!("br label %{lj}"));
@@ -5571,7 +6702,7 @@ const TAIL_ARGS: usize = 16;
 /// back.
 fn tail_regs(arch: &str) -> usize {
     match arch {
-        "aarch64" => 6,
+        "aarch64" => AARCH64_ARG_REGS - 2,
         _ => 4,
     }
 }
@@ -5596,6 +6727,7 @@ fn with_linkage(text: &str, linkage: &str) -> String {
 
 /// Build one unit's pieces and the scan of its body (phase one of the
 /// emission: the attributes wait for the call-graph classification).
+#[crate::grows_stack]
 fn build_unit(
     cx: &LowerCx,
     reg: &Registry,
@@ -5662,11 +6794,17 @@ fn build_unit(
                                 | crate::core::NatOp::Rem
                                 | crate::core::NatOp::FromI64
                                 | crate::core::NatOp::ToI64
+                                | crate::core::NatOp::WordAt
+                                | crate::core::NatOp::WordCount
                         )
                         | PrimOp::Int(
                             crate::core::IntOp::Mul
                                 | crate::core::IntOp::Div
                                 | crate::core::IntOp::Rem
+                                | crate::core::IntOp::Cmp
+                                | crate::core::IntOp::ToI64
+                                | crate::core::IntOp::WordAt
+                                | crate::core::IntOp::WordCount
                         )
                         | PrimOp::Bytes(
                             BytesOp::Len
@@ -5691,6 +6829,7 @@ fn build_unit(
                                 | BytesOp::StoreU128
                                 | BytesOp::LoadU128At
                                 | BytesOp::StoreU128At
+                                | BytesOp::Eq
                         )
                 )
             {
@@ -5702,7 +6841,7 @@ fn build_unit(
             // `LT`/`EQ`/`GT`), `Some` is a fresh `{ value }` block.
             if op.returns_option() {
                 globals.push_str(&static_ctor_block(
-                    reg.pointer_bytes,
+                    reg,
                     &format!("{name}.blk"),
                     reg.shape_desc(&[], TAG_NONE),
                     &[],
@@ -5711,7 +6850,7 @@ fn build_unit(
             if op.returns_ordering() {
                 for (suf, tag) in [(".lt", 0), (".eq", 1), (".gt", 2)] {
                     globals.push_str(&static_ctor_block(
-                        reg.pointer_bytes,
+                        reg,
                         &format!("{name}{suf}"),
                         reg.shape_desc(&[], tag),
                         &[],
@@ -5743,7 +6882,7 @@ fn build_unit(
             if *fields == 0
                 && reg.emitted_blocks.borrow_mut().insert(format!("{name}.blk"))
             {
-                globals.push_str(&static_ctor_block(reg.pointer_bytes, &format!("{name}.blk"), desc, &[]));
+                globals.push_str(&static_ctor_block(reg, &format!("{name}.blk"), desc, &[]));
             }
             ctor_body(&mut b, reg, name, desc, *fields, reg.plan_of(name));
         }
@@ -5758,7 +6897,7 @@ fn build_unit(
                     StaticWord::Ptr(static_payload(&format!("{method}.clo"), reg.closure_desc(method)))
                 }));
                 globals.push_str(&static_shaped_block(
-                    reg.pointer_bytes,
+                    reg,
                     &static_dict_name(id),
                     block::KIND_DICT,
                     desc,
@@ -5823,13 +6962,21 @@ fn build_unit(
         }
     }
     let fn_body = matches!(body, UnitBody::Fn(_));
+    let prim_borrow = reg.partial_module && matches!(body, UnitBody::Prim(_)) && reg.lent.contains_key(name);
     let tailcc = fn_body && reg.tailcc.contains(name);
     let cpr = if fn_body { reg.cpr.get(name) } else { None };
     let val_sig = reg.val_sigs.get(name);
-    let csr = if fn_body && cpr.is_none() && val_sig.is_none() { reg.csr.get(name) } else { None };
+    let csr = match body {
+        UnitBody::TailWorker(f) => reg.csr.get(f.id.as_str()),
+        UnitBody::Fn(_) if cpr.is_none() && val_sig.is_none() && !reg.tail_width.contains_key(name) => reg.csr.get(name),
+        _ => None,
+    };
     let cc = if tailcc { "tailcc " } else { "" };
     let header = if let Some(vsig) = val_sig {
         fn_header_val(name, arity, &noundef_params, narrow, vsig)
+    } else if prim_borrow {
+        fn_header(&format!("{name}#borrow"), arity, ret_range, &noundef_params, narrow)
+            .replacen("define ", "define private ", 1)
     } else {
         match (cpr, csr) {
             // A product result's body returns the constructor's fields: the
@@ -5849,7 +6996,28 @@ fn build_unit(
     // positions included: the object ABI, a foreign consumer and the JIT
     // call `@X` and never learn that the body moved.
     let cross = |i: usize| narrow.map_or(Cross::WORD, |s| s.param(i));
-    let wrapper = if let Some(cpr) = cpr {
+    let wrapper = if prim_borrow {
+        let ret = narrow.map_or(Cross::WORD, |s| s.ret).ty();
+        let args: Vec<String> = (0..arity).map(|i| format!("{} %p{i}", cross(i).ty())).collect();
+        let mut wb = Builder::new();
+        wb.pointer_bytes = reg.pointer_bytes;
+        wb.rc_debug = reg.rc_debug;
+        wb.reclaim = reg.reclaim;
+        wb.line(&format!("%r = call {ret} @{}({})", quote(&format!("{name}#borrow")), args.join(", ")));
+        if let Some(modes) = reg.lent.get(name) {
+            let classes = reg.unit_params.get(name);
+            for i in 0..arity {
+                if modes.get(i).copied().unwrap_or(false) {
+                    let class = classes.and_then(|cs| cs.get(i)).copied().unwrap_or(Class::Raw);
+                    if counted_class(class) {
+                        rc_op(&mut wb, reg.rc_debug, true, &format!("%p{i}"), class);
+                    }
+                }
+            }
+        }
+        wb.line(&format!("ret {ret} %r"));
+        format!("{} {{\nentry:\n{}{}}}\n\n", fn_header(name, arity, ret_range, &noundef_params, narrow), wb.allocas, wb.code)
+    } else if let Some(cpr) = cpr {
         // The C wrapper of a product result boxes it: it calls the body and
         // hands the fields to the constructor's own unit, which allocates
         // the block every C-side caller, closure and object consumer expects.
@@ -5875,28 +7043,11 @@ fn build_unit(
     } else if let Some(csr) = csr {
         let args: Vec<String> = (0..arity).map(|i| format!("{} %p{i}", cross(i).ty())).collect();
         let ty = csr.ty();
-        let mut text = format!(
-            "{} {{\nentry:\n  %r = call {cc}{ty} @{}({})\n  %tag = extractvalue {ty} %r, 0\n  %is0 = icmp eq i8 %tag, {}\n  br i1 %is0, label %a0, label %a1\n",
-            fn_header(name, arity, None, &noundef_params, narrow),
-            quote(&tailcc_body(name)),
-            args.join(", "),
-            csr.arms[0].tag
-        );
-        for (idx, arm) in csr.arms.iter().enumerate() {
-            text.push_str(&format!("a{idx}:\n"));
-            let mut words = Vec::with_capacity(arm.fields.len());
-            for i in 0..arm.fields.len() {
-                text.push_str(&format!("  %f{idx}_{i} = extractvalue {ty} %r, {}\n", i + 1));
-                words.push(format!("i64 %f{idx}_{i}"));
-            }
-            text.push_str(&format!(
-                "  %b{idx} = call i64 @{}({})\n  ret i64 %b{idx}\n",
-                quote(&arm.ctor),
-                words.join(", ")
-            ));
-        }
-        text.push_str("}\n\n");
-        text
+        let mut wrapper = Builder::new();
+        wrapper.line(&format!("%r = call {cc}{ty} @{}({})", quote(&tailcc_body(name)), args.join(", ")));
+        let boxed = box_sum(&mut wrapper, csr, "%r");
+        wrapper.line(&format!("ret i64 {boxed}"));
+        format!("{} {{\nentry:\n{}}}\n\n", fn_header(name, arity, None, &noundef_params, narrow), wrapper.code)
     } else if tailcc {
         let ret = narrow.map_or(Cross::WORD, |s| s.ret).ty();
         let args: Vec<String> = (0..arity).map(|i| format!("{} %p{i}", cross(i).ty())).collect();
@@ -5916,6 +7067,7 @@ fn build_unit(
     unit_globals.push_str(&b.globals);
     let body_text = format!("{}{}", b.allocas, b.code);
     let mut scan = scan_body(&body_text, reg.unit_symbols(), None);
+    scan.has_noundef_param = header.contains(" noundef %");
     // A body reaches another unit's static block or closure descriptor as
     // data (`ptrtoint`, an alias) as well as by calling it, so both the
     // code and the globals contribute.
@@ -5957,10 +7109,12 @@ fn build_unit(
         },
         wrapper,
         // The body's attributes describe the body. A boxing wrapper
-        // allocates where its body does not, so it carries none of them.
-        wrapper_group: cpr.is_none() && csr.is_none(),
+        // allocates where its body does not, and an owned wrapper over a
+        // `#borrow` primitive decrements reference counts and may free.
+        wrapper_group: cpr.is_none() && csr.is_none() && !prim_borrow,
         scan,
         lang_facts: lang,
+        spill_offset: None,
     })
 }
 
@@ -5993,10 +7147,6 @@ impl ValueAbi {
 
     fn of(l: &crate::core::ValueLayout) -> Self {
         Self::of_size_align(l.size, l.align)
-    }
-
-    fn is_indirect(self) -> bool {
-        matches!(self, ValueAbi::Indirect { .. })
     }
 
     fn needs_sret_apply(self) -> bool {
@@ -6132,6 +7282,24 @@ fn fn_declare_val(
         }
     }
     format!("declare {ret_ty} @{}({})", quote(name), params.join(", "))
+}
+
+/// Whether a unit's body calls the unit itself, saturated, in tail position.
+#[crate::grows_stack]
+fn has_self_tail_call(e: &Core, unit: &str, arity: usize) -> bool {
+    match e {
+        Core::App(head, args) => {
+            matches!(&**head, Core::Global(g, _) if g.as_str() == unit) && args.len() == arity
+        }
+        Core::Let(_, _, _, b) | Core::Dup(_, _, b) | Core::Drop(_, _, b) => has_self_tail_call(b, unit, arity),
+        Core::Release(rel) => has_self_tail_call(&rel.body, unit, arity),
+        Core::If(_, a, b) => has_self_tail_call(&a.body, unit, arity) || has_self_tail_call(&b.body, unit, arity),
+        Core::Case { alts, .. } => alts.iter().any(|a| has_self_tail_call(&a.body, unit, arity)),
+        Core::Join { body, rest, .. } => {
+            has_self_tail_call(body, unit, arity) || has_self_tail_call(rest, unit, arity)
+        }
+        _ => false,
+    }
 }
 
 fn emit_val_memcpy(b: &mut Builder, dst: &str, src: &str, bytes: u64, align: u64) {
@@ -6435,6 +7603,7 @@ struct NarrowSig {
 }
 
 impl NarrowSig {
+    #[crate::grows_stack]
     fn of(c: &crate::core::FnContract, pointer_bytes: usize) -> NarrowSig {
         NarrowSig {
             params: c.params.iter().map(|p| Cross::of(p.narrow, pointer_bytes)).collect(),
@@ -6442,12 +7611,14 @@ impl NarrowSig {
         }
     }
 
+    #[crate::grows_stack]
     fn is_word(&self) -> bool {
         self.ret.is_word() && self.params.iter().all(|p| p.is_word())
     }
 
     /// Whether any position is wide: such a signature is the unit's own
     /// type, never dropped for a prototype mismatch.
+    #[crate::grows_stack]
     fn is_wide(&self) -> bool {
         self.ret.is_wide() || self.params.iter().any(|p| p.is_wide())
     }
@@ -6474,7 +7645,7 @@ impl NarrowSig {
         if !op.touches_wide() {
             return None;
         }
-        if matches!(op, PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Array { packed: None, .. }) {
+        if matches!(op, PrimOp::MVar { .. } | PrimOp::RwLock { .. } | PrimOp::Channel { .. } | PrimOp::Slots { .. } | PrimOp::Managed { .. } | PrimOp::Array { packed: None, .. }) {
             let cross = |c| if c == Class::Wide { Cross::WIDE } else { Cross::WORD };
             return Some(NarrowSig { params: prim_param_classes(op).into_iter().map(cross).collect(),
                 ret: cross(prim_result_class(op).unwrap_or(Class::Raw)) });
@@ -6522,7 +7693,7 @@ fn call_unit(b: &mut Builder, reg: &Registry, name: &str, args: &[String]) -> St
         drop_lent(b, reg, name, args);
         return box_product(b, cpr, &r);
     }
-    if let Some(csr) = reg.csr.get(name) {
+    if let Some(csr) = reg.csr.get(name).filter(|_| !reg.owned_entry.contains(name)) {
         let cc = if reg.tailcc.contains(name) { "tailcc " } else { "" };
         let r = b.reg();
         b.line(&format!("{r} = call {cc}{} @{}({})", csr.ty(), quote(&tailcc_body(name)), typed.join(", ")));
@@ -6576,7 +7747,7 @@ fn clo_def(reg: &Registry, name: &str, arity: usize) -> String {
     let app = quote(&format!("{name}.app"));
     let arity_words = closure_word_classes(reg, name, arity).len();
     static_shaped_block(
-        reg.pointer_bytes,
+        reg,
         &format!("{name}.clo"),
         block::KIND_CLOSURE,
         reg.closure_desc(name),
@@ -6730,6 +7901,7 @@ fn stub_grow(
     b.line(&format!("{bytes} = mul i64 {words}, 8"));
     let new = b.reg();
     b.line(&shaped_alloc_call(
+        reg,
         &new,
         &bytes,
         block::KIND_CLOSURE,
@@ -7002,7 +8174,7 @@ fn frame_class(c: Class) -> Class {
 /// raw words, held by the returned (owned) word.
 fn wide_box(b: &mut Builder, reg: &Registry, v: &str) -> String {
     let p = b.reg();
-    b.line(&ctor_alloc_call(&p, 16, reg.shape_desc(&[Class::Raw, Class::Raw], 0)));
+    b.line(&ctor_alloc_call(reg, &p, 16, reg.shape_desc(&[Class::Raw, Class::Raw], 0)));
     b.line(&format!("store i128 {v}, ptr {p}, align 8"));
     let w = b.reg();
     b.line(&format!("{w} = ptrtoint ptr {p} to i64"));
@@ -7227,6 +8399,7 @@ struct Builder {
 }
 
 impl Builder {
+    #[crate::grows_stack]
     fn new() -> Builder {
         Builder {
             allocas: String::new(),
@@ -7289,6 +8462,7 @@ impl Builder {
         format!("bb{n}")
     }
 
+    #[crate::grows_stack]
     fn line(&mut self, s: &str) {
         if !self.ret_drops.is_empty() && s.starts_with("ret ") {
             let drops = std::mem::take(&mut self.ret_drops);
@@ -7420,7 +8594,7 @@ fn int_ty(s: Scalar) -> &'static str {
 /// constructor fields are later increments.
 fn refuse_unlowered_wide(program: &Program) -> Result<()> {
     for f in &program.fns {
-        let unit = crate::repr::base_unit(&f.id.0);
+        let unit = crate::repr::base_unit(f.id.as_str());
         let refuse = |what: &str| {
             err(format!(
                 "`{unit}` holds an `I128` or `U128` value in {what}, which code generation does not lower yet (design/wide-scalars.md, phase 1)"
@@ -7428,11 +8602,18 @@ fn refuse_unlowered_wide(program: &Program) -> Result<()> {
         };
         if f.ctor.is_some()
             && f.repr.fields.contains(&Class::Wide)
-            && (program.plans.contains_key(&f.id.0) || program.plans.contains_key(unit.as_ref()))
+            && (program.plans.contains_key(f.id.as_str()) || program.plans.contains_key(unit.as_ref()))
         {
             return refuse("a boundary-layout (`repr(C)`) field");
         }
         if let Some(op) = f.prim {
+            if let PrimOp::Managed { op, classes } = op {
+                if let Some(reason) = op.refusals(classes) {
+                    return err(format!(
+                        "`{unit}` cannot hold {reason}"
+                    ));
+                }
+            }
             let val_cell = match op {
                 PrimOp::Stm { classes, .. } if classes.iter().any(|c| c.is_val()) => Some("a `TVar` cell"),
                 PrimOp::MVar { classes, .. } if classes.iter().any(|c| c.is_val()) => Some("an `MVar` cell"),
@@ -7519,6 +8700,7 @@ fn refuse_unlowered_wide(program: &Program) -> Result<()> {
 }
 
 /// Every node of `e`, outermost first.
+#[crate::grows_stack]
 fn visit_core(e: &Core, f: &mut impl FnMut(&Core)) {
     f(e);
     if let Core::App(h, _) = e {
@@ -7732,7 +8914,7 @@ fn ret_option(
         .first()
         .copied()
         .unwrap_or(Class::Raw);
-    let w = ctor_block_word(b, reg.shape_desc(&[field], TAG_SOME), &[v]);
+    let w = ctor_block_word(b, reg, reg.shape_desc(&[field], TAG_SOME), &[v]);
     b.line(&format!("ret i64 {w}"));
 }
 
@@ -7767,11 +8949,11 @@ fn ret_result(
     b.start(&lerr);
     let code = b.reg();
     b.line(&format!("{code} = sub i64 0, {raw}"));
-    let ew = ctor_block_word(b, reg.shape_desc(&[class(0)], TAG_ERR), &[code]);
+    let ew = ctor_block_word(b, reg, reg.shape_desc(&[class(0)], TAG_ERR), &[code]);
     b.line(&format!("ret i64 {ew}"));
     b.start(&lok);
     let v = ok(b);
-    let ow = ctor_block_word(b, reg.shape_desc(&[class(1)], TAG_OK), &[v]);
+    let ow = ctor_block_word(b, reg, reg.shape_desc(&[class(1)], TAG_OK), &[v]);
     b.line(&format!("ret i64 {ow}"));
 }
 
@@ -7888,7 +9070,7 @@ fn ret_option_wide_with(b: &mut Builder, reg: &Registry, name: &str, none_if: &s
     b.start(&lsome);
     let v = val(b);
     let p = b.reg();
-    b.line(&ctor_alloc_call(&p, 16, reg.shape_desc(&[Class::Raw, Class::Raw], TAG_SOME)));
+    b.line(&ctor_alloc_call(reg, &p, 16, reg.shape_desc(&[Class::Raw, Class::Raw], TAG_SOME)));
     b.line(&format!("store i128 {v}, ptr {p}, align 8"));
     let w = b.reg();
     b.line(&format!("{w} = ptrtoint ptr {p} to i64"));
@@ -7902,6 +9084,7 @@ fn ret_option_wide_with(b: &mut Builder, reg: &Registry, name: &str, none_if: &s
 /// own width. A result that is a word (a comparison's `Bool`, an
 /// `Option`'s block) returns as the word. The rest of the surface is
 /// phase 2's and is refused by name here.
+#[crate::grows_stack]
 fn wide_prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: PrimOp) -> Result<()> {
     use crate::core::{IntOp, NatOp};
     use PrimOp::*;
@@ -7920,6 +9103,12 @@ fn wide_prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op:
     if let Slots { op: slot_op, classes } = op {
         slots_codegen::emit(b, reg, slot_op, classes);
         return Ok(());
+    }
+    if let Managed { op: managed_op, .. } = op {
+        return err(format!(
+            "`{}` cannot hold an `I128`/`U128` value (design/wide-scalars.md section 10)",
+            managed_op.name()
+        ));
     }
     if let Array { op: array_op, classes, packed: None } = op {
         // A columnar zip synthesizes tuple fields inside the word-only
@@ -8210,7 +9399,7 @@ fn wide_prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op:
             let q = b.reg();
             b.line(&format!("{q} = {inst} i128 %p0, %p1"));
             let p = b.reg();
-            b.line(&ctor_alloc_call(&p, 16, reg.shape_desc(&[Class::Raw, Class::Raw], TAG_SOME)));
+            b.line(&ctor_alloc_call(reg, &p, 16, reg.shape_desc(&[Class::Raw, Class::Raw], TAG_SOME)));
             b.line(&format!("store i128 {q}, ptr {p}, align 8"));
             let w = b.reg();
             b.line(&format!("{w} = ptrtoint ptr {p} to i64"));
@@ -8393,9 +9582,13 @@ fn rt_call(b: &mut Builder, f: &str, args: &[String]) -> String {
     r
 }
 
-/// Decode an immediate natural locally; heap naturals retain the runtime's
-/// range checks. Narrow targets decode at pointer width, matching the ABI.
 fn nat_to_i64_word(b: &mut Builder, word: &str) -> String {
+    integer_to_i64_word(b, word, false)
+}
+
+/// Decode at pointer width, sign extending only Int. Heap values retain
+/// the runtime range check even when called from hand-built Core.
+fn integer_to_i64_word(b: &mut Builder, word: &str, signed: bool) -> String {
     let tag = b.reg();
     b.line(&format!("{tag} = and i64 {word}, {}", nat_format::IMMEDIATE_MASK));
     let immediate = b.reg();
@@ -8407,17 +9600,22 @@ fn nat_to_i64_word(b: &mut Builder, word: &str) -> String {
     b.start(&fast_l);
     let narrow = b.to_size(word.to_string());
     let decoded = b.reg();
-    b.line(&format!("{decoded} = lshr {} {narrow}, {}", b.size_ty(), nat_format::IMMEDIATE_SHIFT));
+    let (shift, extend, entry) = if signed {
+        ("ashr", "sext", "cinch_int_to_i64")
+    } else {
+        ("lshr", "zext", "cinch_nat_to_i64")
+    };
+    b.line(&format!("{decoded} = {shift} {} {narrow}, {}", b.size_ty(), nat_format::IMMEDIATE_SHIFT));
     let fast = if b.pointer_bytes == 4 {
         let wide = b.reg();
-        b.line(&format!("{wide} = zext i32 {decoded} to i64"));
+        b.line(&format!("{wide} = {extend} i32 {decoded} to i64"));
         wide
     } else {
         decoded
     };
     b.line(&format!("br label %{done_l}"));
     b.start(&slow_l);
-    let slow = rt_call(b, "cinch_nat_to_i64", &[format!("i64 {word}")]);
+    let slow = rt_call(b, entry, &[format!("i64 {word}")]);
     b.line(&format!("br label %{done_l}"));
     b.start(&done_l);
     let result = b.reg();
@@ -8529,6 +9727,43 @@ fn nat_divrem_word(b: &mut Builder, operation: crate::core::NatOp) -> String {
         "{result} = phi i64 [ {fast}, %{fast_l} ], [ {slow}, %{slow_l} ]"
     ));
     result
+}
+
+/// Observe a magnitude without constructing an absolute-value bignum.
+/// The ABI carries signed immediates sign-extended in the i64 word.
+fn integer_word_observation(b: &mut Builder, entry: &str, signed: bool, at: bool) {
+    b.line("%small = trunc i64 %p0 to i1");
+    b.line("br i1 %small, label %immediate, label %boxed");
+    b.line("immediate:");
+    if at {
+        if signed {
+            b.line("%value = ashr i64 %p0, 1");
+            b.line("%negative = icmp slt i64 %p0, 0");
+            b.line("%negated = sub i64 0, %value");
+            b.line("%magnitude = select i1 %negative, i64 %negated, i64 %value");
+        } else {
+            b.line("%magnitude = lshr i64 %p0, 1");
+        }
+        b.line("%low = icmp eq i64 %p1, 0");
+        b.line("%quick = select i1 %low, i64 %magnitude, i64 0");
+    } else {
+        b.line("%nz = icmp ne i64 %p0, 1");
+        if signed {
+            b.line("%negative = icmp slt i64 %p0, 0");
+            b.line("%sign = select i1 %negative, i64 -1, i64 1");
+            b.line("%quick = select i1 %nz, i64 %sign, i64 0");
+        } else {
+            b.line("%quick = zext i1 %nz to i64");
+        }
+    }
+    b.line("br label %join");
+    b.line("boxed:");
+    let args = if at { "i64 %p0, i64 %p1" } else { "i64 %p0" };
+    b.line(&format!("%large = call i64 @{entry}({args})"));
+    b.line("br label %join");
+    b.line("join:");
+    b.line("%answer = phi i64 [ %quick, %immediate ], [ %large, %boxed ]");
+    ret(b, "%answer");
 }
 
 /// Multiply immediate naturals inline via `umul.with.overflow` on `(2*x) * y`.
@@ -8783,6 +10018,241 @@ fn int_divrem_word(b: &mut Builder, operation: crate::core::IntOp) -> String {
     result
 }
 
+/// Emit `@cinch.typed.bytes.eq(i64 %a, i64 %b) -> i64`: pointer-first,
+/// length-first `Bytes` equality with branchless inline overlapping XOR for
+/// `1..=16` bytes and `@memcmp` for longer buffers.
+fn bytes_eq_helper_ir(size_ty: &str) -> String {
+    let (ptr_align, len_trunc, len_val) = if size_ty == "i32" {
+        (4, "  %n_arg = trunc i64 %la to i32\n", "%n_arg")
+    } else {
+        (8, "", "%la")
+    };
+    format!(
+        "define internal noundef range(i64 0, 2) i64 @cinch.typed.bytes.eq(i64 %a, i64 %b) inlinehint nounwind willreturn memory(read) {{\n\
+entry:\n\
+  %same_w = icmp eq i64 %a, %b\n\
+  br i1 %same_w, label %ret_true, label %check_len\n\
+check_len:\n\
+  %pa = inttoptr i64 %a to ptr\n\
+  %pb = inttoptr i64 %b to ptr\n\
+  %la = load i64, ptr %pa, align 8\n\
+  %lb = load i64, ptr %pb, align 8\n\
+  %len_eq = icmp eq i64 %la, %lb\n\
+  br i1 %len_eq, label %check_empty, label %ret_false\n\
+check_empty:\n\
+  %empty = icmp eq i64 %la, 0\n\
+  br i1 %empty, label %ret_true, label %load_ptrs\n\
+load_ptrs:\n\
+  %dpa = getelementptr inbounds i8, ptr %pa, i64 8\n\
+  %dpb = getelementptr inbounds i8, ptr %pb, i64 8\n\
+  %da = load ptr, ptr %dpa, align {ptr_align}\n\
+  %db = load ptr, ptr %dpb, align {ptr_align}\n\
+  %same_p = icmp eq ptr %da, %db\n\
+  br i1 %same_p, label %ret_true, label %dispatch\n\
+dispatch:\n\
+  %is_long = icmp ugt i64 %la, 16\n\
+  br i1 %is_long, label %long, label %short16\n\
+short16:\n\
+  %ge8 = icmp uge i64 %la, 8\n\
+  br i1 %ge8, label %cmp8, label %short7\n\
+cmp8:\n\
+  %off8 = sub i64 %la, 8\n\
+  %va80 = load i64, ptr %da, align 1\n\
+  %vb80 = load i64, ptr %db, align 1\n\
+  %pa81 = getelementptr inbounds i8, ptr %da, i64 %off8\n\
+  %pb81 = getelementptr inbounds i8, ptr %db, i64 %off8\n\
+  %va81 = load i64, ptr %pa81, align 1\n\
+  %vb81 = load i64, ptr %pb81, align 1\n\
+  %x80 = xor i64 %va80, %vb80\n\
+  %x81 = xor i64 %va81, %vb81\n\
+  %xo8 = or i64 %x80, %x81\n\
+  %eq8 = icmp eq i64 %xo8, 0\n\
+  %res8 = zext i1 %eq8 to i64\n\
+  ret i64 %res8\n\
+short7:\n\
+  %ge4 = icmp uge i64 %la, 4\n\
+  br i1 %ge4, label %cmp4, label %short3\n\
+cmp4:\n\
+  %off4 = sub i64 %la, 4\n\
+  %va40 = load i32, ptr %da, align 1\n\
+  %vb40 = load i32, ptr %db, align 1\n\
+  %pa41 = getelementptr inbounds i8, ptr %da, i64 %off4\n\
+  %pb41 = getelementptr inbounds i8, ptr %db, i64 %off4\n\
+  %va41 = load i32, ptr %pa41, align 1\n\
+  %vb41 = load i32, ptr %pb41, align 1\n\
+  %x40 = xor i32 %va40, %vb40\n\
+  %x41 = xor i32 %va41, %vb41\n\
+  %xo4 = or i32 %x40, %x41\n\
+  %eq4 = icmp eq i32 %xo4, 0\n\
+  %res4 = zext i1 %eq4 to i64\n\
+  ret i64 %res4\n\
+short3:\n\
+  %ge2 = icmp uge i64 %la, 2\n\
+  br i1 %ge2, label %cmp2, label %cmp1\n\
+cmp2:\n\
+  %off2 = sub i64 %la, 2\n\
+  %va20 = load i16, ptr %da, align 1\n\
+  %vb20 = load i16, ptr %db, align 1\n\
+  %pa21 = getelementptr inbounds i8, ptr %da, i64 %off2\n\
+  %pb21 = getelementptr inbounds i8, ptr %db, i64 %off2\n\
+  %va21 = load i16, ptr %pa21, align 1\n\
+  %vb21 = load i16, ptr %pb21, align 1\n\
+  %x20 = xor i16 %va20, %vb20\n\
+  %x21 = xor i16 %va21, %vb21\n\
+  %xo2 = or i16 %x20, %x21\n\
+  %eq2 = icmp eq i16 %xo2, 0\n\
+  %res2 = zext i1 %eq2 to i64\n\
+  ret i64 %res2\n\
+cmp1:\n\
+  %va1 = load i8, ptr %da, align 1\n\
+  %vb1 = load i8, ptr %db, align 1\n\
+  %eq1 = icmp eq i8 %va1, %vb1\n\
+  %res1 = zext i1 %eq1 to i64\n\
+  ret i64 %res1\n\
+long:\n\
+{len_trunc}\
+  %mc = call i32 @memcmp(ptr %da, ptr %db, {size_ty} {len_val})\n\
+  %eqm = icmp eq i32 %mc, 0\n\
+  %resm = zext i1 %eqm to i64\n\
+  ret i64 %resm\n\
+ret_true:\n\
+  ret i64 1\n\
+ret_false:\n\
+  ret i64 0\n\
+}}\n"
+    )
+}
+
+/// Emit `@CINCH_FAST_SOLE_HEAP_V2`, `@cinch.typed.alloc.ctor.{8,16,24}`, and
+/// variable-size `@cinch.typed.alloc.{ctor,dict}`: once-per-module (`noinline`)
+/// freelist pop (`Page.free`) + inline bump-pointer (`Page.bump < Page.end`)
+/// fast path with full `noalias nonnull align 8` / `dereferenceable` / `nounwind`
+/// return contracts before falling back to `@cinch_alloc_ctor*` / `@cinch_alloc_shaped`.
+fn typed_alloc_ctor_helpers_ir(reg: &Registry) -> String {
+    use std::fmt::Write;
+    let prof_likely = reg.prof_likely();
+    let tbaa_hdr = reg.tbaa_hdr();
+    let mut out = String::from("@CINCH_FAST_SOLE_HEAP_V2 = weak global ptr null\n");
+    for &(bytes, pg_off, total) in &[(8usize, 8usize, 16usize), (16, 16, 24), (24, 24, 32)] {
+        let _ = write!(
+            out,
+            "define internal noalias nonnull align 8 dereferenceable({bytes}) ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline nounwind {{\n\
+entry:\n\
+  %h = load ptr, ptr @CINCH_FAST_SOLE_HEAP_V2, align 8\n\
+  %hok = icmp ne ptr %h, null\n\
+  br i1 %hok, label %has_heap, label %slow, !prof {prof_likely}\n\
+has_heap:\n\
+  %cp = getelementptr inbounds i8, ptr %h, i64 544\n\
+  %cr = load i64, ptr %cp, align 8\n\
+  %cok = icmp uge i64 %cr, {total}\n\
+  br i1 %cok, label %has_credit, label %slow, !prof {prof_likely}\n\
+has_credit:\n\
+  %pgp = getelementptr inbounds i8, ptr %h, i64 {pg_off}\n\
+  %pg = load ptr, ptr %pgp, align 8\n\
+  %blk = load ptr, ptr %pg, align 8\n\
+  %bok = icmp ne ptr %blk, null\n\
+  br i1 %bok, label %pop, label %try_bump\n\
+pop:\n\
+  %nxt = load ptr, ptr %blk, align 8\n\
+  store ptr %nxt, ptr %pg, align 8\n\
+  br label %commit\n\
+try_bump:\n\
+  %bp = getelementptr inbounds i8, ptr %pg, i64 8\n\
+  %b = load ptr, ptr %bp, align 8\n\
+  %ep = getelementptr inbounds i8, ptr %pg, i64 16\n\
+  %e = load ptr, ptr %ep, align 8\n\
+  %can_bump = icmp ult ptr %b, %e\n\
+  br i1 %can_bump, label %bump, label %slow, !prof {prof_likely}\n\
+bump:\n\
+  %bnxt = getelementptr inbounds i8, ptr %b, i64 {total}\n\
+  store ptr %bnxt, ptr %bp, align 8\n\
+  br label %commit\n\
+commit:\n\
+  %blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]\n\
+  %cr1 = sub i64 %cr, {total}\n\
+  store i64 %cr1, ptr %cp, align 8\n\
+  %up = getelementptr inbounds i8, ptr %pg, i64 24\n\
+  %u = load i32, ptr %up, align 4\n\
+  %u1 = add i32 %u, 1\n\
+  store i32 %u1, ptr %up, align 4\n\
+  %sh = shl i64 %shape, 40\n\
+  %hdr = or i64 %sh, 34359738369\n\
+  store i64 %hdr, ptr %blk_out, align 8, !tbaa {tbaa_hdr}\n\
+  %res = getelementptr inbounds i8, ptr %blk_out, i64 8\n\
+  ret ptr %res\n\
+slow:\n\
+  %fb = tail call ptr @cinch_alloc_ctor_{bytes}(i64 %shape)\n\
+  ret ptr %fb\n\
+}}\n"
+        );
+    }
+    for &(suffix, hdr_base, fallback) in &[
+        ("ctor", 34359738369u64, "@cinch_alloc_ctor(i64 %bytes, i64 %shape)"),
+        ("closure", 68719476737u64, "@cinch_alloc_shaped(i64 %bytes, i64 2, i64 %shape)"),
+        ("dict", 103079215105u64, "@cinch_alloc_shaped(i64 %bytes, i64 3, i64 %shape)"),
+    ] {
+        let _ = write!(
+            out,
+            "define internal noalias nonnull align 8 ptr @cinch.typed.alloc.{suffix}(i64 %bytes, i64 %shape) noinline nounwind {{\n\
+entry:\n\
+  %h = load ptr, ptr @CINCH_FAST_SOLE_HEAP_V2, align 8\n\
+  %hok = icmp ne ptr %h, null\n\
+  %b_sub = add i64 %bytes, -8\n\
+  %in_range = icmp ult i64 %b_sub, 504\n\
+  %rem = and i64 %bytes, 7\n\
+  %aligned = icmp eq i64 %rem, 0\n\
+  %ok0 = and i1 %hok, %in_range\n\
+  %ok1 = and i1 %ok0, %aligned\n\
+  br i1 %ok1, label %has_heap, label %slow, !prof {prof_likely}\n\
+has_heap:\n\
+  %tot = add nuw nsw i64 %bytes, 8\n\
+  %cp = getelementptr inbounds i8, ptr %h, i64 544\n\
+  %cr = load i64, ptr %cp, align 8\n\
+  %cok = icmp uge i64 %cr, %tot\n\
+  br i1 %cok, label %has_credit, label %slow, !prof {prof_likely}\n\
+has_credit:\n\
+  %pgp = getelementptr inbounds i8, ptr %h, i64 %bytes\n\
+  %pg = load ptr, ptr %pgp, align 8\n\
+  %blk = load ptr, ptr %pg, align 8\n\
+  %bok = icmp ne ptr %blk, null\n\
+  br i1 %bok, label %pop, label %try_bump\n\
+pop:\n\
+  %nxt = load ptr, ptr %blk, align 8\n\
+  store ptr %nxt, ptr %pg, align 8\n\
+  br label %commit\n\
+try_bump:\n\
+  %bp = getelementptr inbounds i8, ptr %pg, i64 8\n\
+  %b = load ptr, ptr %bp, align 8\n\
+  %ep = getelementptr inbounds i8, ptr %pg, i64 16\n\
+  %e = load ptr, ptr %ep, align 8\n\
+  %can_bump = icmp ult ptr %b, %e\n\
+  br i1 %can_bump, label %bump, label %slow, !prof {prof_likely}\n\
+bump:\n\
+  %bnxt = getelementptr inbounds i8, ptr %b, i64 %tot\n\
+  store ptr %bnxt, ptr %bp, align 8\n\
+  br label %commit\n\
+commit:\n\
+  %blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]\n\
+  %cr1 = sub i64 %cr, %tot\n\
+  store i64 %cr1, ptr %cp, align 8\n\
+  %up = getelementptr inbounds i8, ptr %pg, i64 24\n\
+  %u = load i32, ptr %up, align 4\n\
+  %u1 = add i32 %u, 1\n\
+  store i32 %u1, ptr %up, align 4\n\
+  %sh = shl i64 %shape, 40\n\
+  %hdr = or i64 %sh, {hdr_base}\n\
+  store i64 %hdr, ptr %blk_out, align 8, !tbaa {tbaa_hdr}\n\
+  %res = getelementptr inbounds i8, ptr %blk_out, i64 8\n\
+  ret ptr %res\n\
+slow:\n\
+  %fb = tail call ptr {fallback}\n\
+  ret ptr %fb\n\
+}}\n"
+        );
+    }
+    out
+}
+
 /// Read or update a validated byte-buffer payload directly. Null/wrong-kind
 /// buffers, read-only writes, invalid indices and invalid byte values retain
 /// the runtime's checked fault path. The ABI layout is an i64 length followed
@@ -8794,7 +10264,7 @@ fn bytes_access_word(b: &mut Builder, cx: &LowerCx, reg: &Registry, op: BytesOp)
         BytesOp::LoadU128 | BytesOp::LoadU128At | BytesOp::StoreU128 | BytesOp::StoreU128At => 16,
         BytesOp::Get | BytesOp::Set | BytesOp::GetU8 | BytesOp::SetU8 | BytesOp::GetU8At | BytesOp::SetU8At => 1,
         BytesOp::Len | BytesOp::LenI64 | BytesOp::Data => 0,
-        BytesOp::New | BytesOp::Copy | BytesOp::Compare => unreachable!(),
+        BytesOp::New | BytesOp::Copy | BytesOp::Compare | BytesOp::Eq => unreachable!(),
     };
     let is_write = matches!(
         op,
@@ -8849,7 +10319,7 @@ fn bytes_access_word(b: &mut Builder, cx: &LowerCx, reg: &Registry, op: BytesOp)
         None
     };
 
-    let inv = reg.invariant_load();
+    let _inv = reg.invariant_load();
     let tbaa_h = reg.tbaa_hdr();
     let tbaa_b = reg.tbaa_bytes();
     let likely = reg.prof_likely();
@@ -8930,12 +10400,15 @@ fn bytes_access_word(b: &mut Builder, cx: &LowerCx, reg: &Registry, op: BytesOp)
             b.line(&format!("{c} = icmp ult i64 {index}, {len}"));
             c
         } else {
+            // Match source loops guarded by i + width <= len. The unsigned
+            // comparison rejects signed overflow; the first test rejects
+            // negative indices even when adding width wraps back to zero.
             let fits = b.reg();
-            b.line(&format!("{fits} = icmp sge i64 {len}, {width}"));
-            let limit = b.reg();
-            b.line(&format!("{limit} = sub i64 {len}, {width}"));
+            b.line(&format!("{fits} = icmp sge i64 {index}, 0"));
+            let end = b.reg();
+            b.line(&format!("{end} = add i64 {index}, {width}"));
             let in_range = b.reg();
-            b.line(&format!("{in_range} = icmp ule i64 {index}, {limit}"));
+            b.line(&format!("{in_range} = icmp ule i64 {end}, {len}"));
             let both = b.reg();
             b.line(&format!("{both} = and i1 {fits}, {in_range}"));
             both
@@ -9056,9 +10529,13 @@ fn bytes_access_word(b: &mut Builder, cx: &LowerCx, reg: &Registry, op: BytesOp)
                     }
                     16 => {
                         let raw = b.reg();
-                        b.line(&format!("{raw} = load i128, ptr {at}, align 1, !tbaa {tbaa_b}"));
+                        // Freeze in the vector register file. Freezing i128
+                        // first splits SIMD operands into two GPRs on AArch64.
+                        b.line(&format!("{raw} = load <16 x i8>, ptr {at}, align 1, !tbaa {tbaa_b}"));
+                        let lanes = b.reg();
+                        b.line(&format!("{lanes} = freeze <16 x i8> {raw}"));
                         let frozen = b.reg();
-                        b.line(&format!("{frozen} = freeze i128 {raw}"));
+                        b.line(&format!("{frozen} = bitcast <16 x i8> {lanes} to i128"));
                         if cx.big_endian {
                             let s = b.reg();
                             b.line(&format!("{s} = call i128 @llvm.bswap.i128(i128 {frozen})"));
@@ -9165,6 +10642,7 @@ fn header_load_mt(b: &mut Builder, hp: &str, concurrent: bool) -> String {
 /// [`TargetProfile::rc_debug`](crate::core::TargetProfile::rc_debug) both
 /// call the out-of-line `cinch_dup`/`cinch_drop` instead, so that
 /// `CINCH_RC_DEBUG=1`'s header checks see every operation.
+#[crate::grows_stack]
 fn rc_op(b: &mut Builder, debug: bool, drop: bool, w: &str, class: Class) {
     if !b.reclaim || !matches!(class, Class::Obj | Class::TObj) {
         return;
@@ -9207,7 +10685,7 @@ fn rc_helpers(frame: bool, concurrent: bool, has_view_proxies: bool, units: &str
             b.reclaim = true;
             rc_inline(&mut b, drop, "%w", class, frame, concurrent);
             b.line("ret void");
-            out.push_str(&format!("define internal void @{}(i64 %w) inlinehint {{\n{}}}\n", name, b.code));
+            out.push_str(&format!("define internal void @{}(i64 %w) inlinehint nounwind {{\n{}}}\n", name, b.code));
         }
     }
     // A drop specialisation's test (`Core::Release`): a nonzero word whose
@@ -9237,7 +10715,7 @@ fn rc_helpers(frame: bool, concurrent: bool, has_view_proxies: bool, units: &str
     }
     b.start(&lno);
     b.line("ret i1 false");
-    out.push_str(&format!("define internal i1 @{RC_UNIQUE}(i64 %w) alwaysinline {{\n{}}}\n", b.code));
+    out.push_str(&format!("define internal i1 @{RC_UNIQUE}(i64 %w) alwaysinline nounwind {{\n{}}}\n", b.code));
     out
 }
 
@@ -9480,9 +10958,14 @@ fn alloc_call(dst: &str, size: impl std::fmt::Display, kind: u8) -> String {
 
 /// The `cinch_alloc_shaped` call that allocates a `size`-byte closure or
 /// dictionary block of shape descriptor `desc` into `dst`.
-fn shaped_alloc_call(dst: &str, size: impl std::fmt::Display, kind: u8, desc: u64) -> String {
+fn shaped_alloc_call(reg: &Registry, dst: &str, size: impl std::fmt::Display, kind: u8, desc: u64) -> String {
     if desc_escaped(desc) {
-        format!("{dst} = call ptr @cinch_alloc_shaped_desc(i64 {size}, i64 {kind}, ptr {})", desc_symbol(desc))
+        let sym = desc_symbol_for(&reg.descs.borrow(), desc);
+        format!("{dst} = call ptr @cinch_alloc_shaped_desc(i64 {size}, i64 {kind}, ptr {sym})")
+    } else if reg.native_typed_alloc && kind == block::KIND_CLOSURE {
+        format!("{dst} = call ptr @cinch.typed.alloc.closure(i64 {size}, i64 {})", desc_field(desc))
+    } else if reg.native_typed_alloc && kind == block::KIND_DICT {
+        format!("{dst} = call ptr @cinch.typed.alloc.dict(i64 {size}, i64 {})", desc_field(desc))
     } else {
         format!("{dst} = call ptr @cinch_alloc_shaped(i64 {size}, i64 {kind}, i64 {})", desc_field(desc))
     }
@@ -9514,15 +10997,18 @@ pub(crate) struct ConcurrentPrimitiveEmission {
 impl ConcurrentPrimitiveEmission {
     pub(crate) fn operation(self) -> ConcOp { self.operation }
     pub(crate) fn cooperative(self) -> bool { self.cooperative }
+    #[crate::grows_stack]
     pub(crate) fn arity(self) -> std::result::Result<usize, String> {
         match self.operation {
             ConcOp::JoinN(width) => width.checked_add(1).ok_or_else(|| "task join arity overflow".into()),
             operation => Ok(operation.arity()),
         }
     }
+    #[crate::grows_stack]
     pub(crate) fn parameter_class(self, slot: usize) -> Option<Class> {
         (slot < self.arity().ok()?).then(|| self.operation.parameter_class(slot))
     }
+    #[crate::grows_stack]
     pub(crate) fn consumes(self, slot: usize) -> bool {
         self.arity().is_ok_and(|arity| slot < arity) && self.operation.consumes(slot)
     }
@@ -9635,6 +11121,7 @@ pub(crate) fn native_big_literal_emission(caller: &FnDef, site: &Core,
 }
 
 
+#[crate::grows_stack]
 fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: PrimOp) {
     // `Usize`/`Isize` cross as the target's concrete word scalar
     // (primitive types specification section 2).
@@ -9653,6 +11140,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
             arrays_codegen::emit_compute(b, reg, name, op, compute_op)
         }
         Slots { op: slot_op, classes } => slots_codegen::emit(b, reg, slot_op, classes),
+        Managed { op: managed_op, classes } => managed_codegen::emit(b, reg, managed_op, classes),
         Alloc { op: alloc_op, classes } => {
             use crate::core::AllocOp::*;
             let ret_code = scan_code(classes[0]);
@@ -9775,7 +11263,36 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
             // is still the tag, and the shift-back cannot overflow for
             // any pair whose sum is immediate.
             match n {
-                crate::core::NatOp::Add | crate::core::NatOp::Sub | crate::core::NatOp::Cmp => {
+                crate::core::NatOp::WordCount | crate::core::NatOp::WordAt => {
+                    integer_word_observation(b, n.extern_name(), false, n == crate::core::NatOp::WordAt);
+                }
+                crate::core::NatOp::Cmp => {
+                    // A canonical boxed natural exceeds every immediate. Only
+                    // two boxes need limb inspection. With one constant small
+                    // operand LLVM can fold away the entire slow path.
+                    b.line("%left = trunc i64 %p0 to i1");
+                    b.line("%right = trunc i64 %p1 to i1");
+                    b.line("%small = or i1 %left, %right");
+                    b.line("br i1 %small, label %compare, label %boxes");
+                    b.line("compare:");
+                    b.line("%gt = icmp ugt i64 %p0, %p1");
+                    b.line("%lt = icmp ult i64 %p0, %p1");
+                    b.line("%positive = select i1 %left, i1 %gt, i1 true");
+                    b.line("%negative = select i1 %right, i1 %lt, i1 true");
+                    b.line("%above = and i1 %right, %positive");
+                    b.line("%below = and i1 %left, %negative");
+                    b.line("%a = zext i1 %above to i64");
+                    b.line("%b = zext i1 %below to i64");
+                    b.line("%quick = sub i64 %a, %b");
+                    b.line("br label %join");
+                    b.line("boxes:");
+                    let slow = rt_call(b, n.extern_name(), &["i64 %p0".into(), "i64 %p1".into()]);
+                    b.line("br label %join");
+                    b.line("join:");
+                    b.line(&format!("%order = phi i64 [ %quick, %compare ], [ {slow}, %boxes ]"));
+                    ret(b, "%order");
+                }
+                crate::core::NatOp::Add | crate::core::NatOp::Sub => {
                     let both = b.reg();
                     b.line(&format!("{both} = and i64 %p0, %p1"));
                     let tag = b.reg();
@@ -9785,78 +11302,53 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     let (fast_l, slow_l, done_l) = (b.label(), b.label(), b.label());
                     b.line(&format!("br i1 {fast}, label %{fast_l}, label %{slow_l}"));
                     b.line(&format!("{fast_l}:"));
-                    // The block that reaches `done` from the fast side: the
-                    // borrow check of `sub` adds one.
-                    let mut fast_exit = fast_l.clone();
-                    let out = match n {
-                        // `(a >> 1) + (b >> 1)` re-encoded, and the
-                        // reverse for subtraction.
-                        crate::core::NatOp::Add | crate::core::NatOp::Sub => {
-                            let av = b.reg();
-                            b.line(&format!("{av} = lshr i64 %p0, {}", nat_format::IMMEDIATE_SHIFT));
-                            let bv = b.reg();
-                            b.line(&format!("{bv} = lshr i64 %p1, {}", nat_format::IMMEDIATE_SHIFT));
-                            let sum = b.reg();
-                            let is_sub = matches!(n, crate::core::NatOp::Sub);
-                            let o = if is_sub { "sub" } else { "add" };
-                            b.line(&format!("{sum} = {o} i64 {av}, {bv}"));
-                            // `nat-sub`'s scheme is
-                            // `using (b <= a) => (a :: Nat) -> (b :: Nat)
-                            // -> Nat` (`prelude/Data/Nat.cinch`), so a
-                            // subtraction the checker produced cannot go
-                            // negative. Hand-built Core can, and the runtime
-                            // traps on it, so the borrow still takes the
-                            // slow path: one predictable branch, not a
-                            // second runtime call. Subtraction cannot go
-                            // negative under `nat-sub`'s `b <= a` scheme,
-                            // so a borrow means hand-built Core and the
-                            // runtime's trap is the answer. Addition *can*
-                            // carry: two 63-bit payloads may sum past
-                            // `2^63 - 1`, and `(sum << 1) | 1` would then
-                            // drop the high bit and report a smaller value
-                            // (the seed's own checker misread `2^63` as
-                            // zero through exactly this path). The carry
-                            // check sends that case to the runtime.
-                            if is_sub {
-                                let borrow = b.reg();
-                                b.line(&format!("{borrow} = icmp ugt i64 {bv}, {av}"));
-                                let ok = b.label();
-                                b.line(&format!("br i1 {borrow}, label %{slow_l}, label %{ok}"));
-                                b.line(&format!("{ok}:"));
-                                fast_exit = ok.clone();
-                            } else {
-                                let carry = b.reg();
-                                b.line(&format!(
-                                    "{carry} = icmp ugt i64 {sum}, {}",
-                                    nat_format::immediate_max(b.pointer_bytes)
-                                ));
-                                let ok = b.label();
-                                b.line(&format!("br i1 {carry}, label %{slow_l}, label %{ok}"));
-                                b.line(&format!("{ok}:"));
-                                fast_exit = ok.clone();
-                            }
-                            let enc = b.reg();
-                            b.line(&format!("{enc} = shl i64 {sum}, {}", nat_format::IMMEDIATE_SHIFT));
-                            let word = b.reg();
-                            b.line(&format!("{word} = or i64 {enc}, {}", nat_format::IMMEDIATE_TAG));
-                            word
+                    let fast_exit = b.label();
+                    let out = {
+                    // `(a >> 1) + (b >> 1)` re-encoded, and the
+                    // reverse for subtraction.
+                        let av = b.reg();
+                        b.line(&format!("{av} = lshr i64 %p0, {}", nat_format::IMMEDIATE_SHIFT));
+                        let bv = b.reg();
+                        b.line(&format!("{bv} = lshr i64 %p1, {}", nat_format::IMMEDIATE_SHIFT));
+                        let sum = b.reg();
+                        let is_sub = matches!(n, crate::core::NatOp::Sub);
+                        let o = if is_sub { "sub" } else { "add" };
+                        b.line(&format!("{sum} = {o} i64 {av}, {bv}"));
+                        // `nat-sub`'s scheme is
+                        // `using (b <= a) => (a :: Nat) -> (b :: Nat)
+                        // -> Nat` (`prelude/data/nat.cinch`), so a
+                        // subtraction the checker produced cannot go
+                        // negative. Hand-built Core can, and the runtime
+                        // traps on it, so the borrow still takes the
+                        // slow path: one predictable branch, not a
+                        // second runtime call. Subtraction cannot go
+                        // negative under `nat-sub`'s `b <= a` scheme,
+                        // so a borrow means hand-built Core and the
+                        // runtime's trap is the answer. Addition *can*
+                        // carry: two 63-bit payloads may sum past
+                        // `2^63 - 1`, and `(sum << 1) | 1` would then
+                        // drop the high bit and report a smaller value
+                        // (the seed's own checker misread `2^63` as
+                        // zero through exactly this path). The carry
+                        // check sends that case to the runtime.
+                        if is_sub {
+                            let borrow = b.reg();
+                            b.line(&format!("{borrow} = icmp ugt i64 {bv}, {av}"));
+                            b.line(&format!("br i1 {borrow}, label %{slow_l}, label %{fast_exit}"));
+                        } else {
+                            let carry = b.reg();
+                            b.line(&format!(
+                                "{carry} = icmp ugt i64 {sum}, {}",
+                                nat_format::immediate_max(b.pointer_bytes)
+                            ));
+                            b.line(&format!("br i1 {carry}, label %{slow_l}, label %{fast_exit}"));
                         }
-                        // `cmp` is the raw -1/0/1 on the payloads.
-                        _ => {
-                            let av = b.reg();
-                            b.line(&format!("{av} = lshr i64 %p0, {}", nat_format::IMMEDIATE_SHIFT));
-                            let bv = b.reg();
-                            b.line(&format!("{bv} = lshr i64 %p1, {}", nat_format::IMMEDIATE_SHIFT));
-                            let lt = b.reg();
-                            b.line(&format!("{lt} = icmp ult i64 {av}, {bv}"));
-                            let gt = b.reg();
-                            b.line(&format!("{gt} = icmp ugt i64 {av}, {bv}"));
-                            let neg = b.reg();
-                            b.line(&format!("{neg} = select i1 {lt}, i64 -1, i64 0"));
-                            let res = b.reg();
-                            b.line(&format!("{res} = select i1 {gt}, i64 1, i64 {neg}"));
-                            res
-                        }
+                        b.line(&format!("{fast_exit}:"));
+                        let enc = b.reg();
+                        b.line(&format!("{enc} = shl i64 {sum}, {}", nat_format::IMMEDIATE_SHIFT));
+                        let word = b.reg();
+                        b.line(&format!("{word} = or i64 {enc}, {}", nat_format::IMMEDIATE_TAG));
+                        word
                     };
                     b.line(&format!("br label %{done_l}"));
                     b.line(&format!("{slow_l}:"));
@@ -9895,6 +11387,32 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
             }
         }
         Int(i) => match i {
+            crate::core::IntOp::WordCount | crate::core::IntOp::WordAt => {
+                integer_word_observation(b, i.extern_name(), true, i == crate::core::IntOp::WordAt);
+            }
+            crate::core::IntOp::ToI64 => {
+                let result = integer_to_i64_word(b, "%p0", true);
+                ret(b, &result);
+            }
+            crate::core::IntOp::Cmp => {
+                // Signed order of two tagged immediates is their value order.
+                b.line("%both = and i64 %p0, %p1");
+                b.line("%small = trunc i64 %both to i1");
+                b.line("br i1 %small, label %compare, label %boxes");
+                b.line("compare:");
+                b.line("%gt = icmp sgt i64 %p0, %p1");
+                b.line("%lt = icmp slt i64 %p0, %p1");
+                b.line("%a = zext i1 %gt to i64");
+                b.line("%b = zext i1 %lt to i64");
+                b.line("%quick = sub i64 %a, %b");
+                b.line("br label %join");
+                b.line("boxes:");
+                let slow = rt_call(b, i.extern_name(), &["i64 %p0".into(), "i64 %p1".into()]);
+                b.line("br label %join");
+                b.line("join:");
+                b.line(&format!("%order = phi i64 [ %quick, %compare ], [ {slow}, %boxes ]"));
+                ret(b, "%order");
+            }
             crate::core::IntOp::Mul => {
                 let result = int_mul_word(b);
                 ret(b, &result);
@@ -9919,100 +11437,6 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
         ViewProxyNew { .. } | ViewProxyIs | ViewProxyCarrier { .. } => {
             unreachable!("view proxy primitives are emitted inline");
         }
-        Utf8(k) => {
-            // The UTF-8 runtime (`seed/runtime/src/string.rs`) takes
-            // pointer and length over the `Bytes` payload; the units pass
-            // the buffer through `cinch_bytes_data`/`cinch_bytes_len` and build
-            // the surface results over the prelude `Option` and tuple
-            // blocks (a malformed buffer in `utf8CountChars` or a
-            // non-scalar `utf8Encode` argument is a contract violation:
-            // the defined fault path, never a value).
-            use Utf8Op::*;
-            let ptr = rt_call(b, "cinch_bytes_data", &["i64 %p0".to_string()]);
-            let len = rt_call(b, "cinch_bytes_len", &["i64 %p0".to_string()]);
-            match k {
-                Validate => {
-                    let r = rt_call(
-                        b,
-                        k.extern_name(),
-                        &[format!("i64 {ptr}"), format!("i64 {len}")],
-                    );
-                    ret(b, &r);
-                }
-                CountChars => {
-                    let n = rt_call(
-                        b,
-                        k.extern_name(),
-                        &[format!("i64 {ptr}"), format!("i64 {len}")],
-                    );
-                    let bad = b.reg();
-                    b.line(&format!("{bad} = icmp slt i64 {n}, 0"));
-                    fault_when(
-                        b,
-                        name,
-                        &bad,
-                        "utf8CountChars: the buffer is not valid UTF-8 (the count is undefined)",
-                    );
-                    let r = rt_call(b, "cinch_nat_from_i64", &[format!("i64 {n}")]);
-                    ret(b, &r);
-                }
-                DecodeAt => {
-                    // A clamped index past `i64` is past every buffer's
-                    // end, so it decodes as `None`.
-                    let i = rt_call(b, "cinch_nat_to_len", &["i64 %p1".to_string()]);
-                    let n = rt_call(
-                        b,
-                        k.extern_name(),
-                        &[
-                            format!("i64 {ptr}"),
-                            format!("i64 {len}"),
-                            format!("i64 {i}"),
-                        ],
-                    );
-                    let bad = b.reg();
-                    b.line(&format!("{bad} = icmp slt i64 {n}, 0"));
-                    ret_option(b, reg, op, name, &bad, |b| {
-                        // The extern packs the scalar value in the low
-                        // 32 bits and the byte width above them.
-                        let cp = b.reg();
-                        b.line(&format!("{cp} = and i64 {n}, 4294967295"));
-                        let w = b.reg();
-                        b.line(&format!("{w} = lshr i64 {n}, 32"));
-                        let nw = rt_call(b, "cinch_nat_from_i64", &[format!("i64 {w}")]);
-                        // `(Char, Nat)`: the code point is raw, the width a
-                        // `Nat` word.
-                        ctor_block_word(b, reg.shape_desc(&[Class::Raw, Class::TObj], 0), &[cp, nw])
-                    });
-                }
-                Encode => {
-                    let tmp = rt_call(b, "cinch_bytes_new", &["i64 4".to_string()]);
-                    let out = rt_call(b, "cinch_bytes_data", &[format!("i64 {tmp}")]);
-                    let n = rt_call(
-                        b,
-                        k.extern_name(),
-                        &[
-                            "i64 %p0".to_string(),
-                            format!("i64 {out}"),
-                            "i64 4".to_string(),
-                        ],
-                    );
-                    let bad = b.reg();
-                    b.line(&format!("{bad} = icmp slt i64 {n}, 0"));
-                    fault_when(
-                        b,
-                        name,
-                        &bad,
-                        "utf8Encode: the value is not a Unicode scalar value",
-                    );
-                    let r = rt_call(
-                        b,
-                        "cinch_bytes_from_data",
-                        &[format!("i64 {out}"), format!("i64 {n}")],
-                    );
-                    ret(b, &r);
-                }
-            }
-        }
         Bytes(k) => {
             // The `Bytes` externs take machine counts, indices and byte
             // values; immediate `Nat` words convert locally, with runtime
@@ -10025,7 +11449,17 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
             let args: Vec<String> = (0..op.arity()).map(|i| format!("i64 %p{i}")).collect();
             match k {
                 BytesOp::New => {
-                    let n = rt_call(b, crate::runtime_abi::source_manifest::RuntimeCAbiOperation::NatToLen.descriptor().symbol, &[args[0].clone()]);
+                    // On 64-bit targets every boxed natural is too large
+                    // for a length. Saturate just as NatToLen does; narrow
+                    // targets can also have representable boxed lengths.
+                    let n = if b.pointer_bytes == 8 {
+                        b.line("%small = trunc i64 %p0 to i1");
+                        b.line("%len = lshr i64 %p0, 1");
+                        b.line("%size = select i1 %small, i64 %len, i64 9223372036854775807");
+                        "%size".to_owned()
+                    } else {
+                        rt_call(b, crate::runtime_abi::source_manifest::RuntimeCAbiOperation::NatToLen.descriptor().symbol, &args)
+                    };
                     let r = rt_call(b, k.extern_name(), &[format!("i64 {n}")]);
                     ret(b, &r);
                 }
@@ -10097,6 +11531,10 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     let r = rt_call(b, k.extern_name(), &args);
                     ret(b, &r);
                 }
+                BytesOp::Eq => {
+                    let r = rt_call(b, "cinch.typed.bytes.eq", &args);
+                    ret(b, &r);
+                }
                 BytesOp::LoadU128
                 | BytesOp::LoadU128At
                 | BytesOp::StoreU128
@@ -10140,16 +11578,8 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
             // canonical word like the other `F64` primals.
             use TextOp::*;
             match k {
-                Sha256 | Sha512 | Sha1 | Md5 | NatToDecimal | IntToDecimal => {
+                Sha256 => {
                     let r = rt_call(b, k.extern_name(), &["i64 %p0".to_string()]);
-                    ret(b, &r);
-                }
-                HmacSha256 => {
-                    let r = rt_call(
-                        b,
-                        k.extern_name(),
-                        &["i64 %p0".to_string(), "i64 %p1".to_string()],
-                    );
                     ret(b, &r);
                 }
                 F64ToDecimal => {
@@ -10656,6 +12086,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
+                TraceSite | TraceTail | CleanupSite => unreachable!("site literals are lowered in the containing unit"),
                 Abort | Capture => {
                     let r = rt_call(
                         b,
@@ -10664,7 +12095,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
-                IsCaught | YieldExtend => {
+                IsCaught | YieldExtend | RestoreTrace | Attach | EnterCause => {
                     let r = rt_call(b, ev_op.extern_name(), &["i64 %p0".to_string()]);
                     ret(b, &r);
                 }
@@ -10682,7 +12113,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     ret(b, &r);
                 }
-                IsYielding | YieldSlot | TakeYieldArg | IdClosure => {
+                IsYielding | YieldSlot | TakeYieldArg | IdClosure | TakeTrace | TracePrompt | BeginAttachment | EndCleanup | LeaveCause => {
                     let r = rt_call(b, ev_op.extern_name(), &[]);
                     ret(b, &r);
                 }
@@ -10721,7 +12152,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     );
                     let first = b.load_at(&out, 0);
                     let second = b.load_at(&out, 8);
-                    let pair = ctor_block_word(b, reg.shape_desc(&classes, 0), &[first, second]);
+                    let pair = ctor_block_word(b, reg, reg.shape_desc(&classes, 0), &[first, second]);
                     ret(b, &pair);
                 }
                 Tabulate => {
@@ -10771,7 +12202,7 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     b.store_at(&argv, 0, &scope);
                     let val = b.reg();
                     b.line(&format!(
-                        "{val} = call i64 @__apply(i64 %p1, i64 1, ptr {argv})"
+                        "{val} = call i64 @__apply(i64 %p0, i64 1, ptr {argv})"
                     ));
                     let _ = rt_call(b, &emission.task_symbol("scope_close"), &[format!("i64 {scope}")]);
                     ret(b, &val);
@@ -10868,15 +12299,15 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                     }
                     let tuple = b.reg();
                     b.line(&format!("{tuple} = ptrtoint ptr {tp} to i64"));
-                    let okw = ctor_block_word(b, reg.shape_desc(&[crate::runtime_abi::native_join_class(join_layout.ok_field_class())], join_layout.ok_tag()), &[tuple]);
+                    let okw = ctor_block_word(b, reg, reg.shape_desc(&[crate::runtime_abi::native_join_class(join_layout.ok_field_class())], join_layout.ok_tag()), &[tuple]);
                     ret(b, &okw);
                 }
                 IoWrite => {
-                    let _ = rt_call(b, "cinch_io_write", &["i64 %p1".to_string()]);
+                    let _ = rt_call(b, "cinch_io_write", &["i64 %p0".to_string()]);
                     ret(b, "0");
                 }
                 IoRead => {
-                    let n = rt_call(b, "cinch_nat_to_len", &["i64 %p1".to_string()]);
+                    let n = rt_call(b, "cinch_nat_to_len", &["i64 %p0".to_string()]);
                     let r = rt_call(b, "cinch_io_read", &[format!("i64 {n}")]);
                     let none = b.reg();
                     b.line(&format!("{none} = icmp eq i64 {r}, 0"));
@@ -10885,13 +12316,105 @@ fn prim_body(b: &mut Builder, cx: &LowerCx, reg: &Registry, name: &str, op: Prim
                 IoSleep => {
                     // A clamped duration past `i64` milliseconds sleeps until
                     // cancellation, as the exact one would.
-                    let n = rt_call(b, "cinch_nat_to_len", &["i64 %p1".to_string()]);
+                    let n = rt_call(b, "cinch_nat_to_len", &["i64 %p0".to_string()]);
                     let _ = rt_call(b, &emission.task_symbol("io_sleep"), &[format!("i64 {n}")]);
                     ret(b, "0");
                 }
                 PollCancel => {
                     let c = rt_call(b, &emission.task_symbol("task_poll_cancel"), &[]);
                     ret(b, &c);
+                }
+                SleepOrCancel => {
+                    let n = rt_call(b, "cinch_nat_to_len", &["i64 %p0".to_string()]);
+                    let _ = rt_call(b, &emission.task_symbol("io_sleep"), &[format!("i64 {n}")]);
+                    let c = rt_call(b, &emission.task_symbol("task_poll_cancel"), &[]);
+                    ret(b, &c);
+                }
+                RecvOrCancel => {
+                    let slot = b.reg();
+                    b.line(&format!("{slot} = alloca i64, align 8"));
+                    let status = rt_call(
+                        b,
+                        "cinch_channel_recv_or_cancel",
+                        &["i64 %p0".to_string(), format!("ptr {slot}")],
+                    );
+                    let none = b.reg();
+                    b.line(&format!("{none} = icmp eq i64 {status}, 0"));
+                    ret_option(b, reg, op, name, &none, |b| {
+                        let out = b.reg();
+                        b.line(&format!("{out} = load i64, ptr {slot}, align 8"));
+                        out
+                    });
+                }
+                WithBackground => {
+                    let val = rt_call(
+                        b,
+                        &emission.task_symbol("with_background"),
+                        &["i64 %p0".to_string(), "i64 %p1".to_string()],
+                    );
+                    ret(b, &val);
+                }
+                Timeout => {
+                    let n = rt_call(b, "cinch_nat_to_len", &["i64 %p0".to_string()]);
+                    let slot = b.reg();
+                    b.line(&format!("{slot} = alloca i64, align 8"));
+                    let status = rt_call(
+                        b,
+                        &emission.task_symbol("timeout"),
+                        &[format!("i64 {n}"), "i64 %p1".to_string(), format!("ptr {slot}")],
+                    );
+                    let none = b.reg();
+                    b.line(&format!("{none} = icmp eq i64 {status}, 0"));
+                    ret_option(b, reg, op, name, &none, |b| {
+                        let out = b.reg();
+                        b.line(&format!("{out} = load i64, ptr {slot}, align 8"));
+                        out
+                    });
+                }
+                Race => {
+                    let val = rt_call(
+                        b,
+                        &emission.task_symbol("race"),
+                        &["i64 %p0".to_string(), "i64 %p1".to_string()],
+                    );
+                    ret(b, &val);
+                }
+                RunBlocking => {
+                    if !cx.coop_tasks {
+                        b.line("call i64 @cinch_sched_blocking_enter()");
+                    }
+                    let argv = b.alloca_words(1);
+                    b.store_at(&argv, 0, "0");
+                    let val = b.reg();
+                    b.line(&format!("{val} = call i64 @__apply(i64 %p0, i64 1, ptr {argv})"));
+                    if !cx.coop_tasks {
+                        b.line("call i64 @cinch_sched_blocking_exit()");
+                    }
+                    ret(b, &val);
+                }
+                RunBlockingWithCancel => {
+                    let val = rt_call(
+                        b,
+                        &emission.task_symbol("run_blocking_with_cancel"),
+                        &["i64 %p0".to_string(), "i64 %p1".to_string()],
+                    );
+                    ret(b, &val);
+                }
+                RunBlockingOrAbandon => {
+                    let slot = b.reg();
+                    b.line(&format!("{slot} = alloca i64, align 8"));
+                    let status = rt_call(
+                        b,
+                        &emission.task_symbol("run_blocking_or_abandon"),
+                        &["i64 %p0".to_string(), format!("ptr {slot}")],
+                    );
+                    let none = b.reg();
+                    b.line(&format!("{none} = icmp eq i64 {status}, 0"));
+                    ret_option(b, reg, op, name, &none, |b| {
+                        let out = b.reg();
+                        b.line(&format!("{out} = load i64, ptr {slot}, align 8"));
+                        out
+                    });
                 }
             }
         }
@@ -11502,7 +13025,7 @@ fn ctor_body(
     // size (attribute annotations specification section 4.3).
     if let Some(plan) = plan {
         let p = b.reg();
-        b.line(&ctor_alloc_call(&p, plan.payload, desc));
+        b.line(&ctor_alloc_call_reg(reg, &p, plan.payload, desc));
         for (i, fa) in plan.fields.iter().enumerate() {
             store_field_word(b, reg, &p, fa, &format!("%p{i}"));
         }
@@ -11519,7 +13042,7 @@ fn ctor_body(
         let offsets = field_offsets(classes);
         let bytes: usize = classes.iter().map(|c| 8 * c.words()).sum();
         let p = b.reg();
-        b.line(&ctor_alloc_call(&p, bytes, desc));
+        b.line(&ctor_alloc_call_reg(reg, &p, bytes, desc));
         for (i, (c, off)) in classes.iter().zip(&offsets).enumerate() {
             let at = if *off == 0 { p.clone() } else { b.gep(&p, *off) };
             match *c {
@@ -11557,7 +13080,7 @@ fn ctor_body(
         return;
     }
     let params: Vec<String> = (0..fields).map(|i| format!("%p{i}")).collect();
-    let w = ctor_block_word(b, desc, &params);
+    let w = ctor_block_word_reg(b, reg, desc, &params);
     b.line(&format!("ret i64 {w}"));
 }
 
@@ -11739,6 +13262,7 @@ fn load_field_word(b: &mut Builder, reg: &Registry, payload: &str, fa: &FieldAcc
             // word fields' classes are not recorded.
             let blk = b.reg();
             b.line(&ctor_alloc_call(
+                reg,
                 &blk,
                 size,
                 reg.raw_shape_desc(size.div_ceil(8), *tag as u64),
@@ -11799,6 +13323,7 @@ fn store_field_word(b: &mut Builder, reg: &Registry, payload: &str, fa: &FieldAc
 /// `freeze` marks an untrusted source (a foreign buffer): the loaded
 /// bytes freeze before they enter the safe side (the plan note's poison
 /// containment).
+#[crate::grows_stack]
 fn copy_field_exact(
     b: &mut Builder,
     reg: &Registry,
@@ -11890,7 +13415,7 @@ fn prim_use_declare(u: &crate::core::PrimUseContract) -> String {
 fn prim_use_declares(program: &Program, so_far: &str) -> Vec<String> {
     let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut lines = Vec::new();
-    for p in &program.prims {
+    for p in program.prims.iter().chain(&program.imported_prims) {
         for b in &p.bodies {
             for u in &b.uses {
                 if !seen.insert(u.symbol.as_str()) {
@@ -12007,7 +13532,7 @@ fn prim_llvm_intrinsic_declares(program: &Program, so_far: &str) -> Vec<String> 
     }
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut lines = Vec::new();
-    for p in &program.prims {
+    for p in program.prims.iter().chain(&program.imported_prims) {
         for (_, bi) in &p.family_units {
             let frag = &p.bodies[*bi].fragment;
             let bytes = frag.as_bytes();
@@ -12494,6 +14019,7 @@ fn foreign_import_body(
                 // program owns, so none is counted.
                 let blk = b.reg();
                 b.line(&ctor_alloc_call(
+                    reg,
                     &blk,
                     plan.result.width,
                     reg.raw_shape_desc(plan.result.width.div_ceil(8), plan.result.tag as u64),
@@ -12623,6 +14149,7 @@ fn export_entry(out: &mut String, plan: &ForeignPlan, reg: &Registry, cx: &Lower
                 } else {
                     let blk = b.reg();
                     b.line(&ctor_alloc_call(
+                        reg,
                         &blk,
                         p.width,
                         reg.raw_shape_desc(p.width.div_ceil(8), p.tag as u64),
@@ -12812,6 +14339,7 @@ fn mk_body(b: &mut Builder, reg: &Registry, info: &InstInfo) {
     }
     let pointer = b.reg();
     b.line(&shaped_alloc_call(
+        reg,
         &pointer,
         (1 + info.method_count) * 8,
         block::KIND_DICT,
@@ -12880,6 +14408,7 @@ fn mk_body(b: &mut Builder, reg: &Registry, info: &InstInfo) {
         } else {
             let closure = b.reg();
             b.line(&shaped_alloc_call(
+                reg,
                 &closure,
                 (3 + saved.len()) * 8,
                 block::KIND_CLOSURE,
@@ -12908,20 +14437,23 @@ fn mk_body(b: &mut Builder, reg: &Registry, info: &InstInfo) {
 }
 
 /// widened worker (the trailing parameters unused).
+#[crate::grows_stack]
 fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result<()> {
     let mut bound: Vec<LocalId> = (0..f.arity()).map(LocalId).collect();
     collect_binders(&f.body, &mut bound);
     // The registry's answer, never the contract's directly: a widened
     // unit's worker runs this same body under a word-typed header, and
     // the registry is what leaves it out.
-    let narrow = reg.call_sig(&f.id.0);
+    let narrow = reg.call_sig(&f.id.symbol());
     let cross = |i: usize| narrow.map_or(Cross::WORD, |s| s.param(i));
-    let vsig = reg.val_sigs.get(&f.id.0).cloned();
+    let vsig = reg.val_sigs.get(f.id.as_str()).cloned();
     let val_ret = vsig.as_ref().and_then(|s| s.ret);
     let mut e = CoreEmitter {
         b,
         reg,
-        unit: f.id.0.clone(),
+        unit: f.id.to_string(),
+        call_sites: Vec::new(),
+        tail_trace: None,
         arity: f.arity(),
         width,
         ret: narrow.map_or(Cross::WORD, |s| s.ret),
@@ -12932,11 +14464,11 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         wide: wide_locals(f),
         raw: raw_locals(f),
         joins: HashMap::new(),
-        frame: reg.frame.get(&f.id.0),
+        frame: reg.frame.get(f.id.as_str()),
         frame_bases: HashMap::new(),
         pending: Vec::new(),
-        cpr: reg.cpr.get(&f.id.0).cloned(),
-        csr: reg.csr.get(&f.id.0).cloned(),
+        cpr: reg.cpr.get(f.id.as_str()).cloned(),
+        csr: reg.csr.get(f.id.as_str()).cloned(),
         virt: HashMap::new(),
         ptr_slots: HashMap::new(),
         ptr_vals: HashMap::new(),
@@ -12944,12 +14476,15 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         val_ret,
         has_local_alloca: val_ret.is_some(),
         virt_sum: HashMap::new(),
-        unique_releases: reg.unique_releases.get(&f.id.0),
+        unique_releases: reg.unique_releases.get(f.id.as_str()),
         unique_tokens: HashSet::new(),
         case_ctors: HashMap::new(),
         token_ctors: HashMap::new(),
         immortal: f.meta.immortal_params.iter().copied().map(LocalId).collect(),
+        deep_unique_lam_locals: HashSet::new(),
         trmc: None,
+        val_self_loop: vsig.is_some() && has_self_tail_call(&f.body, f.id.as_str(), f.arity()),
+        val_tail_dst: None,
     };
     for i in 0..f.arity() {
         if let Some((sz, al)) = vsig.as_ref().and_then(|s| s.param(i)) {
@@ -12969,6 +14504,14 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
                     e.b.line(&format!("store {{ i64, i64 }} %p{i}, ptr {buf}, align 8"));
                     e.val_slots.insert(LocalId(i), (buf, (sz, al)));
                 }
+                // The caller's storage is not this unit's to write. A unit
+                // that loops on itself copies the record in once, and each
+                // turn of the loop then replaces the copy.
+                ValueAbi::Indirect { .. } if e.val_self_loop => {
+                    let buf = e.b.alloca_bytes(sz.max(1), al.max(1));
+                    emit_val_memcpy(e.b, &buf, &format!("%p{i}"), sz, 1);
+                    e.val_slots.insert(LocalId(i), (buf, (sz, al)));
+                }
                 ValueAbi::Indirect { .. } => {
                     e.val_slots.insert(LocalId(i), (format!("%p{i}"), (sz, al)));
                 }
@@ -12979,7 +14522,7 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         if (ty == "i128") != cross(i).is_wide() {
             return err(format!(
                 "{}: parameter {i}'s class and its boundary disagree about width (design/wide-scalars.md)",
-                f.id.0
+                f.id.symbol()
             ));
         }
         if cross(i).is_ptr() {
@@ -13055,11 +14598,39 @@ fn core_body(b: &mut Builder, reg: &Registry, f: &FnDef, width: usize) -> Result
         e.b.line(&format!("store ptr null, ptr {hole_slot}"));
         e.trmc = Some((root_slot, hole_slot));
     }
+    #[crate::grows_stack]
+    fn traces_tail(node: &Core) -> bool {
+        // each_child visits the arguments of a saturated application.
+        // Its primitive head belongs to the application itself.
+        if matches!(node, Core::App(head, _) if matches!(head.as_ref(),
+            Core::Prim(PrimOp::Ev { op: crate::core::EvOp::TraceTail, .. }))) {
+            return true;
+        }
+        let mut found = false;
+        crate::core::each_child(node, &mut |child| found = found || traces_tail(child));
+        found
+    }
+    if traces_tail(&f.body) {
+        let site = e.b.alloca_ty("i32");
+        let trips = e.b.alloca_i64();
+        e.b.line(&format!("store i32 0, ptr {site}"));
+        e.b.line(&format!("store i64 0, ptr {trips}"));
+        e.tail_trace = Some((site, trips));
+    }
     let loop_label = e.b.label();
     e.b.line(&format!("br label %{loop_label}"));
     e.b.start(&loop_label);
     e.loop_label = loop_label;
-    e.emit_tail(&f.body)
+    e.emit_tail(&f.body)?;
+    if !e.call_sites.is_empty() {
+        // A widened tail worker has a different link symbol. Its private
+        // constants use the original function identity at both ends.
+        e.b.global(format!(
+            "@{} = private unnamed_addr constant [{} x {{ ptr, i32, i32 }}] [{}]",
+            quote(&format!("{}.callsites", e.unit)), e.call_sites.len(), e.call_sites.join(", "),
+        ));
+    }
+    Ok(())
 }
 
 /// The locals of `f` whose class is `Wide`: its wide parameters and every
@@ -13074,6 +14645,7 @@ fn raw_locals(f: &FnDef) -> HashSet<LocalId> {
 }
 
 fn locals_of_class(f: &FnDef, wanted: Class) -> HashSet<LocalId> {
+    #[crate::grows_stack]
     fn walk(e: &Core, wanted: Class, out: &mut HashSet<LocalId>) {
         match e {
             Core::Let(x, c, _, _) if *c == wanted => {
@@ -13126,7 +14698,8 @@ fn collect_prims(e: &Core, out: &mut BTreeSet<PrimOp>, has_view_proxies: &mut bo
         if let Core::Prim(op) = node {
             if matches!(op, PrimOp::ViewProxyNew { .. }) {
                 *has_view_proxies = true;
-            } else if !matches!(op, PrimOp::Value(_) | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. }) {
+            } else if !matches!(op, PrimOp::Value(_) | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. }
+                | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite, .. }) {
                 out.insert(*op);
             }
         }
@@ -13136,6 +14709,7 @@ fn collect_prims(e: &Core, out: &mut BTreeSet<PrimOp>, has_view_proxies: &mut bo
 /// Primitive demand and actual occurrence identity share this allocation-free
 /// traversal. `result` denotes only the binding receiving this value, never an
 /// arbitrary ancestor or the type of an argument/container/captured payload.
+#[crate::grows_stack]
 fn visit_primitive_emission_nodes(e: &Core, reified: bool, result: Option<LocalId>,
     visit: &mut impl FnMut(&Core, bool, Option<LocalId>)) {
     visit(e, reified, result);
@@ -13157,8 +14731,11 @@ fn visit_primitive_emission_nodes(e: &Core, reified: bool, result: Option<LocalI
         | Core::LazyInit(_, value) | Core::BoxInit(_, value, _) | Core::RefSet(_, value, _) => {
             visit_primitive_emission_nodes(value, reified, None, visit);
         }
-        Core::Dup(_, _, body) | Core::Drop(_, _, body) | Core::Release { body, .. } => {
+        Core::Dup(_, _, body) | Core::Drop(_, _, body) => {
             visit_primitive_emission_nodes(body, reified, result, visit);
+        }
+        Core::Release(r) => {
+            visit_primitive_emission_nodes(&r.body, reified, result, visit);
         }
         Core::Reuse { args, .. } | Core::InstDict(_, args, _) | Core::Lam { env: args, .. } => {
             for argument in args { visit_primitive_emission_nodes(argument, reified, None, visit); }
@@ -13190,6 +14767,7 @@ fn visit_primitive_emission_nodes(e: &Core, reified: bool, result: Option<LocalI
     }
 }
 
+#[crate::grows_stack]
 fn collect_binders(e: &Core, out: &mut Vec<LocalId>) {
     match e {
         Core::Int(_)
@@ -13210,10 +14788,16 @@ fn collect_binders(e: &Core, out: &mut Vec<LocalId>) {
         | Core::EvAllocEntry
         | Core::Bubble
         | Core::Zero(_)
-        | Core::Quote { .. }
         | Core::DeclsQuote { .. }
         | Core::SyntaxLit(..)
         | Core::StrLit(_) => {}
+        // The body is a constant program, but its holes are evaluated
+        // in the enclosing function when it constructs the code value.
+        Core::Quote { holes, .. } => {
+            for hole in holes {
+                collect_binders(hole, out);
+            }
+        }
         Core::DictProj(d, ..) => collect_binders(d, out),
         Core::Proj(d, _)
         | Core::ClosureIs { closure: d, .. }
@@ -13231,7 +14815,8 @@ fn collect_binders(e: &Core, out: &mut Vec<LocalId>) {
         }
         Core::Demand(d, _) => collect_binders(d, out),
         Core::Dup(_, _, body) | Core::Drop(_, _, body) => collect_binders(body, out),
-        Core::Release { body, token, .. } => {
+        Core::Release(rel) => {
+            let crate::core::CoreRelease { body, token, ..  } = &**rel;
             if let Some(t) = token {
                 out.push(*t);
             }
@@ -13295,6 +14880,9 @@ struct CoreEmitter<'a, 'b> {
     reg: &'a Registry,
     /// The unit's name, for unique private constant names.
     unit: String,
+    call_sites: Vec<String>,
+    // Per loop activation, including when a fiber suspends in a nested handler.
+    tail_trace: Option<(String, String)>,
     /// The unit's declared arity (parameters are `LocalId(0..arity)`).
     arity: usize,
     /// The unit's parameter count (its arity, or the group width of a
@@ -13381,9 +14969,20 @@ struct CoreEmitter<'a, 'b> {
     token_ctors: HashMap<LocalId, (usize, Vec<Class>)>,
     /// Locals statically known to hold an immortal nullary-enum static block.
     immortal: HashSet<LocalId>,
+    /// Locals bound to a `DeepUnique`-capture `spawn` closure (`Core::Lam`).
+    deep_unique_lam_locals: HashSet<LocalId>,
     /// Destination-passing Tail Recursion Modulo Cons (TRMC) state:
     /// `(root_slot :: alloca i64, hole_slot :: alloca ptr)`.
     trmc: Option<(String, String)>,
+    /// True when this unit passes or returns a value record and calls itself
+    /// in tail position: every value-record parameter then lives in a slot
+    /// of this frame, so the self tail call can overwrite the slots and jump
+    /// to the loop header as it does for a unit of words.
+    val_self_loop: bool,
+    /// Where this unit's value-record result is being built, while the
+    /// expression being emitted is the result itself: an expression emitted
+    /// into this destination is in tail position.
+    val_tail_dst: Option<String>,
 }
 
 /// A join's code generation site: the block its body starts at, the slot
@@ -13525,6 +15124,8 @@ impl CoreEmitter<'_, '_> {
                 if let Core::Prim(PrimOp::Value(op)) = &**f {
                     return match op {
                         crate::core::ValOp::StackAlloc { .. }
+                        | crate::core::ValOp::StackBorrowMut
+                        | crate::core::ValOp::ValBorrowPtr { .. }
                         | crate::core::ValOp::PlaceGep { .. }
                         | crate::core::ValOp::PlaceIndex { .. }
                         | crate::core::ValOp::RefAsPtr
@@ -13560,6 +15161,7 @@ impl CoreEmitter<'_, '_> {
 
     /// Whether `e` evaluates to an unboxed POD aggregate (`#[repr(value)]` struct
     /// or `FixedArray n a`), returning its `(size, align)`.
+    #[crate::grows_stack]
     fn expr_val_size_align(&self, e: &Core) -> Option<(u64, u64)> {
         let agg_sa = |lid: u32| {
             let vl = &self.reg.value_layouts[lid as usize];
@@ -13593,8 +15195,8 @@ impl CoreEmitter<'_, '_> {
             }
             Core::Let(_, _, _, body)
             | Core::Dup(_, _, body)
-            | Core::Drop(_, _, body)
-            | Core::Release { body, .. } => self.expr_val_size_align(body),
+            | Core::Drop(_, _, body) => self.expr_val_size_align(body),
+            Core::Release(rel) => { let body = &rel.body; self.expr_val_size_align(body) },
             Core::If(_, t, f) => self
                 .expr_val_size_align(&t.body)
                 .or_else(|| self.expr_val_size_align(&f.body)),
@@ -13609,15 +15211,36 @@ impl CoreEmitter<'_, '_> {
     /// Emit `e` directly into `dst` knowing only its `(size, align)` — handles
     /// both monomorphic `ValOp` aggregates and specialized polymorphic `Class::Val`
     /// expressions (ADTs, closures, indirect calls, `Case`/`If`/`Join`).
+    #[crate::grows_stack]
+    /// Emit this unit's value-record result into `dst`. While it is being
+    /// emitted, an expression delivered to `dst` is in tail position, which
+    /// is where a self call becomes a jump ([`CoreEmitter::val_self_loop`]).
+    fn emit_val_result(&mut self, e: &Core, dst: &str, sa: (u64, u64)) -> Result<()> {
+        let outer = self.val_tail_dst.replace(dst.to_string());
+        let done = self.emit_val_into_sa(e, dst, sa);
+        self.val_tail_dst = outer;
+        done
+    }
+
     fn emit_val_into_sa(&mut self, e: &Core, dst: &str, sa: (u64, u64)) -> Result<()> {
         let (size, align) = sa;
+        if self.val_self_loop && self.val_tail_dst.as_deref() == Some(dst) {
+            if let Core::App(f, args) = e {
+                if matches!(&**f, Core::Global(g, _) if g.as_str() == self.unit) && args.len() == self.arity {
+                    // The result of this call is the result of the unit:
+                    // nothing of this turn is read again, so the call is a
+                    // turn of the loop.
+                    return self.emit_self_tail_jump(args, 0);
+                }
+            }
+        }
         match e {
             Core::Var(x) => {
                 if let Some((src, _)) = self.val_slots.get(x).cloned() {
                     emit_val_memcpy(self.b, dst, &src, size, 1);
                     return Ok(());
                 }
-                err(format!("internal error: Val local {} has no val slot", x.0))
+                err(format!("internal error: Val local {} has no val slot in {}", x.0, self.unit))
             }
             Core::Proj(d, idx) => {
                 let dv = self.emit_expr(d)?;
@@ -13658,7 +15281,8 @@ impl CoreEmitter<'_, '_> {
                 self.emit_count(e, *x, *class)?;
                 self.emit_val_into_sa(body, dst, sa)
             }
-            Core::Release { block, moved, rest, token, body } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
                 let slot = self.emit_release(*block, moved, rest, *token)?;
                 self.in_release(slot, |this| this.emit_val_into_sa(body, dst, sa))
             }
@@ -13723,6 +15347,7 @@ impl CoreEmitter<'_, '_> {
 
     /// Emit `e` directly into the destination buffer `dst` (with interned layout `lid`),
     /// performing direct in-place initialization / NRVO with zero extra stack copies.
+    #[crate::grows_stack]
     fn emit_val_into(&mut self, e: &Core, dst: &str, lid: u32) -> Result<()> {
         use crate::core::{ValOp, ValueLayoutKind};
         let vl = self.reg.value_layouts[lid as usize].clone();
@@ -13775,7 +15400,8 @@ impl CoreEmitter<'_, '_> {
                 self.emit_count(e, *x, *class)?;
                 self.emit_val_into(body, dst, lid)
             }
-            Core::Release { block, moved, rest, token, body } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
                 let slot = self.emit_release(*block, moved, rest, *token)?;
                 self.in_release(slot, |this| this.emit_val_into(body, dst, lid))
             }
@@ -13965,6 +15591,7 @@ impl CoreEmitter<'_, '_> {
     }
 
     /// Obtain a stack `ptr` to the bytes of an unboxed value expression `e` of `(size, align)`.
+    #[crate::grows_stack]
     fn emit_val_ptr_sa(&mut self, e: &Core, sa: (u64, u64)) -> Result<String> {
         if let Core::Var(x) = e {
             if let Some((p, _)) = self.val_slots.get(x).cloned() {
@@ -13979,6 +15606,7 @@ impl CoreEmitter<'_, '_> {
     }
 
     /// Obtain a stack `ptr` to the bytes of an unboxed value expression `e` of layout `lid`.
+    #[crate::grows_stack]
     fn emit_val_ptr(&mut self, e: &Core, lid: u32) -> Result<String> {
         let vl = &self.reg.value_layouts[lid as usize];
         self.emit_val_ptr_sa(e, (vl.size, vl.align.max(1)))
@@ -13988,6 +15616,7 @@ impl CoreEmitter<'_, '_> {
     /// arguments inline into the stack argument frame (zero heap boxing) and,
     /// when `val_ret` is `Some((dst, (sz, al)))`, passing `dst` as a trailing
     /// out-pointer for multi-word returns.
+    #[crate::grows_stack]
     fn emit_indirect_apply(
         &mut self,
         f: &Core,
@@ -14059,6 +15688,7 @@ impl CoreEmitter<'_, '_> {
     }
 
     /// Call a unit with a `ValueSig`, optionally placing an aggregate return directly into `sret_dst`.
+    #[crate::grows_stack]
     fn call_val_unit_into(
         &mut self,
         unit: &str,
@@ -14174,10 +15804,13 @@ impl CoreEmitter<'_, '_> {
     }
 
     /// Emit an inline `ValOp` returning a scalar/unit word.
+    #[crate::grows_stack]
     fn emit_val_op(&mut self, op: crate::core::ValOp, args: &[Core]) -> Result<String> {
         use crate::core::{ValOp, ValueLayoutKind};
         match op {
             ValOp::StackAlloc { .. }
+            | ValOp::StackBorrowMut
+            | ValOp::ValBorrowPtr { .. }
             | ValOp::PlaceGep { .. }
             | ValOp::PlaceIndex { .. }
             | ValOp::RefAsPtr
@@ -14189,6 +15822,19 @@ impl CoreEmitter<'_, '_> {
                 let w = Cross::PTR.widen(self.b, &p);
                 self.ptr_vals.insert(w.clone(), p);
                 Ok(w)
+            }
+            ValOp::RawCellBorrowMut => {
+                let p = self.b.reg();
+                self.b.line(&ctor_alloc_call(self.reg, &p, 8, 0));
+                let init_w = self.emit_expr(&args[0])?;
+                self.b.line(&format!("store i64 {init_w}, ptr {p}, align 8"));
+                let w = Cross::PTR.widen(self.b, &p);
+                self.ptr_vals.insert(w.clone(), p);
+                Ok(w)
+            }
+            ValOp::Touch => {
+                let _ = self.emit_expr(&args[0])?;
+                Ok("0".to_string())
             }
             ValOp::Proj { layout, field_layout, offset } => {
                 let fl = self.reg.value_layouts[field_layout as usize].clone();
@@ -14261,6 +15907,7 @@ impl CoreEmitter<'_, '_> {
 
     /// Emit `e` directly as a native LLVM `ptr`, preserving provenance without
     /// `ptrtoint`/`inttoptr` whenever `e` produces a native pointer.
+    #[crate::grows_stack]
     fn emit_as_ptr(&mut self, e: &Core) -> Result<String> {
         match e {
             Core::Var(x) => {
@@ -14271,6 +15918,9 @@ impl CoreEmitter<'_, '_> {
                     let p = self.b.reg();
                     self.b.line(&format!("{p} = load ptr, ptr {pslot}"));
                     return Ok(p);
+                }
+                if let Some((vbuf, _)) = self.val_slots.get(x).cloned() {
+                    return Ok(vbuf);
                 }
             }
             Core::App(f, args) => {
@@ -14311,6 +15961,31 @@ impl CoreEmitter<'_, '_> {
                         }
                         ValOp::RefAsPtr => {
                             return self.emit_as_ptr(&args[0]);
+                        }
+                        ValOp::StackBorrowMut => {
+                            self.has_local_alloca = true;
+                            let raw = self.b.alloca_bytes(16, 8);
+                            self.b.line(&format!("store i64 0, ptr {raw}, align 8"));
+                            let payload = self.b.gep(&raw, 8);
+                            let init_w = self.emit_expr(&args[0])?;
+                            self.b.line(&format!("store i64 {init_w}, ptr {payload}, align 8"));
+                            return Ok(payload);
+                        }
+                        ValOp::ValBorrowPtr { layout, is_mut } => {
+                            if let Core::Var(x) = &args[0] {
+                                if let Some((vbuf, (sz, al))) = self.val_slots.get(x).cloned() {
+                                    if is_mut && vbuf.starts_with("%p") {
+                                        let alloc_sz = val_alloc_size(sz, al);
+                                        let buf = self.b.alloca_bytes(alloc_sz, al.max(8));
+                                        self.has_local_alloca = true;
+                                        emit_val_memcpy(self.b, &buf, &vbuf, sz, 1);
+                                        self.val_slots.insert(*x, (buf.clone(), (sz, al)));
+                                        return Ok(buf);
+                                    }
+                                    return Ok(vbuf);
+                                }
+                            }
+                            return self.emit_val_ptr(&args[0], layout);
                         }
                         ValOp::StaticAddr { id } => {
                             let st = &self.reg.statics[id as usize];
@@ -14409,6 +16084,7 @@ impl CoreEmitter<'_, '_> {
     /// expression is wide when it is a wide literal, a wide local, a call
     /// of a unit whose result crosses wide, a wide field, or a form that
     /// delivers one of those.
+    #[crate::grows_stack]
     fn rep_wide(&self, e: &Core) -> bool {
         match e {
             Core::Wide(_) => true,
@@ -14428,8 +16104,8 @@ impl CoreEmitter<'_, '_> {
             Core::Proj(_, f) => f.class == Class::Wide,
             Core::Let(_, _, _, body)
             | Core::Dup(_, _, body)
-            | Core::Drop(_, _, body)
-            | Core::Release { body, .. } => self.rep_wide(body),
+            | Core::Drop(_, _, body) => self.rep_wide(body),
+            Core::Release(rel) => { let body = &rel.body; self.rep_wide(body) },
             Core::If(_, t, f) => self.rep_wide(&t.body) || self.rep_wide(&f.body),
             Core::Case { alts, .. } => alts.iter().any(|a| self.rep_wide(&a.body)),
             Core::Join { body, rest, .. } => self.rep_wide(rest) || self.rep_wide(body),
@@ -14445,6 +16121,7 @@ impl CoreEmitter<'_, '_> {
         }
     }
 
+    #[crate::grows_stack]
     fn rep_raw(&self, e: &Core) -> bool {
         match e {
             Core::Int(_) | Core::Bool(_) | Core::Unit => true,
@@ -14452,8 +16129,8 @@ impl CoreEmitter<'_, '_> {
             Core::Proj(_, f) => f.class == Class::Raw,
             Core::Let(_, _, _, body)
             | Core::Dup(_, _, body)
-            | Core::Drop(_, _, body)
-            | Core::Release { body, .. } => self.rep_raw(body),
+            | Core::Drop(_, _, body) => self.rep_raw(body),
+            Core::Release(rel) => { let body = &rel.body; self.rep_raw(body) },
             Core::If(_, t, f) => self.rep_raw(&t.body) && self.rep_raw(&f.body),
             Core::Case { alts, .. } => !alts.is_empty() && alts.iter().all(|a| self.rep_raw(&a.body)),
             Core::Join { body, rest, .. } => self.rep_raw(rest) && self.rep_raw(body),
@@ -14477,6 +16154,17 @@ impl CoreEmitter<'_, '_> {
         }
         let slot = self.slot(x);
         self.b.line(&format!("store {ty} {v}, ptr {slot}"));
+        match e {
+            Core::Lam { fn_id, .. }
+                if self.reg.deep_unique_spawn_closures.contains(fn_id.as_str()) =>
+            {
+                self.deep_unique_lam_locals.insert(x);
+            }
+            Core::Var(y) if self.deep_unique_lam_locals.contains(y) => {
+                self.deep_unique_lam_locals.insert(x);
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -14558,8 +16246,9 @@ impl CoreEmitter<'_, '_> {
             return Ok(call_unit(self.b, self.reg, name, &[]));
         }
         let r = self.b.reg();
-        if !emitted_symbol(name, &self.reg.emit_modules)
-            && !self.reg.prims.iter().any(|op| op.symbol() == name)
+        if self.reg.external_units.contains(name)
+            || (!emitted_symbol(name, &self.reg.emit_modules)
+                && !self.reg.prims.iter().any(|op| op.symbol() == name))
         {
             // Another object's static closure storage is module-local.
             // Its published accessor supplies the first-class value.
@@ -14584,7 +16273,7 @@ impl CoreEmitter<'_, '_> {
         let symbol = format!("{unit}.blk");
         let desc = self.reg.ctor_desc(unit)?;
         if self.reg.emitted_blocks.borrow_mut().insert(symbol.clone()) {
-            let global = static_ctor_block(self.reg.pointer_bytes, &symbol, desc, &[]);
+            let global = static_ctor_block_reg(self.reg, &symbol, desc, &[]);
             self.b.global(global);
         }
         let r = self.b.reg();
@@ -14595,12 +16284,13 @@ impl CoreEmitter<'_, '_> {
     fn known_unit(&self, f: &Core) -> Option<(String, usize)> {
         match f {
             Core::Global(id, _) | Core::Ctor(id, _) => {
-                self.reg.arity.get(&id.0).map(|a| (id.0.clone(), *a))
+                self.reg.arity.get(id.as_str()).map(|a| (id.to_string(), *a))
             }
             Core::Prim(
                 PrimOp::ViewProxyNew { .. }
                 | PrimOp::ViewProxyIs
-                | PrimOp::ViewProxyCarrier { .. },
+                | PrimOp::ViewProxyCarrier { .. }
+                | PrimOp::Ev { op: crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite, .. },
             ) => None,
             Core::Prim(op) => Some((op.symbol(), op.arity())),
             Core::Foreign(n) => self.reg.foreigns.get(n).map(|p| (n.clone(), p.arity())),
@@ -14608,9 +16298,74 @@ impl CoreEmitter<'_, '_> {
         }
     }
 
+    fn string_address(&mut self, ctor: &crate::core::GlobalId, bytes: &[u8]) -> Result<String> {
+        // The runtime `String` constant (a string literal's
+        // value): ONE shared read-only data-section object, the
+        // representation constructor's block wrapping a static
+        // buffer, referenced directly (no construction, no
+        // allocation). `String` is immutable and its backing is
+        // never handed out mutably, so the shared object is
+        // semantics-transparent. The object is
+        // `{ hdr; bytes_word; hdr; len; data_word; data... }`:
+        // word 1 is the `StrBuf` block (`ctor_body`'s `{ field0 }`,
+        // its tag in its header's layout id), words 3-4 the
+        // `Bytes` box (`Bytes { len; data }`, the runtime's
+        // `repr(C)` pair), the data bytes inline. Words 0 and 2
+        // are the two blocks' immortal headers, so both are
+        // addressed one word past their header like any block
+        // (an escaped `StrBuf` descriptor adds its word first).
+        // The buffer's header kind is `KIND_BYTES_STATIC`: a
+        // mutation attempt takes the defined read-only fault
+        // instead of writing to constant data.
+        let fields = self.reg.ctors.get(ctor.as_str()).map(|(_, f)| *f).ok_or_else(|| {
+            crate::Error::plain(format!("unknown constructor {ctor}"))
+        })?;
+        if fields != 1 {
+            return err(format!(
+                "the string constant's constructor {ctor} takes {fields} fields, expected 1"
+            ));
+        }
+        let desc = self.reg.ctor_desc(&ctor.symbol())?;
+        let field = desc_field(desc);
+        let unit = self.unit.clone();
+        let name = self.b.dec_name(&unit);
+        let qname = quote(&name);
+        let mut parts: Vec<(String, String)> = Vec::new();
+        if desc_escaped(desc) {
+            parts.push(("ptr".into(), format!("ptr {}", desc_symbol_for(&self.reg.descs.borrow(), desc))));
+        }
+        let at = parts.len();
+        let data_ty = format!("[{} x i8]", bytes.len());
+        let ty = {
+            let mut t: Vec<&str> = parts.iter().map(|(t, _)| t.as_str()).collect();
+            t.extend(["i64", "ptr", "i64", "i64", "ptr", &data_ty]);
+            format!("{{ {} }}", t.join(", "))
+        };
+        let gep = |i: usize, tail: &str| {
+            format!("getelementptr inbounds ({ty}, ptr @{qname}, i64 0, i32 {}{tail})", at + i)
+        };
+        let str_hdr = block::static_header(block::KIND_CTOR, field) as i64;
+        let buf_hdr = block::static_header(block::KIND_BYTES_STATIC, 2) as i64;
+        let data = if bytes.is_empty() {
+            "[0 x i8] zeroinitializer".to_string()
+        } else {
+            format!("[{} x i8] c\"{}\"", bytes.len(), c_string_bytes(bytes))
+        };
+        parts.push((String::new(), format!("i64 {str_hdr}")));
+        parts.push((String::new(), format!("ptr {}", gep(3, ""))));
+        parts.push((String::new(), format!("i64 {buf_hdr}")));
+        parts.push((String::new(), format!("i64 {}", bytes.len())));
+        parts.push((String::new(), format!("ptr {}", gep(5, ", i64 0"))));
+        parts.push((String::new(), data));
+        let init: Vec<&str> = parts.iter().map(|(_, v)| v.as_str()).collect();
+        self.b.global(format!("@{qname} = internal constant {ty} {{ {} }}", init.join(", ")));
+        Ok(gep(1, ""))
+    }
+
     /// Emit `e`; the result is the name of an `i64`-valued operand (an SSA
     /// register or a constant). The current block is left open and
     /// unterminated.
+    #[crate::grows_stack]
     fn emit_expr(&mut self, e: &Core) -> Result<String> {
         match e {
             // A quotation is a runtime code value: a block over the
@@ -14634,9 +16389,9 @@ impl CoreEmitter<'_, '_> {
             // Reached only once a wide position lowers it as `i128`: the
             // gate at the top of `emit_module` refuses wide programs until
             // then (design/wide-scalars.md, phase 1).
-            Core::Wide(bits) => Ok((*bits as i128).to_string()),
+            Core::Wide(bits) => Ok((**bits as i128).to_string()),
             Core::ConstSym(sym) => {
-                // A constant `Sym`: the name is a private constant and
+                // A constant `Symbol`: the name is a private constant and
                 // the runtime's intern table materialises the cell from
                 // it (the P14 constant-emission path). The table is keyed
                 // by name, so `intern` of an equal name resolves to this
@@ -14682,22 +16437,8 @@ impl CoreEmitter<'_, '_> {
                 Ok(r)
             }
             Core::ConstBig { nat, digits } => {
-                // A literal that fits an immediate is its own word (no
-                // call, no box). Otherwise the `i64` path boxes a machine
-                // integer and the slow path parses a private decimal
-                // constant through the runtime.
                 if let Some(w) = immediate_word(self.b.pointer_bytes, *nat, digits) {
                     return Ok(w.to_string());
-                }
-                let (from_i64, from_dec) = if *nat {
-                    ("cinch_nat_from_i64", "cinch_nat_from_decimal")
-                } else {
-                    ("cinch_int_from_i64", "cinch_int_from_decimal")
-                };
-                if let Ok(v) = digits.parse::<i64>() {
-                    let r = self.b.reg();
-                    self.b.line(&format!("{r} = call i64 @{from_i64}(i64 {v})"));
-                    return Ok(r);
                 }
                 let unit = self.unit.clone();
                 let name = self.b.dec_name(&unit);
@@ -14707,75 +16448,26 @@ impl CoreEmitter<'_, '_> {
                     quote(&name)
                 ));
                 let r = self.b.reg();
-                self.b.line(&format!(
-                    "{r} = call i64 @{from_dec}(ptr @{}, i64 {len})",
-                    quote(&name)
-                ));
+                if self.b.pointer_bytes == 8 {
+                    let slot = quote(&format!("{name}.slot"));
+                    self.b.global(format!("@{slot} = private global i64 0, align 8"));
+                    self.b.line(&format!(
+                        "{r} = call i64 @cinch_integer_literal(ptr @{slot}, ptr @{}, i64 {len}, i64 {})",
+                        quote(&name), u8::from(*nat)
+                    ));
+                } else {
+                    let kind = if *nat { "nat" } else { "int" };
+                    self.b.line(&format!(
+                        "{r} = call i64 @cinch_{kind}_from_decimal(ptr @{}, i64 {len})",
+                        quote(&name)
+                    ));
+                }
                 Ok(r)
             }
             Core::ConstString { ctor, bytes } => {
-                // The runtime `String` constant (a string literal's
-                // value): ONE shared read-only data-section object, the
-                // representation constructor's block wrapping a static
-                // buffer, referenced directly (no construction, no
-                // allocation). `String` is immutable and its backing is
-                // never handed out mutably, so the shared object is
-                // semantics-transparent. The object is
-                // `{ hdr; bytes_word; hdr; len; data_word; data... }`:
-                // word 1 is the `StrBuf` block (`ctor_body`'s `{ field0 }`,
-                // its tag in its header's layout id), words 3-4 the
-                // `Bytes` box (`Bytes { len; data }`, the runtime's
-                // `repr(C)` pair), the data bytes inline. Words 0 and 2
-                // are the two blocks' immortal headers, so both are
-                // addressed one word past their header like any block
-                // (an escaped `StrBuf` descriptor adds its word first).
-                // The buffer's header kind is `KIND_BYTES_STATIC`: a
-                // mutation attempt takes the defined read-only fault
-                // instead of writing to constant data.
-                let fields = self.reg.ctors.get(&ctor.0).map(|(_, f)| *f).ok_or_else(|| {
-                    crate::Error::plain(format!("unknown constructor {ctor}"))
-                })?;
-                if fields != 1 {
-                    return err(format!(
-                        "the string constant's constructor {ctor} takes {fields} fields, expected 1"
-                    ));
-                }
-                let desc = self.reg.ctor_desc(&ctor.0)?;
-                let field = desc_field(desc);
-                let unit = self.unit.clone();
-                let name = self.b.dec_name(&unit);
-                let qname = quote(&name);
-                let mut parts: Vec<(String, String)> = Vec::new();
-                if desc_escaped(desc) {
-                    parts.push(("ptr".into(), format!("ptr {}", desc_symbol(desc))));
-                }
-                let at = parts.len();
-                let data_ty = format!("[{} x i8]", bytes.len());
-                let ty = {
-                    let mut t: Vec<&str> = parts.iter().map(|(t, _)| t.as_str()).collect();
-                    t.extend(["i64", "ptr", "i64", "i64", "ptr", &data_ty]);
-                    format!("{{ {} }}", t.join(", "))
-                };
-                let gep = |i: usize, tail: &str| {
-                    format!("getelementptr inbounds ({ty}, ptr @{qname}, i64 0, i32 {}{tail})", at + i)
-                };
-                let str_hdr = block::static_header(block::KIND_CTOR, field) as i64;
-                let buf_hdr = block::static_header(block::KIND_BYTES_STATIC, 2) as i64;
-                let data = if bytes.is_empty() {
-                    "[0 x i8] zeroinitializer".to_string()
-                } else {
-                    format!("[{} x i8] c\"{}\"", bytes.len(), c_string_bytes(bytes))
-                };
-                parts.push((String::new(), format!("i64 {str_hdr}")));
-                parts.push((String::new(), format!("ptr {}", gep(3, ""))));
-                parts.push((String::new(), format!("i64 {buf_hdr}")));
-                parts.push((String::new(), format!("i64 {}", bytes.len())));
-                parts.push((String::new(), format!("ptr {}", gep(5, ", i64 0"))));
-                parts.push((String::new(), data));
-                let init: Vec<&str> = parts.iter().map(|(_, v)| v.as_str()).collect();
-                self.b.global(format!("@{qname} = internal constant {ty} {{ {} }}", init.join(", ")));
+                let address = self.string_address(ctor, bytes)?;
                 let r = self.b.reg();
-                self.b.line(&format!("{r} = ptrtoint ptr {} to i64", gep(1, "")));
+                self.b.line(&format!("{r} = ptrtoint ptr {address} to i64"));
                 Ok(r)
             }
             Core::Bool(b) => Ok(if *b { "1" } else { "0" }.to_string()),
@@ -14797,7 +16489,7 @@ impl CoreEmitter<'_, '_> {
                 self.b.line(&format!("{r} = load {ty}, ptr {slot}"));
                 Ok(r)
             }
-            Core::Global(id, _) => self.unit_value(&id.0),
+            Core::Global(id, _) => self.unit_value(&id.symbol()),
             // A zero-field constructor's value is its static block, which is
             // the whole body of its unit (`ptrtoint @"U.blk"`): emitting the
             // address is the same word without a call, a frame and a return.
@@ -14806,11 +16498,11 @@ impl CoreEmitter<'_, '_> {
             // and takes the closure path.
             Core::Ctor(id, _)
                 if !self.reg.partial_module
-                    && matches!(self.reg.ctors.get(&id.0), Some((_, 0))) =>
+                    && matches!(self.reg.ctors.get(id.as_str()), Some((_, 0))) =>
             {
-                self.ctor_block(&id.0)
+                self.ctor_block(&id.symbol())
             }
-            Core::Ctor(id, _) => self.unit_value(&id.0),
+            Core::Ctor(id, _) => self.unit_value(&id.symbol()),
             Core::Prim(op) => self.unit_value(&op.symbol()),
             Core::Foreign(n) => self.unit_value(n),
             // A projection hands out an owned reference to the loaded
@@ -14825,31 +16517,54 @@ impl CoreEmitter<'_, '_> {
                 rc_op(self.b, self.reg.rc_debug, false, &r, *class);
                 Ok(r)
             }
-            Core::ClosureIs { closure, fn_id, env_len } => {
+            Core::ClosureIs { closure, fn_id, env_len, check_env_len } => {
                 let cv = self.emit_expr(closure)?;
                 let p = self.b.reg();
                 self.b.line(&format!("{p} = inttoptr i64 {cv} to ptr"));
                 let code = self.b.load_at(&p, 0);
-                let want = self.b.reg();
-                let app = quote(&format!("{}.app", fn_id.0));
-                self.b.line(&format!("{want} = ptrtoint ptr @{app} to i64"));
+                let is_external = self.reg.external_units.contains(fn_id.as_str())
+                    || (!self.reg.emit_modules.is_empty()
+                        && !emitted_symbol(&fn_id.symbol(), &self.reg.emit_modules)
+                        && !self.reg.prims.iter().any(|op| op.symbol() == fn_id.symbol()));
+                let want = if is_external {
+                    let ext_clo = self.b.reg();
+                    self.b.line(&format!(
+                        "{ext_clo} = call i64 @{}()",
+                        quote(&format!("{}.object-closure", fn_id.symbol()))
+                    ));
+                    let ep = self.b.reg();
+                    self.b.line(&format!("{ep} = inttoptr i64 {ext_clo} to ptr"));
+                    self.b.load_at(&ep, 0)
+                } else {
+                    let r = self.b.reg();
+                    let app = quote(&format!("{}.app", fn_id.symbol()));
+                    self.b.line(&format!("{r} = ptrtoint ptr @{app} to i64"));
+                    r
+                };
                 let eq_code = self.b.reg();
                 self.b.line(&format!("{eq_code} = icmp eq i64 {code}, {want}"));
-                let nf = self.b.load_at(&p, 16);
-                let eq_nf = self.b.reg();
-                self.b.line(&format!("{eq_nf} = icmp eq i64 {nf}, {env_len}"));
-                let both = self.b.reg();
-                self.b.line(&format!("{both} = and i1 {eq_code}, {eq_nf}"));
+                let cond = if *check_env_len {
+                    let nf = self.b.load_at(&p, 16);
+                    let eq_nf = self.b.reg();
+                    self.b.line(&format!("{eq_nf} = icmp eq i64 {nf}, {env_len}"));
+                    let both = self.b.reg();
+                    self.b.line(&format!("{both} = and i1 {eq_code}, {eq_nf}"));
+                    both
+                } else {
+                    eq_code
+                };
                 let r = self.b.reg();
-                self.b.line(&format!("{r} = zext i1 {both} to i64"));
+                self.b.line(&format!("{r} = zext i1 {cond} to i64"));
                 Ok(r)
             }
-            Core::ClosureEnv { closure, index, class } => {
+            Core::ClosureEnv { closure, index, class, borrowed } => {
                 let cv = self.emit_expr(closure)?;
                 let p = self.b.reg();
                 self.b.line(&format!("{p} = inttoptr i64 {cv} to ptr"));
                 let r = self.b.load_at(&p, (3 + index) * 8);
-                rc_op(self.b, self.reg.rc_debug, false, &r, *class);
+                if !*borrowed {
+                    rc_op(self.b, self.reg.rc_debug, false, &r, *class);
+                }
                 Ok(r)
             }
             Core::Proj(d, idx) => {
@@ -14904,6 +16619,14 @@ impl CoreEmitter<'_, '_> {
                 Ok("0".to_string())
             }
             Core::Bubble => {
+                if let Some((site, trips)) = &self.tail_trace {
+                    let id = self.b.reg();
+                    let n = self.b.reg();
+                    self.b.line(&format!("{id} = load i32, ptr {site}"));
+                    self.b.line(&format!("{n} = load i64, ptr {trips}"));
+                    let table = quote(&format!("{}.callsites", self.unit));
+                    rt_call(self.b, "cinch_ev_trace_tail", &[format!("ptr @{table}"), format!("i32 {id}"), format!("i64 {n}")]);
+                }
                 self.settle_tokens(0);
                 if let Some((sz, al)) = self.val_ret {
                     match ValueAbi::of_size_align(sz, al) {
@@ -14931,7 +16654,7 @@ impl CoreEmitter<'_, '_> {
                 Ok("0".to_string())
             }
             Core::InstDict(id, subs, _) => {
-                let base = id.0.strip_suffix("#self").unwrap_or(&id.0);
+                let base = id.as_str().strip_suffix("#self").unwrap_or(id.as_str());
                 let info = self
                     .reg
                     .insts
@@ -14967,7 +16690,7 @@ impl CoreEmitter<'_, '_> {
             }
             Core::App(f, args) => self.emit_app(f, args),
             Core::Lam { fn_id, env, .. } => {
-                let arity = self.reg.arity_of(&fn_id.0)?;
+                let arity = self.reg.arity_of(&fn_id.symbol())?;
                 if env.len() > arity {
                     return err(format!(
                         "lambda over {} captures {} values, above its arity {arity}",
@@ -14975,8 +16698,11 @@ impl CoreEmitter<'_, '_> {
                         env.len()
                     ));
                 }
-                let vsig = self.reg.val_sigs.get(&fn_id.0).cloned();
-                let arity_words = closure_word_classes(self.reg, &fn_id.0, arity).len();
+                if env.is_empty() && arity > 0 {
+                    return self.unit_value(&fn_id.symbol());
+                }
+                let vsig = self.reg.val_sigs.get(fn_id.as_str()).cloned();
+                let arity_words = closure_word_classes(self.reg, &fn_id.symbol(), arity).len();
                 enum CapVal {
                     Word(String),
                     ValBytes { ptr: String, size: u64, words: usize },
@@ -14996,7 +16722,7 @@ impl CoreEmitter<'_, '_> {
                 }
                 let bytes = (3 + env_words) * 8;
                 let c = self.b.reg();
-                self.b.line(&shaped_alloc_call(&c, bytes, block::KIND_CLOSURE, self.reg.closure_desc(&fn_id.0)));
+                self.b.line(&shaped_alloc_call(self.reg, &c, bytes, block::KIND_CLOSURE, self.reg.closure_desc(&fn_id.symbol())));
                 let cw = self.b.reg();
                 self.b.line(&format!(
                     "{cw} = ptrtoint ptr @{app} to i64",
@@ -15181,9 +16907,10 @@ impl CoreEmitter<'_, '_> {
                 self.emit_expr(body)
             }
             Core::Reuse { token, ctor, args, already_set } => {
-                self.emit_reuse(*token, &ctor.0, args, already_set)
+                self.emit_reuse(*token, &ctor.symbol(), args, already_set)
             }
-            Core::Release { block, moved, rest, token, body } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
                 let depth = self.pending.len();
                 // The body produced its word, so the release is over: the
                 // cell it kept is freed here unless a `Reuse` took it. The
@@ -15365,7 +17092,7 @@ impl CoreEmitter<'_, '_> {
         }
         let is_param = block.0 < self.arity;
         let statically_unique = !self.reg.has_view_proxies
-            && !(is_param && self.reg.frame_receivers.contains(&self.unit))
+            && !(is_param && (self.reg.object || self.reg.frame_receivers.contains(&self.unit)))
             && self.unique_releases.is_some_and(|s| s.contains(&block.0));
         if statically_unique {
             for (r, c) in rest {
@@ -15414,6 +17141,7 @@ impl CoreEmitter<'_, '_> {
     /// word is written here (the reused constructor has the same word
     /// count), so no stale reference survives; the header keeps its count
     /// of one and its kind and takes the new constructor's layout.
+    #[crate::grows_stack]
     fn emit_reuse(
         &mut self,
         token: LocalId,
@@ -15450,6 +17178,18 @@ impl CoreEmitter<'_, '_> {
                 vals.len()
             ));
         }
+        let wide = self.reg.unit_params.get(ctor).is_some_and(|cs| cs.as_slice() == [Class::Wide]);
+        if wide && !self.token_ctors.get(&token).is_some_and(|(_, old)| old == &[Class::Wide]) {
+            return err(format!("missing wide source layout for reuse of {ctor}"));
+        }
+        let bytes = if wide { 16 } else { 8 * fields };
+        let store = |b: &mut Builder, ptr: &str, i: usize, v: &str| {
+            if wide {
+                b.line(&format!("store i128 {v}, ptr {ptr}, align 8"));
+            } else {
+                b.store_at(ptr, 8 * i, v);
+            }
+        };
         let desc = self.reg.ctor_desc(ctor)?;
         let same_header = self.token_ctors.get(&token).is_some_and(|(old_tag, old_classes)| {
             same_inline_ctor_desc(*old_tag, old_classes, desc)
@@ -15470,12 +17210,13 @@ impl CoreEmitter<'_, '_> {
                 self.b.line(&format!("store i64 {h}, ptr {hp}"));
                 if desc_escaped(desc) {
                     let ep = self.b.gep_dyn(&cell, "-16");
-                    self.b.line(&format!("store ptr {}, ptr {ep}", desc_symbol(desc)));
+                    let dsym = desc_symbol_for(&self.reg.descs.borrow(), desc);
+                    self.b.line(&format!("store ptr {dsym}, ptr {ep}"));
                 }
             }
             for (i, v) in vals.iter().enumerate() {
                 if !already_set.contains(&(i as u32)) {
-                    self.b.store_at(&cell, 8 * i, v);
+                    store(self.b, &cell, i, v);
                 }
             }
             return Ok(t);
@@ -15487,9 +17228,9 @@ impl CoreEmitter<'_, '_> {
         // A fresh block holds nothing, so the cold path writes every word.
         self.b.start(&lcold);
         let fresh = self.b.reg();
-        self.b.line(&ctor_alloc_call(&fresh, 8 * fields, desc));
+        self.b.line(&ctor_alloc_call_reg(self.reg, &fresh, bytes, desc));
         for (i, v) in vals.iter().enumerate() {
-            self.b.store_at(&fresh, 8 * i, v);
+            store(self.b, &fresh, i, v);
         }
         self.b.line(&format!("br label %{ljoin}"));
         // The kept cell already holds the words the arm's own binders name
@@ -15519,12 +17260,13 @@ impl CoreEmitter<'_, '_> {
                 // The descriptor word describes the payload; it is rewritten
                 // with the cell's new constructor.
                 let ep = self.b.gep_dyn(&cell, "-16");
-                self.b.line(&format!("store ptr {}, ptr {ep}", desc_symbol(desc)));
+                let dsym = desc_symbol_for(&self.reg.descs.borrow(), desc);
+                self.b.line(&format!("store ptr {dsym}, ptr {ep}"));
             }
         }
         for (i, v) in vals.iter().enumerate() {
             if !already_set.contains(&(i as u32)) {
-                self.b.store_at(&cell, 8 * i, v);
+                store(self.b, &cell, i, v);
             }
         }
         self.b.line(&format!("br label %{ljoin}"));
@@ -15546,9 +17288,10 @@ impl CoreEmitter<'_, '_> {
 
     /// The value of a `let`: its frame allocation lowered into the slot the
     /// pass reserved, or the ordinary expression.
+    #[crate::grows_stack]
     fn emit_let(&mut self, x: LocalId, e: &Core) -> Result<String> {
         let is_immortal = match e {
-            Core::Ctor(g, _) => self.reg.ctors.get(&g.0).is_some_and(|(_, fields)| *fields == 0),
+            Core::Ctor(g, _) => self.reg.ctors.get(g.as_str()).is_some_and(|(_, fields)| *fields == 0),
             Core::Var(y) => self.immortal.contains(y),
             _ => false,
         };
@@ -15568,11 +17311,12 @@ impl CoreEmitter<'_, '_> {
     /// (`block_kinds.rs`), so every count path treats the block as
     /// immortal and the code generator releases the payload at the point
     /// the reference dies ([`CoreEmitter::frame_release`]).
+    #[crate::grows_stack]
     fn emit_frame_alloc(&mut self, site: &crate::stack::Site, e: &Core) -> Result<String> {
         use crate::stack::Shape;
         let (desc, kind) = match &site.shape {
-            Shape::Ctor { ctor, .. } => (self.reg.ctor_desc(&ctor.0)?, block::KIND_CTOR),
-            Shape::Closure { fn_id, .. } => (self.reg.closure_desc(&fn_id.0), block::KIND_CLOSURE),
+            Shape::Ctor { ctor, .. } => (self.reg.ctor_desc(&ctor.symbol())?, block::KIND_CTOR),
+            Shape::Closure { fn_id, .. } => (self.reg.closure_desc(&fn_id.symbol()), block::KIND_CLOSURE),
         };
         // The values first: an argument may allocate or release, and the
         // slot's header must describe a block nothing can reach yet.
@@ -15602,7 +17346,7 @@ impl CoreEmitter<'_, '_> {
         if let Shape::Closure { fn_id, env } = &site.shape {
             // `{ code; arity; nfilled; saved... }`: the same prefix the
             // heap closure has (`Core::Lam` above).
-            let arity = self.reg.arity_of(&fn_id.0)?;
+            let arity = self.reg.arity_of(&fn_id.symbol())?;
             let cw = self.b.reg();
             self.b.line(&format!(
                 "{cw} = ptrtoint ptr @{app} to i64",
@@ -15642,7 +17386,8 @@ impl CoreEmitter<'_, '_> {
         };
         let prefix = usize::from(escaped) * 8;
         if escaped {
-            self.b.line(&format!("store ptr {}, ptr {base}", desc_symbol(desc)));
+            let dsym = desc_symbol_for(&self.reg.descs.borrow(), desc);
+            self.b.line(&format!("store ptr {dsym}, ptr {base}"));
         }
         let h = block::header(block::RC_FRAME, kind, field) as i64;
         let hp = self.b.gep(&base, prefix);
@@ -15707,6 +17452,7 @@ impl CoreEmitter<'_, '_> {
     /// Emit an application: a saturated call of a known unit is a direct
     /// `call`; anything else (a dynamic head, a partial application, an
     /// over-application) goes through the `__apply` stub.
+    #[crate::grows_stack]
     fn emit_view_proxy_op(&mut self, op: PrimOp, args: &[Core]) -> Result<String> {
         match op {
             PrimOp::ViewProxyNew { carrier_class } => {
@@ -15720,10 +17466,10 @@ impl CoreEmitter<'_, '_> {
                 let step_w = self.b.reg();
                 self.b.line(&format!(
                     "{step_w} = ptrtoint ptr @{} to i64",
-                    quote(&step_id.0)
+                    quote(&step_id.symbol())
                 ));
                 let desc = self.reg.shape_desc(&[carrier_class, Class::Obj, Class::Raw], VIEW_PROXY_TAG);
-                Ok(ctor_block_word(self.b, desc, &[carrier_w, "0".to_string(), step_w]))
+                Ok(ctor_block_word(self.b, self.reg, desc, &[carrier_w, "0".to_string(), step_w]))
             }
             PrimOp::ViewProxyIs => {
                 if args.len() != 2 {
@@ -15760,7 +17506,7 @@ impl CoreEmitter<'_, '_> {
                 let sraw = self.b.reg();
                 self.b.line(&format!("{sraw} = load i64, ptr {sptr}, align 8"));
                 let exp = self.b.reg();
-                self.b.line(&format!("{exp} = ptrtoint ptr @{} to i64", quote(&step_id.0)));
+                self.b.line(&format!("{exp} = ptrtoint ptr @{} to i64", quote(&step_id.symbol())));
                 let matched = self.b.reg();
                 self.b.line(&format!("{matched} = icmp eq i64 {sraw}, {exp}"));
                 let res_i64 = self.b.reg();
@@ -15793,12 +17539,138 @@ impl CoreEmitter<'_, '_> {
         }
     }
 
+    // Compare the result of a three-way integer comparison with zero.
+    // Canonical boxes cannot equal an immediate. Every boxed Nat is
+    // above every immediate, while a boxed Int can have either sign.
+    fn immediate_comparison(&mut self, f: &Core, args: &[Core]) -> Result<Option<String>> {
+        use crate::core::{IntOp, NatOp};
+        use crate::simplify::{prim_machine_global_op, swap_cmp};
+        let (inner, reverse) = match args {
+            [inner, Core::Int(0)] => (inner, false),
+            [Core::Int(0), inner] => (inner, true),
+            _ => return Ok(None),
+        };
+        let outer = match f {
+            Core::Prim(op) => Some(*op),
+            Core::Global(id, _) => prim_machine_global_op(&id.symbol()),
+            _ => None,
+        };
+        let Some(PrimOp::Cmp { ty: Scalar::I64, mut op }) = outer else { return Ok(None) };
+        if reverse { op = swap_cmp(op); }
+        // A strict argument can be named before the primitive. Retain
+        // its binding for any other uses in the dynamic operand.
+        let (comparison, binding) = match inner {
+            Core::Let(id, Class::TObj, rhs, body) if matches!(rhs.as_ref(), Core::ConstBig { .. }) =>
+                (body.as_ref(), Some((*id, rhs.as_ref()))),
+            _ => (inner, None),
+        };
+        let Core::App(head, operands) = comparison else { return Ok(None) };
+        let Core::Prim(prim) = head.as_ref() else { return Ok(None) };
+        let nat = match prim {
+            PrimOp::Nat(NatOp::Cmp) => true,
+            PrimOp::Int(IntOp::Cmp) if matches!(op, CmpOp::Eq | CmpOp::Ne) => false,
+            _ => return Ok(None),
+        };
+        let [left, right] = operands.as_slice() else { return Ok(None) };
+        let literal = |term: &Core| {
+            let term = match (binding, term) {
+                (Some((id, rhs)), Core::Var(v)) if *v == id => rhs,
+                _ => term,
+            };
+            match term {
+                Core::ConstBig { nat: n, digits } if *n == nat =>
+                    immediate_word(self.b.pointer_bytes, nat, digits),
+                _ => None,
+            }
+        };
+        let (value, word) = if let Some(word) = literal(right) {
+            (left, word)
+        } else if let Some(word) = literal(left) {
+            op = swap_cmp(op);
+            (right, word)
+        } else {
+            return Ok(None);
+        };
+        if self.reg.lends_counted(&prim.symbol()) { return Ok(None); }
+        if let Some((id, rhs)) = binding {
+            let Some(tag) = literal(rhs) else { return Ok(None) };
+            self.store_local(id, rhs, &tag.to_string())?;
+        }
+        let x = self.emit_expr(value)?;
+        let pred = match op {
+            CmpOp::Eq => "eq", CmpOp::Ne => "ne",
+            CmpOp::Lt => "ult", CmpOp::Le => "ule",
+            CmpOp::Gt => "ugt", CmpOp::Ge => "uge",
+        };
+        let mut flag = self.b.reg();
+        self.b.line(&format!("{flag} = icmp {pred} i64 {x}, {word}"));
+        if !matches!(op, CmpOp::Eq | CmpOp::Ne) {
+            let tag = self.b.reg();
+            self.b.line(&format!("{tag} = trunc i64 {x} to i1"));
+            let boxed = matches!(op, CmpOp::Gt | CmpOp::Ge);
+            let result = self.b.reg();
+            self.b.line(&format!("{result} = select i1 {tag}, i1 {flag}, i1 {boxed}"));
+            flag = result;
+        }
+        // Replace the owned comparison's release. Literals are immortal.
+        rc_op(self.b, self.reg.rc_debug, true, &x, Class::TObj);
+        let result = self.b.reg();
+        self.b.line(&format!("{result} = zext i1 {flag} to i64"));
+        Ok(Some(result))
+    }
+
+    #[crate::grows_stack]
     fn emit_app(&mut self, f: &Core, args: &[Core]) -> Result<String> {
+        if let Some(result) = self.immediate_comparison(f, args)? {
+            return Ok(result);
+        }
+        if let Core::Prim(PrimOp::Ev { op: op @ (crate::core::EvOp::TraceSite | crate::core::EvOp::TraceTail | crate::core::EvOp::CleanupSite), .. }) = f {
+            let [Core::ConstString { ctor, bytes }, Core::Int(line), Core::Int(column)] = args else {
+                return err("trace site requires a constant name and source position");
+            };
+            let id = u32::try_from(self.call_sites.len())
+                .map_err(|_| crate::Error::plain("too many trace sites in one unit"))?;
+            let address = self.string_address(ctor, bytes)?;
+            self.call_sites.push(format!(
+                "{{ ptr, i32, i32 }} {{ ptr {address}, i32 {line}, i32 {column} }}"
+            ));
+            if *op == crate::core::EvOp::TraceTail {
+                let Some((site, trips)) = &self.tail_trace else {
+                    return err("tail trace outside a loop worker");
+                };
+                let n = self.b.reg();
+                let next = self.b.reg();
+                self.b.line(&format!("store i32 {id}, ptr {site}"));
+                self.b.line(&format!("{n} = load i64, ptr {trips}"));
+                self.b.line(&format!("{next} = add i64 {n}, 1"));
+                self.b.line(&format!("store i64 {next}, ptr {trips}"));
+                return Ok("0".to_string());
+            }
+            let table = quote(&format!("{}.callsites", self.unit));
+            return Ok(rt_call(self.b, op.extern_name(), &[format!("ptr @{table}"), format!("i32 {id}")]));
+        }
         if let Core::Prim(PrimOp::Value(op)) = f {
             return self.emit_val_op(*op, args);
         }
         if let Core::Prim(op @ (PrimOp::ViewProxyNew { .. } | PrimOp::ViewProxyIs | PrimOp::ViewProxyCarrier { .. })) = f {
             return self.emit_view_proxy_op(*op, args);
+        }
+        let is_spawn_op = matches!(f, Core::Prim(PrimOp::Conc(ConcOp::Spawn)))
+            || matches!(f, Core::Global(gid, _) if gid.as_str() == "cinch.runtime.spawn");
+        if is_spawn_op && args.len() == 2 {
+            let is_deep_unique_clos = match &args[1] {
+                Core::Lam { fn_id, .. } => {
+                    self.reg.deep_unique_spawn_closures.contains(fn_id.as_str())
+                }
+                Core::Var(x) => self.deep_unique_lam_locals.contains(x),
+                _ => false,
+            };
+            if is_deep_unique_clos {
+                let scope = self.emit_expr(&args[0])?;
+                let clos = self.emit_expr(&args[1])?;
+                let sym = task_runtime_symbol(self.reg.coop_tasks, "task_spawn_unique");
+                return Ok(rt_call(self.b, &sym, &[format!("i64 {scope}"), format!("i64 {clos}")]));
+            }
         }
         // A saturated zero-field constructor application is the block, not a
         // call to the constructor's unit. The saturation test is exact: a
@@ -15807,9 +17679,9 @@ impl CoreEmitter<'_, '_> {
         if args.is_empty() {
             if let Core::Ctor(id, _) = f {
                 if !self.reg.partial_module
-                    && matches!(self.reg.ctors.get(&id.0), Some((_, 0)))
+                    && matches!(self.reg.ctors.get(id.as_str()), Some((_, 0)))
                 {
-                    return self.ctor_block(&id.0);
+                    return self.ctor_block(&id.symbol());
                 }
             }
         }
@@ -15850,6 +17722,15 @@ impl CoreEmitter<'_, '_> {
                 // narrowed call never goes to one.
                 let (sym, width) = self.reg.tail_sig(&unit, arity);
                 let (sym, cc) = self.reg.direct(&unit, sym);
+                let sym = if width == arity {
+                    self.reg
+                        .imported_inline_prims
+                        .get(unit.as_str())
+                        .map_or(sym.as_str(), String::as_str)
+                        .to_string()
+                } else {
+                    sym
+                };
                 let narrow = if width == arity {
                     self.reg.call_sig(&unit).cloned()
                 } else {
@@ -15927,17 +17808,22 @@ impl CoreEmitter<'_, '_> {
         if args.iter().any(|a| self.expr_val_size_align(a).is_some()) {
             return self.emit_indirect_apply(f, args, None);
         }
-        // Batch chained indirect applications `(f a1) a2 a3` when the outer
-        // arguments are pure atomic words (no side effects, allocations, or
-        // RC ops): `@__apply` applies stages left-to-right if `f` saturates
-        // early, and invokes multi-argument closures directly in one call.
+        // Batch indirect applications when the remaining arguments are
+        // atomic words. A retained read is also atomic: its local is live
+        // across the earlier application and emit_expr still performs the
+        // retain for the callee. Do not move drops or arbitrary Dup bodies.
+        // __apply handles early saturation in left-to-right order.
         let mut head = f;
         let mut arg_groups: Vec<&[Core]> = vec![args];
         while let Core::App(inner_f, inner_args) = head {
             let outer_atomic = arg_groups.last().is_some_and(|g| {
                 g.iter().all(|a| {
-                    matches!(a, Core::Var(_) | Core::Int(_) | Core::Bool(_) | Core::Unit)
-                        && !self.rep_wide(a)
+                    let atomic = match a {
+                        Core::Var(_) | Core::Int(_) | Core::Bool(_) | Core::Unit => true,
+                        Core::Dup(x, _, body) => matches!(&**body, Core::Var(y) if x == y),
+                        _ => false,
+                    };
+                    atomic && !self.rep_wide(a)
                         && self.expr_val_size_align(a).is_none()
                 })
             });
@@ -15980,6 +17866,7 @@ impl CoreEmitter<'_, '_> {
     /// - Anything else is an ordinary call followed by `ret`.
     /// Whether `e` is pure, total, non-allocating, non-faulting, and small
     /// enough to evaluate speculatively inside an LLVM `select`.
+    #[crate::grows_stack]
     fn select_trivial(&self, e: &Core, budget: &mut usize) -> bool {
         if *budget == 0 {
             return false;
@@ -16014,10 +17901,52 @@ impl CoreEmitter<'_, '_> {
         }
     }
 
+    fn match_scalar_eq_lit(&self, cond: &Core) -> Option<(LocalId, i64)> {
+        let Core::App(head, args) = cond else { return None };
+        let Core::Prim(PrimOp::Cmp { ty, op: CmpOp::Eq }) = &**head else { return None };
+        if !ty.is_int_like() || ty.width() > 64 || args.len() != 2 {
+            return None;
+        }
+        let (v, k) = match (&args[0], &args[1]) {
+            (Core::Var(v), Core::Int(k)) | (Core::Int(k), Core::Var(v)) => (*v, *k),
+            _ => return None,
+        };
+        if self.wide.contains(&v) || self.val_slots.contains_key(&v) || self.ptr_slots.contains_key(&v) {
+            return None;
+        }
+        Some((v, k))
+    }
+
+    fn collect_scalar_switch<'a>(&self, e: &'a Core) -> Option<(LocalId, Vec<(i64, &'a Core)>, &'a Core)> {
+        let Core::If(c0, t0, f0) = e else { return None };
+        if t0.weight.is_some() || f0.weight.is_some() {
+            return None;
+        }
+        let (scrut, k0) = self.match_scalar_eq_lit(c0)?;
+        let mut arms: Vec<(i64, &'a Core)> = vec![(k0, &t0.body)];
+        let mut seen: HashSet<i64> = HashSet::from([k0]);
+        let mut cur: &'a Core = &f0.body;
+        while let Core::If(ci, ti, fi) = cur {
+            if ti.weight.is_some() || fi.weight.is_some() {
+                break;
+            }
+            let Some((v, ki)) = self.match_scalar_eq_lit(ci) else { break };
+            if v != scrut {
+                break;
+            }
+            if seen.insert(ki) {
+                arms.push((ki, &ti.body));
+            }
+            cur = &fi.body;
+        }
+        (arms.len() >= 4).then_some((scrut, arms, cur))
+    }
+
     /// Emit `e` as a value: a destination slot the structured forms store
     /// into, then the load. Decisions, joins and the count and `let` chains
     /// in front of them deliver through [`CoreEmitter::emit_to`], so a
     /// `Jump` inside them still reaches the one destination of this value.
+    #[crate::grows_stack]
     fn emit_value(&mut self, e: &Core) -> Result<String> {
         if let Core::If(c, t, f) = e {
             if let Some(ty) = self.can_select_if(t, f) {
@@ -16048,6 +17977,7 @@ impl CoreEmitter<'_, '_> {
     /// form evaluates and settles into the destination; a `Jump` closes its
     /// block with a branch to the join's block, which settles into the same
     /// destination, so a value-position jump is not a special case.
+    #[crate::grows_stack]
     fn emit_to(&mut self, e: &Core, dest: &Dest) -> Result<()> {
         if matches!(dest, Dest::Ret) {
             if let Some((sz, al)) = self.val_ret {
@@ -16062,7 +17992,7 @@ impl CoreEmitter<'_, '_> {
                     ValueAbi::SmallWord => {
                         let buf = self.b.alloca_bytes(8, al.max(8));
                         self.b.line(&format!("store i64 0, ptr {buf}, align 8"));
-                        self.emit_val_into_sa(e, &buf, (sz, al))?;
+                        self.emit_val_result(e, &buf, (sz, al))?;
                         if !self.b.terminated {
                             let r = self.b.reg();
                             self.b.line(&format!("{r} = load i64, ptr {buf}, align 8"));
@@ -16073,7 +18003,7 @@ impl CoreEmitter<'_, '_> {
                     ValueAbi::SmallPair => {
                         let buf = self.b.alloca_bytes(16, al.max(8));
                         emit_val_memset_zero(self.b, &buf, 16, 8);
-                        self.emit_val_into_sa(e, &buf, (sz, al))?;
+                        self.emit_val_result(e, &buf, (sz, al))?;
                         if !self.b.terminated {
                             let r = self.b.reg();
                             self.b.line(&format!("{r} = load {{ i64, i64 }}, ptr {buf}, align 8"));
@@ -16082,7 +18012,7 @@ impl CoreEmitter<'_, '_> {
                         }
                     }
                     ValueAbi::Indirect { .. } => {
-                        self.emit_val_into_sa(e, "%sret", (sz, al))?;
+                        self.emit_val_result(e, "%sret", (sz, al))?;
                         if !self.b.terminated {
                             self.settle_tokens(0);
                             self.b.line("ret void");
@@ -16171,8 +18101,8 @@ impl CoreEmitter<'_, '_> {
             }
             Core::Reuse { ctor, args, .. } if matches!(dest, Dest::Sum { .. }) => {
                 let Dest::Sum { csr, .. } = dest else { unreachable!() };
-                let Some(arm) = csr.arm(&ctor.0).cloned() else {
-                    return err(format!("internal error: unboxed sum leaf in {} builds unexpected ctor {}", self.unit, ctor.0));
+                let Some(arm) = csr.arm(&ctor.symbol()).cloned() else {
+                    return err(format!("internal error: unboxed sum leaf in {} builds unexpected ctor {}", self.unit, ctor.symbol()));
                 };
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -16184,8 +18114,8 @@ impl CoreEmitter<'_, '_> {
             }
             Core::Ctor(id, _) if matches!(dest, Dest::Sum { .. }) => {
                 let Dest::Sum { csr, .. } = dest else { unreachable!() };
-                let Some(arm) = csr.arm(&id.0).cloned() else {
-                    return err(format!("internal error: unboxed sum leaf in {} builds unexpected nullary ctor {}", self.unit, id.0));
+                let Some(arm) = csr.arm(&id.symbol()).cloned() else {
+                    return err(format!("internal error: unboxed sum leaf in {} builds unexpected nullary ctor {}", self.unit, id.symbol()));
                 };
                 self.settle_tokens(dest.base());
                 dest.settle_sum(self.b, arm.tag, &[]);
@@ -16209,15 +18139,7 @@ impl CoreEmitter<'_, '_> {
                     }
                     Some((unit, _)) if self.reg.csr.get(&unit) == Some(csr) => {
                         let r = self.call_sum(&unit, args)?;
-                        let ty = csr.ty();
-                        let tag = self.b.reg();
-                        self.b.line(&format!("{tag} = extractvalue {ty} {r}, 0"));
-                        let mut vals = Vec::with_capacity(csr.words);
-                        for i in 0..csr.words {
-                            let w = self.b.reg();
-                            self.b.line(&format!("{w} = extractvalue {ty} {r}, {}", i + 1));
-                            vals.push(w);
-                        }
+                        let (tag, vals) = csr.unpack(self.b, &r);
                         self.settle_tokens(dest.base());
                         if let Dest::Sum { tag_slot, slots, label, .. } = dest {
                             self.b.line(&format!("store i8 {tag}, ptr {tag_slot}"));
@@ -16253,8 +18175,8 @@ impl CoreEmitter<'_, '_> {
             }
             Core::Ctor(id, _) if matches!(dest, Dest::Ret) && self.csr.is_some() => {
                 let csr = self.csr.clone().unwrap();
-                let Some(arm) = csr.arm(&id.0) else {
-                    return err(format!("internal error: small-sum {} returns unexpected nullary ctor {}", self.unit, id.0));
+                let Some(arm) = csr.arm(&id.symbol()) else {
+                    return err(format!("internal error: small-sum {} returns unexpected nullary ctor {}", self.unit, id.symbol()));
                 };
                 self.settle_tokens(dest.base());
                 self.ret_sum(arm.tag, &[]);
@@ -16262,8 +18184,8 @@ impl CoreEmitter<'_, '_> {
             }
             Core::Reuse { ctor, args, .. } if matches!(dest, Dest::Ret) && self.csr.is_some() => {
                 let csr = self.csr.clone().unwrap();
-                let Some(arm) = csr.arm(&ctor.0) else {
-                    return err(format!("internal error: small-sum {} reuses unexpected ctor {}", self.unit, ctor.0));
+                let Some(arm) = csr.arm(&ctor.symbol()) else {
+                    return err(format!("internal error: small-sum {} reuses unexpected ctor {}", self.unit, ctor.symbol()));
                 };
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -16276,8 +18198,8 @@ impl CoreEmitter<'_, '_> {
             // A product result's leaf never needs the cell: the fields are
             // the result, and the kept cell is freed with the other tokens.
             Core::Reuse { ctor, args, .. } if matches!(dest, Dest::Ret) && self.cpr.is_some() => {
-                if self.cpr.as_ref().is_some_and(|c| c.ctor != ctor.0) {
-                    return err(format!("internal error: a product result of {} reuses a cell for {}", self.unit, ctor.0));
+                if self.cpr.as_ref().is_some_and(|c| c.ctor != ctor.symbol()) {
+                    return err(format!("internal error: a product result of {} reuses a cell for {}", self.unit, ctor.symbol()));
                 }
                 let mut vals = Vec::with_capacity(args.len());
                 for a in args {
@@ -16288,7 +18210,7 @@ impl CoreEmitter<'_, '_> {
                 Ok(())
             }
             Core::Reuse { token, ctor, args, already_set } => {
-                let w = self.emit_reuse(*token, &ctor.0, args, already_set)?;
+                let w = self.emit_reuse(*token, &ctor.symbol(), args, already_set)?;
                 self.settle_tokens(dest.base());
                 if matches!(dest, Dest::Ret) {
                     self.finish_ret_word(&w);
@@ -16297,7 +18219,8 @@ impl CoreEmitter<'_, '_> {
                 }
                 Ok(())
             }
-            Core::Release { block, moved, rest, token, body } => {
+            Core::Release(rel) => {
+                let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
                 self.with_release(*block, moved, rest, *token, |this| this.emit_to(body, dest))
             }
             Core::If(c, t, f) => {
@@ -16316,6 +18239,28 @@ impl CoreEmitter<'_, '_> {
                         dest.settle(self.b, &sel, self.ret);
                         return Ok(());
                     }
+                }
+                if let Some((scrut, arms, default_body)) = self.collect_scalar_switch(e) {
+                    let sv = self.emit_expr(&Core::Var(scrut))?;
+                    let ldefault = self.b.label();
+                    let mut sw = format!("switch i64 {sv}, label %{ldefault} [");
+                    let mut arm_labels = Vec::with_capacity(arms.len());
+                    for (k, _) in &arms {
+                        let l = self.b.label();
+                        sw.push_str(&format!("\n  i64 {k}, label %{l}"));
+                        arm_labels.push(l);
+                    }
+                    sw.push_str("\n]");
+                    self.b.line(&sw);
+                    let depth = self.pending.len();
+                    for ((_, body), l) in arms.into_iter().zip(arm_labels) {
+                        self.pending.truncate(depth);
+                        self.b.start(&l);
+                        self.emit_to(body, dest)?;
+                    }
+                    self.pending.truncate(depth);
+                    self.b.start(&ldefault);
+                    return self.emit_to(default_body, dest);
                 }
                 let cv = self.emit_expr(c)?;
                 let cmp = self.b.reg();
@@ -16400,7 +18345,9 @@ impl CoreEmitter<'_, '_> {
             Core::App(f, args) if matches!(dest, Dest::Ret) => {
                 let direct = self.known_unit(f).filter(|(_, arity)| *arity == args.len());
                 match direct {
-                    Some((unit, _)) if unit == self.unit && !self.reg.val_sigs.contains_key(&self.unit) => {
+                    Some((unit, _))
+                        if unit == self.unit && (self.val_self_loop || !self.reg.val_sigs.contains_key(&self.unit)) =>
+                    {
                         self.emit_self_tail_jump(args, dest.base())
                     }
                     // A product result's own constructor: its fields are
@@ -16657,6 +18604,7 @@ impl CoreEmitter<'_, '_> {
                             && !self.reg.cpr.contains_key(&unit)
                             && !self.reg.val_sigs.contains_key(&unit)
                             && !self.reg.csr.contains_key(&unit)
+                            && !self.reg.imported_inline_prims.contains_key(&unit)
                             && self.reg.tail_sig(&unit, arity).1 == self.width
                             // `musttail` needs the callee's prototype to be
                             // the caller's exactly, parameters included, so
@@ -16677,6 +18625,7 @@ impl CoreEmitter<'_, '_> {
                             vals.push(self.emit_expr(a)?);
                         }
                         let (sym, width) = self.reg.tail_sig(&unit, arity);
+                        let (sym, _) = self.reg.direct(&unit, sym);
                         let args = match self.reg.call_sig(&unit) {
                             None => padded_args(&vals, width),
                             Some(sig) => {
@@ -16781,7 +18730,7 @@ impl CoreEmitter<'_, '_> {
                 self.unit,
                 std::mem::discriminant(other)
             )),
-            other if matches!(dest, Dest::Ret) && (self.cpr.is_some() || self.csr.is_some()) => err(format!(
+            _other if matches!(dest, Dest::Ret) && (self.cpr.is_some() || self.csr.is_some()) => err(format!(
                 "internal error: {} returns an unboxed aggregate, and one of its tail leaves does not build it",
                 self.unit
             )),
@@ -16853,24 +18802,43 @@ impl CoreEmitter<'_, '_> {
         Ok(site)
     }
 
+    #[crate::grows_stack]
     fn emit_self_tail_jump(&mut self, args: &[Core], base: usize) -> Result<()> {
         // The self tail call: arguments first (a
         // cross-assignment like `sum (acc + n) (n - 1)`
         // must not clobber a slot mid-update), then the
         // parameter slots, then the jump.
+        //
+        // A value-record argument is built in a temporary of its own for
+        // the same reason: it may read the parameters it replaces. The
+        // temporaries are entry-block slots, so a loop reuses them.
         let mut vals = Vec::with_capacity(args.len());
+        let mut records = Vec::new();
         for (i, a) in args.iter().enumerate() {
-            if self.ptr_slots.contains_key(&LocalId(i)) {
+            if let Some((slot, sa)) = self.val_slots.get(&LocalId(i)).cloned() {
+                let tmp = self.b.alloca_bytes(sa.0.max(1), sa.1.max(1));
+                self.emit_val_into_sa(a, &tmp, sa)?;
+                records.push((slot, tmp, sa.0));
+                vals.push(String::new());
+            } else if self.ptr_slots.contains_key(&LocalId(i)) {
                 vals.push(self.emit_as_ptr(a)?);
             } else {
                 vals.push(self.emit_expr(a)?);
             }
+        }
+        for (slot, tmp, size) in records {
+            emit_val_memcpy(self.b, &slot, &tmp, size, 1);
         }
         self.store_self_tail_vals(&vals, base)
     }
 
     fn store_self_tail_vals(&mut self, vals: &[String], base: usize) -> Result<()> {
         for (i, v) in vals.iter().enumerate() {
+            if self.val_slots.contains_key(&LocalId(i)) {
+                // A value-record parameter: the caller has already copied
+                // the new record over its slot.
+                continue;
+            }
             if let Some(pslot) = self.ptr_slots.get(&LocalId(i)).cloned() {
                 self.b.line(&format!("store ptr {v}, ptr {pslot}"));
             } else {
@@ -16904,11 +18872,12 @@ impl CoreEmitter<'_, '_> {
             | Core::Global(..)
             | Core::ConstSym(_)
             | Core::ConstString { .. } => true,
-            Core::Ctor(id, _) => self.reg.ctors.get(&id.0).is_some_and(|(_, fields)| *fields == 0),
+            Core::Ctor(id, _) => self.reg.ctors.get(id.as_str()).is_some_and(|(_, fields)| *fields == 0),
             _ => false,
         }
     }
 
+    #[crate::grows_stack]
     fn trmc_mentions(e: &Core, id: LocalId) -> bool {
         match e {
             Core::Var(v) => *v == id,
@@ -16919,7 +18888,7 @@ impl CoreEmitter<'_, '_> {
             Core::Reuse { token, args, .. } => {
                 *token == id || args.iter().any(|a| Self::trmc_mentions(a, id))
             }
-            Core::Release { token, body, .. } => *token == Some(id) || Self::trmc_mentions(body, id),
+            Core::Release(rel) => { let crate::core::CoreRelease { token, body, ..  } = &**rel; *token == Some(id) || Self::trmc_mentions(body, id) },
             Core::BoxInit(v, x, _) | Core::LazyInit(v, x) | Core::RefSet(v, x, _) => {
                 *v == id || Self::trmc_mentions(x, id)
             }
@@ -16948,6 +18917,7 @@ impl CoreEmitter<'_, '_> {
         Some((desc, fields))
     }
 
+    #[crate::grows_stack]
     fn is_trmc_self_call<'x>(&self, e: &'x Core) -> Option<&'x [Core]> {
         // Source lowering shares strict arguments in lets and inserts counted
         // ownership operations before the residual call. These prefixes must
@@ -17033,13 +19003,13 @@ impl CoreEmitter<'_, '_> {
                 let Core::Ctor(cid, _) = &**cf else {
                     return None;
                 };
-                Some((None, cid.0.clone(), cargs))
+                Some((None, cid.to_string(), cargs))
             }
             Core::Reuse { token, ctor, args: cargs, already_set } => {
                 if !self.bound.contains(token) {
                     return None;
                 }
-                Some((Some((*token, already_set)), ctor.0.clone(), cargs))
+                Some((Some((*token, already_set)), ctor.to_string(), cargs))
             }
             _ => None,
         }
@@ -17102,6 +19072,7 @@ impl CoreEmitter<'_, '_> {
         }
     }
 
+    #[crate::grows_stack]
     fn has_trmc_site(&self, e: &Core) -> bool {
         if self.match_trmc_step(e).is_some() {
             return true;
@@ -17109,8 +19080,8 @@ impl CoreEmitter<'_, '_> {
         match e {
             Core::Let(_, _, _, b)
             | Core::Dup(_, _, b)
-            | Core::Drop(_, _, b)
-            | Core::Release { body: b, .. } => self.has_trmc_site(b),
+            | Core::Drop(_, _, b) => self.has_trmc_site(b),
+            Core::Release(rel) => { let b = &rel.body; self.has_trmc_site(b) },
             Core::If(_, t, f) => self.has_trmc_site(&t.body) || self.has_trmc_site(&f.body),
             Core::Case { alts, .. } => alts.iter().any(|a| self.has_trmc_site(&a.body)),
             Core::Join { body, rest, .. } => {
@@ -17119,6 +19090,7 @@ impl CoreEmitter<'_, '_> {
             _ => false,
         }
     }
+    #[crate::grows_stack]
     fn emit_trmc_arg_prefix(&mut self, expr: &Core) -> Result<()> {
         match expr {
             Core::Let(local, _, value, body) => {
@@ -17136,6 +19108,7 @@ impl CoreEmitter<'_, '_> {
     }
 
 
+    #[crate::grows_stack]
     fn emit_trmc_step(&mut self, step: &TrmcStep<'_>, base: usize) -> Result<()> {
         let Some((root_slot, hole_slot)) = self.trmc.clone() else {
             return err("internal error: TRMC step emitted without TRMC slots");
@@ -17163,7 +19136,7 @@ impl CoreEmitter<'_, '_> {
             }
             None => {
                 let fresh = self.b.reg();
-                self.b.line(&ctor_alloc_call(&fresh, 8 * step.fields, step.desc));
+                self.b.line(&ctor_alloc_call(self.reg, &fresh, 8 * step.fields, step.desc));
                 for (i, v) in field_vals.iter().enumerate() {
                     self.b.store_at(&fresh, 8 * i, v);
                 }
@@ -17215,6 +19188,7 @@ impl CoreEmitter<'_, '_> {
     }
 
     /// The value a tail position delivers: the function's return.
+    #[crate::grows_stack]
     fn emit_tail(&mut self, e: &Core) -> Result<()> {
         self.emit_to(e, &Dest::Ret)
     }
@@ -17243,6 +19217,11 @@ impl CoreEmitter<'_, '_> {
     /// Return `(tag, vals)` as this small-sum result's aggregate.
     fn ret_sum(&mut self, tag: usize, vals: &[String]) {
         let Some(csr) = self.csr.clone() else { return };
+        if let Some((empty, sentinel)) = csr.niche {
+            let word = if tag == empty { sentinel.to_string() } else { vals[0].clone() };
+            self.b.line(&format!("ret i64 {word}"));
+            return;
+        }
         let ty = csr.ty();
         let mut agg = self.b.reg();
         self.b.line(&format!("{agg} = insertvalue {ty} poison, i8 {tag}, 0"));
@@ -17256,6 +19235,7 @@ impl CoreEmitter<'_, '_> {
     }
 
     /// Call small-sum `unit`'s body with `args`, answering the aggregate register.
+    #[crate::grows_stack]
     fn call_sum(&mut self, unit: &str, args: &[Core]) -> Result<String> {
         let mut vals = Vec::with_capacity(args.len());
         for a in args {
@@ -17271,13 +19251,14 @@ impl CoreEmitter<'_, '_> {
         let ty = self.reg.csr[unit].ty();
         let cc = if self.reg.tailcc.contains(unit) { "tailcc " } else { "" };
         let r = self.b.reg();
-        self.b.line(&format!("{r} = call {cc}{ty} @{}({})", quote(&tailcc_body(unit)), typed.join(", ")));
+        self.b.line(&format!("{r} = call {cc}{ty} @{}({})", quote(&tailcc_body(&self.reg.tail_sig(unit, args.len()).0)), typed.join(", ")));
         Ok(r)
     }
 
     /// `let x = f args in body` where `f` returns a product ([`Cpr`]) or small
     /// sum ([`Csr`]) and `body` only takes `x` apart: call `f`'s body, keep the
     /// field values in slots, and never build the block. Answers whether it did.
+    #[crate::grows_stack]
     fn virtual_let(&mut self, x: LocalId, v: &Core, body: &Core) -> Result<bool> {
         if self.frame_site(x).is_some() {
             return Ok(false);
@@ -17317,6 +19298,7 @@ impl CoreEmitter<'_, '_> {
 
     /// Call product-result `unit`'s body with `args`, answering the
     /// aggregate register.
+    #[crate::grows_stack]
     fn call_product(&mut self, unit: &str, args: &[Core]) -> Result<String> {
         let sig = self.reg.narrow_sigs.get(unit).cloned();
         let mut typed = Vec::with_capacity(args.len());
@@ -17338,6 +19320,91 @@ impl CoreEmitter<'_, '_> {
         Ok(r)
     }
 
+    fn emit_con_fields(
+        &mut self,
+        sp: &str,
+        tag: usize,
+        fields: &[LocalId],
+        con_classes: &HashMap<usize, &[Class]>,
+    ) -> Result<()> {
+        let classes = con_classes.get(&tag).filter(|c| c.len() == fields.len());
+        let offsets = match classes {
+            Some(c) => field_offsets(c),
+            None => (0..fields.len()).map(|i| i * 8).collect(),
+        };
+        for (i, x) in fields.iter().enumerate() {
+            if !self.bound.contains(x) {
+                return err(format!("pattern binds unknown local {}", x.0));
+            }
+            if let Some((sz, al)) = classes.and_then(|c| c[i].val_layout()) {
+                let buf = self.b.alloca_bytes(val_alloc_size(sz, al), al.max(8));
+                self.has_local_alloca = true;
+                let src = if offsets[i] == 0 {
+                    sp.to_string()
+                } else {
+                    self.b.gep(sp, offsets[i])
+                };
+                emit_val_memcpy(self.b, &buf, &src, sz, 1);
+                self.val_slots.insert(*x, (buf, (sz, al)));
+                continue;
+            }
+            let ty = self.local_ty(*x);
+            if (ty == "i128") != classes.is_some_and(|c| c[i] == Class::Wide) {
+                return err(format!(
+                    "{}: a pattern binder's width disagrees with its field's class (design/wide-scalars.md)",
+                    self.unit
+                ));
+            }
+            let w = if ty == "i128" {
+                let at = self.b.gep(sp, offsets[i]);
+                let r = self.b.reg();
+                self.b.line(&format!("{r} = load i128, ptr {at}, align 8"));
+                r
+            } else {
+                self.b.load_at(sp, offsets[i])
+            };
+            let s = self.slot(*x);
+            self.b.line(&format!("store {ty} {w}, ptr {s}"));
+        }
+        Ok(())
+    }
+
+    #[crate::grows_stack]
+    fn emit_con_arm(
+        &mut self,
+        sp: &str,
+        tag: usize,
+        fields: &[LocalId],
+        con_classes: &HashMap<usize, &[Class]>,
+        scrut: &Core,
+        scrut_raw: bool,
+        scrut_wide: bool,
+        rhs: &Core,
+        dest: &Dest,
+    ) -> Result<()> {
+        self.emit_con_fields(sp, tag, fields, con_classes)?;
+        let classes = con_classes.get(&tag).filter(|c| c.len() == fields.len());
+        let prev_ctor = match (scrut, classes) {
+            (Core::Var(sid), Some(c)) if !scrut_raw && !scrut_wide => {
+                Some((*sid, self.case_ctors.insert(*sid, (tag, c.to_vec()))))
+            }
+            _ => None,
+        };
+        let arm_res = self.emit_to(rhs, dest);
+        if let Some((sid, old)) = prev_ctor {
+            match old {
+                Some(v) => {
+                    self.case_ctors.insert(sid, v);
+                }
+                None => {
+                    self.case_ctors.remove(&sid);
+                }
+            }
+        }
+        arm_res
+    }
+
+    #[crate::grows_stack]
     fn emit_case_to(&mut self, scrut: &Core, alts: &[CAlt<Core>], dest: &Dest) -> Result<()> {
         // A product result that was never boxed: one alternative, whose
         // binders take the field values ([`CoreEmitter::virtual_let`]
@@ -17448,10 +19515,10 @@ impl CoreEmitter<'_, '_> {
             }
             sp
         };
-        let mut cons: Vec<(usize, &Vec<LocalId>, &Core, Option<u32>)> = Vec::new();
+        let mut cons: Vec<(usize, &[LocalId], &Core, Option<u32>)> = Vec::new();
         // Each constructor alternative's field classes, by tag: a wide
         // field is two payload words and an `i128` binder.
-        let mut con_classes: HashMap<usize, &Vec<Class>> = HashMap::new();
+        let mut con_classes: HashMap<usize, &[Class]> = HashMap::new();
         let mut default: Option<(Option<LocalId>, &Core, Option<u32>)> = None;
         for a in alts {
             match &a.pat {
@@ -17459,8 +19526,8 @@ impl CoreEmitter<'_, '_> {
                     if cons.iter().any(|(t, _, _, _)| t == tag) {
                         return err(format!("duplicate case tag {tag}"));
                     }
-                    con_classes.insert(*tag, classes);
-                    cons.push((*tag, fields, &a.body, a.weight));
+                    con_classes.insert(*tag, classes.as_slice());
+                    cons.push((*tag, fields.as_slice(), &a.body, a.weight));
                 }
                 CPat::Var(x, _) => {
                     if default.is_some() {
@@ -17477,12 +19544,10 @@ impl CoreEmitter<'_, '_> {
             }
         }
 
-        let ldefault = self.b.label();
-        if cons.is_empty() {
-            // Defaults alone never read the scrutinee: it may be an
-            // immediate, which has no header to read a tag from.
-            self.b.line(&format!("br label %{ldefault}"));
-        }
+        let has_open_tags = cons
+            .iter()
+            .any(|(tag, _, _, _)| self.reg.open_tag_syms_by_placeholder.contains_key(tag));
+        let single_irrefutable_con = cons.len() == 1 && default.is_none() && !has_open_tags;
         let (sp, tagv) = if cons.is_empty() {
             (sp, String::new())
         } else if scrut_raw {
@@ -17519,98 +19584,100 @@ impl CoreEmitter<'_, '_> {
                 "{tag_phi} = phi i64 [ {tag_forced}, %{lforced_end} ], [ {tag0}, %{lreal} ]"
             ));
             (sp_phi, tag_phi)
+        } else if single_irrefutable_con {
+            // Single irrefutable constructor arm with no default: skip loading
+            // the constructor tag and elide the switch/default block.
+            (sp, String::new())
         } else {
             let tag = ctor_tag(&mut self.b, &sp, self.reg.escapes());
             (sp, tag)
         };
+        if single_irrefutable_con {
+            let (tag, fields, rhs, _) = cons[0];
+            return self.emit_con_arm(
+                &sp,
+                tag,
+                fields,
+                &con_classes,
+                scrut,
+                scrut_raw,
+                scrut_wide,
+                rhs,
+                dest,
+            );
+        }
+        let ldefault = self.b.label();
+        if cons.is_empty() {
+            // Defaults alone never read the scrutinee: it may be an
+            // immediate, which has no header to read a tag from.
+            self.b.line(&format!("br label %{ldefault}"));
+        }
         let mut alt_labels = Vec::with_capacity(cons.len());
-        let mut sw = format!("switch i64 {tagv}, label %{ldefault} [");
-        for (tag, _, _, _) in &cons {
-            let l = self.b.label();
-            sw.push_str(&format!("\n  i64 {tag}, label %{l}"));
-            alt_labels.push(l);
-        }
-        sw.push_str("\n]");
-        // Branch weights (attribute annotations specification
-        // section 3.1): one weight per successor, and the default is always case
-        // #0 of an LLVM switch, so it is the first weight. The run-out
-        // path of a covered match carries weight 0.
-        let fully = !cons.is_empty()
-            && cons.iter().all(|(_, _, _, w)| w.is_some())
-            && default
-                .as_ref()
-                .map(|(_, _, w)| w.is_some())
-                .unwrap_or(true);
-        if fully {
-            let mut ws = vec![default.as_ref().and_then(|(_, _, w)| *w).unwrap_or(0)];
-            for (_, _, _, w) in &cons {
-                ws.push(w.unwrap_or(0));
+        if has_open_tags {
+            for _ in &cons {
+                alt_labels.push(self.b.label());
             }
-            sw.push_str(&format!(", !prof {}", self.reg.branch_weights(&ws)));
-        }
-        if !cons.is_empty() {
-            self.b.line(&sw);
+            for (idx, ((tag, _, _, _), l)) in cons.iter().zip(&alt_labels).enumerate() {
+                let cmp_rhs = if let Some(tsym) = self.reg.open_tag_syms_by_placeholder.get(tag) {
+                    let loaded = self.b.reg();
+                    self.b.line(&format!("{loaded} = load i64, ptr @{tsym}, align 8"));
+                    loaded
+                } else {
+                    tag.to_string()
+                };
+                let hit = self.b.reg();
+                self.b.line(&format!("{hit} = icmp eq i64 {tagv}, {cmp_rhs}"));
+                if idx + 1 == cons.len() {
+                    self.b.line(&format!("br i1 {hit}, label %{l}, label %{ldefault}"));
+                } else {
+                    let lnext = self.b.label();
+                    self.b.line(&format!("br i1 {hit}, label %{l}, label %{lnext}"));
+                    self.b.start(&lnext);
+                }
+            }
+        } else {
+            let mut sw = format!("switch i64 {tagv}, label %{ldefault} [");
+            for (tag, _, _, _) in &cons {
+                let l = self.b.label();
+                sw.push_str(&format!("\n  i64 {tag}, label %{l}"));
+                alt_labels.push(l);
+            }
+            sw.push_str("\n]");
+            // Branch weights (attribute annotations specification
+            // section 3.1): one weight per successor, and the default is always case
+            // #0 of an LLVM switch, so it is the first weight. The run-out
+            // path of a covered match carries weight 0.
+            let fully = !cons.is_empty()
+                && cons.iter().all(|(_, _, _, w)| w.is_some())
+                && default
+                    .as_ref()
+                    .map(|(_, _, w)| w.is_some())
+                    .unwrap_or(true);
+            if fully {
+                let mut ws = vec![default.as_ref().and_then(|(_, _, w)| *w).unwrap_or(0)];
+                for (_, _, _, w) in &cons {
+                    ws.push(w.unwrap_or(0));
+                }
+                sw.push_str(&format!(", !prof {}", self.reg.branch_weights(&ws)));
+            }
+            if !cons.is_empty() {
+                self.b.line(&sw);
+            }
         }
 
         for ((tag, fields, rhs, _), l) in cons.iter().zip(&alt_labels) {
             self.b.start(l);
-            let classes = con_classes.get(tag).filter(|c| c.len() == fields.len());
-            let offsets = match classes {
-                Some(c) => field_offsets(c),
-                None => (0..fields.len()).map(|i| i * 8).collect(),
-            };
-            for (i, x) in fields.iter().enumerate() {
-                if !self.bound.contains(x) {
-                    return err(format!("pattern binds unknown local {}", x.0));
-                }
-                if let Some((sz, al)) = classes.and_then(|c| c[i].val_layout()) {
-                    let buf = self.b.alloca_bytes(val_alloc_size(sz, al), al.max(8));
-                    self.has_local_alloca = true;
-                    let src = if offsets[i] == 0 {
-                        sp.clone()
-                    } else {
-                        self.b.gep(&sp, offsets[i])
-                    };
-                    emit_val_memcpy(self.b, &buf, &src, sz, 1);
-                    self.val_slots.insert(*x, (buf, (sz, al)));
-                    continue;
-                }
-                let ty = self.local_ty(*x);
-                if (ty == "i128") != classes.is_some_and(|c| c[i] == Class::Wide) {
-                    return err(format!(
-                        "{}: a pattern binder's width disagrees with its field's class (design/wide-scalars.md)",
-                        self.unit
-                    ));
-                }
-                let w = if ty == "i128" {
-                    let at = self.b.gep(&sp, offsets[i]);
-                    let r = self.b.reg();
-                    self.b.line(&format!("{r} = load i128, ptr {at}, align 8"));
-                    r
-                } else {
-                    self.b.load_at(&sp, offsets[i])
-                };
-                let s = self.slot(*x);
-                self.b.line(&format!("store {ty} {w}, ptr {s}"));
-            }
-            let prev_ctor = match (scrut, classes) {
-                (Core::Var(sid), Some(c)) if !scrut_raw && !scrut_wide => {
-                    Some((*sid, self.case_ctors.insert(*sid, (*tag, (*c).clone()))))
-                }
-                _ => None,
-            };
-            let arm_res = self.emit_to(rhs, dest);
-            if let Some((sid, old)) = prev_ctor {
-                match old {
-                    Some(v) => {
-                        self.case_ctors.insert(sid, v);
-                    }
-                    None => {
-                        self.case_ctors.remove(&sid);
-                    }
-                }
-            }
-            arm_res?;
+            self.emit_con_arm(
+                &sp,
+                *tag,
+                fields,
+                &con_classes,
+                scrut,
+                scrut_raw,
+                scrut_wide,
+                rhs,
+                dest,
+            )?;
         }
 
         self.b.start(&ldefault);
@@ -17633,24 +19700,10 @@ impl CoreEmitter<'_, '_> {
                 self.emit_to(rhs, dest)?;
             }
             None => {
-                // The checker enforces coverage; an unmatched tag has no
-                // continuation, so the enclosing function returns 0 (or
-                // unreachable for a `ValSlot`). The return leaves every
-                // `Release` in scope, so it settles their tokens first.
-                self.settle_tokens(dest.base());
-                match dest {
-                    Dest::ValSlot { .. } => self.b.line("unreachable"),
-                    _ => match (&self.cpr, &self.csr, self.val_ret) {
-                        (Some(cpr), _, _) => self.b.line(&format!("ret {} zeroinitializer", cpr.ty())),
-                        (None, Some(csr), _) => self.b.line(&format!("ret {} zeroinitializer", csr.ty())),
-                        (None, None, Some((sz, al))) => match ValueAbi::of_size_align(sz, al) {
-                            ValueAbi::Zero | ValueAbi::SmallWord => self.b.line("ret i64 0"),
-                            ValueAbi::SmallPair => self.b.line("ret { i64, i64 } zeroinitializer"),
-                            ValueAbi::Indirect { .. } => self.b.line("ret void"),
-                        },
-                        (None, None, None) => self.b.line(&format!("ret {} 0", self.ret.ty())),
-                    },
-                }
+                // The checker enforces coverage; an unmatched tag is statically
+                // unreachable (matching Stage 3's `switchmiss: unreachable`),
+                // letting LLVM fold subset switches into simple compares.
+                self.b.line("unreachable");
             }
         }
 
@@ -17710,6 +19763,7 @@ mod tests {
     /// Emit `program`, compile and link the module with clang
     /// (`CINCH_CLANG`, else `clang` on PATH) against the runtime
     /// staticlib, run the binary and return its process exit code.
+    #[crate::grows_stack]
     fn run(name: &str, program: &Program) -> i32 {
         // `emit` compiles for the native profile, which reclaims: the
         // program gets its count operations exactly as a driver build does.
@@ -17756,7 +19810,7 @@ mod tests {
     }
 
     fn gid(s: &str) -> GlobalId {
-        GlobalId(s.to_string())
+        GlobalId::from_interned(s.into())
     }
 
     fn fndef(id: &str, ps: &[&str], body: Core) -> FnDef {
@@ -17887,8 +19941,8 @@ mod tests {
     /// Construct the complete real Option inventory before any pruning.
     fn option_inventory() -> Program {
         Program::from_functions(vec![
-            builtin_ctor("Data.Core.None", crate::known::OPTION, 0, 0),
-            builtin_ctor("Data.Core.Some", crate::known::OPTION, 1, 1),
+            builtin_ctor("data/core.None", crate::known::OPTION, 0, 0),
+            builtin_ctor("data/core.Some", crate::known::OPTION, 1, 1),
         ])
     }
 
@@ -17898,20 +19952,20 @@ mod tests {
     fn builtin_inventory_distinguishes_pruning_from_incomplete_untrusted_core() {
         let mut checked = option_inventory();
         checked.certify_builtin_constructors().unwrap();
-        checked.fns.retain(|unit| unit.id.0 == "Data.Core.None");
-        Registry::build(&checked, 8, true, &OnceCell::new()).unwrap();
+        checked.fns.retain(|unit| unit.id.symbol() == "data/core.None");
+        Registry::build(&checked, 8, Some("x86_64"), &OnceCell::new()).unwrap();
         let dump = crate::coretext::print(
             &checked,
             crate::coretext::Stage::Lowered,
             &crate::core::TargetProfile::native(),
             &"0".repeat(64),
         );
-        assert!(dump.contains("@ctor(0, 0, Data.Core.Option)"));
+        assert!(dump.contains("@ctor(0, 0, 'data/core.Option')"));
         assert!(!dump.contains("checked_builtin_constructors"));
         crate::coretext::verify(&dump).expect("a valid pruned lowered dump still verifies");
         assert!(crate::coretext::diff(&dump, &dump).is_none());
         let independent = Program::from_functions(checked.fns.clone());
-        let error = Registry::build(&independent, 8, true, &OnceCell::new()).err().unwrap();
+        let error = Registry::build(&independent, 8, Some("x86_64"), &OnceCell::new()).err().unwrap();
         assert!(
             error
                 .message
@@ -17921,7 +19975,7 @@ mod tests {
         let mut missing_zero_tag = option_inventory();
         missing_zero_tag
             .fns
-            .retain(|unit| unit.id.0 == "Data.Core.Some");
+            .retain(|unit| unit.id.symbol() == "data/core.Some");
         assert!(check_builtin_constructors(&missing_zero_tag).is_err());
     }
 
@@ -17929,7 +19983,7 @@ mod tests {
     #[test]
     fn builtin_inventory_rejects_malformed_some_before_pruning() {
         let mut program = option_inventory();
-        program.fns[1] = builtin_ctor("Data.Core.Some", crate::known::OPTION, 1, 2);
+        program.fns[1] = builtin_ctor("data/core.Some", crate::known::OPTION, 1, 2);
         program.fns.push(thunk("Main.main", n(0)));
         program.main = Some(gid("Main.main"));
         let error = crate::core::optimize(&program, &crate::core::TargetProfile::native())
@@ -17942,7 +19996,7 @@ mod tests {
                 .contains("complete constructor inventory required"),
             "{error}"
         );
-        assert!(program.fns.iter().any(|unit| unit.id.0 == "Data.Core.Some"));
+        assert!(program.fns.iter().any(|unit| unit.id.symbol() == "data/core.Some"));
     }
 
     /// Valid declaration provenance never excuses a later counterfeit name,
@@ -17955,23 +20009,23 @@ mod tests {
             let mut changed = checked.clone();
             let some = &mut changed.fns[1];
             match variant {
-                0 => some.id.0 = "Data.Core.Impostor".into(),
+                0 => some.id = crate::core::GlobalId::from_parts("data/core", "Impostor"),
                 1 => some.repr.data = Some("Main.Impostor".into()),
                 2 => some.ctor = Some((0, 1)),
-                3 => *some = builtin_ctor("Data.Core.Some", crate::known::OPTION, 1, 2),
+                3 => *some = builtin_ctor("data/core.Some", crate::known::OPTION, 1, 2),
                 4 => some.params.clear(),
                 _ => unreachable!(),
             }
             assert!(
-                Registry::build(&changed, 8, true, &OnceCell::new()).is_err(),
+                Registry::build(&changed, 8, Some("x86_64"), &OnceCell::new()).is_err(),
                 "variant {variant}"
             );
         }
         let mut representation_copy = checked.clone();
-        representation_copy.fns[1].id.0.push_str("@W");
+        representation_copy.fns[1].id = crate::core::GlobalId::new(format!("{}@W", representation_copy.fns[1].id));
         representation_copy.fns[1].repr.fields = vec![Class::Wide];
         representation_copy.fns[1].repr.params = vec![Class::Wide];
-        Registry::build(&representation_copy, 8, true, &OnceCell::new()).unwrap();
+        Registry::build(&representation_copy, 8, Some("x86_64"), &OnceCell::new()).unwrap();
     }
 
     /// All three anonymous runtime ABI families retain their complete inventory
@@ -18037,16 +20091,16 @@ mod tests {
     #[test]
     fn object_links_with_one_consumer_layout_table() {
         std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(|| {
-            use crate::interface::{parse_json, JsonValue as J};
+            use crate::interface::parse_json;
             let profile = crate::core::TargetProfile { rc_debug: true, ..crate::core::TargetProfile::native() };
-            let source = "module Library where\n  data Payload where\n    Payload :: Int -> Payload\n  data Packet where\n    Packet :: Bool -> Payload -> Int -> Packet\n  capture :: Packet -> Unit -> Packet\n  capture x u = x\n  raw :: I64 -> I64\n  raw x = x\n  tagged :: Int -> Int\n  tagged x = x\n  signature Identity a where\n    pick :: a -> a\n  instance IdentityPacket :: Identity Packet where\n    pick x = x\n";
-            let source = format!("{source}  make-vec :: Int -> Vec 1 Int\n  make-vec x = Cons x Nil\n  data Indexed (n :: Nat) a where\n    Indexed :: a -> Indexed n a\n  make-indexed :: Int -> Indexed 1 Int\n  make-indexed x = Indexed x\n");
+            let source = crate::cinch_corpus::source("src_codegen", "object_links_with_one_consumer_layout_table");
+            let source = crate::cinch_corpus::fill(&crate::cinch_corpus::source("src_codegen", "object_links_with_one_consumer_layout_table_2"), &[("_n_source", &(source).to_string())]);
             let checked = crate::driver::check_sources(&source, "<object-library>").unwrap();
             let (mut p, _) = crate::specialize::optimize(&checked, &profile).unwrap();
             // This fixture has no library dependencies: retain the actual
             // checked user units rather than shipping the embedded prelude.
-            p.fns.retain(|f| f.id.0.starts_with("Library.") || (f.id.0.starts_with("<builtin>.") && f.ctor.is_some()));
-            p.instances.retain(|i| i.id.0.starts_with("Library."));
+            p.fns.retain(|f| f.id.as_str().starts_with("Library.") || (f.id.as_str().starts_with("<builtin>.") && f.ctor.is_some()));
+            p.instances.retain(|i| i.id.as_str().starts_with("Library."));
             // The object holds the library's own units, so the foreign
             // contracts of the modules trimmed above go too, as the driver's
             // object path drops an unselected backend's (`driver.rs`): left
@@ -18169,7 +20223,7 @@ int main(void) {{
             let dir = std::env::temp_dir().join(format!("cinch_object_driver_{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let input = dir.join("Library.cinch");
-            std::fs::write(&input, "module Library where\n  export library-string\n  library-string :: Unit -> String\n  library-string u = \"boundaries\"\n").unwrap();
+            std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "object_driver_records_checked_interface_closure")).unwrap();
             let out = dir.join("base.o");
             crate::driver::driver(crate::driver::Mode::EmitObject, &input, Some(&out)).unwrap();
             let (contracts, manifest) = crate::package_interfaces::read_verified_contracts(&out.with_extension("cpk")).unwrap();
@@ -18192,15 +20246,16 @@ int main(void) {{
             let library = ifaces.iter().find(|i| i.module == "Library").unwrap();
             assert_eq!(library.exports.values.len(), 1);
             assert_eq!(library.exports.values[0].name, "library-string");
-            assert!(ifaces.iter().any(|i| i.module == "Data.String"));
+            assert!(ifaces.iter().any(|i| i.module == "data/string"));
             assert!(ifaces.iter().all(|i| !i.module.starts_with("Bootstrap.")));
             assert_eq!(m["object_content_hash"].as_str().unwrap(), crate::interface::content_hash_bytes(&std::fs::read(&out).unwrap()));
             let ir = std::fs::read_to_string(out.with_extension("ll")).unwrap();
             assert_eq!(m["ir_content_hash"].as_str().unwrap(), crate::interface::content_hash(&ir));
             assert!(!ir.contains("@llvm.global_ctors"));
             assert!(m["constructors"].as_object().unwrap().keys().any(|k| k.contains("StrBuf")));
-            let string_iface = ifaces.iter().find(|i| i.module == "Data.String").unwrap();
-            assert!(string_iface.exports.types.iter().all(|t| t.ctors.iter().all(|c| c.name != "StrBuf")));
+            let string_iface = ifaces.iter().find(|i| i.module == "data/string").unwrap();
+            assert!(string_iface.exports.types.iter().all(|t| t.ctors.iter().filter(|c| !c.private).all(|c| c.name != "StrBuf")));
+            assert!(string_iface.exports.types.iter().any(|t| t.name == "String" && t.ctors.iter().any(|c| c.name == "StrBuf" && c.private)));
             // Blocks describe themselves: the consumer registers no table.
             let mut consumer = "declare void @cinch_reclaim_enable()\n".to_string();
             consumer.push_str(APPLY_DEF);
@@ -18235,8 +20290,8 @@ int main(void) {
             let dir = std::env::temp_dir().join(format!("cinch_object_roots_{}", std::process::id()));
             std::fs::create_dir_all(&dir).unwrap();
             let input = dir.join("Library.cinch");
-            std::fs::write(&input, "module Library where\n  export choose, Poly, keep, PolyInt, PolyBool\n  choose :: forall a. a -> Unit -> a\n  choose x u = x\n  signature Poly a where\n    keep :: forall b. a -> b -> Unit -> b\n  instance PolyInt :: Poly Int where\n    keep anchor value unit = value\n  instance PolyBool :: Poly Bool where\n    keep anchor value unit = value\n").unwrap();
-            let roots = parse_object_roots(r#"{"schema":1,"units":[{"symbol":"Library.choose","classes":"T"},{"symbol":"Library.choose","classes":"R"}],"dictionaries":[{"symbol":"Library.PolyInt","classes":""},{"symbol":"Library.PolyBool","classes":""}],"methods":[{"class":"Library.Poly","slot":0,"own":"T"},{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
+            std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "object_explicit_roots_and_method_families_link")).unwrap();
+            let roots = parse_object_roots(r#"{"schema":1,"units":[{"symbol":"Library.choose","classes":"T"},{"symbol":"Library.choose","classes":"R"}],"dictionaries":[{"symbol":"Library.PolyInt","classes":""},{"symbol":"Library.PolyBool","classes":""}],"methods":[{"class":"Library.Poly","slot":0,"own":"R"}]}"#).unwrap();
             let profile = crate::core::TargetProfile { rc_debug: true, ..crate::core::TargetProfile::native() };
             let opts = crate::driver::DriverOptions { object_roots: roots.clone(), ..Default::default() };
             let out = dir.join("library.o");
@@ -18250,12 +20305,12 @@ int main(void) {
             assert_eq!(choose, ["Library.choose@R", "Library.choose@T"]);
             let family = m["method_families"].as_array().unwrap().iter().find(|f| f.as_object().unwrap()["class"].as_str().unwrap() == "Library.Poly").unwrap().as_object().unwrap();
             assert_eq!(family["declared_methods"].as_num().unwrap(), 1);
-            assert_eq!(family["slots"].to_canonical_string(), "[{\"logical\":0,\"own\":\"R\",\"physical\":0},{\"logical\":0,\"own\":\"T\",\"physical\":1}]");
+            assert_eq!(family["slots"].to_canonical_string(), "[{\"logical\":0,\"own\":\"R\",\"physical\":0},{\"logical\":0,\"own\":\"O\",\"physical\":1},{\"logical\":0,\"own\":\"T\",\"physical\":2}]");
             let dictionaries = m["dictionaries"].as_object().unwrap();
             for name in ["Library.PolyInt", "Library.PolyBool"] {
                 let d = dictionaries[name].as_object().unwrap();
                 assert_eq!(d["class"].as_str().unwrap(), "Library.Poly");
-                assert_eq!(d["methods"].as_array().unwrap().len(), 2);
+                assert_eq!(d["methods"].as_array().unwrap().len(), 3);
             }
             // Blocks describe themselves: the consumer registers no table.
             let mut consumer = "declare void @cinch_reclaim_enable()\n".to_string();
@@ -18297,7 +20352,7 @@ int main(void) {{
   cinch_drop(big);
   return cinch_exit_check(0);
 }}
-"#, prefix=block::DICT_PREFIX_WORDS, next=block::DICT_PREFIX_WORDS+1)).unwrap();
+"#, prefix=block::DICT_PREFIX_WORDS, next=block::DICT_PREFIX_WORDS+2)).unwrap();
             let clang = std::env::var("CINCH_CLANG").unwrap_or_else(|_| "clang".into());
             let link = Command::new(&clang).arg(dir.join("consumer.ll")).arg(dir.join("main.c")).arg(&out).arg(runtime_lib()).arg("-o").arg(dir.join("program")).output().unwrap();
             assert!(link.status.success(), "{}", String::from_utf8_lossy(&link.stderr));
@@ -18322,15 +20377,52 @@ int main(void) {{
     }
 
     #[test]
+    fn method_root_publishes_its_family_without_a_rooted_dictionary() {
+        // A consumer asks for a method slot and for the dictionary it passes
+        // in separate requests; the slot plan must not wait for the second.
+        std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(|| {
+            use crate::specialize::parse_object_roots;
+            let dir = std::env::temp_dir().join(format!("cinch_method_root_family_{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let input = dir.join("Library.cinch");
+            std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "method_root_publishes_its_family_without_a_rooted_dictionary")).unwrap();
+            let roots = parse_object_roots(r#"{"schema":1,"units":[],"dictionaries":[],"methods":[{"class":"Library.Poly","slot":0,"own":"RO"}]}"#).unwrap();
+            let profile = crate::core::TargetProfile::native();
+            let opts = crate::driver::DriverOptions { object_roots: roots, ..Default::default() };
+            let out = dir.join("library.o");
+            crate::driver::driver_with_profile_opts(crate::driver::Mode::EmitObject, crate::driver::StageMode::Refresh, &input, Some(&out), &profile, &opts).unwrap();
+            let manifest = crate::package_interfaces::read_abi(&out.with_extension("cpk")).unwrap();
+            let family = manifest.as_object().unwrap()["method_families"].as_array().unwrap().iter()
+                .find(|f| f.as_object().unwrap()["class"].as_str().unwrap() == "Library.Poly")
+                .expect("a rooted method publishes its class's family").as_object().unwrap();
+            let slots = family["slots"].as_array().unwrap();
+            let layouts = slots.iter().enumerate().map(|(index, slot)| {
+                let slot = slot.as_object().unwrap();
+                assert_eq!(slot["logical"].as_num().unwrap(), 0);
+                assert_eq!(slot["physical"].as_num().unwrap() as usize, index);
+                slot["own"].as_str().unwrap()
+            }).collect::<Vec<_>>();
+            assert_eq!(layouts, ["RR", "RO", "RT", "OR", "OO", "OT", "TR", "TO", "TT"]);
+            let higher = manifest.as_object().unwrap()["method_families"].as_array().unwrap().iter()
+                .find(|f| f.as_object().unwrap()["class"].as_str().unwrap() == "Library.Higher")
+                .expect("an uncalled method publishes its valid layouts").as_object().unwrap();
+            let layouts = higher["slots"].as_array().unwrap().iter()
+                .map(|s| s.as_object().unwrap()["own"].as_str().unwrap()).collect::<Vec<_>>();
+            assert_eq!(layouts, ["OR", "OO", "OT"]);
+            let _ = std::fs::remove_dir_all(&dir);
+        }).unwrap().join().unwrap();
+    }
+
+    #[test]
     fn prim_fn_direct_call() {
         // A `foreign import` style primitive unit applied to two literals.
         let prog = main_prog(
             vec![prim_fn(
-                "Prelude.wrappingAddI64",
+                "prelude.wrappingAddI64",
                 &["a", "b"],
                 arith(ArithOp::Add),
             )],
-            app(g("Prelude.wrappingAddI64"), vec![n(3), n(4)]),
+            app(g("prelude.wrappingAddI64"), vec![n(3), n(4)]),
         );
         assert_eq!(run("prim_fn_direct_call", &prog), 7);
     }
@@ -18370,7 +20462,7 @@ int main(void) {{
         for (name, op, args, expected) in cases {
             let body = Core::Proj(
                 Box::new(app(p(op), args)),
-                crate::core::ProjField::slot(0, Class::Raw),
+                Box::new(crate::core::ProjField::slot(0, Class::Raw)),
             );
             let code = run(&format!("net_proc_err_{name}"), &main_prog(vec![], body));
             assert_eq!(code, expected, "{name}: the Err payload became the exit code");
@@ -18710,8 +20802,8 @@ int main(void) {{
             &["x"],
             Core::Lam {
                 fn_id: gid("inc"),
-                env: vec![v(0)],
-                classes: Vec::new(),
+                env: vec![v(0)].into(),
+                classes: Default::default(),
             },
         );
         let body = Core::Let(
@@ -18739,8 +20831,8 @@ int main(void) {{
             &["x"],
             Core::Lam {
                 fn_id: gid("inner"),
-                env: vec![v(0)],
-                classes: Vec::new(),
+                env: vec![v(0)].into(),
+                classes: Default::default(),
             },
         );
         let body = app(g("outer"), vec![n(10), n(32)]);
@@ -18845,11 +20937,11 @@ int main(void) {{
         let body = Core::Let(
             LocalId(10),
             Class::Obj,
-            Box::new(Core::InstDict(gid("Main.Add_Int"), vec![], vec![])),
+            Box::new(Core::InstDict(gid("Main.Add_Int"), Default::default(), Default::default())),
             Box::new(Core::Let(
                 LocalId(11),
                 Class::Obj,
-                Box::new(Core::InstDict(gid("Main.Add_Maybe"), vec![v(10)], vec![])),
+                Box::new(Core::InstDict(gid("Main.Add_Maybe"), vec![v(10)].into(), Default::default())),
                 Box::new(Core::Let(
                     LocalId(12),
                     Class::Obj,
@@ -18868,6 +20960,7 @@ int main(void) {{
                 class: "Add".to_string(),
                 tparams: 0,
                 own: vec![0],
+                own_formers: Vec::new(),
             },
             InstanceDef {
                 id: gid("Main.Add_Maybe"),
@@ -18877,6 +20970,7 @@ int main(void) {{
                 class: "Add".to_string(),
                 tparams: 0,
                 own: vec![0],
+                own_formers: Vec::new(),
             },
         ];
         assert_eq!(run("instance_dictionary_and_method_call", &prog), 42);
@@ -19034,7 +21128,7 @@ int main(void) {{
         let pair = ctor_fn("T.pair", &["a", "b"], 0, 2);
         let body = Core::Proj(
             Box::new(app(ct("T.pair"), vec![n(41), n(2)])),
-            crate::core::ProjField::slot(1, Class::Raw),
+            Box::new(crate::core::ProjField::slot(1, Class::Raw)),
         );
         assert_eq!(
             run("tuple_block_projection", &main_prog(vec![pair], body)),
@@ -19146,8 +21240,8 @@ int main(void) {{
                     CAlt::new(
                         CPat::Con {
                             tag: 1,
-                            fields: vec![LocalId(10), LocalId(11)],
-                            classes: vec![Class::Raw, Class::Obj],
+                            fields: vec![LocalId(10), LocalId(11)].into(),
+                            classes: vec![Class::Raw, Class::Obj].into(),
                         },
                         app(
                             ct("T.Cons"),
@@ -19292,8 +21386,8 @@ int main(void) {{
                     CAlt::new(
                         CPat::Con {
                             tag: 1,
-                            fields: vec![LocalId(10), LocalId(11)],
-                            classes: vec![Class::Raw, Class::Obj],
+                            fields: vec![LocalId(10), LocalId(11)].into(),
+                            classes: vec![Class::Raw, Class::Obj].into(),
                         },
                         app(
                             ct("T.Cons"),
@@ -19684,6 +21778,31 @@ int main(void) {{
     }
 
     #[test]
+    fn mixed_arity_spill_uses_one_c_worker_signature_on_aarch64() {
+        let f = fndef(
+            "T.short", &["n"],
+            app(g("T.long"), vec![v(0), n(1), n(2), n(3), n(4), n(5), n(6), n(7), n(42)]),
+        );
+        let long = fndef(
+            "T.long", &["n", "a", "b", "c", "d", "e", "f", "g", "answer"],
+            Core::If(
+                Box::new(app(p(cmp(CmpOp::Eq)), vec![v(0), n(0)])),
+                CBranch::new(v(8)),
+                CBranch::new(app(g("T.short"), vec![app(p(arith(ArithOp::Sub)), vec![v(0), n(1)])])),
+            ),
+        );
+        let prog = main_prog(vec![f, long], app(g("T.short"), vec![n(1_000_000)]));
+        let mut arm = crate::core::TargetProfile::native();
+        arm.arch = "aarch64".into();
+        let ir = emit_for(&arm, &prog).expect("emit AArch64");
+        for name in ["T.short", "T.long"] {
+            assert!(ir.contains(&format!("musttail call i64 @\"{name}#tail\"(")), "{ir}");
+            assert!(!ir.contains(&format!("{name}#cc")), "{ir}");
+        }
+        assert_eq!(run("mixed_arity_spill", &prog), 42);
+    }
+
+    #[test]
     fn stack_wide_mutual_tail_calls_stay_off_tailcc_on_aarch64() {
         // Two mutually tail-recursive units with 8 scalar words followed by two
         // `i128` (`Class::Wide`) arguments: on AArch64 `-O0` (GlobalISel),
@@ -19725,7 +21844,7 @@ int main(void) {{
             vec![f, gg],
             app(
                 g("T.f"),
-                vec![n(10), n(1), n(2), n(3), n(4), n(5), n(6), n(7), Core::Wide(11), Core::Wide(42)],
+                vec![n(10), n(1), n(2), n(3), n(4), n(5), n(6), n(7), Core::Wide(Box::new(11)), Core::Wide(Box::new(42))],
             ),
         );
         let ir = emit(&prog).expect("emit");
@@ -19734,6 +21853,44 @@ int main(void) {{
             assert!(!ir.contains("define tailcc i64 @\"T.g#cc\""), "stack-wide unit must stay off tailcc:\n{ir}");
         }
         assert_eq!(run("stack_wide_mutual_tail", &prog), 42);
+    }
+
+    #[test]
+    fn stack_spilled_scalar_tail_unit_stays_off_tailcc_on_aarch64() {
+        // Two mutually tail-recursive units with 10 scalar words: past 8
+        // argument registers on AArch64, `tailcc` spills params onto the
+        // stack where LLVM sibling-call optimization corrupts SP adjustment.
+        let params: Vec<&str> = vec!["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9"];
+        let f = fndef(
+            "T.f",
+            &params,
+            Core::If(
+                Box::new(app(p(cmp(CmpOp::Eq)), vec![v(0), n(0)])),
+                CBranch::new(v(9)),
+                CBranch::new(app(
+                    g("T.g"),
+                    vec![
+                        app(p(arith(ArithOp::Sub)), vec![v(0), n(1)]),
+                        v(1), v(2), v(3), v(4), v(5), v(6), v(7), v(8), v(9),
+                    ],
+                )),
+            ),
+        );
+        let gg = fndef(
+            "T.g",
+            &params,
+            app(g("T.f"), vec![v(0), v(1), v(2), v(3), v(4), v(5), v(6), v(7), v(8), v(9)]),
+        );
+        let prog = main_prog(
+            vec![f, gg],
+            app(g("T.f"), vec![n(10), n(1), n(2), n(3), n(4), n(5), n(6), n(7), n(8), n(42)]),
+        );
+        let ir = emit(&prog).expect("emit");
+        if cfg!(target_arch = "aarch64") {
+            assert!(!ir.contains("define tailcc i64 @\"T.f#cc\""), "stack-spilled scalar unit must stay off tailcc:\n{ir}");
+            assert!(!ir.contains("define tailcc i64 @\"T.g#cc\""), "stack-spilled scalar unit must stay off tailcc:\n{ir}");
+        }
+        assert_eq!(run("stack_spilled_scalar_tail", &prog), 42);
     }
 
     #[test]
@@ -19916,6 +22073,41 @@ int main(void) {{
             assert!(b.code.contains("urem i64"));
             assert!(b.code.contains("icmp ne i64 %p1, 1"));
             assert_eq!(b.code.contains("4294967295"), pointer_bytes == 4);
+        }
+    }
+
+    #[test]
+    fn immediate_comparisons_preserve_order_across_the_box_boundary() {
+        let small = "9223372036854775807";
+        let large = "9223372036854775808";
+        for (i, (x, y, op, reverse, expected)) in [
+            (small, small, CmpOp::Eq, false, 1),
+            (small, large, CmpOp::Eq, false, 0),
+            (large, small, CmpOp::Ne, false, 1),
+            (small, large, CmpOp::Lt, false, 1),
+            (large, small, CmpOp::Le, false, 0),
+            (large, small, CmpOp::Gt, false, 1),
+            (large, small, CmpOp::Ge, true, 0),
+            ("1", small, CmpOp::Lt, false, 1),
+        ].into_iter().enumerate() {
+            let order = app(p(PrimOp::Nat(NatOp::Cmp)), vec![cnat(x), cnat(y)]);
+            let args = if reverse { vec![n(0), order] } else { vec![order, n(0)] };
+            let body = app(p(cmp(op)), args);
+            assert_eq!(run(&format!("cmp_immediate_{i}"), &main_prog(vec![], body)), expected);
+        }
+    }
+
+    #[test]
+    fn nat_cmp_orders_canonical_boxes_above_immediates() {
+        let small = "9223372036854775807";
+        let large = "9223372036854775808";
+        let cases = [
+            (small, small, 0), (small, large, 255), (large, small, 1),
+            (large, large, 0), (large, "18446744073709551616", 255),
+        ];
+        for (i, (x, y, expected)) in cases.into_iter().enumerate() {
+            let cmp = app(p(PrimOp::Nat(NatOp::Cmp)), vec![cnat(x), cnat(y)]);
+            assert_eq!(run(&format!("cmp_tag_{i}"), &main_prog(vec![], cmp)), expected);
         }
     }
 
@@ -20151,7 +22343,7 @@ int main(void) {{
         // a fresh mutable copy and cannot exercise the read-only branch.
         let backing = |bytes| Core::Proj(
             Box::new(Core::ConstString { ctor: gid("Test.StrBuf"), bytes }),
-            crate::core::ProjField::slot(0, Class::Obj),
+            Box::new(crate::core::ProjField::slot(0, Class::Obj)),
         );
         let string_ctor = || ctor_fn("Test.StrBuf", &["bytes"], 0, 1);
         let get = app(
@@ -20242,6 +22434,32 @@ int main(void) {{
         );
         assert_eq!(run("bytes_compare_prefix", &main_prog(vec![], cmp)), 255);
 
+        // bytesEq returns 0 for unequal lengths, 1 for equal buffers across short/long sizes.
+        let eq_diff_len = app(
+            p(PrimOp::Bytes(BytesOp::Eq)),
+            vec![
+                app(p(PrimOp::Bytes(BytesOp::New)), vec![cnat("2")]),
+                app(p(PrimOp::Bytes(BytesOp::New)), vec![cnat("3")]),
+            ],
+        );
+        assert_eq!(run("bytes_eq_diff_len", &main_prog(vec![], eq_diff_len)), 0);
+        let eq_short = app(
+            p(PrimOp::Bytes(BytesOp::Eq)),
+            vec![
+                Core::ConstBytes(b"hello-13byte!".to_vec()),
+                Core::ConstBytes(b"hello-13byte!".to_vec()),
+            ],
+        );
+        assert_eq!(run("bytes_eq_short", &main_prog(vec![], eq_short)), 1);
+        let eq_long_diff = app(
+            p(PrimOp::Bytes(BytesOp::Eq)),
+            vec![
+                Core::ConstBytes(b"0123456789abcdef_long_tail_a".to_vec()),
+                Core::ConstBytes(b"0123456789abcdef_long_tail_b".to_vec()),
+            ],
+        );
+        assert_eq!(run("bytes_eq_long_diff", &main_prog(vec![], eq_long_diff)), 0);
+
         // A range past either end faults through the panic path.
         let oob = Core::Let(
             LocalId(0),
@@ -20326,6 +22544,8 @@ mod quote_op {
     pub const DUP: u64 = 21;
     /// `[slot, body]`: release the counted binder's reference.
     pub const DROP: u64 = 22;
+    /// `[idx]`: the captured external unit closure word at `hole[idx]`.
+    pub const UNIT_HOLE: u64 = 24;
 }
 
 /// One reified word: an immediate, or a relocated address (a unit's static
@@ -20336,16 +22556,57 @@ enum QWord {
     Addr(String),
 }
 
-fn q_imm(out: &mut Vec<QWord>, v: u64) {
-    out.push(QWord::Imm(v));
+struct ReifyBuf {
+    words: Vec<QWord>,
+    holes_base: usize,
+    unit_holes: Vec<String>,
+    unit_hole_indices: HashMap<String, usize>,
+}
+
+impl ReifyBuf {
+    fn new(holes_base: usize) -> Self {
+        Self {
+            words: Vec::new(),
+            holes_base,
+            unit_holes: Vec::new(),
+            unit_hole_indices: HashMap::new(),
+        }
+    }
+
+    fn push_unit_closure(&mut self, reg: &Registry, name: &str) {
+        let external = reg.external_units.contains(name)
+            || (!emitted_symbol(name, &reg.emit_modules)
+                && !reg.prims.iter().any(|op| op.symbol() == name));
+        if external {
+            let idx = match self.unit_hole_indices.get(name) {
+                Some(&i) => i,
+                None => {
+                    let i = self.holes_base + self.unit_holes.len();
+                    self.unit_holes.push(name.to_string());
+                    self.unit_hole_indices.insert(name.to_string(), i);
+                    i
+                }
+            };
+            self.words.push(QWord::Imm(quote_op::UNIT_HOLE));
+            self.words.push(QWord::Imm(idx as u64));
+        } else {
+            let clo = static_payload(&q_clo_name(name), reg.closure_desc(name));
+            self.words.push(QWord::Imm(quote_op::UNITREF));
+            self.words.push(QWord::Addr(clo));
+        }
+    }
+}
+
+fn q_imm(out: &mut ReifyBuf, v: u64) {
+    out.words.push(QWord::Imm(v));
 }
 
 /// A shaped block's description as the evaluator reads it: an inline
 /// layout field's description word, or its static descriptor's address
 /// (`block::inline_description`).
-fn q_desc(out: &mut Vec<QWord>, desc: u64) {
+fn q_desc(out: &mut ReifyBuf, reg: &Registry, desc: u64) {
     if desc_escaped(desc) {
-        out.push(QWord::Addr(desc_symbol(desc)));
+        out.words.push(QWord::Addr(desc_symbol_for(&reg.descs.borrow(), desc)));
     } else {
         q_imm(out, block::inline_description(desc as u32));
     }
@@ -20368,16 +22629,13 @@ fn q_clo_name(name: &str) -> String {
 /// A unit used as a value: its closure word, or for a zero-arity unit
 /// (a thunk) the result of applying it (mirroring
 /// [`CoreEmitter::unit_value`]).
-fn reify_unit_value(out: &mut Vec<QWord>, reg: &Registry, name: &str, arity: usize) {
-    let clo = static_payload(&q_clo_name(name), reg.closure_desc(name));
+fn reify_unit_value(out: &mut ReifyBuf, reg: &Registry, name: &str, arity: usize) {
     if arity == 0 {
         q_imm(out, quote_op::APP);
-        q_imm(out, quote_op::UNITREF);
-        out.push(QWord::Addr(clo));
+        out.push_unit_closure(reg, name);
         q_imm(out, 0);
     } else {
-        q_imm(out, quote_op::UNITREF);
-        out.push(QWord::Addr(clo));
+        out.push_unit_closure(reg, name);
     }
 }
 
@@ -20387,6 +22645,7 @@ fn reify_unit_value(out: &mut Vec<QWord>, reg: &Registry, name: &str, arity: usi
 /// `0..=2^(csize-1)-1` or an `Int` in `-2^(csize-2)..=2^(csize-2)-1`. The
 /// runtime returns exactly this word for the same value, so a folded
 /// literal is indistinguishable from a computed one.
+#[crate::grows_stack]
 fn immediate_word(pointer_bytes: usize, nat: bool, digits: &str) -> Option<i64> {
     let v: i128 = digits.parse().ok()?;
     if nat {
@@ -20405,7 +22664,8 @@ fn immediate_word(pointer_bytes: usize, nat: bool, digits: &str) -> Option<i64> 
 /// inputs are the captured hole blocks, so it never carries a join point
 /// (join introduction runs after staging, and a jump never crosses a
 /// quotation's retained body).
-fn reify(out: &mut Vec<QWord>, e: &Core, reg: &Registry) -> Result<()> {
+#[crate::grows_stack]
+fn reify(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
     match e {
         Core::Join { .. } | Core::Jump { .. } => {
             return err("internal error: a join point reached a quotation's reified body")
@@ -20537,7 +22797,7 @@ fn reify(out: &mut Vec<QWord>, e: &Core, reg: &Registry) -> Result<()> {
             }
         }
         Core::Lam { fn_id, env, .. } => {
-            let arity = reg.arity_of(&fn_id.0)?;
+            let arity = reg.arity_of(&fn_id.symbol())?;
             if env.len() > arity {
                 return err(format!(
                     "reified lambda {fn_id} captures {} values but its unit has arity {arity}",
@@ -20545,8 +22805,8 @@ fn reify(out: &mut Vec<QWord>, e: &Core, reg: &Registry) -> Result<()> {
                 ));
             }
             q_imm(out, quote_op::LAM);
-            out.push(QWord::Addr(quote(&format!("{}.app", fn_id.0))));
-            q_desc(out, reg.closure_desc(&fn_id.0));
+            out.words.push(QWord::Addr(quote(&format!("{}.app", fn_id.symbol()))));
+            q_desc(out, reg, reg.closure_desc(&fn_id.symbol()));
             q_imm(out, arity as u64);
             q_imm(out, env.len() as u64);
             for a in env {
@@ -20562,7 +22822,7 @@ fn reify(out: &mut Vec<QWord>, e: &Core, reg: &Registry) -> Result<()> {
             q_imm(out, *idx as u64 + 1);
             q_imm(out, q_counted(*class));
         }
-        Core::ClosureEnv { closure, index, class } => {
+        Core::ClosureEnv { closure, index, class, .. } => {
             // A closure block is `{ app; arity; filled; env0; ... }`:
             // captured word `index` is word `3 + index`.
             q_imm(out, quote_op::PROJ);
@@ -20605,7 +22865,7 @@ fn reify(out: &mut Vec<QWord>, e: &Core, reg: &Registry) -> Result<()> {
             q_imm(out, q_counted(f.class));
         }
         Core::InstDict(id, subs, _) => {
-            let base = id.0.strip_suffix("#self").unwrap_or(&id.0);
+            let base = id.as_str().strip_suffix("#self").unwrap_or(id.as_str());
             let info = reg
                 .insts
                 .get(base)
@@ -20618,9 +22878,7 @@ fn reify(out: &mut Vec<QWord>, e: &Core, reg: &Registry) -> Result<()> {
                 ));
             }
             q_imm(out, quote_op::APP);
-            q_imm(out, quote_op::UNITREF);
-            out.push(QWord::Addr(static_payload(&q_clo_name(&format!("{base}.mk")),
-                                              reg.closure_desc(&format!("{base}.mk")))));
+            out.push_unit_closure(reg, &format!("{base}.mk"));
             q_imm(out, subs.len() as u64);
             for s in subs {
                 reify(out, s, reg)?;
@@ -20660,14 +22918,14 @@ fn reify(out: &mut Vec<QWord>, e: &Core, reg: &Registry) -> Result<()> {
         }
         // A quotation body's operations are placed without drop
         // specialisation (`crate::rc`), so the evaluator has no form for it.
-        Core::Release { .. } => return err("internal error: a quotation body holds a drop specialisation"),
+        Core::Release(_) => return err("internal error: a quotation body holds a drop specialisation"),
         Core::Global(g, _) => {
-            let arity = reg.arity_of(&g.0)?;
-            reify_unit_value(out, reg, &g.0, arity);
+            let arity = reg.arity_of(&g.symbol())?;
+            reify_unit_value(out, reg, &g.symbol(), arity);
         }
         Core::Ctor(g, _) => {
-            let arity = reg.arity_of(&g.0)?;
-            reify_unit_value(out, reg, &g.0, arity);
+            let arity = reg.arity_of(&g.symbol())?;
+            reify_unit_value(out, reg, &g.symbol(), arity);
         }
         Core::Prim(op) => reify_unit_value(out, reg, &op.symbol(), op.arity()),
         Core::Foreign(n) => {
@@ -20688,7 +22946,7 @@ fn reify(out: &mut Vec<QWord>, e: &Core, reg: &Registry) -> Result<()> {
             // literal is the shared data-section constant instead).
             let fields = reg
                 .ctors
-                .get(&ctor.0)
+                .get(ctor.as_str())
                 .map(|(_, f)| *f)
                 .ok_or_else(|| crate::Error::plain(format!("unknown constructor {ctor}")))?;
             if fields != 1 {
@@ -20697,7 +22955,7 @@ fn reify(out: &mut Vec<QWord>, e: &Core, reg: &Registry) -> Result<()> {
                 ));
             }
             q_imm(out, quote_op::CTOR);
-            q_desc(out, reg.ctor_desc(&ctor.0)?);
+            q_desc(out, reg, reg.ctor_desc(&ctor.symbol())?);
             q_imm(out, 1);
             q_imm(out, quote_op::CONST_BYTES);
             q_imm(out, bytes.len() as u64);
@@ -20723,7 +22981,7 @@ fn reify(out: &mut Vec<QWord>, e: &Core, reg: &Registry) -> Result<()> {
 /// foreign binding), or `None` for a computed expression.
 fn reify_unit_arity(e: &Core, reg: &Registry) -> Result<Option<usize>> {
     Ok(match e {
-        Core::Global(g, _) | Core::Ctor(g, _) => Some(reg.arity_of(&g.0)?),
+        Core::Global(g, _) | Core::Ctor(g, _) => Some(reg.arity_of(&g.symbol())?),
         Core::Prim(op) => Some(op.arity()),
         Core::Foreign(n) => Some(
             reg.foreigns
@@ -20736,7 +22994,8 @@ fn reify_unit_arity(e: &Core, reg: &Registry) -> Result<Option<usize>> {
 }
 
 /// A value position: a unit used as a value, or a computed expression.
-fn reify_value(out: &mut Vec<QWord>, e: &Core, reg: &Registry) -> Result<()> {
+#[crate::grows_stack]
+fn reify_value(out: &mut ReifyBuf, e: &Core, reg: &Registry) -> Result<()> {
     reify(out, e, reg)
 }
 
@@ -20746,11 +23005,13 @@ fn reify_value(out: &mut Vec<QWord>, e: &Core, reg: &Registry) -> Result<()> {
 /// (`seed/runtime/src/eval.rs` documents the layout). The hole
 /// expressions evaluate in the enclosing scope and their words are
 /// captured into the block.
+#[crate::grows_stack]
 fn emit_quote_block(e: &mut CoreEmitter, body: &Core, holes: &[Core]) -> Result<String> {
-    let mut words: Vec<QWord> = Vec::new();
-    reify(&mut words, body, e.reg)?;
+    let mut reified = ReifyBuf::new(holes.len());
+    reify(&mut reified, body, e.reg)?;
     let gname = e.b.dec_name(&format!("{}.quote", e.unit));
-    let items: Vec<String> = words
+    let items: Vec<String> = reified
+        .words
         .iter()
         .map(|w| match w {
             QWord::Imm(v) => format!("i64 {v}"),
@@ -20763,9 +23024,14 @@ fn emit_quote_block(e: &mut CoreEmitter, body: &Core, holes: &[Core]) -> Result<
         items.len(),
         items.join(", ")
     ));
-    let mut hv: Vec<String> = Vec::with_capacity(holes.len());
+    let mut hv: Vec<String> = Vec::with_capacity(holes.len() + reified.unit_holes.len());
     for h in holes {
         hv.push(e.emit_expr(h)?);
+    }
+    for unit in &reified.unit_holes {
+        let r = e.b.reg();
+        e.b.line(&format!("{r} = call i64 @{}()", quote(&format!("{unit}.object-closure"))));
+        hv.push(r);
     }
     let n = hv.len();
     let bytes = (4 + n) * 8;
@@ -20886,6 +23152,7 @@ fn canon_word_to_flat(
 }
 
 /// Lift one canonical memory shape back to its safe value word.
+#[crate::grows_stack]
 fn canon_lift_shape(
     b: &mut Builder,
     reg: &Registry,
@@ -20977,7 +23244,7 @@ fn canon_lift_shape(
                     b.line(&format!("{w} = ptrtoint ptr {blk} to i64"));
                     w
                 }
-                None => ctor_block_word(b, reg.shape_desc(&map, *tag), &vals),
+                None => ctor_block_word(b, reg, reg.shape_desc(&map, *tag), &vals),
             }
         }
     })
@@ -20996,6 +23263,7 @@ fn canon_class(shape: &crate::core::CanonShape) -> Class {
 
 /// Store one safe value word into its canonical memory shape (the
 /// `lower` direction over the return area).
+#[crate::grows_stack]
 fn canon_lower_shape(
     b: &mut Builder,
     shape: &crate::core::CanonShape,
@@ -21162,7 +23430,7 @@ fn canon_import_body(b: &mut Builder, reg: &Registry, plan: &ForeignPlan) -> Res
             } else {
                 (vec![payload], vec![canon_class(&case.payload)])
             };
-            let w = ctor_block_word(b, reg.shape_desc(&map, case.safe_tag), &fields);
+            let w = ctor_block_word(b, reg, reg.shape_desc(&map, case.safe_tag), &fields);
             b.store_at(&slot, 0, &w);
             b.line(&format!("br label %{join}"));
             if i + 1 < ret.cases.len() {
@@ -21223,6 +23491,7 @@ fn canon_import_body(b: &mut Builder, reg: &Registry, plan: &ForeignPlan) -> Res
                 let blk = b.reg();
                 let words = fields.len() as u64;
                 b.line(&ctor_alloc_call(
+                    reg,
                     &blk,
                     8 * words,
                     reg.raw_shape_desc(words, *tag),
@@ -21296,14 +23565,12 @@ fn canon_export_entry(out: &mut String, plan: &ForeignPlan, reg: &Registry) -> R
             }
         }
         // The flat values of one parameter lift to one safe word.
-        let mut vi = 0;
         let mut steps_iter = steps.iter();
         let step = steps_iter.next().expect("at least one step");
         use crate::core::{CanonStep, CanonType};
         let w = match step {
             CanonStep::Word { core, .. } => {
-                let v = &vals[vi];
-                vi += 1;
+                let v = &vals[0];
                 match core {
                     CanonType::I64 => v.clone(),
                     CanonType::I32 => {
@@ -21326,9 +23593,8 @@ fn canon_export_entry(out: &mut String, plan: &ForeignPlan, reg: &Registry) -> R
                 }
             }
             CanonStep::Bytes { wrapped } => {
-                let p = &vals[vi];
-                let l = &vals[vi + 1];
-                vi += 2;
+                let p = &vals[0];
+                let l = &vals[1];
                 let p64 = b.reg();
                 b.line(&format!("{p64} = zext i32 {p} to i64"));
                 let l64 = b.reg();
@@ -21345,8 +23611,7 @@ fn canon_export_entry(out: &mut String, plan: &ForeignPlan, reg: &Registry) -> R
                 }
             }
             CanonStep::Handle | CanonStep::Tag | CanonStep::FlagField { .. } => {
-                let v = &vals[vi];
-                vi += 1;
+                let v = &vals[0];
                 match step {
                     CanonStep::Handle => {
                         let r = b.reg();
@@ -21366,7 +23631,7 @@ fn canon_export_entry(out: &mut String, plan: &ForeignPlan, reg: &Registry) -> R
                             b.line(&format!("{r} = ptrtoint ptr {blk} to i64"));
                             r
                         } else {
-                            ctor_block_word(&mut b, reg.shape_desc(&[Class::Raw], 0), &[t])
+                            ctor_block_word(&mut b, reg, reg.shape_desc(&[Class::Raw], 0), &[t])
                         }
                     }
                 }
@@ -21539,10 +23804,20 @@ fn prim_decl_units(
     let plan = program
         .prims
         .iter()
-        .find(|p| p.unit == f.id.0)
+        .find(|p| p.unit == f.id.symbol())
         .ok_or_else(|| {
             crate::Error::plain(format!("internal error: no prim plan for unit {}", f.id))
         })?;
+    prim_decl_units_plan(units, cx, reg, plan, f.hints)
+}
+
+fn prim_decl_units_plan(
+    units: &mut Vec<EmittedUnit>,
+    cx: &LowerCx,
+    reg: &Registry,
+    plan: &PrimPlan,
+    hints: crate::core::FnHints,
+) -> Result<()> {
     let mut impl_names: Vec<String> = Vec::new();
     for (fam, bi) in &plan.family_units {
         let asm = fam == "asm";
@@ -21585,7 +23860,7 @@ fn prim_decl_units(
             rt_dispatch.push((rv.required_isa, variant_name));
         }
     }
-    units.push(prim_wrapper_unit(cx, reg, plan, f, &impl_names, &rt_dispatch)?);
+    units.push(prim_wrapper_unit(cx, reg, plan, hints, &impl_names, &rt_dispatch)?);
     Ok(())
 }
 
@@ -21719,7 +23994,8 @@ fn prim_impl_unit(
     } else {
         format!("{}\n", body.fragment.trim_end())
     };
-    let scan = scan_body(&code, reg.unit_symbols(), None);
+    let mut scan = scan_body(&code, reg.unit_symbols(), None);
+    scan.has_noundef_param = header.contains(" noundef %");
     let mut impl_hints = crate::core::FnHints::default();
     // Keep the streaming ABI boundary intact even for a direct ISA clone.
     impl_hints.inline = Some(emission.inline);
@@ -21742,6 +24018,7 @@ fn prim_impl_unit(
             def: true,
             ..UnitLang::default()
         },
+        spill_offset: None,
     })
 }
 
@@ -21755,7 +24032,7 @@ fn prim_wrapper_unit(
     _cx: &LowerCx,
     reg: &Registry,
     plan: &PrimPlan,
-    f: &FnDef,
+    hints: crate::core::FnHints,
     impl_names: &[String],
     rt_dispatch: &[(u64, String)],
 ) -> Result<EmittedUnit> {
@@ -21819,12 +24096,16 @@ fn prim_wrapper_unit(
         emit_call_and_ret(&mut b, &impl_name, &args);
     }
 
+    let header = fn_header(name, plan.arity, None, &vec![true; plan.arity], narrow);
     let mut scan = scan_body(&format!("{}{}", b.allocas, b.code), reg.unit_symbols(), Some(impl_name.as_str()));
+    scan.callees.insert(impl_name.clone());
+    scan.refs.insert(impl_name.clone());
+    scan.has_noundef_param = header.contains(" noundef %");
     for (_, target) in rt_dispatch {
         scan.callees.insert(target.clone());
         scan.refs.insert(target.clone());
     }
-    let mut wrapper_hints = f.hints;
+    let mut wrapper_hints = hints;
     wrapper_hints.required_isa |= plan.required_isa;
     if wrapper_hints.inline.is_none() {
         if plan.required_isa != 0 || !rt_dispatch.is_empty() {
@@ -21837,7 +24118,7 @@ fn prim_wrapper_unit(
         name: name.clone(),
         hints: wrapper_hints,
         globals: String::new(),
-        header: fn_header(name, plan.arity, None, &vec![true; plan.arity], narrow),
+        header,
         allocas: b.allocas,
         code: b.code,
         stub: stub_def(reg, name, plan.arity),
@@ -21850,6 +24131,7 @@ fn prim_wrapper_unit(
             def: true,
             ..UnitLang::default()
         },
+        spill_offset: None,
     })
 }
 
@@ -21947,7 +24229,9 @@ mod counted_primitive_occurrence_tests {
                         assert_eq!(occurrence.parameter_class(slot), Some(operation.parameter_class(slot)));
                     }
                     assert!(occurrence.parameter_class(occurrence.args().len()).is_none());
-                    if matches!(operation, ConcOp::WithScope | ConcOp::Spawn) {
+                    if *operation == ConcOp::WithScope {
+                        assert!(occurrence.consumes_parameter(0));
+                    } else if *operation == ConcOp::Spawn {
                         assert!(occurrence.consumes_parameter(1));
                         assert!(!occurrence.consumes_parameter(0));
                     }
@@ -21979,18 +24263,7 @@ mod counted_primitive_occurrence_tests {
             let directory = tempfile::tempdir().unwrap();
             let input = directory.path().join("Main.cinch");
             let output = directory.path().join("Main.ll");
-            std::fs::write(&input, r#"module Main where
-  import Data.Core (Result, Err, Ok)
-  work :: forall r. using (io :: Io r) => Unit ->{Async r, Cancel r, Diverge} Result Int (Nat, Bool)
-  work u = withScope $ \scope -> do
-    first <- spawn scope (\() -> Ok 7)
-    second <- spawn scope (\() -> Ok True)
-    joinAllOrCancel scope first second
-  main :: Unit ->{Async r, Cancel r, Diverge} Int
-  main u = with (io = newIO ()) in case work () of
-    Ok pair -> 0
-    Err problem -> 1
-"#).unwrap();
+            std::fs::write(&input, crate::cinch_corpus::source("src_codegen", "actual_checked_source_counted_builtin_emission_and_provenance_controls")).unwrap();
             let mut profile = crate::core::TargetProfile::native();
             profile.reclaim = true;
             profile.runtime_dispatch = false;
@@ -22012,28 +24285,7 @@ mod counted_primitive_occurrence_tests {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("Main.cinch");
         let ll = dir.path().join("Main.ll");
-        std::fs::write(&src, r#"module Main where
-  export main, bump-left
-
-  data Tree a where
-    Leaf :: Tree a
-    Node :: Tree a -> Int -> Tree a -> Tree a
-
-  bump-left :: Int -> Tree Int -> Tree Int
-  bump-left d t = case t of
-    Leaf -> Leaf
-    Node l k r -> Node (bump-left d l) (k + d) r
-
-  build-tree :: Int -> Tree Int
-  build-tree n =
-    if n <= 0 then Leaf
-    else Node (build-tree (n - 1)) n (build-tree (n - 1))
-
-  main :: Unit -> Int
-  main () = case bump-left 1 (build-tree 3) of
-    Leaf -> 0
-    Node _ k _ -> k
-"#).unwrap();
+        std::fs::write(&src, crate::cinch_corpus::source("src_codegen", "same_constructor_reuse_elides_header_and_already_set_stores")).unwrap();
         let mut profile = crate::core::TargetProfile::native();
         profile.reclaim = true;
         let status = crate::driver::driver_with_profile_opts(
@@ -22046,7 +24298,10 @@ mod counted_primitive_occurrence_tests {
         ).unwrap();
         assert_eq!(status, 0);
         let ir = std::fs::read_to_string(&ll).unwrap();
-        let start = ir.find("define i64 @\"Main.bump-left\"").or_else(|| ir.find("Main$2ebump$2dleft"))
+        let start = ir.find("define i64 @\"Main.bump-left#tail\"")
+            .or_else(|| ir.find("define i64 @\"Main.bump-left\""))
+            .or_else(|| ir.find("define i64 @\"Main.bump-left$lss"))
+            .or_else(|| ir.find("Main$2ebump$2dleft"))
             .expect("bump-left definition in emitted IR");
         let fn_slice = &ir[start..];
         let fn_end = fn_slice.find("\n}\n").expect("end of bump-left fn");
@@ -22058,8 +24313,10 @@ mod counted_primitive_occurrence_tests {
             "same-constructor reuse must elide header store on reuse hit:\n{body}"
         );
         let hot_start = body.find("\nbb11:\n").or_else(|| {
-            // Find the second target of the `br i1 ..., label %lhot, label %lcold` after `cinch_alloc_ctor_24`.
-            body.find("@cinch_alloc_ctor_24").and_then(|alloc_pos| {
+            // Find the second target of the `br i1 ..., label %lhot, label %lcold` after the ctor_24 alloc call.
+            body.find("@cinch.typed.alloc.ctor.24")
+                .or_else(|| body.find("@cinch_alloc_ctor_24"))
+                .and_then(|alloc_pos| {
                 let after_alloc = &body[alloc_pos..];
                 after_alloc.find("br label %").and_then(|br| after_alloc[br..].find(":\n").map(|c| alloc_pos + br + c))
             })
@@ -22070,5 +24327,109 @@ mod counted_primitive_occurrence_tests {
             !hot_block.contains("i64 16\n  store i64 "),
             "already_set must elide field 2 (r) store on reuse hit:\n{hot_block}"
         );
+    }
+
+    #[test]
+    fn streaming_spilled_units_do_not_falsely_get_noreturn() {
+        use crate::driver::{driver_opts, DriverOptions, Mode};
+        let dir = std::env::temp_dir().join(format!("cinch_spill_noreturn_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("Main.cinch");
+        let ll = dir.join("Main.ll");
+        std::fs::write(
+            &src,
+            crate::cinch_corpus::source("src_codegen", "streaming_spilled_units_do_not_falsely_get_noreturn"),
+        )
+        .unwrap();
+        let status = driver_opts(Mode::EmitIr, &src, Some(&ll), &DriverOptions::default()).unwrap();
+        assert_eq!(status, 0);
+        let ir = std::fs::read_to_string(&ll).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        // Extract the attribute group used by Main.main and verify it is NOT marked `noreturn`.
+        let main_line = ir
+            .lines()
+            .find(|l| l.starts_with("define ") && l.contains("@\"Main.main\""))
+            .expect("Main.main define in streamed IR");
+        if let Some(hash_pos) = main_line.rfind('#') {
+            let grp: String = main_line[hash_pos..]
+                .chars()
+                .take_while(|c| *c == '#' || c.is_ascii_digit())
+                .collect();
+            let attr_prefix = format!("attributes {grp} = ");
+            let attr_line = ir
+                .lines()
+                .find(|l| l.starts_with(&attr_prefix))
+                .expect("attribute group for Main.main");
+            assert!(
+                !attr_line.contains("noreturn"),
+                "streaming spilled unit Main.main must not be marked noreturn: {attr_line}"
+            );
+        }
+    }
+
+    #[test]
+    fn typed_alloc_ctor_helpers_emit_inline_bump_fast_path_and_rc_debug_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Main.cinch");
+        let ll_fast = dir.path().join("Main.fast.ll");
+        let ll_dbg = dir.path().join("Main.dbg.ll");
+        std::fs::write(
+            &src,
+            crate::cinch_corpus::source(
+                "src_codegen",
+                "same_constructor_reuse_elides_header_and_already_set_stores",
+            ),
+        )
+        .unwrap();
+
+        let mut fast_profile = crate::core::TargetProfile::native();
+        fast_profile.reclaim = true;
+        fast_profile.rc_debug = false;
+        let status = crate::driver::driver_with_profile_opts(
+            Mode::EmitIr,
+            crate::check::StageMode::Live,
+            &src,
+            Some(&ll_fast),
+            &fast_profile,
+            &DriverOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(status, 0);
+        let ir = std::fs::read_to_string(&ll_fast).unwrap();
+        assert!(ir.contains("@CINCH_FAST_SOLE_HEAP_V2 = weak global ptr null"));
+        for (bytes, pg_off, total) in [(8, 8, 16), (16, 16, 24), (24, 24, 32)] {
+            let name = format!("define internal noalias nonnull align 8 dereferenceable({bytes}) ptr @cinch.typed.alloc.ctor.{bytes}(i64 %shape) noinline nounwind");
+            let start = ir.find(&name).unwrap_or_else(|| panic!("missing {name}"));
+            let body = &ir[start..start + ir[start..].find("\n}\n").unwrap()];
+            assert!(body.contains(&format!("i64 {pg_off}")));
+            assert!(body.contains(&format!("icmp uge i64 %cr, {total}")));
+            assert!(body.contains("try_bump:"));
+            assert!(body.contains("icmp ult ptr %b, %e"));
+            assert!(body.contains("commit:"));
+            assert!(body.contains("%blk_out = phi ptr [ %blk, %pop ], [ %b, %bump ]"));
+            assert!(body.contains(&format!("tail call ptr @cinch_alloc_ctor_{bytes}(i64 %shape)")));
+        }
+        assert!(ir.contains("define internal noalias nonnull align 8 ptr @cinch.typed.alloc.ctor(i64 %bytes, i64 %shape) noinline nounwind"));
+        assert!(ir.contains("define internal noalias nonnull align 8 ptr @cinch.typed.alloc.closure(i64 %bytes, i64 %shape) noinline nounwind"));
+        assert!(ir.contains("define internal noalias nonnull align 8 ptr @cinch.typed.alloc.dict(i64 %bytes, i64 %shape) noinline nounwind"));
+        assert!(ir.contains("call ptr @cinch.typed.alloc.ctor.24("));
+
+        let mut dbg_profile = crate::core::TargetProfile::native();
+        dbg_profile.reclaim = true;
+        dbg_profile.rc_debug = true;
+        let status_dbg = crate::driver::driver_with_profile_opts(
+            Mode::EmitIr,
+            crate::check::StageMode::Live,
+            &src,
+            Some(&ll_dbg),
+            &dbg_profile,
+            &DriverOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(status_dbg, 0);
+        let ir_dbg = std::fs::read_to_string(&ll_dbg).unwrap();
+        assert!(!ir_dbg.contains("@cinch.typed.alloc.ctor.24"));
+        assert!(ir_dbg.contains("call ptr @cinch_alloc_ctor_24("));
     }
 }

@@ -1,0 +1,195 @@
+-- Call-site non-consuming auto-borrowing (`T -> Ref r T` / `T -> Mut r T`)
+-- and `Mut r T -> Ref r T` reborrowing elaboration.
+
+import cinch/ast (EProject, EVar, Expr, expr-span)
+import cinch/core/syntax (CArgument, CArgumentsEnd, CLocal, CPrimitive, CString, CoreTerm)
+import cinch/elaboration (
+  CheckedBinding, MkLocalBinding, MkRefinedLocal, MkValueBinding, lookup-binding, primitive-type
+)
+import cinch/infer/context (TypeContext)
+import cinch/infer/imports (check-borrow-binding)
+import cinch/infer/pattern (join-field-path, lookup-place-path-type, place-projection-chain)
+import cinch/type (
+  lazy-parts, mono, open-scheme, scheme-body, scheme-params, scheme-requirements, thunk-parts
+)
+import cinch/type/subst (borrow-type-parts, normalize, refinement-view, unify)
+import cinch/type/syntax (
+  KRegion, Store, UApp, UBound, UCon, UForall, UFun, UFunEff, UMeta, UPi, UProofFun, UQual, URefine,
+  URigid, UType, UUsageArrow, borrow-constructor-kind, store-error-count
+)
+import data/bool as bool
+import data/list (map)
+import data/list as list
+import text/lex/token (Span)
+
+is-empty-list: forall a. list/List a -> Bool
+is-empty-list xs = case xs of
+  [] -> True
+  _ -> False
+
+export try-auto-borrow-arg, call-arg-borrow-escapes
+
+same-region-identity: UType -> UType -> Bool
+same-region-identity a b = case (a, b) of
+  (URigid i1 _ _ KRegion, URigid i2 _ _ KRegion) -> i1 == i2
+  (UCon n1 KRegion, UCon n2 KRegion) -> n1 == n2
+  (UMeta i1 KRegion, UMeta i2 KRegion) -> i1 == i2
+  (UBound i1 _ KRegion, UBound i2 _ KRegion) -> i1 == i2
+  _ -> False
+
+#[diverges]
+utype-mentions-region: Store -> UType -> UType -> Bool
+utype-mentions-region st target ty =
+  let norm-t = normalize st target
+      norm-ty = normalize st ty
+  in if same-region-identity norm-t norm-ty then True
+     else case norm-ty of
+       UApp a b -> utype-mentions-region st norm-t a || utype-mentions-region st norm-t b
+       UFun a b -> utype-mentions-region st norm-t a || utype-mentions-region st norm-t b
+       UFunEff a _ b -> utype-mentions-region st norm-t a || utype-mentions-region st norm-t b
+       UPi _ _ a _ b -> utype-mentions-region st norm-t a || utype-mentions-region st norm-t b
+       UProofFun _ _ b -> utype-mentions-region st norm-t b
+       UUsageArrow _ inner -> utype-mentions-region st norm-t inner
+       UForall _ inner -> utype-mentions-region st norm-t inner
+       UQual _ inner -> utype-mentions-region st norm-t inner
+       _ -> False
+
+#[diverges]
+peel-remaining-arrows: Store -> Nat -> UType -> UType
+peel-remaining-arrows st rem ty =
+  let norm = normalize st ty in
+  if rem == 0 then norm
+  else case norm of
+    UFun _ b -> peel-remaining-arrows st (rem - 1) b
+    UFunEff _ _ b -> peel-remaining-arrows st (rem - 1) b
+    UPi _ _ _ _ b -> peel-remaining-arrows st (rem - 1) b
+    UProofFun _ _ b -> peel-remaining-arrows st rem b
+    UUsageArrow _ inner -> peel-remaining-arrows st rem inner
+    _ -> norm
+
+ty-may-retain-closure: Store -> UType -> Bool
+ty-may-retain-closure st ty =
+  let norm = normalize st ty in
+  case norm of
+    UFun _ _ -> True
+    UFunEff _ _ _ -> True
+    UPi _ _ _ _ _ -> True
+    UUsageArrow _ _ -> True
+    UForall _ _ -> True
+    UQual _ _ -> True
+    other -> (case thunk-parts other of
+      Some _ -> True
+      None -> case lazy-parts other of
+        Some _ -> True
+        None -> False)
+
+call-arg-borrow-escapes: Store -> UType -> UType -> Nat -> Bool
+call-arg-borrow-escapes st domain result rem-args =
+  case borrow-type-parts (normalize st domain) of
+    Some (_, region, _) ->
+      let final-res = peel-remaining-arrows st rem-args result in
+      utype-mentions-region st region final-res || ty-may-retain-closure st final-res
+    None -> False
+
+extract-local-place-expr: Expr -> Option (Span, String, list/List String)
+extract-local-place-expr expr = case expr of
+  EVar sp name -> Some (sp, name, [])
+  EProject _ _ _ ->
+    let (root, labels) = place-projection-chain expr [] in
+    (case root of
+      EVar sp name -> Some (sp, name, labels)
+      _ -> None)
+  _ -> None
+
+#[diverges]
+strip-local-refinement: UType -> UType
+strip-local-refinement ty = case refinement-view ty of
+  URefine _ _ carrier _ -> strip-local-refinement carrier
+  other -> other
+
+lookup-auto-borrow-local: String -> list/List CheckedBinding -> Store -> Option (Nat, UType, list/List UType, Store)
+lookup-auto-borrow-local vname env st = case lookup-binding vname env of
+  Some (MkLocalBinding _ sc id _) ->
+    if bool/not (is-empty-list (scheme-requirements sc)) then None
+    else if is-empty-list (scheme-params sc) then Some (id, normalize st (scheme-body sc), [], st)
+    else
+      case open-scheme False sc st of
+        (inst-ty, pairs, st1) ->
+          Some (id, normalize st1 inst-ty, map (\p -> case p of (_, t) -> t) pairs, st1)
+  Some (MkValueBinding _ sc id _ _) ->
+    if bool/not (is-empty-list (scheme-requirements sc)) then None
+    else if is-empty-list (scheme-params sc) then Some (id, normalize st (scheme-body sc), [], st)
+    else
+      case open-scheme False sc st of
+        (inst-ty, pairs, st1) ->
+          Some (id, normalize st1 inst-ty, map (\p -> case p of (_, t) -> t) pairs, st1)
+  Some (MkRefinedLocal _ _ ref-ty id _) ->
+    Some (id, normalize st ref-ty, [], st)
+  _ -> None
+
+try-auto-borrow-arg: TypeContext -> list/List CheckedBinding -> Expr -> UType -> Bool -> Store -> Option (CoreTerm, Store)
+try-auto-borrow-arg kinds env expr expected escapes-call st0 =
+  let norm-exp = normalize st0 expected
+      sp = expr-span expr
+  in case borrow-type-parts norm-exp of
+    None -> None
+    Some (is-mut, exp-region, exp-carrier) ->
+      case extract-local-place-expr expr of
+        None -> None
+        Some (root-sp, vname, path) ->
+          case lookup-auto-borrow-local vname env st0 of
+            Some (id, raw-root-ty, actuals, st) ->
+              let root-ty = strip-local-refinement raw-root-ty
+                  before-errs = store-error-count st
+              in case borrow-type-parts root-ty of
+                -- Root local is already `Ref` or `Mut`:
+                Some (src-mut, src-r, src-inner) ->
+                  if bool/not (is-empty-list path) then
+                    if is-mut && bool/not src-mut then None
+                    else (case lookup-place-path-type kinds env sp src-inner path st of
+                      (Some fty, s1) ->
+                        let sub-ty = UApp (UApp (UCon (if is-mut then "Mut" else "Ref") borrow-constructor-kind) src-r) fty
+                            s2 = unify sp sub-ty norm-exp s1
+                        in if store-error-count s2 > before-errs then None
+                           else
+                             let path-str = CString sp (primitive-type "String") (join-field-path path)
+                                 root-term = CLocal root-sp raw-root-ty id vname actuals
+                             in Some (CPrimitive sp (normalize s2 norm-exp) "val-place-subborrow" (CArgument root-sp root-term (CArgument sp path-str (CArgumentsEnd sp))), s2)
+                      (None, _) -> None)
+                  else if src-mut && bool/not is-mut then
+                    -- Reborrow `m: Mut src_r T` -> `Ref exp_r T` without requiring `Copy T`!
+                    let s1 = unify sp src-inner exp-carrier st
+                        s2 = unify sp src-r exp-region s1
+                    in if store-error-count s2 > before-errs then None
+                       else
+                         let root-term = CLocal root-sp (normalize s2 raw-root-ty) id vname (map (normalize s2) actuals) in
+                         Some (CPrimitive sp (normalize s2 norm-exp) "mut-reborrow-ref" (CArgument root-sp root-term (CArgumentsEnd sp)), s2)
+                  else None
+                -- Root local is an owned value `x: T`:
+                None ->
+                  if is-empty-list path then
+                    let s1 = unify sp root-ty exp-carrier st in
+                    if store-error-count s1 > before-errs then None
+                    else
+                      let s2 = check-borrow-binding sp env (normalize s1 norm-exp) s1
+                          op = if bool/not is-mut then "auto-borrow-ref"
+                               else if escapes-call then "auto-borrow-mut-esc"
+                               else "auto-borrow-mut"
+                          root-term = CLocal root-sp (normalize s2 raw-root-ty) id vname (map (normalize s2) actuals)
+                      in Some (CPrimitive sp (normalize s2 norm-exp) op (CArgument root-sp root-term (CArgumentsEnd sp)), s2)
+                  else
+                    (case lookup-place-path-type kinds env sp root-ty path st of
+                      (Some fty, s1) ->
+                        let s2 = unify sp fty exp-carrier s1 in
+                        if store-error-count s2 > before-errs then None
+                        else
+                          let s3 = check-borrow-binding sp env (normalize s2 norm-exp) s2
+                              root-bor-ty = UApp (UApp (UCon (if is-mut then "Mut" else "Ref") borrow-constructor-kind) (normalize s3 exp-region)) (normalize s3 root-ty)
+                              root-op = if bool/not is-mut then "auto-borrow-ref"
+                                        else if escapes-call then "auto-borrow-mut-esc"
+                                        else "auto-borrow-mut"
+                              root-bor = CPrimitive root-sp root-bor-ty root-op (CArgument root-sp (CLocal root-sp (normalize s3 raw-root-ty) id vname (map (normalize s3) actuals)) (CArgumentsEnd root-sp))
+                              path-str = CString sp (primitive-type "String") (join-field-path path)
+                          in Some (CPrimitive sp (normalize s3 norm-exp) "val-place-subborrow" (CArgument root-sp root-bor (CArgument sp path-str (CArgumentsEnd sp))), s3)
+                      (None, _) -> None)
+            _ -> None

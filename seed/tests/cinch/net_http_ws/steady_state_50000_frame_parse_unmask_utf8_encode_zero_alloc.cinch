@@ -1,0 +1,86 @@
+
+import data/bool
+import data/bytes
+import data/machine
+import data/nat
+import data/option hiding (from-list)
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import engine/types
+import net/http/web-socket/frame
+import net/http/web-socket/hub (Hub, new-standalone, destroy, connect, conn-stats, subscribe, fanout-local)
+import prim/atomic
+
+copy-str-to-dma: String -> I64 -> [MVar] U32
+copy-str-to-dma s dst = do
+  let b = to-bytes s
+  let n = len b
+  _ <- copy-bytes-to-dma b 0 dst n
+  wrapping-i64-to-u32 (to-i64 n)
+
+copy-bytes-to-dma: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
+copy-bytes-to-dma b i dst n =
+  if i >= n then ()
+  else if i < len b then do
+    _ <- raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 b i)
+    copy-bytes-to-dma b (i + 1) dst n
+  else ()
+
+-- 50,000-frame steady-state loop:
+--   1. Masked client frame encode (128-bit SIMD mask)
+--   2. Server RFC 6455 parse + in-place 128-bit SIMD unmask + strict UTF-8 validate
+--   3. Server headroom frame encode + raw frame encode
+--   4. WsHub local topic fanout
+-- Must execute with 0 heap allocations and 0 atomic RC ops!
+#[no-alloc]
+hot-loop50000: Hub -> ParserState -> I64 -> U32 -> I64 -> I64 -> U32 -> U32 -> [MVar] U32
+hot-loop50000 hub ps src-buf src-len rx-buf tx-buf i limit =
+  if ge-u32 i limit then limit
+  else do
+    let mask = wrapping-add-u32 0xA55A1234 i
+    wlen <- frame-encode-masked-raw rx-buf 1024 (eq-u32 0 0) op-text mask src-buf src-len
+    fr <- parse-frame-dma ps rx-buf 0 wlen
+    if ne-u8 fr.status parse-ok then 0
+      else if ne-u32 fr.payload-len src-len then 0
+      else do
+        let p-addr = wrapping-add-i64 rx-buf (u32-to-i64 fr.payload-off)
+        hr <- frame-encode-headroom-raw p-addr fr.payload-len (eq-u32 0 0) op-text
+        enc <- frame-encode-raw tx-buf 1024 (eq-u32 0 0) op-text src-buf src-len
+        del <- fanout-local hub 0 op-text (wrapping-i64-to-u64 p-addr) fr.payload-len (u32-to-u64 i)
+        if ne-u32 hr 2 then 0
+          else if ne-u32 enc (wrapping-add-u32 2 src-len) then 0
+          else if ne-u32 del 1 then 0
+          else hot-loop50000 hub ps src-buf src-len rx-buf tx-buf (wrapping-add-u32 i 1) limit
+
+main: [IO, MVar] Int
+main = do
+  dma <- engine-dma-alloc 16384 4096
+  case eq-u64 dma 0 of
+    True -> 1
+    False -> do
+      let base = wrapping-u64-to-i64 dma
+      let src-buf = base
+      -- Leave 16B headroom before rx-buf so ws-frame-encode-headroom-raw can prepend header in place
+      let rx-buf = wrapping-add-i64 base 4112
+      let tx-buf = wrapping-add-i64 base 8192
+      src-len <- copy-str-to-dma "Cinch zero-copy WebSocket frame payload: café € 🚀 [50000 steady-state]" src-buf
+      hub-opt <- new-standalone (core-id 0) 16 4 16
+      case hub-opt of
+        None -> do
+          _ <- engine-dma-free dma 16384
+          2
+        Some hub -> do
+          conn <- connect hub (fd-of 42) 0
+          _ <- subscribe hub conn 0
+          let ps = parser-init-server default-max-frame-size
+          _ <- engine-thread-counters-reset ()
+          done <- hot-loop50000 hub ps src-buf src-len rx-buf tx-buf 0 50000
+          allocs <- engine-thread-alloc-count ()
+          atomic-rcs <- engine-thread-atomic-rc-count ()
+          st <- conn-stats hub conn
+          _ <- destroy hub
+          _ <- engine-dma-free dma 16384
+          if ne-u32 done 50000 then 10
+            else if ne-u64 st.cs-frames-sent 50000 then 11
+            else if ne-u64 allocs 0 then 12
+            else if ne-u64 atomic-rcs 0 then 13
+            else 0

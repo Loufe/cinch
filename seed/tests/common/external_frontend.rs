@@ -2,10 +2,12 @@
 use cinch::check::StageMode;
 use cinch::core::TargetProfile;
 use cinch::driver::{base_package, DriverOptions, Mode};
-use cinch::lsp::{parse_json, Json};
+use cinch::json_util::{parse_json, Json};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod modules;
 
 pub struct Frontend {
     pub compiler: PathBuf,
@@ -20,6 +22,10 @@ pub struct Request {
     pub diagnostics_only: bool,
     pub discard_interfaces: bool,
     pub no_prelude_discovery: bool,
+    pub emit_core: bool,
+    /// With `Mode::Check`: write the checked package beside the project
+    /// (`build/<stem>.cpk`) instead of only checking.
+    pub publish_interfaces: bool,
     pub flags: Vec<String>,
     pub program_args: Vec<String>,
     source_profile: Option<TargetProfile>,
@@ -275,9 +281,9 @@ pub fn configured() -> Result<Option<Frontend>, String> {
     }
 }
 
-fn validate_interfaces(path: &Path) -> Result<BTreeSet<String>, String> {
+pub(super) fn validate_interfaces(path: &Path) -> Result<BTreeSet<String>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read external interfaces: {e}"))?;
-    if bytes.starts_with(b"CINCHPK4") {
+    if bytes.starts_with(b"CINCHPK1") || bytes.starts_with(b"CINCHPK4") {
         let names = packed_interface_names(&bytes).ok_or("invalid external packed interface directory")?;
         validate_base_module_names(names.iter().copied())?;
         return Ok(names.into_iter().map(str::to_owned).collect());
@@ -327,8 +333,13 @@ fn packed_interface_names(bytes: &[u8]) -> Option<Vec<&str>> {
 }
 
 fn validate_base_module_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
-    static BASE_MODULES: std::sync::LazyLock<BTreeSet<&str>> = std::sync::LazyLock::new(|| {
-        base_package().modules.iter().map(|module| module.name.as_str()).collect()
+    static BASE_MODULES: std::sync::LazyLock<BTreeSet<String>> = std::sync::LazyLock::new(|| {
+        let mut set: BTreeSet<String> =
+            base_package().modules.iter().map(|module| module.name.clone()).collect();
+        if let Ok(full) = cinch::driver::Package::parse(cinch::driver::base_package_manifest()) {
+            set.extend(full.modules.into_iter().map(|module| module.name));
+        }
+        set
     });
     let mut seen = BTreeSet::new();
     for name in names {
@@ -359,14 +370,46 @@ fn sources(root: &Path, dir: &Path, found: &mut Vec<PathBuf>) -> Result<(), Stri
 
 // Inventory headers only to choose source inputs. Program parsing, checking,
 // diagnostics and code generation remain the selected compiler's work.
-fn reachable_sources(files: &[PathBuf], entry: &Path, profile: &TargetProfile) -> Vec<PathBuf> {
+fn project_module_root(dir: &Path, entry: &Path, path: &Path) -> String {
+    if path == entry && path.file_name().and_then(|s| s.to_str()) != Some("main.cinch") {
+        return "Main".to_string();
+    }
+    let rel = path.strip_prefix(dir).unwrap_or(path).to_string_lossy().replace('\\', "/");
+    let stripped = rel
+        .strip_prefix("./").unwrap_or(&rel);
+    let stripped = if let Some(after_vendor) = stripped.strip_prefix("vendor/") {
+        if let Some((_, rest)) = after_vendor.split_once('/') {
+            rest
+        } else {
+            after_vendor
+        }
+    } else {
+        stripped
+    };
+    let stripped = stripped
+        .strip_prefix("packages/stdlib/")
+        .or_else(|| stripped.strip_prefix("prelude/"))
+        .or_else(|| stripped.strip_prefix("src/"))
+        .or_else(|| stripped.strip_prefix("compiler/"))
+        .unwrap_or(stripped);
+    let stem = stripped.strip_suffix(".cinch").unwrap_or(stripped);
+    if stem.is_empty() {
+        "Main".to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+fn reachable_sources(dir: &Path, files: &[PathBuf], entry: &Path, profile: &TargetProfile) -> Vec<PathBuf> {
     // The caller has verified the entry is present. With no sibling sources,
     // a header scan cannot add any input to the selected compiler's bundle.
     if files.len() == 1 {
         return files.to_vec();
     }
     let headers = files.iter().map(|path| {
-        std::fs::read_to_string(path).ok().and_then(|text| cinch::driver::scan_file_for(&text, &path.display().to_string(), profile).ok())
+        let rel = path.strip_prefix(dir).unwrap_or(path).to_string_lossy().replace('\\', "/");
+        let root = project_module_root(dir, entry, path);
+        std::fs::read_to_string(path).ok().and_then(|text| cinch::driver::scan_file_with_root(&text, &rel, &root, profile).ok())
     }).collect::<Vec<_>>();
     let mut providers = HashMap::<&str, Vec<usize>>::new();
     for (index, header) in headers.iter().enumerate() {
@@ -459,10 +502,33 @@ pub fn check_diagnostics(frontend: &Frontend, dir: &Path, entry: &str) -> Result
     drive_profile(frontend, Mode::Check, dir, entry, None, &request).map(|_| ())
 }
 
-/// Like [`check_diagnostics`], without automatic `seed/prelude` discovery.
+/// Like [`check_diagnostics`], without automatic `packages/stdlib` discovery.
 pub fn check_diagnostics_no_prelude_discovery(frontend: &Frontend, dir: &Path, entry: &str) -> Result<(), String> {
     let request = Request { diagnostics_only: true, no_prelude_discovery: true, ..Request::default() };
     drive_profile(frontend, Mode::Check, dir, entry, None, &request).map(|_| ())
+}
+
+/// Check the entire project and return combined stdout/stderr diagnostics.
+#[allow(dead_code)]
+pub fn check_output(frontend: &Frontend, dir: &Path, entry: &str) -> Result<String, String> {
+    let request = Request { diagnostics_only: true, ..Request::default() };
+    let (_, text) = drive_request_captured(frontend, Mode::Check, dir, entry, None, None, &request)?;
+    Ok(text)
+}
+
+/// Elaborate `entry` and return its emitted core summary.
+#[allow(dead_code)]
+pub fn emit_core(frontend: &Frontend, dir: &Path, entry: &str) -> Result<String, String> {
+    let request = Request { emit_core: true, ..Request::default() };
+    let (_, text) = drive_request_captured(frontend, Mode::Check, dir, entry, None, None, &request)?;
+    Ok(text)
+}
+
+/// Write the checked package of `entry` to `build/<stem>.cpk`.
+#[allow(dead_code)]
+pub fn publish_interfaces(frontend: &Frontend, dir: &Path, entry: &str) -> Result<(), String> {
+    let request = Request { publish_interfaces: true, ..Request::default() };
+    drive_request_captured(frontend, Mode::Check, dir, entry, None, None, &request).map(|_| ())
 }
 
 pub fn drive(frontend: &Frontend, mode: Mode, dir: &Path, entry: &str, out: Option<PathBuf>) -> Result<i32, String> {
@@ -515,20 +581,34 @@ fn target_inputs(request: &Request, frontend: &Frontend) -> Result<Option<(PathB
 }
 
 fn resolve_prelude_sources(
+    dir: &Path,
     project_files: &[PathBuf],
     iface_modules: &BTreeSet<String>,
     profile: &TargetProfile,
 ) -> Result<Vec<(String, String)>, String> {
     let prelude_root = std::env::var_os("CINCH_TEST_SOURCE_ROOT")
-        .map(|r| PathBuf::from(r).join("prelude"))
+        .map(|r| PathBuf::from(r).join("../packages/stdlib"))
         .filter(|p| p.is_dir())
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("prelude"));
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib"));
     if !prelude_root.is_dir() {
         return Ok(Vec::new());
     }
-    let mut provided: BTreeSet<String> = iface_modules.clone();
+    // Stage 3 evaluates `meta/*` rules from source rather than cached `base.cpk`
+    // interfaces, so keep `meta/*` (derivers, attribute rules, `meta/compiler`,
+    // `meta/derive`, `meta/ast`) eligible for source loading.
+    let mut provided: BTreeSet<String> = iface_modules
+        .iter()
+        .filter(|m| !m.starts_with("meta/"))
+        .cloned()
+        .collect();
     let mut queue: Vec<String> = Vec::new();
     for path in project_files {
+        // A project file is the module its path names (`store/wal/spec.cinch`
+        // is `store/wal/spec`), so a project's own copy of a library module
+        // stands in for the library's and is not bundled a second time.
+        if let Ok(relative) = path.strip_prefix(dir) {
+            provided.insert(relative.with_extension("").to_string_lossy().replace('\\', "/"));
+        }
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         if let Ok(header) = cinch::driver::scan_file_for(&text, &path.display().to_string(), profile) {
             for (mname, imports) in header.modules {
@@ -567,6 +647,11 @@ fn resolve_prelude_sources(
 }
 
 fn drive_request(frontend: &Frontend, mode: Mode, dir: &Path, entry: &str, out: Option<PathBuf>, objects: Option<PathBuf>, request: &Request) -> Result<i32, String> {
+    let (status, _) = drive_request_captured(frontend, mode, dir, entry, out, objects, request)?;
+    Ok(status)
+}
+
+fn drive_request_captured(frontend: &Frontend, mode: Mode, dir: &Path, entry: &str, out: Option<PathBuf>, objects: Option<PathBuf>, request: &Request) -> Result<(i32, String), String> {
     let compiler = frontend.compiler.canonicalize().map_err(|e| format!("selected compiler (no Native fallback): {e}"))?;
     let interfaces = frontend.interfaces.canonicalize().map_err(|e| format!("selected interfaces: {e}"))?;
     let iface_modules = validate_interfaces(&interfaces)?;
@@ -580,37 +665,57 @@ fn drive_request(frontend: &Frontend, mode: Mode, dir: &Path, entry: &str, out: 
         Some(profile) => profile.clone(),
         None => implemented_profile(triple)?,
     };
-    let files = reachable_sources(&files, &entry, &profile);
+    let files = reachable_sources(&dir, &files, &entry, &profile);
     let prelude_files = if request.no_prelude_discovery {
         Vec::new()
     } else {
-        resolve_prelude_sources(&files, &iface_modules, &profile)?
+        resolve_prelude_sources(&dir, &files, &iface_modules, &profile)?
     };
     let invocation_id = next_invocation_id();
     let work = dir.join(".cinch-self-tests").join(&invocation_id);
     std::fs::create_dir_all(&work).map_err(|e| e.to_string())?;
-    let mut bundle = String::new();
-    let mut inputs = Vec::new();
-    for (relative, text) in prelude_files {
-        bundle.push_str(&format!("-- source: {}\n{}\n\n", relative.escape_default(), text));
-        inputs.push(Json::obj(vec![("path", Json::Str(relative)), ("hash", Json::Str(cinch::interface::content_hash(&text)))]));
-    }
-    for file in files {
+    let requested_output = out.is_some();
+    let exe = out.map(|p| if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_else(|_| dir.clone()).join(p) }).unwrap_or_else(|| if mode == Mode::EmitObject { entry.with_extension("o") } else { work.join("program") });
+    let mut sources = prelude_files;
+    for file in &files {
         let relative = file.strip_prefix(&dir).unwrap().to_string_lossy().into_owned();
-        let text = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
-        // Escape labels so a newline in a filename cannot become source text.
-        bundle.push_str(&format!("-- source: {}\n{}\n\n", relative.escape_default(), text));
-        inputs.push(Json::obj(vec![("path", Json::Str(relative)), ("hash", Json::Str(cinch::interface::content_hash(&text)))]));
+        let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+        sources.push((relative, text));
     }
-    // The entry stem also names the build manifest emitted by the frontend.
+    let inputs = sources.iter().map(|(relative, text)| Json::obj(vec![
+        ("path", Json::Str(relative.clone())),
+        ("hash", Json::Str(cinch::interface::content_hash(text))),
+    ])).collect();
+    // Source dependencies discovered outside the project use the same
+    // checked module boundaries as explicitly supplied files.
+    // Native entry IR follows the same graph as the executable. Custom targets
+    // and object requests retain their own commands.
+    if matches!(mode, Mode::Build | Mode::Run | Mode::EmitIr) && sources.len() > 1
+        && objects.is_none() && request.flags.is_empty() && request.link.is_none()
+        && request.unit_roots.is_empty() && !request.emit_core
+        && std::env::var_os("CINCH_TEST_STANDALONE").is_some()
+        && project_module_root(&dir, &entry, &entry) == "Main"
+    {
+        let result = modules::drive(&dir, &entry, &work, &interfaces, &exe, mode, request, sources, inputs)?;
+        if mode == Mode::EmitIr && !requested_output {
+            print!("{}", std::fs::read_to_string(&exe).map_err(|e| e.to_string())?);
+        }
+        return Ok(result);
+    }
+    let mut bundle = String::new();
+    for (relative, text) in sources {
+        bundle.push_str(&format!("-- source: {}\n{}\n\n", relative.escape_default(), text));
+    }
     let source = work.join(entry.file_name().ok_or("external test entry needs a filename")?);
     std::fs::write(&source, bundle).map_err(|e| e.to_string())?;
     let mut ir = work.join("output.ll");
-    let requested_output = out.is_some();
-    let exe = out.map(|p| if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_else(|_| dir.clone()).join(p) }).unwrap_or_else(|| if mode == Mode::EmitObject { entry.with_extension("o") } else { work.join("program") });
     let report = work.join("link-report.txt");
     let flag = match mode { Mode::Check => "--check", Mode::EmitIr => "--emit-ir", Mode::EmitObject => "--emit-object", Mode::Build | Mode::Run => "--compile-only" };
-    let flag = if mode == Mode::Check && request.diagnostics_only && std::env::var_os("CINCH_TEST_CHECK_TYPES").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    let flag = if request.emit_core {
+        "--emit-core"
+    } else if mode == Mode::Check && request.publish_interfaces {
+        "--emit-interfaces"
+    } else if mode == Mode::Check && request.diagnostics_only && std::env::var_os("CINCH_TEST_CHECK_TYPES").as_deref() == Some(std::ffi::OsStr::new("1")) {
         "--check-types"
     } else if request.link.is_some() {
         "--emit-ir"
@@ -625,7 +730,7 @@ fn drive_request(frontend: &Frontend, mode: Mode, dir: &Path, entry: &str, out: 
         ir = exe.with_extension("ll");
         if exe == ir || exe == exe.with_extension("cpk") { return Err("object output collides with its companions".into()); }
     }
-    if mode != Mode::Check || request.link.is_some() {
+    if (mode != Mode::Check || request.link.is_some()) && !request.emit_core {
         if let Some(configuration) = &objects {
             let configuration = configuration.canonicalize().map_err(|e| format!("selected library object configuration: {e}"))?;
             args.extend(["--objects".into(), configuration.display().to_string()]);
@@ -640,7 +745,13 @@ fn drive_request(frontend: &Frontend, mode: Mode, dir: &Path, entry: &str, out: 
         std::fs::write(&path, roots.to_text()).map_err(|e| e.to_string())?;
         args.extend(["--object-roots".to_owned(), path.display().to_string()]);
     }
-    args.extend([source.display().to_string(), ir.display().to_string()]);
+    let published = dir.join("build").join(entry.file_stem().ok_or("external test entry needs a stem")?);
+    if mode == Mode::Check && request.publish_interfaces {
+        std::fs::create_dir_all(dir.join("build")).map_err(|e| e.to_string())?;
+        args.extend([source.display().to_string(), published.display().to_string()]);
+    } else {
+        args.extend([source.display().to_string(), ir.display().to_string()]);
+    }
     match mode {
         Mode::EmitObject => args.extend([exe.display().to_string(), exe.with_extension("cpk").display().to_string()]),
         Mode::Build | Mode::Run if request.link.is_some() => {}
@@ -658,7 +769,13 @@ fn drive_request(frontend: &Frontend, mode: Mode, dir: &Path, entry: &str, out: 
     // The suite auditor keeps this receipt when the fixture removes its project.
     record_invocation(&invocation_id, receipt, output.status.code())?;
     if !output.status.success() {
-        let diagnostic = std::fs::read_to_string(ir.with_extension("ll.diagnostics")).unwrap_or_else(|_| String::from_utf8_lossy(&output.stderr).into_owned());
+        let mut diagnostics = ir.with_extension("ll.diagnostics");
+        if mode == Mode::Check && request.publish_interfaces {
+            diagnostics = published.clone();
+            diagnostics.as_mut_os_string().push(".diagnostics");
+        }
+        let diagnostic = std::fs::read_to_string(diagnostics).ok().filter(|text| !text.trim().is_empty())
+            .unwrap_or_else(|| String::from_utf8_lossy(&output.stderr).into_owned());
         return Err(format!("selected Cinch compiler exited {:?}: {diagnostic}\ninvocation: {}", output.status.code(), work.display()));
     }
     if let Some(options) = &request.link {
@@ -673,25 +790,48 @@ fn drive_request(frontend: &Frontend, mode: Mode, dir: &Path, entry: &str, out: 
         }
         cinch::driver::link_emitted_ir(&ir, &exe, library, &profile, &options).map_err(|e| e.to_string())?;
         if mode == Mode::Run && profile.arch == "wasm32" {
-            return cinch::driver::run_wasm_module(&exe, &profile).map_err(|e| e.to_string());
+            let captured = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return cinch::driver::run_wasm_module(&exe, &profile)
+                .map(|code| (code, captured))
+                .map_err(|e| e.to_string());
         }
     }
+    let captured = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
     match mode {
-        Mode::Check => Ok(0),
+        Mode::Check if request.emit_core => {
+            let core = std::fs::read_to_string(&ir)
+                .map_err(|e| format!("read emitted core {}: {e}", ir.display()))?;
+            Ok((0, core))
+        }
+        Mode::Check => Ok((0, captured)),
         Mode::Build => if exe.is_file() {
             // Match the development driver's inspectable LLVM companion so
             // consumers can verify the actual selected compiler's kernels.
             std::fs::copy(&ir, exe.with_extension("ll")).map_err(|e| e.to_string())?;
-            Ok(0)
+            Ok((0, captured))
         } else { Err("selected compiler succeeded without an executable".into()) },
         // Match the Native driver: programs inherit the test caller's working directory.
-        Mode::Run => std::process::Command::new(&exe).args(&request.program_args).status().map_err(|e| e.to_string())?.code().ok_or_else(|| "external test artifact terminated without an exit code".into()),
+        Mode::Run => std::process::Command::new(&exe)
+            .args(&request.program_args)
+            .status()
+            .map_err(|e| e.to_string())?
+            .code()
+            .map(|c| (c, captured))
+            .ok_or_else(|| "external test artifact terminated without an exit code".into()),
         Mode::EmitIr => if ir.is_file() {
             if requested_output { std::fs::copy(&ir, &exe).map_err(|e| e.to_string())?; }
             else { print!("{}", std::fs::read_to_string(&ir).map_err(|e| e.to_string())?); }
-            Ok(0)
+            Ok((0, captured))
         } else { Err("selected compiler succeeded without LLVM output".into()) },
-        Mode::EmitObject => if exe.is_file() && ir.is_file() && exe.with_extension("cpk").is_file() { Ok(0) }
+        Mode::EmitObject => if exe.is_file() && ir.is_file() && exe.with_extension("cpk").is_file() { Ok((0, captured)) }
             else { Err("selected compiler succeeded without object companions".into()) },
     }
 }

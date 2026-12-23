@@ -88,7 +88,7 @@ mostly changes traversal work, rather than allocation counts. All 32 probes
 finish with zero live allocations. Poisoned-free checks are separate from
 these ordinary-space measurements.
 
-The [natural-counter patch](path-natural-counter-baseline.patch) reconstructs
+The [natural-counter patch](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib/path-natural-counter-baseline.patch) reconstructs
 the measured baseline from this checkpoint's `Text/Path.cinch`; the applied
 patch's source hash is checked against the report. The complete baseline
 corpus also passes the frozen Rust compiler. Reproduce from the repository:

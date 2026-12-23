@@ -9,6 +9,12 @@ ROWS=json.loads(ORACLE.read_text());assert len(ROWS)==902
 q=lambda x:json.dumps(x,ensure_ascii=False)
 HEADER=r'''-- | Independent partial-update observations retain complete application state, callbacks and structured refusals.
 module Main where
+  import text/json/dynamic as dynamic
+  import data/bytes as bytes
+  import data/nat as nat
+  import data/string as string
+  import text/json/codec as codec
+  import text/json/value as value
   import Text.Json.Value
   import Text.Json.Codec
   import Text.Json.Dynamic
@@ -25,14 +31,14 @@ module Main where
   -- | Snapshot source bytes through a runtime-sized owner.
   input-bytes :: String -> Bytes
   input-bytes text =
-    let input = string-to-bytes text in
-    let count = u32-to-nat (runtime-width (wrapping-i64-to-u32 (nat-to-i64 (bytes-len input)))) in
-    let output = bytes-new count in
-    if bytes-len input <= bytes-len output then let copied = bytes-copy-range output input 0 0 (bytes-len input) in output else bytes-new 0
+    let input = string/to-bytes text in
+    let count = u32-to-nat (runtime-width (wrapping-i64-to-u32 (nat/to-i64 (bytes/len input)))) in
+    let output = bytes/new count in
+    if bytes/len input <= bytes/len output then let copied = bytes/copy-range output input 0 0 (bytes/len input) in output else bytes/new 0
 
   -- | Compare every byte without truncating at embedded zeroes.
   same :: Bytes -> String -> Bool
-  same bytes text = eq-i64 (bytes-compare bytes (string-to-bytes text)) 0
+  same bytes text = eq-i64 (bytes/compare bytes (string/to-bytes text)) 0
 
   -- | Retain the exact independent structured error family and its owned metadata.
   data ExpectedError where
@@ -59,19 +65,19 @@ module Main where
   error-is :: JsonError -> ExpectedError -> Bool
   error-is actual expected = case expected of
     NoError -> False
-    LegacySyntax offset -> case actual of JsonSyntaxError at message -> at == offset && json-error-offset actual == offset; other -> False
+    LegacySyntax offset -> case actual of value/SyntaxError at message -> at == offset && value/error-offset actual == offset; other -> False
     NativeSyntax offset pointer -> case actual of
-      JsonSyntacticError info cause -> json-syntactic-offset info == offset && json-syntactic-pointer info == pointer && json-error-offset actual == offset && json-error-path actual == pointer
+      value/SyntacticError info cause -> value/syntactic-offset info == offset && value/syntactic-pointer info == pointer && value/error-offset actual == offset && value/error-path actual == pointer
       other -> False
     Semantic offset pointer kind label reported -> case actual of
-      JsonSemanticError info cause -> json-semantic-offset info == offset && json-semantic-pointer info == pointer && eq-u8 (json-semantic-kind-byte info) kind && identity-is (json-semantic-type-option info) label && same (json-semantic-reported-bytes info) reported && json-error-offset actual == offset
+      value/SemanticError info cause -> value/semantic-offset info == offset && value/semantic-pointer info == pointer && eq-u8 (value/semantic-kind-byte info) kind && identity-is (value/semantic-type-option info) label && same (value/semantic-reported-bytes info) reported && value/error-offset actual == offset
       other -> False
 
   -- | Inspect both public decoded-result entry points without replacing the original diagnostic.
-  outcome-is :: forall a. JsonDecoded a -> ExpectedError -> Bool
+  outcome-is :: forall a. codec/Decoded a -> ExpectedError -> Bool
   outcome-is decoded expected =
-    (case json-decoded-error decoded of None -> no-error expected; Some error -> error-is error expected)
-      && (case json-decoded-result decoded of Ok value -> no-error expected; Err error -> error-is error expected)
+    (case codec/decoded-error decoded of None -> no-error expected; Some error -> error-is error expected)
+      && (case codec/decoded-result decoded of Ok value -> no-error expected; Err error -> error-is error expected)
 
   -- | One unchanged reference row contains its index, policy, source, full state, error and callback observations.
   data Observation where
@@ -79,16 +85,16 @@ module Main where
     Observe :: Nat -> Bool -> String -> String -> ExpectedError -> Nat -> String -> Observation
 
   -- | Change only the requested reporting policy while retaining all other established defaults.
-  options-for :: Bool -> JsonReadOptions
-  options-for legacy = json-read-options False False (json-configure-policies json-default-policies [json-continue-after-type-errors legacy])
+  options-for :: Bool -> codec/ReadOptions
+  options-for legacy = codec/read-options False False (codec/configure-policies codec/default-policies [codec/continue-after-type-errors legacy])
 
   -- | Give integer conversions their independently observed application identity.
   integer-type :: JsonType I64
-  integer-type = json-type-with-read-identity "int" "" json-int64-type
+  integer-type = codec/type-with-read-identity "int" "" codec/int64-type
 
   -- | Compare full serialized application state after conversion.
   state-is :: forall a. JsonType a -> a -> String -> Bool
-  state-is descriptor value expected = case json-marshal descriptor value of Err error -> False; Ok bytes -> same bytes expected
+  state-is descriptor value expected = case codec/marshal descriptor value of Err error -> False; Ok bytes -> same bytes expected
 '''
 RECORD=r'''
   -- | Explicit prior/default record state keeps unrelated fields independently observable.
@@ -130,7 +136,7 @@ RECORD=r'''
 
   -- | Describe all observed fields without inferring application identities from source text.
   selected-type :: JsonType Record
-  selected-type = json-record-type LABEL initial-record record-zero [json-field "before" integer-type before set-before,json-field "value" FIELDTYPE selected set-selected,json-field "after" integer-type after set-after]
+  selected-type = codec/record-type LABEL initial-record record-zero [codec/field "before" integer-type before set-before,codec/field "value" FIELDTYPE selected set-selected,codec/field "after" integer-type after set-after]
 
   -- | Preserve the exact independently observed prior application record.
   prior-value :: Record
@@ -144,11 +150,11 @@ HOOK=r'''
 
   -- | Construct the independent prior state without an earlier callback.
   prior-value :: Hook
-  prior-value = HookValue PRIOR 0 (bytes-new 0)
+  prior-value = HookValue PRIOR 0 (bytes/new 0)
 
   -- | Encode only application payload, retaining callback observations separately.
-  hook-encode :: JsonWriteOptions -> Hook -> Result JsonError Bytes
-  hook-encode options value = case value of HookValue payload count argument -> json-marshal-value BASE options payload
+  hook-encode :: codec/WriteOptions -> Hook -> Result JsonError Bytes
+  hook-encode options value = case value of HookValue payload count argument -> codec/marshal-value BASE options payload
 
   -- | Return the exact callback count from the advanced application value.
   hook-count :: Hook -> Nat
@@ -160,29 +166,29 @@ HOOK=r'''
 '''
 JSONHOOK=r'''
   -- | Record a complete JSON callback and its exact source without accepting partial values.
-  hook-update :: JsonReadOptions -> JsonValue -> Hook -> JsonDecoded Hook
-  hook-update options source prior = case prior of HookValue payload count argument -> json-decoded-ok (HookValue 52 (count + 1) (json-value-source source))
+  hook-update :: codec/ReadOptions -> value/Value -> Hook -> codec/Decoded Hook
+  hook-update options source prior = case prior of HookValue payload count argument -> codec/decoded-ok (HookValue 52 (count + 1) (value/source source))
 
   -- | Install the observed complete-fragment JSON conversion capability.
   selected-type :: JsonType Hook
-  selected-type = json-custom-type "main.jsonHook" (\unit -> HookValue 0 0 (bytes-new 0)) (\value -> False) (\value -> False) hook-encode hook-update
+  selected-type = codec/custom-type "main.jsonHook" (\unit -> HookValue 0 0 (bytes/new 0)) (\value -> False) (\value -> False) hook-encode hook-update
 '''
 TEXHOOK=r'''
   -- | Preserve the ordinary payload conversion when no text callback is eligible.
-  ordinary-update :: JsonReadOptions -> JsonValue -> Hook -> JsonDecoded Hook
+  ordinary-update :: codec/ReadOptions -> value/Value -> Hook -> codec/Decoded Hook
   ordinary-update options source prior = case prior of
     HookValue payload count argument ->
-      let decoded = json-update-value json-string-type options source payload in
-      case json-decoded-error decoded of None -> json-decoded-ok (HookValue (json-decoded-value decoded) count argument); Some error -> if json-decoded-fatal decoded then json-decoded-failure prior error else json-decoded-with-error prior error
+      let decoded = codec/update-value codec/string-type options source payload in
+      case codec/decoded-error decoded of None -> codec/decoded-ok (HookValue (codec/decoded-value decoded) count argument); Some error -> if codec/decoded-fatal decoded then codec/decoded-failure prior error else codec/decoded-with-error prior error
 
   -- | Record a complete decoded text argument and its exact invocation count.
-  text-update :: JsonReadOptions -> Bytes -> Hook -> JsonDecoded Hook
+  text-update :: codec/ReadOptions -> Bytes -> Hook -> codec/Decoded Hook
   text-update options input prior = case prior of
-    HookValue payload count argument -> json-decoded-ok (HookValue (string-concat "method:" (case string-from-bytes input of None -> ""; Some value -> value)) (count + 1) input)
+    HookValue payload count argument -> codec/decoded-ok (HookValue (string/concat "method:" (case string/from-bytes input of None -> ""; Some value -> value)) (count + 1) input)
 
   -- | Install text conversion without changing ordinary null behavior or callback selection.
   selected-type :: JsonType Hook
-  selected-type = json-type-with-methods (json-structural-type "main.textHook" JsonStringKind (\unit -> HookValue "" 0 (bytes-new 0)) (\value -> False) (\value -> False) hook-encode ordinary-update) (json-methods None None None (Some text-update))
+  selected-type = codec/type-with-methods (codec/structural-type "main.textHook" value/StringKind (\unit -> HookValue "" 0 (bytes/new 0)) (\value -> False) (\value -> False) hook-encode ordinary-update) (codec/methods None None None (Some text-update))
 '''
 def err_expr(e):
  f=e['family']
@@ -198,25 +204,25 @@ for model in models:
  s=HEADER
  if model in ['record','pointer-record']:
   field='I64' if model=='record' else '(Option I64)'
-  b=RECORD.replace('FIELDTYPE','integer-type' if model=='record' else '(json-nullable-type integer-type)').replace('FIELD',field).replace('DEFAULT','0' if model=='record' else 'None').replace('PRIOR','9' if model=='record' else 'None').replace('LABEL',q('main.record' if model=='record' else 'main.pointerRecord'))
+  b=RECORD.replace('FIELDTYPE','integer-type' if model=='record' else '(codec/nullable-type integer-type)').replace('FIELD',field).replace('DEFAULT','0' if model=='record' else 'None').replace('PRIOR','9' if model=='record' else 'None').replace('LABEL',q('main.record' if model=='record' else 'main.pointerRecord'))
   s+=b;ty='Record'
  elif model in ['json-hook','text-hook']:
-  s+=HOOK.replace('PAYLOAD','I64' if model=='json-hook' else 'String').replace('PRIOR','7' if model=='json-hook' else '"prior"').replace('BASE','integer-type' if model=='json-hook' else 'json-string-type')
+  s+=HOOK.replace('PAYLOAD','I64' if model=='json-hook' else 'String').replace('PRIOR','7' if model=='json-hook' else '"prior"').replace('BASE','integer-type' if model=='json-hook' else 'string-type')
   s+=JSONHOOK if model=='json-hook' else TEXHOOK;ty='Hook'
  else:
   ty,descriptor,prior={
     'int':('I64','integer-type','7'),
-    'slice':('Option (List I64)','json-nullable-type (json-type-with-read-identity "[]int" "" (json-list-type integer-type))','Some [7,8,9]'),
-    'array':('Array I64','json-type-with-read-identity "[3]int" "" (json-fixed-array-type integer-type 3)','array-from-list [7,8,9]'),
-    'map':('JsonMap String I64','json-type-with-read-identity "map[string]int" "" (json-map-type json-string-key integer-type)','json-map-set "a" 9 (json-map-set "keep" 7 (json-map-empty json-string-key))'),
-    'any':('JsonAny','json-any-type','json-any-object [(string-to-bytes "old",json-any-float64 (i64-to-f64 7))]'),
-    'raw':('JsonRawMessage','json-raw-type','json-raw-from-bytes (string-to-bytes "7")'),
+    'slice':('Option (List I64)','codec/nullable-type (codec/type-with-read-identity "[]int" "" (codec/list-type integer-type))','Some [7,8,9]'),
+    'array':('Array I64','codec/type-with-read-identity "[3]int" "" (codec/fixed-array-type integer-type 3)','array-from-list [7,8,9]'),
+    'map':('JsonMap String I64','codec/type-with-read-identity "map[string]int" "" (json-map-type codec/string-key integer-type)','codec/map-set "a" 9 (codec/map-set "keep" 7 (json-map-empty codec/string-key))'),
+    'any':('Any','json-any-type','dynamic/any-object [(string/to-bytes "old",dynamic/any-float64 (i64-to-f64 7))]'),
+    'raw':('RawMessage','raw-type','value/raw-from-bytes (string/to-bytes "7")'),
   }[model]
   s+=f'\n  -- | Use the exact observed application descriptor.\n  selected-type :: JsonType ({ty})\n  selected-type = {descriptor}\n\n  -- | Restore the independent prior value for every observation.\n  prior-value :: {ty}\n  prior-value = {prior}\n'
  s+=f'\n  -- | Compare every state byte while preserving separate callback observations.\n  model-state :: {ty} -> String -> Bool\n'
- if model=='raw':s+='  model-state value expected = case json-raw-bytes value of None -> False; Some bytes -> same bytes expected\n'
+ if model=='raw':s+='  model-state value expected = case value/raw-bytes value of None -> False; Some bytes -> same bytes expected\n'
  else:s+='  model-state value expected = state-is selected-type value expected\n'
- s+=f'\n  -- | Preserve the first original global row and mismatching property.\n  check-row :: Observation -> Nat\n  check-row row = case row of\n    Observe index legacy wire expected error calls argument ->\n      let decoded = json-update-with selected-type (options-for legacy) (input-bytes wire) prior-value in\n      let value = json-decoded-value decoded in\n      if not (model-state value expected) then index * 16 + 1\n      else if not (outcome-is decoded error) then index * 16 + 2\n'
+ s+=f'\n  -- | Preserve the first original global row and mismatching property.\n  check-row :: Observation -> Nat\n  check-row row = case row of\n    Observe index legacy wire expected error calls argument ->\n      let decoded = codec/update-with selected-type (options-for legacy) (input-bytes wire) prior-value in\n      let value = codec/decoded-value decoded in\n      if not (model-state value expected) then index * 16 + 1\n      else if not (outcome-is decoded error) then index * 16 + 2\n'
  if model in ['json-hook','text-hook']:
   s+='      else if not (hook-count value == calls) then index * 16 + 3\n      else if not (same (hook-argument value) argument) then index * 16 + 4\n'
  else:s+='      else if not (calls == 0) then index * 16 + 3\n'
@@ -234,7 +240,7 @@ for model in models:
   s+=f'\n  -- | Preserve sixteen or fewer unchanged independent rows in original order.\n  rows-a{group:03d} :: List Observation\n  rows-a{group:03d} = ['+',\n    '.join(es)+']\n'
  s+='\n  -- | Stop at the earliest complete original row/property disagreement.\n  status :: Nat\n  status =\n'
  for group in range((len(selected)+15)//16):s+=f'    let result-a{group:03d} = check-group rows-a{group:03d} in\n    if result-a{group:03d} > 0 then result-a{group:03d} else\n'
- s+='    0\n\n  -- | Emit a normalized failing exit while keeping the complete original row/property code.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in\n    let failed = status in\n    if failed == 0 then 0 else let printed = ioWrite (string-to-bytes (string-concat-all ["json-syntax-partial:", nat-to-string failed, "\\n"])) in 1\n'
+ s+='    0\n\n  -- | Emit a normalized failing exit while keeping the complete original row/property code.\n  main :: Unit ->{IO r} Int\n  main unit = with (io = newIO ()) in\n    let failed = status in\n    if failed == 0 then 0 else let printed = ioWrite (string/to-bytes (string/concat-all ["json-syntax-partial:", nat-to-string failed, "\\n"])) in 1\n'
  p=ROOT/f'seed/tests/fixtures/json-syntax-partial-{model}-observations-v2.cinch';p.write_text(s)
  manifest['consumers'].append({'model':model,'path':str(p.relative_to(ROOT)),'sha256':hashlib.sha256(p.read_bytes()).hexdigest(),'rows':len(selected),'indices':[i for i,_ in selected]})
 p=ROOT/'compiler/evidence/stdlib/stdlib-json-syntax-partial-consumer-manifest-v2.json';p.write_text(json.dumps(manifest,indent=2)+'\n')

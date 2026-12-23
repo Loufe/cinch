@@ -8,18 +8,18 @@ use serde_json::Value;
 /// Compile and run checks; the exit status is the first failing check, 200 if none.
 fn run(checks: &[String]) {
     let dir = common::project("png", &[
-        ("Image.Png.cinch", include_str!("../prelude/Image/Png.cinch")),
-        ("Image.Raster.cinch", include_str!("../prelude/Image/Raster.cinch")),
-        ("Text.Flate.cinch", include_str!("../prelude/Text/Flate.cinch")),
-        ("Text.Zlib.cinch", include_str!("../prelude/Text/Zlib.cinch")),
-        ("Text.Checksum.cinch", include_str!("../prelude/Text/Checksum.cinch")),
-        ("Text.Adler32.cinch", include_str!("../prelude/Text/Adler32.cinch")),
-        ("Text.Crc64.cinch", include_str!("../prelude/Text/Crc64.cinch")),
-        ("Text.Binary.cinch", include_str!("../prelude/Text/Binary.cinch")),
-        ("Data.Bytes.Build.cinch", include_str!("../prelude/Data/Bytes/Build.cinch")),
-        ("Data.Bytes.Word.cinch", include_str!("../prelude/Data/Bytes/Word.cinch")),
-        ("Text.Hex.cinch", include_str!("../prelude/Text/Hex.cinch")),
-        ("Main.cinch", &format!("{HELPERS}\n  -- | Every check.\n  main :: Int\n  main = first [{}] 0\n", checks.join(",\n    "))),
+        ("image/png.cinch", include_str!("../../packages/stdlib/image/png.cinch")),
+        ("image/raster.cinch", include_str!("../../packages/stdlib/image/raster.cinch")),
+        ("text/flate.cinch", include_str!("../../packages/stdlib/text/flate.cinch")),
+        ("text/zlib.cinch", include_str!("../../packages/stdlib/text/zlib.cinch")),
+        ("text/checksum.cinch", include_str!("../../packages/stdlib/text/checksum.cinch")),
+        ("text/adler32.cinch", include_str!("../../packages/stdlib/text/adler32.cinch")),
+        ("text/crc64.cinch", include_str!("../../packages/stdlib/text/crc64.cinch")),
+        ("text/binary.cinch", include_str!("../../packages/stdlib/text/binary.cinch")),
+        ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+        ("data/bytes/word.cinch", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
+        ("text/hex.cinch", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("Main.cinch", &common::cinch_corpus::fill(&common::cinch_corpus::source("lib_png", "run"), &[("_n_HELPERS", &(helpers_src()).to_string()), ("_p0", &(checks.join(",\n    ")).to_string())])),
     ]);
     assert_eq!(common::run(&dir, "Main.cinch"), 200, "the exit status is the first failing check; 200 means every check passed");
     common::cleanup(&dir);
@@ -48,48 +48,14 @@ fn png_rejects_malformed_files() {
 /// Every public and private declaration has canonical module-owned documentation.
 #[test]
 fn png_declarations_have_canonical_documentation() {
-    common::assert_documented("Image.Png", include_str!("../prelude/Image/Png.cinch"));
-    common::assert_documented("Image.Raster", include_str!("../prelude/Image/Raster.cinch"));
+    common::assert_documented("Image.Png", include_str!("../../packages/stdlib/image/png.cinch"));
+    common::assert_documented("Image.Raster", include_str!("../../packages/stdlib/image/raster.cinch"));
 }
 
 /// Checked consumer helpers.
-const HELPERS: &str = r#"-- | PNG vector consumers.
-module Main where
-  import Image.Png
-  import Image.Raster
-  import Text.Hex
-  -- | Parse recorded bytes.
-  input :: String -> Bytes
-  input t = case hex-decode t of Ok b -> b; Err e -> bytes-new 0
-  -- | The fixture's format code.
-  code :: PixelFormat -> Nat
-  code f = case f of
-    Gray8 -> 0
-    Gray16 -> 1
-    GrayAlpha8 -> 2
-    GrayAlpha16 -> 3
-    Rgb8 -> 4
-    Rgb16 -> 5
-    Rgba8 -> 6
-    Rgba16 -> 7
-    Indexed -> 8
-  -- | Decoding yields the expected raster, and encoding it decodes back to the same pixels and palette.
-  png-case :: String -> Nat -> Nat -> Nat -> String -> String -> Bool
-  png-case png format width height pixels palette = case png-decode (input png) of
-    Err e -> False
-    Ok r -> code (raster-format r) == format && raster-width r == width && raster-height r == height
-      && (case png-config (input png) of Ok (w, h, f) -> w == width && h == height && code f == format; Err e -> False)
-      && hex-encode (raster-pixels r) == pixels && hex-encode (raster-palette r) == palette
-      && (case png-decode (png-encode r) of
-        Ok back -> code (raster-format back) == format && hex-encode (raster-pixels back) == pixels && hex-encode (raster-palette back) == palette
-        Err e -> False)
-  -- | A malformed file fails.
-  rejected :: String -> Bool
-  rejected png = case png-decode (input png) of Ok r -> False; Err e -> True
-  -- | Index of the first failing check, or 200 when all pass.
-  first :: List Bool -> Int -> Int
-  first values i = case values of Nil -> 200; Cons x rest -> if x then first rest (i + 1) else i
-"#;
+fn helpers_src() -> &'static str {
+    common::cinch_corpus::source("lib_png", "helpers")
+}
 
 /// The SIMD unfiltering kernels (including the big-endian Sub bodies) compile for AArch64,
 /// WebAssembly and big-endian PowerPC; foreign execution is not claimed.
@@ -112,20 +78,20 @@ fn png_kernels_compile_for_arm_wasm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         for (name, text) in [
-            ("Image.Png", include_str!("../prelude/Image/Png.cinch")),
-            ("Image.Raster", include_str!("../prelude/Image/Raster.cinch")),
-            ("Text.Flate", include_str!("../prelude/Text/Flate.cinch")),
-            ("Text.Zlib", include_str!("../prelude/Text/Zlib.cinch")),
-            ("Text.Checksum", include_str!("../prelude/Text/Checksum.cinch")),
-            ("Text.Adler32", include_str!("../prelude/Text/Adler32.cinch")),
-            ("Text.Crc64", include_str!("../prelude/Text/Crc64.cinch")),
-            ("Text.Binary", include_str!("../prelude/Text/Binary.cinch")),
-            ("Data.Bytes.Build", include_str!("../prelude/Data/Bytes/Build.cinch")),
-            ("Data.Bytes.Word", include_str!("../prelude/Data/Bytes/Word.cinch")),
+            ("Image.Png", include_str!("../../packages/stdlib/image/png.cinch")),
+            ("Image.Raster", include_str!("../../packages/stdlib/image/raster.cinch")),
+            ("Text.Flate", include_str!("../../packages/stdlib/text/flate.cinch")),
+            ("Text.Zlib", include_str!("../../packages/stdlib/text/zlib.cinch")),
+            ("Text.Checksum", include_str!("../../packages/stdlib/text/checksum.cinch")),
+            ("Text.Adler32", include_str!("../../packages/stdlib/text/adler32.cinch")),
+            ("Text.Crc64", include_str!("../../packages/stdlib/text/crc64.cinch")),
+            ("Text.Binary", include_str!("../../packages/stdlib/text/binary.cinch")),
+            ("Data.Bytes.Build", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+            ("Data.Bytes.Word", include_str!("../../packages/stdlib/data/bytes/word.cinch")),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), text).unwrap();
         }
-        std::fs::write(project.join("Main.cinch"), "module Main where\n  import Image.Png\n  import Image.Raster\n  -- | Reach the kernels.\n  main :: Int\n  main = case png-decode (png-encode (raster-new Rgb8 9 3)) of\n    Ok r -> if raster-width r == 9 then 0 else 1\n    Err e -> 2\n").unwrap();
+        std::fs::write(project.join("Main.cinch"), common::cinch_corpus::source("lib_png", "png_kernels_compile_for_arm_wasm_and_big_endian_targets")).unwrap();
         let ir_path = project.join("program.ll");
         let entry = project.join("Main.cinch");
         let ir = std::thread::Builder::new()

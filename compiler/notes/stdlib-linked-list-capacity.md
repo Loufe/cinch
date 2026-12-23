@@ -24,7 +24,7 @@ the largest eight-byte-aligned layout. The next count would require exactly
 of doubling a legal capacity into an illegal layout.
 
 The exported surface and its 21 reference operation records are unchanged.
-Constructors and reserve return `ListCapacityExceeded` before allocation or
+Constructors and reserve return `linked-list/CapacityExceeded` before allocation or
 mutation when the requested logical size cannot fit. Resource exhaustion for
 a representable allocation still follows normal allocator behavior. Link
 indices, stable identities, generation checks, detached values, and bulk

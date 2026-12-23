@@ -18,7 +18,7 @@ The JSON receipt retains complete hashes, outputs, and the minimal Core.
 The relevant lowered ownership sequence is:
 
 ```text
-inner = Inner (bytes-new 1)             -- frame slot 0
+inner = Inner (bytes/new 1)             -- frame slot 0
 before = length-inner inner            -- borrowed read
 outer = Outer inner                    -- frame slot 1 owns inner
 detached = take-inner outer            -- accessor duplicates the field

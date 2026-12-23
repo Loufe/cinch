@@ -13,10 +13,13 @@
 //! facts are always reported by `note_ev_used` / `check_ev_uses` and unused
 //! facts never pollute a valid proof.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::core::LocalId;
+use crate::discr_tree::{flatten_iterm, DiscrTree, DiscrTreeBuilder};
+use crate::meta_eval::TwoTierInterner;
 use crate::types::{ITerm, IdxCmp, IdxOp, IndexEvidence, IntSort, PTerm, PredFn};
 
 const MAX_POLY_TERMS: usize = 32;
@@ -55,45 +58,48 @@ pub(crate) enum LemmaRule {
     },
 }
 
-/// Head-symbol discrimination index for O(1) lemma bucket lookup as `#[simplify]`
-/// libraries scale to thousands of rules.
+/// Flat `u32` Discrimination Tree index for O(term_depth) lemma bucket lookup as
+/// `#[simplify]` / `compiler/RewriteRule` libraries scale to thousands of rules.
 #[derive(Clone, Debug, Default)]
 struct LemmaIndex {
-    eq_by_head: HashMap<String, Vec<usize>>,
-    eq_catchall: Vec<usize>,
+    eq_tree: DiscrTree,
+    interner: RefCell<TwoTierInterner>,
     prop_lemmas: Vec<usize>,
-}
-
-fn iterm_head_key(t: &ITerm) -> Option<String> {
-    match t {
-        ITerm::App(f, _) => match f.as_ref() {
-            ITerm::Fn(name) => Some(format!("fn:{name}")),
-            _ => None,
-        },
-        ITerm::Bin(IdxOp::Add, _, _) => Some("op:+".to_string()),
-        ITerm::Bin(IdxOp::Sub, _, _) => Some("op:-".to_string()),
-        ITerm::Bin(IdxOp::Mul, _, _) => Some("op:*".to_string()),
-        ITerm::Proj(_, field) => Some(format!("proj:{field}")),
-        _ => None,
-    }
 }
 
 impl LemmaIndex {
     fn build(lemmas: &[LemmaRule]) -> Self {
-        let mut idx = Self::default();
+        let mut builder = DiscrTreeBuilder::new();
+        let mut interner = TwoTierInterner::new();
+        let mut prop_lemmas = Vec::new();
         for (i, l) in lemmas.iter().enumerate() {
             match l {
-                LemmaRule::Eq { lhs, .. } => {
-                    if let Some(k) = iterm_head_key(lhs) {
-                        idx.eq_by_head.entry(k).or_default().push(i);
-                    } else {
-                        idx.eq_catchall.push(i);
-                    }
+                LemmaRule::Eq { params, lhs, .. } => {
+                    let pvars: HashSet<String> = params.iter().map(|(n, _)| n.clone()).collect();
+                    let keys = flatten_iterm(lhs, &pvars, &mut interner);
+                    builder.insert(&keys, i as u32);
                 }
-                LemmaRule::Prop { .. } => idx.prop_lemmas.push(i),
+                LemmaRule::Prop { .. } => prop_lemmas.push(i),
             }
         }
-        idx
+        Self {
+            eq_tree: builder.freeze(),
+            interner: RefCell::new(interner),
+            prop_lemmas,
+        }
+    }
+
+    fn query_eq(&self, term: &ITerm) -> Vec<usize> {
+        let empty = HashSet::new();
+        let qkeys = {
+            let mut interner = self.interner.borrow_mut();
+            flatten_iterm(term, &empty, &mut interner)
+        };
+        self.eq_tree
+            .query(&qkeys)
+            .into_iter()
+            .map(|id| id as usize)
+            .collect()
     }
 }
 
@@ -118,6 +124,7 @@ impl SimpSorts {
         self.values.iter().rev().find(|(v, _)| *v == id).map(|(_, s)| *s)
     }
 
+    #[crate::grows_stack]
     pub(crate) fn is_nat_term(&self, t: &ITerm) -> bool {
         match t {
             ITerm::Num(s) => s.as_str().parse::<i128>().is_ok_and(|n| n >= 0),
@@ -134,6 +141,7 @@ impl SimpSorts {
         }
     }
 
+    #[crate::grows_stack]
     pub(crate) fn is_int_term(&self, t: &ITerm) -> bool {
         match t {
             ITerm::Num(s) => s.as_str().parse::<i128>().is_ok(),
@@ -175,6 +183,7 @@ fn complete_lemma_substitution(params: &[(String, ParamSort)], subst: &[(String,
     params.iter().all(|(name, _)| subst.iter().any(|(bound, _)| bound == name))
 }
 
+#[crate::grows_stack]
 pub(crate) fn iterm_mentions_var(t: &ITerm, var: &str) -> bool {
     match t {
         ITerm::Var(v) => v.as_str() == var,
@@ -202,6 +211,7 @@ pub(crate) fn all_rhs_params_bound(
         .all(|(p, _)| !iterm_mentions_var(rhs, p) || iterm_mentions_var(lhs, p))
 }
 
+#[crate::grows_stack]
 fn match_iterm_pat(
     pat: &ITerm,
     target: &ITerm,
@@ -242,6 +252,7 @@ fn match_iterm_pat(
     }
 }
 
+#[crate::grows_stack]
 fn match_pterm_pat(
     pat: &PTerm,
     target: &PTerm,
@@ -274,6 +285,7 @@ fn match_pterm_pat(
     }
 }
 
+#[crate::grows_stack]
 fn subst_iterm_map(term: &ITerm, subst: &[(String, ITerm)]) -> ITerm {
     if subst.is_empty() {
         return term.clone();
@@ -307,6 +319,7 @@ fn subst_iterm_map(term: &ITerm, subst: &[(String, ITerm)]) -> ITerm {
     }
 }
 
+#[crate::grows_stack]
 fn subst_pterm_map(prop: &PTerm, subst: &[(String, ITerm)]) -> PTerm {
     if subst.is_empty() {
         return prop.clone();
@@ -383,7 +396,7 @@ struct RewriteRule {
     deps: Vec<usize>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 struct Fact {
     prop: PTerm,
     deps: Vec<usize>,
@@ -411,6 +424,7 @@ fn extend_deps(dst: &mut Vec<usize>, src: &[usize]) {
 // Strict total well-founded ordering on ITerm & PTerm
 // ---------------------------------------------------------------------------
 
+#[crate::grows_stack]
 fn term_weight(t: &ITerm) -> usize {
     match t {
         ITerm::Num(_) => 1,
@@ -483,6 +497,7 @@ pub(crate) fn cmp_iterm(a: &ITerm, b: &ITerm) -> Ordering {
         .then_with(|| cmp_iterm_lex(a, b))
 }
 
+#[crate::grows_stack]
 fn cmp_iterm_lex(a: &ITerm, b: &ITerm) -> Ordering {
     let ta = term_tag(a);
     let tb = term_tag(b);
@@ -558,6 +573,7 @@ fn cmp_iterm_lex(a: &ITerm, b: &ITerm) -> Ordering {
     }
 }
 
+#[crate::grows_stack]
 fn contains_iterm(haystack: &ITerm, needle: &ITerm) -> bool {
     if haystack == needle {
         return true;
@@ -577,6 +593,7 @@ fn contains_iterm(haystack: &ITerm, needle: &ITerm) -> bool {
     }
 }
 
+#[crate::grows_stack]
 fn may_unfold(t: &ITerm) -> bool {
     match t {
         ITerm::App(_, _) | ITerm::TyFamily(_, _) | ITerm::Inst(_) | ITerm::Proj(_, _) | ITerm::Force(_) => true,
@@ -623,6 +640,7 @@ fn prop_tag(p: &PTerm) -> u8 {
     }
 }
 
+#[crate::grows_stack]
 fn cmp_pterm(a: &PTerm, b: &PTerm) -> Ordering {
     let ta = prop_tag(a);
     let tb = prop_tag(b);
@@ -877,6 +895,7 @@ fn monomial_to_iterm(mono: &[ITerm]) -> ITerm {
     })
 }
 
+#[crate::grows_stack]
 fn poly_of(term: &ITerm) -> Option<Poly> {
     match term {
         ITerm::Num(n) => n.as_str().parse::<i128>().ok().map(Poly::from_const),
@@ -967,6 +986,7 @@ fn hash_bytes_u64(mut h: u64, bs: &[u8]) -> u64 {
     h
 }
 
+#[crate::grows_stack]
 fn hash_iterm(t: &ITerm) -> u64 {
     let mut h = 14695981039346656037u64;
     match t {
@@ -1043,6 +1063,7 @@ fn hash_iterm(t: &ITerm) -> u64 {
     }
 }
 
+#[crate::grows_stack]
 fn hash_pterm(p: &PTerm) -> u64 {
     let h = 14695981039346656037u64;
     match p {
@@ -1112,28 +1133,37 @@ fn hash_pterm(p: &PTerm) -> u64 {
 }
 
 struct RuleIndex {
-    head: HashMap<u64, usize>,
-    next: Vec<Option<usize>>,
+    tree: DiscrTree,
+    interner: RefCell<TwoTierInterner>,
 }
 
 impl RuleIndex {
     fn from_rules(rules: &[RewriteRule]) -> Self {
-        let mut head = HashMap::with_capacity(rules.len());
-        let mut next = Vec::with_capacity(rules.len());
+        let mut builder = DiscrTreeBuilder::new();
+        let mut interner = TwoTierInterner::new();
+        let empty = HashSet::new();
         for (idx, r) in rules.iter().enumerate() {
-            let h = hash_iterm(&r.from);
-            next.push(head.insert(h, idx));
+            let keys = flatten_iterm(&r.from, &empty, &mut interner);
+            builder.insert(&keys, idx as u32);
         }
-        Self { head, next }
+        Self {
+            tree: builder.freeze(),
+            interner: RefCell::new(interner),
+        }
     }
 
+    #[crate::grows_stack]
     fn get(&self, rules: &[RewriteRule], key: &ITerm) -> Option<usize> {
-        let mut cur = self.head.get(&hash_iterm(key)).copied();
-        while let Some(idx) = cur {
-            if rules[idx].from == *key {
+        let empty = HashSet::new();
+        let qkeys = {
+            let mut interner = self.interner.borrow_mut();
+            flatten_iterm(key, &empty, &mut interner)
+        };
+        for rid in self.tree.query(&qkeys) {
+            let idx = rid as usize;
+            if rules.get(idx).is_some_and(|r| r.from == *key) {
                 return Some(idx);
             }
-            cur = self.next[idx];
         }
         None
     }
@@ -1237,6 +1267,7 @@ fn omega_discharge_side_cond(
     Some(used)
 }
 
+#[crate::grows_stack]
 fn discharge_preconditions<F>(
     preconditions: &[PTerm],
     subst: &[(String, ITerm)],
@@ -1293,6 +1324,7 @@ where
     Some(all_deps)
 }
 
+#[crate::grows_stack]
 fn match_eq_lemma_ctx<F>(
     term: &ITerm,
     rules: &[RewriteRule],
@@ -1338,16 +1370,7 @@ where
     };
 
     if let Some(idx) = lemma_index {
-        if let Some(head) = iterm_head_key(term) {
-            if let Some(bucket) = idx.eq_by_head.get(&head) {
-                for &i in bucket {
-                    if let Some(hit) = try_one(&lemmas[i]) {
-                        return Some(hit);
-                    }
-                }
-            }
-        }
-        for &i in &idx.eq_catchall {
+        for i in idx.query_eq(term) {
             if let Some(hit) = try_one(&lemmas[i]) {
                 return Some(hit);
             }
@@ -1363,6 +1386,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn match_eq_lemma(
     term: &ITerm,
     lemmas: &[LemmaRule],
@@ -1371,6 +1395,7 @@ fn match_eq_lemma(
     match_eq_lemma_ctx(term, &[], None, lemmas, None, sorts, &ITerm::clone, &[], 0)
 }
 
+#[crate::grows_stack]
 fn match_prop_lemma_ctx<F>(
     prop: &PTerm,
     rules: &[RewriteRule],
@@ -1429,6 +1454,7 @@ where
     }
 }
 
+#[cfg(test)]
 fn match_prop_lemma(
     prop: &PTerm,
     lemmas: &[LemmaRule],
@@ -1454,6 +1480,7 @@ where
     simplify_iterm_ctx(term, rules, rule_index, bound, lemmas, None, sorts, reduce_idx, &[], 0, used, fuel)
 }
 
+#[crate::grows_stack]
 fn simplify_iterm_ctx<F>(
     term: &ITerm,
     rules: &[RewriteRule],
@@ -1637,6 +1664,7 @@ where
     cur
 }
 
+#[crate::grows_stack]
 fn negate_prop(p: PTerm) -> PTerm {
     match p {
         PTerm::Lit(b) => PTerm::Lit(!b),
@@ -1655,6 +1683,7 @@ fn negate_prop(p: PTerm) -> PTerm {
     }
 }
 
+#[crate::grows_stack]
 fn is_complementary(a: &PTerm, b: &PTerm) -> bool {
     let empty_sorts = SimpSorts::default();
     let na = simplify_prop_once(
@@ -1687,6 +1716,7 @@ fn eval_cmp_from_diff(op: IdxCmp, a: &ITerm, b: &ITerm) -> Option<bool> {
     })
 }
 
+#[crate::grows_stack]
 fn is_nonneg_term(t: &ITerm, sorts: &SimpSorts) -> bool {
     if sorts.is_nat_term(t) {
         return true;
@@ -1700,6 +1730,7 @@ fn is_nonneg_term(t: &ITerm, sorts: &SimpSorts) -> bool {
     }
 }
 
+#[crate::grows_stack]
 fn is_pos_term(t: &ITerm, sorts: &SimpSorts) -> bool {
     match t {
         ITerm::Num(s) => s.as_str().parse::<i128>().is_ok_and(|n| n > 0),
@@ -1716,6 +1747,7 @@ fn is_zero_iterm(t: &ITerm) -> bool {
     matches!(t, ITerm::Num(s) if s.as_str() == "0")
 }
 
+#[crate::grows_stack]
 fn simplify_cmp(op: IdxCmp, a: ITerm, b: ITerm, sorts: &SimpSorts) -> PTerm {
     // Canonicalize `>` to `<` and `>=` to `<=`.
     let (op, a, b) = match op {
@@ -1783,6 +1815,7 @@ fn simplify_cmp(op: IdxCmp, a: ITerm, b: ITerm, sorts: &SimpSorts) -> PTerm {
     PTerm::Cmp(op, Box::new(a), Box::new(b))
 }
 
+#[crate::grows_stack]
 fn simplify_prop_once<F>(
     prop: &PTerm,
     rules: &[RewriteRule],
@@ -1798,6 +1831,7 @@ where
     simplify_prop_once_ctx(prop, rules, rule_index, lemmas, None, sorts, reduce_idx, &[], 0, used)
 }
 
+#[crate::grows_stack]
 fn simplify_prop_once_ctx<F>(
     prop: &PTerm,
     rules: &[RewriteRule],
@@ -2066,21 +2100,7 @@ where
     res
 }
 
-fn simplify_prop_fixpoint<F>(
-    prop: &PTerm,
-    rules: &[RewriteRule],
-    rule_index: Option<&RuleIndex>,
-    lemmas: &[LemmaRule],
-    sorts: &SimpSorts,
-    reduce_idx: &F,
-    used: &mut Vec<usize>,
-) -> PTerm
-where
-    F: Fn(&ITerm) -> ITerm,
-{
-    simplify_prop_fixpoint_ctx(prop, rules, rule_index, lemmas, None, sorts, reduce_idx, &[], 0, used)
-}
-
+#[crate::grows_stack]
 fn simplify_prop_fixpoint_ctx<F>(
     prop: &PTerm,
     rules: &[RewriteRule],
@@ -2118,6 +2138,7 @@ where
 // Hypothesis unpacking, equality orientation, and bounded inter-reduction
 // ---------------------------------------------------------------------------
 
+#[crate::grows_stack]
 fn unpack_fact(prop: PTerm, deps: Vec<usize>, out: &mut Vec<Fact>) {
     match prop {
         PTerm::Lit(true) => {}
@@ -2154,6 +2175,7 @@ impl SimpContext {
 fn build_context<F>(
     hyps: &[(Vec<usize>, PTerm)],
     lemmas: &[LemmaRule],
+    lemma_index: Option<&LemmaIndex>,
     sorts: &SimpSorts,
     reduce_idx: &F,
 ) -> SimpContext
@@ -2167,7 +2189,18 @@ where
 
     for (base_deps, raw_prop) in hyps.iter().rev() {
         let mut deps = base_deps.clone();
-        let simplified = simplify_prop_fixpoint(raw_prop, &[], None, lemmas, sorts, reduce_idx, &mut deps);
+        let simplified = simplify_prop_fixpoint_ctx(
+            raw_prop,
+            &[],
+            None,
+            lemmas,
+            lemma_index,
+            sorts,
+            reduce_idx,
+            &[],
+            0,
+            &mut deps,
+        );
         if simplified == PTerm::Lit(false) && contradiction.is_none() {
             contradiction = Some(deps.clone());
         }
@@ -2295,7 +2328,18 @@ where
     let mut simplified_facts: Vec<Fact> = Vec::new();
     for f in initial_facts {
         let mut deps = f.deps;
-        let sp = simplify_prop_fixpoint(&f.prop, &rules, Some(&rule_index), lemmas, sorts, reduce_idx, &mut deps);
+        let sp = simplify_prop_fixpoint_ctx(
+            &f.prop,
+            &rules,
+            Some(&rule_index),
+            lemmas,
+            lemma_index,
+            sorts,
+            reduce_idx,
+            &[],
+            0,
+            &mut deps,
+        );
         if sp == PTerm::Lit(false) && contradiction.is_none() {
             contradiction = Some(deps.clone());
         }
@@ -2363,6 +2407,7 @@ where
 // Goal proving & sequential simplification / `rw` rewriting
 // ---------------------------------------------------------------------------
 
+#[crate::grows_stack]
 fn prove_subgoal<F>(
     ctx: &SimpContext,
     lemmas: &[LemmaRule],
@@ -2472,26 +2517,8 @@ where
         return Some(zero_used);
     }
 
-    let ctx = build_context(hyps, lemmas, sorts, reduce_idx);
+    let ctx = build_context(hyps, lemmas, Some(&lemma_index), sorts, reduce_idx);
     prove_subgoal(&ctx, lemmas, &lemma_index, sorts, goal, reduce_idx, MAX_SUBGOAL_DEPTH)
-}
-
-/// Public entry point for rewriting a goal under scoped equalities and algebraic
-/// simplification (also used by `grind` before invoking `omega`).
-pub(crate) fn simp_rewrite_prop<F>(
-    hyps: &[(Option<usize>, PTerm)],
-    goal: &PTerm,
-    reduce_idx: &F,
-) -> (PTerm, Vec<usize>)
-where
-    F: Fn(&ITerm) -> ITerm,
-{
-    let lifted = lift_hyps(hyps);
-    let empty_sorts = SimpSorts::default();
-    let ctx = build_context(&lifted, &[], &empty_sorts, reduce_idx);
-    let mut used = Vec::new();
-    let rewritten = simplify_prop_fixpoint(goal, &ctx.rules, Some(&ctx.rule_index), &[], &empty_sorts, reduce_idx, &mut used);
-    (rewritten, used)
 }
 
 /// Outcome of a sequential `simp` / `simp [...]` step: either directly closed
@@ -2524,7 +2551,7 @@ where
         return SimpStepResult::Closed(zero_used);
     }
 
-    let ctx = build_context(hyps, lemmas, sorts, reduce_idx);
+    let ctx = build_context(hyps, lemmas, Some(&lemma_index), sorts, reduce_idx);
     if let Some(used) = prove_subgoal(&ctx, lemmas, &lemma_index, sorts, goal, reduce_idx, MAX_SUBGOAL_DEPTH) {
         return SimpStepResult::Closed(used);
     }
@@ -2560,6 +2587,7 @@ where
     SimpStepResult::Transformed { goal: new_goal, goal_deps, hyps: new_hyps }
 }
 
+#[crate::grows_stack]
 fn rw_iterm_single(
     term: &ITerm,
     params: &[(String, ParamSort)],
@@ -2619,6 +2647,7 @@ fn rw_iterm_single(
     }
 }
 
+#[crate::grows_stack]
 fn rw_pterm_single(
     prop: &PTerm,
     params: &[(String, ParamSort)],
@@ -2732,7 +2761,7 @@ where
     F: Fn(&ITerm) -> ITerm,
 {
     let lemma_index = LemmaIndex::build(lemmas);
-    let ctx1 = build_context(hyps, lemmas, sorts, reduce_idx);
+    let ctx1 = build_context(hyps, lemmas, Some(&lemma_index), sorts, reduce_idx);
     if let Some(used) = prove_subgoal(&ctx1, lemmas, &lemma_index, sorts, goal, reduce_idx, MAX_SUBGOAL_DEPTH) {
         return SimpStepResult::Closed(used);
     }

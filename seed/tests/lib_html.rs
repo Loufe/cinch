@@ -44,12 +44,12 @@ fn consumer() -> String {
 fn run(source: &str) {
     let directory = tempfile::tempdir().unwrap();
     for (name, source) in [
-        ("Text.Html", include_str!("../prelude/Text/Html.cinch")),
-        ("Text.Hex", include_str!("../prelude/Text/Hex.cinch")),
-        ("Text.Fnv", include_str!("../prelude/Text/Fnv.cinch")),
+        ("Text.Html", include_str!("../../packages/stdlib/text/html.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
+        ("Text.Fnv", include_str!("../../packages/stdlib/text/fnv.cinch")),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), source).unwrap();
@@ -110,7 +110,7 @@ fn html_inline_descriptor_accepts_checked_byte_bindings() {
 #[test]
 fn html_native_document_pipeline() {
     let directory = tempfile::tempdir().unwrap();
-    let prelude = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let prelude = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     for (name, path) in [
         ("Text.Html", "Text/Html.cinch"),
         ("Text.Html.Tokenizer", "Text/Html/Tokenizer.cinch"),
@@ -150,14 +150,14 @@ fn html_native_document_pipeline() {
 /// Every module-owned declaration has canonical documentation without borrowed language comparisons.
 #[test]
 fn html_declarations_have_canonical_documentation() {
-    let source = include_str!("../prelude/Text/Html.cinch");
+    let source = include_str!("../../packages/stdlib/text/html.cinch");
     let parsed =
-        cinch::cinchdoc::parse_source(source, Some("Text.Html"), "Text.Html", None, false).unwrap();
+        common::stage3_cli::doc_extract(source, Some("Text.Html"), "Text.Html").unwrap();
     assert!(parsed.doc.is_some());
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc
@@ -194,13 +194,13 @@ fn html_kernels_compile_for_wasm_arm_and_big_endian_targets() {
         let project = directory.path().join(arch);
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(
-            project.join("Text.Html.cinch"),
-            include_str!("../prelude/Text/Html.cinch"),
+            project.join("text/html.cinch"),
+            include_str!("../../packages/stdlib/text/html.cinch"),
         )
         .unwrap();
         std::fs::write(
             project.join("Main.cinch"),
-            "-- | Reachable public HTML escaping and unescaping paths for foreign targets.\nmodule Main where\n  import Text.Html\n  import Data.Bytes\n  import Data.Nat\n\n  -- | Exercise public 16-byte SIMD escaping and unescaping paths across targets.\n  main :: Int\n  main =\n    let input = bytes-new 32 in\n    let escaped = html-escape-bytes input in\n    let unescaped = html-unescape-bytes escaped in\n    if bytes-len unescaped == bytes-len input && html-escaped-length input >= bytes-len input then 0 else 1\n",
+            common::cinch_corpus::source("lib_html", "html_kernels_compile_for_wasm_arm_and_big_endian_targets"),
         )
         .unwrap();
         let entry = project.join("Main.cinch");

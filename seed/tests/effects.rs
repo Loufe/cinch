@@ -1,6 +1,6 @@
 //! End-to-end tests for effects, capabilities and sequencing (P6):
-//! handlers (`handle ... with`, operation clauses, one-shot resumptions),
-//! runtime capabilities (`using (io :: Io r)`, `with` supplies, `@{...}`)
+//! handlers (`handle ... with Eff`, operation clauses, one-shot resumptions),
+//! runtime capabilities (`(io: Runtime r) =>`, `with` supplies, `@{...}`)
 //! and `do` notation over the direct, `Result` and `Option` providers.
 
 mod common;
@@ -29,16 +29,11 @@ fn expect_err(name: &str, src: &str, needle: &str) {
 
 #[test]
 fn symbolic_effect_labels_check_their_region_without_declaring_operations() {
-    let source = r#"module Main where
-  invoke :: forall r. (Unit ->{Observe r, Audit} Int) ->{Observe r, Audit} Int
-  invoke action = action ()
-  main :: Int
-  main = 0
-"#;
+    let source = common::cinch_corpus::source("effects", "symbolic_effect_labels_check_their_region_without_declaring_operations");
     check_sources(source, "symbolic-region.cinch").unwrap();
     for (label, source) in [
-        ("non-region", source.replace("forall r.", "forall (r :: Type).")),
-        ("unresolved owner", source.replace("Observe r", "Missing.Observe r")),
+        ("non-region", source.replace("forall r.", "forall (r:Type).")),
+        ("unresolved owner", source.replace("Observe r", "Missing/Observe r")),
     ] {
         assert!(check_sources(&source, "invalid-symbolic-region.cinch").is_err(), "{label}");
     }
@@ -53,50 +48,20 @@ fn handled_operation_returns_through_its_clause() {
     // clause's own value is the result of the `handle`.
     expect_ok(
         "handle-resume",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  main :: Int
-  main = handle poke () + 10 with (handler Poke where
-    return x -> x * 2
-    poke u resume k -> k 5)
-"#,
+        common::cinch_corpus::source("effects", "handled_operation_returns_through_its_clause"),
         30,
     );
     // A clause that never resumes simply returns its value: the rest of
     // the handled computation never runs.
     expect_ok(
         "handle-drop",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  main :: Int
-  main = handle poke () + 10 with (handler Poke where
-    return x -> x * 2
-    poke u resume k -> 7)
-"#,
+        common::cinch_corpus::source("effects", "handled_operation_returns_through_its_clause_2"),
         7,
     );
-    // A clause may ignore its argument patterns.
+    // A clause may ignore its resumption binder entirely.
     expect_ok(
         "handle-return-only",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  twice :: Int -> Int
-  twice n = handle poke () * n with (handler Poke where
-    return x -> x
-    poke _ resume k -> k 3)
-
-  main :: Int
-  main = twice 5
-"#,
+        common::cinch_corpus::source("effects", "handled_operation_returns_through_its_clause_3"),
         15,
     );
 }
@@ -109,66 +74,25 @@ fn unhandled_operation_is_rejected_at_check_time() {
     // depth for library code that never runs).
     expect_err(
         "unhandled-main",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  main :: Int
-  main = poke ()
-"#,
+        common::cinch_corpus::source("effects", "unhandled_operation_is_rejected_at_check_time"),
         "must be pure",
     );
     expect_err(
         "unhidden-effect",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  f :: Int -> Int
-  f x = poke ()
-
-  main :: Int
-  main = 0
-"#,
-        "effect rows do not match",
+        common::cinch_corpus::source("effects", "unhandled_operation_is_rejected_at_check_time_2"),
+        common::cinch_corpus::source("effects", "unhandled_operation_is_rejected_at_check_time_5"),
     );
     // Tail-resumptive handlers dispatch across calls via evidence passing.
     expect_ok(
         "handled-through-call-tail",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  fired :: Unit ->{Poke} Int
-  fired u = poke ()
-
-  main :: Int
-  main = handle fired () with (handler Poke where
-    return x -> x
-    poke u resume k -> k 1)
-"#,
+        common::cinch_corpus::source("effects", "unhandled_operation_is_rejected_at_check_time_3"),
         1,
     );
     // A non-tail-resumptive handler reaching the label through a call now
     // captures the continuation across the call via cooperative yield bubbling.
     expect_ok(
         "handled-through-call-nontail",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  fired :: Unit ->{Poke} Int
-  fired u = poke ()
-
-  main :: Int
-  main = handle fired () with (handler Poke where
-    return x -> x
-    poke u resume k -> k 1 + 1)
-"#,
+        common::cinch_corpus::source("effects", "unhandled_operation_is_rejected_at_check_time_4"),
         2,
     );
 }
@@ -177,43 +101,18 @@ module Main where
 fn handler_effect_typing_shows_introduced_effects() {
     // The effects a clause body performs appear in the handler's type and
     // in the `handle` expression's performed row (core specification
-    // section 6: handling an effect does not establish totality).
+    // section 6: handling an effect does not establish totality). Divergence
+    // is a totality property rather than a handleable effect, so the clause
+    // reaches for a second algebraic effect to be visible in the row.
     expect_err(
-        "diverging-clause",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  loop :: forall a b. a ->{Diverge} b
-  loop x = loop x
-
-  f :: Int -> Int
-  f n = handle poke () with (handler Poke where
-    return x -> x
-    poke u resume k -> loop u)
-
-  main :: Int
-  main = 0
-"#,
-        "effect rows do not match",
+        "effectful-clause",
+        common::cinch_corpus::source("effects", "handler_effect_typing_shows_introduced_effects"),
+        common::cinch_corpus::source("effects", "handler_effect_typing_shows_introduced_effects_3"),
     );
-    // The divergence reaches the entry point too when nothing hides it.
+    // The clause's effect reaches the entry point too when nothing hides it.
     expect_err(
-        "diverging-clause-at-main",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  loop :: forall a b. a ->{Diverge} b
-  loop x = loop x
-
-  main :: Int
-  main = handle poke () with (handler Poke where
-    return x -> x
-    poke u resume k -> loop u)
-"#,
+        "effectful-clause-at-main",
+        common::cinch_corpus::source("effects", "handler_effect_typing_shows_introduced_effects_2"),
         "must be pure",
     );
 }
@@ -224,16 +123,7 @@ fn one_shot_resumption_rejects_a_second_resume() {
     // when the continuation captures nothing linear (design section 3).
     expect_err(
         "two-resumes",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  main :: Int
-  main = handle poke () with (handler Poke where
-    return x -> x
-    poke u resume k -> k 1 + k 2)
-"#,
+        common::cinch_corpus::source("effects", "one_shot_resumption_rejects_a_second_resume"),
         "must be used at most once",
     );
 }
@@ -245,66 +135,21 @@ fn resumption_not_duplicating_a_linear_capture_is_rejected() {
     // linear capture, and the usage checker rejects the second resume.
     expect_err(
         "resume-duplicates-linear",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  consume :: Int %1 -> Int
-  consume x = x
-
-  run :: Int %1 -> Int
-  run lin = handle poke () + consume lin with (handler Poke where
-    return x -> x
-    poke u resume k -> k 1 + k 2)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("effects", "resumption_not_duplicating_a_linear_capture_is_rejected"),
         "must be used exactly once",
     );
     // Dropping the resumption would drop the linear capture: also
     // rejected.
     expect_err(
         "resume-drops-linear",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  consume :: Int %1 -> Int
-  consume x = x
-
-  run :: Int %1 -> Int
-  run lin = handle poke () + consume lin with (handler Poke where
-    return x -> x
-    poke u resume k -> 99)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("effects", "resumption_not_duplicating_a_linear_capture_is_rejected_2"),
         "must be used exactly once",
     );
     // Resuming exactly once consumes the capture exactly once: accepted,
     // and the capture is consumed on the resumed path.
     expect_ok(
         "resume-once-linear",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  consume :: Int %1 -> Int
-  consume x = x
-
-  run :: Int %1 -> Int
-  run lin = handle poke () + consume lin with (handler Poke where
-    return x -> x
-    poke u resume k -> k 1)
-
-  main :: Int
-  main = run 5
-"#,
+        common::cinch_corpus::source("effects", "resumption_not_duplicating_a_linear_capture_is_rejected_3"),
         6,
     );
 }
@@ -312,24 +157,7 @@ module Main where
 #[test]
 fn a_case_resumes_exactly_once_on_every_returning_branch() {
     let alternatives = (0..32).map(|i| format!("{i} -> k {i}")).collect::<Vec<_>>().join("; ");
-    let source = format!(
-        r#"
-module Main where
-  effect Pick where
-    pick :: Int ->{{Pick}} Int
-
-  consume :: Int %1 -> Int
-  consume x = x
-
-  run :: Int %1 -> Int
-  run lin = handle pick 99 + consume lin with (handler Pick where
-    return x -> x
-    pick u resume k -> case u of {{ {alternatives}; _ -> k 1 }})
-
-  main :: Int
-  main = run 5
-"#
-    );
+    let source = common::cinch_corpus::fill(&common::cinch_corpus::source("effects", "a_case_resumes_exactly_once_on_every_returning_branch"), &[("alternatives", &(alternatives).to_string())]);
     expect_ok("resume-case", &source, 6);
     expect_err("resume-case-drops", &source.replace("_ -> k 1", "_ -> 99"), "must be used exactly once");
 }
@@ -340,30 +168,13 @@ module Main where
 fn with_supplies_a_capability() {
     expect_ok(
         "with-supply",
-        r#"
-module Main where
-  act :: forall r. using (io :: Io r) => Unit -> Int
-  act u = 7
-
-  main :: Int
-  main = with (io = newIO ()) in act ()
-"#,
+        common::cinch_corpus::source("effects", "with_supplies_a_capability"),
         7,
     );
     // The capability binder is a term-level value too.
     expect_ok(
         "with-supply-forward",
-        r#"
-module Main where
-  act :: forall r. using (io :: Io r) => Unit -> Int
-  act u = 7
-
-  forward :: forall r. using (io :: Io r) => Unit -> Int
-  forward u = with (io = io) in act ()
-
-  main :: Int
-  main = with (io = newIO ()) in forward ()
-"#,
+        common::cinch_corpus::source("effects", "with_supplies_a_capability_2"),
         7,
     );
 }
@@ -372,15 +183,8 @@ module Main where
 fn with_rejects_a_wrong_type_supply() {
     expect_err(
         "with-int-supply",
-        r#"
-module Main where
-  act :: forall r. using (io :: Io r) => Unit -> Int
-  act u = 7
-
-  main :: Int
-  main = with (io = 3) in act ()
-"#,
-        "must have type `Io r`",
+        common::cinch_corpus::source("effects", "with_rejects_a_wrong_type_supply"),
+        "must have type `Runtime r`",
     );
 }
 
@@ -388,39 +192,18 @@ module Main where
 fn explicit_capability_supplies_apply_at_the_call() {
     expect_ok(
         "explicit-supply",
-        r#"
-module Main where
-  act :: forall r. using (io :: Io r) => Unit -> Int
-  act u = 7
-
-  main :: Int
-  main = act @{io = newIO ()} ()
-"#,
+        common::cinch_corpus::source("effects", "explicit_capability_supplies_apply_at_the_call"),
         7,
     );
     expect_err(
         "explicit-supply-unknown-name",
-        r#"
-module Main where
-  act :: forall r. using (io :: Io r) => Unit -> Int
-  act u = 7
-
-  main :: Int
-  main = act @{cap = newIO ()} ()
-"#,
-        "has no capability parameter",
+        common::cinch_corpus::source("effects", "explicit_capability_supplies_apply_at_the_call_2"),
+        "no type or capability parameter",
     );
     expect_err(
         "explicit-supply-wrong-type",
-        r#"
-module Main where
-  act :: forall r. using (io :: Io r) => Unit -> Int
-  act u = 7
-
-  main :: Int
-  main = act @{io = True} ()
-"#,
-        "got Io",
+        common::cinch_corpus::source("effects", "explicit_capability_supplies_apply_at_the_call_3"),
+        common::cinch_corpus::source("effects", "explicit_capability_supplies_apply_at_the_call_4"),
     );
 }
 
@@ -429,43 +212,19 @@ fn capability_scoping_is_lexical() {
     // An inner `with` shadows the outer provider.
     expect_ok(
         "with-shadows",
-        r#"
-module Main where
-  act :: forall r. using (io :: Io r) => Unit -> Int
-  act u = 7
-
-  main :: Int
-  main = with (io = newIO ()) in with (io = newIO ()) in act ()
-"#,
+        common::cinch_corpus::source("effects", "capability_scoping_is_lexical"),
         7,
     );
     // With no provider in scope, a capability want is rejected.
     expect_err(
         "no-capability",
-        r#"
-module Main where
-  act :: forall r. using (io :: Io r) => Unit -> Int
-  act u = 7
-
-  main :: Int
-  main = act ()
-"#,
+        common::cinch_corpus::source("effects", "capability_scoping_is_lexical_2"),
         "capability in scope",
     );
     // A capability name does not exist outside its `with` scope.
     expect_err(
         "capability-out-of-scope",
-        r#"
-module Main where
-  act :: forall r. using (io :: Io r) => Unit -> Int
-  act u = 7
-
-  plus :: Int -> Int -> Int
-  plus x y = x + y
-
-  main :: Int
-  main = plus (with (io = newIO ()) in act ()) (act @{io = io} ())
-"#,
+        common::cinch_corpus::source("effects", "capability_scoping_is_lexical_3"),
         "unknown name io",
     );
 }
@@ -476,55 +235,26 @@ module Main where
 fn do_blocks_sequence_through_the_direct_provider() {
     expect_ok(
         "do-direct",
-        r#"
-module Main where
-  main :: Int
-  main = do
-    x <- 3
-    y <- 4
-    pure (x + y)
-"#,
+        common::cinch_corpus::source("effects", "do_blocks_sequence_through_the_direct_provider"),
         7,
     );
     // A `let` statement binds a pure value strictly in either
     // interpretation.
     expect_ok(
         "do-let",
-        r#"
-module Main where
-  main :: Int
-  main = do
-    let x = 3
-    y <- pure x
-    pure y
-"#,
+        common::cinch_corpus::source("effects", "do_blocks_sequence_through_the_direct_provider_2"),
         3,
     );
     expect_err(
         "do-let-impure",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  main :: Int
-  main = do
-    let x = poke ()
-    pure x
-"#,
+        common::cinch_corpus::source("effects", "do_blocks_sequence_through_the_direct_provider_3"),
         "must be pure",
     );
     // Refutable bindings need a typed failure operation; the bootstrap
     // providers do not supply one (decision D25).
     expect_err(
         "do-refutable",
-        r#"
-module Main where
-  main :: Int
-  main = do
-    Some x <- pure 3
-    pure x
-"#,
+        common::cinch_corpus::source("effects", "do_blocks_sequence_through_the_direct_provider_4"),
         "failure operation",
     );
 }
@@ -537,73 +267,35 @@ fn do_let_binds_a_whole_local_block_group() {
     // earlier ones as if the group were nested single `let`s.
     expect_ok(
         "do-let-group",
-        r#"
-module Main where
-  main :: Int
-  main = do
-    let x = 3
-        y = x + 4
-    z <- pure y
-    pure z
-"#,
+        common::cinch_corpus::source("effects", "do_let_binds_a_whole_local_block_group"),
         7,
     );
     // The explicit-brace local block takes the whole local grammar: a
     // signature, a local function equation, and a value bound from them.
     expect_ok(
         "do-let-group-grammar",
-        r#"
-module Main where
-  main :: Int
-  main = do
-    let { inc :: Int -> Int; inc n = n + 1; v = inc 40 }
-    pure v
-"#,
+        common::cinch_corpus::source("effects", "do_let_binds_a_whole_local_block_group_2"),
         41,
     );
     // A `~` memo binding is a group member too; its body is deferred to
     // `demand` (laziness and reclamation specification section 5).
     expect_ok(
         "do-let-group-memo",
-        r#"
-module Main where
-  main :: Int
-  main = do
-    let ~ y = 40
-    z <- pure (copyOut (demand y) + 1)
-    pure z
-"#,
+        common::cinch_corpus::source("effects", "do_let_binds_a_whole_local_block_group_3"),
         41,
     );
     // One group never binds the same name twice: a second binding is a
     // mistake, not a shadow of the first.
     expect_err(
         "do-let-group-duplicate",
-        r#"
-module Main where
-  main :: Int
-  main = do
-    let x = 1
-        x = 2
-    pure x
-"#,
+        common::cinch_corpus::source("effects", "do_let_binds_a_whole_local_block_group_4"),
         "duplicate binding `x` in the `let` group",
     );
     // Every strict member keeps the pure discipline: a `let` statement
     // does not sequence effects in either interpretation.
     expect_err(
         "do-let-group-impure",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  main :: Int
-  main = do
-    let a = 1
-        b = poke ()
-    pure b
-"#,
+        common::cinch_corpus::source("effects", "do_let_binds_a_whole_local_block_group_5"),
         "must be pure",
     );
     // Under a tail-resumptive evidence-passing handler, local functions in `do`
@@ -611,42 +303,12 @@ module Main where
     // sequence (decision D24).
     expect_ok(
         "do-let-group-handled-tail",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  handled :: Int -> Int
-  handled n = handle (do
-      let f x = x + 1
-      y <- poke ()
-      pure (f (n + y))) with (handler Poke where
-    return x -> x
-    poke u resume k -> k 4)
-
-  main :: Int
-  main = handled 1
-"#,
+        common::cinch_corpus::source("effects", "do_let_binds_a_whole_local_block_group_6"),
         6,
     );
     expect_ok(
         "do-let-group-handled",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  handled :: Int -> Int
-  handled n = handle (do
-      let f x = x + 1
-      y <- poke ()
-      pure (f (n + y))) with (handler Poke where
-    return x -> x
-    poke u resume k -> k 4 + 1)
-
-  main :: Int
-  main = handled 1
-"#,
+        common::cinch_corpus::source("effects", "do_let_binds_a_whole_local_block_group_7"),
         7,
     );
 }
@@ -655,35 +317,14 @@ module Main where
 fn do_blocks_short_circuit_through_the_result_provider() {
     expect_ok(
         "do-result",
-        r#"
-module Main where
-  step :: forall e. using (seq :: ResultSequencing e) => Result e Int -> Result e Int
-  step r = do
-    x <- r
-    pure (x + 1)
-
-  main :: Int
-  main = case (step (Ok 41), step (Err 3)) of
-    (Ok n, Err m) -> n + m
-    (Ok n, Ok m) -> n + m
-    _ -> 0
-"#,
+        common::cinch_corpus::source("effects", "do_blocks_short_circuit_through_the_result_provider"),
         45,
     );
     // Two active sequencing providers in one selection scope are
     // ambiguous.
     expect_err(
         "do-two-providers",
-        r#"
-module Main where
-  step :: forall e. using (seq :: ResultSequencing e, other :: OptionSequencing) => Result e Int -> Result e Int
-  step r = do
-    x <- r
-    pure x
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("effects", "do_blocks_short_circuit_through_the_result_provider_2"),
         "two active sequencing providers",
     );
 }
@@ -692,19 +333,7 @@ module Main where
 fn do_blocks_short_circuit_through_the_option_provider() {
     expect_ok(
         "do-option",
-        r#"
-module Main where
-  step :: using (seq :: OptionSequencing) => Option Int -> Option Int
-  step o = do
-    x <- o
-    pure (x + 1)
-
-  main :: Int
-  main = case (step (Some 4), step None) of
-    (Some n, None) -> n
-    (Some n, Some m) -> n + m
-    _ -> 0
-"#,
+        common::cinch_corpus::source("effects", "do_blocks_short_circuit_through_the_option_provider"),
         5,
     );
 }
@@ -715,73 +344,26 @@ fn do_keeps_effect_honesty() {
     // statements' effects.
     expect_err(
         "do-hides-nothing",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  main :: Int
-  main = do
-    x <- poke ()
-    pure x
-"#,
+        common::cinch_corpus::source("effects", "do_keeps_effect_honesty"),
         "must be pure",
     );
     // ... and a declared row still checks against the body.
     expect_err(
         "do-effect-row",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  f :: Int -> Int
-  f n = do
-    x <- poke ()
-    pure x
-
-  main :: Int
-  main = 0
-"#,
-        "effect rows do not match",
+        common::cinch_corpus::source("effects", "do_keeps_effect_honesty_2"),
+        common::cinch_corpus::source("effects", "do_keeps_effect_honesty_5"),
     );
     // An honest row is accepted end to end through `do` under a handler
     // that dispatches the operation from the handled computation itself.
     expect_ok(
         "do-effect-row-ok",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  handled :: Int -> Int
-  handled n = handle (do
-      x <- poke ()
-      pure (x + n)) with (handler Poke where
-    return x -> x
-    poke u resume k -> k 4)
-
-  main :: Int
-  main = handled 1
-"#,
+        common::cinch_corpus::source("effects", "do_keeps_effect_honesty_3"),
         5,
     );
     // A definition declaring the row keeps it: the program checks.
     expect_ok(
         "do-effect-row-declared",
-        r#"
-module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-
-  run :: Int ->{Poke} Int
-  run n = do
-    x <- poke ()
-    pure (x + n)
-
-  main :: Int
-  main = 0
-"#,
+        common::cinch_corpus::source("effects", "do_keeps_effect_honesty_4"),
         0,
     );
 }
@@ -792,10 +374,10 @@ fn duplicate_handler_operation_clauses_are_rejected() {
     // even when its body was ill-typed. Check both inline dispatch and a
     // first-class handler value so neither elaboration path drops it.
     for handled in [
-        "handle poke () with (handler Poke where\n    return x -> x\n    poke u resume k -> k 1\n    poke u resume k -> ())",
-        "let h = (handler Poke where\n    return x -> x\n    poke u resume k -> k 1\n    poke u resume k -> ()) in handle poke () with h",
+        "handle poke with Poke\n  return x -> x\n  poke resume k -> k 1\n  poke resume k -> ()",
+        "let { h = handler Poke\n    return x -> x\n    poke resume k -> k 1\n    poke resume k -> () } in handle poke with h",
     ] {
-        let source = format!("module Main where\n  effect Poke where\n    poke :: Unit ->{{Poke}} Int\n  main :: Int\n  main = {handled}\n");
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("effects", "duplicate_handler_operation_clauses_are_rejected"), &[("_n_handled", &(handled).to_string())]);
         expect_err("duplicate operation clause", &source, "duplicate handler clause for operation poke");
     }
 }
@@ -804,41 +386,17 @@ fn duplicate_handler_operation_clauses_are_rejected() {
 fn handler_operation_type_parameters_are_universal_and_scoped() {
     expect_err(
         "handler cannot specialize polymorphic result",
-        r#"
-module Main where
-  effect Magic where
-    magic :: forall a. Unit ->{Magic} a
-  main :: Int
-  main = handle (if magic () then 1 else 2) with (handler Magic where
-    return x -> x
-    magic ignored resume k -> k (123 :: Int))
-"#,
-        "type mismatch",
+        common::cinch_corpus::source("effects", "handler_operation_type_parameters_are_universal_and_scoped"),
+        common::cinch_corpus::source("effects", "handler_operation_type_parameters_are_universal_and_scoped_4"),
     );
     expect_err(
         "handler-local type cannot escape through the answer",
-        r#"
-module Main where
-  effect Echo where
-    echo :: forall a. a ->{Echo} a
-  main :: Int
-  main = handle echo () with (handler Echo where
-    return x -> x
-    echo value resume k -> value)
-"#,
+        common::cinch_corpus::source("effects", "handler_operation_type_parameters_are_universal_and_scoped_2"),
         "operation-local type parameter escapes",
     );
     expect_ok(
         "polymorphic failure may abort at either result type",
-        r#"
-module Main where
-  effect Fail where
-    fail :: forall a. Unit ->{Fail} a
-  main :: Int
-  main = handle (if fail () then 1 else 2) with (handler Fail where
-    return x -> x
-    fail ignored resume k -> 7)
-"#,
+        common::cinch_corpus::source("effects", "handler_operation_type_parameters_are_universal_and_scoped_3"),
         7,
     );
 }
@@ -847,22 +405,22 @@ module Main where
 #[test]
 fn row_parameter_annotations_and_names_preserve_their_kind() {
     for scheme in [
-        "forall e. (Unit ->{|e} Unit) ->{|e} Unit",
-        "forall (e :: Row). (Unit ->{|e} Unit) ->{|e} Unit",
-        "forall (unused :: Row). Unit -> Unit",
+        "forall e. ( [..e] Unit) -> [..e] Unit",
+        "forall (e:Row). ( [..e] Unit) -> [..e] Unit",
+        "forall (unused:Row). Unit -> Unit",
     ] {
-        let source = format!("module Main where\n  callback :: {scheme}\n  callback f = {}\n  main :: Int\n  main = 0\n", if scheme.contains("unused") { "f" } else { "f ()" });
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("effects", "row_parameter_annotations_and_names_preserve_their_kind"), &[("_n_scheme", &(scheme).to_string())]);
         check_sources(&source, "row-kind.cinch").unwrap_or_else(|e| panic!("{scheme}: {e}"));
     }
     for scheme in [
-        "forall (e :: Type). (Unit ->{|e} Unit) ->{|e} Unit",
-        "forall (e :: Nat). (Unit ->{|e} Unit) ->{|e} Unit",
-        "forall (e :: Region). (Unit ->{|e} Unit) ->{|e} Unit",
-        "forall e. e -> (Unit ->{|e} Unit) ->{|e} Unit",
-        "forall (e :: Row). e -> e",
-        "forall e. Io e -> (Unit ->{|e} Unit) ->{|e} Unit",
+        "forall (e:Type). ( [..e] Unit) -> [..e] Unit",
+        "forall (e:Nat). ( [..e] Unit) -> [..e] Unit",
+        "forall (e:Region). ( [..e] Unit) -> [..e] Unit",
+        "forall e. e -> ( [..e] Unit) -> [..e] Unit",
+        "forall (e:Row). e -> e",
+        "forall e. Runtime e -> ( [..e] Unit) -> [..e] Unit",
     ] {
-        let source = format!("module Main where\n  callback :: {scheme}\n  callback = callback\n  main :: Int\n  main = 0\n");
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("effects", "row_parameter_annotations_and_names_preserve_their_kind_2"), &[("_n_scheme", &(scheme).to_string())]);
         let error=check_sources(&source,"row-kind.cinch").expect_err(scheme).to_string();
         let expected = "incompatible kind or non-row use";
         assert!(error.contains(expected), "{scheme}: {error}");
@@ -871,58 +429,12 @@ fn row_parameter_annotations_and_names_preserve_their_kind() {
 
 #[test]
 fn operation_values_are_pure_and_preserve_handler_boundaries() {
-    expect_ok("operation value passed without performing its effect", r#"module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-  ignore :: forall e. (Unit ->{|e} Int) -> Int
-  ignore f = 43
-  main :: Int
-  main = ignore poke
-"#, 43);
-    expect_ok("operation alias construction before a handler stays pure", r#"module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-  main :: Int
-  main = let operation = poke in handle poke () with (handler Poke where
-    return x -> x
-    poke unit resume k -> k 44)
-"#, 44);
+    expect_ok("operation value passed without performing its effect", common::cinch_corpus::source("effects", "operation_values_are_pure_and_preserve_handler_boundaries"), 43);
+    expect_ok("operation alias construction before a handler stays pure", common::cinch_corpus::source("effects", "operation_values_are_pure_and_preserve_handler_boundaries_2"), 44);
     // Tail-resumptive handlers dispatch operation values across calls via
     // evidence passing; non-tail handlers still enforce the local boundary.
-    expect_ok("first class call dispatches under tail-resumptive evidence handler", r#"module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-  apply :: forall e. (Unit ->{|e} Int) ->{|e} Int
-  apply f = f ()
-  main :: Int
-  main = handle apply poke with (handler Poke where
-    return x -> x
-    poke unit resume k -> k 43)
-"#, 43);
-    expect_ok("operation alias call dispatches under tail-resumptive evidence handler", r#"module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-  main :: Int
-  main = let operation = poke in handle operation () with (handler Poke where
-    return x -> x
-    poke unit resume k -> k 44)
-"#, 44);
-    expect_ok("first class call under non-tail handler dispatches via evidence passing", r#"module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-  apply :: forall e. (Unit ->{|e} Int) ->{|e} Int
-  apply f = f ()
-  main :: Int
-  main = handle apply poke with (handler Poke where
-    return x -> x
-    poke unit resume k -> k 43 + 1)
-"#, 44);
-    expect_err("operation value cannot erase effect", r#"module Main where
-  effect Poke where
-    poke :: Unit ->{Poke} Int
-  apply :: (Unit -> Int) -> Int
-  apply f = f ()
-  main :: Int
-  main = apply poke
-"#, "effect");
+    expect_ok("first class call dispatches under tail-resumptive evidence handler", common::cinch_corpus::source("effects", "operation_values_are_pure_and_preserve_handler_boundaries_3"), 43);
+    expect_ok("operation alias call dispatches under tail-resumptive evidence handler", common::cinch_corpus::source("effects", "operation_values_are_pure_and_preserve_handler_boundaries_4"), 43);
+    expect_ok("first class call under non-tail handler dispatches via evidence passing", common::cinch_corpus::source("effects", "operation_values_are_pure_and_preserve_handler_boundaries_5"), 44);
+    expect_err("operation value cannot erase effect", common::cinch_corpus::source("effects", "operation_values_are_pure_and_preserve_handler_boundaries_6"), common::cinch_corpus::source("effects", "operation_values_are_pure_and_preserve_handler_boundaries_7"));
 }

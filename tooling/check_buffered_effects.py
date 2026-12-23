@@ -36,36 +36,37 @@ def main() -> None:
     positive_source=positive/'Main.cinch'
     positive_source.write_text('''-- | The same cell operations are admitted when their I/O row is present.
 module Main where
+  import effect/buffered/internal/cell as cell
   import Effect.Buffered.Internal.Cell
   import Data.Nat
   -- | Allocate under the matching region's explicit I/O effect.
   good-new :: forall r. Nat ->{IO r} IoCell r Nat
-  good-new value = cell-new value
+  good-new value = cell/new value
   -- | Read under the matching region's explicit I/O effect.
   good-read :: forall r. IoCell r Nat ->{IO r} Nat
-  good-read cell = cell-read cell
+  good-read cell = cell/read cell
   -- | Write under the matching region's explicit I/O effect.
   good-write :: forall r. IoCell r Nat ->{IO r} Unit
-  good-write cell = cell-write cell 0
+  good-write cell = cell/write cell 0
   -- | Typecheck-only sentinel.
   main :: Int
   main = 0
 ''')
     positive_dependency=positive/'Effect.Buffered.Internal.Cell.cinch'
-    positive_dependency.write_bytes((ROOT/'seed/prelude/Effect/Buffered/Internal/Cell.cinch').read_bytes())
+    positive_dependency.write_bytes((ROOT/'packages/stdlib/effect/buffered/internal/cell.cinch').read_bytes())
     accepted,positive_diagnostic,positive_command=check(positive)
     if accepted.returncode:raise ValueError('effectful controls failed before negative comparison: '+positive_diagnostic)
     cases={
-        'pure-new':'bad :: forall r. Nat -> IoCell r Nat\n  bad value = cell-new value',
-        'pure-read':'bad :: forall r. IoCell r Nat -> Nat\n  bad cell = cell-read cell',
-        'pure-write':'bad :: forall r. IoCell r Nat -> Unit\n  bad cell = cell-write cell 0',
+        'pure-new':'bad :: forall r. Nat -> IoCell r Nat\n  bad value = cell/new value',
+        'pure-read':'bad :: forall r. IoCell r Nat -> Nat\n  bad cell = cell/read cell',
+        'pure-write':'bad :: forall r. IoCell r Nat -> Unit\n  bad cell = cell/write cell 0',
         'private-storage':'bad :: forall r. IoCell r Nat -> Array Nat\n  bad cell = case cell of StoredCell storage -> storage',
     }
     reports=[]
     for name,declaration in cases.items():
         project=args.artifacts.resolve()/name;project.mkdir(parents=True,exist_ok=True)
         source=project/'Main.cinch';source.write_text('-- | Deliberate effect or private-storage rejection.\nmodule Main where\n  import Effect.Buffered.Internal.Cell\n  import Data.Nat\n  -- | This intentionally invalid client crosses a guarded cell boundary.\n  '+declaration+'\n  -- | Typecheck-only sentinel.\n  main :: Int\n  main = 0\n')
-        dependency=project/'Effect.Buffered.Internal.Cell.cinch';dependency.write_bytes((ROOT/'seed/prelude/Effect/Buffered/Internal/Cell.cinch').read_bytes())
+        dependency=project/'Effect.Buffered.Internal.Cell.cinch';dependency.write_bytes((ROOT/'packages/stdlib/effect/buffered/internal/cell.cinch').read_bytes())
         result,text,invoked=check(project)
         if not result.returncode:raise ValueError('invalid client admitted: '+name)
         if name=='private-storage':

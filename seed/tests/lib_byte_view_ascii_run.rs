@@ -3,7 +3,7 @@ mod common;
 use cinch::driver::Mode;
 
 /// The complete module retains backing privately and holds its owner around each bounded traversal.
-const VIEW: &str = include_str!("../prelude/Data/Bytes/View.cinch");
+const VIEW: &str = include_str!("../../packages/stdlib/data/bytes/view.cinch");
 /// Independent endpoint and alias observations use only the public sealed-view API.
 const HELPERS: &str = include_str!("fixtures/byte-view-ascii-run-consumer.cinchpart");
 /// A complete public consumer roots real packed and scalar code in every foreign object.
@@ -60,11 +60,10 @@ fn consumer(checks: &[String], width: usize) -> String {
     let mut text = HELPERS.to_owned();
     let mut dispatch = "False".to_owned();
     for (number, group) in checks.chunks(width).enumerate().rev() {
-        text.push_str(&format!("\n  -- | Run exact run-endpoint group {number}.\n  group{number} :: Unit -> Bool\n  group{number} unit = all [\n{}\n    ]\n",
-            group.iter().map(|value| format!("    ({value})")).collect::<Vec<_>>().join(",\n")));
+        text.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_view_ascii_run", "consumer"), &[("_n_number", &(number).to_string()), ("_p0", &(group.iter().map(|value| format!("    ({value})")).collect::<Vec<_>>().join(",\n")).to_string())]));
         dispatch = format!("if index == \"{number}\" then group{number} () else {dispatch}");
     }
-    text.push_str(&format!("\n  -- | Select one independent bounded run observation.\n  main :: Unit ->{{IO r}} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons index Nil) -> let accepted = {dispatch} in if accepted then 0 else 1\n    other -> 2\n"));
+    text.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_view_ascii_run", "consumer_2"), &[("_n_dispatch", &(dispatch).to_string())]));
     text
 }
 
@@ -76,13 +75,13 @@ fn project(main: &str) -> tempfile::TempDir {
         ("Data.Bytes.View", VIEW),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
         (
             "Data.Bytes.Utf8",
-            include_str!("../prelude/Data/Bytes/Utf8.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
         ),
-        ("Text.Hex", include_str!("../prelude/Text/Hex.cinch")),
+        ("Text.Hex", include_str!("../../packages/stdlib/text/hex.cinch")),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), source).unwrap();
     }
@@ -211,8 +210,8 @@ fn reaches(ir: &str, start: &str, wanted: &str) -> bool {
 #[test]
 fn ascii_run_full_adapter_compiles_for_wasm_arm_and_big_endian() {
     let source = [
-        include_str!("../prelude/Data/Bytes/Word.cinch"),
-        include_str!("../prelude/Data/Bytes/Utf8.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/word.cinch"),
+        include_str!("../../packages/stdlib/data/bytes/utf8.cinch"),
         VIEW,
         PORTABLE,
     ]
@@ -307,23 +306,17 @@ fn ascii_run_full_adapter_compiles_for_wasm_arm_and_big_endian() {
 /// Canonical documentation explains exact class sets, bounds, alias observation and owner retention.
 #[test]
 fn ascii_run_has_canonical_owned_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        VIEW,
-        Some("Data.Bytes.View"),
-        "Data.Bytes.View",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(VIEW, Some("Data.Bytes.View"), "Data.Bytes.View")
     .unwrap();
     assert!(parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for name in [
         "ascii-space-mask",
         "ascii-space-byte",
         "ascii-space-tail",
         "ascii-space-blocks",
-        "byte-view-ascii-space-run-end",
+        "ascii-space-run-end",
     ] {
         let item = declarations.iter().find(|item| item.name == name).unwrap();
         let doc = item.doc.as_ref().unwrap();

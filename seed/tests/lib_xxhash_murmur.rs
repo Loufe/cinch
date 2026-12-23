@@ -8,9 +8,9 @@ fn xxhash_and_murmur_match_official_vectors() {
     let dir = common::project(
         "xxhash_murmur",
         &[
-            ("Data.Bytes.Build.cinch", include_str!("../prelude/Data/Bytes/Build.cinch")),
-            ("Text.XxHash.cinch", include_str!("../prelude/Text/XxHash.cinch")),
-            ("Text.Murmur.cinch", include_str!("../prelude/Text/Murmur.cinch")),
+            ("data/bytes/build.cinch", include_str!("../../packages/stdlib/data/bytes/build.cinch")),
+            ("text/xx-hash.cinch", include_str!("../../packages/stdlib/text/xx-hash.cinch")),
+            ("text/murmur.cinch", include_str!("../../packages/stdlib/text/murmur.cinch")),
             ("Main.cinch", include_str!("fixtures/xxhash-murmur-consumer.cinch")),
         ],
     );

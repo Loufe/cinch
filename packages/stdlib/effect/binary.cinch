@@ -1,0 +1,187 @@
+-- | Typed binary stream reads and writes with explicit advanced reader/writer continuations.
+-- Fixed reads decode only after a complete private frame is available. Empty EOF
+-- is distinct from truncation and transport failures. Varint readers consume at
+-- most ten bytes and never read into the next frame. Writers preserve known
+-- progress on failure and adapt retry sizes so tiny short writes do not cause
+-- repeated whole-remainder copying. Borrowed streams are never closed or flushed.
+
+import data/bytes
+import data/machine
+import data/nat
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import data/string hiding (
+  compare, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, load-le64-at,
+  load-u128-at, sb-len, sb-new
+)
+import effect/stream (ByteReader, ByteWriter, InvalidCount, ShortWrite, StreamError, UnexpectedEnd)
+import effect/stream as stream
+import text/binary/layout hiding (
+  BigEndian, LittleEndian, append, bool, bytes, f32-bits, f32-from-bits, f64-bits, f64-from-bits,
+  map, pair, size
+)
+import text/binary/layout as layout
+
+export StreamError, EndOfInput, InputFailure, OutputFailure, FormatFailure
+export stream-error-message, stream-error-count
+export read, write, read-uvarint, read-varint, write-uvarint, write-varint
+
+-- | Binary stream failures retain either transport progress or an explicit typed-format error.
+data StreamError
+  -- | A positive-sized read encountered EOF before consuming any bytes.
+  | EndOfInput: StreamError
+  -- | Known bytes read before a transport, count-validation or truncated-frame failure.
+  | InputFailure: Nat -> stream/StreamError -> StreamError
+  -- | Known bytes accepted before an output failure; the advanced writer remains available.
+  | OutputFailure: Nat -> stream/StreamError -> StreamError
+  -- | A typed value is invalid, a private frame cannot decode, or a varint overflows.
+  | FormatFailure: LayoutError -> StreamError
+
+-- | Known completed input or output bytes associated with a transport failure; other errors return zero.
+stream-error-count: StreamError -> Nat
+stream-error-count error = case error of
+  InputFailure count cause -> count
+  OutputFailure count cause -> count
+  other -> 0
+
+-- | Describe EOF, guaranteed stream progress or the underlying typed-format failure.
+-- Transport causes remain inspectable in the error constructor.
+stream-error-message: StreamError -> String
+stream-error-message error = case error of
+  EndOfInput -> "end of binary input"
+  InputFailure count cause -> concat "binary input failed after " (concat (nat-to-string count) " bytes")
+  OutputFailure count cause -> concat "binary output failed after " (concat (nat-to-string count) " bytes")
+  FormatFailure cause -> error-message cause
+
+-- | Convert a Nat to U64, clamping above max-bound-u64.
+nat-to-u64-clamped: Nat -> U64
+nat-to-u64-clamped n = case checked-to-i64 n of
+  Some i -> if 0 <= i then wrapping-i64-to-u64 i else 0
+  None ->
+    let trimmed = saturating-sub n 9223372036854775808 in
+    case checked-to-i64 trimmed of
+      Some i -> if 0 <= i then wrapping-add-u64 9223372036854775808 (wrapping-i64-to-u64 i) else max-bound-u64
+      None -> max-bound-u64
+
+-- | Convert U64 to Nat exactly.
+u64-to-nat-exact: U64 -> Nat
+u64-to-nat-exact w = case checked-u64-to-i64 w of
+  Some i -> if 0 <= i then from-i64 i else 0
+  None ->
+    let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32)) in
+    let lo = u32-to-nat (wrapping-u64-to-u32 w) in
+    add (mul hi 4294967296) lo
+
+-- | Snapshot an exact private byte interval for a writer callback.
+part: Bytes -> Nat -> Nat -> Bytes
+part input start count = if start + count <= len input then
+  let out = new count in let copied = copy-range out input 0 start count in out
+  else new 0
+
+-- | Read one fixed layout, returning the advanced source on success, EOF or any failure.
+-- Zero-sized layouts do not invoke the source. A reused callback buffer is copied before advancing.
+read: forall a. Layout a -> Order -> ByteReader -> [IO] (Result StreamError a, ByteReader)
+read layout order source =
+  let size = layout/size layout in let frame = new size in
+  read-frame layout order source frame size 0
+
+-- | Fill one private frame directly, retaining no mutable source chunk across reads.
+#[diverges]
+read-frame: forall a. Layout a -> Order -> ByteReader -> Bytes -> Nat -> Nat -> [IO] (Result StreamError a, ByteReader)
+read-frame layout order source frame required got =
+  if got >= required then case decode layout order frame of
+    Err error -> (Err (FormatFailure error), source)
+    Ok pair -> case pair of (value, used) -> (Ok value, source)
+  else
+    let left = required - got in case stream/read source (nat-to-u64-clamped left) of
+      (Err error, advanced) -> (Err (InputFailure got error), advanced)
+      (Ok input, advanced) -> if len input == 0 then
+        if got == 0 then (Err EndOfInput, advanced)
+        else (Err (InputFailure got (UnexpectedEnd (nat-to-u64-clamped required) (nat-to-u64-clamped got))), advanced)
+        else if got + len input <= len frame then
+          let copied = copy-range frame input got 0 (len input) in
+          let next = got + len input in read-frame layout order advanced frame required next
+        else (Err (InputFailure got (InvalidCount (nat-to-u64-clamped left) (nat-to-u64-clamped (len input)))), advanced)
+
+-- | Write a whole private encoding, returning accepted wire bytes and the advanced writer.
+-- Invalid values fail before touching the writer; zero-sized values do not invoke it.
+write: forall a. Layout a -> Order -> ByteWriter -> a -> [IO] (Result StreamError Nat, ByteWriter)
+write layout order sink value = case encode layout order value of
+  Err error -> (Err (FormatFailure error), sink)
+  Ok bytes -> write-frame sink bytes
+
+-- | Offer an independent complete frame once, then adapt retries to actual accepted counts.
+-- Callback mutation cannot corrupt bytes retained privately for a later short-write retry.
+write-frame: ByteWriter -> Bytes -> [IO] (Result StreamError Nat, ByteWriter)
+write-frame sink bytes =
+  if len bytes == 0 then (Ok 0, sink)
+  else let offered = part bytes 0 (len bytes) in case stream/write sink offered of
+    (Err error, advanced) -> (Err (OutputFailure 0 error), advanced)
+    (Ok count-u64, advanced) ->
+      let count = u64-to-nat-exact count-u64 in
+      if count == len bytes then (Ok count, advanced)
+      else if count == 0 then (Err (OutputFailure 0 (ShortWrite (nat-to-u64-clamped (len bytes)) 0)), advanced)
+      else write-retries advanced bytes count count
+
+-- | Retry at most twice the last successful chunk size; copied retry bytes stay linear in total progress.
+-- An error reports guaranteed earlier acceptance, since callbacks cannot return simultaneous data and failure.
+#[diverges]
+write-retries: ByteWriter -> Bytes -> Nat -> Nat -> [IO] (Result StreamError Nat, ByteWriter)
+write-retries sink bytes offset hint =
+  if offset >= len bytes then (Ok offset, sink)
+  else
+    let left = len bytes - offset in let amount = if hint < left then hint else left in
+    let chunk = part bytes offset amount in case stream/write sink chunk of
+      (Err error, advanced) -> (Err (OutputFailure offset error), advanced)
+      (Ok count-u64, advanced) ->
+        let count = u64-to-nat-exact count-u64 in
+        if count == 0 then
+          (Err (OutputFailure offset (ShortWrite (nat-to-u64-clamped (len bytes)) (nat-to-u64-clamped offset))), advanced)
+        else
+          let next = offset + count in let following = if count == amount then count * 2 else count in
+          write-retries advanced bytes next following
+
+-- | Read one unsigned base-128 integer, stopping at its terminator or after ten consumed bytes.
+-- Empty EOF is BinaryEndOfInput; partial EOF preserves its count in BinaryInputFailure.
+read-uvarint: ByteReader -> [IO] (Result StreamError (U64, Nat), ByteReader)
+read-uvarint source = read-varint-prefix source 0 0 0
+
+-- | Carry the exact bounded varint prefix through one-byte stream requests without overreading.
+#[diverges]
+read-varint-prefix: ByteReader -> Nat -> U32 -> U64 -> [IO] (Result StreamError (U64, Nat), ByteReader)
+read-varint-prefix source used shift acc =
+  if used == 10 then (Err (FormatFailure (VarintOverflow 10)), source)
+  else case stream/read source 1 of
+    (Err error, advanced) -> (Err (InputFailure used error), advanced)
+    (Ok bytes, advanced) ->
+      if len bytes == 0 then
+        if used == 0 then (Err EndOfInput, advanced)
+        else let required = used + 1 in (Err (InputFailure used (UnexpectedEnd (nat-to-u64-clamped required) (nat-to-u64-clamped used))), advanced)
+      else if 0 < len bytes then
+        let byte = get bytes 0 in let count = used + 1 in
+        if byte < 128 then
+          if used == 9 && byte > 1 then (Err (FormatFailure (VarintOverflow count)), advanced)
+          else let lane = wrapping-i64-to-u64 (to-i64 byte) in
+            let value = bit-or-u64 acc (wrapping-shl-u64 lane shift) in (Ok (value, count), advanced)
+        else
+          let lane = wrapping-i64-to-u64 (to-i64 (rem byte 128)) in
+          let value = bit-or-u64 acc (wrapping-shl-u64 lane shift) in let next-shift = wrapping-add-u32 shift 7 in
+          read-varint-prefix advanced count next-shift value
+      else (Err EndOfInput, advanced)
+
+-- | Read and inverse-zigzag one signed integer without reading bytes from the following frame.
+read-varint: ByteReader -> [IO] (Result StreamError (I64, Nat), ByteReader)
+read-varint source = case read-uvarint source of
+  (Err error, advanced) -> (Err error, advanced)
+  (Ok pair, advanced) -> case pair of
+    (word, count) ->
+      let value = wrapping-u64-to-i64 (wrapping-shr-u64 word 1) in
+      (Ok ((if eq-u64 (bit-and-u64 word 1) 1 then bit-not-i64 value else value), count), advanced)
+
+-- | Write one minimal unsigned varint, preserving accepted-byte progress and the advanced sink.
+write-uvarint: ByteWriter -> U64 -> [IO] (Result StreamError Nat, ByteWriter)
+write-uvarint sink value = write-frame sink (encode-uvarint value)
+
+-- | Write one minimal signed zigzag varint, preserving accepted-byte progress and the advanced sink.
+write-varint: ByteWriter -> I64 -> [IO] (Result StreamError Nat, ByteWriter)
+write-varint sink value = write-frame sink (encode-varint value)

@@ -6,44 +6,44 @@ mod common;
 #[test]
 fn typed_terms_retain_instantiation_patterns_and_polymorphic_scope() {
     let dir = common::project("typed_core", &[
-        ("Cinch.Ast.cinch", include_str!("../../compiler/Cinch.Ast.cinch")),
-        ("Cinch.Report.cinch", include_str!("../../compiler/Cinch.Report.cinch")),
-        ("Cinch.Type.cinch", include_str!("../../compiler/Cinch.Type.cinch")),
-        ("Cinch.Core.cinch", include_str!("../../compiler/Cinch.Core.cinch")),
-        ("Cinch.Dictionary.cinch", include_str!("../../compiler/Cinch.Dictionary.cinch")),
-        ("Cinch.Infer.cinch", include_str!("../../compiler/Cinch.Infer.cinch")),
-        ("Cinch.Nominal.cinch", include_str!("../../compiler/Cinch.Nominal.cinch")),
-        ("Cinch.Parse.cinch", include_str!("../../compiler/Cinch.Parse.cinch")),
+        ("cinch/ast.cinch", include_str!("../../compiler/cinch/ast.cinch")),
+        ("cinch/report.cinch", include_str!("../../compiler/cinch/report.cinch")),
+        ("cinch/type.cinch", include_str!("../../compiler/cinch/type.cinch")),
+        ("cinch/core.cinch", include_str!("../../compiler/cinch/core.cinch")),
+        ("cinch/dictionary.cinch", include_str!("../../compiler/cinch/dictionary.cinch")),
+        ("cinch/infer.cinch", include_str!("../../compiler/cinch/infer.cinch")),
+        ("cinch/nominal.cinch", include_str!("../../compiler/cinch/nominal.cinch")),
+        ("cinch/parse.cinch", include_str!("../../compiler/cinch/parse.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.Core.cinch")),
     ]);
     let exe = common::build_executable(&dir, "Main.cinch", "core").expect("build Cinch typed-core reader");
     let mut cases = vec![
-        ("evidence", "module Main where\n  main :: Int\n  main = 0\n", None),
-        ("data", "module Main where\n  export Empty, Box, Wrap, main\n  data Empty a where {}\n  data Box a where\n    Hide :: a -> Box a\n    Keep :: Box a\n  data Wrap (f :: Type -> Type) a where\n    Wrap :: f a -> Wrap f a\n  main :: Int\n  main = 0\n", None),
-        ("shadow", "module Main where\n  main :: Int\n  main = let x = 1 in (\\x -> x) x\n", None),
-        ("as", "module Main where\n  keep :: (Int, Bool) -> (Int, Bool)\n  keep whole@(x, flag) = whole\n  main :: Int\n  main = 0\n", None),
-        ("rejected", "module Main where\n  bad :: (Int, Bool) -> (Int, Bool)\n  bad whole@(whole, flag) = whole\n  main :: Int\n  main = 0\n", Some("duplicate pattern binder")),
-        ("rejected", "module Main where\n  bad :: (Int, Bool) -> (Int, Bool)\n  bad (x, flag) as whole = whole\n  main :: Int\n  main = 0\n", Some("declaration needs")),
-        ("scope", "module Main where\n  main :: Int\n  main = 0\n", None),
-        ("polymorphic", "module Main where\n  identity :: forall a. a -> a\n  identity x = x\n  main :: Int\n  main = if identity True then identity 0 else 1\n", None),
-        ("constructor", "module Main where\n  data Box a where\n    Box :: a -> Box a\n  unbox :: forall a. Box a -> a\n  unbox (Box x) = x\n  main :: Int\n  main = unbox (Box 0)\n", None),
-        ("nested", "module Main where\n  main :: Int\n  main = let outer = \\x -> let local = \\y -> (x, y) in local in case outer 7 True of (n, flag) -> if flag then n else 0\n", None),
-        ("private", "module Main where\n  ignore :: forall a. a -> Int\n  ignore x = 0\n  main :: Int\n  main = ignore (\\z -> z)\n", None),
-        ("guard", "module Main where\n  choose :: Int -> Int\n  choose x | x > 0 = x\n  choose _ = 0\n  main :: Int\n  main = choose 2\n", None),
-        ("rejected", "module Main where\n  main :: Int\n  main = 0\n  bad :: forall a. a -> a\n  bad x = 1\n", Some("type mismatch")),
-        ("rejected", "module Main where\n  data Choice where\n    First :: Int -> Choice\n    Second :: Choice\n  get :: Choice -> Int\n  get = \\(First x) -> x\n  main :: Int\n  main = 0\n", Some("non-exhaustive")),
-        ("rejected", "module Main where\n  main :: Int\n  main = (\\x x -> x) 1 2\n", Some("duplicate pattern binder")),
-        ("and", "module Main where\n  identity :: forall a. a -> a\n  identity x = x\n  main :: Int\n  main = if False && identity True then 0 else 1\n", None),
-        ("or", "module Main where\n  identity :: forall a. a -> a\n  identity x = x\n  main :: Int\n  main = if True || identity False then 0 else 1\n", None),
-        ("rejected", "module Main where\n  main :: Int\n  main = if 1 && True then 0 else 1\n", Some("type mismatch")),
-        ("bodies", "module Main where\n  duplicate :: forall a. using (copier :: Copy a) => a -> (a, a)\n  duplicate x = (x, x)\n  cloneInt :: Int -> (Int, Int)\n  cloneInt x = duplicate x\n  main :: Int\n  main = 0\n", None),
-        ("bodies", "module Main where\n  data Box a where\n    Box :: a -> Box a\n  unbox :: forall a. Box a -> a\n  unbox (Box x) = x\n  main :: Int\n  main = let b = Box 1 in case unbox b of n -> if n > 0 then n else 0\n", None),
+        ("evidence", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope"), None),
+        ("data", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_2"), None),
+        ("shadow", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_3"), None),
+        ("as", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_4"), None),
+        ("rejected", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_5"), Some("duplicate pattern binder")),
+        ("rejected", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_6"), Some("declaration needs")),
+        ("scope", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_7"), None),
+        ("polymorphic", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_8"), None),
+        ("constructor", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_9"), None),
+        ("nested", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_10"), None),
+        ("private", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_11"), None),
+        ("guard", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_12"), None),
+        ("rejected", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_13"), Some("type mismatch")),
+        ("rejected", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_14"), Some("non-exhaustive")),
+        ("rejected", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_15"), Some("duplicate pattern binder")),
+        ("and", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_16"), None),
+        ("or", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_17"), None),
+        ("rejected", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_18"), Some("type mismatch")),
+        ("bodies", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_19"), None),
+        ("bodies", common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_20"), None),
     ];
     // Bigger than an individual compiler module, with fresh inference cells
     // in every body. The source is still supplied only after compilation.
-    let mut many = String::from("module Main where\n  main :: Int\n  main = 0\n");
+    let mut many = String::from(common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_21"));
     for index in 0..1500 {
-        many.push_str(&format!("  f{index} :: Int -> Int\n  f{index} x = x + 0\n"));
+        many.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_core", "typed_terms_retain_instantiation_patterns_and_polymorphic_scope_22"), &[("_n_index", &(index).to_string())]));
     }
     cases.push(("many", many.as_str(), None));
     cases.push(("bodies", many.as_str(), None));

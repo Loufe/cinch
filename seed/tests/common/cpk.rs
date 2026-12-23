@@ -1,4 +1,4 @@
-//! Pure-Rust reader and writer for CINCHPK4 `.cpk` interface packages, matching `tooling/pack_interfaces.py`.
+//! Pure-Rust reader and writer for CINCHPK1 `.cpk` interface packages, matching `tooling/pack_interfaces.py`.
 #![allow(dead_code)]
 
 use serde_json::{Map, Number, Value};
@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write;
 use std::path::Path;
 
-const STRUCTURED_ABI_MAGIC: &[u8; 8] = b"CINCHPK4";
+const STRUCTURED_ABI_MAGIC: &[u8; 8] = b"CINCHPK1";
 const NULL: u32 = 0;
 const FALSE: u32 = 1;
 const TRUE: u32 = 2;
@@ -67,12 +67,16 @@ fn read_words(data: &[u8], start_word: u32, count: u32) -> Result<Vec<u32>, Stri
 }
 
 fn packed_sections(data: &[u8]) -> Result<[&[u8]; 9], String> {
-    if data.len() < FLAT_HEADER_SIZE || &data[..8] != STRUCTURED_ABI_MAGIC {
+    let valid_magic = data.len() >= FLAT_HEADER_SIZE
+        && (&data[..8] == b"CINCHPK1" || &data[..8] == b"CINCHPK4");
+    if !valid_magic {
         return Err("invalid packed interface header".into());
     }
     let total_len = read_u32(data, 8)? as usize;
     let format = read_u32(data, 12)?;
-    if total_len != data.len() || format != 4 {
+    let valid_format = (&data[..8] == b"CINCHPK1" && format == 1)
+        || (&data[..8] == b"CINCHPK4" && format == 4);
+    if total_len != data.len() || !valid_format {
         return Err("invalid packed interface length".into());
     }
     let mut sections: [&[u8]; 9] = [&[]; 9];
@@ -788,7 +792,7 @@ pub fn pack(rows: &[(String, String, Value)], objects: Option<&Value>) -> Result
     let mut documents: HashMap<String, Value> = HashMap::new();
 
     for (name, _, doc) in rows {
-        if doc.get("schema").and_then(Value::as_u64) != Some(10)
+        if doc.get("schema").and_then(Value::as_u64) != Some(cinch::interface::SCHEMA_VERSION as u64)
             || doc.get("module").and_then(Value::as_str) != Some(name.as_str())
             || documents.contains_key(name)
         {
@@ -959,7 +963,7 @@ pub fn pack(rows: &[(String, String, Value)], objects: Option<&Value>) -> Result
     }
     let mut result = Vec::with_capacity(offset as usize);
     result.extend_from_slice(STRUCTURED_ABI_MAGIC);
-    push_words(&mut result, &[offset, 4]);
+    push_words(&mut result, &[offset, 1]);
     result.extend_from_slice(&sections);
     for p in &payloads {
         result.extend_from_slice(p);

@@ -43,7 +43,7 @@ def main() -> None:
     compiler = args.compiler.resolve()
     directory = args.artifacts.resolve()
     directory.mkdir(parents=True, exist_ok=True)
-    production = ROOT / "seed/prelude/Text/Json/Value.cinch"
+    production = ROOT / "packages/stdlib/text/json/value.cinch"
     source = production.read_text()
     primitives = []
     for name in ["numeric-hex-round", "numeric-float-from-bits"]:
@@ -53,7 +53,7 @@ def main() -> None:
     consumer = "-- | Reach production raw numeric rounding and IEEE construction on foreign targets.\nmodule Main where\n  import Data.Machine\n" + "\n".join(primitives) + '''
   -- | Keep dynamic safe-shift rounding reachable without a foreign execution claim.
   main :: Int
-  main = let owner = bytes-new 8 in let prefix = wrapping-i64-to-u64 (bytes-data owner) in let count = bit-and-u32 (wrapping-i64-to-u32 (bytes-data owner)) 127 in if is-finite-f64 (numeric-float-from-bits (numeric-hex-round prefix count 1)) then 0 else 1
+  main = let owner = bytes/new 8 in let prefix = wrapping-i64-to-u64 (bytes-data owner) in let count = bit-and-u32 (wrapping-i64-to-u32 (bytes-data owner)) 127 in if is-finite-f64 (numeric-float-from-bits (numeric-hex-round prefix count 1)) then 0 else 1
 '''
     entry = directory / "Main.cinch"
     entry.write_text(consumer)

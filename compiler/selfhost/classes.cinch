@@ -1,0 +1,294 @@
+-- | Typeclass (`signature`), `instance`, Functional Dependency (`| a -> b`),
+-- Associated Type, `Represent` Coercion, Coherence Checker & Method Devirtualizer
+-- in Pure Self-Hosted Cinch.
+
+data ClassSlab = {
+  cl-map: FlatMap, -- class_name_hash -> class_id
+  cl-fundep: Int, -- U8Vec[nclasses]: 1 if class declares `|` fundep
+  cl-inst-map: FlatMap, -- hash(class_h, head_ty_h) -> inst_id (duplicate => coherence error!)
+  cl-fd-map: FlatMap, -- hash(class_h, det_ty_h) -> determined_ty_h (conflict => fundep error!)
+  cl-method-cls: FlatMap, -- method_name_hash -> class_id
+  cl-rep-map: FlatMap, -- newtype_hash -> underlying_type_hash (`Represent`)
+  cl-assoc-map: FlatMap, -- hash(assoc_ty_h, head_ty_h) -> rhs_ty_h
+  cl-stats: Int, -- U64Vec[8]: 0=classes, 1=insts, 2=fundeps, 3=assoc, 4=rep, 5=coh_errs, 6=devirts, 7=table_hits
+  cl-inst-ctx-off: Int, -- U32Vec[ninsts]: start index in `cl-ctx-cls` / `cl-ctx-arg`
+  cl-inst-ctx-len: Int, -- U32Vec[ninsts]: number of premise constraints for `inst_id`
+  cl-ctx-cls: Int, -- U64Vec: flat SoA premise class hashes
+  cl-ctx-arg: Int, -- U64Vec: flat SoA premise arg hashes (0 = head type var)
+  cl-dict-table: FlatMap, -- Tabled typeclass resolution cache: mix(cls_h, arg_h) -> 1=solved, 2=no_inst
+  cl-active: Int, -- U64Vec: flat SoA active-goal stack for immediate cycle detection
+}
+
+class-slab-new : Int -> ClassSlab
+class-slab-new cap =
+  ClassSlab
+    (fm-new (sh-max cap 64))
+    (buf-new (sh-max cap 64))
+    (fm-new (sh-max cap 128))
+    (fm-new (sh-max cap 128))
+    (fm-new (sh-max cap 256))
+    (fm-new 64)
+    (fm-new 64)
+    (buf-resize-zero (buf-new 64) 64)
+    (buf-new (sh-max cap 128))
+    (buf-new (sh-max cap 128))
+    (buf-new (sh-max cap 256))
+    (buf-new (sh-max cap 256))
+    (fm-new (sh-max cap 256))
+    (buf-new 64)
+
+cl-find-word : TokSlab -> Int -> Int -> Int -> Int
+cl-find-word toks p e target =
+  if p >= e then -1
+  else if buf-get-u8 toks.ts-kind p == tk-word && u64v-get toks.ts-hash p == target then p
+  else cl-find-word toks (p + 1) e target
+
+cl-has-pipe : TokSlab -> Int -> Int -> Bool
+cl-has-pipe toks p e =
+  if p >= e then False
+  else if buf-get-u8 toks.ts-kind p == tk-op && u64v-get toks.ts-hash p == sh-hash-str "|" then True
+  else cl-has-pipe toks (p + 1) e
+
+cl-scan-sig-methods : ClassSlab -> TokSlab -> Int -> Int -> Int -> Int
+cl-scan-sig-methods cs toks p e cid =
+  if p + 1 >= e then 0
+  else
+    let
+      k = buf-get-u8 toks.ts-kind p
+      fl = buf-get-u8 toks.ts-flags p
+      nk = buf-get-u8 toks.ts-kind (p + 1)
+      _ = if band-u64 fl fl-line-start /= 0 && k == tk-word && tok-is-colon toks (p + 1) then
+        fm-insert cs.cl-method-cls (u64v-get toks.ts-hash p) cid
+      else 0
+    in cl-scan-sig-methods cs toks (p + 1) e cid
+
+cl-scan-inst-assoc : ClassSlab -> TokSlab -> Int -> Int -> Int -> Int
+cl-scan-inst-assoc cs toks p e head-h =
+  if p + 3 >= e then 0
+  else
+    let
+      k = buf-get-u8 toks.ts-kind p
+      h = u64v-get toks.ts-hash p
+      _ = if k == tk-word && h == sh-hash-str "type" then
+        let
+          aname = u64v-get toks.ts-hash (p + 1)
+          eq-p = tc-find-top-operator toks (p + 2) e (sh-hash-str "=")
+        in if eq-p >= 0 && eq-p + 1 < e then
+          let
+            rhs-h = u64v-get toks.ts-hash (eq-p + 1)
+            _ = fm-insert cs.cl-assoc-map (sh-mix-key aname head-h) rhs-h
+          in u64v-set cs.cl-stats 3 (u64v-get cs.cl-stats 3 + 1)
+        else 0
+      else 0
+    in cl-scan-inst-assoc cs toks (p + 1) e head-h
+
+cl-index-one-sig : ClassSlab -> TokSlab -> Int -> Int -> Int -> Int
+cl-index-one-sig cs toks cname s e =
+  let
+    cid = buf-len cs.cl-fundep
+    wh = cl-find-word toks (s + 1) e (sh-hash-str "where")
+    hdr-e = if wh >= 0 then wh else e
+    has-fd = cl-has-pipe toks (s + 1) hdr-e
+    _ = fm-insert cs.cl-map cname cid
+    _ = buf-push-u8 cs.cl-fundep (if has-fd then 1 else 0)
+    _ = u64v-set cs.cl-stats 0 (u64v-get cs.cl-stats 0 + 1)
+    _ = if has-fd then u64v-set cs.cl-stats 2 (u64v-get cs.cl-stats 2 + 1) else 0
+    _ = if wh >= 0 then cl-scan-sig-methods cs toks (wh + 1) e cid else 0
+  in 0
+
+-- Resolve each nominal occurrence once, including nested type arguments.
+-- A qualified reference consumes the alias and slash as part of one name.
+data ClassScope = {
+  scope-imports: ImportSlab,
+  scope-head: Int,
+}
+
+cl-head : ClassScope -> Int -> TokSlab -> Int -> Int -> Int
+cl-head scope owner ts p e =
+  if p >= e then 0
+  else
+    let
+      im = scope.scope-imports
+      name = u64v-get ts.ts-hash p
+      nominal = buf-get-u8 ts.ts-kind p == tk-con
+      alias = if nominal then im-qualifier im ts owner p e else -1
+      key = if nominal then im-reference im ts owner p alias else name
+      _ = u64v-push scope.scope-head key
+    in cl-head scope owner ts (if alias /= (-1) then p + 3 else p + 1) e
+
+cl-hash-head : Int -> Int -> Int -> Int -> Int
+cl-hash-head head p e acc =
+  if p >= e then acc
+  else cl-hash-head head (p + 1) e (sh-mix-key acc (u64v-get head p))
+
+-- Parse flat SoA premise constraints in `[p .. fat)` into `cl-ctx-cls` / `cl-ctx-arg`.
+cl-parse-ctx-premises : ClassSlab -> TokSlab -> Int -> Int -> Int -> Int
+cl-parse-ctx-premises cs toks p e count =
+  if p >= e then count
+  else
+    let
+      k = buf-get-u8 toks.ts-kind p
+      h = u64v-get toks.ts-hash p
+    in if k == tk-word && h /= sh-hash-str "instance" then
+      let
+        is-named = p + 1 < e && tok-is-colon toks (p + 1)
+      in if is-named then
+        cl-parse-ctx-premises cs toks (p + 2) e count
+      else
+        let
+          arg-h = if p + 1 < e && buf-get-u8 toks.ts-kind (p + 1) == tk-word then u64v-get toks.ts-hash (p + 1) else 0
+          _ = u64v-push cs.cl-ctx-cls h
+          _ = u64v-push cs.cl-ctx-arg arg-h
+          next-p = if arg-h /= 0 then p + 2 else p + 1
+        in cl-parse-ctx-premises cs toks next-p e (count + 1)
+    else
+      cl-parse-ctx-premises cs toks (p + 1) e count
+
+-- Flat SoA active-goal stack scan (`A -> B -> A` immediate cycle detection)
+cl-active-contains : Int -> Int -> Int -> Int -> Bool
+cl-active-contains vec i len key =
+  if i >= len then False
+  else if u64v-get vec i == key then True
+  else cl-active-contains vec (i + 1) len key
+
+-- Tabled typeclass resolution (Selsam, Ullrich, de Moura 2020) over flat SoA `ClassSlab`:
+-- returns 1 = solved, 2 = no_instance, 3 = recursive cycle detected immediately.
+cl-resolve-ctx-loop : ClassSlab -> Int -> Int -> Int -> Int -> Int
+cl-resolve-ctx-loop cs ci cend arg-h depth =
+  if ci >= cend then 1
+  else
+    let
+      sub-cls = u64v-get cs.cl-ctx-cls ci
+      raw-arg = u64v-get cs.cl-ctx-arg ci
+      sub-arg = if raw-arg == 0 then arg-h else raw-arg
+      res = cl-resolve-tabled cs sub-cls sub-arg (depth + 1)
+    in if res /= 1 then res
+    else cl-resolve-ctx-loop cs (ci + 1) cend arg-h depth
+
+cl-resolve-tabled : ClassSlab -> Int -> Int -> Int -> Int
+cl-resolve-tabled cs cls-h arg-h depth =
+  if depth > 64 then 2
+  else
+    let
+      goal-key = sh-mix-key cls-h arg-h
+      act-len = u64v-len cs.cl-active
+    in if cl-active-contains cs.cl-active 0 act-len goal-key then
+      3
+    else
+      let cached = fm-get cs.cl-dict-table goal-key in
+      if cached >= 0 then
+        let _ = u64v-set cs.cl-stats 7 (u64v-get cs.cl-stats 7 + 1) in
+        cached
+      else
+        let
+          iid0 = fm-get cs.cl-inst-map goal-key
+          iid = if iid0 >= 0 then iid0 else fm-get cs.cl-inst-map cls-h
+        in if iid < 0 then
+          let _ = fm-insert cs.cl-dict-table goal-key 2 in
+          2
+        else
+          let
+            _ = u64v-push cs.cl-active goal-key
+            c0 = if iid < u32v-len cs.cl-inst-ctx-off then u32v-get cs.cl-inst-ctx-off iid else 0
+            clen = if iid < u32v-len cs.cl-inst-ctx-len then u32v-get cs.cl-inst-ctx-len iid else 0
+            res = cl-resolve-ctx-loop cs c0 (c0 + clen) arg-h depth
+            _ = buf-set-len cs.cl-active (act-len * 8)
+            _ = if res /= 3 then fm-insert cs.cl-dict-table goal-key res else 0
+          in res
+
+cl-index-one-inst : ClassScope -> ClassSlab -> TokSlab -> Int -> Int -> Int
+cl-index-one-inst scope cs toks s e =
+  let
+    wh = cl-find-word toks (s + 1) e (sh-hash-str "where")
+    hdr-e = if wh >= 0 then wh else e
+    fat = tc-find-top-operator toks (s + 1) hdr-e (sh-hash-str "=>")
+    -- A dictionary name is not part of the class head.
+    hp = if fat >= 0 then fat + 1 else if s + 2 < hdr-e && tok-is-colon toks (s + 2) then s + 3 else s + 1
+  in if hp >= hdr-e then 0
+  else
+    let
+      owner = im-module scope.scope-imports toks s
+      head = scope.scope-head
+      start = u64v-len head
+      _ = cl-head scope owner toks hp hdr-e
+      end = u64v-len head
+      cls-h = u64v-get head start
+      full-head-h = cl-hash-head head (start + 1) end cls-h
+      t0-h = if start + 1 < end then u64v-get head (start + 1) else 0
+      t1-h = if start + 2 < end then u64v-get head (start + 2) else 0
+      prev = fm-get cs.cl-inst-map full-head-h
+      iid = u64v-get cs.cl-stats 1
+      _ = u64v-set cs.cl-stats 1 (iid + 1)
+      ctx-off = u64v-len cs.cl-ctx-cls
+      ctx-len = if fat >= 0 then cl-parse-ctx-premises cs toks (s + 1) fat 0 else 0
+      _ = u32v-push cs.cl-inst-ctx-off ctx-off
+      _ = u32v-push cs.cl-inst-ctx-len ctx-len
+      -- Coherence check #1: duplicate / overlapping instance for same `(Class, FullHead)`!
+      _ = if prev >= 0 then
+        let
+          _ = u64v-set cs.cl-stats 5 (u64v-get cs.cl-stats 5 + 1)
+          _ = io-eprint-buf (str-to-buf "error[coherence]: duplicate/overlapping instance detected\n")
+        in 0
+      else
+        fm-insert cs.cl-inst-map full-head-h iid
+      -- Coherence check #2: functional dependency violation (`Class a b | a -> b`)!
+      cid = fm-get cs.cl-map cls-h
+      _ = if cid >= 0 && cid < buf-len cs.cl-fundep && buf-get-u8 cs.cl-fundep cid /= 0 && t1-h /= 0 then
+        let
+          fd-key = sh-mix-key (bxor-u64 cls-h 0xfeed) t0-h
+          prev-det = fm-get cs.cl-fd-map fd-key
+        in if prev-det /= (-1) && prev-det /= t1-h then
+          let
+            _ = u64v-set cs.cl-stats 5 (u64v-get cs.cl-stats 5 + 1)
+            _ = io-eprint-buf (str-to-buf "error[fundep]: functional dependency conflict in instance\n")
+          in 0
+        else
+          fm-insert cs.cl-fd-map fd-key t1-h
+      else 0
+      -- `Represent` zero-cost coercion registration
+      _ = if u64v-get toks.ts-hash hp == sh-hash-str "Represent" && t0-h /= 0 && t1-h /= 0 then
+        let
+          _ = fm-insert cs.cl-rep-map t0-h t1-h
+        in u64v-set cs.cl-stats 4 (u64v-get cs.cl-stats 4 + 1)
+      else 0
+      _ = if wh >= 0 then cl-scan-inst-assoc cs toks (wh + 1) e t0-h else 0
+    in 0
+
+cl-process-decls : ClassScope -> ClassSlab -> TokSlab -> AstSlab -> Int -> Int -> Int
+cl-process-decls scope cs toks aslab i n =
+  if i >= n then 0
+  else
+    let
+      dk = buf-get-u8 aslab.as-dkind i
+      dh = u64v-get aslab.as-dname i
+      s = u32v-get aslab.as-droot i
+      e = u32v-get aslab.as-darity i
+      _ = if dk == dk-signature then cl-index-one-sig cs toks (im-key (GlobalId (im-module scope.scope-imports toks s) dh)) s e
+          else if dk == dk-instance then cl-index-one-inst scope cs toks s e
+          else 0
+    in cl-process-decls scope cs toks aslab (i + 1) n
+
+-- Count devirtualizable method call sites across `AstSlab`
+cl-count-devirts : ClassSlab -> TokSlab -> AstSlab -> Int -> Int -> Int
+cl-count-devirts cs toks aslab i nn =
+  if i >= nn then 0
+  else
+    let
+      tg = buf-get-u8 aslab.as-tag i
+      _ = if tg == n-var then
+        let h = u64v-get toks.ts-hash (u32v-get aslab.as-tok i)
+        in if fm-get cs.cl-method-cls h >= 0 then
+          u64v-set cs.cl-stats 6 (u64v-get cs.cl-stats 6 + 1)
+        else 0
+      else 0
+    in cl-count-devirts cs toks aslab (i + 1) nn
+
+run-classes-pass : TokSlab -> AstSlab -> ImportSlab -> ClassSlab
+run-classes-pass toks aslab im =
+  let
+    ndecls = buf-len aslab.as-dkind
+    cs = class-slab-new 64
+    scope = ClassScope im (buf-new 512)
+    _ = cl-process-decls scope cs toks aslab 0 ndecls
+    _ = cl-count-devirts cs toks aslab 1 (buf-len aslab.as-tag)
+  in cs

@@ -1,0 +1,34 @@
+-- expect: run 7
+import effect/channel (Channel, SelectFirst, new, send, try-recv, race)
+
+data %1 Ticket
+  | Acquired: Channel Nat -> Ticket
+
+release: Ticket %1 -> [Channel] Unit
+release ticket = case ticket of
+  Acquired ch -> case send ch 99 of
+    _ -> ()
+
+#[diverges]
+wait-for-cancel: forall r. Unit -> [IO r, Cancel r] Nat
+wait-for-cancel () = case pollCancel () of
+  True -> 0
+  False -> case ioSleep 5 of
+    _ -> wait-for-cancel ()
+
+#[diverges]
+worker: forall r. Channel Nat -> [IO r, Cancel r, Channel] Nat
+worker ch = do
+  using ticket <- Acquired ch with release
+  wait-for-cancel ()
+
+#[diverges]
+main: [Async r, IO r, Cancel r, Channel] Int
+main = do
+  ch <- new (2: U64)
+  winner <- race (42: Nat) (worker ch)
+  first <- try-recv ch
+  second <- try-recv ch
+  pure (case (winner, first, second) of
+    (SelectFirst 42, Ok 99, Err _) -> 7
+    _ -> 0)

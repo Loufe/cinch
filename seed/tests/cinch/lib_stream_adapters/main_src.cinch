@@ -1,0 +1,175 @@
+-- | End-to-end checks for Effect.Tar, Effect.Zip, Effect.Json, and Effect.TextProto.
+import effect/tar as effect-tar
+import effect/zip as effect-zip
+import effect/json as json
+import data/bool
+import data/bytes
+import data/int
+import data/list
+import data/machine
+import data/nat hiding (mul-distrib, mul-zero-right, mul-zero-left, mul-one-right, mul-one-left, mul-assoc, mul-comm, add-zero-right, add-zero-left, add-assoc, add-comm, checked-to-i64, to-i64, from-i64, cmp, rem, div, mul, sub, add)
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/json (
+  stream-decoder-chunk-size, stream-offset, stream-more, stream-encoder, stream-encoder-escape-html,
+  stream-encode-bytes, stream-encoder-writer)
+import effect/stream (ByteWriter, reader-from-bytes, writer-buffer, writer-bytes)
+import effect/stream/section (reader-at-bytes)
+import effect/tar (
+  stream-reader, stream-read, stream-read-all, stream-write-header, stream-write, stream-write-entry)
+import effect/text-proto (
+  tp-reader, tp-read-mime-header, tp-read-response, tp-read-dot-bytes, tp-writer, tp-writer-sink,
+  tp-write-line, tp-write-dot-bytes)
+import effect/zip (
+  stream-set-comment, stream-write-file, stream-open, stream-entries, stream-comment,
+  stream-open-entry)
+import text/json/value (document-input)
+import text/tar (header, name, regular)
+import text/text-proto (header-get)
+import text/zip (entry-name, store, deflate, file)
+
+-- | Compare Bytes to a UTF-8 String.
+bytes-eq-str: Bytes -> String -> Bool
+bytes-eq-str b s = eq-i64 (compare b (to-bytes s)) 0
+
+-- | Extract flattened Bytes from a buffered ByteWriter.
+sink-bytes: ByteWriter -> Bytes
+sink-bytes w = case writer-bytes w of
+  Some b -> b
+  None -> new 0
+
+-- | Test Effect.Tar incremental write (chunked body) and incremental read (skipping unread body).
+check-tar-stream: forall r. [IO r] Bool
+check-tar-stream =
+  let tw0 = effect-tar/stream-writer (writer-buffer) in
+  let h1 = header regular (to-bytes "dir/hello.txt") in
+  let h2 = header regular (to-bytes "second/data.bin") in
+  case stream-write-header tw0 h1 11 of
+    (Ok _, tw1) -> case stream-write tw1 (to-bytes "hello ") of
+      (Ok 6, tw2) -> case stream-write tw2 (to-bytes "world") of
+        (Ok 5, tw3) -> case stream-write-entry tw3 h2 (to-bytes "PAYLOAD-2") of
+          (Ok _, tw4) -> case effect-tar/stream-close tw4 of
+            (Ok _, tw5) ->
+              let archive = sink-bytes (effect-tar/stream-writer-sink tw5) in
+              let tr0 = stream-reader (reader-from-bytes archive) in
+              case effect-tar/stream-next tr0 of
+                (Ok (Some rh1), tr1) ->
+                  -- Read only first 5 bytes of entry 1, let tar-stream-next skip the rest + padding.
+                  case stream-read tr1 5 of
+                    (Ok part1, tr2) -> case effect-tar/stream-next tr2 of
+                      (Ok (Some rh2), tr3) -> case stream-read-all tr3 of
+                        (Ok body2, tr4) -> case effect-tar/stream-next tr4 of
+                          (Ok None, _) ->
+                            bytes-eq-str (name rh1) "dir/hello.txt"
+                              && bytes-eq-str part1 "hello"
+                              && bytes-eq-str (name rh2) "second/data.bin"
+                              && bytes-eq-str body2 "PAYLOAD-2"
+                          other -> False
+                        other -> False
+                      other -> False
+                    other -> False
+                other -> False
+            other -> False
+          other -> False
+        other -> False
+      other -> False
+    other -> False
+
+-- | Test Effect.Zip streaming writer and random-access ByteReaderAt reader.
+check-zip-stream: forall r. [IO r] Bool
+check-zip-stream =
+  let zw0 = stream-set-comment (effect-zip/stream-writer (writer-buffer)) (to-bytes "cinch-zip") in
+  let f1 = file (to-bytes "a.txt") store (to-bytes "alpha") in
+  let f2 = file (to-bytes "sub/b.txt") deflate (to-bytes "beta beta beta beta beta!") in
+  case stream-write-file zw0 f1 of
+    (Ok _, zw1) -> case stream-write-file zw1 f2 of
+      (Ok _, zw2) -> case effect-zip/stream-close zw2 of
+        (Ok _, zw3) ->
+          let archive = sink-bytes (effect-zip/stream-writer-sink zw3) in
+          let ra = reader-at-bytes archive in
+          case stream-open ra (len archive) of
+            Err _ -> False
+            Ok zr ->
+              let comment-ok = bytes-eq-str (stream-comment zr) "cinch-zip" in
+              case stream-entries zr of
+                Cons e1 (Cons e2 Nil) ->
+                  case (stream-open-entry zr e1, stream-open-entry zr e2) of
+                    (Ok b1, Ok b2) ->
+                      comment-ok
+                        && bytes-eq-str (entry-name e1) "a.txt"
+                        && bytes-eq-str b1 "alpha"
+                        && bytes-eq-str (entry-name e2) "sub/b.txt"
+                        && bytes-eq-str b2 "beta beta beta beta beta!"
+                    other -> False
+                other -> False
+        other -> False
+      other -> False
+    other -> False
+
+-- | Test Effect.Json streaming NDJSON/concatenated decoder with tiny chunk size and encoder.
+check-json-stream: forall r. [IO r] Bool
+check-json-stream =
+  let enc0 = stream-encoder-escape-html (stream-encoder (writer-buffer)) False in
+  case stream-encode-bytes enc0 (to-bytes "  {\"a\": 1, \"b\": \"hi\"} ") of
+    (Ok _, enc1) -> case stream-encode-bytes enc1 (to-bytes "[true, 42]") of
+      (Ok _, enc2) -> case stream-encode-bytes enc2 (to-bytes "\"done\"") of
+        (Ok _, enc3) ->
+          let wire = sink-bytes (stream-encoder-writer enc3) in
+          let dec0 = stream-decoder-chunk-size (reader-from-bytes wire) 7 in
+          case json/stream-next dec0 of
+            (Ok (Some d1), dec1) -> case stream-more dec1 of
+              (Ok True, dec2) -> case json/stream-next dec2 of
+                (Ok (Some d2), dec3) -> case json/stream-next dec3 of
+                  (Ok (Some d3), dec4) -> case json/stream-next dec4 of
+                    (Ok None, dec5) ->
+                      bytes-eq-str (document-input d1) "{\"a\":1,\"b\":\"hi\"}"
+                        && bytes-eq-str (document-input d2) "[true,42]"
+                        && bytes-eq-str (document-input d3) "\"done\""
+                        && stream-offset dec5 == len wire
+                    other -> False
+                  other -> False
+                other -> False
+              other -> False
+            other -> False
+        other -> False
+      other -> False
+    other -> False
+
+-- | Test Effect.TextProto streaming lines, continued lines, MIME headers, multi-line responses, and dot blocks.
+check-textproto-stream: forall r. [IO r] Bool
+check-textproto-stream =
+  let tw0 = tp-writer (writer-buffer) in
+  case tp-write-line tw0 "250-first line" of
+    (Ok _, tw1) -> case tp-write-line tw1 "250 ok done" of
+      (Ok _, tw2) -> case tp-write-line tw2 "Subject: hello" of
+        (Ok _, tw3) -> case tp-write-line tw3 " world" of
+          (Ok _, tw4) -> case tp-write-line tw4 "" of
+            (Ok _, tw5) -> case tp-write-dot-bytes tw5 (to-bytes ".leading dot\nplain\n") of
+              (Ok _, tw6) ->
+                let wire = sink-bytes (tp-writer-sink tw6) in
+                let tr0 = tp-reader (reader-from-bytes wire) in
+                case tp-read-response tr0 250 of
+                  (Ok (250, rmsg), tr1) -> case tp-read-mime-header tr1 of
+                    (Ok hdr, tr2) -> case tp-read-dot-bytes tr2 of
+                      (Ok body, _) ->
+                        bytes-eq-str rmsg "first line\nok done"
+                          && (case header-get hdr (to-bytes "subject") of Some v -> bytes-eq-str v "hello world"; None -> False)
+                          && bytes-eq-str body ".leading dot\nplain\n"
+                      other -> False
+                    other -> False
+                  other -> False
+              other -> False
+            other -> False
+          other -> False
+        other -> False
+      other -> False
+    other -> False
+
+-- | Entry point running all 4 streaming adapter suites.
+main: forall (r: Region). [IO r] Int
+main = if not (check-tar-stream) then 1
+  else if not (check-zip-stream) then 2
+  else if not (check-json-stream) then 3
+  else if not (check-textproto-stream) then 4
+  else 200

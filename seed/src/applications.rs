@@ -18,10 +18,16 @@ impl Arities {
     /// Include separately compiled declarations and foreign wrappers too.
     fn of(program: &Program) -> Self {
         let mut arities: HashMap<_, _> = program
-            .fns
+            .imported_units
             .iter()
-            .map(|f| (f.id.0.clone(), f.params.len()))
+            .map(|(name, abi)| (name.clone(), abi.params.len()))
             .collect();
+        arities.extend(
+            program
+                .fns
+                .iter()
+                .map(|f| (f.id.to_string(), f.params.len())),
+        );
         arities.extend(
             program
                 .foreigns
@@ -34,11 +40,11 @@ impl Arities {
     /// The first argument count at which this head may execute a body.
     fn stage(&self, head: &Core) -> usize {
         let arity = match head {
-            Core::Global(id, _) | Core::Ctor(id, _) => self.0.get(&id.0).copied(),
+            Core::Global(id, _) | Core::Ctor(id, _) => self.0.get(id.as_str()).copied(),
             Core::Foreign(name) => self.0.get(name).copied(),
             Core::Prim(op) => Some(op.arity()),
             Core::Lam { fn_id, env, .. } => {
-                self.0.get(&fn_id.0).and_then(|n| n.checked_sub(env.len()))
+                self.0.get(fn_id.as_str()).and_then(|n| n.checked_sub(env.len()))
             }
             _ => None,
         };
@@ -48,6 +54,7 @@ impl Arities {
     }
 
     /// Whether any application needs a boundary, including its head.
+    #[crate::grows_stack]
     fn needed(&self, e: &Core) -> bool {
         if let Core::App(head, args) = e {
             if args.len() > self.stage(head) || self.needed(head) {
@@ -60,6 +67,7 @@ impl Arities {
     }
 
     /// Split a spine after saturation, then stage its unknown result.
+    #[crate::grows_stack]
     fn insert(&self, e: &mut Core) {
         if let Core::App(head, _) = e {
             self.insert(head);
@@ -111,7 +119,7 @@ mod tests {
 
     /// Build a direct reference with no representation parameters.
     fn global(name: &str) -> Core {
-        Core::Global(GlobalId(name.into()), vec![])
+        Core::Global(GlobalId::from_interned(name.into()), vec![])
     }
 
     /// Known saturated and partial applications retain their direct path.
@@ -138,7 +146,7 @@ mod tests {
             panic!("producer stage")
         };
         assert_eq!(args.len(), 2);
-        assert!(matches!(&**head, Core::Global(id, _) if id.0 == "producer"));
+        assert!(matches!(&**head, Core::Global(id, _) if id.symbol() == "producer"));
         assert!(!arities.needed(&e));
     }
 
@@ -167,20 +175,20 @@ mod tests {
     #[test]
     fn constructor_and_primitive_arities_keep_saturated_spines() {
         let mut program = crate::driver::check_sources(
-            "module Main where\n  -- | Store two natural values.\n  data Pair where\n    -- | Construct the two-field value.\n    Pair :: Nat -> Nat -> Pair\n  -- | Exercise a declared two-argument unit.\n  pack :: Nat -> Nat -> Pair\n  pack first second = Pair first second\n  -- | Supply the executable entry.\n  main :: Int\n  main = 0\n",
+            crate::cinch_corpus::source("src_applications", "constructor_and_primitive_arities_keep_saturated_spines"),
             "application-arities.cinch",
         ).expect("constructor arity source");
         let constructor = program
             .fns
             .iter()
-            .find(|f| f.ctor.is_some() && f.id.0 == "Main.Pair")
+            .find(|f| f.ctor.is_some() && f.id.symbol() == "Main.Pair")
             .expect("published constructor unit")
             .id
             .clone();
         let inline = program
             .fns
             .iter_mut()
-            .find(|f| f.id.0 == "Main.pack")
+            .find(|f| f.id.symbol() == "Main.pack")
             .expect("declared unit");
         inline.meta.prim_body = true;
         let arities = Arities::of(&program);
@@ -204,9 +212,9 @@ mod tests {
     fn captured_lambda_subtracts_environment_from_arity() {
         let arities = Arities(HashMap::from([("lambda".into(), 4)]));
         let head = Core::Lam {
-            fn_id: GlobalId("lambda".into()),
-            env: vec![Core::Unit; 2],
-            classes: vec![],
+            fn_id: GlobalId::new("lambda"),
+            env: vec![Core::Unit; 2].into(),
+            classes: Default::default(),
         };
         assert_eq!(arities.stage(&head), 2);
         let mut e = Core::App(Box::new(head), vec![Core::Unit; 3]);
@@ -227,7 +235,7 @@ mod tests {
     #[test]
     fn dictionary_and_nullary_results_keep_dynamic_boundaries() {
         let arities = Arities(HashMap::from([("producer".into(), 0)]));
-        let dictionary = Core::InstDict(GlobalId("dictionary".into()), vec![], vec![]);
+        let dictionary = Core::InstDict(GlobalId::new("dictionary"), Default::default(), Default::default());
         for head in [
             Core::DictProj(Box::new(dictionary), 0, None, Class::Obj),
             global("producer"),

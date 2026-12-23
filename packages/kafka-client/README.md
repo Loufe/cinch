@@ -18,9 +18,9 @@ Pure-Cinch Apache Kafka client and `Kafka.Streams` engine built on top of `kafka
   - `Producer` (idempotent `InitProducerId`, Murmur2/round-robin routing, per-partition `BatchAccumulator`, all 5 compression codecs)
   - `Consumer` (`subscribe`, `assign`, `poll`, `seek`, `seek-to-beginning`, `seek-to-end`, `pause`/`resume`, `commit-sync`, `committed`)
   - `Group` (`FindCoordinator`, Classic Join/Sync/Heartbeat/Leave, KIP-848 `ConsumerGroupHeartbeat`, KIP-932 `ShareGroupHeartbeat`) and partition assignors (`Range`, `RoundRobin`, `Sticky`, `CooperativeSticky`)
-  - Cooperative assignment uses the same `rebal-kernel-transfer` checked by `Kafka.Client.Spec`; partitions remain unassigned until their previous owners advertise revocation.
-  - Sticky balancing makes joining members eligible for existing partitions; `group-rejoin-and-sync` preserves member identity and advertises only ownership remaining after local revocation.
-  - Active subscriptions require a visible `GroupService` owner: real coordinator join/sync, committed-offset initialization, reset policy, heartbeat-triggered rejoin and generation-fenced commits. `consumer-assign` remains explicit manual assignment and rejects mixing with an active subscription.
+  - Cooperative assignment uses the same `kernel/rebal-transfer` checked by `Kafka.Client.Spec`; partitions remain unassigned until their previous owners advertise revocation.
+  - Sticky balancing makes joining members eligible for existing partitions; `group/rejoin-and-sync` preserves member identity and advertises only ownership remaining after local revocation.
+  - Active subscriptions require a visible `group/Service` owner: real coordinator join/sync, committed-offset initialization, reset policy, heartbeat-triggered rejoin and generation-fenced commits. `consumer/assign` remains explicit manual assignment and rejects mixing with an active subscription.
   - `Kafka.Client.Group.Runtime` provides `with-group-consumer`, `run-consumer` and `run-batched-consumer`. Its structured bracket owns a dedicated heartbeat worker/socket, stops and joins it before LeaveGroup, and leaves borrowed foreground pools usable.
   - Idempotent Produce retries preserve the encoded batch and sequence; acknowledgements advance via the shared kernel. Exhausted/ambiguous failures retire the identity rather than reusing its sequence for new data.
   - Buffered batches are removed only after acknowledgement; failed flushes retain unsent data.
@@ -31,15 +31,15 @@ Pure-Cinch Apache Kafka client and `Kafka.Streams` engine built on top of `kafka
   - `AdminClient` (`create-topics`, `delete-topics`, `describe-cluster`, `list-groups`, `describe-groups`, `delete-groups`)
   - `Kafka.Client.Mock.Cluster`: wire-compatible in-process mock broker with fault injection
 - **Kafka Streams** (`Kafka.Streams.*`):
-  - `StreamsBuilder`, `KStream`, `KTable`, `KGroupedStream`, `TimeWindowedKStream`
+  - `dsl/Builder`, `KStream`, `KTable`, `dsl/GroupedStream`, `TimeWindowedKStream`
   - Stateless ops (`filter`, `filter-not`, `map`, `map-values`, `flat-map`, `flat-map-values`, `select-key`, `branch`, `merge`, `to-topic`)
   - Stateful aggregations (`count`, `reduce`, `aggregate`), tumbling/hopping windows, Stream/KTable inner/left joins, and windowed Stream/Stream inner joins
   - State stores: `KeyValueStore`, `TimestampedKvStore`, `VersionedKvStore`, `TtlKvStore`, `WindowStore`, `SessionStore`
-  - Topology description + Graphviz DOT export (`describe-topology`, `topology-to-dot`)
+  - Topology description + Graphviz DOT export (`topology/describe`, `topology/to-dot`)
   - `TopologyTestDriver` and live `run-streams-poll-cycle` (`Consumer` → Topology → `Producer`)
-  - `driver-checkpoint`, `driver-crash`, `driver-restore`, and `driver-from-checkpoint` use the same recovery counters/transitions as `Kafka.Client.Spec`; restore discards uncommitted local changes.
+  - `driver/checkpoint`, `driver/crash`, `driver/restore`, and `driver/from-checkpoint` use the same recovery counters/transitions as `Kafka.Client.Spec`; restore discards uncommitted local changes.
   - Checkpoints are in-process values whose durable storage is caller-owned. The live bridge retains outputs on failed delivery and retries before polling again; delivery is **at least once**, not a remote EOS transaction. Callers must restore source offsets alongside checkpoints.
-  - `KafkaStreams` is the separate production ExactlyOnceV2 path. Outputs, key/value and window changelog deltas, durable task checkpoints, and actual `TxnOffsetCommit` offsets share one transaction.
+  - `runtime/Streams` is the separate production ExactlyOnceV2 path. Outputs, key/value and window changelog deltas, durable task checkpoints, and actual `TxnOffsetCommit` offsets share one transaction.
   - Connected topology components and partition numbers identify isolated tasks. Input and restore readers use `read_committed`; restoration pauses source processing until broker offsets, checkpoint identity and exact changelog bounds agree.
   - Formal scope: shipped transition kernels, finite client/environment explorations, checked temporal refinements and scalar bit-vector proofs. Remote Kafka atomicity, stable offset fetch, isolation, and sufficient changelog/tombstone retention remain explicit broker/operator assumptions.
 
@@ -74,7 +74,7 @@ advertised broker names and authenticates the actual cluster ID. The opaque plan
 contains immutable numeric routes and configuration, never a borrowed socket,
 mutable pool, or resolver closure.
 
-Call `consumer-subscribe service consumer topics` inside
+Call `consumer/subscribe service consumer topics` inside
 `with-group-service prepared-foreground heartbeat-plan interval-ms body`, or use
 `with-group-consumer prepared-foreground heartbeat-plan group-config body`.
 The worker opens its own pool and verifies its actual cluster ID before the
@@ -91,15 +91,15 @@ routes from a `ResolutionRequired` error. A manual bracket surfaces that
 structured error rather than replaying arbitrary callback IO.
 
 Custom `*-with-error-handler` variants append a
-`KafkaError -> Result KafkaError Bool` callback. Handler-origin errors never
+`errors/Error -> Result errors/Error Bool` callback. Handler-origin errors never
 become automatic infrastructure retries merely because they use the same error
 constructor. All handlers and hooks run on the foreground task. Managed polling
 and callback operations carry `Async`, `IO`, `Mut`, `Cancel`, `MVar` and `Diverge`.
 
-`CommitSync` commits only successfully acknowledged record prefixes.
-`CommitAsync` queues actual generation-tagged OffsetCommit work in the owned
+`config/Sync` commits only successfully acknowledged record prefixes.
+`config/Async` queues actual generation-tagged OffsetCommit work in the owned
 service; errors are surfaced and shutdown drains still-valid queued work before
-leaving. `CommitManual` commits only through explicit `commit`, unless
+leaving. `config/Manual` commits only through explicit `commit`, unless
 `enable-auto-commit` enables its acknowledgement-only foreground timer.
 `max-poll-records` leaves an unreturned Fetch tail available to later polls.
 
@@ -111,7 +111,7 @@ Rebalances discard old-generation acknowledgements; lost membership never gets
 a pre-rejoin commit permit. Hooks run in the foreground, and cooperative rejoin
 advertises only partitions still owned after revocation.
 
-Explicit manual assignment uses `consumer-assign consumer partitions` and
+Explicit manual assignment uses `consumer/assign consumer partitions` and
 returns a checked `Result`; no heartbeat service is needed. Closing a client
 created with `*-from-pool` never closes the shared pool. The owner must close it
 after its service has stopped.
@@ -126,7 +126,7 @@ not preemptible.
 `close-timeout-ms` fixes one absolute cleanup budget, shared by the heartbeat
 worker, acknowledged-offset drain, EOS transaction cleanup and LeaveGroup.
 `service-close-deadline` latches that budget before foreground cleanup starts;
-`consumer-with-deadline` creates a same-state, same-pool task-local view.
+`consumer/with-deadline` creates a same-state, same-pool task-local view.
 Suspending commit authorization for a rejoin retains the last remote membership
 until cleanup releases it. Owners that must leave before their bracket exits use
 `service-leave-now`: it stops and joins the actual I/O worker, drains
@@ -166,13 +166,13 @@ transaction before restoring broker truth. Processor failures are terminal; no
 arbitrary startup or application IO callback is replayed. `close-timeout-ms` is
 one absolute budget shared by foreground cleanup, worker close, drain and Leave.
 
-`streams-eos-join runtime restore-timeout-ms` performs the actual broker join/sync
+`runtime/eos-join runtime restore-timeout-ms` performs the actual broker join/sync
 and restores its assignment. Its topology-bound cooperative assigner moves entire
 connected-source/partition tasks, never independent halves of a joined task.
 The heartbeat worker remains active while the foreground restores or processes.
-`streams-eos-cycle` handles real rejoin/lost events before polling input and
-commits at the configured interval; `streams-eos-commit` forces a commit.
-`streams-eos-await-heartbeat` and `streams-eos-await-event` observe actual worker
+`runtime/eos-cycle` handles real rejoin/lost events before polling input and
+commits at the configured interval; `runtime/eos-commit` forces a commit.
+`runtime/eos-await-heartbeat` and `runtime/eos-await-event` observe actual worker
 notifications without sleeps. Sink records use the producer's Murmur2/round-robin
 routing, while changelogs and checkpoints use task partitions.
 Internal topics are created with broker-default replication and compaction-only
@@ -189,14 +189,14 @@ checkpoint. Missing, foreign, malformed or inconsistent checkpoints fail loudly
 and keep input paused. Source-backed tables replay only through committed input
 offsets, including tombstones.
 
-`streams-eos-before-rejoin`/`streams-eos-revoke` force the old generation's commit
+`runtime/eos-before-rejoin`/`runtime/eos-revoke` force the old generation's commit
 before releasing ownership. A normal rejoin event permits that exact retained
-generation; illegal-generation, lost and failed events never do. `streams-eos-lost`
+generation; illegal-generation, lost and failed events never do. `runtime/eos-lost`
 resolves without committing lost ownership and requires a new assignment. Rejoin
 reuses the known member ID, including after illegal generation. Only a real
 unknown-member response permits a fresh Join and resets the old generation guard.
 Fencing is terminal. After cancellation or interrupted commit, use
-`streams-eos-recover` before processing again, or start a fresh instance and
+`runtime/eos-recover` before processing again, or start a fresh instance and
 restore from broker truth. Closing joins the actual service I/O worker before
 draining acknowledgements and leaving; no detached heartbeat task survives.
 

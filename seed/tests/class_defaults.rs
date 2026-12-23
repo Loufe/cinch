@@ -35,98 +35,38 @@ fn outcome(mode: Mode, dir: &Path) -> Result<i32, String> {
 
 /// The class module. `double-of` is private: a default may use it, an
 /// instance in another module cannot name it.
-const SHAPES: &str = "module Shapes where
-  import Data.Nat
-  import Algebra.Semigroup
+fn shapes_src() -> &'static str {
+    common::cinch_corpus::source("class_defaults", "shapes")
+}
 
-  export Describe, size, twice, Combine, unit, combine-all
-
-  double-of :: Nat -> Nat
-  double-of n = n + n
-
-  signature Describe a where
-    size :: a -> Nat
-    twice :: a -> Nat
-    twice x = double-of (size x)
-
-  signature Combine a where
-    unit :: a
-    combine-all :: using (s :: Semigroup a) => List a -> a
-    combine-all xs = case xs of
-      Nil -> unit
-      Cons y ys -> y <> combine-all ys
-";
-
-const MAIN: &str = "module Main where
-  import Shapes
-  import Algebra.Semigroup
-  import Data.Int
-  import Data.Nat
-  import Data.Machine
-
-  data Box where
-    Box :: Nat -> Box
-
-  data Pair where
-    Pair :: Nat -> Nat -> Pair
-
-  implicit instance Describe_Box :: Describe Box where
-    size b = case b of
-      Box n -> n
-
-  implicit instance Describe_Pair :: Describe Pair where
-    size p = case p of
-      Pair a b -> a + b
-    twice p = 7
-
-  implicit instance Semigroup_Box :: Semigroup Box where
-    (<>) x y = case x of
-      Box a -> case y of
-        Box b -> Box (a + b)
-
-  implicit instance Combine_Box :: Combine Box where
-    unit = Box 0
-
-  unbox :: Box -> Nat
-  unbox b = case b of
-    Box n -> n
-
-  check :: Bool -> Nat -> Nat
-  check ok bit = if ok then 0 else bit
-
-  main :: Int
-  main =
-    let a = check (twice (Box 5) == 10) 1 in
-    let b = check (twice (Pair 2 3) == 7) 2 in
-    let c = check (unbox (combine-all (Cons (Box 1) (Cons (Box 2) (Cons (Box 3) Nil)))) == 6) 4 in
-    let d = check (unbox (combine-all (Nil :: List Box)) == 0) 8 in
-    nat-to-int (a + b + c + d)
-";
+fn main_src() -> &'static str {
+    common::cinch_corpus::source("class_defaults", "main")
+}
 
 #[test]
 fn an_omitted_method_takes_its_default_and_a_definition_overrides_it() {
     // Bits: 1 the default (through the class module's private helper),
     // 2 the override, 4 a default using its method's own constraint,
     // 8 that default's empty case.
-    let dir = project(&[("Shapes.cinch", SHAPES), ("Main.cinch", MAIN)]);
+    let dir = project(&[("Shapes.cinch", shapes_src()), ("Main.cinch", main_src())]);
     assert_eq!(outcome(Mode::Run, &dir), Ok(0));
 }
 
 #[test]
 fn a_wide_instance_keeps_equation_order_and_can_take_a_default() {
-    let mut source = String::from("module Main where\n  signature Wide a where\n");
+    let mut source = String::from("signature Wide a\n");
     for index in 0..10 {
-        source.push_str(&format!("    method{index} :: a -> Nat\n"));
+        source.push_str(&format!("    method{index}: a -> Nat\n"));
     }
     source.push_str(
-        "    method9 value = method0 value\n  implicit instance WideBool :: Wide Bool where\n",
+        "    method9 value = method0 value\\n  implicit instance WideBool: Wide Bool where\\n",
     );
     source.push_str("    method0 True = 1\n    method0 _ = 2\n");
     for index in (1..9).rev() {
         source.push_str(&format!("    method{index} _ = {index}\n"));
     }
     source.push_str(
-        "  main :: Int\n  main = if method9 True == 1 && method9 False == 2 && method8 True == 8 then 0 else 9\n",
+        common::cinch_corpus::source("class_defaults", "a_wide_instance_keeps_equation_order_and_can_take_a_default"),
     );
     let dir = project(&[("Main.cinch", &source)]);
     assert_eq!(outcome(Mode::Run, &dir), Ok(0));
@@ -134,22 +74,22 @@ fn a_wide_instance_keeps_equation_order_and_can_take_a_default() {
 
 #[test]
 fn an_omitted_method_without_a_default_is_still_refused() {
-    let main = MAIN.replace(
+    let main = main_src().replace(
         "    size b = case b of\n      Box n -> n\n",
         "    twice b = 3\n",
     );
-    let dir = project(&[("Shapes.cinch", SHAPES), ("Main.cinch", &main)]);
+    let dir = project(&[("Shapes.cinch", shapes_src()), ("Main.cinch", &main)]);
     let err = outcome(Mode::Check, &dir).expect_err("size has no default");
     assert!(err.contains("instance Describe_Box does not define method size"), "{err}");
 }
 
 #[test]
 fn a_default_for_an_undeclared_method_is_refused_at_the_class() {
-    let shapes = SHAPES.replace(
+    let shapes = shapes_src().replace(
         "    twice x = double-of (size x)\n",
         "    twice x = double-of (size x)\n    thrice x = 3\n",
     );
-    let dir = project(&[("Shapes.cinch", &shapes), ("Main.cinch", MAIN)]);
+    let dir = project(&[("Shapes.cinch", &shapes), ("Main.cinch", main_src())]);
     let err = outcome(Mode::Check, &dir).expect_err("thrice is not a method");
     assert!(err.contains("`thrice` is not a method of Describe"), "{err}");
     assert!(err.contains("Shapes.cinch"), "the refusal names the class's file: {err}");
@@ -159,11 +99,11 @@ fn a_default_for_an_undeclared_method_is_refused_at_the_class() {
 fn an_ill_typed_default_is_reported_at_its_class_with_no_instance() {
     // No instance anywhere takes the broken default: the class's own check
     // must still find it.
-    let shapes = SHAPES.replace("twice x = double-of (size x)", "twice x = double-of x");
-    let main = "module Main where\n  import Shapes\n  main :: Int\n  main = 0\n";
+    let shapes = shapes_src().replace("twice x = double-of (size x)", "twice x = double-of x");
+    let main = common::cinch_corpus::source("class_defaults", "an_ill_typed_default_is_reported_at_its_class_with_no_instance");
     let dir = project(&[("Shapes.cinch", &shapes), ("Main.cinch", main)]);
     let err = outcome(Mode::Check, &dir).expect_err("the default is ill-typed");
-    assert!(err.contains("type mismatch"), "{err}");
+    assert!(err.contains(common::cinch_corpus::source("class_defaults", "an_ill_typed_default_is_reported_at_its_class_with_no_instance_2")), "{err}");
     assert!(err.contains("Shapes.cinch"), "{err}");
 }
 
@@ -184,7 +124,7 @@ fn default_ids(dir: &Path) -> Vec<(String, Option<String>)> {
 
 #[test]
 fn a_changed_default_changes_the_class_contract_and_only_that_method() {
-    let dir = project(&[("Shapes.cinch", SHAPES), ("Main.cinch", MAIN)]);
+    let dir = project(&[("Shapes.cinch", shapes_src()), ("Main.cinch", main_src())]);
     let before = default_ids(&dir);
     let get = |ids: &[(String, Option<String>)], k: &str| {
         ids.iter().find(|(n, _)| n == k).map(|(_, d)| d.clone()).expect(k)
@@ -195,7 +135,7 @@ fn a_changed_default_changes_the_class_contract_and_only_that_method() {
 
     std::fs::write(
         dir.join("Shapes.cinch"),
-        SHAPES.replace("twice x = double-of (size x)", "twice x = double-of (size x) + 0"),
+        shapes_src().replace("twice x = double-of (size x)", "twice x = double-of (size x) + 0"),
     )
     .unwrap();
     let after = default_ids(&dir);
@@ -208,66 +148,38 @@ fn a_changed_default_changes_the_class_contract_and_only_that_method() {
 /// the default binds, so the taken copy is eta-expanded) and at a
 /// refinement instance (checked at `NonZero`, whose methods the default
 /// composes, rather than at the container `Int`, which has no `Monoid`).
-const CARRIERS: &str = r#"module Main where
-  import Algebra.Semigroup
-  import Algebra.Monoid
-  import Data.NonZero
-  import Data.String
-  import Data.Option
-
-  greet :: String -> String
-  greet s = string-concat "hi " s
-
-  bang :: String -> String
-  bang s = string-concat s "!"
-
-  nzs :: List Int -> List (NonZero Int)
-  nzs xs = case xs of
-    Nil -> Nil
-    Cons y ys -> case non-zero y of
-      None -> nzs ys
-      Some v -> Cons v (nzs ys)
-
-  value :: NonZero Int -> Int
-  value v = unrefine v
-
-  main :: Int
-  main =
-    let f = mconcat (Cons greet (Cons bang (Cons greet Nil))) in
-    let a = if f "x" == "hi xx!hi x" then 0 else 1 in
-    let b = if value (mconcat (nzs (Cons 2 (Cons 3 (Cons 7 Nil))))) == 42 then 0 else 2 in
-    let c = if value (mconcat (Nil :: List (NonZero Int))) == 1 then 0 else 4 in
-    a + b + c
-"#;
+fn carriers_src() -> &'static str {
+    common::cinch_corpus::source("class_defaults", "carriers")
+}
 
 #[test]
 fn the_mconcat_default_works_at_a_function_carrier_and_a_refinement() {
     // Bits: 1 pointwise over functions, 2 the NonZero product, 4 its unit.
-    let dir = project(&[("Main.cinch", CARRIERS)]);
+    let dir = project(&[("Main.cinch", carriers_src())]);
     assert_eq!(outcome(Mode::Run, &dir), Ok(0));
 }
 
 #[test]
 fn annotations_keep_definition_and_default_parameter_identities() {
-    let class = "module Defaults where\n  signature Identity a where\n    seed :: a -> a\n    identity :: a -> a\n    identity x = (x :: a)\n";
-    let instance = "module Main where\n  import Defaults\n  implicit instance IdentityInt :: Identity Int where\n    seed x = x\n  main :: Int\n  main = identity 42\n";
+    let class = common::cinch_corpus::source("class_defaults", "annotations_keep_definition_and_default_parameter_identities");
+    let instance = common::cinch_corpus::source("class_defaults", "annotations_keep_definition_and_default_parameter_identities_2");
     for (name, source, accepted) in [
-        ("class parameter in inherited default", format!("{class}{instance}"), true),
+        (common::cinch_corpus::source("class_defaults", "annotations_keep_definition_and_default_parameter_identities_3"), format!("{class}{instance}"), true),
         ("term and type names remain separate", format!("{}{instance}", class.replace("identity x = (x :: a)", "identity a = (a :: a)")), true),
-        ("unused default still checks abstract carrier", format!("{}module Main where\n  import Defaults\n  main :: Int\n  main = 0\n", class.replace("identity x = (x :: a)", "identity x = (x :: Int)")), false),
+        ("unused default still checks abstract carrier", common::cinch_corpus::fill(&common::cinch_corpus::source("class_defaults", "annotations_keep_definition_and_default_parameter_identities_4"), &[("_p0", &(class.replace("identity x = (x :: a)", "identity x = (x :: Int)")).to_string())]), false),
         ("override cannot hide invalid generic default", format!("{}{}", class.replace("identity x = (x :: a)", "identity x = (True :: a)"), instance.replace("    seed x = x\n", "    seed x = x\n    identity x = x\n")), false),
-        ("method parameter in inherited default", "module Defaults where\n  signature Pick a where\n    seed :: a -> a\n    pick :: forall b. b -> a -> b\n    pick x ignored = (x :: b)\nmodule Main where\n  import Defaults\n  implicit instance PickInt :: Pick Int where\n    seed x = x\n  main :: Int\n  main = pick 42 0\n".into(), true),
-        ("generic body annotation", "module Main where\n  identity :: forall a. a -> a\n  identity x = (x :: a)\n  main :: Int\n  main = identity 42\n".into(), true),
-        ("different rigid parameters do not unify", "module Main where\n  bad :: forall a b. a -> b -> a\n  bad x ignored = (x :: b)\n  main :: Int\n  main = 0\n".into(), false),
-        ("unknown type is not inferred", "module Main where\n  bad :: forall a. a -> a\n  bad x = (x :: unknown)\n  main :: Int\n  main = 0\n".into(), false),
-        ("type scope ends at its definition", "module Main where\n  identity :: forall a. a -> a\n  identity x = (x :: a)\n  bad :: Int -> Int\n  bad x = (x :: a)\n  main :: Int\n  main = 0\n".into(), false),
-        ("nested forall shadows the outer binder", "module Main where\n  identity :: forall a. a -> a\n  identity x = let inner = ((\\value -> (value :: a)) :: forall a. a -> a) in inner x\n  main :: Int\n  main = identity 42\n".into(), true),
-        ("unused class parameter cannot be concretized", "module Main where\n  signature Bad a where\n    bad :: a -> a\n    bad x = (1 :: a)\n  main :: Int\n  main = 0\n".into(), false),
+        ("method parameter in inherited default", common::cinch_corpus::source("class_defaults", "annotations_keep_definition_and_default_parameter_identities_5").into(), true),
+        ("generic body annotation", common::cinch_corpus::source("class_defaults", "annotations_keep_definition_and_default_parameter_identities_6").into(), true),
+        ("different rigid parameters do not unify", common::cinch_corpus::source("class_defaults", "annotations_keep_definition_and_default_parameter_identities_7").into(), false),
+        ("unknown type is not inferred", common::cinch_corpus::source("class_defaults", "annotations_keep_definition_and_default_parameter_identities_8").into(), false),
+        (common::cinch_corpus::source("class_defaults", "annotations_keep_definition_and_default_parameter_identities_9"), common::cinch_corpus::source("class_defaults", "annotations_keep_definition_and_default_parameter_identities_10").into(), false),
+        ("nested forall shadows the outer binder", common::cinch_corpus::source("class_defaults", "annotations_keep_definition_and_default_parameter_identities_11").into(), true),
+        ("unused class parameter cannot be concretized", common::cinch_corpus::source("class_defaults", "annotations_keep_definition_and_default_parameter_identities_12").into(), false),
     ] {
         let result = common::source_frontend::check_sources(&source, "default-annotation-scope.cinch");
         assert_eq!(result.is_ok(), accepted, "{name}: {result:?}\n{source}");
     }
-    let dir = project(&[("Defaults.cinch", class), ("Main.cinch", &instance[instance.find("module Main where").unwrap()..])]);
+    let dir = project(&[("Defaults.cinch", class), ("Main.cinch", &instance[instance.find("").unwrap()..])]);
     assert_eq!(outcome(Mode::Run, &dir), Ok(42), "the inherited annotated default must execute");
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1,0 +1,217 @@
+-- Prim.Sys.Posix: POSIX libc filesystem calls for BSDs, illumos, Solaris, and AIX.
+--
+-- Covers `freebsd`, `openbsd`, `netbsd`, `dragonfly`, `illumos`, `solaris`,
+-- and `aix`. All seven expose stable POSIX C library entry points (and OpenBSD
+-- enforces calling through libc via `pinsyscalls`/`msyscall`, forbidding raw
+-- userland `syscall` instructions).
+--
+-- Exports the exact same surface and `SysError` vocabulary as `Prim.Sys.Darwin`
+-- and `Prim.Sys.Linux`, so `Prim.Sys` and `Effect.Fs` work identically across
+-- every target in the matrix.
+
+import algebra/arithmetic
+import data/bytes
+import data/machine
+import data/nat
+import data/result hiding (from)
+import data/string hiding (
+  compare, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, load-le64-at,
+  load-u128-at, sb-len, sb-new
+)
+
+export Error, NotFound, PermissionDenied, AlreadyExists
+export NotADirectory, IsADirectory, InvalidName, IoError
+export error-of, errno
+export cpath, open-read, create, read, write
+export close, lseek, seek-set, seek-end, o-rdonly
+export rename, mkdir, unlink, fsync, fstat-into
+export getpid
+
+data Error
+  | NotFound: Error
+  | PermissionDenied: Error
+  | AlreadyExists: Error
+  | NotADirectory: Error
+  | IsADirectory: Error
+  | InvalidName: Error
+  | IoError: Error
+
+foreign import ccall "open" c-open: I64 -> I64 -> [IO] I64
+foreign import ccall "creat" c-creat: I64 -> I64 -> [IO] I64
+foreign import ccall "read" c-read: I64 -> I64 -> I64 -> [IO] I64
+foreign import ccall "write" c-write: I64 -> I64 -> I64 -> [IO] I64
+foreign import ccall "close" c-close: I64 -> [IO] I64
+foreign import ccall "lseek" c-lseek: I64 -> I64 -> I64 -> [IO] I64
+foreign import ccall "rename" c-rename: I64 -> I64 -> [IO] I64
+foreign import ccall "mkdir" c-mkdir: I64 -> I64 -> [IO] I64
+foreign import ccall "unlink" c-unlink: I64 -> [IO] I64
+foreign import ccall "fsync" c-fsync: I64 -> [IO] I64
+foreign import ccall "fstat" c-fstat: I64 -> I64 -> [IO] I64
+foreign import ccall "getpid" c-getpid: [IO] I64
+
+-- Thread-local errno accessor symbol per POSIX OS ABI:
+--   * FreeBSD, DragonFlyBSD: `__error`
+--   * OpenBSD, NetBSD:       `__errno`
+--   * illumos, Solaris:      `___errno`
+--   * AIX:                   `_Errno`
+#[when(target/os == Freebsd)]
+foreign import ccall "__error" c-errno-slot: [IO] I64
+#[when(target/os == Dragonfly)]
+foreign import ccall "__error" c-errno-slot: [IO] I64
+#[when(target/os == Openbsd)]
+foreign import ccall "__errno" c-errno-slot: [IO] I64
+#[when(target/os == Netbsd)]
+foreign import ccall "__errno" c-errno-slot: [IO] I64
+#[when(target/os == Illumos)]
+foreign import ccall "___errno" c-errno-slot: [IO] I64
+#[when(target/os == Solaris)]
+foreign import ccall "___errno" c-errno-slot: [IO] I64
+#[when(target/os == Aix)]
+foreign import ccall "_Errno" c-errno-slot: [IO] I64
+#[when(!(target/os == Freebsd) && !(target/os == Dragonfly) && !(target/os == Openbsd) && !(target/os == Netbsd) && !(target/os == Illumos) && !(target/os == Solaris) && !(target/os == Aix))]
+c-errno-slot: [IO] I64
+#[when(!(target/os == Freebsd) && !(target/os == Dragonfly) && !(target/os == Openbsd) && !(target/os == Netbsd) && !(target/os == Illumos) && !(target/os == Solaris) && !(target/os == Aix))]
+c-errno-slot = 0
+
+prim load-i32: I64 -> I32
+  unsafe llvm {
+    %p = inttoptr i64 %0 to ptr
+    %v = load i32, ptr %p, align 4
+    ret i32 %v
+  }
+
+o-rdonly: I64
+o-rdonly = 0
+
+seek-set: I64
+seek-set = 0
+
+seek-end: I64
+seek-end = 2
+
+sys-create-mode: I64
+sys-create-mode = 438
+
+errno: [IO] I32
+errno = do
+  slot <- c-errno-slot
+  case slot == 0 of
+    True -> 5
+    False -> load-i32 slot
+
+error-of: I32 -> Error
+error-of e = case e == 2 of
+  True -> NotFound
+  False -> case e == 13 of
+    True -> PermissionDenied
+    False -> case e == 17 of
+      True -> AlreadyExists
+      False -> case e == 20 of
+        True -> NotADirectory
+        False -> case e == 21 of
+          True -> IsADirectory
+          False -> case e == 22 of
+            True -> InvalidName
+            False -> IoError
+
+cpath: String -> Bytes
+cpath s =
+  let src = to-bytes s in
+  let out = new (len src + 1) in
+  let copied = copy-range out src 0 0 (len src) in
+  case set out (len src) 0 of
+    _ -> out
+
+foreign import ccall "cinch.runtime.keepAlive" sys-keep-alive: forall a. a -> Unit
+
+sys-held: forall a. Bytes -> a -> a
+sys-held b x = case sys-keep-alive b of
+  _ -> x
+
+open-read: String -> [IO] Result Error I64
+open-read path = do
+  let b = cpath path
+  r <- sys-held b (c-open (bytes-data b) o-rdonly)
+  case 0 <= r of
+    True -> Ok r
+    False -> Err (error-of (errno))
+
+create: String -> [IO] Result Error I64
+create path = do
+  let b = cpath path
+  r <- sys-held b (c-creat (bytes-data b) sys-create-mode)
+  case 0 <= r of
+    True -> Ok r
+    False -> Err (error-of (errno))
+
+read: I64 -> Bytes -> I64 -> I64 -> [IO] Result Error I64
+read fd buf at count = do
+  let addr = wrapping-add-i64 (bytes-data buf) at
+  r <- sys-held buf (c-read fd addr count)
+  case 0 <= r of
+    True -> Ok r
+    False -> Err (error-of (errno))
+
+write: I64 -> Bytes -> I64 -> I64 -> [IO] Result Error I64
+write fd buf at count = do
+  let addr = wrapping-add-i64 (bytes-data buf) at
+  r <- sys-held buf (c-write fd addr count)
+  case 0 <= r of
+    True -> Ok r
+    False -> Err (error-of (errno))
+
+close: I64 -> [IO] Result Error Unit
+close fd = do
+  r <- c-close fd
+  case 0 <= r of
+    True -> Ok ()
+    False -> Err (error-of (errno))
+
+lseek: I64 -> I64 -> I64 -> [IO] Result Error I64
+lseek fd off whence = do
+  r <- c-lseek fd off whence
+  case 0 <= r of
+    True -> Ok r
+    False -> Err (error-of (errno))
+
+rename: String -> String -> [IO] Result Error Unit
+rename from dst = do
+  let f = cpath from
+  let t = cpath dst
+  r <- sys-held f (sys-held t (c-rename (bytes-data f) (bytes-data t)))
+  case 0 <= r of
+    True -> Ok ()
+    False -> Err (error-of (errno))
+
+mkdir: String -> I64 -> [IO] Result Error Unit
+mkdir path mode = do
+  let b = cpath path
+  r <- sys-held b (c-mkdir (bytes-data b) mode)
+  case 0 <= r of
+    True -> Ok ()
+    False -> Err (error-of (errno))
+
+unlink: String -> [IO] Result Error Unit
+unlink path = do
+  let b = cpath path
+  r <- sys-held b (c-unlink (bytes-data b))
+  case 0 <= r of
+    True -> Ok ()
+    False -> Err (error-of (errno))
+
+fsync: I64 -> [IO] Result Error Unit
+fsync fd = do
+  r <- c-fsync fd
+  case 0 <= r of
+    True -> Ok ()
+    False -> Err (error-of (errno))
+
+fstat-into: I64 -> Bytes -> [IO] Result Error Unit
+fstat-into fd buf = do
+  r <- sys-held buf (c-fstat fd (bytes-data buf))
+  case 0 <= r of
+    True -> Ok ()
+    False -> Err (error-of (errno))
+
+getpid: [IO] I64
+getpid = c-getpid

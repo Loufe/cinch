@@ -98,7 +98,7 @@ def main() -> None:
             end = contents.index('\n  -- | Find a maximal raw writer batch', begin)
             contents = contents[:begin] + '''  scan-end kind input at limit =
     if at < limit then
-      if good-byte kind (bytes-get input at) then scan-end kind input (at + 1) limit else at
+      if good-byte kind (bytes/get input at) then scan-end kind input (at + 1) limit else at
     else at
 ''' + contents[end:]
             source.write_text(contents)

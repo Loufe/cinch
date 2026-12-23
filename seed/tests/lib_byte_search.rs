@@ -6,7 +6,7 @@ use serde_json::Value;
 /// Runtime consumers compare actual public operations with independent exact offsets and counts.
 const HELPERS: &str = include_str!("fixtures/byte-search-consumer.cinchpart");
 /// The implementation is source-distributed and preserves the embedded buffer representation.
-const SEARCH: &str = include_str!("../prelude/Data/Bytes/Search.cinch");
+const SEARCH: &str = include_str!("../../packages/stdlib/data/bytes/search.cinch");
 
 /// Read independently generated reference observations without requiring the SDK at test time.
 fn fixture() -> Value {
@@ -18,7 +18,7 @@ fn consumer(checks: &[String], width: usize) -> String {
     let mut source = HELPERS.to_owned();
     let mut names = Vec::new();
     for (i, batch) in checks.chunks(width).enumerate() {
-        source.push_str(&format!("\n  -- | Observe independent byte-search fixture batch {i}.\n  checks{i} :: Unit -> Bool\n  checks{i} unit = all [\n"));
+        source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_search", "consumer"), &[("_n_i", &(i).to_string())]));
         source.push_str(
             &batch
                 .iter()
@@ -33,7 +33,7 @@ fn consumer(checks: &[String], width: usize) -> String {
     for (i, name) in names.iter().enumerate().rev() {
         dispatch = format!("if batch == \"{i}\" then {name} else {dispatch}");
     }
-    source.push_str(&format!("\n  -- | Select one bounded poison-quarantine batch.\n  selected :: String -> Bool\n  selected batch = {dispatch}\n  -- | Observe one public query batch.\n  main :: Unit ->{{IO r}} Int\n  main unit = with (io = newIO ()) in case process-args () of\n    Ok (Cons batch Nil) -> if selected batch then 0 else 1\n    other -> 2\n"));
+    source.push_str(&common::cinch_corpus::fill(&common::cinch_corpus::source("lib_byte_search", "consumer_2"), &[("_n_dispatch", &(dispatch).to_string())]));
 
     source
 }
@@ -41,7 +41,9 @@ fn consumer(checks: &[String], width: usize) -> String {
 /// Compile the selected frontend or an explicit Rust O2 ownership probe and check both reclamation modes.
 fn run(checks: Vec<String>, optimized: bool) {
     let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("Data.Bytes.Search.cinch"), SEARCH).unwrap();
+    let search_path = directory.path().join("data/bytes/search.cinch");
+    std::fs::create_dir_all(search_path.parent().unwrap()).unwrap();
+    std::fs::write(&search_path, SEARCH).unwrap();
     let input = directory.path().join("Main.cinch");
     let width = if checks.iter().any(|check| check.contains("owners-case")) {
         1
@@ -128,6 +130,31 @@ fn exact_byte_queries_match_independent_offsets_and_counts() {
     );
 }
 
+/// The final substring window agrees with an independent scalar scan.
+#[test]
+fn substring_final_window_agrees_with_scalar() {
+    let source = common::cinch_corpus::source("lib_byte_search", "substring_final_window");
+    assert_eq!(common::source_frontend::run_source(&source).unwrap(), 0);
+}
+
+/// Bulk reductions count every lane and hand off correctly at block boundaries.
+#[test]
+fn exact_byte_count_crosses_bulk_boundaries() {
+    let mut cases = Vec::new();
+    for size in [63, 64, 65, 79, 80, 81, 127, 128, 129, 255, 256, 257, 1025] {
+        cases.push(format!("search-case 1 {size} 255 0 ({}) {size}", size - 1));
+        cases.push(format!("search-case 1 {size} 254 (-1) (-1) 0"));
+        let hits: Vec<_> = (0..size).filter(|i| (i * 37 + 11) % 256 == 128).collect();
+        let first = hits.first().copied().unwrap_or(-1);
+        let last = hits.last().copied().unwrap_or(-1);
+        cases.push(format!(
+            "search-case 2 {size} 128 ({first}) ({last}) {}",
+            hits.len()
+        ));
+    }
+    run(cases, false);
+}
+
 /// Temporary inputs remain owned until all complete-word and fringe loads finish.
 #[test]
 fn exact_byte_queries_retain_temporary_backing_owners() {
@@ -146,30 +173,7 @@ fn byte_search_kernels_compile_for_wasm_arm_and_big_endian_targets() {
     let directory = tempfile::tempdir().unwrap();
     let kernels = [
         SEARCH,
-        r#"-- | Root all public byte-search SIMD and scalar-fringe workers in portable object code.
-module Main where
-  import Data.Bytes
-  import Data.Bytes.Search
-  import Data.Bool
-  import Data.Nat
-  import Data.Option
-
-  -- | Observe an optional exact byte offset.
-  is-at :: Option Nat -> Nat -> Bool
-  is-at found expected = case found of
-    None -> False
-    Some at -> at == expected
-
-  -- | Exercise forward, backward, membership and count queries across 16-byte SIMD blocks and fringes.
-  main :: Int
-  main =
-    let raw = bytes-from-u8s [0,1,0,1,128,255,0,1,0,2,3,4,5,6,7,8,0,9] in
-    let first = bytes-index-byte raw 0 in
-    let last = bytes-last-index-byte raw 0 in
-    let present = bytes-contains-byte raw 255 in
-    let count = bytes-count-byte raw 0 in
-    if is-at first 0 && is-at last 16 && present && count == 5 then 0 else 1
-"#,
+        common::cinch_corpus::source("lib_byte_search", "byte_search_kernels_compile_for_wasm_arm_and_big_endian_targets"),
     ]
     .join("\n");
     for (triple, arch, endian) in [
@@ -253,19 +257,13 @@ module Main where
 /// All new implementation declarations have canonical owned documentation.
 #[test]
 fn byte_search_declarations_have_canonical_documentation() {
-    let parsed = cinch::cinchdoc::parse_source(
-        SEARCH,
-        Some("Data.Bytes.Search"),
-        "Data.Bytes.Search",
-        None,
-        false,
-    )
+    let parsed = common::stage3_cli::doc_extract(SEARCH, Some("Data.Bytes.Search"), "Data.Bytes.Search")
     .unwrap();
     assert!(parsed.doc.is_some());
     assert!(parsed.diagnostics.is_empty());
     assert!(parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc

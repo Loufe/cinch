@@ -66,7 +66,7 @@ def consumer(checks: list[str], width: int) -> str:
         dispatch = f'if index == "{group}" then group{group} () else {dispatch}'
     return text + ('\n  -- | Select one bounded memory profile without weakening callback effects.\n'
                    '  main :: Unit ->{IO r, Mut s} Int\n'
-                   '  main unit = with (io = newIO ()) in case process-args () of\n'
+                   '  main unit = with (io = newIO ()) in case process/args () of\n'
                    '    Ok (Cons index (Cons size Nil)) -> if index == "deep" then (let accepted = deep-case (decimal size) in if accepted then 0 else 1) else 2\n'
                    '    Ok (Cons index Nil) -> let accepted = ' + dispatch + ' in if accepted then 0 else 1\n'
                    '    other -> 2\n')

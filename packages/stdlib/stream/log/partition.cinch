@@ -1,0 +1,1389 @@
+-- | Zero-allocation (`#[no-alloc]` hot-path) Append-Only Partition Log
+-- (`Stream.Log.Partition`) backed by `Store.Wal.Engine` and a flat 4 KiB-aligned
+-- DMA `SparseIndex`.
+--
+-- Architecture:
+--   * **Record Batch Format**: assigns monotonic 0-based 64-bit offsets
+--     (`0, 1, 2, ...`), nanosecond timestamps (`TimeNs`), key/payload byte spans,
+--     and LRAT-verified Castagnoli `Engine.Simd.Crc32c` hash-chain integrity via
+--     `Store.Wal.Engine` (`wal-lsn = offset + 1`).
+--   * **Sparse Offset Index (`SparseIndex`)**: flat 4 KiB-aligned DMA array of
+--     16-byte `#[repr(C, value)]` `SparseIndexEntry` (`base_offset: U64`,
+--     `byte_pos: U32`, `segment_id: U32`) indexed every `index_interval_bytes`
+--     (default `4096` bytes), supporting `#[no-alloc]` O(log N) binary search
+--     (`sparse-index-lookup`) to pinpoint the exact 4 KiB block containing any
+--     consumer offset.
+--   * **Group-Commit Produce (`partition-produce-stage`, `partition-group-commit`)**:
+--     stages producer records into the WAL's 4 KiB-aligned DMA batch buffer with
+--     zero heap allocations and commits the entire batch in ONE aligned direct
+--     write + ONE `fsync`, advancing `high_watermark` (`hwm`) and publishing new
+--     sparse index entries strictly after durability succeeds.
+--   * **Zero-Copy Consumer Fetch (`partition-fetch-dma`,
+--     `partition-fetch-sendfile-darwin`, `partition-fetch-splice-plan`)**:
+--     strictly enforces `offset < hwm` (never exposing uncommitted staged bytes),
+--     resolves the starting 4 KiB file position via `sparse-index-lookup`, and
+--     serves records via direct DMA read, macOS zero-copy `sendfile(2)`
+--     (`darwin-sendfile-dma` / `darwin-sendfile-fd`), or Linux `io_uring`
+--     `IORING_OP_SPLICE` SQE planning.
+--   * **Crash Recovery (`partition-recover`)**: validates and replays durable
+--     `Store.Wal` blocks (cleanly discarding any torn/corrupted tail) and
+--     rebuilds the exact `SparseIndex` and `high_watermark`.
+
+import data/bool
+import data/core
+import data/machine
+import data/option
+import data/result hiding (from, map)
+import engine/reactor/darwin (fsync-fd, pread-dma, pwrite-dma, sendfile-dma, sendfile-fd)
+import engine/types
+import prim/atomic
+import store/wal/engine (DiskOps, Engine, append-dma, init-segment, write-offset)
+import store/wal/engine as engine
+import store/wal/format (
+  align4k-u32, flag-data, format-block-raw, read-record-header-raw, record-magic, record-total-len,
+  sector-size, sector-size-u64, write-segment-header-raw
+)
+import store/wal/format as format
+
+-- Constants & status codes
+export record-header-size, default-index-interval
+export offset-invalid, max-record-bytes
+export part-status-ok, part-status-empty, part-status-full, part-status-oob
+export part-status-io-err, part-status-corrupt
+
+-- POD ABI structures (`#[repr(C, value)]`)
+export RecordHeader (..), RecordView (..)
+export SparseIndexEntry (..), SparseLookupResult (..)
+export FetchResult (..), SendfileFetchResult (..), SpliceFetchPlan (..)
+export RecoveryReport (..)
+
+-- Sparse Offset Index (`SparseIndex`)
+export SparseIndex (..)
+export sparse-index-new, sparse-index-destroy, sparse-index-reset
+export sparse-index-count, sparse-index-capacity, sparse-index-interval
+export sparse-index-get, sparse-index-append, sparse-index-maybe-append
+export sparse-index-lookup
+
+-- Record framing helpers (`#[no-alloc]`)
+export record-framed-len, record-write-dma, record-read-header-dma
+export record-decode-dma
+
+-- Partition Log lifecycle & telemetry
+export Partition (..)
+export new, init, destroy
+export id, hwm, staged-end, durable-end-pos
+export active-fd, segment-id, wal, index
+export batch-count, batch-used, stage-reset
+
+-- Group-Commit Produce, Zero-Copy Fetch, & Crash Recovery
+export produce-stage, group-commit
+export init-darwin, group-commit-darwin, fetch-dma-darwin
+export fetch-dma
+export fetch-sendfile-darwin, fetch-sendfile-fd-darwin
+export fetch-splice-plan
+export splice-sqe-file-to-pipe, splice-sqe-pipe-to-sock
+export recover
+
+-- =========================================================================
+-- 1. Constants, Status Codes & Internal #[no-alloc] Helpers
+-- =========================================================================
+
+-- | Fixed byte size of the on-disk `LogRecordHeader` prefix inside each WAL record (`24` bytes).
+#[inline(always)]
+#[no-alloc]
+record-header-size: U32
+record-header-size = 24
+
+-- | Default sparse offset index interval in bytes (`4096` = 1 direct-I/O block).
+#[inline(always)]
+#[no-alloc]
+default-index-interval: U32
+default-index-interval = 4096
+
+-- | Sentinel 64-bit offset returned when staging fails (e.g. batch full or oversized).
+#[inline(always)]
+#[no-alloc]
+offset-invalid: U64
+offset-invalid = 0xFFFFFFFFFFFFFFFF
+
+-- | Maximum single staged record payload size (`24 + key + val <= 8192` bytes).
+#[inline(always)]
+#[no-alloc]
+max-record-bytes: U32
+max-record-bytes = 8192
+
+-- | Operation status: success.
+#[inline(always)]
+#[no-alloc]
+part-status-ok: U32
+part-status-ok = 0
+
+-- | Operation status: requested offset is at or beyond `high_watermark` (no durable records).
+#[inline(always)]
+#[no-alloc]
+part-status-empty: U32
+part-status-empty = 1
+
+-- | Operation status: destination buffer or staging batch is full.
+#[inline(always)]
+#[no-alloc]
+part-status-full: U32
+part-status-full = 2
+
+-- | Operation status: record or parameter exceeds allowed bounds.
+#[inline(always)]
+#[no-alloc]
+part-status-oob: U32
+part-status-oob = 3
+
+-- | Operation status: underlying disk or socket I/O error.
+#[inline(always)]
+#[no-alloc]
+part-status-io-err: U32
+part-status-io-err = 4
+
+-- | Operation status: WAL checksum or record framing integrity check failed.
+#[inline(always)]
+#[no-alloc]
+part-status-corrupt: U32
+part-status-corrupt = 5
+
+-- | Internal zero-alloc boolean true.
+#[inline(always)]
+#[no-alloc]
+pt-true: Bool
+pt-true = eq-u32 0 0
+
+-- | Internal zero-alloc boolean false.
+#[inline(always)]
+#[no-alloc]
+pt-false: Bool
+pt-false = eq-u32 0 1
+
+-- | Internal zero-alloc boolean conjunction.
+#[inline(always)]
+#[no-alloc]
+pt-and: Bool -> Bool -> Bool
+pt-and a b = if a then b else pt-false
+
+-- | Internal zero-alloc boolean disjunction.
+#[inline(always)]
+#[no-alloc]
+pt-or: Bool -> Bool -> Bool
+pt-or a b = if a then pt-true else b
+
+-- | Internal zero-alloc boolean negation.
+#[inline(always)]
+#[no-alloc]
+pt-not: Bool -> Bool
+pt-not a = if a then pt-false else pt-true
+
+-- | Non-inlined `Option` ABI barrier.
+#[inline(never)]
+pt-id-opt: forall a. Option a -> Option a
+pt-id-opt o = o
+
+-- | Non-inlined `Result` ABI barrier.
+#[inline(never)]
+pt-id-res: forall e a. Result e a -> Result e a
+pt-id-res r = r
+
+-- | Internal zero-alloc DMA byte copy (16B / 8B / 1B).
+#[no-alloc]
+pt-copy-dma: I64 -> I64 -> U32 -> [MVar] Unit
+pt-copy-dma dst src rem =
+  if ge-u32 rem 16 then do
+    v <- raw-load-u128 src
+    raw-store-u128 dst v
+    pt-copy-dma (wrapping-add-i64 dst 16) (wrapping-add-i64 src 16) (wrapping-sub-u32 rem 16)
+  else if ge-u32 rem 8 then do
+    v <- raw-load-u64 src
+    raw-store-u64 dst v
+    pt-copy-dma (wrapping-add-i64 dst 8) (wrapping-add-i64 src 8) (wrapping-sub-u32 rem 8)
+  else if gt-u32 rem 0 then do
+    v <- raw-load-u8 src
+    raw-store-u8 dst v
+    pt-copy-dma (wrapping-add-i64 dst 1) (wrapping-add-i64 src 1) (wrapping-sub-u32 rem 1)
+  else ()
+
+-- | Round a `U64` size up to a 4 KiB page boundary.
+#[inline(always)]
+#[no-alloc]
+pt-align4k: U64 -> U64
+pt-align4k n =
+  bit-and-u64 (wrapping-add-u64 n 4095) (bit-not-u64 4095)
+
+-- =========================================================================
+-- 2. Unboxed POD Structures (`#[repr(C, value)]`)
+-- =========================================================================
+
+-- | Exact 24-byte `#[repr(C, value)]` log record header embedded inside every
+-- `Store.Wal` payload, followed immediately by `lrh-key-len` key bytes and
+-- `lrh-val-len` payload bytes.
+#[repr(C, value)]
+data RecordHeader = {
+  -- | Monotonic 0-based partition offset (`0, 1, 2, ...`, equal to `wal-lsn - 1`).
+  offset: U64,
+  -- | Producer timestamp in nanoseconds (`TimeNs`).
+  timestamp-ns: U64,
+  -- | Key byte length (`0` for keyless records).
+  key-len: U32,
+  -- | Value payload byte length.
+  val-len: U32,
+}
+-- | 48-byte POD zero-copy decoded view of one log record inside a DMA buffer.
+#[repr(C, value)]
+data RecordView = {
+  -- | `1` if valid decoded record, `0` if truncated/invalid.
+  valid: U8,
+  -- | Alignment padding byte.
+  pad0: U8,
+  -- | Alignment padding halfword.
+  pad1: U16,
+  -- | Total framed byte length (`24 + key-len + val-len`) for cursor advancement.
+  framed-len: U32,
+  -- | Monotonic 0-based partition offset.
+  offset: U64,
+  -- | Producer timestamp in nanoseconds (`TimeNs`).
+  timestamp-ns: U64,
+  -- | Key byte length.
+  key-len: U32,
+  -- | Value payload byte length.
+  val-len: U32,
+  -- | Direct raw DMA address of the key bytes.
+  key-addr: I64,
+  -- | Direct raw DMA address of the payload bytes.
+  val-addr: I64,
+}
+-- | Exact 16-byte `#[repr(C, value)]` entry in the 4 KiB-aligned DMA
+-- `SparseIndex` array (`base_offset: U64`, `byte_pos: U32`, `segment_id: U32`).
+#[repr(C, value)]
+data SparseIndexEntry = {
+  -- | First 0-based offset at or after `sie-byte-pos`.
+  base-offset: U64,
+  -- | 4 KiB-aligned byte position inside the segment file.
+  byte-pos: U32,
+  -- | Monotonic segment identifier.
+  segment-id: U32,
+}
+-- | 24-byte POD result returned by O(log N) binary search `sparse-index-lookup`.
+#[repr(C, value)]
+data SparseLookupResult = {
+  -- | `1` if a matching index entry was located, `0` otherwise.
+  found: U8,
+  -- | Alignment padding byte.
+  pad0: U8,
+  -- | Alignment padding halfword.
+  pad1: U16,
+  -- | Index slot number `[0, count)` selected by binary search.
+  entry-idx: U32,
+  -- | Base offset stored in the selected sparse index entry (`<= target`).
+  base-offset: U64,
+  -- | 4 KiB-aligned file byte position of the block containing `slr-base-offset`.
+  byte-pos: U32,
+  -- | Segment identifier of the selected sparse index entry.
+  segment-id: U32,
+}
+-- | 32-byte POD summary returned by `partition-fetch-dma`.
+#[repr(C, value)]
+data FetchResult = {
+  -- | Fetch status (`part-status-ok`, `part-status-empty`, or error code).
+  status: U32,
+  -- | Number of committed records decoded into the caller's DMA buffer.
+  records: U32,
+  -- | Total bytes written into the caller's DMA buffer.
+  bytes: U32,
+  -- | Starting 4 KiB-aligned segment file byte offset resolved via `SparseIndex`.
+  file-pos: U32,
+  -- | Next 0-based offset the consumer should request on the subsequent fetch.
+  next-offset: U64,
+  -- | Current durable `high_watermark` (`offset < hwm` enforced).
+  hwm: U64,
+}
+-- | 40-byte POD result returned by `partition-fetch-sendfile-darwin` and
+-- `partition-fetch-sendfile-fd-darwin`.
+#[repr(C, value)]
+data SendfileFetchResult = {
+  -- | Transfer status (`part-status-ok`, `part-status-empty`, or `part-status-io-err`).
+  status: U32,
+  -- | Segment identifier served.
+  segment-id: U32,
+  -- | Starting file byte offset passed to `sendfile(2)`.
+  file-pos: U64,
+  -- | Total clamped durable byte window available from `sfr-file-pos` to durable end.
+  available-bytes: U64,
+  -- | Bytes transferred by `sendfile(2)` (`>= 0`) or negated `-errno` (`< 0`).
+  sent-bytes: I64,
+  -- | Current durable `high_watermark` at fetch time.
+  hwm: U64,
+}
+-- | 40-byte POD zero-copy Linux `io_uring` `IORING_OP_SPLICE` plan produced by
+-- `partition-fetch-splice-plan`.
+#[repr(C, value)]
+data SpliceFetchPlan = {
+  -- | `1` if valid splice window exists (`offset < hwm && len > 0`), `0` otherwise.
+  valid: U8,
+  -- | Alignment padding byte.
+  pad0: U8,
+  -- | Alignment padding halfword.
+  pad1: U16,
+  -- | Segment identifier containing the planned byte range.
+  segment-id: U32,
+  -- | Raw file descriptor of the active WAL segment.
+  file-fd: I32,
+  -- | Clamped byte length strictly within `[spl-file-off, durable-end)`.
+  len: U32,
+  -- | Starting 4 KiB-aligned byte offset in `spl-file-fd`.
+  file-off: U64,
+  -- | Sparse-index base offset at `spl-file-off`.
+  base-offset: U64,
+  -- | Durable `high_watermark` bounding visibility.
+  hwm: U64,
+}
+-- | Summary returned by `partition-recover` after WAL replay and sparse index rebuild.
+data RecoveryReport = {
+  -- | Recovered durable `high_watermark` (number of valid contiguous committed records).
+  hwm: U64,
+  -- | Total number of durable records recovered (`== prr-hwm` for segment 0).
+  record-count: U64,
+  -- | Number of `SparseIndexEntry` entries rebuilt in `SparseIndex`.
+  index-entries: U32,
+  -- | Terminal `Store.Wal.Format` scan status (`wal-status-eof` or error code on torn tail).
+  stop-status: U32,
+  -- | Next 4 KiB-aligned file write cursor where subsequent group commits safely resume.
+  next-write-offset: U64,
+}
+-- =========================================================================
+-- 3. Flat 4 KiB-Aligned DMA Sparse Offset Index (`SparseIndex`)
+-- =========================================================================
+
+-- SparseIndex DMA header layout (bytes 0..64):
+--   +0  : count            :: U32
+--   +4  : destroyed        :: U32
+--   +8  : last-indexed-pos :: U64  (0xFFFFFFFFFFFFFFFF when empty)
+--   +16 : last-indexed-seg :: U32
+--   +20 : reserved         :: U32
+--   +64 : entries[cap]     :: [SparseIndexEntry; cap] (16 bytes each)
+
+-- | Header offset of entry count inside `SparseIndex` DMA slab.
+#[inline(always)]
+#[no-alloc]
+si-off-count: I64
+si-off-count = 0
+
+-- | Header offset of destroyed sentinel inside `SparseIndex` DMA slab.
+#[inline(always)]
+#[no-alloc]
+si-off-destroyed: I64
+si-off-destroyed = 4
+
+-- | Header offset of last indexed byte position inside `SparseIndex` DMA slab.
+#[inline(always)]
+#[no-alloc]
+si-off-last-pos: I64
+si-off-last-pos = 8
+
+-- | Header offset of last indexed segment ID inside `SparseIndex` DMA slab.
+#[inline(always)]
+#[no-alloc]
+si-off-last-seg: I64
+si-off-last-seg = 16
+
+-- | Byte offset where the contiguous 16-byte `SparseIndexEntry` array begins.
+#[inline(always)]
+#[no-alloc]
+si-off-entries: I64
+si-off-entries = 64
+
+-- | Flat 4 KiB-aligned DMA sparse offset index mapping monotonic log offsets
+-- to 4 KiB-aligned segment file byte positions with O(log N) binary search.
+data SparseIndex = {
+  -- | Base address of the 4 KiB-aligned DMA slab holding header + entry array.
+  slab-addr: I64,
+  -- | Total mapped byte size of the DMA slab.
+  slab-bytes: U64,
+  -- | Base address of the contiguous 16-byte `SparseIndexEntry` array (`si-slab-addr + 64`).
+  entries-addr: I64,
+  -- | Maximum number of 16-byte entries capacity.
+  cap: U32,
+  -- | Byte interval between sparse index entries (default `4096`).
+  interval-bytes: U32,
+}
+-- | Allocate a 4 KiB-aligned DMA `SparseIndex` holding up to `capacity`
+-- 16-byte entries, indexed every `interval-bytes` (`0` defaults to `4096`).
+sparse-index-new: U32 -> U32 -> [IO, MVar] Option SparseIndex
+sparse-index-new capacity interval-bytes =
+  if eq-u32 capacity 0 then None
+  else do
+    let
+      interval = if eq-u32 interval-bytes 0 then default-index-interval else interval-bytes
+      raw-bytes = wrapping-add-u64 64 (wrapping-shl-u64 (u32-to-u64 capacity) 4)
+      slab-bytes = pt-align4k raw-bytes
+    raw <- engine-dma-alloc slab-bytes 4096
+    if eq-u64 raw 0 then None
+      else do
+        let
+          base = wrapping-u64-to-i64 raw
+          entries = wrapping-add-i64 base si-off-entries
+        raw-store-u32 (wrapping-add-i64 base si-off-count) 0
+        raw-store-u32 (wrapping-add-i64 base si-off-destroyed) 0
+        raw-store-u64 (wrapping-add-i64 base si-off-last-pos) offset-invalid
+        raw-store-u32 (wrapping-add-i64 base si-off-last-seg) 0
+        Some (SparseIndex base slab-bytes entries capacity interval)
+
+-- | Unmap the DMA slab owned by `idx`. Idempotent.
+sparse-index-destroy: SparseIndex -> [IO, MVar] Unit
+sparse-index-destroy idx =
+  let base = idx.slab-addr in
+  if eq-i64 base 0 then ()
+  else do
+    dead <- raw-load-u32 (wrapping-add-i64 base si-off-destroyed)
+    if ne-u32 dead 0 then ()
+      else do
+        raw-store-u32 (wrapping-add-i64 base si-off-destroyed) 1
+        raw-store-u32 (wrapping-add-i64 base si-off-count) 0
+        engine-dma-free (wrapping-i64-to-u64 base) idx.slab-bytes
+        ()
+
+-- | Reset all entries in `idx` in O(1) without unmapping memory (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+sparse-index-reset: SparseIndex -> [MVar] Unit
+sparse-index-reset idx = do
+  let base = idx.slab-addr
+  raw-store-u32 (wrapping-add-i64 base si-off-count) 0
+  raw-store-u64 (wrapping-add-i64 base si-off-last-pos) offset-invalid
+  raw-store-u32 (wrapping-add-i64 base si-off-last-seg) 0
+
+-- | Return the current number of committed entries in `idx` (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+sparse-index-count: SparseIndex -> [MVar] U32
+sparse-index-count idx = raw-load-u32 (wrapping-add-i64 idx.slab-addr si-off-count)
+
+-- | Return the maximum entry capacity of `idx` (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+sparse-index-capacity: SparseIndex -> U32
+sparse-index-capacity idx = idx.cap
+
+-- | Return the configured indexing byte interval of `idx` (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+sparse-index-interval: SparseIndex -> U32
+sparse-index-interval idx = idx.interval-bytes
+
+-- | Load the 16-byte `SparseIndexEntry` at slot `i` (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+sparse-index-get: SparseIndex -> U32 -> [MVar] SparseIndexEntry
+sparse-index-get idx i = do
+  let slot = wrapping-add-i64 idx.entries-addr (wrapping-shl-i64 (u32-to-i64 i) 4)
+  boff <- raw-load-u64 slot
+  bpos <- raw-load-u32 (wrapping-add-i64 slot 8)
+  sid <- raw-load-u32 (wrapping-add-i64 slot 12)
+  SparseIndexEntry boff bpos sid
+
+-- | Append one `(base-offset, byte-pos, segment-id)` entry unconditionally to
+-- `idx`. Returns `True` on success, `False` if the index is full (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+sparse-index-append: SparseIndex -> U64 -> U32 -> U32 -> [MVar] Bool
+sparse-index-append idx base-offset byte-pos segment-id = do
+  let base = idx.slab-addr
+  cnt <- raw-load-u32 (wrapping-add-i64 base si-off-count)
+  if ge-u32 cnt idx.cap then pt-false
+    else do
+      let slot = wrapping-add-i64 idx.entries-addr (wrapping-shl-i64 (u32-to-i64 cnt) 4)
+      raw-store-u64 slot base-offset
+      raw-store-u32 (wrapping-add-i64 slot 8) byte-pos
+      raw-store-u32 (wrapping-add-i64 slot 12) segment-id
+      raw-store-u32 (wrapping-add-i64 base si-off-count) (wrapping-add-u32 cnt 1)
+      raw-store-u64 (wrapping-add-i64 base si-off-last-pos) (u32-to-u64 byte-pos)
+      raw-store-u32 (wrapping-add-i64 base si-off-last-seg) segment-id
+      pt-true
+
+-- | Append a sparse index entry iff the index is empty, the segment changed,
+-- or `byte-pos - last-indexed-pos >= interval-bytes` (`#[no-alloc]`).
+#[no-alloc]
+sparse-index-maybe-append: SparseIndex -> U64 -> U32 -> U32 -> [MVar] Bool
+sparse-index-maybe-append idx base-offset byte-pos segment-id = do
+  let base = idx.slab-addr
+  cnt <- raw-load-u32 (wrapping-add-i64 base si-off-count)
+  if eq-u32 cnt 0 then
+      sparse-index-append idx base-offset byte-pos segment-id
+    else do
+      last-pos <- raw-load-u64 (wrapping-add-i64 base si-off-last-pos)
+      last-seg <- raw-load-u32 (wrapping-add-i64 base si-off-last-seg)
+      let
+        pos64 = u32-to-u64 byte-pos
+        seg-changed = ne-u32 segment-id last-seg
+        dist-ok = if ge-u64 pos64 last-pos then ge-u64 (wrapping-sub-u64 pos64 last-pos) (u32-to-u64 idx.interval-bytes) else pt-true
+      if pt-or seg-changed dist-ok then
+          sparse-index-append idx base-offset byte-pos segment-id
+        else pt-false
+
+-- | Internal O(log N) upper-bound binary search loop finding the largest index
+-- `best` in `[lo, hi)` with `entry[best].base-offset <= target-off` (`#[no-alloc]`).
+#[no-alloc]
+#[diverges]
+sparse-bsearch-loop: I64 -> U64 -> U32 -> U32 -> U32 -> [MVar] U32
+sparse-bsearch-loop entries target-off lo hi best =
+  if ge-u32 lo hi then best
+  else do
+    let
+      diff = wrapping-sub-u32 hi lo
+      mid = wrapping-add-u32 lo (wrapping-shr-u32 diff 1)
+      slot = wrapping-add-i64 entries (wrapping-shl-i64 (u32-to-i64 mid) 4)
+    boff <- raw-load-u64 slot
+    if le-u64 boff target-off then
+        sparse-bsearch-loop entries target-off (wrapping-add-u32 mid 1) hi mid
+      else
+        sparse-bsearch-loop entries target-off lo mid best
+
+-- | O(log N) binary search over `idx` locating the largest sparse index entry
+-- whose `base_offset <= target-offset`. Executes with zero heap allocations
+-- (`#[no-alloc]`).
+#[no-alloc]
+sparse-index-lookup: SparseIndex -> U64 -> [MVar] SparseLookupResult
+sparse-index-lookup idx target-offset = do
+  cnt <- raw-load-u32 (wrapping-add-i64 idx.slab-addr si-off-count)
+  if eq-u32 cnt 0 then
+      SparseLookupResult 0 0 0 0 0 0 0
+    else do
+      first-off <- raw-load-u64 idx.entries-addr
+      if lt-u64 target-offset first-off then
+          SparseLookupResult 0 0 0 0 0 0 0
+        else do
+          best <- sparse-bsearch-loop idx.entries-addr target-offset 0 cnt 0
+          e <- sparse-index-get idx best
+          SparseLookupResult 1 0 0 best e.base-offset e.byte-pos e.segment-id
+
+-- =========================================================================
+-- 4. Zero-Alloc Record Batch Framing (`LogRecordHeader` + key + payload)
+-- =========================================================================
+
+-- | Compute the total byte length of one framed log record (`24 + key-len + val-len`).
+#[inline(always)]
+#[no-alloc]
+record-framed-len: U32 -> U32 -> U32
+record-framed-len key-len val-len =
+  wrapping-add-u32 record-header-size (wrapping-add-u32 key-len val-len)
+
+-- | Write one framed log record (`24B LogRecordHeader | key | val`) directly
+-- into DMA address `dst-addr` (`#[no-alloc]`). Returns total framed bytes
+-- written, or `0` if `dst-cap` is insufficient.
+#[no-alloc]
+record-write-dma: I64 -> U32 -> U64 -> TimeNs -> I64 -> U32 -> I64 -> U32 -> [MVar] U32
+record-write-dma dst-addr dst-cap offset ts key-addr key-len val-addr val-len =
+  let total = record-framed-len key-len val-len in
+  if pt-or (gt-u32 total dst-cap) (lt-u32 total record-header-size) then 0
+  else do
+    raw-store-u64 dst-addr offset
+    raw-store-u64 (wrapping-add-i64 dst-addr 8) ts.time-ns-raw
+    raw-store-u32 (wrapping-add-i64 dst-addr 16) key-len
+    raw-store-u32 (wrapping-add-i64 dst-addr 20) val-len
+    let kdst = wrapping-add-i64 dst-addr 24
+    if gt-u32 key-len 0 then pt-copy-dma kdst key-addr key-len else ()
+    let vdst = wrapping-add-i64 kdst (u32-to-i64 key-len)
+    if gt-u32 val-len 0 then pt-copy-dma vdst val-addr val-len else ()
+    total
+
+-- | Read a 24-byte `LogRecordHeader` from raw DMA address `src-addr` (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+record-read-header-dma: I64 -> [MVar] RecordHeader
+record-read-header-dma src-addr = do
+  off <- raw-load-u64 src-addr
+  ts <- raw-load-u64 (wrapping-add-i64 src-addr 8)
+  kl <- raw-load-u32 (wrapping-add-i64 src-addr 16)
+  vl <- raw-load-u32 (wrapping-add-i64 src-addr 20)
+  RecordHeader off ts kl vl
+
+-- | Decode one framed log record from a consumer fetch DMA buffer at `src-addr`
+-- with `avail-bytes` remaining, returning zero-copy key/value DMA addresses (`#[no-alloc]`).
+#[no-alloc]
+record-decode-dma: I64 -> U32 -> [MVar] RecordView
+record-decode-dma src-addr avail-bytes =
+  if lt-u32 avail-bytes record-header-size then
+    RecordView 0 0 0 0 0 0 0 0 0 0
+  else do
+    h <- record-read-header-dma src-addr
+    let rem = wrapping-sub-u32 avail-bytes record-header-size
+    if gt-u32 h.key-len rem then
+        RecordView 0 0 0 0 0 0 0 0 0 0
+      else
+        let rem2 = wrapping-sub-u32 rem h.key-len in
+        if gt-u32 h.val-len rem2 then
+          RecordView 0 0 0 0 0 0 0 0 0 0
+        else
+          let framed = record-framed-len h.key-len h.val-len in
+          let kaddr = wrapping-add-i64 src-addr 24 in
+          let vaddr = wrapping-add-i64 kaddr (u32-to-i64 h.key-len) in
+          RecordView 1 0 0 framed h.offset h.timestamp-ns h.key-len h.val-len kaddr vaddr
+
+-- =========================================================================
+-- 5. Append-Only Partition Log (`LogPartition`) Handle & Lifecycle
+-- =========================================================================
+
+-- Partition DMA slab layout (24576 bytes, 4 KiB-aligned):
+--   Header (bytes 0..128):
+--     +0   : destroyed        :: U32
+--     +4   : pending-idx-cnt  :: U32
+--     +8   : hwm              :: U64  (durable high watermark; visible iff offset < hwm)
+--     +16  : staged-end       :: U64  (next offset to assign on stage)
+--     +24  : durable-end-pos  :: U64  (durable 4 KiB-aligned end byte offset in active segment)
+--     +32  : last-pend-block  :: U32  (last in-batch 4 KiB block offset recorded in pending idx)
+--     +36  : pending-idx-cap  :: U32  (max pending block entries = 256)
+--     +40  : sf-len-scratch   :: I64  (8-byte in/out scratch for darwin-sendfile-dma)
+--   +4096 .. +12288 : record-encode-scratch (8192B)
+--   +12288 .. +16384 : pending-idx-buf (256 x 16B = 4096B: `(base-offset: U64, in-batch-off: U32, pad: U32)`)
+--   +16384 .. +24576 : fetch-read-buf (8192B, 4 KiB-aligned for direct pread)
+
+-- | Header offset of destroyed sentinel inside `LogPartition` DMA slab.
+#[inline(always)]
+#[no-alloc]
+lp-off-destroyed: I64
+lp-off-destroyed = 0
+
+-- | Header offset of pending uncommitted sparse-index entry count.
+#[inline(always)]
+#[no-alloc]
+lp-off-pend-cnt: I64
+lp-off-pend-cnt = 4
+
+-- | Header offset of durable `high_watermark` (`hwm`).
+#[inline(always)]
+#[no-alloc]
+lp-off-hwm: I64
+lp-off-hwm = 8
+
+-- | Header offset of staged next-offset cursor (`>= hwm`).
+#[inline(always)]
+#[no-alloc]
+lp-off-staged-end: I64
+lp-off-staged-end = 16
+
+-- | Header offset of durable 4 KiB-aligned end file byte position in active segment.
+#[inline(always)]
+#[no-alloc]
+lp-off-durable-end: I64
+lp-off-durable-end = 24
+
+-- | Header offset of last staged in-batch 4 KiB block position (`0xFFFFFFFF` when empty).
+#[inline(always)]
+#[no-alloc]
+lp-off-last-pblk: I64
+lp-off-last-pblk = 32
+
+-- | Header offset of 8-byte scratch slot for `darwin-sendfile-dma`.
+#[inline(always)]
+#[no-alloc]
+lp-off-sf-scratch: I64
+lp-off-sf-scratch = 40
+
+-- | Byte offset of the 8 KiB record-encode DMA scratch buffer.
+#[inline(always)]
+#[no-alloc]
+lp-off-rec-scratch: I64
+lp-off-rec-scratch = 4096
+
+-- | Byte offset of the 256-entry pending sparse-index staging array.
+#[inline(always)]
+#[no-alloc]
+lp-off-pend-buf: I64
+lp-off-pend-buf = 12288
+
+-- | Byte offset of the 8 KiB 4 KiB-aligned consumer fetch read buffer.
+#[inline(always)]
+#[no-alloc]
+lp-off-fetch-buf: I64
+lp-off-fetch-buf = 16384
+
+-- | Total DMA slab byte size owned by one `LogPartition` (`24576` bytes).
+#[inline(always)]
+#[no-alloc]
+lp-slab-total-bytes: U64
+lp-slab-total-bytes = 24576
+
+-- | Maximum pending block entries staged before a group commit (`256`).
+#[inline(always)]
+#[no-alloc]
+lp-pend-cap: U32
+lp-pend-cap = 256
+
+-- | Append-only partition log backed by a 4 KiB-aligned `Store.Wal.Engine`
+-- and a flat DMA `SparseIndex`.
+data Partition = {
+  -- | Base address of the 24 KiB 4 KiB-aligned partition metadata & scratch DMA slab.
+  hdr-addr: I64,
+  -- | Total mapped byte size of the partition metadata slab.
+  slab-bytes: U64,
+  -- | Underlying 4 KiB-aligned group-commit `Store.Wal.Engine`.
+  wal: Engine,
+  -- | Flat 4 KiB-aligned DMA `SparseIndex` for O(log N) consumer offset lookup.
+  index: SparseIndex,
+  -- | Partition identifier within the topic/broker.
+  partition-id: U32,
+  -- | Alignment padding.
+  pad: U32,
+}
+-- | Internal scalar-parameter worker for `partition-new`.
+#[inline(never)]
+partition-new-raw: U32 -> I32 -> U64 -> U32 -> U32 -> U32 -> U32 -> [IO, MVar] Option Partition
+partition-new-raw part-id fd-raw seg-size batch-buf-size index-cap index-interval epoch =
+  case engine/new (fd-of fd-raw) seg-size batch-buf-size epoch of
+    None -> None
+    Some wal ->
+      case sparse-index-new index-cap index-interval of
+        None -> do
+          engine/destroy wal
+          None
+        Some idx -> do
+          raw <- engine-dma-alloc lp-slab-total-bytes 4096
+          if eq-u64 raw 0 then do
+              sparse-index-destroy idx
+              engine/destroy wal
+              None
+            else do
+              let hdr = wrapping-u64-to-i64 raw
+              raw-store-u32 (wrapping-add-i64 hdr lp-off-destroyed) 0
+              raw-store-u32 (wrapping-add-i64 hdr lp-off-pend-cnt) 0
+              raw-store-u64 (wrapping-add-i64 hdr lp-off-hwm) 0
+              raw-store-u64 (wrapping-add-i64 hdr lp-off-staged-end) 0
+              raw-store-u64 (wrapping-add-i64 hdr lp-off-durable-end) sector-size-u64
+              raw-store-u32 (wrapping-add-i64 hdr lp-off-last-pblk) 4294967295
+              raw-store-u64 (wrapping-add-i64 hdr lp-off-sf-scratch) 0
+              Some (Partition hdr lp-slab-total-bytes wal idx part-id 0)
+
+-- | Allocate and initialize a new `LogPartition` backed by `Store.Wal.Engine`
+-- and a flat 4 KiB-aligned DMA `SparseIndex`.
+--
+-- Parameters:
+--   * `part-id`: partition identifier (`0, 1, ...`)
+--   * `fd`: open direct-I/O segment descriptor
+--   * `seg-size`: maximum segment byte size (multiple of `4096`, `>= 8192`)
+--   * `batch-buf-size`: WAL group-commit DMA buffer size (power of two `>= 4096`)
+--   * `index-cap`: maximum number of 16-byte `SparseIndexEntry` slots
+--   * `index-interval`: byte interval between sparse index entries (`0` -> `4096`)
+--   * `epoch`: writer epoch stamped into WAL records
+new: U32 -> Fd -> U64 -> U32 -> U32 -> U32 -> U32 -> [IO, MVar] Option Partition
+new part-id fd seg-size batch-buf-size index-cap index-interval epoch =
+  pt-id-opt (partition-new-raw part-id fd.fd-raw seg-size batch-buf-size index-cap index-interval epoch)
+
+-- | Format and `fsync` the initial 4096-byte WAL Segment Header for `part`.
+init: forall (r: Region). DiskOps r -> Partition -> [IO, MVar, Mut r] IoError
+init ops part = do
+  err <- init-segment ops part.wal
+  if io-error-is-ok err then do
+      let hdr = part.hdr-addr
+      raw-store-u64 (wrapping-add-i64 hdr lp-off-hwm) 0
+      raw-store-u64 (wrapping-add-i64 hdr lp-off-staged-end) 0
+      raw-store-u64 (wrapping-add-i64 hdr lp-off-durable-end) sector-size-u64
+      raw-store-u32 (wrapping-add-i64 hdr lp-off-pend-cnt) 0
+      raw-store-u32 (wrapping-add-i64 hdr lp-off-last-pblk) 4294967295
+      sparse-index-reset part.index
+      IoOk
+    else err
+
+-- | Release the DMA slabs, `SparseIndex`, and `WalEngine` owned by `part`. Idempotent.
+destroy: Partition -> [IO, MVar] Unit
+destroy part =
+  let hdr = part.hdr-addr in
+  if eq-i64 hdr 0 then ()
+  else do
+    dead <- raw-load-u32 (wrapping-add-i64 hdr lp-off-destroyed)
+    if ne-u32 dead 0 then ()
+      else do
+        raw-store-u32 (wrapping-add-i64 hdr lp-off-destroyed) 1
+        sparse-index-destroy part.index
+        engine/destroy part.wal
+        engine-dma-free (wrapping-i64-to-u64 hdr) part.slab-bytes
+        ()
+
+-- | Return the partition identifier (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+id: Partition -> U32
+id part = part.partition-id
+
+-- | Return the durable `high_watermark` (`hwm`): records with `offset < hwm`
+-- are durable and visible to consumers (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+hwm: Partition -> [MVar] U64
+hwm part = raw-load-u64 (wrapping-add-i64 part.hdr-addr lp-off-hwm)
+
+-- | Return the next offset to be assigned (including uncommitted staged records, `#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+staged-end: Partition -> [MVar] U64
+staged-end part = raw-load-u64 (wrapping-add-i64 part.hdr-addr lp-off-staged-end)
+
+-- | Return the durable 4 KiB-aligned end byte offset in the active WAL segment (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+durable-end-pos: Partition -> [MVar] U64
+durable-end-pos part = raw-load-u64 (wrapping-add-i64 part.hdr-addr lp-off-durable-end)
+
+-- | Return the active segment file descriptor (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+active-fd: Partition -> [MVar] Fd
+active-fd part = engine/active-fd part.wal
+
+-- | Return the active WAL segment identifier (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+segment-id: Partition -> [MVar] U64
+segment-id part = engine/segment-id part.wal
+
+-- | Return the underlying `Store.Wal.Engine` handle (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+wal: Partition -> Engine
+wal part = part.wal
+
+-- | Return the partition's `SparseIndex` handle (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+index: Partition -> SparseIndex
+index part = part.index
+
+-- | Return the number of uncommitted records currently staged in the batch buffer (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+batch-count: Partition -> [MVar] U32
+batch-count part = engine/batch-count part.wal
+
+-- | Return the number of staged bytes currently buffered in the batch buffer (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+batch-used: Partition -> [MVar] U32
+batch-used part = engine/batch-used part.wal
+
+-- | Discard any uncommitted staged records, rewinding `staged-end` back to `hwm` (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+stage-reset: Partition -> [MVar] Unit
+stage-reset part = do
+  let hdr = part.hdr-addr
+  hwm <- raw-load-u64 (wrapping-add-i64 hdr lp-off-hwm)
+  engine/stage-reset part.wal
+  raw-store-u64 (wrapping-add-i64 hdr lp-off-staged-end) hwm
+  raw-store-u32 (wrapping-add-i64 hdr lp-off-pend-cnt) 0
+  raw-store-u32 (wrapping-add-i64 hdr lp-off-last-pblk) 4294967295
+
+-- =========================================================================
+-- 6. Group-Commit Produce (`partition-produce-stage` & `partition-group-commit`)
+-- =========================================================================
+
+-- | Stage one producer record `(ts, key, val)` into the partition's 4 KiB-aligned
+-- WAL DMA batch buffer with zero heap allocations (`#[no-alloc]`).
+--
+-- Assigns monotonic 0-based `offset = wal-lsn - 1` (`0, 1, 2, ...`), computes
+-- hardware Castagnoli CRC32C via `Store.Wal.Engine`, and records pending
+-- block-start sparse index entries WITHOUT advancing `high_watermark`.
+--
+-- Returns the assigned 0-based `offset`, or `partition-offset-invalid`
+-- (`0xFFFFFFFFFFFFFFFF`) if the batch buffer is full or the record exceeds
+-- `partition-max-record-bytes` (caller should call `partition-group-commit` and retry).
+#[no-alloc]
+produce-stage: Partition -> TimeNs -> I64 -> U32 -> I64 -> U32 -> [MVar] U64
+produce-stage part ts key-addr key-len val-addr val-len =
+  let hdr = part.hdr-addr in
+  let payload-len = record-framed-len key-len val-len in
+  if pt-or (lt-u32 payload-len record-header-size) (gt-u32 payload-len max-record-bytes) then
+    offset-invalid
+  else do
+    let wal = part.wal
+    used-before <- engine/batch-used wal
+    next-offset <- raw-load-u64 (wrapping-add-i64 hdr lp-off-staged-end)
+    let scratch = wrapping-add-i64 hdr lp-off-rec-scratch
+    written <- record-write-dma scratch max-record-bytes next-offset ts key-addr key-len val-addr val-len
+    if eq-u32 written 0 then offset-invalid
+      else do
+        -- Compute the exact 4 KiB-block start offset that `wal-append-dma` will use.
+        let
+          rec-len = record-total-len payload-len
+          in-page = bit-and-u32 used-before 4095
+          need-pad = if eq-u32 in-page 0 then pt-false else if gt-u32 rec-len sector-size then pt-true else gt-u32 (wrapping-add-u32 in-page rec-len) sector-size
+          start-in-batch = if need-pad then align4k-u32 used-before else used-before
+          blk-in-batch = bit-and-u32 start-in-batch (bit-not-u32 4095)
+        lsn <- append-dma wal flag-data scratch payload-len
+        if eq-u64 lsn 0 then offset-invalid
+          else do
+            let assigned-off = wrapping-sub-u64 lsn 1
+            raw-store-u64 (wrapping-add-i64 hdr lp-off-staged-end) lsn
+            -- Record the first offset landing in each 4 KiB block of this batch.
+            last-blk <- raw-load-u32 (wrapping-add-i64 hdr lp-off-last-pblk)
+            pcnt <- raw-load-u32 (wrapping-add-i64 hdr lp-off-pend-cnt)
+            (
+              if pt-and (ne-u32 blk-in-batch last-blk) (lt-u32 pcnt lp-pend-cap) then do
+                let pslot = wrapping-add-i64 (wrapping-add-i64 hdr lp-off-pend-buf) (wrapping-shl-i64 (u32-to-i64 pcnt) 4)
+                raw-store-u64 pslot assigned-off
+                raw-store-u32 (wrapping-add-i64 pslot 8) blk-in-batch
+                raw-store-u32 (wrapping-add-i64 pslot 12) 0
+                raw-store-u32 (wrapping-add-i64 hdr lp-off-pend-cnt) (wrapping-add-u32 pcnt 1)
+                raw-store-u32 (wrapping-add-i64 hdr lp-off-last-pblk) blk-in-batch
+              else ())
+            assigned-off
+
+-- | Publish all pending block-start sparse index entries after `wal-group-commit`
+-- confirms durability (`#[no-alloc]`).
+#[no-alloc]
+publish-pending-index: SparseIndex -> I64 -> U32 -> U32 -> U64 -> U32 -> [MVar] Unit
+publish-pending-index idx pend-buf i cnt base-file-off seg-id =
+  if ge-u32 i cnt then ()
+  else do
+    let slot = wrapping-add-i64 pend-buf (wrapping-shl-i64 (u32-to-i64 i) 4)
+    boff <- raw-load-u64 slot
+    rel-blk <- raw-load-u32 (wrapping-add-i64 slot 8)
+    let abs-pos = wrapping-u64-to-u32 (wrapping-add-u64 base-file-off (u32-to-u64 rel-blk))
+    sparse-index-maybe-append idx boff abs-pos seg-id
+    publish-pending-index idx pend-buf (wrapping-add-u32 i 1) cnt base-file-off seg-id
+
+-- | Group-commit all staged producer records in ONE 4 KiB-aligned direct write
+-- + ONE `fsync`, publishing new `SparseIndex` entries and advancing
+-- `high_watermark` (`hwm`) strictly AFTER `fsync` returns `IoOk`.
+-- Returns `Ok new-hwm`.
+group-commit: forall (r: Region). DiskOps r -> Partition -> [IO, MVar, Mut r] Result IoError U64
+group-commit ops part = do
+  let
+    hdr = part.hdr-addr
+    wal = part.wal
+  used <- engine/batch-used wal
+  if eq-u32 used 0 then
+      pt-id-res (Ok (raw-load-u64 (wrapping-add-i64 hdr lp-off-hwm)))
+    else
+      let aligned-len = align4k-u32 used in
+      case engine/group-commit ops wal of
+        Err e -> pt-id-res (Err e)
+        Ok durable-lsn -> do
+          post-off <- write-offset wal
+          seg-id <- wrapping-u64-to-u32 (engine/segment-id wal)
+          let base-off = wrapping-sub-u64 post-off (u32-to-u64 aligned-len)
+          pcnt <- raw-load-u32 (wrapping-add-i64 hdr lp-off-pend-cnt)
+          let pbuf = wrapping-add-i64 hdr lp-off-pend-buf
+          publish-pending-index part.index pbuf 0 pcnt base-off seg-id
+          raw-store-u32 (wrapping-add-i64 hdr lp-off-pend-cnt) 0
+          raw-store-u32 (wrapping-add-i64 hdr lp-off-last-pblk) 4294967295
+          raw-store-u64 (wrapping-add-i64 hdr lp-off-durable-end) post-off
+          raw-store-u64 (wrapping-add-i64 hdr lp-off-staged-end) durable-lsn
+          raw-store-u64 (wrapping-add-i64 hdr lp-off-hwm) durable-lsn
+          pt-id-res (Ok durable-lsn)
+
+-- | Direct macOS `F_NOCACHE` segment header initializer (`{IO, MVar}`,
+-- usable directly inside `foreign export ccall` pinned OS workers).
+init-darwin: Partition -> [IO, MVar] IoError
+init-darwin part = do
+  let
+    wal = part.wal
+    whdr = wal.wal-hdr-addr
+  fd <- engine/active-fd wal
+  seg-id <- raw-load-u64 (wrapping-add-i64 whdr 8)
+  first-lsn <- raw-load-u64 (wrapping-add-i64 whdr 88)
+  init-crc <- raw-load-u32 (wrapping-add-i64 whdr 48)
+  epoch <- raw-load-u32 (wrapping-add-i64 whdr 64)
+  write-segment-header-raw wal.wal-read-ptr seg-id first-lsn init-crc epoch
+  nw <- pwrite-dma fd wal.wal-read-ptr sector-size 0
+  if ne-i32 nw 4096 then IoOther
+    else do
+      err <- fsync-fd fd
+      if io-error-is-ok err then do
+          raw-store-u64 (wrapping-add-i64 whdr 24) sector-size-u64
+          let hdr = part.hdr-addr
+          raw-store-u64 (wrapping-add-i64 hdr lp-off-hwm) 0
+          raw-store-u64 (wrapping-add-i64 hdr lp-off-staged-end) 0
+          raw-store-u64 (wrapping-add-i64 hdr lp-off-durable-end) sector-size-u64
+          raw-store-u32 (wrapping-add-i64 hdr lp-off-pend-cnt) 0
+          raw-store-u32 (wrapping-add-i64 hdr lp-off-last-pblk) 4294967295
+          sparse-index-reset part.index
+          IoOk
+        else err
+
+-- | Direct macOS `F_NOCACHE` group commit (`{IO, MVar}`, zero region
+-- polymorphism, usable directly inside pinned OS workers).
+-- Pads the staged DMA batch to 4 KiB, writes via `darwin-pwrite-dma` +
+-- `darwin-fsync-fd`, publishes pending `SparseIndex` entries, and advances
+-- `high_watermark` (`hwm`) strictly after durability.
+group-commit-darwin: Partition -> [IO, MVar] Result IoError U64
+group-commit-darwin part = do
+  let
+    hdr = part.hdr-addr
+    wal = part.wal
+    whdr = wal.wal-hdr-addr
+  used <- raw-load-u32 (wrapping-add-i64 whdr 56)
+  if eq-u32 used 0 then
+      pt-id-res (Ok (raw-load-u64 (wrapping-add-i64 hdr lp-off-hwm)))
+    else do
+      cap <- raw-load-u32 (wrapping-add-i64 whdr 68)
+      aligned-len <- format-block-raw wal.wal-batch-ptr used cap
+      if eq-u32 aligned-len 0 then pt-id-res (Err IoOther)
+        else do
+          write-off <- raw-load-u64 (wrapping-add-i64 whdr 24)
+          seg-sz <- raw-load-u64 (wrapping-add-i64 whdr 16)
+          let next-off = saturating-add-u64 write-off (u32-to-u64 aligned-len)
+          if gt-u64 next-off seg-sz then pt-id-res (Err IoNoMem)
+            else do
+              fd <- engine/active-fd wal
+              nw <- pwrite-dma fd wal.wal-batch-ptr aligned-len write-off
+              if ne-i32 nw (wrapping-u32-to-i32 aligned-len) then pt-id-res (Err IoOther)
+                else do
+                  sync-err <- fsync-fd fd
+                  if not (io-error-is-ok sync-err) then pt-id-res (Err sync-err)
+                    else do
+                      new-lsn <- raw-load-u64 (wrapping-add-i64 whdr 40)
+                      new-crc <- raw-load-u32 (wrapping-add-i64 whdr 52)
+                      commits <- raw-load-u64 (wrapping-add-i64 whdr 80)
+                      seg-id <- wrapping-u64-to-u32 (raw-load-u64 (wrapping-add-i64 whdr 8))
+                      raw-store-u64 (wrapping-add-i64 whdr 24) next-off
+                      raw-store-u64 (wrapping-add-i64 whdr 32) new-lsn
+                      raw-store-u32 (wrapping-add-i64 whdr 48) new-crc
+                      raw-store-u32 (wrapping-add-i64 whdr 56) 0
+                      raw-store-u32 (wrapping-add-i64 whdr 60) 0
+                      raw-store-u64 (wrapping-add-i64 whdr 80) (wrapping-add-u64 commits 1)
+                      pcnt <- raw-load-u32 (wrapping-add-i64 hdr lp-off-pend-cnt)
+                      let pbuf = wrapping-add-i64 hdr lp-off-pend-buf
+                      publish-pending-index part.index pbuf 0 pcnt write-off seg-id
+                      raw-store-u32 (wrapping-add-i64 hdr lp-off-pend-cnt) 0
+                      raw-store-u32 (wrapping-add-i64 hdr lp-off-last-pblk) 4294967295
+                      raw-store-u64 (wrapping-add-i64 hdr lp-off-durable-end) next-off
+                      raw-store-u64 (wrapping-add-i64 hdr lp-off-staged-end) new-lsn
+                      raw-store-u64 (wrapping-add-i64 hdr lp-off-hwm) new-lsn
+                      pt-id-res (Ok new-lsn)
+
+-- | Direct macOS `F_NOCACHE` block-by-block consumer fetch loop (`{IO, MVar}`).
+#[diverges]
+fetch-blocks-darwin-loop: Fd -> I64 -> U64 -> U64 -> U64 -> U64 -> I64 -> U32 -> U32 -> U32 -> U32 -> U32 -> [IO, MVar] FetchResult
+fetch-blocks-darwin-loop fd rbuf pos durable-end start-offset hwm dst-addr dst-cap dst-pos recs max-recs start-file-pos =
+  let next-want = wrapping-add-u64 start-offset (u32-to-u64 recs) in
+  if ge-u64 next-want hwm || ge-u32 recs max-recs || ge-u64 pos durable-end then
+    FetchResult part-status-ok recs dst-pos start-file-pos next-want hwm
+  else do
+    nr <- pread-dma fd rbuf sector-size pos
+    if lt-i32 nr 4096 then
+        if gt-u32 recs 0 then
+          FetchResult part-status-ok recs dst-pos start-file-pos next-want hwm
+        else
+          FetchResult part-status-io-err 0 0 start-file-pos start-offset hwm
+      else do
+        magic <- raw-load-u32 rbuf
+        if ne-u32 magic record-magic then
+            FetchResult part-status-ok recs dst-pos start-file-pos next-want hwm
+          else do
+            first-hdr <- read-record-header-raw rbuf
+            let first-total = record-total-len first-hdr.wal-payload-len
+            step-len <- (
+              if gt-u32 first-total sector-size then
+                let aligned = align4k-u32 first-total in
+                if le-u32 aligned 8192 then do
+                  let extra = wrapping-sub-u32 aligned sector-size
+                  nr2 <- pread-dma fd (wrapping-add-i64 rbuf 4096) extra (wrapping-add-u64 pos sector-size-u64)
+                  if eq-i32 nr2 (wrapping-u32-to-i32 extra) then aligned else 0
+                else 0
+              else sector-size)
+            if eq-u32 step-len 0 then
+                FetchResult part-status-io-err recs dst-pos start-file-pos next-want hwm
+              else do
+                packed <- extract-block-records rbuf step-len 0 next-want hwm dst-addr dst-cap dst-pos recs max-recs
+                let
+                  new-pos = wrapping-u64-to-u32 (wrapping-shr-u64 packed 32)
+                  new-recs = wrapping-u64-to-u32 packed
+                  new-want = wrapping-add-u64 start-offset (u32-to-u64 new-recs)
+                  stalled = gt-u32 new-recs 0 && eq-u32 new-recs recs && lt-u64 new-want hwm
+                if stalled || ge-u32 new-recs max-recs || ge-u64 new-want hwm then
+                    FetchResult part-status-ok new-recs new-pos start-file-pos new-want hwm
+                  else
+                    fetch-blocks-darwin-loop fd rbuf (wrapping-add-u64 pos (u32-to-u64 step-len)) durable-end start-offset hwm dst-addr dst-cap new-pos new-recs max-recs start-file-pos
+
+-- | Direct macOS `F_NOCACHE` DMA consumer fetch (`{IO, MVar}`, usable directly
+-- inside pinned OS workers). Enforces `offset < hwm` via `sparse-index-lookup`.
+fetch-dma-darwin: Partition -> U64 -> I64 -> U32 -> U32 -> [IO, MVar] FetchResult
+fetch-dma-darwin part start-offset dst-addr dst-cap max-recs = do
+  let hdr = part.hdr-addr
+  hwm <- raw-load-u64 (wrapping-add-i64 hdr lp-off-hwm)
+  if ge-u64 start-offset hwm || eq-u32 max-recs 0 || eq-u32 dst-cap 0 then
+      FetchResult part-status-empty 0 0 0 start-offset hwm
+    else do
+      lk <- sparse-index-lookup part.index start-offset
+      if eq-u8 lk.found 0 then
+          FetchResult part-status-empty 0 0 0 start-offset hwm
+        else do
+          durable-end <- raw-load-u64 (wrapping-add-i64 hdr lp-off-durable-end)
+          let
+            start-pos = u32-to-u64 lk.byte-pos
+            rbuf = wrapping-add-i64 hdr lp-off-fetch-buf
+          fd <- engine/active-fd part.wal
+          fetch-blocks-darwin-loop fd rbuf start-pos durable-end start-offset hwm dst-addr dst-cap 0 0 max-recs lk.byte-pos
+
+-- =========================================================================
+-- 7. Zero-Copy Consumer Fetch (DMA, Darwin `sendfile`, & Linux `SPLICE` Plan)
+-- =========================================================================
+
+-- | Extract records from a single validated 4 KiB (or multi-4 KiB) WAL block
+-- buffer into consumer `dst-addr`, skipping offsets `< start-offset` and
+-- stopping strictly before `hwm` (`#[no-alloc]`).
+-- Returns packed `(new-dst-pos:32 << 32) | (added-records:32)`.
+#[no-alloc]
+#[diverges]
+extract-block-records: I64 -> U32 -> U32 -> U64 -> U64 -> I64 -> U32 -> U32 -> U32 -> U32 -> [MVar] U64
+extract-block-records rbuf blk-len off start-offset hwm dst-addr dst-cap dst-pos recs-so-far max-recs =
+  if pt-or (ge-u32 off blk-len) (ge-u32 recs-so-far max-recs) then
+    bit-or-u64 (wrapping-shl-u64 (u32-to-u64 dst-pos) 32) (u32-to-u64 recs-so-far)
+  else
+    let rem = wrapping-sub-u32 blk-len off in
+    if lt-u32 rem format/record-header-size then
+      bit-or-u64 (wrapping-shl-u64 (u32-to-u64 dst-pos) 32) (u32-to-u64 recs-so-far)
+    else do
+      let cur = wrapping-add-i64 rbuf (u32-to-i64 off)
+      magic <- raw-load-u32 cur
+      if ne-u32 magic record-magic then
+          bit-or-u64 (wrapping-shl-u64 (u32-to-u64 dst-pos) 32) (u32-to-u64 recs-so-far)
+        else do
+          wh <- read-record-header-raw cur
+          let total = record-total-len wh.wal-payload-len
+          if pt-or (gt-u32 total rem) (lt-u32 wh.wal-payload-len record-header-size) then
+              bit-or-u64 (wrapping-shl-u64 (u32-to-u64 dst-pos) 32) (u32-to-u64 recs-so-far)
+            else do
+              let rec-addr = wrapping-add-i64 cur 32
+              lrh <- record-read-header-dma rec-addr
+              let
+                rec-off = lrh.offset
+                framed = record-framed-len lrh.key-len lrh.val-len
+                next-off = wrapping-add-u32 off total
+              if ge-u64 rec-off hwm then
+                  bit-or-u64 (wrapping-shl-u64 (u32-to-u64 dst-pos) 32) (u32-to-u64 recs-so-far)
+                else if lt-u64 rec-off start-offset then
+                  extract-block-records rbuf blk-len next-off start-offset hwm dst-addr dst-cap dst-pos recs-so-far max-recs
+                else if pt-or (gt-u32 framed wh.wal-payload-len) (gt-u32 framed (saturating-sub-u32 dst-cap dst-pos)) then
+                  bit-or-u64 (wrapping-shl-u64 (u32-to-u64 dst-pos) 32) (u32-to-u64 recs-so-far)
+                else do
+                  pt-copy-dma (wrapping-add-i64 dst-addr (u32-to-i64 dst-pos)) rec-addr framed
+                  extract-block-records rbuf blk-len next-off start-offset hwm dst-addr dst-cap (wrapping-add-u32 dst-pos framed) (wrapping-add-u32 recs-so-far 1) max-recs
+
+-- | Block-by-block DMA consumer fetch loop starting from the sparse-index
+-- resolved `pos` and bounded strictly by `durable-end` and `hwm`.
+#[diverges]
+fetch-blocks-loop: forall (r: Region). DiskOps r -> Fd -> I64 -> U64 -> U64 -> U64 -> U64 -> I64 -> U32 -> U32 -> U32 -> U32 -> U32 -> [IO, MVar, Mut r] FetchResult
+fetch-blocks-loop ops fd rbuf pos durable-end start-offset hwm dst-addr dst-cap dst-pos recs max-recs start-file-pos =
+  let next-want = wrapping-add-u64 start-offset (u32-to-u64 recs) in
+  if ge-u64 next-want hwm || ge-u32 recs max-recs || ge-u64 pos durable-end then
+    FetchResult part-status-ok recs dst-pos start-file-pos next-want hwm
+  else do
+    nr <- ops.wal-disk-pread-dma fd rbuf sector-size pos
+    if lt-i32 nr 4096 then
+        if gt-u32 recs 0 then
+          FetchResult part-status-ok recs dst-pos start-file-pos next-want hwm
+        else
+          FetchResult part-status-io-err 0 0 start-file-pos start-offset hwm
+      else do
+        magic <- raw-load-u32 rbuf
+        if ne-u32 magic record-magic then
+            FetchResult part-status-ok recs dst-pos start-file-pos next-want hwm
+          else do
+            first-hdr <- read-record-header-raw rbuf
+            let first-total = record-total-len first-hdr.wal-payload-len
+            step-len <- (
+              if gt-u32 first-total sector-size then
+                let aligned = align4k-u32 first-total in
+                if le-u32 aligned 8192 then do
+                  let extra = wrapping-sub-u32 aligned sector-size
+                  nr2 <- ops.wal-disk-pread-dma fd (wrapping-add-i64 rbuf 4096) extra (wrapping-add-u64 pos sector-size-u64)
+                  if eq-i32 nr2 (wrapping-u32-to-i32 extra) then aligned else 0
+                else 0
+              else sector-size)
+            if eq-u32 step-len 0 then
+                FetchResult part-status-io-err recs dst-pos start-file-pos next-want hwm
+              else do
+                packed <- extract-block-records rbuf step-len 0 next-want hwm dst-addr dst-cap dst-pos recs max-recs
+                let
+                  new-pos = wrapping-u64-to-u32 (wrapping-shr-u64 packed 32)
+                  new-recs = wrapping-u64-to-u32 packed
+                  new-want = wrapping-add-u64 start-offset (u32-to-u64 new-recs)
+                -- If we already collected records and this block could not fit another record
+                -- even though more records exist before `hwm`, stop cleanly.
+                  stalled = gt-u32 new-recs 0 && eq-u32 new-recs recs && lt-u64 new-want hwm
+                if stalled || ge-u32 new-recs max-recs || ge-u64 new-want hwm then
+                    FetchResult part-status-ok new-recs new-pos start-file-pos new-want hwm
+                  else
+                    fetch-blocks-loop ops fd rbuf (wrapping-add-u64 pos (u32-to-u64 step-len)) durable-end start-offset hwm dst-addr dst-cap new-pos new-recs max-recs start-file-pos
+
+-- | Zero-copy DMA consumer fetch starting at `start-offset` (`0, 1, 2, ...`).
+--
+-- Strictly enforces `offset < hwm` (never exposes uncommitted staged records),
+-- uses `sparse-index-lookup` (O(log N) binary search) to seek straight to the
+-- 4 KiB block containing `start-offset`, and writes packed `[LogRecordHeader |
+-- key | val]` records into caller's DMA buffer `dst-addr[0..dst-cap)`.
+fetch-dma: forall (r: Region). DiskOps r -> Partition -> U64 -> I64 -> U32 -> U32 -> [IO, MVar, Mut r] FetchResult
+fetch-dma ops part start-offset dst-addr dst-cap max-recs = do
+  let hdr = part.hdr-addr
+  hwm <- raw-load-u64 (wrapping-add-i64 hdr lp-off-hwm)
+  if ge-u64 start-offset hwm || eq-u32 max-recs 0 || eq-u32 dst-cap 0 then
+      FetchResult part-status-empty 0 0 0 start-offset hwm
+    else do
+      lk <- sparse-index-lookup part.index start-offset
+      if eq-u8 lk.found 0 then
+          FetchResult part-status-empty 0 0 0 start-offset hwm
+        else do
+          durable-end <- raw-load-u64 (wrapping-add-i64 hdr lp-off-durable-end)
+          let
+            start-pos = u32-to-u64 lk.byte-pos
+            rbuf = wrapping-add-i64 hdr lp-off-fetch-buf
+          fd <- engine/active-fd part.wal
+          fetch-blocks-loop ops fd rbuf start-pos durable-end start-offset hwm dst-addr dst-cap 0 0 max-recs lk.byte-pos
+
+-- | Zero-copy macOS `sendfile(2)` consumer fetch using `darwin-sendfile-dma`
+-- (zero heap allocations).
+--
+-- Strictly enforces `start-offset < hwm`, resolves the 4 KiB-aligned starting
+-- byte position via `sparse-index-lookup`, clamps transfer length strictly to
+-- `[file-pos + skip-bytes, durable-end)` so uncommitted tail bytes are never
+-- exposed, and streams directly from the segment file descriptor to `sock-fd`.
+fetch-sendfile-darwin: Partition -> Fd -> U64 -> U64 -> U64 -> [IO, MVar] SendfileFetchResult
+fetch-sendfile-darwin part sock-fd start-offset skip-bytes max-bytes = do
+  let hdr = part.hdr-addr
+  hwm <- raw-load-u64 (wrapping-add-i64 hdr lp-off-hwm)
+  if ge-u64 start-offset hwm then
+      SendfileFetchResult part-status-empty 0 0 0 0 hwm
+    else do
+      lk <- sparse-index-lookup part.index start-offset
+      if eq-u8 lk.found 0 then
+          SendfileFetchResult part-status-empty 0 0 0 0 hwm
+        else do
+          durable-end <- raw-load-u64 (wrapping-add-i64 hdr lp-off-durable-end)
+          let
+            base-pos = u32-to-u64 lk.byte-pos
+            start-pos = saturating-add-u64 base-pos skip-bytes
+          if ge-u64 start-pos durable-end then
+              SendfileFetchResult part-status-empty lk.segment-id start-pos 0 0 hwm
+            else do
+              let
+                avail = wrapping-sub-u64 durable-end start-pos
+                want = if eq-u64 max-bytes 0 || gt-u64 max-bytes avail then avail else max-bytes
+              file-fd <- engine/active-fd part.wal
+              let scratch = wrapping-add-i64 hdr lp-off-sf-scratch
+              sent <- sendfile-dma file-fd sock-fd start-pos want scratch
+              if lt-i64 sent 0 then
+                  SendfileFetchResult part-status-io-err lk.segment-id start-pos avail sent hwm
+                else
+                  SendfileFetchResult part-status-ok lk.segment-id start-pos avail sent hwm
+
+-- | Zero-copy macOS `sendfile(2)` consumer fetch delegating directly to
+-- `Engine.Reactor.Darwin.darwin-sendfile-fd`.
+fetch-sendfile-fd-darwin: Partition -> Fd -> U64 -> U64 -> U64 -> [IO, MVar] SendfileFetchResult
+fetch-sendfile-fd-darwin part sock-fd start-offset skip-bytes max-bytes = do
+  let hdr = part.hdr-addr
+  hwm <- raw-load-u64 (wrapping-add-i64 hdr lp-off-hwm)
+  if ge-u64 start-offset hwm then
+      SendfileFetchResult part-status-empty 0 0 0 0 hwm
+    else do
+      lk <- sparse-index-lookup part.index start-offset
+      if eq-u8 lk.found 0 then
+          SendfileFetchResult part-status-empty 0 0 0 0 hwm
+        else do
+          durable-end <- raw-load-u64 (wrapping-add-i64 hdr lp-off-durable-end)
+          let
+            base-pos = u32-to-u64 lk.byte-pos
+            start-pos = saturating-add-u64 base-pos skip-bytes
+          if ge-u64 start-pos durable-end then
+              SendfileFetchResult part-status-empty lk.segment-id start-pos 0 0 hwm
+            else do
+              let
+                avail = wrapping-sub-u64 durable-end start-pos
+                want = if eq-u64 max-bytes 0 || gt-u64 max-bytes avail then avail else max-bytes
+              file-fd <- engine/active-fd part.wal
+              sent <- sendfile-fd file-fd sock-fd start-pos want
+              if lt-i64 sent 0 then
+                  SendfileFetchResult part-status-io-err lk.segment-id start-pos avail sent hwm
+                else
+                  SendfileFetchResult part-status-ok lk.segment-id start-pos avail sent hwm
+
+-- | Plan a zero-copy Linux `io_uring` `IORING_OP_SPLICE` transfer from the
+-- active segment file starting at `start-offset`, strictly bounded by `hwm`
+-- and `durable-end-pos` (`#[no-alloc]`).
+#[no-alloc]
+fetch-splice-plan: Partition -> U64 -> U32 -> [MVar] SpliceFetchPlan
+fetch-splice-plan part start-offset max-bytes = do
+  let hdr = part.hdr-addr
+  hwm <- raw-load-u64 (wrapping-add-i64 hdr lp-off-hwm)
+  if pt-or (ge-u64 start-offset hwm) (eq-u32 max-bytes 0) then
+      SpliceFetchPlan 0 0 0 0 (-1) 0 0 0 hwm
+    else do
+      lk <- sparse-index-lookup part.index start-offset
+      if eq-u8 lk.found 0 then
+          SpliceFetchPlan 0 0 0 0 (-1) 0 0 0 hwm
+        else do
+          durable-end <- raw-load-u64 (wrapping-add-i64 hdr lp-off-durable-end)
+          let file-off = u32-to-u64 lk.byte-pos
+          if ge-u64 file-off durable-end then
+              SpliceFetchPlan 0 0 0 lk.segment-id (-1) 0 file-off lk.base-offset hwm
+            else do
+              let
+                avail64 = wrapping-sub-u64 durable-end file-off
+                clamped = if lt-u64 avail64 (u32-to-u64 max-bytes) then wrapping-u64-to-u32 avail64 else max-bytes
+              fd <- engine/active-fd part.wal
+              SpliceFetchPlan 1 0 0 lk.segment-id fd.fd-raw clamped file-off lk.base-offset hwm
+
+-- | Build the Stage-1 `IoSqe` (`OpSplice`: segment file -> kernel pipe write end)
+-- from a `SpliceFetchPlan` (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+splice-sqe-file-to-pipe: SpliceFetchPlan -> Fd -> IoToken -> IoSqe
+splice-sqe-file-to-pipe plan pipe-wr-fd tok =
+  IoSqe op-code-splice 0 0 pipe-wr-fd.fd-raw plan.file-off plan.len (wrapping-i32-to-u32 plan.file-fd) 0xFFFFFFFFFFFFFFFF tok.io-token-raw
+
+-- | Build the Stage-2 `IoSqe` (`OpSplice`: kernel pipe read end -> consumer socket)
+-- from a `SpliceFetchPlan` (`#[no-alloc]`).
+#[inline(always)]
+#[no-alloc]
+splice-sqe-pipe-to-sock: SpliceFetchPlan -> Fd -> Fd -> IoToken -> IoSqe
+splice-sqe-pipe-to-sock plan pipe-rd-fd sock-fd tok =
+  IoSqe op-code-splice 0 0 sock-fd.fd-raw 0xFFFFFFFFFFFFFFFF plan.len (wrapping-i32-to-u32 pipe-rd-fd.fd-raw) 0xFFFFFFFFFFFFFFFF tok.io-token-raw
+
+-- =========================================================================
+-- 8. Crash Recovery (`partition-recover`)
+-- =========================================================================
+
+-- | Rebuild `SparseIndex` over validated durable blocks `[pos .. durable-end)`.
+#[diverges]
+rebuild-index-loop: forall (r: Region). DiskOps r -> Fd -> I64 -> SparseIndex -> U64 -> U64 -> U32 -> [IO, MVar, Mut r] Unit
+rebuild-index-loop ops fd rbuf idx pos durable-end seg-id =
+  if ge-u64 pos durable-end then ()
+  else do
+    nr <- ops.wal-disk-pread-dma fd rbuf sector-size pos
+    if lt-i32 nr 4096 then ()
+      else do
+        magic <- raw-load-u32 rbuf
+        if ne-u32 magic record-magic then ()
+          else do
+            wh <- read-record-header-raw rbuf
+            let first-off = wrapping-sub-u64 wh.wal-lsn 1
+            sparse-index-maybe-append idx first-off (wrapping-u64-to-u32 pos) seg-id
+            let
+              total = record-total-len wh.wal-payload-len
+              step = if gt-u32 total sector-size then align4k-u32 total else sector-size
+            rebuild-index-loop ops fd rbuf idx (wrapping-add-u64 pos (u32-to-u64 step)) durable-end seg-id
+
+-- | Replay `Store.Wal` segment `seg-fd`, validate every block's hash-chained
+-- LRAT-verified Castagnoli CRC32C (cleanly discarding any torn or corrupted
+-- tail), rebuild the exact `SparseIndex`, and restore `high_watermark` (`hwm`)
+-- and `write-offset` so subsequent group commits and consumer fetches resume
+-- cleanly.
+recover: forall (r: Region). DiskOps r -> Partition -> Fd -> [IO, MVar, Mut r] Result IoError RecoveryReport
+recover ops part seg-fd = do
+  let hdr = part.hdr-addr
+  sparse-index-reset part.index
+  case engine/recover ops part.wal seg-fd of
+    Err e -> pt-id-res (Err e)
+    Ok wrep -> do
+      seg-id <- wrapping-u64-to-u32 (engine/segment-id part.wal)
+      let rbuf = wrapping-add-i64 hdr lp-off-fetch-buf
+      rebuild-index-loop ops seg-fd rbuf part.index sector-size-u64 wrep.next-write-offset seg-id
+      idx-cnt <- sparse-index-count part.index
+      raw-store-u64 (wrapping-add-i64 hdr lp-off-hwm) wrep.durable-lsn
+      raw-store-u64 (wrapping-add-i64 hdr lp-off-staged-end) wrep.durable-lsn
+      raw-store-u64 (wrapping-add-i64 hdr lp-off-durable-end) wrep.next-write-offset
+      raw-store-u32 (wrapping-add-i64 hdr lp-off-pend-cnt) 0
+      raw-store-u32 (wrapping-add-i64 hdr lp-off-last-pblk) 4294967295
+      pt-id-res (Ok (RecoveryReport wrep.durable-lsn wrep.record-count idx-cnt wrep.stop-status wrep.next-write-offset))

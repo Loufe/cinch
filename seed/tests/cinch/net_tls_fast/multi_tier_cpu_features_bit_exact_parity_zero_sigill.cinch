@@ -1,0 +1,116 @@
+
+import data/string as string
+import crypto/tls (CipherSuite, Aes128GcmSha256, Aes256GcmSha384, Chacha20Poly1305Sha256)
+import data/bool
+import data/bytes
+import data/list
+import data/machine
+import data/nat
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import engine/types
+import net/tls/fast (
+  AeadKey, aead-key-is-valid, aead-key-new, aead-key-destroy, record-ok, record-addr, record-len,
+  tls-fast-record-type, fast-record-seal-in-place, fast-record-open-in-place)
+import prim/atomic
+
+u64-to-nat: U64 -> Nat
+u64-to-nat x =
+  let hi = u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 x 32)) in
+  let lo = u32-to-nat (wrapping-u64-to-u32 x) in
+  hi * 4294967296 + lo
+
+make-pattern: Nat -> U8 -> Bytes
+make-pattern n seed =
+  let b = new n in
+  let _ = fill-pat b 0 n seed in
+  b
+
+fill-pat: Bytes -> Nat -> Nat -> U8 -> Unit
+fill-pat b i n seed =
+  if i >= n then ()
+  else if i < len b then
+    let v = wrapping-add-u8 (wrapping-mul-u8 (wrapping-i64-to-u8 (to-i64 i)) 37) seed in
+    let _ = set-u8 b i v in
+    fill-pat b (i + 1) n seed
+  else ()
+
+fill-dma: I64 -> U32 -> U32 -> U8 -> [MVar] Unit
+fill-dma dst i n seed = do
+  case ge-u32 i n of
+    True -> ()
+    False -> do
+      let v = wrapping-add-u8 (wrapping-mul-u8 (wrapping-u32-to-u8 i) 37) seed
+      _ <- raw-store-u8 (wrapping-add-i64 dst (u32-to-i64 i)) v
+      fill-dma dst (wrapping-add-u32 i 1) n seed
+
+hash-dma: I64 -> U32 -> U32 -> U64 -> [MVar] U64
+hash-dma src i n acc = do
+  case ge-u32 i n of
+    True -> acc
+    False -> do
+      raw-b <- raw-load-u8 (wrapping-add-i64 src (u32-to-i64 i))
+      let b = u8-to-u64 raw-b
+      let next = wrapping-mul-u64 (bit-xor-u64 acc b) 1099511628211
+      hash-dma src (wrapping-add-u32 i 1) n next
+
+check-dma-pattern: I64 -> U32 -> U32 -> U8 -> [MVar] Bool
+check-dma-pattern src i n seed = do
+  case ge-u32 i n of
+    True -> True
+    False -> do
+      got <- raw-load-u8 (wrapping-add-i64 src (u32-to-i64 i))
+      let exp = wrapping-add-u8 (wrapping-mul-u8 (wrapping-u32-to-u8 i) 37) seed
+      if eq-u8 got exp then check-dma-pattern src (wrapping-add-u32 i 1) n seed
+        else False
+
+run-lengths: AeadKey -> I64 -> U64 -> List U32 -> U64 -> [MVar] U64
+run-lengths fk buf seq lengths acc = case lengths of
+  Nil -> acc
+  Cons plen rest -> do
+    let seed = wrapping-add-u8 (wrapping-u64-to-u8 seq) 19
+    _ <- fill-dma (wrapping-add-i64 buf 5) 0 plen seed
+    wlen <- fast-record-seal-in-place fk seq buf plen 23
+    case ne-u32 wlen (wrapping-add-u32 plen 22) of
+      True -> 0
+      False -> do
+        acc2 <- hash-dma buf 0 wlen acc
+        opened <- fast-record-open-in-place fk seq buf wlen
+        case not (record-ok opened) || ne-u32 (record-len opened) plen || ne-u8 (tls-fast-record-type opened) 23 of
+          True -> 0
+          False -> do
+            pok <- check-dma-pattern (record-addr opened) 0 plen seed
+            if not pok then 0
+              else run-lengths fk buf (wrapping-add-u64 seq 1) rest acc2
+
+run-suite: CipherSuite -> Nat -> U8 -> I64 -> U64 -> [IO, MVar] U64
+run-suite suite klen seed buf acc = do
+  let key = make-pattern klen seed
+  let iv = make-pattern 12 (wrapping-add-u8 seed 99)
+  fk <- aead-key-new suite key iv
+  case not (aead-key-is-valid fk) of
+    True -> 0
+    False -> do
+      h <- run-lengths fk buf 0 [0, 1, 15, 16, 17, 63, 64, 128, 255, 256, 257, 512, 1024, 4096, 16384] acc
+      _ <- aead-key-destroy fk
+      h
+
+run-all: forall r. [IO r, IO, MVar] Int
+run-all = do
+  dma <- engine-dma-alloc 32768 4096
+  case eq-u64 dma 0 of
+    True -> 99
+    False -> do
+      let buf = wrapping-u64-to-i64 dma
+      let h0 = (14695981039346656037: U64)
+      h1 <- run-suite Aes128GcmSha256 16 13 buf h0
+      h2 <- if eq-u64 h1 0 then 0 else run-suite Aes256GcmSha384 32 41 buf h1
+      h3 <- if eq-u64 h2 0 then 0 else run-suite Chacha20Poly1305Sha256 32 73 buf h2
+      _ <- engine-dma-free dma 32768
+      case eq-u64 h3 0 of
+        True -> 1
+        False -> do
+          _ <- ioWrite (to-bytes (string/concat (nat-to-string (u64-to-nat h3)) "\n"))
+          0
+
+main: [IO r, IO, MVar] Int
+main = run-all

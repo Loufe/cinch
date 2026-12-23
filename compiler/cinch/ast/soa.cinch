@@ -1,0 +1,486 @@
+-- | Zig-style Structure-of-Arrays `AstArena` for flat, cache-dense AST
+-- representation and span-free linear Merkle content hashing.
+--
+-- Parallel columns (aligned with a zero-copy `AstSlab`):
+--   * `headers: PackedCol NodeId NodeHeader`  (8B/node: tag | flags | arity | aux)
+--   * `spans:   PackedCol NodeId CompactSpan` (16B/node: 4 x U32)
+--   * `lhs:     PackedCol NodeId U64`         (8B/node: child NodeId / SymId / ExtraRange start)
+--   * `rhs:     PackedCol NodeId U64`         (8B/node: child NodeId / SymId / ExtraRange len)
+--   * `extra:   ExtraPool`                    (contiguous U64 pool for n-ary child lists)
+--   * `strings: InternPool`                   (deduplicated identifier/literal interner)
+
+import cinch/ast (
+  EAlt, EAltsEnd, EAnn, EApp, EArg, EArgsEnd, EBin, ECase, ECon, EIf, ELam, ELet, ELitChar,
+  ELitFloat, ELitInt, ELitStr, ENeg, EProject, ETuple, EUnit, EVar, Expr, PAnn, PArg, PArgsEnd, PAs,
+  PCon, PLitChar, PLitInt, PLitStr, PLitSym, PTuple, PVar, PWild, Pat, TApp, TArg, TArgsEnd,
+  TForall, TFun, TFunEff, TIndex, TIndexLambda, TInfix, TName, TNegate, TProj, TRefined, TRow,
+  TTuple, TUsing, TypeExpr, expr-span, pat-span, type-expr-span
+)
+import cinch/ast as ast
+import cinch/soa/index (
+  ExtraPool, ExtraRange, MkNodeHeader, NodeHeader, NodeId, SymId, extra-empty, extra-get, extra-len,
+  extra-push-all, node-id-raw, pack-node-header, sym-id-raw
+)
+import cinch/soa/intern (InternPool, intern, intern-empty, intern-len, intern-resolve)
+import cinch/soa/storable (
+  CompactSpan, PackedCol, compact-span-from, pcol-empty, pcol-get-or, pcol-length, pcol-push
+)
+import data/bool
+import data/list (reverse)
+import data/list as list
+import data/machine (
+  bit-xor-u64, eq-u64, lt-u64, u32-to-u64, wrapping-add-u64, wrapping-mul-u64, wrapping-u64-to-u16,
+  wrapping-u64-to-u32
+)
+import data/option (None, Option, Some)
+import data/string (to-bytes)
+import text/fnv (fnv64a, fnv64a-update)
+import text/lex/token (Span)
+
+export ast-tag-other, ast-tag-tname, ast-tag-tindex, ast-tag-tneg, ast-tag-tproj
+export ast-tag-tinfix, ast-tag-trefined, ast-tag-tapp, ast-tag-tfun, ast-tag-tfun-eff,
+  ast-tag-ttuple
+export ast-tag-pwild, ast-tag-pvar, ast-tag-plit, ast-tag-pcon, ast-tag-ptuple, ast-tag-pas,
+  ast-tag-pann
+export ast-tag-evar, ast-tag-econ, ast-tag-elit, ast-tag-eunit, ast-tag-eapp, ast-tag-ebin,
+  ast-tag-eneg
+export ast-tag-elam, ast-tag-elet, ast-tag-eif, ast-tag-ecase, ast-tag-etuple, ast-tag-eann,
+  ast-tag-eproj
+export AstArena (..), ast-arena-empty, ast-arena-node-count, ast-arena-header, ast-arena-span
+export ast-arena-lhs, ast-arena-rhs, ast-arena-string
+export ast-flatten-type, ast-flatten-pat, ast-flatten-expr
+export ast-arena-content-hash, ast-expr-content-hash, ast-type-content-hash
+
+-- ------------------------------------------------------------------
+-- Dense 1-byte AST node tags
+-- ------------------------------------------------------------------
+
+ast-tag-other: U8
+ast-tag-other = 0
+ast-tag-tname: U8
+ast-tag-tname = 1
+ast-tag-tindex: U8
+ast-tag-tindex = 2
+ast-tag-tneg: U8
+ast-tag-tneg = 3
+ast-tag-tproj: U8
+ast-tag-tproj = 4
+ast-tag-tinfix: U8
+ast-tag-tinfix = 5
+ast-tag-trefined: U8
+ast-tag-trefined = 6
+ast-tag-tapp: U8
+ast-tag-tapp = 7
+ast-tag-tfun: U8
+ast-tag-tfun = 8
+ast-tag-tfun-eff: U8
+ast-tag-tfun-eff = 9
+ast-tag-ttuple: U8
+ast-tag-ttuple = 10
+ast-tag-pwild: U8
+ast-tag-pwild = 20
+ast-tag-pvar: U8
+ast-tag-pvar = 21
+ast-tag-plit: U8
+ast-tag-plit = 22
+ast-tag-pcon: U8
+ast-tag-pcon = 23
+ast-tag-ptuple: U8
+ast-tag-ptuple = 24
+ast-tag-pas: U8
+ast-tag-pas = 25
+ast-tag-pann: U8
+ast-tag-pann = 26
+ast-tag-evar: U8
+ast-tag-evar = 40
+ast-tag-econ: U8
+ast-tag-econ = 41
+ast-tag-elit: U8
+ast-tag-elit = 42
+ast-tag-eunit: U8
+ast-tag-eunit = 43
+ast-tag-eapp: U8
+ast-tag-eapp = 44
+ast-tag-ebin: U8
+ast-tag-ebin = 45
+ast-tag-eneg: U8
+ast-tag-eneg = 46
+ast-tag-elam: U8
+ast-tag-elam = 47
+ast-tag-elet: U8
+ast-tag-elet = 48
+ast-tag-eif: U8
+ast-tag-eif = 49
+ast-tag-ecase: U8
+ast-tag-ecase = 50
+ast-tag-etuple: U8
+ast-tag-etuple = 51
+ast-tag-eann: U8
+ast-tag-eann = 52
+ast-tag-eproj: U8
+ast-tag-eproj = 53
+
+zero-header: NodeHeader
+zero-header = MkNodeHeader 0 0 0 0
+
+zero-cspan: CompactSpan
+zero-cspan = CompactSpan 0 0 1 1
+
+-- ------------------------------------------------------------------
+-- AstArena: parallel byte-packed columns + ExtraPool + InternPool
+-- ------------------------------------------------------------------
+
+data AstArena = {
+  headers: PackedCol NodeId NodeHeader,
+  spans: PackedCol NodeId CompactSpan,
+  lhs: PackedCol NodeId U64,
+  rhs: PackedCol NodeId U64,
+  extra: ExtraPool,
+  strings: InternPool,
+  count: U64,
+}
+
+ast-arena-empty: AstArena
+ast-arena-empty = AstArena {
+  headers = pcol-empty,
+  spans = pcol-empty,
+  lhs = pcol-empty,
+  rhs = pcol-empty,
+  extra = extra-empty,
+  strings = intern-empty,
+  count = 0,
+}
+
+ast-arena-node-count: AstArena -> U64
+ast-arena-node-count a = a.count
+
+ast-arena-header: AstArena -> NodeId -> NodeHeader
+ast-arena-header a nid = pcol-get-or zero-header a.headers nid
+
+ast-arena-span: AstArena -> NodeId -> CompactSpan
+ast-arena-span a nid = pcol-get-or zero-cspan a.spans nid
+
+ast-arena-lhs: AstArena -> NodeId -> U64
+ast-arena-lhs a nid = pcol-get-or 0 a.lhs nid
+
+ast-arena-rhs: AstArena -> NodeId -> U64
+ast-arena-rhs a nid = pcol-get-or 0 a.rhs nid
+
+ast-arena-string: AstArena -> SymId -> Option String
+ast-arena-string a sid = intern-resolve a.strings sid
+
+ast-intern: AstArena -> String -> (AstArena, SymId)
+ast-intern a s =
+  let (pool1, sid) = intern a.strings s
+  in (AstArena { ..a, strings = pool1 }, sid)
+
+ast-push-extra: AstArena -> list/List U64 -> (AstArena, ExtraRange)
+ast-push-extra a ws =
+  let (ex1, rng) = extra-push-all a.extra ws
+  in (AstArena { ..a, extra = ex1 }, rng)
+
+ast-push-node: AstArena -> U8 -> U8 -> U16 -> U32 -> Span -> U64 -> U64 -> (AstArena, NodeId)
+ast-push-node a tag flg arity aux sp l r =
+  let
+    (h1, nid) = pcol-push a.headers (MkNodeHeader tag flg arity aux)
+    (s1, _) = pcol-push a.spans (compact-span-from sp)
+    (l1, _) = pcol-push a.lhs l
+    (r1, _) = pcol-push a.rhs r
+    a1 = AstArena {
+      ..a,
+      headers = h1,
+      spans = s1,
+      lhs = l1,
+      rhs = r1,
+      count = wrapping-add-u64 a.count 1,
+    }
+  in (a1, nid)
+
+-- ------------------------------------------------------------------
+-- Post-order AST flattening (child NodeId < parent NodeId)
+-- ------------------------------------------------------------------
+
+#[diverges]
+flatten-type-args: AstArena -> TypeExpr -> list/List U64 -> (AstArena, list/List U64)
+flatten-type-args a chain acc = case chain of
+  TArg _ item rest ->
+    let (a1, cid) = ast-flatten-type a item
+    in flatten-type-args a1 rest (node-id-raw cid : acc)
+  _ -> (a, reverse acc)
+
+#[diverges]
+ast-flatten-type: AstArena -> TypeExpr -> (AstArena, NodeId)
+ast-flatten-type a ty = case ty of
+  TName sp name ->
+    let (a1, sid) = ast-intern a name
+    in ast-push-node a1 ast-tag-tname 0 0 0 sp (sym-id-raw sid) 0
+  TIndex sp digits ->
+    let (a1, sid) = ast-intern a digits
+    in ast-push-node a1 ast-tag-tindex 0 0 0 sp (sym-id-raw sid) 0
+  TNegate sp inner ->
+    let (a1, cid) = ast-flatten-type a inner
+    in ast-push-node a1 ast-tag-tneg 0 1 0 sp (node-id-raw cid) 0
+  TProj sp base field ->
+    let
+      (a1, bid) = ast-flatten-type a base
+      (a2, sid) = ast-intern a1 field
+    in ast-push-node a2 ast-tag-tproj 0 1 0 sp (node-id-raw bid) (sym-id-raw sid)
+  TInfix sp op left right ->
+    let
+      (a1, sid) = ast-intern a op
+      (a2, lid) = ast-flatten-type a1 left
+      (a3, rid) = ast-flatten-type a2 right
+    in ast-push-node a3 ast-tag-tinfix 0 2 (wrapping-u64-to-u32 (sym-id-raw sid)) sp (node-id-raw lid) (node-id-raw rid)
+  TRefined sp carrier pred ->
+    let
+      (a1, cid) = ast-flatten-type a carrier
+      (a2, pid) = ast-flatten-type a1 pred
+    in ast-push-node a2 ast-tag-trefined 0 2 0 sp (node-id-raw cid) (node-id-raw pid)
+  TApp sp head args ->
+    let
+      (a1, hid) = ast-flatten-type a head
+      (a2, arg-ids) = flatten-type-args a1 args []
+      (a3, rng) = ast-push-extra a2 arg-ids
+    in ast-push-node a3 ast-tag-tapp 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp (node-id-raw hid) (u32-to-u64 rng.len)
+  TFun sp dom cod ->
+    let
+      (a1, did) = ast-flatten-type a dom
+      (a2, cid) = ast-flatten-type a1 cod
+    in ast-push-node a2 ast-tag-tfun 0 2 0 sp (node-id-raw did) (node-id-raw cid)
+  TFunEff sp dom eff cod ->
+    let
+      (a1, did) = ast-flatten-type a dom
+      (a2, eid) = ast-flatten-type a1 eff
+      (a3, cid) = ast-flatten-type a2 cod
+      (a4, rng) = ast-push-extra a3 [node-id-raw did, node-id-raw eid, node-id-raw cid]
+    in ast-push-node a4 ast-tag-tfun-eff 0 3 rng.start sp (u32-to-u64 rng.start) (u32-to-u64 rng.len)
+  TTuple sp fields ->
+    let
+      (a1, fids) = flatten-type-args a fields []
+      (a2, rng) = ast-push-extra a1 fids
+    in ast-push-node a2 ast-tag-ttuple 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp (u32-to-u64 rng.start) (u32-to-u64 rng.len)
+  other ->
+    ast-push-node a ast-tag-other 0 0 0 (type-expr-span other) 0 0
+
+#[diverges]
+flatten-pat-args: AstArena -> Pat -> list/List U64 -> (AstArena, list/List U64)
+flatten-pat-args a chain acc = case chain of
+  PArg _ item rest ->
+    let (a1, cid) = ast-flatten-pat a item
+    in flatten-pat-args a1 rest (node-id-raw cid : acc)
+  _ -> (a, reverse acc)
+
+#[diverges]
+ast-flatten-pat: AstArena -> Pat -> (AstArena, NodeId)
+ast-flatten-pat a pat = case pat of
+  PWild sp -> ast-push-node a ast-tag-pwild 0 0 0 sp 0 0
+  PVar sp name ->
+    let (a1, sid) = ast-intern a name
+    in ast-push-node a1 ast-tag-pvar 0 0 0 sp (sym-id-raw sid) 0
+  PLitInt sp digits ->
+    let (a1, sid) = ast-intern a digits
+    in ast-push-node a1 ast-tag-plit 1 0 0 sp (sym-id-raw sid) 0
+  PLitChar sp ch ->
+    let (a1, sid) = ast-intern a ch
+    in ast-push-node a1 ast-tag-plit 2 0 0 sp (sym-id-raw sid) 0
+  PLitStr sp s ->
+    let (a1, sid) = ast-intern a s
+    in ast-push-node a1 ast-tag-plit 3 0 0 sp (sym-id-raw sid) 0
+  PLitSym sp s ->
+    let (a1, sid) = ast-intern a s
+    in ast-push-node a1 ast-tag-plit 4 0 0 sp (sym-id-raw sid) 0
+  PCon sp name args ->
+    let
+      (a1, sid) = ast-intern a name
+      (a2, aids) = flatten-pat-args a1 args []
+      (a3, rng) = ast-push-extra a2 aids
+    in ast-push-node a3 ast-tag-pcon 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp (sym-id-raw sid) (u32-to-u64 rng.len)
+  PTuple sp fields ->
+    let
+      (a1, fids) = flatten-pat-args a fields []
+      (a2, rng) = ast-push-extra a1 fids
+    in ast-push-node a2 ast-tag-ptuple 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp (u32-to-u64 rng.start) (u32-to-u64 rng.len)
+  PAs sp name inner ->
+    let
+      (a1, sid) = ast-intern a name
+      (a2, iid) = ast-flatten-pat a1 inner
+    in ast-push-node a2 ast-tag-pas 0 1 0 sp (sym-id-raw sid) (node-id-raw iid)
+  PAnn sp inner ty ->
+    let
+      (a1, iid) = ast-flatten-pat a inner
+      (a2, tid) = ast-flatten-type a1 ty
+    in ast-push-node a2 ast-tag-pann 0 2 0 sp (node-id-raw iid) (node-id-raw tid)
+  other ->
+    ast-push-node a ast-tag-other 1 0 0 (pat-span other) 0 0
+
+#[diverges]
+flatten-pat-list: AstArena -> list/List Pat -> list/List U64 -> (AstArena, list/List U64)
+flatten-pat-list a ps acc = case ps of
+  [] -> (a, reverse acc)
+  p : rest ->
+    let (a1, pid) = ast-flatten-pat a p
+    in flatten-pat-list a1 rest (node-id-raw pid : acc)
+
+#[diverges]
+flatten-expr-args: AstArena -> Expr -> list/List U64 -> (AstArena, list/List U64)
+flatten-expr-args a chain acc = case chain of
+  EArg _ item rest ->
+    let (a1, cid) = ast-flatten-expr a item
+    in flatten-expr-args a1 rest (node-id-raw cid : acc)
+  _ -> (a, reverse acc)
+
+#[diverges]
+flatten-expr-alts: AstArena -> Expr -> list/List U64 -> (AstArena, list/List U64)
+flatten-expr-alts a chain acc = case chain of
+  EAlt _ pat body rest ->
+    let
+      (a1, pid) = ast-flatten-pat a pat
+      (a2, bid) = ast-flatten-expr a1 body
+    in flatten-expr-alts a2 rest (node-id-raw bid : node-id-raw pid : acc)
+  _ -> (a, reverse acc)
+
+#[diverges]
+ast-flatten-expr: AstArena -> Expr -> (AstArena, NodeId)
+ast-flatten-expr a expr = case expr of
+  EVar sp name ->
+    let (a1, sid) = ast-intern a name
+    in ast-push-node a1 ast-tag-evar 0 0 0 sp (sym-id-raw sid) 0
+  ECon sp name args ->
+    let
+      (a1, sid) = ast-intern a name
+      (a2, aids) = flatten-expr-args a1 args []
+      (a3, rng) = ast-push-extra a2 aids
+    in ast-push-node a3 ast-tag-econ 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp (sym-id-raw sid) (u32-to-u64 rng.len)
+  ELitInt sp digits ->
+    let (a1, sid) = ast-intern a digits
+    in ast-push-node a1 ast-tag-elit 1 0 0 sp (sym-id-raw sid) 0
+  ELitFloat sp digits ->
+    let (a1, sid) = ast-intern a digits
+    in ast-push-node a1 ast-tag-elit 2 0 0 sp (sym-id-raw sid) 0
+  ELitStr sp s ->
+    let (a1, sid) = ast-intern a s
+    in ast-push-node a1 ast-tag-elit 3 0 0 sp (sym-id-raw sid) 0
+  ELitChar sp ch ->
+    let (a1, sid) = ast-intern a ch
+    in ast-push-node a1 ast-tag-elit 4 0 0 sp (sym-id-raw sid) 0
+  EUnit sp -> ast-push-node a ast-tag-eunit 0 0 0 sp 0 0
+  EApp sp fn arg ->
+    let
+      (a1, fid) = ast-flatten-expr a fn
+      (a2, aid) = ast-flatten-expr a1 arg
+    in ast-push-node a2 ast-tag-eapp 0 2 0 sp (node-id-raw fid) (node-id-raw aid)
+  EBin sp op left right ->
+    let
+      (a1, sid) = ast-intern a op
+      (a2, lid) = ast-flatten-expr a1 left
+      (a3, rid) = ast-flatten-expr a2 right
+    in ast-push-node a3 ast-tag-ebin 0 2 (wrapping-u64-to-u32 (sym-id-raw sid)) sp (node-id-raw lid) (node-id-raw rid)
+  ENeg sp inner ->
+    let (a1, iid) = ast-flatten-expr a inner
+    in ast-push-node a1 ast-tag-eneg 0 1 0 sp (node-id-raw iid) 0
+  ELam sp pats body ->
+    let
+      (a1, pids) = flatten-pat-list a pats []
+      (a2, rng) = ast-push-extra a1 pids
+      (a3, bid) = ast-flatten-expr a2 body
+    in ast-push-node a3 ast-tag-elam 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp (u32-to-u64 rng.start) (node-id-raw bid)
+  ELet sp bindings body ->
+    let
+      (a1, bnd-id) = ast-flatten-expr a bindings
+      (a2, bid) = ast-flatten-expr a1 body
+    in ast-push-node a2 ast-tag-elet 0 2 0 sp (node-id-raw bnd-id) (node-id-raw bid)
+  EIf sp cond yes no ->
+    let
+      (a1, cid) = ast-flatten-expr a cond
+      (a2, yid) = ast-flatten-expr a1 yes
+      (a3, nid) = ast-flatten-expr a2 no
+      (a4, rng) = ast-push-extra a3 [node-id-raw cid, node-id-raw yid, node-id-raw nid]
+    in ast-push-node a4 ast-tag-eif 0 3 rng.start sp (u32-to-u64 rng.start) (u32-to-u64 rng.len)
+  ECase sp scrut alts ->
+    let
+      (a1, sid) = ast-flatten-expr a scrut
+      (a2, aids) = flatten-expr-alts a1 alts []
+      (a3, rng) = ast-push-extra a2 aids
+    in ast-push-node a3 ast-tag-ecase 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp (node-id-raw sid) (u32-to-u64 rng.len)
+  ETuple sp fields ->
+    let
+      (a1, fids) = flatten-expr-args a fields []
+      (a2, rng) = ast-push-extra a1 fids
+    in ast-push-node a2 ast-tag-etuple 0 (wrapping-u64-to-u16 (u32-to-u64 rng.len)) rng.start sp (u32-to-u64 rng.start) (u32-to-u64 rng.len)
+  EAnn sp inner ty ->
+    let
+      (a1, iid) = ast-flatten-expr a inner
+      (a2, tid) = ast-flatten-type a1 ty
+    in ast-push-node a2 ast-tag-eann 0 2 0 sp (node-id-raw iid) (node-id-raw tid)
+  EProject sp base field ->
+    let
+      (a1, bid) = ast-flatten-expr a base
+      (a2, sid) = ast-intern a1 field
+    in ast-push-node a2 ast-tag-eproj 0 1 0 sp (node-id-raw bid) (sym-id-raw sid)
+  other ->
+    ast-push-node a ast-tag-other 2 0 0 (expr-span other) 0 0
+
+-- ------------------------------------------------------------------
+-- Span-free linear FNV-1a content hashing over flat columns
+-- ------------------------------------------------------------------
+
+fnv-prime: U64
+fnv-prime = 1099511628211
+
+fnv-offset: U64
+fnv-offset = 14695981039346656037
+
+fnv-mix-u64: U64 -> U64 -> U64
+fnv-mix-u64 h w = wrapping-mul-u64 (bit-xor-u64 h w) fnv-prime
+
+#[diverges]
+hash-nodes-loop: AstArena -> U64 -> U64 -> U64 -> U64
+hash-nodes-loop a i n h =
+  if lt-u64 i n then
+    let
+      nid = NodeId i
+      h1 = case ast-arena-header a nid of
+        MkNodeHeader tag flg arity aux -> fnv-mix-u64 h (pack-node-header tag flg arity aux)
+      h2 = fnv-mix-u64 h1 (ast-arena-lhs a nid)
+      h3 = fnv-mix-u64 h2 (ast-arena-rhs a nid)
+    in hash-nodes-loop a (wrapping-add-u64 i 1) n h3
+  else h
+
+#[diverges]
+hash-extra-loop: ExtraPool -> U64 -> U64 -> U64 -> U64
+hash-extra-loop pool i n h =
+  if lt-u64 i n then
+    let w = case extra-get pool i of Some v -> v; None -> 0
+    in hash-extra-loop pool (wrapping-add-u64 i 1) n (fnv-mix-u64 h w)
+  else h
+
+#[diverges]
+hash-strings-loop: InternPool -> U64 -> U64 -> U64 -> U64
+hash-strings-loop pool i n h =
+  if lt-u64 i n then
+    let h1 = case intern-resolve pool (SymId i) of
+          Some s -> fnv64a-update h (to-bytes s)
+          None -> h
+    in hash-strings-loop pool (wrapping-add-u64 i 1) n (fnv-mix-u64 h1 255)
+  else h
+
+-- | Span-free linear content hash across every flattened node, extra slot, and interned string.
+-- Intentionally excludes `spans` so whitespace/comment/line-shift edits produce identical digests.
+ast-arena-content-hash: AstArena -> U64
+ast-arena-content-hash a =
+  let
+    h0 = fnv-mix-u64 fnv-offset a.count
+    h1 = hash-nodes-loop a 0 a.count h0
+    h2 = hash-extra-loop a.extra 0 (extra-len a.extra) h1
+    h3 = hash-strings-loop a.strings 0 (intern-len a.strings) h2
+  in h3
+
+ast-expr-content-hash: Expr -> U64
+ast-expr-content-hash e =
+  let (arena, _) = ast-flatten-expr ast-arena-empty e
+  in ast-arena-content-hash arena
+
+ast-type-content-hash: TypeExpr -> U64
+ast-type-content-hash t =
+  let (arena, _) = ast-flatten-type ast-arena-empty t
+  in ast-arena-content-hash arena

@@ -1,0 +1,272 @@
+-- | cinch/repl/continuation: multi-line input continuation detector.
+--
+-- Ported from the reference Rust REPL (`repl.rs:1213-1403`). Uses
+-- `text/lex` (`lex-tokens` and `layout-tokens`) to decide whether an input
+-- buffer has unclosed delimiters, ends with a forced continuation token,
+-- has an open `data`/`codata` header, or should be flushed before a new
+-- top-level line arrives.
+
+import algebra/semigroup ((<>))
+import cinch/soa/index (nat-to-u64-clamped)
+import data/bool (not)
+import data/char (is-ascii-alpha-numeric)
+import data/int (add, sub)
+import data/list (List, length-nat, reverse)
+import data/option (None, Option, Some)
+import data/string (pack, to-bytes, unpack)
+import text/lex (
+  Fail, LToken, TAttr, TColon, TEOF, TInnerAttr, TLArrowOpt, TOp, TPunct, TVar, TWord, Token,
+  Tokens, lt-token, lt-virtual
+)
+import text/lex as lex
+import text/lex/layout as layout
+import text/scan (string-lines, string-starts-with, string-strip)
+
+export has-unclosed-delims, ends-with-forced-continuation, starts-with-line-continuation
+export has-open-data-or-codata, is-incomplete, should-flush-before
+
+is-open-delim: Token -> Bool
+is-open-delim t = case t of
+  TPunct p -> p == "(" || p == "[" || p == "{" || p == "<|"
+  _ -> False
+
+is-close-delim: Token -> Bool
+is-close-delim t = case t of
+  TPunct p -> p == ")" || p == "]" || p == "}" || p == "|>"
+  _ -> False
+
+delim-depth-tokens: List LToken -> Int -> Int
+delim-depth-tokens ts depth = case ts of
+  [] -> depth
+  lt : rest ->
+    let t = lt-token lt in
+    if is-open-delim t then delim-depth-tokens rest (add depth 1)
+    else if is-close-delim t then delim-depth-tokens rest (sub depth 1)
+    else delim-depth-tokens rest depth
+
+line-count-block: String -> Nat
+line-count-block block = case string-lines block of
+  [] -> 1
+  xs -> length-nat xs
+
+lex-error-at-end: String -> U64 -> Bool
+lex-error-at-end block err-line =
+  let last = line-count-block block in
+  err-line >= nat-to-u64-clamped last
+
+has-unclosed-delims: String -> Bool
+has-unclosed-delims block = case lex/tokens (to-bytes block) of
+  Fail sp _ -> lex-error-at-end block (lex/span-line sp)
+  Tokens toks -> delim-depth-tokens toks 0 > 0
+
+is-forced-continuation-word: String -> Bool
+is-forced-continuation-word w =
+  w == "where" || w == "of" || w == "do" || w == "then" || w == "else"
+  || w == "in" || w == "forall" || w == "let" || w == "letrec"
+  || w == "if" || w == "case" || w == "handle" || w == "with"
+  || w == "signature" || w == "data" || w == "codata" || w == "effect"
+  || w == "instance" || w == "import" || w == "export" || w == "opaque"
+
+is-forced-continuation-var: String -> Bool
+is-forced-continuation-var s =
+  s == "named" || s == "open" || s == "extend" || s == "handler"
+  || s == "machine" || s == "deriving"
+
+is-forced-continuation-tok: Token -> Bool
+is-forced-continuation-tok t = case t of
+  TWord w -> is-forced-continuation-word w
+  TVar s -> is-forced-continuation-var s
+  TOp _ -> True
+  TColon -> True
+  TLArrowOpt -> True
+  TPunct p ->
+    p == "=" || p == "->" || p == "=>" || p == ":" || p == "<-"
+    || p == "," || p == "|" || p == "(" || p == "[" || p == "{" || p == "<|"
+  _ -> False
+
+last-real-token: List LToken -> Bool -> Option Token
+last-real-token ts skip-virtual = case reverse ts of
+  [] -> None
+  xs -> find-last-non-eof xs skip-virtual
+
+find-last-non-eof: List LToken -> Bool -> Option Token
+find-last-non-eof rev-ts skip-virtual = case rev-ts of
+  [] -> None
+  lt : rest ->
+    let is-eof = case lt-token lt of TEOF -> True; _ -> False
+        skip = is-eof || (skip-virtual && lt-virtual lt)
+    in if skip then find-last-non-eof rest skip-virtual
+       else Some (lt-token lt)
+
+ends-with-forced-continuation: String -> Bool
+ends-with-forced-continuation block = case lex/tokens (to-bytes block) of
+  Fail _ _ -> False
+  Tokens toks -> case last-real-token toks False of
+    Some t -> is-forced-continuation-tok t
+    None -> False
+
+take-word-chars: List Char -> List Char
+take-word-chars cs = case cs of
+  [] -> []
+  c : rest ->
+    if is-ascii-alpha-numeric c || c == '_' || c == '-' || c == '\''
+    then c : take-word-chars rest
+    else []
+
+starts-with-line-continuation: String -> Bool
+starts-with-line-continuation input =
+  let trimmed = string-strip input in
+  if string-starts-with "|" trimmed || string-starts-with ")" trimmed
+     || string-starts-with "]" trimmed || string-starts-with "}" trimmed
+     || string-starts-with "->" trimmed || string-starts-with "=>" trimmed
+  then True
+  else
+    let word = pack (take-word-chars (unpack trimmed)) in
+    word == "in" || word == "then" || word == "else"
+    || word == "where" || word == "with" || word == "deriving"
+
+skip-attrs: List LToken -> List LToken
+skip-attrs ts = case ts of
+  [] -> []
+  lt : rest -> case lt-token lt of
+    TAttr _ -> skip-attrs rest
+    TInnerAttr _ -> skip-attrs rest
+    _ -> ts
+
+scan-data-body: List LToken -> Int -> Bool -> (Bool, Bool)
+scan-data-body ts depth has-pipe = case ts of
+  [] -> (False, has-pipe)
+  lt : rest ->
+    let t = lt-token lt in
+    if is-open-delim t then scan-data-body rest (add depth 1) has-pipe
+    else if is-close-delim t then scan-data-body rest (sub depth 1) has-pipe
+    else if depth == 0 then
+      case t of
+        TPunct "=" -> (True, has-pipe)
+        TOp "=" -> (True, has-pipe)
+        TPunct "|" -> scan-data-body rest depth True
+        TOp "|" -> scan-data-body rest depth True
+        _ -> scan-data-body rest depth has-pipe
+    else scan-data-body rest depth has-pipe
+
+has-equals-at-top: List LToken -> Int -> Bool
+has-equals-at-top ts depth = case ts of
+  [] -> False
+  lt : rest ->
+    let t = lt-token lt in
+    if is-open-delim t then has-equals-at-top rest (add depth 1)
+    else if is-close-delim t then has-equals-at-top rest (sub depth 1)
+    else if depth == 0 then
+      case t of
+        TPunct "=" -> True
+        TOp "=" -> True
+        _ -> has-equals-at-top rest depth
+    else has-equals-at-top rest depth
+
+has-open-data-or-codata: List LToken -> Bool -> Bool
+has-open-data-or-codata tokens is-multiline =
+  let ts = skip-attrs tokens in
+  case ts of
+    [] -> False
+    lt : rest ->
+      let t = lt-token lt
+          is-open-data = case (t, rest) of
+            (TVar "open", lt2 : _) -> (case lt-token lt2 of TWord "data" -> True; _ -> False)
+            _ -> False
+          is-data-like = (case t of TWord "data" -> True; TVar "extend" -> True; _ -> False) || is-open-data
+      in if is-data-like then
+           case scan-data-body ts 0 False of
+             (has-body, has-pipe) ->
+               if not has-body && not has-pipe then True
+               else has-pipe && is-multiline
+         else
+           case t of
+             TWord "codata" -> not (has-equals-at-top ts 0)
+             _ -> False
+
+has-newline: String -> Bool
+has-newline s = case string-lines s of
+  _ : _ : _ -> True
+  _ -> False
+
+starts-with-indent: String -> Bool
+starts-with-indent s = case unpack s of
+  c : _ -> c == ' ' || c == '\t'
+  [] -> False
+
+is-header-open-word: Token -> Bool
+is-header-open-word t = case t of
+  TWord w ->
+    w == "module" || w == "signature" || w == "instance"
+    || w == "effect" || w == "prim" || w == "machine" || w == "handler"
+  TVar "machine" -> True
+  TVar "handler" -> True
+  _ -> False
+
+first-non-attr-token: List LToken -> Option Token
+first-non-attr-token ts = case skip-attrs ts of
+  [] -> None
+  lt : _ -> Some (lt-token lt)
+
+line-ends-with-pipe: String -> Bool
+line-ends-with-pipe block =
+  let lines = string-lines block in
+  case reverse lines of
+    [] -> False
+    last : _ ->
+      let st = string-strip last in
+      string-starts-with "|" st
+
+-- | Check whether a buffered block is still incomplete (waiting for more lines).
+is-incomplete: String -> Bool -> Bool
+is-incomplete block single-shot-multiline =
+  case lex/tokens (to-bytes block) of
+    Fail sp _ -> lex-error-at-end block (lex/span-line sp)
+    Tokens raw-tokens ->
+      if delim-depth-tokens raw-tokens 0 > 0 then True
+      else
+        let forced-raw = case last-real-token raw-tokens False of
+              Some t -> is-forced-continuation-tok t
+              None -> False
+        in if forced-raw then True
+           else
+             let is-ml = has-newline block
+                 open-data =
+                   if single-shot-multiline then has-open-data-or-codata raw-tokens False
+                   else has-open-data-or-codata raw-tokens is-ml
+             in if open-data then True
+                else if not single-shot-multiline && line-ends-with-pipe block then True
+                else
+                  let open-hdr =
+                        if single-shot-multiline then False
+                        else case first-non-attr-token raw-tokens of
+                          Some t -> is-header-open-word t && not (has-equals-at-top raw-tokens 0)
+                          None -> False
+                  in if open-hdr then True
+                     else case layout/tokens raw-tokens of
+                       Fail _ _ -> False
+                       Tokens ltoks ->
+                         case last-real-token ltoks True of
+                           Some t -> is-forced-continuation-tok t
+                           None -> False
+
+-- | Whether `input` should flush the currently buffered `pending-lines`
+-- before `input` itself is processed.
+should-flush-before: List String -> String -> Bool
+should-flush-before pending input =
+  case pending of
+    [] -> False
+    _ ->
+      let block = join-nl (reverse pending)
+          trimmed = string-strip input
+      in if trimmed == "" then not (has-unclosed-delims block)
+         else if starts-with-indent input then False
+         else if string-starts-with ":" trimmed then True
+         else if has-unclosed-delims block || ends-with-forced-continuation block then False
+         else not (starts-with-line-continuation input)
+
+join-nl: List String -> String
+join-nl xs = case xs of
+  [] -> ""
+  x : [] -> x
+  x : rest -> x <> "\n" <> join-nl rest

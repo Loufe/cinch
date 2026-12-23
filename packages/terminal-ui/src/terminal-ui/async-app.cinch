@@ -1,0 +1,301 @@
+-- | TerminalUi.AsyncApp: Concurrent STM TQueue background worker runtime
+-- for `TerminalUi.App` (`run-program-async`, `run-program-async-with-handler`).
+
+import algebra/arithmetic
+import data/bool
+import data/list hiding (concat, is-empty, length, map)
+import data/list as list
+import data/nat hiding (from-i64, from-int)
+import data/option hiding (from, map)
+import data/result
+import data/string
+import effect/stm (atomically, stm-then)
+import effect/stm/tqueue (TQueue, flush, new-io, read, write)
+import relation/eq
+import terminal-ui/app (
+  App, Cmd, CmdBatch, CmdReadFile, CmdRequest, CmdSequence, CmdShell, ProgramConfig, RuntimeState,
+  config-from-capabilities, default-request-handler, dispatch-events, exec-cmd, now-ms,
+  poll-stream-step, render-frame, resolve-startup-theme, run-read-file-io, run-shell-io,
+  split-due-ticks, term-enter-seq, term-teardown-final
+)
+import terminal-ui/event
+import terminal-ui/term (
+  detect-capabilities, enter-raw, exit-raw, probe-capabilities, unwatch-winch, watch-winch,
+  write-str
+)
+import terminal-ui/term as term
+
+export run-program-async, run-program-async-with-handler
+
+-- ------------------------------------------------------------------
+-- Concurrent Async Runtime (Structured Concurrency + STM TQueue pool)
+-- Pure monomorphic Share-safe jobs cross task boundaries; user `msg`
+-- callbacks stay exclusively on the UI thread (zero `Share` burden on `msg`).
+-- ------------------------------------------------------------------
+
+data BgTask
+  | BgShell: Nat -> String -> List String -> BgTask
+  | BgReadFile: Nat -> String -> BgTask
+  | BgStop: BgTask
+
+data BgReqTask
+  | BgRequest: Nat -> String -> String -> BgReqTask
+  | BgReqStop: BgReqTask
+
+data BgReply
+  | BgShellDone: Nat -> Result String (Int, String) -> BgReply
+  | BgReadFileDone: Nat -> Result String String -> BgReply
+  | BgReqDone: Nat -> Result String String -> BgReply
+
+data PendingCallback msg
+  | CbShell: Nat -> (Result String (Int, String) -> msg) -> PendingCallback msg
+  | CbReadFile: Nat -> (Result String String -> msg) -> PendingCallback msg
+  | CbRequest: Nat -> (Result String String -> msg) -> PendingCallback msg
+
+data AsyncRuntimeState model msg = {
+  ars-rt: RuntimeState model msg,
+  ars-next-id: Nat,
+  ars-callbacks: List (PendingCallback msg),
+}
+#[diverges]
+async-io-worker: forall r. TQueue BgTask
+  -> TQueue BgReply
+  -> [Cancel r, IO, STM] Unit
+async-io-worker io-q reply-q =
+  if pollCancel () then ()
+  else case atomically (read io-q) of
+    BgStop -> ()
+    BgShell jid prog args -> do
+      res <- run-shell-io prog args
+      _ <- atomically (write reply-q (BgShellDone jid res))
+      async-io-worker io-q reply-q
+    BgReadFile jid path -> do
+      res <- run-read-file-io path
+      _ <- atomically (write reply-q (BgReadFileDone jid res))
+      async-io-worker io-q reply-q
+
+#[diverges]
+async-req-worker: forall r e. (Concurrent e) => (String -> String -> [IO, ..e] Result String String)
+  -> TQueue BgReqTask
+  -> TQueue BgReply
+  -> [Cancel r, IO, STM, ..e] Unit
+async-req-worker req-handler req-q reply-q =
+  if pollCancel () then ()
+  else case atomically (read req-q) of
+    BgReqStop -> ()
+    BgRequest jid tag payload -> do
+      res <- req-handler tag payload
+      _ <- atomically (write reply-q (BgReqDone jid res))
+      async-req-worker req-handler req-q reply-q
+
+cb-id: forall msg. PendingCallback msg -> Nat
+cb-id cb = case cb of
+  CbShell jid _ -> jid
+  CbReadFile jid _ -> jid
+  CbRequest jid _ -> jid
+
+take-callback: forall msg. Nat -> List (PendingCallback msg) -> List (PendingCallback msg) -> (Option (PendingCallback msg), List (PendingCallback msg))
+take-callback jid cbs acc = case cbs of
+  Nil -> (None, reverse acc)
+  Cons cb rest ->
+    if cb-id cb == jid then (Some cb, list/append (reverse acc) rest)
+    else take-callback jid rest (Cons cb acc)
+
+resolve-bg-replies: forall msg. List BgReply -> List (PendingCallback msg) -> List msg -> (List msg, List (PendingCallback msg))
+resolve-bg-replies replies cbs acc = case replies of
+  Nil -> (reverse acc, cbs)
+  Cons rep rest -> case rep of
+    BgShellDone jid res -> case take-callback jid cbs Nil of
+      (Some (CbShell _ mk), rem-cbs) -> resolve-bg-replies rest rem-cbs (Cons (mk res) acc)
+      (_, rem-cbs) -> resolve-bg-replies rest rem-cbs acc
+    BgReadFileDone jid res -> case take-callback jid cbs Nil of
+      (Some (CbReadFile _ mk), rem-cbs) -> resolve-bg-replies rest rem-cbs (Cons (mk res) acc)
+      (_, rem-cbs) -> resolve-bg-replies rest rem-cbs acc
+    BgReqDone jid res -> case take-callback jid cbs Nil of
+      (Some (CbRequest _ mk), rem-cbs) -> resolve-bg-replies rest rem-cbs (Cons (mk res) acc)
+      (_, rem-cbs) -> resolve-bg-replies rest rem-cbs acc
+
+#[diverges]
+exec-cmd-async: forall model msg. App model msg -> TQueue BgTask -> TQueue BgReqTask -> Cmd msg -> Nat -> AsyncRuntimeState model msg -> [IO, STM] AsyncRuntimeState model msg
+exec-cmd-async app io-q req-q cmd cur-ms ast = case cmd of
+  CmdBatch a b -> exec-cmd-async app io-q req-q b cur-ms (exec-cmd-async app io-q req-q a cur-ms ast)
+  CmdSequence a b -> exec-cmd-async app io-q req-q b cur-ms (exec-cmd-async app io-q req-q a cur-ms ast)
+  CmdShell prog args on-done -> do
+    let jid = ast.ars-next-id
+    _ <- atomically (write io-q (BgShell jid prog args))
+    AsyncRuntimeState
+      { ars-rt = ast.ars-rt
+      , ars-next-id = jid + 1
+      , ars-callbacks = Cons (CbShell jid on-done) ast.ars-callbacks
+      }
+  CmdReadFile path on-done -> do
+    let jid = ast.ars-next-id
+    _ <- atomically (write io-q (BgReadFile jid path))
+    AsyncRuntimeState
+      { ars-rt = ast.ars-rt
+      , ars-next-id = jid + 1
+      , ars-callbacks = Cons (CbReadFile jid on-done) ast.ars-callbacks
+      }
+  CmdRequest tag payload on-done -> do
+    let jid = ast.ars-next-id
+    _ <- atomically (write req-q (BgRequest jid tag payload))
+    AsyncRuntimeState
+      { ars-rt = ast.ars-rt
+      , ars-next-id = jid + 1
+      , ars-callbacks = Cons (CbRequest jid on-done) ast.ars-callbacks
+      }
+  _ -> do
+    rt1 <- exec-cmd app cmd cur-ms ast.ars-rt
+    AsyncRuntimeState { ars-rt = rt1, ars-next-id = ast.ars-next-id, ars-callbacks = ast.ars-callbacks }
+
+#[diverges]
+drain-msgs-async: forall model msg. TQueue BgTask -> TQueue BgReqTask -> Nat -> App model msg -> Nat -> AsyncRuntimeState model msg -> [IO, STM] AsyncRuntimeState model msg
+drain-msgs-async io-q req-q fuel app cur-ms ast =
+  let st = ast.ars-rt in
+  if fuel == 0 || st.quit then ast
+  else case st.queued-msgs of
+    Nil -> ast
+    Cons m rest ->
+      let st0 = RuntimeState
+            { model = st.model, quit = st.quit, alt-screen = st.alt-screen
+            , size = st.size, profile = st.profile, theme = st.theme
+            , prev-buf = st.prev-buf, inline-lines = st.inline-lines
+            , inline-cursor-row = st.inline-cursor-row, pending-scroll = st.pending-scroll
+            , ticks = st.ticks, queued-msgs = rest
+            , raw = st.raw, winch = st.winch, cfg = st.cfg
+            , caps = st.caps, input = st.input, esc-since = st.esc-since
+            , needs-redraw = True
+            }
+      in
+      case app.app-update m st0.model of
+        (next-model, cmd) -> do
+          let st1 = RuntimeState
+                { model = next-model, quit = st0.quit, alt-screen = st0.alt-screen
+                , size = st0.size, profile = st0.profile, theme = st0.theme
+                , prev-buf = st0.prev-buf, inline-lines = st0.inline-lines
+                , inline-cursor-row = st0.inline-cursor-row, pending-scroll = st0.pending-scroll
+                , ticks = st0.ticks, queued-msgs = st0.queued-msgs
+                , raw = st0.raw, winch = st0.winch, cfg = st0.cfg
+                , caps = st0.caps, input = st0.input, esc-since = st0.esc-since
+                , needs-redraw = st0.needs-redraw
+                }
+          let ast1 = AsyncRuntimeState { ars-rt = st1, ars-next-id = ast.ars-next-id, ars-callbacks = ast.ars-callbacks }
+          ast2 <- exec-cmd-async app io-q req-q cmd cur-ms ast1
+          drain-msgs-async io-q req-q (fuel - 1) app cur-ms ast2
+
+#[diverges]
+event-loop-async: forall model msg. TQueue BgTask -> TQueue BgReqTask -> TQueue BgReply -> Nat -> App model msg -> AsyncRuntimeState model msg -> [IO, STM] AsyncRuntimeState model msg
+event-loop-async io-q req-q reply-q frame-ms app ast =
+  let st = ast.ars-rt in
+  if st.quit then ast
+  else
+    case poll-stream-step frame-ms app st of
+      (False, _t1, st-end) ->
+        AsyncRuntimeState { ars-rt = st-end, ars-next-id = ast.ars-next-id, ars-callbacks = ast.ars-callbacks }
+      (True, t1, st-ev) -> do
+        raw-replies <- atomically (flush reply-q)
+        case resolve-bg-replies raw-replies ast.ars-callbacks Nil of
+          (bg-msgs, rem-cbs) ->
+            case split-due-ticks t1 st-ev.ticks Nil Nil of
+              (due-msgs, rem-ticks) -> do
+                let incoming = list/append bg-msgs due-msgs
+                let st-tick = RuntimeState
+                      { model = st-ev.model, quit = st-ev.quit, alt-screen = st-ev.alt-screen
+                      , size = st-ev.size, profile = st-ev.profile, theme = st-ev.theme
+                      , prev-buf = st-ev.prev-buf, inline-lines = st-ev.inline-lines
+                      , inline-cursor-row = st-ev.inline-cursor-row, pending-scroll = st-ev.pending-scroll
+                      , ticks = rem-ticks, queued-msgs = list/append st-ev.queued-msgs incoming
+                      , raw = st-ev.raw, winch = st-ev.winch, cfg = st-ev.cfg
+                      , caps = st-ev.caps, input = st-ev.input, esc-since = st-ev.esc-since
+                      , needs-redraw = st-ev.needs-redraw || not (list/is-empty incoming)
+                      }
+                let ast-tick = AsyncRuntimeState { ars-rt = st-tick, ars-next-id = ast.ars-next-id, ars-callbacks = rem-cbs }
+                ast-upd <- drain-msgs-async io-q req-q 64 app t1 ast-tick
+                rt-ren <- if ast-upd.ars-rt.needs-redraw && not ast-upd.ars-rt.quit then render-frame app ast-upd.ars-rt else ast-upd.ars-rt
+                let ast-ren = AsyncRuntimeState { ars-rt = rt-ren, ars-next-id = ast-upd.ars-next-id, ars-callbacks = ast-upd.ars-callbacks }
+                event-loop-async io-q req-q reply-q frame-ms app ast-ren
+
+run-ui-loop-async: forall model msg. TQueue BgTask -> TQueue BgReqTask -> TQueue BgReply -> ProgramConfig -> App model msg -> [IO, STM] model
+run-ui-loop-async io-q req-q reply-q cfg app = do
+  caps <- if cfg.probe-caps then probe-capabilities else detect-capabilities
+  let eff-cfg = if cfg.auto-caps then config-from-capabilities caps cfg else cfg
+  theme <- if eff-cfg.probe-caps then caps.theme else resolve-startup-theme eff-cfg
+  winch <- watch-winch
+  raw <- enter-raw
+  let prof = case eff-cfg.profile of
+        Some p -> p
+        None -> caps.profile
+  sz <- term/size
+  _ <- write-str (term-enter-seq eff-cfg eff-cfg.alt-screen)
+  t0 <- now-ms
+  final-ast <- case app.app-init of
+    (init-model, init-cmd) -> do
+      let st0 = RuntimeState
+            { model = init-model
+            , quit = False
+            , alt-screen = eff-cfg.alt-screen
+            , size = sz
+            , profile = prof
+            , theme = theme
+            , prev-buf = None
+            , inline-lines = 0
+            , inline-cursor-row = 0
+            , pending-scroll = Nil
+            , ticks = Nil
+            , queued-msgs = Nil
+            , raw = raw
+            , winch = winch
+            , cfg = eff-cfg
+            , caps = caps
+            , input = input-parser-new
+            , esc-since = None
+            , needs-redraw = True
+            }
+      let ast0 = AsyncRuntimeState { ars-rt = st0, ars-next-id = 1, ars-callbacks = Nil }
+      ast1 <- exec-cmd-async app io-q req-q init-cmd t0 ast0
+      rt2 <- dispatch-events app [Resize sz.width sz.height] ast1.ars-rt
+      let ast2 = AsyncRuntimeState { ars-rt = rt2, ars-next-id = ast1.ars-next-id, ars-callbacks = ast1.ars-callbacks }
+      ast3 <- drain-msgs-async io-q req-q 64 app t0 ast2
+      rt4 <- if ast3.ars-rt.quit then ast3.ars-rt else render-frame app ast3.ars-rt
+      let ast4 = AsyncRuntimeState { ars-rt = rt4, ars-next-id = ast3.ars-next-id, ars-callbacks = ast3.ars-callbacks }
+      let fps = if eff-cfg.fps == 0 then 60 else eff-cfg.fps
+      let frame-ms = case checked-div 1000 fps of Some v -> if v == 0 then 1 else v; None -> 16
+      event-loop-async io-q req-q reply-q frame-ms app ast4
+  let final-st = final-ast.ars-rt
+  _ <- term-teardown-final eff-cfg final-st
+  _ <- exit-raw final-st.raw
+  _ <- unwatch-winch final-st.winch
+  _ <- atomically (stm-then (write io-q BgStop)
+         (stm-then (write io-q BgStop)
+           (stm-then (write io-q BgStop)
+             (stm-then (write io-q BgStop)
+               (write req-q BgReqStop)))))
+  final-st.model
+
+-- | Run a Bubble Tea / Ratatui app with a structured-concurrency background
+-- worker pool (`CmdShell` and `CmdReadFile` run across 4 parallel workers;
+-- `CmdRequest` runs on a dedicated concurrent worker owning `req-handler`).
+run-program-async-with-handler: forall r model msg e. (Concurrent e) => ProgramConfig
+  -> (String -> String -> [IO, ..e] Result String String) %1
+  -> App model msg
+  -> [Async r, Cancel r, IO, STM, ..e] model
+run-program-async-with-handler cfg req-handler app = do
+  io-q <- (new-io: TQueue BgTask)
+  req-q <- (new-io: TQueue BgReqTask)
+  reply-q <- (new-io: TQueue BgReply)
+  res <- withScope $ \s -> do
+    w1 <- spawn s (\() -> (Ok (async-io-worker io-q reply-q): Result Unit Unit))
+    w2 <- spawn s (\() -> (Ok (async-io-worker io-q reply-q): Result Unit Unit))
+    w3 <- spawn s (\() -> (Ok (async-io-worker io-q reply-q): Result Unit Unit))
+    w4 <- spawn s (\() -> (Ok (async-io-worker io-q reply-q): Result Unit Unit))
+    wr <- spawn s (\() -> (Ok (async-req-worker req-handler req-q reply-q): Result Unit Unit))
+    final-model <- run-ui-loop-async io-q req-q reply-q cfg app
+    case joinAllOrCancel s w1 w2 w3 w4 wr of
+      _ -> (Ok final-model: Result Unit model)
+  case res of
+    Ok m -> m
+    Err _ -> case app.app-init of (m0, _) -> m0
+
+-- | Run a Bubble Tea / Ratatui app with non-blocking concurrent background workers.
+run-program-async: forall r model msg. ProgramConfig -> App model msg -> [Async r, Cancel r, IO, STM] model
+run-program-async cfg app = run-program-async-with-handler cfg default-request-handler app

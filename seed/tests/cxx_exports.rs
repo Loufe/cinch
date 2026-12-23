@@ -1,8 +1,67 @@
 //! Exercise the complete foreign-export path from Cinch to a real C++ host.
-use cinch::cxx::{self, Bindings};
+mod common;
+use serde_json::Value;
 use std::{path::Path, process::Command};
 
-fn example() -> Bindings {
+fn run_cxx_cli(args: &[String]) -> i32 {
+    Command::new(common::stage3_cli::stage3_compiler())
+        .arg("cxx")
+        .args(args)
+        .status()
+        .expect("run stage3 cxx")
+        .code()
+        .unwrap_or(1)
+}
+
+fn generate_cxx_in(root: Option<&Path>, spec: &Value) -> Result<(String, String), String> {
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    if let Some(src_root) = root {
+        if let Ok(entries) = std::fs::read_dir(src_root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("cinch") {
+                    if let Some(name) = p.file_name() {
+                        let _ = std::fs::copy(&p, dir.path().join(name));
+                    }
+                }
+            }
+        }
+    }
+    let input = dir.path().join("bindings.json");
+    let out = dir.path().join("out");
+    std::fs::write(&input, serde_json::to_string(spec).unwrap()).map_err(|e| e.to_string())?;
+    let output = Command::new(common::stage3_cli::stage3_compiler())
+        .arg("cxx")
+        .arg(&input)
+        .arg("--out-dir")
+        .arg(&out)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Err(format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let module_name = spec["module"].as_str().unwrap_or("");
+    let mod_path = out.join(format!("{module_name}.cinch"));
+    let module = std::fs::read_to_string(&mod_path)
+        .map_err(|e| format!("read {}: {e}", mod_path.display()))?;
+    let cpp_path = out.join(format!("{}.cpp", module_name.replace('/', "_")));
+    let cpp = if cpp_path.is_file() {
+        std::fs::read_to_string(&cpp_path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    Ok((module, cpp))
+}
+
+fn generate_cxx(spec: &Value) -> Result<(String, String), String> {
+    generate_cxx_in(None, spec)
+}
+
+fn example() -> Value {
     serde_json::from_str(include_str!("../../examples/cxx/exports/bindings.json")).unwrap()
 }
 fn copy_example(from: &Path, to: &Path, files: &[&str]) {
@@ -36,7 +95,7 @@ fn cpp_classes_call_cinch_keep_independent_state_and_destroy_once() {
         dir.path(),
         &[
             "bindings.json",
-            "Logic.cinch",
+            "logic.cinch",
             "Lifecycle.cpp",
             "host.cpp",
             "host.c",
@@ -44,7 +103,7 @@ fn cpp_classes_call_cinch_keep_independent_state_and_destroy_once() {
     );
     let out = dir.path().join("build");
     assert_eq!(
-        cxx::cli(&[
+        run_cxx_cli(&[
             "build".into(),
             dir.path()
                 .join("bindings.json")
@@ -64,7 +123,7 @@ fn cpp_classes_call_cinch_keep_independent_state_and_destroy_once() {
             .arg(&out)
             .arg("-L")
             .arg(&out)
-            .arg("-lHostApi")
+            .arg("-lhost-api")
             .arg(format!("-Wl,-rpath,{}", out.display()))
             .arg("-o")
             .arg(&host),
@@ -83,20 +142,20 @@ fn cpp_classes_call_cinch_keep_independent_state_and_destroy_once() {
     if cfg!(target_os = "linux") {
         let dynamic = run(Command::new("readelf")
             .arg("-d")
-            .arg(out.join("libHostApi.so")));
+            .arg(out.join("libhost-api.so")));
         assert!(!String::from_utf8_lossy(&dynamic.stdout).contains("TEXTREL"));
         let symbols = run(Command::new("nm")
             .args(["-D", "--defined-only"])
-            .arg(out.join("libHostApi.so")));
+            .arg(out.join("libhost-api.so")));
         let symbols = String::from_utf8_lossy(&symbols.stdout);
-        assert!(symbols.contains("cinch_export_HostApi_Counter_add"));
+        assert!(symbols.contains("cinch_export_host_api_Counter_add"));
         assert!(
             !symbols.lines().any(|line| line.ends_with(" cinch_alloc")),
             "each library must keep its runtime private"
         );
     }
     let manifest: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(out.join("build/HostApiLibrary.manifest.json")).unwrap(),
+        &std::fs::read_to_string(out.join("build/host-api-library.manifest.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(manifest["link"]["shared"], true);
@@ -117,16 +176,16 @@ fn cpp_classes_call_cinch_keep_independent_state_and_destroy_once() {
         .arg(&out)
         .arg("-L")
         .arg(&out)
-        .arg("-lHostApi")
+        .arg("-lhost-api")
         .arg(format!("-Wl,-rpath,{}", out.display()))
         .arg("-o")
         .arg(&c_host));
     run(&mut Command::new(&c_host));
     // Failed relinks must preserve the working library for a running host.
     let library = out.join(if cfg!(target_os = "macos") {
-        "libHostApi.dylib"
+        "libhost-api.dylib"
     } else {
-        "libHostApi.so"
+        "libhost-api.so"
     });
     let good_bytes = std::fs::read(&library).unwrap();
     let bad = out.join("bad.o");
@@ -138,7 +197,7 @@ fn cpp_classes_call_cinch_keep_independent_state_and_destroy_once() {
     };
     assert!(cinch::driver::driver_opts(
         cinch::driver::Mode::Build,
-        &out.join("HostApiLibrary.cinch"),
+        &out.join("host-api-library.cinch"),
         Some(&library),
         &opts
     )
@@ -159,22 +218,35 @@ fn export_metadata_rejects_unsafe_or_ambiguous_shapes_before_output() {
     let mut invalid = json.clone();
     invalid["export_classes"][0]["fields"][0]["type"] = "I8".into();
     invalid["export_classes"][0]["fields"][0]["initial"] = 1000.into();
-    assert!(cxx::generate(&serde_json::from_value::<Bindings>(invalid).unwrap()).is_err());
+    assert!(generate_cxx(&invalid).is_err());
     let mut invalid = json.clone();
     invalid["export_classes"][0]["methods"][0]["name"] = "get_count".into();
-    assert!(cxx::generate(&serde_json::from_value::<Bindings>(invalid).unwrap()).is_err());
+    assert!(generate_cxx(&invalid).is_err());
     let mut invalid = json.clone();
     invalid["export_classes"][0]["methods"][0]["name"] = "create".into();
-    assert!(cxx::generate(&serde_json::from_value::<Bindings>(invalid).unwrap()).is_err());
+    assert!(generate_cxx(&invalid).is_err());
     let mut invalid = json;
-    invalid["exports"][0]["function"] = "Logic.add; injected".into();
-    assert!(cxx::generate(&serde_json::from_value::<Bindings>(invalid).unwrap()).is_err());
+    invalid["exports"][0]["function"] = "logic/add; injected".into();
+    assert!(generate_cxx(&invalid).is_err());
     let mut named = example();
-    named.exports[0].symbol = Some("native_add".into());
-    let generated = cinch::cxx::exports::extra_files(&named).unwrap();
-    assert!(generated["HostApiExports.cinch"].contains("foreign export ccall \"native_add\""));
-    assert!(generated["HostApi.h"].contains("native_add("));
-    let (api, _) = cxx::generate(&example()).unwrap();
+    named["exports"][0]["symbol"] = "native_add".into();
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("bindings.json");
+    let out = dir.path().join("out");
+    std::fs::write(&input, serde_json::to_string(&named).unwrap()).unwrap();
+    assert_eq!(
+        run_cxx_cli(&[
+            input.to_string_lossy().into_owned(),
+            "--out-dir".into(),
+            out.to_string_lossy().into_owned(),
+        ]),
+        0
+    );
+    let exports_cinch = std::fs::read_to_string(out.join("host-api/exports.cinch")).unwrap();
+    let header_h = std::fs::read_to_string(out.join("host-api.h")).unwrap();
+    assert!(exports_cinch.contains("foreign export ccall \"native_add\""));
+    assert!(header_h.contains("native_add("));
+    let (api, _) = generate_cxx(&example()).unwrap();
     assert!(api.contains("getCounterCount"));
 }
 
@@ -182,7 +254,7 @@ fn export_metadata_rejects_unsafe_or_ambiguous_shapes_before_output() {
 fn shared_build_rejects_main_and_linker_options_as_native_objects() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Main.cinch");
-    std::fs::write(&path, "module Main where\n  main :: Int\n  main = 0\n").unwrap();
+    std::fs::write(&path, common::cinch_corpus::source("cxx_exports", "shared_build_rejects_main_and_linker_options_as_native_objects")).unwrap();
     let opts = cinch::driver::DriverOptions {
         shared: true,
         ..Default::default()
@@ -216,11 +288,11 @@ fn godot_registers_classes_calls_cinch_and_releases_instances() {
         dir.path(),
         &[
             "bindings.json",
-            "GameLogic.cinch",
-            "ValueLogic.cinch",
-            "Mover.cinch",
-            "Tool.cinch",
-            "ResourceLogic.cinch",
+            "game-logic.cinch",
+            "value-logic.cinch",
+            "mover.cinch",
+            "tool.cinch",
+            "resource-logic.cinch",
             "mover.tscn",
             "signal_receiver.gd",
             "addons/cinch_verify/plugin.cfg",
@@ -233,7 +305,7 @@ fn godot_registers_classes_calls_cinch_and_releases_instances() {
     );
     let out = dir.path().join("build");
     assert_eq!(
-        cxx::cli(&[
+        run_cxx_cli(&[
             "build".into(),
             dir.path()
                 .join("bindings.json")
@@ -275,7 +347,7 @@ fn godot_registers_classes_calls_cinch_and_releases_instances() {
         .arg(dir.path())
         .args(["--quit-after", "200"]));
     assert_godot_clean(&output, "CINCH_GODOT_EDITOR_OK");
-    for script in ["Mover.cinch", "Tool.cinch", "ResourceLogic.cinch"] {
+    for script in ["mover.cinch", "tool.cinch", "resource-logic.cinch"] {
         assert_eq!(
             std::fs::read(dir.path().join(script)).unwrap(),
             std::fs::read(source.join(script)).unwrap(),
@@ -289,8 +361,8 @@ fn godot_registers_classes_calls_cinch_and_releases_instances() {
         native.path(),
         &[
             "bindings.json",
-            "GameLogic.cinch",
-            "ValueLogic.cinch",
+            "game-logic.cinch",
+            "value-logic.cinch",
             "Lifecycle.cpp",
             "project.godot",
             "main.tscn",
@@ -306,7 +378,7 @@ fn godot_registers_classes_calls_cinch_and_releases_instances() {
         .retain(|c| c.get("script").is_none());
     std::fs::write(&path, spec.to_string()).unwrap();
     assert_eq!(
-        cxx::cli(&[
+        run_cxx_cli(&[
             "build".into(),
             path.to_string_lossy().into_owned(),
             "--out-dir".into(),
@@ -324,7 +396,7 @@ func _enter_tree():
     call_deferred("verify")
 func verify():
     assert(ClassDB.class_exists("CinchSpinner"))
-    var helper = load("res://GameLogic.cinch")
+    var helper = load("res://game-logic.cinch")
     assert(helper is Script and helper.reload() == OK)
     assert(not helper.can_instantiate())
     EditorInterface.edit_script(helper)
@@ -363,48 +435,47 @@ fn assert_godot_clean(output: &std::process::Output, marker: &str) {
 #[test]
 fn godot_scripts_check_values_ownership_and_source_metadata_without_an_sdk() {
     let root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../examples/godot"));
-    let mut spec: Bindings =
-        serde_json::from_str(include_str!("../../examples/godot/bindings.json")).unwrap();
-    let mut implementation = String::new();
-    for path in &spec.sources {
-        implementation.push_str(&std::fs::read_to_string(root.join(path)).unwrap());
-        implementation.push('\n');
-    }
-    for class in &spec.export_classes {
-        if let Some(path) = &class.script {
-            let source = std::fs::read_to_string(root.join(path)).unwrap();
-            implementation.push_str(&source);
-            implementation.push('\n');
-            spec.script_sources.insert(path.clone(), source);
-        }
-    }
-    let (api, _) = cxx::generate(&spec).unwrap();
-    let extra = cxx::exports::extra_files(&spec).unwrap();
-    cinch::driver::check_sources(
-        &format!("{api}\n{implementation}\n{}", extra["GameApiExports.cinch"]),
-        "<godot bindings>",
-    )
-    .unwrap();
-    // Native Variant owners are linear too: copying gives a new owner; dropping is mandatory.
-    let bad = format!("{}\n  main :: Unit ->{{Foreign Cxx, IO}} I64\n  main _ = let v = gdVariantInt 42 in gdVariantAsInt v\n", api.replace("module GameApi where", "module Main where"));
+    let mut spec: Value = serde_json::from_str(&std::fs::read_to_string(root.join("bindings.json")).unwrap()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("gen");
+    assert_eq!(
+        run_cxx_cli(&[
+            root.join("bindings.json").to_string_lossy().into_owned(),
+            "--out-dir".into(),
+            out.to_string_lossy().into_owned(),
+        ]),
+        0
+    );
+    let mod_name = spec["module"].as_str().unwrap_or("");
+    let (api, _) = generate_cxx_in(Some(root), &spec).unwrap();
+    let bad = common::cinch_corpus::fill(&common::cinch_corpus::source("cxx_exports", "godot_scripts_check_values_ownership_and_source_metadata_without_an_sdk"), &[("_n_api", &(api).to_string())]);
     assert!(cinch::driver::check_sources(&bad, "<godot ownership>").is_err());
-    spec.godot = None;
-    assert!(cxx::generate(&spec)
+    let entry = out.join(format!("{mod_name}.cinch"));
+    if entry.is_file() {
+        cinch::driver::driver_opts(
+            cinch::driver::Mode::Check,
+            &entry,
+            None,
+            &cinch::driver::DriverOptions::default(),
+        )
+        .unwrap();
+    }
+    spec.as_object_mut().unwrap().remove("godot");
+    assert!(generate_cxx_in(Some(root), &spec)
         .unwrap_err()
-        .to_string()
         .contains("require godot"));
 }
 
 #[test]
 fn godot_script_paths_are_project_local_and_unique_before_output() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("Script.cinch"), "module Logic where\n").unwrap();
-    let original = serde_json::json!({"module":"Api", "godot":{}, "export_classes":[{"name":"Script", "cpp":"State", "base":"godot::Node", "script":"Script.cinch"}]});
+    std::fs::write(dir.path().join("script.cinch"), "\n").unwrap();
+    let original = serde_json::json!({"module":"api", "godot":{}, "export_classes":[{"name":"Script", "cpp":"State", "base":"godot::Node", "script":"script.cinch"}]});
     for script in [
         "../outside.cinch",
         "/absolute.cinch",
         "wrong.cpp",
-        "dir/../Script.cinch",
+        "dir/../script.cinch",
     ] {
         let mut spec = original.clone();
         spec["export_classes"][0]["script"] = script.into();
@@ -412,7 +483,7 @@ fn godot_script_paths_are_project_local_and_unique_before_output() {
         std::fs::write(&path, spec.to_string()).unwrap();
         let out = dir.path().join("generated");
         assert_ne!(
-            cxx::cli(&[
+            run_cxx_cli(&[
                 path.to_string_lossy().into_owned(),
                 "--out-dir".into(),
                 out.to_string_lossy().into_owned()
@@ -432,7 +503,7 @@ fn godot_script_paths_are_project_local_and_unique_before_output() {
     let path = dir.path().join("bindings.json");
     std::fs::write(&path, duplicate.to_string()).unwrap();
     assert_ne!(
-        cxx::cli(&[
+        run_cxx_cli(&[
             path.to_string_lossy().into_owned(),
             "--out-dir".into(),
             dir.path().join("generated").to_string_lossy().into_owned()
@@ -448,9 +519,9 @@ fn generating_from_a_relative_spec_path_works_without_a_source_parent_component(
         env!("CARGO_MANIFEST_DIR"),
         "/../examples/cxx/exports"
     ));
-    run(Command::new(env!("CARGO_BIN_EXE_cinch"))
+    run(Command::new(common::stage3_cli::stage3_compiler())
         .current_dir(root)
         .args(["cxx", "bindings.json", "--out-dir"])
         .arg(dir.path()));
-    assert!(dir.path().join("HostApi.hpp").is_file());
+    assert!(dir.path().join("host-api.hpp").is_file());
 }

@@ -1,0 +1,678 @@
+
+import data/list as list
+import algebra/semigroup
+import cinch/document
+import cinch/interface (u64-decimal)
+import data/bool
+import data/int
+import data/list (elem, lookup, reverse)
+import data/machine
+import data/nat (to-int, saturating-sub)
+import data/option (Option, None, Some)
+import data/result (Result, Ok, Err)
+import data/string (concat, concat-all, length, slice)
+import text/scan (string-split-on, string-starts-with, string-strip, string-words)
+import text/show (nat-to-string, int-to-string)
+import cinch/prim-verify/types (NAnd, NBoolConst, NBvBin, NBvCast, NBvCmp, NBvConcat, NBvConst, NBvExtract, NBvTri)
+import cinch/prim-verify/types (NBvUn, NEqBool, NFpBin, NFpCast, NFpCmp, NFpPred, NFpUn, NImplies, NIte, NNot, NOr, NVar, NXor, NatMap)
+import cinch/prim-verify/types (SemGraph, SemNode, TrustReceipt, graph-node, nat-u32, nat-u64, nm-delete, nm-empty, nm-insert)
+import cinch/prim-verify/types (nm-lookup, parse-nat-str, sem-type-width, semantics-id-llvm, u64-sign-bit)
+import cinch/prim-verify/llvm-sem (BlastState, MkBlastState, bb-add-ripple, bb-and, bb-const-bits, bb-const-bits-pair, bb-eq)
+import cinch/prim-verify/llvm-sem (bb-fresh-bits, bb-ite-vec, bb-neg-bits, bb-or, bb-vec-eq, bb-vec-slt, bb-vec-ult, bb-xor, bb-zip-map)
+import cinch/prim-verify/llvm-sem (drop-bits, last-bit, lit-false, lit-neg, lit-pos, lit-true, lit-var, repeat-bit, shift-left-const)
+import cinch/prim-verify/llvm-sem (shift-right-const, take-bits)
+import cinch/prim-verify/cdcl (LratAdd, LratDel, LratStep, SatModel, SatResult, SatUnknown, SatUnsat, eval-lit, join-int, parse-lrat-steps, prove-cnf-lrat, serialize-lrat-steps, verify-lrat, verify-lrat-text)
+
+export LratAdd, LratDel, LratStep, SatModel, SatResult, SatUnknown, SatUnsat, bb-node, cone-filter-clauses
+export format-counterexample, lookup-cached-proof, make-assumed-receipt, parse-lrat-steps
+export policy-allows-tier, policy-name-for, prove-cnf-lrat, serialize-lrat-steps, verify-lrat
+export verify-lrat-text
+
+bb-barrel-shift: String -> Nat -> list/List Int -> list/List Int -> Nat -> Nat -> BlastState -> (list/List Int, BlastState)
+bb-barrel-shift kind w cur amt-bits step bit-idx st =
+  if step >= w then (cur, st)
+  else case amt-bits of
+    list/Nil -> (cur, st)
+    list/Cons sb rest ->
+      let shifted =
+            if kind == "shl" then shift-left-const w step cur
+            else if kind == "ashr" then shift-right-const True w step cur
+            else shift-right-const False w step cur in
+      let (next, st1) = bb-ite-vec sb shifted cur st in
+      bb-barrel-shift kind w next rest (step * 2) (bit-idx + 1) st1
+
+-- Check if any bit above log2(w) in shift amount is nonzero; if so, full shift.
+bb-any-bit: list/List Int -> BlastState -> (Int, BlastState)
+bb-any-bit xs st = case xs of
+  list/Nil -> (lit-false, st)
+  list/Cons x rest ->
+    let (r, st1) = bb-any-bit rest st in bb-or x r st1
+
+bb-shift: String -> Nat -> list/List Int -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-shift kind w xs ys st =
+  let (res1, st1) = bb-barrel-shift kind w xs ys 1 0 st in
+  let (w-bits, st2) = (bb-const-bits w (nat-u64 w), st1) in
+  let (ge-w, st3) = bb-vec-ult ys w-bits st2 in
+  let fill = if kind == "ashr" then last-bit xs else lit-false in
+  bb-ite-vec ge-w res1 (repeat-bit w fill) st3
+
+-- Schoolbook shift-and-add multiplier skipping constant-zero multiplier bits.
+bb-mul-loop: Nat -> Nat -> list/List Int -> list/List Int -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-mul-loop w i xs ys acc st = case ys of
+  list/Nil -> (acc, st)
+  list/Cons yb yrest ->
+    if yb == lit-false then bb-mul-loop w (i + 1) xs yrest acc st
+    else
+      let partial = shift-left-const w i xs in
+      let (gated, st1) = bb-ite-vec yb partial (repeat-bit w lit-false) st in
+      case bb-add-ripple acc gated lit-false st1 of
+        (next-acc, cout, st2) -> bb-mul-loop w (i + 1) xs yrest next-acc st2
+
+bb-bswap: Nat -> list/List Int -> list/List Int
+bb-bswap w xs =
+  if w <= 8 then xs
+  else bb-bswap (saturating-sub w 8) (drop-bits 8 xs) <> take-bits 8 xs
+
+-- Add two bitvectors (padding shorter with false) and append the carry-out bit.
+bb-add-wide: list/List Int -> list/List Int -> Int -> BlastState -> (list/List Int, BlastState)
+bb-add-wide xs ys cin st = case (xs, ys) of
+  (list/Nil, list/Nil) -> ([cin], st)
+  (list/Cons x xr, list/Nil) ->
+    let (s, st1) = bb-xor x cin st in
+    let (c, st2) = bb-and x cin st1 in
+    let (rest, st3) = bb-add-wide xr list/Nil c st2 in
+    (list/Cons s rest, st3)
+  (list/Nil, list/Cons y yr) ->
+    let (s, st1) = bb-xor y cin st in
+    let (c, st2) = bb-and y cin st1 in
+    let (rest, st3) = bb-add-wide list/Nil yr c st2 in
+    (list/Cons s rest, st3)
+  (list/Cons x xr, list/Cons y yr) ->
+    let (ab, st1) = bb-xor x y st in
+    let (s, st2) = bb-xor ab cin st1 in
+    let (c1, st3) = bb-and x y st2 in
+    let (c2, st4) = bb-and ab cin st3 in
+    let (cout, st5) = bb-or c1 c2 st4 in
+    let (rest, st6) = bb-add-wide xr yr cout st5 in
+    (list/Cons s rest, st6)
+
+bb-ctpop-init: list/List Int -> list/List (list/List Int)
+bb-ctpop-init xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons b rest -> list/Cons [b] (bb-ctpop-init rest)
+
+bb-ctpop-pair: list/List (list/List Int) -> BlastState -> (list/List (list/List Int), BlastState)
+bb-ctpop-pair layer st = case layer of
+  list/Nil -> (list/Nil, st)
+  list/Cons single list/Nil -> (list/Cons single list/Nil, st)
+  list/Cons a (list/Cons b rest) ->
+    let (sum, st1) = bb-add-wide a b lit-false st in
+    let (more, st2) = bb-ctpop-pair rest st1 in
+    (list/Cons sum more, st2)
+
+#[diverges]
+bb-ctpop-reduce: list/List (list/List Int) -> BlastState -> (list/List Int, BlastState)
+bb-ctpop-reduce layer st = case layer of
+  list/Nil -> (list/Nil, st)
+  list/Cons only list/Nil -> (only, st)
+  other ->
+    let (next, st1) = bb-ctpop-pair layer st in
+    bb-ctpop-reduce next st1
+
+pad-bits-to: Nat -> list/List Int -> list/List Int
+pad-bits-to w xs =
+  if w == 0 then list/Nil
+  else case xs of
+    list/Nil -> repeat-bit w lit-false
+    list/Cons b rest -> list/Cons b (pad-bits-to (saturating-sub w 1) rest)
+
+-- Balanced binary adder-tree population count (O(w) 1-bit adders total).
+bb-ctpop: Nat -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-ctpop w xs st =
+  if w == 0 then (list/Nil, st)
+  else
+    let (sum, st1) = bb-ctpop-reduce (bb-ctpop-init xs) st in
+    (pad-bits-to w sum, st1)
+
+bb-cttz-from: Nat -> Nat -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-cttz-from w idx xs st = case xs of
+  list/Nil -> (bb-const-bits w (nat-u64 w), st)
+  list/Cons b rest ->
+    let (more, st1) = bb-cttz-from w (idx + 1) rest st in
+    bb-ite-vec b (bb-const-bits w (nat-u64 idx)) more st1
+
+-- Exact GF(2) carry-less multiplication bit-blaster (64x64 -> 128, zero carries).
+bb-nth-bit: Nat -> list/List Int -> Int
+bb-nth-bit i xs = case xs of
+  list/Nil -> lit-false
+  list/Cons h t -> if i == 0 then h else bb-nth-bit (saturating-sub i 1) t
+
+bb-clmul-bit-loop: Nat -> Nat -> Nat -> list/List Int -> list/List Int -> Int -> BlastState -> (Int, BlastState)
+bb-clmul-bit-loop k i i-end la lb acc st =
+  if i > i-end then (acc, st)
+  else
+    let ai = bb-nth-bit i la in
+    let bj = bb-nth-bit (saturating-sub k i) lb in
+    let (prod, st1) = bb-and ai bj st in
+    let (acc1, st2) = bb-xor acc prod st1 in
+    bb-clmul-bit-loop k (i + 1) i-end la lb acc1 st2
+
+bb-clmul-loop: Nat -> Nat -> list/List Int -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-clmul-loop k out-w la lb st =
+  if k >= out-w then (list/Nil, st)
+  else
+    let i-start = if k >= 63 then saturating-sub k 63 else 0 in
+    let i-end = if k < 63 then k else 63 in
+    let (bit, st1) = bb-clmul-bit-loop k i-start i-end la lb lit-false st in
+    let (more, st2) = bb-clmul-loop (k + 1) out-w la lb st1 in
+    (list/Cons bit more, st2)
+
+bb-aes-core: String -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-aes-core op bits st =
+  let key = concat-all [op, ":", join-int bits] in
+  case st of
+    MkBlastState nv nc cs memo vbits ac xc ic aesc ->
+      case lookup key aesc of
+        Some cached -> (cached, st)
+        None ->
+          let (fresh, st1) = bb-fresh-bits 128 st in
+          case st1 of
+            MkBlastState nv1 nc1 cs1 memo1 vbits1 ac1 xc1 ic1 aesc1 ->
+              (fresh, MkBlastState nv1 nc1 cs1 memo1 vbits1 ac1 xc1 ic1 (list/Cons (key, fresh) aesc1))
+
+-- Exact 16-byte SIMD table lookup bit-blaster (`BvShuffle16`).
+bb-split-bytes: Nat -> list/List Int -> list/List (list/List Int)
+bb-split-bytes count xs =
+  if count == 0 then list/Nil
+  else list/Cons (take-bits 8 xs) (bb-split-bytes (saturating-sub count 1) (drop-bits 8 xs))
+
+bb-mux-pair-level: Int -> list/List (list/List Int) -> BlastState -> (list/List (list/List Int), BlastState)
+bb-mux-pair-level sel bytes st = case bytes of
+  list/Cons b0 (list/Cons b1 rest) ->
+    let (chosen, st1) = bb-ite-vec sel b1 b0 st in
+    let (more, st2) = bb-mux-pair-level sel rest st1 in
+    (list/Cons chosen more, st2)
+  other -> (other, st)
+
+bb-and-scalar: Int -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-and-scalar mask xs st = case xs of
+  list/Nil -> (list/Nil, st)
+  list/Cons h t ->
+    let (b, st1) = bb-and h mask st in
+    let (more, st2) = bb-and-scalar mask t st1 in
+    (list/Cons b more, st2)
+
+bb-shuffle16-lane: list/List (list/List Int) -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-shuffle16-lane tbl-bytes idx-byte st =
+  let b0 = bb-nth-bit 0 idx-byte in
+  let b1 = bb-nth-bit 1 idx-byte in
+  let b2 = bb-nth-bit 2 idx-byte in
+  let b3 = bb-nth-bit 3 idx-byte in
+  let b4 = bb-nth-bit 4 idx-byte in
+  let b5 = bb-nth-bit 5 idx-byte in
+  let b6 = bb-nth-bit 6 idx-byte in
+  let b7 = bb-nth-bit 7 idx-byte in
+  let (hi45, st1) = bb-or b4 b5 st in
+  let (hi67, st2) = bb-or b6 b7 st1 in
+  let (oob, st3) = bb-or hi45 hi67 st2 in
+  let in-range = lit-neg oob in
+  let (l0, st4) = bb-mux-pair-level b0 tbl-bytes st3 in
+  let (l1, st5) = bb-mux-pair-level b1 l0 st4 in
+  let (l2, st6) = bb-mux-pair-level b2 l1 st5 in
+  let (l3, st7) = bb-mux-pair-level b3 l2 st6 in
+  case l3 of
+    list/Cons sel _ -> bb-and-scalar in-range sel st7
+    list/Nil -> (repeat-bit 8 lit-false, st7)
+
+bb-shuffle16-lanes: list/List (list/List Int) -> list/List (list/List Int) -> BlastState -> (list/List Int, BlastState)
+bb-shuffle16-lanes tbl-bytes idx-bytes st = case idx-bytes of
+  list/Nil -> (list/Nil, st)
+  list/Cons ib rest ->
+    let (out-b, st1) = bb-shuffle16-lane tbl-bytes ib st in
+    let (more, st2) = bb-shuffle16-lanes tbl-bytes rest st1 in
+    (out-b <> more, st2)
+
+bb-shuffle16: list/List Int -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-shuffle16 tbl idx st =
+  bb-shuffle16-lanes (bb-split-bytes 16 tbl) (bb-split-bytes 16 idx) st
+
+-- Exact reflected Castagnoli CRC32C (`0x82F63B78`) bit-blaster for 8/32/64-bit data.
+crc32c-poly-bit: Nat -> Bool
+crc32c-poly-bit bit =
+  if bit >= 32 then False
+  else not (eq-u64 (bit-and-u64 (wrapping-shr-u64 0x82F63B78 (nat-u32 bit)) 1) 0)
+
+bb-crc32c-init: Nat -> Nat -> Nat -> list/List Int -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-crc32c-init bit reg-w dbits acc data-bits st =
+  if bit >= reg-w then (list/Nil, st)
+  else
+    let ab = if bit < 32 then bb-nth-bit bit acc else lit-false in
+    let db = if bit < dbits then bb-nth-bit bit data-bits else lit-false in
+    let (x, st1) = bb-xor ab db st in
+    let (more, st2) = bb-crc32c-init (bit + 1) reg-w dbits acc data-bits st1 in
+    (list/Cons x more, st2)
+
+bb-crc32c-step-bits: Nat -> Int -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-crc32c-step-bits bit lsb shifted-rest st = case shifted-rest of
+  list/Nil ->
+    let (b, st1) = if crc32c-poly-bit bit then bb-xor lit-false lsb st else (lit-false, st) in
+    ([b], st1)
+  list/Cons sh more ->
+    let (b, st1) = if crc32c-poly-bit bit then bb-xor sh lsb st else (sh, st) in
+    let (rest, st2) = bb-crc32c-step-bits (bit + 1) lsb more st1 in
+    (list/Cons b rest, st2)
+
+bb-crc32c-steps: Nat -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-crc32c-steps remaining c st =
+  if remaining == 0 then (c, st)
+  else case c of
+    list/Nil -> (list/Nil, st)
+    list/Cons lsb tail ->
+      let (next, st1) = bb-crc32c-step-bits 0 lsb tail st in
+      bb-crc32c-steps (saturating-sub remaining 1) next st1
+
+bb-crc32c: Nat -> list/List Int -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-crc32c dbits acc data-bits st =
+  let reg-w = if dbits > 32 then dbits else 32 in
+  let (c0, st1) = bb-crc32c-init 0 reg-w dbits acc data-bits st in
+  let (c-end, st2) = bb-crc32c-steps dbits c0 st1 in
+  (take-bits 32 c-end, st2)
+
+#[diverges]
+bb-node: Nat -> SemGraph -> BlastState -> Result String (list/List Int, BlastState)
+bb-node id g st = case st of
+  MkBlastState nv nc cs memo vbits ac xc ic aesc ->
+    case nm-lookup id memo of
+      Some cached -> Ok (cached, st)
+      None -> case graph-node id g of
+        None -> Err "missing semantic node during bit-blasting"
+        Some node -> case bb-node-uncached node g st of
+          Err e -> Err e
+          Ok (bits, st1) -> case st1 of
+            MkBlastState nv1 nc1 cs1 memo1 vbits1 ac1 xc1 ic1 aesc1 ->
+              Ok (bits, MkBlastState nv1 nc1 cs1 (nm-insert id bits memo1) vbits1 ac1 xc1 ic1 aesc1)
+
+#[diverges]
+bb-node-uncached: SemNode -> SemGraph -> BlastState -> Result String (list/List Int, BlastState)
+bb-node-uncached node g st = case node of
+  NBoolConst b -> Ok ([if b then lit-true else lit-false], st)
+  NBvConst w lo hi -> Ok (bb-const-bits-pair w lo hi, st)
+  NVar idx ty nm ->
+    let w = sem-type-width ty in
+    let (bits, st1) = bb-fresh-bits w st in
+    case st1 of
+      MkBlastState nv nc cs memo vbits ac xc ic aesc ->
+        Ok (bits, MkBlastState nv nc cs memo (list/Cons (idx, nm, bits) vbits) ac xc ic aesc)
+  NNot a -> case bb-node a g st of
+    Err e -> Err e
+    Ok (list/Cons la list/Nil, st1) -> Ok ([lit-neg la], st1)
+    other -> Err "NNot expects 1-bit operand"
+  NAnd a b -> case bb-node a g st of
+    Err e -> Err e
+    Ok (list/Cons la list/Nil, st1) -> case bb-node b g st1 of
+      Err e -> Err e
+      Ok (list/Cons lb list/Nil, st2) -> let (r, st3) = bb-and la lb st2 in Ok ([r], st3)
+      other -> Err "NAnd expects 1-bit rhs"
+    other -> Err "NAnd expects 1-bit lhs"
+  NOr a b -> case bb-node a g st of
+    Err e -> Err e
+    Ok (list/Cons la list/Nil, st1) -> case bb-node b g st1 of
+      Err e -> Err e
+      Ok (list/Cons lb list/Nil, st2) -> let (r, st3) = bb-or la lb st2 in Ok ([r], st3)
+      other -> Err "NOr expects 1-bit rhs"
+    other -> Err "NOr expects 1-bit lhs"
+  NXor a b -> case bb-node a g st of
+    Err e -> Err e
+    Ok (list/Cons la list/Nil, st1) -> case bb-node b g st1 of
+      Err e -> Err e
+      Ok (list/Cons lb list/Nil, st2) -> let (r, st3) = bb-xor la lb st2 in Ok ([r], st3)
+      other -> Err "NXor expects 1-bit rhs"
+    other -> Err "NXor expects 1-bit lhs"
+  NImplies a b -> case bb-node a g st of
+    Err e -> Err e
+    Ok (list/Cons la list/Nil, st1) -> case bb-node b g st1 of
+      Err e -> Err e
+      Ok (list/Cons lb list/Nil, st2) -> let (r, st3) = bb-or (lit-neg la) lb st2 in Ok ([r], st3)
+      other -> Err "NImplies expects 1-bit rhs"
+    other -> Err "NImplies expects 1-bit lhs"
+  NEqBool a b -> case bb-node a g st of
+    Err e -> Err e
+    Ok (list/Cons la list/Nil, st1) -> case bb-node b g st1 of
+      Err e -> Err e
+      Ok (list/Cons lb list/Nil, st2) -> let (r, st3) = bb-eq la lb st2 in Ok ([r], st3)
+      other -> Err "NEqBool expects 1-bit rhs"
+    other -> Err "NEqBool expects 1-bit lhs"
+  NIte c t e -> case bb-node c g st of
+    Err err -> Err err
+    Ok (list/Cons lc list/Nil, st1) -> case bb-node t g st1 of
+      Err err -> Err err
+      Ok (lt, st2) -> case bb-node e g st2 of
+        Err err -> Err err
+        Ok (le, st3) -> Ok (bb-ite-vec lc lt le st3)
+    other -> Err "NIte expects 1-bit condition"
+  NBvUn op w a -> case bb-node a g st of
+    Err e -> Err e
+    Ok (la, st1) ->
+      if op == "bswap" then Ok (bb-bswap w la, st1)
+      else if op == "bitreverse" then Ok (reverse la, st1)
+      else if op == "ctpop" then Ok (bb-ctpop w la st1)
+      else if op == "cttz" then Ok (bb-cttz-from w 0 la st1)
+      else if op == "ctlz" then Ok (bb-cttz-from w 0 (reverse la) st1)
+      else if op == "aes-enc-core" || op == "aes-enc-last-core" || op == "aes-dec-core" || op == "aes-dec-last-core" then
+        Ok (bb-aes-core op la st1)
+      else Err (concat "unsupported unary bv op in bit-blaster: " op)
+  NBvBin op w a b -> case bb-node a g st of
+    Err e -> Err e
+    Ok (la, st1) -> case bb-node b g st1 of
+      Err e -> Err e
+      Ok (lb, st2) ->
+        if op == "add" then
+          case bb-add-ripple la lb lit-false st2 of (s, c, st3) -> Ok (s, st3)
+        else if op == "sub" then
+          case bb-add-ripple la (bb-neg-bits lb) lit-true st2 of (s, c, st3) -> Ok (s, st3)
+        else if op == "and" then Ok (bb-zip-map bb-and la lb st2)
+        else if op == "or" then Ok (bb-zip-map bb-or la lb st2)
+        else if op == "xor" then Ok (bb-zip-map bb-xor la lb st2)
+        else if op == "clmul" then Ok (bb-clmul-loop 0 128 la lb st2)
+        else if op == "shuffle16" then Ok (bb-shuffle16 la lb st2)
+        else if op == "crc32c_8" then Ok (bb-crc32c 8 la lb st2)
+        else if op == "crc32c_32" then Ok (bb-crc32c 32 la lb st2)
+        else if op == "crc32c_64" then Ok (bb-crc32c 64 la lb st2)
+        else if op == "shl" || op == "lshr" || op == "ashr" then Ok (bb-shift op w la lb st2)
+        else if op == "mul" && w <= 64 then Ok (bb-mul-loop w 0 la lb (repeat-bit w lit-false) st2)
+        else if op == "umin" then
+          let (lt, st3) = bb-vec-ult la lb st2 in Ok (bb-ite-vec lt la lb st3)
+        else if op == "umax" then
+          let (lt, st3) = bb-vec-ult la lb st2 in Ok (bb-ite-vec lt lb la st3)
+        else if op == "smin" then
+          let (lt, st3) = bb-vec-slt la lb st2 in Ok (bb-ite-vec lt la lb st3)
+        else if op == "smax" then
+          let (lt, st3) = bb-vec-slt la lb st2 in Ok (bb-ite-vec lt lb la st3)
+        else if op == "uadd_sat" then
+          case bb-add-ripple la lb lit-false st2 of
+            (sum, cout, st3) -> Ok (bb-ite-vec cout (repeat-bit w lit-true) sum st3)
+        else if op == "usub_sat" then
+          case bb-add-ripple la (bb-neg-bits lb) lit-true st2 of
+            (diff, cout, st3) -> Ok (bb-ite-vec cout diff (repeat-bit w lit-false) st3)
+        else if op == "sadd_sat" then
+          case bb-add-ripple la lb lit-false st2 of
+            (sum, cout, st3) ->
+              let sa = last-bit la in
+              let sb = last-bit lb in
+              let sr = last-bit sum in
+              let (same-in, st4) = bb-eq sa sb st3 in
+              let (diff-out, st5) = bb-xor sa sr st4 in
+              let (ov, st6) = bb-and same-in diff-out st5 in
+              let smin-bits = bb-const-bits w (u64-sign-bit w) in
+              let smax-bits = bb-const-bits w (wrapping-sub-u64 (u64-sign-bit w) 1) in
+              let (clamped, st7) = bb-ite-vec sa smin-bits smax-bits st6 in
+              Ok (bb-ite-vec ov clamped sum st7)
+        else if op == "ssub_sat" then
+          case bb-add-ripple la (bb-neg-bits lb) lit-true st2 of
+            (diff, cout, st3) ->
+              let sa = last-bit la in
+              let sb = last-bit lb in
+              let sr = last-bit diff in
+              let (diff-in, st4) = bb-xor sa sb st3 in
+              let (diff-out, st5) = bb-xor sa sr st4 in
+              let (ov, st6) = bb-and diff-in diff-out st5 in
+              let smin-bits = bb-const-bits w (u64-sign-bit w) in
+              let smax-bits = bb-const-bits w (wrapping-sub-u64 (u64-sign-bit w) 1) in
+              let (clamped, st7) = bb-ite-vec sa smin-bits smax-bits st6 in
+              Ok (bb-ite-vec ov clamped diff st7)
+        else Err (concat "requires external SMT solver for bv op: " op)
+  NBvCmp pred w a b -> case bb-node a g st of
+    Err e -> Err e
+    Ok (la, st1) -> case bb-node b g st1 of
+      Err e -> Err e
+      Ok (lb, st2) ->
+        case pred of
+          "eq" -> let (r, st3) = bb-vec-eq la lb st2 in Ok ([r], st3)
+          "ne" -> let (r, st3) = bb-vec-eq la lb st2 in Ok ([lit-neg r], st3)
+          "ult" -> let (r, st3) = bb-vec-ult la lb st2 in Ok ([r], st3)
+          "ugt" -> let (r, st3) = bb-vec-ult lb la st2 in Ok ([r], st3)
+          "ule" -> let (r, st3) = bb-vec-ult lb la st2 in Ok ([lit-neg r], st3)
+          "uge" -> let (r, st3) = bb-vec-ult la lb st2 in Ok ([lit-neg r], st3)
+          "slt" -> let (r, st3) = bb-vec-slt la lb st2 in Ok ([r], st3)
+          "sgt" -> let (r, st3) = bb-vec-slt lb la st2 in Ok ([r], st3)
+          "sle" -> let (r, st3) = bb-vec-slt lb la st2 in Ok ([lit-neg r], st3)
+          "sge" -> let (r, st3) = bb-vec-slt la lb st2 in Ok ([lit-neg r], st3)
+          _ -> Err (concat "unsupported icmp predicate " pred)
+  NBvCast op fw tw a -> case bb-node a g st of
+    Err e -> Err e
+    Ok (la, st1) ->
+      if op == "trunc" || tw < fw then Ok (take-bits tw la, st1)
+      else if op == "zext" then Ok (la <> repeat-bit (saturating-sub tw fw) lit-false, st1)
+      else if op == "sext" then Ok (la <> repeat-bit (saturating-sub tw fw) (last-bit la), st1)
+      else Ok (la, st1)
+  NBvExtract hi lo a -> case bb-node a g st of
+    Err e -> Err e
+    Ok (la, st1) -> Ok (take-bits (saturating-sub (hi + 1) lo) (drop-bits lo la), st1)
+  NBvConcat hi lo -> case bb-node lo g st of
+    Err e -> Err e
+    Ok (lb, st1) -> case bb-node hi g st1 of
+      Err e -> Err e
+      Ok (la, st2) -> Ok (lb <> la, st2)
+  NBvTri op w a b c ->
+    if op == "fshl" || op == "fshr" then
+      case bb-pow2-log w of
+        None -> Err (concat "non-power-of-two funnel shift width for " op)
+        Some log-w -> case bb-node a g st of
+          Err e -> Err e
+          Ok (la, st1) -> case bb-node b g st1 of
+            Err e -> Err e
+            Ok (lb, st2) -> case bb-node c g st2 of
+              Err e -> Err e
+              Ok (ls, st3) ->
+                let is-left = op == "fshl" in
+                let (wide, st4) = bb-funnel-stages is-left (w + w) 0 log-w 1 ls (lb <> la) st3 in
+                Ok (if is-left then drop-bits w wide else take-bits w wide, st4)
+    else Err (concat "requires external SMT solver for ternary op: " op)
+  NFpCast op fw tw a ->
+    if op == "bitcast" && fw == tw then bb-node a g st
+    else Err (concat "floating-point cast requires an external SMT solver: " op)
+  NFpUn op w a -> case bb-node a g st of
+    Err e -> Err e
+    Ok (la, st1) ->
+      if op == "fneg" then Ok (bb-set-last-bit (lit-neg (last-bit la)) la, st1)
+      else if string-starts-with "@llvm.fabs." op then Ok (bb-set-last-bit lit-false la, st1)
+      else Err (concat "floating-point unary op requires an external SMT solver: " op)
+  NFpBin op w a b ->
+    if string-starts-with "@llvm.copysign." op then
+      case bb-node a g st of
+        Err e -> Err e
+        Ok (la, st1) -> case bb-node b g st1 of
+          Err e -> Err e
+          Ok (lb, st2) -> Ok (bb-set-last-bit (last-bit lb) la, st2)
+    else Err (concat "floating-point binary op requires an external SMT solver: " op)
+  NFpPred op w a -> case bb-node a g st of
+    Err e -> Err e
+    Ok (la, st1) ->
+      if op == "isNaN" then let (r, st2) = bb-fp-is-nan w la st1 in Ok ([r], st2)
+      else if op == "isFinite" then let (r, st2) = bb-fp-is-finite w la st1 in Ok ([r], st2)
+      else Err (concat "unsupported fp predicate: " op)
+  NFpCmp pred w a b -> case bb-node a g st of
+    Err e -> Err e
+    Ok (la, st1) -> case bb-node b g st1 of
+      Err e -> Err e
+      Ok (lb, st2) -> let (r, st3) = bb-fp-cmp pred w la lb st2 in Ok ([r], st3)
+
+bb-pow2-log: Nat -> Option Nat
+bb-pow2-log w =
+  if w == 1 then Some 0
+  else if w == 2 then Some 1
+  else if w == 4 then Some 2
+  else if w == 8 then Some 3
+  else if w == 16 then Some 4
+  else if w == 32 then Some 5
+  else if w == 64 then Some 6
+  else if w == 128 then Some 7
+  else if w == 256 then Some 8
+  else None
+
+bb-funnel-stages: Bool -> Nat -> Nat -> Nat -> Nat -> list/List Int -> list/List Int -> BlastState -> (list/List Int, BlastState)
+bb-funnel-stages is-left ww step log-w amt s-bits wide st =
+  if step >= log-w then (wide, st)
+  else case s-bits of
+    list/Nil -> (wide, st)
+    list/Cons bit s-rest ->
+      let shifted = if is-left then shift-left-const ww amt wide else shift-right-const False ww amt wide in
+      let (next-wide, st1) = bb-ite-vec bit shifted wide st in
+      bb-funnel-stages is-left ww (step + 1) log-w (amt + amt) s-rest next-wide st1
+
+bb-set-last-bit: Int -> list/List Int -> list/List Int
+bb-set-last-bit bit xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons _ list/Nil -> list/Cons bit list/Nil
+  list/Cons h t -> list/Cons h (bb-set-last-bit bit t)
+
+bb-all-bits: list/List Int -> BlastState -> (Int, BlastState)
+bb-all-bits xs st = case xs of
+  list/Nil -> (lit-true, st)
+  list/Cons x rest ->
+    let (r, st1) = bb-all-bits rest st in bb-and x r st1
+
+bb-fp-exp-all1: Nat -> list/List Int -> BlastState -> (Int, BlastState)
+bb-fp-exp-all1 w bits st =
+  let (sig-w, exp-w) = if w == 32 then (23, 8) else (52, 11) in
+  bb-all-bits (take-bits exp-w (drop-bits sig-w bits)) st
+
+bb-fp-is-nan: Nat -> list/List Int -> BlastState -> (Int, BlastState)
+bb-fp-is-nan w bits st =
+  let sig-w = if w == 32 then 23 else 52 in
+  let (exp1, st1) = bb-fp-exp-all1 w bits st in
+  let (sig-nz, st2) = bb-any-bit (take-bits sig-w bits) st1 in
+  bb-and exp1 sig-nz st2
+
+bb-fp-is-finite: Nat -> list/List Int -> BlastState -> (Int, BlastState)
+bb-fp-is-finite w bits st =
+  let (exp1, st1) = bb-fp-exp-all1 w bits st in
+  (lit-neg exp1, st1)
+
+bb-fp-cmp: String -> Nat -> list/List Int -> list/List Int -> BlastState -> (Int, BlastState)
+bb-fp-cmp pred w la lb st =
+  if pred == "false" then (lit-false, st)
+  else if pred == "true" then (lit-true, st)
+  else
+    let (na, st1) = bb-fp-is-nan w la st in
+    let (nb, st2) = bb-fp-is-nan w lb st1 in
+    let (uno, st3) = bb-or na nb st2 in
+    let ord = lit-neg uno in
+    if pred == "ord" then (ord, st3)
+    else if pred == "uno" then (uno, st3)
+    else
+      let mag-w = saturating-sub w 1 in
+      let mag-a = take-bits mag-w la in
+      let mag-b = take-bits mag-w lb in
+      let sa = last-bit la in
+      let sb = last-bit lb in
+      let (nza, st4) = bb-any-bit mag-a st3 in
+      let (nzb, st5) = bb-any-bit mag-b st4 in
+      let (both-z, st6) = bb-and (lit-neg nza) (lit-neg nzb) st5 in
+      let (bits-eq, st7) = bb-vec-eq la lb st6 in
+      let (val-eq, st8) = bb-or both-z bits-eq st7 in
+      let (mag-lt, st9) = bb-vec-ult mag-a mag-b st8 in
+      let (mag-gt, st10) = bb-vec-ult mag-b mag-a st9 in
+      let (an-bp, st11) = bb-and sa (lit-neg sb) st10 in
+      let (np-lt, st12) = bb-and an-bp (lit-neg both-z) st11 in
+      let (both-pos, st13) = bb-and (lit-neg sa) (lit-neg sb) st12 in
+      let (bp-lt, st14) = bb-and both-pos mag-lt st13 in
+      let (both-neg, st15) = bb-and sa sb st14 in
+      let (bn-lt, st16) = bb-and both-neg mag-gt st15 in
+      let (t1, st17) = bb-or np-lt bp-lt st16 in
+      let (val-lt, st18) = bb-or t1 bn-lt st17 in
+      let (val-le, st19) = bb-or val-lt val-eq st18 in
+      let val-gt = lit-neg val-le
+          val-ge = lit-neg val-lt
+          val-ne = lit-neg val-eq
+      in case pred of
+        "oeq" -> bb-and ord val-eq st19
+        "ogt" -> bb-and ord val-gt st19
+        "oge" -> bb-and ord val-ge st19
+        "olt" -> bb-and ord val-lt st19
+        "ole" -> bb-and ord val-le st19
+        "one" -> bb-and ord val-ne st19
+        "ueq" -> bb-or uno val-eq st19
+        "ugt" -> bb-or uno val-gt st19
+        "uge" -> bb-or uno val-ge st19
+        "ult" -> bb-or uno val-lt st19
+        "ule" -> bb-or uno val-le st19
+        _ -> bb-or uno val-ne st19
+
+-- Section 8 (LRAT kernel & CDCL solver) lives in `cinch/prim-verify/cdcl`.
+
+eval-model-bits: list/List Int -> Nat -> NatMap Int -> U64
+eval-model-bits bits i model = case bits of
+  list/Nil -> 0
+  list/Cons l rest ->
+    let rest-val = eval-model-bits rest (i + 1) model in
+    if eval-lit l model == 1 then
+      bit-or-u64 rest-val (wrapping-shl-u64 1 (nat-u32 i))
+    else rest-val
+
+format-counterexample: list/List (Nat, String, list/List Int) -> NatMap Int -> String
+format-counterexample vbits model = case vbits of
+  list/Nil -> ""
+  list/Cons (idx, nm, bits) list/Nil -> concat-all [nm, " = ", u64-decimal (eval-model-bits bits 0 model)]
+  list/Cons (idx, nm, bits) rest -> concat-all [nm, " = ", u64-decimal (eval-model-bits bits 0 model), ", ", format-counterexample rest model]
+
+-- ==========================================================================
+-- 9. Top-Level Pluggable Obligation & Policy Orchestrator
+-- ==========================================================================
+
+policy-allows-tier: Bool -> String -> String -> Bool
+policy-allows-tier is-jpl verify-mode tier =
+  if verify-mode == "lax" then True
+  else if verify-mode == "strict" || is-jpl then tier == "kernel-cert"
+  else elem tier ["kernel-cert", "compiled-cert", "smt-verified"]
+
+policy-name-for: Bool -> String -> String
+policy-name-for is-jpl verify-mode =
+  if verify-mode == "lax" then "lax"
+  else if verify-mode == "strict" then "strict"
+  else if is-jpl then "jpl"
+  else "dev"
+
+make-assumed-receipt: String -> String -> String -> TrustReceipt
+make-assumed-receipt goal-hash checker-id reason =
+  TrustReceipt {
+    goal-hash = goal-hash,
+    semantics-id = semantics-id-llvm,
+    prover-id = "none",
+    checker-id = checker-id,
+    tier = "assumed",
+    evidence-format = "none",
+    evidence-hash = "none",
+    verdict = reason,
+    tcb = [checker-id, semantics-id-llvm],
+    evidence-payload = "",
+  }
+
+lookup-cached-proof: String -> list/List (String, String) -> Option String
+lookup-cached-proof key entries = case entries of
+  list/Nil -> None
+  list/Cons (k, v) rest -> if key == k then Some v else lookup-cached-proof key rest
+
+clause-max-var: list/List Int -> Nat -> Nat
+clause-max-var lits acc = case lits of
+  list/Nil -> acc
+  list/Cons l rest ->
+    let v = lit-var l in
+    clause-max-var rest (if v > acc then v else acc)
+
+mark-lits-active: list/List Int -> NatMap Bool -> NatMap Bool
+mark-lits-active lits active = case lits of
+  list/Nil -> active
+  list/Cons l rest -> mark-lits-active rest (nm-insert (lit-var l) True active)
+
+-- Single reverse-topological pass over `rev-clauses` keeping only Tseitin
+-- clauses in the exact cone of influence of `active`.
+cone-filter-clauses: list/List (Nat, list/List Int) -> NatMap Bool -> list/List (Nat, list/List Int) -> list/List (Nat, list/List Int)
+cone-filter-clauses cs active acc = case cs of
+  list/Nil -> reverse acc
+  list/Cons (cid, lits) rest ->
+    let mv = clause-max-var lits 0 in
+    case nm-lookup mv active of
+      Some True -> cone-filter-clauses rest (mark-lits-active lits active) (list/Cons (cid, lits) acc)
+      other -> cone-filter-clauses rest active acc
+

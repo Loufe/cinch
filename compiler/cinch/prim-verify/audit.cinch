@@ -1,0 +1,634 @@
+-- | cinch/prim-verify/audit: obligation extraction, formal verification,
+-- unsafe boundary contract auditing, and cache-line isolation auditing
+-- for `cinch verify-prims`.
+
+import algebra/semigroup ((<>))
+import cinch/ast (
+  DPrim, Decl, EApp, ECon, ELitInt, ELitStr, EVar, Expr, Module, PrimBody, RewriteJustification,
+  RewriteTerm, TApp, TForall, TFun, TFunEff, TName, TNamed, TRefined, TUsageArrow, TUsing, TypeExpr,
+  module-decls
+)
+import cinch/ast as ast
+import cinch/document (
+  JArr, JArrEnd, JBool, JNum, JObj, JObjEnd, JStr, Json, ordered-json-bytes, parse-json
+)
+import cinch/prim-verify (
+  CacheLineField, CacheLineStructLayout, MkCacheLineStructLayout, audit-cache-line-layout,
+  audit-memory-atomic-contract-for
+)
+import cinch/prim-verify/llvm-sem (init-llvm-params, lower-ir-fragment, obligation-to-smtlib2)
+import cinch/prim-verify/sat (verify-prim-body-cached, verify-prim-cross-target)
+import cinch/prim-verify/types (
+  LlvmEnv, MkLlvmEnv, OutcomeAssumed, OutcomeDisproved, OutcomeOpen, OutcomeRejected,
+  OutcomeVerified, PrimParamSpec, TrustReceipt, VerifyOutcome, empty-sem-graph, g-bool, g-not,
+  is-verify-justification-word, sv-poison
+)
+import data/bool (not)
+import data/char (code, from-code, is-ascii-alpha-numeric, is-ascii-digit)
+import data/char as char
+import data/list (List, elem, filter, length-nat, map, reverse)
+import data/nat (saturating-sub, to-int)
+import data/option (None, Option, Some)
+import data/path (from-string)
+import data/path as path
+import data/string (from-bytes, length, pack, to-bytes, unpack)
+import effect/fs (read, write)
+import text/parse (Failed, Parsed)
+import text/scan (
+  join, string-contains, string-lines, string-split-on, string-starts-with, string-strip,
+  string-words
+)
+import text/show (int-to-string, nat-to-string)
+
+export VerifySummary (..), empty-summary, verify-modules-prims, audit-unsafe-modules
+export CacheLineAuditReport (..), audit-cache-line-json-file, render-cache-line-json
+export BoundaryAuditReport (..), render-summary-json
+
+data VerifySummary = {
+  vs-bodies: Nat,
+  vs-unsafe: Nat,
+  vs-unsupported: Nat,
+  vs-obligations: Nat,
+  vs-verified: Nat,
+  vs-cached: Nat,
+  vs-disproved: Nat,
+  vs-rejected: Nat,
+  vs-open: Nat,
+  vs-violations: Nat,
+  vs-findings: List String,
+}
+
+empty-summary: VerifySummary
+empty-summary = VerifySummary 0 0 0 0 0 0 0 0 0 0 []
+
+data BoundaryAuditReport = {
+  ba-unsafe: Nat,
+  ba-atomics: Nat,
+  ba-mem: Nat,
+  ba-asm: Nat,
+  ba-syscalls: Nat,
+  ba-violations: List String,
+}
+
+empty-boundary: BoundaryAuditReport
+empty-boundary = BoundaryAuditReport 0 0 0 0 0 []
+
+data CacheLineAuditReport = {
+  cl-structs: Nat,
+  cl-pairs: Nat,
+  cl-violations: List (String, String),
+}
+
+-- ---------------------------------------------------------------------------
+-- TypeExpr -> PrimParamSpec extraction
+-- ---------------------------------------------------------------------------
+
+unwrap-type-name: TypeExpr -> String
+unwrap-type-name ty = case ty of
+  TName _ nm -> nm
+  TRefined _ base _ -> unwrap-type-name base
+  TNamed _ _ inner _ -> unwrap-type-name inner
+  TApp _ f _ -> unwrap-type-name f
+  _ -> "I64"
+
+param-spec-for-name: String -> String -> Nat -> PrimParamSpec
+param-spec-for-name pname tname word-bits = case tname of
+  "Bool" -> PrimParamSpec { name = pname, type-name = tname, width = 1, signed = False, fp = False, bool = True }
+  "I8" -> PrimParamSpec { name = pname, type-name = tname, width = 8, signed = True, fp = False, bool = False }
+  "U8" -> PrimParamSpec { name = pname, type-name = tname, width = 8, signed = False, fp = False, bool = False }
+  "I16" -> PrimParamSpec { name = pname, type-name = tname, width = 16, signed = True, fp = False, bool = False }
+  "U16" -> PrimParamSpec { name = pname, type-name = tname, width = 16, signed = False, fp = False, bool = False }
+  "I32" -> PrimParamSpec { name = pname, type-name = tname, width = 32, signed = True, fp = False, bool = False }
+  "U32" -> PrimParamSpec { name = pname, type-name = tname, width = 32, signed = False, fp = False, bool = False }
+  "Char" -> PrimParamSpec { name = pname, type-name = tname, width = 32, signed = False, fp = False, bool = False }
+  "I64" -> PrimParamSpec { name = pname, type-name = tname, width = 64, signed = True, fp = False, bool = False }
+  "U64" -> PrimParamSpec { name = pname, type-name = tname, width = 64, signed = False, fp = False, bool = False }
+  "I128" -> PrimParamSpec { name = pname, type-name = tname, width = 128, signed = True, fp = False, bool = False }
+  "U128" -> PrimParamSpec { name = pname, type-name = tname, width = 128, signed = False, fp = False, bool = False }
+  "Isize" -> PrimParamSpec { name = pname, type-name = tname, width = word-bits, signed = True, fp = False, bool = False }
+  "Usize" -> PrimParamSpec { name = pname, type-name = tname, width = word-bits, signed = False, fp = False, bool = False }
+  "F32" -> PrimParamSpec { name = pname, type-name = tname, width = 32, signed = False, fp = True, bool = False }
+  "F64" -> PrimParamSpec { name = pname, type-name = tname, width = 64, signed = False, fp = True, bool = False }
+  _ -> PrimParamSpec { name = pname, type-name = tname, width = word-bits, signed = True, fp = False, bool = False }
+
+extract-prim-signature: Nat -> TypeExpr -> Nat -> (List PrimParamSpec, PrimParamSpec)
+extract-prim-signature word-bits ty idx = case ty of
+  TForall _ _ rest -> extract-prim-signature word-bits rest idx
+  TUsing _ _ rest -> extract-prim-signature word-bits rest idx
+  TUsageArrow _ _ rest -> extract-prim-signature word-bits rest idx
+  TFun _ dom rest ->
+    let pname = case dom of
+          TNamed _ nm _ _ -> nm
+          _ -> "arg" <> nat-to-string idx
+        pspec = param-spec-for-name pname (unwrap-type-name dom) word-bits
+    in case extract-prim-signature word-bits rest (idx + 1) of
+      (ps, r) -> (pspec : ps, r)
+  TFunEff _ dom _ rest ->
+    let pname = case dom of
+          TNamed _ nm _ _ -> nm
+          _ -> "arg" <> nat-to-string idx
+        pspec = param-spec-for-name pname (unwrap-type-name dom) word-bits
+    in case extract-prim-signature word-bits rest (idx + 1) of
+      (ps, r) -> (pspec : ps, r)
+  _ ->
+    ([], param-spec-for-name "result" (unwrap-type-name ty) word-bits)
+
+-- ---------------------------------------------------------------------------
+-- When-guard helpers
+-- ---------------------------------------------------------------------------
+
+render-when-expr: Expr -> String
+render-when-expr e = case e of
+  EVar _ nm -> nm
+  ECon _ nm _ -> nm
+  ELitInt _ s -> s
+  ELitStr _ s -> "\"" <> s <> "\""
+  EApp _ f a -> render-when-expr f <> " " <> render-when-expr a
+  _ -> ""
+
+when-desc-of: List Expr -> String
+when-desc-of ws = case ws of
+  [] -> "baseline"
+  _ -> join " && " (map render-when-expr ws)
+
+body-word-bits-for: Nat -> List Expr -> Nat
+body-word-bits-for default-bits ws =
+  let desc = when-desc-of ws in
+  if string-contains "word-size 32" desc then 32
+  else if string-contains "word-size 64" desc then 64
+  else default-bits
+
+adjust-spec-width: Nat -> PrimParamSpec -> PrimParamSpec
+adjust-spec-width bits p =
+  if p.type-name == "Usize" || p.type-name == "Isize" then
+    PrimParamSpec { ..p, width = bits }
+  else p
+
+verify-just-word: Option RewriteJustification -> Option String
+verify-just-word just = case just of
+  Some (RewriteTerm (EVar _ w)) ->
+    if is-verify-justification-word w then Some w else None
+  _ -> None
+
+-- ---------------------------------------------------------------------------
+-- Verification execution
+-- ---------------------------------------------------------------------------
+
+sanitize-smt-name: String -> String
+sanitize-smt-name s = pack (map (\c -> if c == '.' || c == ':' || c == '#' || c == '/' then '_' else c) (unpack s))
+
+emit-smt-for-body: Option String -> String -> String -> List PrimParamSpec -> [IO] Unit
+emit-smt-for-body emit-dir label fragment pspecs = case emit-dir of
+  None -> ()
+  Some dir ->
+    let (ub0, g0) = g-bool False empty-sem-graph
+    in case init-llvm-params pspecs 0 [] g0 of
+      (binds, vars, g1) -> case lower-ir-fragment fragment binds ub0 g1 of
+        Ok (MkLlvmEnv _ ub-cond g2 (Some ret-sv)) ->
+          let (not-ub, g3) = g-not ub-cond g2
+              (not-p, g4) = g-not (sv-poison ret-sv) g3
+              smt = "; " <> label <> "\n" <> obligation-to-smtlib2 g4 not-ub vars <> "\n; " <> label <> "_poison\n" <> obligation-to-smtlib2 g4 not-p vars
+              out = path/join (from-string dir) (from-string (sanitize-smt-name label <> ".smt2"))
+          in case write out (to-bytes smt) of
+            _ -> ()
+        _ -> ()
+
+add-receipts-to-summary: List TrustReceipt -> VerifySummary -> VerifySummary
+add-receipts-to-summary rs acc = case rs of
+  [] -> acc
+  _ ->
+    let n = length-nat rs
+    in VerifySummary
+      { vs-bodies = acc.vs-bodies
+      , vs-unsafe = acc.vs-unsafe
+      , vs-unsupported = acc.vs-unsupported
+      , vs-obligations = acc.vs-obligations + n
+      , vs-verified = acc.vs-verified + n
+      , vs-cached = acc.vs-cached
+      , vs-disproved = acc.vs-disproved
+      , vs-rejected = acc.vs-rejected
+      , vs-open = acc.vs-open
+      , vs-violations = acc.vs-violations
+      , vs-findings = acc.vs-findings
+      }
+
+print-io: String -> [IO] Unit
+print-io s = case ioWrite (to-bytes s) of _ -> ()
+
+policy-mode-for: String -> (Bool, String)
+policy-mode-for policy = case policy of
+  "jpl" -> (True, "strict")
+  "lax" -> (False, "lax")
+  _ -> (False, "default")
+
+record-outcome: Bool -> Bool -> String -> VerifyOutcome -> VerifySummary -> [IO] VerifySummary
+record-outcome verbose json-out label outcome acc = case outcome of
+  OutcomeVerified receipts -> do
+    _ <- if verbose && not json-out then
+           print-io ("  [PASS] " <> label <> " (" <> nat-to-string (length-nat receipts) <> " obligation(s))\n")
+         else ()
+    add-receipts-to-summary receipts acc
+  OutcomeAssumed receipts -> do
+    _ <- if verbose && not json-out then
+           print-io ("  [ASSUMED] " <> label <> " (" <> nat-to-string (length-nat receipts) <> " obligation(s))\n")
+         else ()
+    VerifySummary
+      { ..acc
+      , vs-obligations = acc.vs-obligations + length-nat receipts
+      , vs-unsupported = acc.vs-unsupported + 1
+      , vs-open = acc.vs-open + length-nat receipts
+      }
+  OutcomeDisproved detail -> do
+    _ <- if not json-out then
+           print-io ("  [FAIL] " <> label <> " disproved: " <> detail <> "\n")
+         else ()
+    VerifySummary
+      { ..acc
+      , vs-obligations = acc.vs-obligations + 1
+      , vs-disproved = acc.vs-disproved + 1
+      , vs-findings = (label <> ": disproved: " <> detail) : acc.vs-findings
+      }
+  OutcomeRejected detail -> do
+    _ <- if not json-out then
+           print-io ("  [POLICY] " <> label <> ": " <> detail <> "\n")
+         else ()
+    VerifySummary
+      { ..acc
+      , vs-obligations = acc.vs-obligations + 1
+      , vs-rejected = acc.vs-rejected + 1
+      , vs-findings = (label <> ": rejected: " <> detail) : acc.vs-findings
+      }
+  OutcomeOpen detail -> do
+    _ <- if verbose && not json-out then
+           print-io ("  [OPEN] " <> label <> " — " <> detail <> "\n")
+         else ()
+    VerifySummary
+      { ..acc
+      , vs-obligations = acc.vs-obligations + 1
+      , vs-open = acc.vs-open + 1
+      }
+
+verify-cross-pairs: Bool -> Bool -> String -> Bool -> String -> Bool -> Option String -> String -> List PrimParamSpec -> PrimParamSpec -> String -> List (String, String, String) -> VerifySummary -> [IO] VerifySummary
+verify-cross-pairs verbose json-out policy replay-only full-name is-jpl emit-dir ref-frag pspecs rspec ref-desc others acc = case others of
+  [] -> acc
+  (other-frag, other-desc, jword) : rest ->
+    let (_, mode) = policy-mode-for policy
+        label = full-name <> ":cross(" <> ref-desc <> " == " <> other-desc <> ")"
+        _ = ()
+    in do
+      let outcome = verify-prim-cross-target full-name is-jpl mode jword [] replay-only ref-frag other-frag pspecs rspec [] []
+      next <- record-outcome verbose json-out label outcome acc
+      verify-cross-pairs verbose json-out policy replay-only full-name is-jpl emit-dir ref-frag pspecs rspec ref-desc rest next
+
+verify-prim-bodies: String -> Bool -> Bool -> Bool -> Nat -> Option String -> String -> List PrimParamSpec -> PrimParamSpec -> List PrimBody -> List (Nat, String, String, String) -> VerifySummary -> [IO] (List (Nat, String, String, String), VerifySummary)
+verify-prim-bodies policy replay-only verbose json-out default-bits emit-dir full-name pspecs rspec bodies verified-frags acc = case bodies of
+  [] -> (reverse verified-frags, acc)
+  body : rest ->
+    let family = body.field1
+        fragment = body.field2
+        is-unsafe = body.field3
+        when-exprs = body.field4
+        just-opt = body.field6
+        desc = when-desc-of when-exprs
+        acc1 = VerifySummary { ..acc, vs-bodies = acc.vs-bodies + 1 }
+    in if is-unsafe then
+         let acc2 = VerifySummary { ..acc1, vs-unsafe = acc1.vs-unsafe + 1 }
+         in verify-prim-bodies policy replay-only verbose json-out default-bits emit-dir full-name pspecs rspec rest verified-frags acc2
+       else if family /= "llvm" then
+         let acc2 = VerifySummary { ..acc1, vs-unsupported = acc1.vs-unsupported + 1 }
+         in verify-prim-bodies policy replay-only verbose json-out default-bits emit-dir full-name pspecs rspec rest verified-frags acc2
+       else
+         let bbits = body-word-bits-for default-bits when-exprs
+             body-ps = map (adjust-spec-width bbits) pspecs
+             body-rs = adjust-spec-width bbits rspec
+             (is-jpl, mode) = policy-mode-for policy
+             jword = case verify-just-word just-opt of
+               Some w -> w
+               None -> "verify"
+             label = full-name <> "(" <> desc <> ")"
+         in do
+           _ <- emit-smt-for-body emit-dir label fragment body-ps
+           let outcome = verify-prim-body-cached full-name is-jpl mode jword [] replay-only fragment body-ps body-rs [] [] None None [] "" False
+           next <- record-outcome verbose json-out label outcome acc1
+           let vfrags = case outcome of
+                 OutcomeVerified _ -> (bbits, fragment, desc, jword) : verified-frags
+                 _ -> verified-frags
+           verify-prim-bodies policy replay-only verbose json-out default-bits emit-dir full-name pspecs rspec rest vfrags next
+
+verify-cross-for-width: Bool -> Bool -> String -> Bool -> String -> Option String -> List PrimParamSpec -> PrimParamSpec -> Nat -> List (Nat, String, String, String) -> VerifySummary -> [IO] VerifySummary
+verify-cross-for-width verbose json-out policy replay-only full-name emit-dir pspecs rspec bits all-frags acc =
+  let matching = filter (\(b, _, _, _) -> b == bits) all-frags
+      (is-jpl, _) = policy-mode-for policy
+      body-ps = map (adjust-spec-width bits) pspecs
+      body-rs = adjust-spec-width bits rspec
+  in case matching of
+    (_, ref-frag, ref-desc, _) : (second : more) ->
+      let others = second : more
+          pairs = map (\(_, f, d, jw) -> (f, d, jw)) others
+      in verify-cross-pairs verbose json-out policy replay-only full-name is-jpl emit-dir ref-frag body-ps body-rs ref-desc pairs acc
+    _ -> acc
+
+verify-prim-decls: String -> Bool -> Bool -> Bool -> Nat -> Option String -> String -> List Decl -> VerifySummary -> [IO] VerifySummary
+verify-prim-decls policy replay-only verbose json-out word-bits emit-dir mod-name decls acc = case decls of
+  [] -> acc
+  d : rest -> case d of
+    DPrim _ name ty _ bodies ->
+      let full-name = if mod-name == "" then name else mod-name <> "." <> name
+          (pspecs, rspec) = extract-prim-signature word-bits ty 0
+      in do
+        (vfrags, acc1) <- verify-prim-bodies policy replay-only verbose json-out word-bits emit-dir full-name pspecs rspec bodies [] acc
+        let has32 = case filter (\(b, _, _, _) -> b == 32) vfrags of _ : _ -> True; [] -> False
+        let has64 = case filter (\(b, _, _, _) -> b == 64) vfrags of _ : _ -> True; [] -> False
+        acc2 <- if has64 then verify-cross-for-width verbose json-out policy replay-only full-name emit-dir pspecs rspec 64 vfrags acc1 else acc1
+        acc3 <- if has32 then verify-cross-for-width verbose json-out policy replay-only full-name emit-dir pspecs rspec 32 vfrags acc2 else acc2
+        verify-prim-decls policy replay-only verbose json-out word-bits emit-dir mod-name rest acc3
+    _ -> verify-prim-decls policy replay-only verbose json-out word-bits emit-dir mod-name rest acc
+
+verify-modules-prims: String -> Bool -> Bool -> Bool -> Nat -> Option String -> List Module -> VerifySummary -> [IO] VerifySummary
+verify-modules-prims policy replay-only verbose json-out word-bits emit-dir mods acc = case mods of
+  [] -> acc
+  m : rest -> do
+    next <- verify-prim-decls policy replay-only verbose json-out word-bits emit-dir m.name (module-decls m) acc
+    verify-modules-prims policy replay-only verbose json-out word-bits emit-dir rest next
+
+-- ---------------------------------------------------------------------------
+-- Unsafe boundary contract audit (--audit-unsafe)
+-- ---------------------------------------------------------------------------
+
+type-expr-is-pure: TypeExpr -> Bool
+type-expr-is-pure ty = case ty of
+  TForall _ _ rest -> type-expr-is-pure rest
+  TUsing _ _ rest -> type-expr-is-pure rest
+  TUsageArrow _ _ rest -> type-expr-is-pure rest
+  TFun _ _ rest -> type-expr-is-pure rest
+  TFunEff _ _ _ _ -> False
+  TRefined _ base _ -> type-expr-is-pure base
+  TName _ _ -> True
+  _ -> False
+
+count-ir-line-stats: String -> BoundaryAuditReport -> BoundaryAuditReport
+count-ir-line-stats line rep =
+  let ws = string-words line
+      is-atomic = elem "atomic" ws || elem "atomicrmw" ws || elem "cmpxchg" ws || elem "fence" ws
+      is-mem = not is-atomic && (elem "load" ws || elem "store" ws || elem "memcpy" ws || elem "memmove" ws || elem "memset" ws)
+      is-asm = string-contains "asm " line
+      is-syscall = is-asm && (string-contains "syscall" line || string-contains "svc #0" line || string-contains "svc 0" line)
+  in BoundaryAuditReport
+    { ba-unsafe = rep.ba-unsafe
+    , ba-atomics = rep.ba-atomics + (if is-atomic then 1 else 0)
+    , ba-mem = rep.ba-mem + (if is-mem then 1 else 0)
+    , ba-asm = rep.ba-asm + (if is-asm then 1 else 0)
+    , ba-syscalls = rep.ba-syscalls + (if is-syscall then 1 else 0)
+    , ba-violations = rep.ba-violations
+    }
+
+count-ir-stats: List String -> BoundaryAuditReport -> BoundaryAuditReport
+count-ir-stats lines rep = case lines of
+  [] -> rep
+  l : rest -> count-ir-stats rest (count-ir-line-stats l rep)
+
+format-violations: String -> String -> Nat -> List String -> List String
+format-violations mod-name prim-name idx msgs =
+  map (\m -> mod-name <> "." <> prim-name <> "#" <> nat-to-string idx <> " (contract): " <> m) msgs
+
+audit-unsafe-bodies: Nat -> String -> String -> Bool -> List PrimBody -> Nat -> BoundaryAuditReport -> BoundaryAuditReport
+audit-unsafe-bodies word-bits mod-name prim-name is-pure bodies idx rep = case bodies of
+  [] -> rep
+  body : rest ->
+    if body.field3 then
+      let bbits = body-word-bits-for word-bits body.field4
+          frag = body.field2
+          errs = audit-memory-atomic-contract-for bbits prim-name is-pure frag
+          rep1 = count-ir-stats (string-lines frag) (BoundaryAuditReport { ..rep, ba-unsafe = rep.ba-unsafe + 1 })
+          rep2 = BoundaryAuditReport { ..rep1, ba-violations = rep1.ba-violations <> format-violations mod-name prim-name idx errs }
+      in audit-unsafe-bodies word-bits mod-name prim-name is-pure rest (idx + 1) rep2
+    else audit-unsafe-bodies word-bits mod-name prim-name is-pure rest (idx + 1) rep
+
+audit-unsafe-decls: Nat -> String -> List Decl -> BoundaryAuditReport -> BoundaryAuditReport
+audit-unsafe-decls word-bits mod-name decls rep = case decls of
+  [] -> rep
+  d : rest -> case d of
+    DPrim _ name ty _ bodies ->
+      let rep1 = audit-unsafe-bodies word-bits mod-name name (type-expr-is-pure ty) bodies 0 rep
+      in audit-unsafe-decls word-bits mod-name rest rep1
+    _ -> audit-unsafe-decls word-bits mod-name rest rep
+
+audit-unsafe-modules-loop: Nat -> List Module -> BoundaryAuditReport -> BoundaryAuditReport
+audit-unsafe-modules-loop word-bits ms acc = case ms of
+  [] -> acc
+  m : rest -> audit-unsafe-modules-loop word-bits rest (audit-unsafe-decls word-bits m.name (module-decls m) acc)
+
+audit-unsafe-modules: Nat -> List Module -> BoundaryAuditReport
+audit-unsafe-modules word-bits mods = audit-unsafe-modules-loop word-bits mods empty-boundary
+
+-- ---------------------------------------------------------------------------
+-- Cache-line isolation audit (--audit-cache-line=<file>)
+-- ---------------------------------------------------------------------------
+
+json-field: String -> Json -> Option Json
+json-field key doc = case doc of
+  JObj k v rest -> if k == key then Some v else json-field key rest
+  _ -> None
+
+json-str: Json -> Option String
+json-str j = case j of
+  JStr s -> Some s
+  _ -> None
+
+json-nat: Json -> Option Nat
+json-nat j = case j of
+  JNum n -> if n >= 0 then Some (if n == 0 then 0 else int-to-nat-clamped n) else None
+  _ -> None
+
+int-to-nat-clamped: Int -> Nat
+int-to-nat-clamped n =
+  let s = int-to-string n in
+  parse-nat-digits (unpack s) 0
+
+parse-nat-digits: List Char -> Nat -> Nat
+parse-nat-digits cs acc = case cs of
+  [] -> acc
+  c : rest ->
+    if is-ascii-digit c then
+      let d = digit-val c in
+      parse-nat-digits rest (acc * 10 + d)
+    else acc
+
+digit-val: Char -> Nat
+digit-val c =
+  if c == '0' then 0
+  else if c == '1' then 1
+  else if c == '2' then 2
+  else if c == '3' then 3
+  else if c == '4' then 4
+  else if c == '5' then 5
+  else if c == '6' then 6
+  else if c == '7' then 7
+  else if c == '8' then 8
+  else if c == '9' then 9
+  else 0
+
+json-bool: Json -> Bool
+json-bool j = case j of
+  JBool b -> b
+  _ -> False
+
+json-arr-items: Json -> List Json
+json-arr-items j = case j of
+  JArr elem rest -> elem : json-arr-items rest
+  _ -> []
+
+parse-cl-field: Json -> Option CacheLineField
+parse-cl-field j =
+  let nm = case json-field "name" j of Some v -> json-str v; None -> None
+      off = case json-field "offset" j of Some v -> json-nat v; None -> Some 0
+      sz = case json-field "size" j of Some v -> json-nat v; None -> Some 0
+      al = case json-field "align" j of Some v -> json-nat v; None -> Some 1
+      at = case json-field "is_atomic_cursor" j of Some v -> json-bool v; None -> False
+  in case (nm, off, sz, al) of
+    (Some n, Some o, Some s, Some a) ->
+      Some (CacheLineField { name = n, offset = o, size = s, align = a, atomic = at })
+    _ -> None
+
+parse-cl-fields: List Json -> List CacheLineField
+parse-cl-fields xs = case xs of
+  [] -> []
+  x : rest -> case parse-cl-field x of
+    Some f -> f : parse-cl-fields rest
+    None -> parse-cl-fields rest
+
+parse-cl-layout: Json -> Option CacheLineStructLayout
+parse-cl-layout j =
+  let nm = case json-field "name" j of
+        Some v -> json-str v
+        None -> case json-field "type" j of Some v -> json-str v; None -> None
+      rp = case json-field "repr" j of Some v -> json-str v; None -> Some ""
+      sz = case json-field "size" j of Some v -> json-nat v; None -> Some 0
+      al = case json-field "align" j of Some v -> json-nat v; None -> Some 1
+      fs = case json-field "fields" j of Some v -> parse-cl-fields (json-arr-items v); None -> []
+  in case (nm, rp, sz, al) of
+    (Some n, Some r, Some s, Some a) -> Some (MkCacheLineStructLayout n r s a fs)
+    _ -> None
+
+parse-cl-layouts: List Json -> List CacheLineStructLayout
+parse-cl-layouts xs = case xs of
+  [] -> []
+  x : rest -> case parse-cl-layout x of
+    Some l -> l : parse-cl-layouts rest
+    None -> parse-cl-layouts rest
+
+ascii-lower-char: Char -> Char
+ascii-lower-char c =
+  let code = char/code c in
+  if code >= 65 && code <= 90 then
+    case from-code (code + 32) of Some lc -> lc; None -> c
+  else c
+
+ascii-lower: String -> String
+ascii-lower s = pack (map ascii-lower-char (unpack s))
+
+is-ring-layout: Nat -> CacheLineStructLayout -> Bool
+is-ring-layout min-spacing layout = case layout of
+  MkCacheLineStructLayout name _ _ align _ ->
+    let lo = ascii-lower name in
+    align >= min-spacing
+      || string-contains "ring" lo
+      || string-contains "spsc" lo
+      || string-contains "mpsc" lo
+      || string-contains "mpmc" lo
+
+is-pad-name: String -> Bool
+is-pad-name nm =
+  string-starts-with "_pad" nm || string-starts-with "pad_" nm || string-starts-with "padding" nm || nm == "pad"
+
+count-cursor-pairs: CacheLineStructLayout -> Nat
+count-cursor-pairs layout = case layout of
+  MkCacheLineStructLayout _ _ _ _ fields ->
+    let explicit = filter (\f -> f.atomic) fields
+        cursors = case explicit of
+          [] -> filter (\f -> not (is-pad-name f.name)) fields
+          _ -> explicit
+        n = length-nat cursors
+    in if n < 2 then 0 else case checked-div (n * saturating-sub n 1) 2 of Some q -> q; None -> 0
+
+audit-cl-layouts-loop: Nat -> List CacheLineStructLayout -> CacheLineAuditReport -> CacheLineAuditReport
+audit-cl-layouts-loop min-spacing ls acc = case ls of
+  [] -> acc
+  l : rest ->
+    let sname = case l of MkCacheLineStructLayout n _ _ _ _ -> n
+        errs = audit-cache-line-layout l min-spacing
+        pairs = count-cursor-pairs l
+        tagged = map (\e -> (sname, e)) errs
+        next = CacheLineAuditReport
+          { cl-structs = acc.cl-structs + 1
+          , cl-pairs = acc.cl-pairs + pairs
+          , cl-violations = acc.cl-violations <> tagged
+          }
+    in audit-cl-layouts-loop min-spacing rest next
+
+audit-cl-layouts: Nat -> List CacheLineStructLayout -> CacheLineAuditReport
+audit-cl-layouts min-spacing layouts = audit-cl-layouts-loop min-spacing layouts (CacheLineAuditReport 0 0 [])
+
+audit-cache-line-json-file: String -> Nat -> [IO] Result String CacheLineAuditReport
+audit-cache-line-json-file path min-spacing = case read (from-string path) of
+  Err _ -> Err ("failed to read `" <> path <> "`")
+  Ok bs -> case parse-json path bs of
+    Failed _ -> Err ("invalid JSON in `" <> path <> "`")
+    Parsed _ (_ : _) -> Err ("invalid JSON in `" <> path <> "`")
+    Parsed doc [] ->
+      let layouts = case json-field "abi" doc of
+            Some abi -> case json-field "layouts" abi of
+              Some arr -> filter (is-ring-layout min-spacing) (parse-cl-layouts (json-arr-items arr))
+              None -> []
+            None -> case doc of
+              JArr _ _ -> parse-cl-layouts (json-arr-items doc)
+              JArrEnd -> []
+              _ -> case parse-cl-layout doc of
+                Some l -> [l]
+                None -> []
+      in Ok (audit-cl-layouts min-spacing layouts)
+
+-- ---------------------------------------------------------------------------
+-- JSON rendering
+-- ---------------------------------------------------------------------------
+
+render-findings-json: List String -> Json
+render-findings-json fs = case fs of
+  [] -> JArrEnd
+  f : rest -> JArr (JStr f) (render-findings-json rest)
+
+render-summary-json: String -> VerifySummary -> String
+render-summary-json policy s =
+  let doc =
+        JObj "policy" (JStr policy)
+          (JObj "prim_bodies_seen" (JNum (to-int s.vs-bodies))
+            (JObj "skipped_unsafe" (JNum (to-int s.vs-unsafe))
+              (JObj "skipped_unsupported" (JNum (to-int s.vs-unsupported))
+                (JObj "obligations_total" (JNum (to-int s.vs-obligations))
+                  (JObj "verified" (JNum (to-int s.vs-verified))
+                    (JObj "verified_from_cache" (JNum (to-int s.vs-cached))
+                      (JObj "disproved" (JNum (to-int s.vs-disproved))
+                        (JObj "rejected_by_policy" (JNum (to-int s.vs-rejected))
+                          (JObj "unverified" (JNum (to-int s.vs-open))
+                            (JObj "boundary_violations" (JNum (to-int s.vs-violations))
+                              (JObj "findings" (render-findings-json (reverse s.vs-findings)) JObjEnd)))))))))))
+  in case from-bytes (ordered-json-bytes doc) of
+    Some out -> out
+    None -> "{}"
+
+render-cl-violations-json: List (String, String) -> Json
+render-cl-violations-json vs = case vs of
+  [] -> JArrEnd
+  (sname, msg) : rest ->
+    JArr (JObj "struct_name" (JStr sname) (JObj "rule" (JStr "cache-line") (JObj "message" (JStr msg) JObjEnd)))
+      (render-cl-violations-json rest)
+
+render-cache-line-json: CacheLineAuditReport -> String
+render-cache-line-json rep =
+  let doc =
+        JObj "structs_checked" (JNum (to-int rep.cl-structs))
+          (JObj "cursor_pairs_checked" (JNum (to-int rep.cl-pairs))
+            (JObj "violations" (render-cl-violations-json rep.cl-violations) JObjEnd))
+  in case from-bytes (ordered-json-bytes doc) of
+    Some out -> out
+    None -> "{}"

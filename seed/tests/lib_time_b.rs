@@ -50,10 +50,10 @@ mod common;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const WEEKDAY: &str = include_str!("../prelude/Data/Time/Weekday.cinch");
-const DATE: &str = include_str!("../prelude/Data/Time/Date.cinch");
-const TIME_OF_DAY: &str = include_str!("../prelude/Data/Time/TimeOfDay.cinch");
-const DATE_TIME: &str = include_str!("../prelude/Data/Time/DateTime.cinch");
+const WEEKDAY: &str = include_str!("../../packages/stdlib/data/time/weekday.cinch");
+const DATE: &str = include_str!("../../packages/stdlib/data/time/date.cinch");
+const TIME_OF_DAY: &str = include_str!("../../packages/stdlib/data/time/time-of-day.cinch");
+const DATE_TIME: &str = include_str!("../../packages/stdlib/data/time/date-time.cinch");
 
 const FIX_WEEKDAY: &str = include_str!("fixtures/time/b/weekday.cinch");
 const FIX_DATE_CONSTRUCT: &str = include_str!("fixtures/time/b/date_construct.cinch");
@@ -75,10 +75,10 @@ fn run_main(name: &str, main_src: &str) -> i32 {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp project dir");
     for (file, src) in [
-        ("Data.Time.Weekday.cinch", WEEKDAY),
-        ("Data.Time.Date.cinch", DATE),
-        ("Data.Time.TimeOfDay.cinch", TIME_OF_DAY),
-        ("Data.Time.DateTime.cinch", DATE_TIME),
+        ("data/time/weekday.cinch", WEEKDAY),
+        ("data/time/date.cinch", DATE),
+        ("data/time/time-of-day.cinch", TIME_OF_DAY),
+        ("data/time/date-time.cinch", DATE_TIME),
         ("Main.cinch", main_src),
     ] {
         std::fs::write(dir.join(file), src).expect("write module");
@@ -136,22 +136,7 @@ fn a_failed_check_is_named_by_its_bit() {
     // trips exits with 4 and nothing else. 1900 is not a leap year.
     expect_exit(
         "bit-names-the-failed-check",
-        r#"
-module Main where
-  import Data.Time.Date as D
-
-  check-a :: Int
-  check-a = 0
-
-  check-b :: Int
-  check-b = 0
-
-  check-c :: Int
-  check-c = if D.is-leap-year 1900 then 0 else 4
-
-  main :: Int
-  main = check-a + check-b + check-c
-"#,
+        common::cinch_corpus::source("lib_time_b", "a_failed_check_is_named_by_its_bit"),
         4,
     );
 }

@@ -1,0 +1,80 @@
+-- Watchman-class file watching demo in pure Cinch (`Effect.Watch`).
+--
+-- Demonstrates:
+--   1. Opening a native kernel watcher (`inotify` on Linux, `kqueue` on macOS)
+--   2. Reading monotonic logical clocks (`c:<instance>:<tick>`)
+--   3. Watchman cookie synchronization barriers (`watch-sync`)
+--   4. Structured suffix/glob delta queries (`watch-query-since`)
+--   5. `watch-state-enter` / `watch-state-leave` VCS deferral
+--   6. Live stats introspection (`watch-stats-json`)
+
+import algebra/semigroup
+import data/bytes
+import data/int
+import data/option hiding (from-list)
+import data/path (from-string)
+import data/result hiding (from, map)
+import data/string hiding (
+  compare, find-byte-from, find-substring-from, from-i64, get-u8-at, load-le64-at, load-u128-at,
+  sb-len, sb-new
+)
+import effect/fs (write)
+import effect/watch (
+  batch-json, clock, clock-text, close, error-message, filter-suffix, open, query-since,
+  state-enter, state-leave, stats-json, sync
+)
+import effect/watch as watch
+
+foreign import ccall "write" raw-c-write: I32 -> I64 -> I64 -> [Global, IO] I64
+
+#[inline(never)]
+hold-bytes: forall a. Bytes -> a -> a
+hold-bytes b res =
+  let _ = len b in
+  res
+
+println: String -> [Global, IO] Unit
+println s = do
+  let bs = to-bytes (s <> "\n")
+  wr <- raw-c-write 1 (bytes-data bs) (len-i64 bs)
+  let _ = hold-bytes bs wr
+  ()
+
+main: [Global, IO] Int
+main = do
+  let cfg = watch/Config
+        { settle-ms = 20
+        , max-settle-ms = 200
+        , ignore-unchanged-content = True
+        , use-default-ignores = True
+        , load-project-config = True
+        }
+  case open "." cfg of
+    Err e -> do
+      println ("failed to open watcher: " <> error-message e)
+      1
+    Ok w -> do
+      case stats-json w of
+        Ok st -> println ("[stats] " <> st)
+        Err _ -> ()
+      case clock w of
+        Err e -> do
+          close w
+          2
+        Ok c0 -> do
+          println ("[clock0] " <> clock-text c0)
+          -- Enter a Watchman deferral state while writing a file.
+          _ <- state-enter w "demo.batch"
+          _ <- write (from-string ".demo_scratch.cinch") (to-bytes "module DemoScratch where\n  v = 1\n")
+          _ <- state-leave w "demo.batch"
+          case sync w 2000 of
+            Err e -> do
+              close w
+              3
+            Ok c1 -> do
+              println ("[clock1 after cookie sync] " <> clock-text c1)
+              case query-since w c0 (filter-suffix "cinch") of
+                Ok batch -> println ("[delta since clock0] " <> batch-json batch)
+                Err e -> println ("query error: " <> error-message e)
+              close w
+              0

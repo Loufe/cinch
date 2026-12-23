@@ -1,0 +1,55 @@
+import cinch/body-contract (BodyBindings, empty-body-bindings)
+import cinch/core (core-definition-typed-contracts-closed)
+import cinch/core/bytes (core-definition-result-types-with-sources)
+import cinch/core/obligations (core-definition-result-types)
+import cinch/core/ops (CoreDefinition, TotalCoreSources)
+import cinch/core/reduce (core-definition-checked-contracts-closed)
+import cinch/core/scheme (scheme-equivalent, scheme-equivalent-in)
+import cinch/core/syntax (CoreEffect)
+import cinch/guarded (GuardedBinding)
+import cinch/instance (
+  CoreClass, CoreClassContext, CoreClassMethod, CoreDictionaryField, CoreInstance,
+  class-method-slot, dictionary-method-symbol, implementation-scheme, instance-description,
+  specialize-method
+)
+import cinch/promote (PromotedFn)
+import cinch/type (Scheme)
+import cinch/type/syntax (TypeFamilyRuleSet)
+-- Strict sealing and typed representation agree on the factory, slots
+-- and specialized method signatures. Only the body checks differ.
+import data/list as list
+
+export instance-closed, instance-contracts-closed, instance-typed-contracts-representable
+
+fields-closed: (Scheme -> CoreDefinition -> Bool) -> CoreClass -> Scheme -> String -> list/List CoreClassMethod -> list/List CoreDictionaryField -> Bool
+fields-closed check description factory symbol members fields = case (members, fields) of
+  ([], []) -> True
+  (member : rest, field : more) -> case specialize-method description factory member of
+    Some expected -> let definition = field.field-definition in
+      field.field-slot == class-method-slot member
+        && definition.name == dictionary-method-symbol symbol (class-method-slot member)
+        && check (implementation-scheme factory expected) definition
+        && fields-closed check description factory symbol rest more
+    None -> False
+  other -> False
+
+check-instance: (Scheme -> CoreDefinition -> Bool) -> CoreClassContext -> CoreInstance -> Bool
+check-instance check context node = case instance-description context node of
+  None -> False
+  Some description -> fields-closed check description (node.scheme) (node.name) (description.methods) (node.fields)
+
+instance-closed: CoreClassContext -> CoreInstance -> Bool
+instance-closed = instance-contracts-closed empty-body-bindings []
+instance-contracts-closed: BodyBindings -> list/List GuardedBinding -> CoreClassContext -> CoreInstance -> Bool
+instance-contracts-closed bodies guards = check-instance (\expected definition ->
+  scheme-equivalent expected ((definition: CoreDefinition).scheme)
+    && core-definition-checked-contracts-closed bodies guards definition
+    && core-definition-result-types definition)
+
+-- Representation retains typed assumptions and supplies no verified law authority.
+instance-typed-contracts-representable: list/List TypeFamilyRuleSet -> list/List PromotedFn -> BodyBindings -> list/List GuardedBinding -> list/List CoreEffect -> TotalCoreSources -> CoreClassContext -> CoreInstance -> Bool
+instance-typed-contracts-representable families promoted bodies guards effects sources =
+  check-instance (\expected definition ->
+    scheme-equivalent-in families promoted expected ((definition: CoreDefinition).scheme)
+      && core-definition-typed-contracts-closed families promoted bodies guards effects (Some sources) definition
+      && core-definition-result-types-with-sources families bodies guards sources definition)

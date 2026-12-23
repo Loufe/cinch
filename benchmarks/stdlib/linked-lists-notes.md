@@ -72,6 +72,6 @@ Index and flag operations use existing inline machine-word primitives; arena
 growth uses the ownership-moving bulk slot transfer rather than a scalar copy
 loop. No pointer-dependent SIMD speedup is claimed.
 
-The [baseline reconstruction patch](linked-lists-before-direct-copy.patch), applied
+The [baseline reconstruction patch](https://github.com/iand675/cinch/blob/3d319606838d2e326362a4da76b2067b303bf1c1/benchmarks/stdlib/linked-lists-before-direct-copy.patch), applied
 to a temporary copy with `git apply --unidiff-zero`, reproduces the exact retained
 baseline library hash. The timed driver is identical across both source versions.

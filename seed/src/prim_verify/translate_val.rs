@@ -228,7 +228,7 @@ fn physical_partial_next_segment(registry: &UfRegistry, previous: Option<usize>,
         }
     }
     let (checked, result) = view.checked_call_at(invocation.caller, invocation.site)
-        .map_err(|error| format!("partial worker={} supplied={} previous-prefix={start}: {error}", worker.id.0, supplied))?;
+        .map_err(|error| format!("partial worker={} supplied={} previous-prefix={start}: {error}", worker.id.symbol(), supplied))?;
     if let Some(previous) = previous {
         let residual = physical_segment_residual(previous.segments.last()
             .ok_or("partial creator source is absent")?, view)?;
@@ -238,8 +238,8 @@ fn physical_partial_next_segment(registry: &UfRegistry, previous: Option<usize>,
             let next_slot = old.source_start.checked_add(old.supplied).ok_or("partial source slot overflow")?;
             let remainder = physical_partial_argument_matches(view, invocation.caller, arguments, &original, next_slot);
             return Err(format!("actual later application Gamma differs from retained partial closure arrow: worker={} caller={} site={:?} captured={} prior-caller={} prior-result={:?} next-source-slot={} retained-residual={residual:?} actual-callee={:?} old-remainder={remainder:?}",
-                worker.id.0, invocation.caller.id.0, invocation.site, previous.supplied,
-                old.caller.0, old.result, next_slot, checked.callee_type()?));
+                worker.id.symbol(), invocation.caller.id.symbol(), invocation.site, previous.supplied,
+                old.caller.symbol(), old.result, next_slot, checked.callee_type()?));
         }
         // The value dispatched by the existing evaluator is this exact block;
         // an indirect source target does not supply independent worker authority.
@@ -338,7 +338,7 @@ fn record_physical_native_dictionary(g: &SemGraph, uf: &mut UfRegistry,
     let plan = crate::codegen::native_dictionary_emission(view.program(), caller, site,
         view.profile(), view.emit_modules()).map_err(|error| error.to_string())?;
     for (name, _) in plan.methods() {
-        let method = view.program().fns.iter().find(|method| method.id.0 == *name)
+        let method = view.program().fns.iter().find(|method| method.id.symbol() == *name)
             .ok_or("native dictionary method lost its actual counted definition")?;
         let original = view.original_unit(&method.id)?;
         if view.source_header().scheme(original).is_err() {
@@ -473,6 +473,7 @@ pub(crate) struct UfRegistry {
 }
 
 impl UfRegistry {
+    #[crate::grows_stack]
     fn new(start_param_idx: usize) -> Self {
         Self {
             next_param_idx: start_param_idx,
@@ -580,22 +581,29 @@ impl UfRegistry {
     }
 }
 
-fn dma_load_width(callee: &str) -> Option<u16> {
+/// The width of a `raw-load-*` payload and whether it is signed, which decides
+/// how the loaded value enters its slot.
+fn dma_load_width(callee: &str) -> Option<(u16, bool)> {
     let clean = callee.strip_suffix(".llvm").unwrap_or(callee);
-    let suf = clean.strip_prefix("Prim.Atomic.raw-load-")?;
-    match suf {
-        "u8" | "i8" => Some(8),
-        "u16" | "i16" => Some(16),
-        "u32" | "i32" => Some(32),
-        "u64" | "i64" => Some(64),
-        "u128" | "i128" => Some(128),
-        _ => None,
-    }
+    let suf = clean.strip_prefix("prim/atomic.raw-load-")?;
+    let (signed, width) = match suf.strip_prefix('u') {
+        Some(width) => (false, width),
+        None => (true, suf.strip_prefix('i')?),
+    };
+    let bits = match width {
+        "8" => 8,
+        "16" => 16,
+        "32" => 32,
+        "64" => 64,
+        "128" => 128,
+        _ => return None,
+    };
+    Some((bits, signed))
 }
 
 fn dma_store_width(callee: &str) -> Option<u16> {
     let clean = callee.strip_suffix(".llvm").unwrap_or(callee);
-    let suf = clean.strip_prefix("Prim.Atomic.raw-store-")?;
+    let suf = clean.strip_prefix("prim/atomic.raw-store-")?;
     match suf {
         "u8" | "i8" => Some(8),
         "u16" | "i16" => Some(16),
@@ -665,6 +673,7 @@ enum DmaWrite {
 include!("core_loop_journal.rs");
 
 impl DmaWrite {
+    #[crate::grows_stack]
     fn remap(&self, nodes: &[NodeId]) -> Self {
         let n = |id: NodeId| nodes[id.0 as usize];
         match *self {
@@ -738,6 +747,7 @@ impl DmaMem {
         self.read_byte_before(g, uf, addr64, self.writes.len())
     }
 
+    #[crate::grows_stack]
     fn read_byte_before(&self, g: &mut SemGraph, uf: &mut UfRegistry, address: NodeId, before: usize) -> Result<NodeId, String> {
         check_physical_task_byte_observation(uf)?;
         let address = super::sem::normalize_modular64(g, address, None);
@@ -858,7 +868,7 @@ impl DmaMem {
 
 /// Core TV value: either a scalar bitvector/bool or an unboxed `#[repr(C, value)]` POD struct
 /// decomposed into its flat leaf scalar fields `(byte_offset, bit_width, node)`.
-#[derive(Clone, Debug)]
+#[derive(crate::StackClone, Debug)]
 enum CoreVal {
     Scalar(NodeId),
     Bytes(NodeId),
@@ -1047,6 +1057,21 @@ fn pod_checked_constructor<'a>(pod: PodContext<'a>, identity: &crate::core::Glob
     }
 }
 
+fn pod_checked_value_record<'a>(pod: PodContext<'a>, identity: &str)
+    -> Result<(u32, Vec<Cow<'a, Ty>>), String> {
+    let (layout_id, field_tys) = match (pod.source, pod.production) {
+        (Some(source), None) => source.value_record(identity)?,
+        (None, Some(production)) => production.source_header().value_record(identity)?,
+        (None, None) => return Err("a checked value record requires a checked/counting authority".into()),
+        (Some(_), Some(_)) => return Err("a value record has competing checked/counting authorities".into()),
+    };
+    let resolved = field_tys
+        .into_iter()
+        .map(|ty| pod_resolved_type(pod, ty))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((layout_id, resolved))
+}
+
 fn pod_checked_profile(pod: PodContext<'_>) -> Result<&crate::core::TargetProfile, String> {
     match (pod.source, pod.production) {
         (Some(source), None) => source.target().ok_or("checked source has no selected target profile".into()),
@@ -1088,7 +1113,7 @@ fn pod_for_actual_call<'a>(pod: PodContext<'a>, site: &'a Core,
         return Ok(PodContext { invocation: None, ..pod });
     }
     let owner = pod.proof_owner.ok_or("actual call has no checked/counting caller")?;
-    let caller = *definitions.get(&owner.0).ok_or("actual call lost its borrowed caller body")?;
+    let caller = *definitions.get(owner.as_str()).ok_or("actual call lost its borrowed caller body")?;
     if !std::ptr::eq(pod_checked_definition(pod, owner)?, caller) {
         return Err("runtime callsite caller is not the actual checked/counting definition".into());
     }
@@ -1118,6 +1143,7 @@ fn record_checked_ordinary_instantiation(uf: &mut UfRegistry,
 // def-use edge even when a nested RHS has no separate Source alias-table row.
 fn actual_core_returns_local(view: &crate::driver::CountedProgramView<'_>,
     owner: &FnDef, local: LocalId) -> bool {
+    #[crate::grows_stack]
     fn tail(body: &Core, same_value: &dyn Fn(LocalId) -> bool) -> bool {
         match body {
             Core::Var(returned) => same_value(*returned),
@@ -1125,8 +1151,8 @@ fn actual_core_returns_local(view: &crate::driver::CountedProgramView<'_>,
                 same_value(returned) || (returned == *binding && tail(value, same_value))),
             Core::If(_, yes, no) => tail(&yes.body, same_value) || tail(&no.body, same_value),
             Core::Case { alts, .. } => alts.iter().any(|alt| tail(&alt.body, same_value)),
-            Core::Dup(_, _, rest) | Core::Drop(_, _, rest) | Core::Release { body: rest, .. } =>
-                tail(rest, same_value),
+            Core::Dup(_, _, rest) | Core::Drop(_, _, rest) => tail(rest, same_value),
+            Core::Release(rel) => { let rest = &rel.body; tail(rest, same_value) },
             _ => false,
         }
     }
@@ -1209,33 +1235,12 @@ fn resolved_source_type<'a>(source: &CheckedCoreAssertionContext<'_>, ty: &'a Ty
 fn native_evidence_word_domain(g: &mut SemGraph, pod: PodContext<'_>,
     source_ty: &Ty, registry: &mut UfRegistry) -> Result<Option<NodeId>, String> {
     let Ty::Adt(candidate, arguments) = source_ty else { return Ok(None) };
-    if !matches!(arguments.as_slice(), [Ty::Region(_)]) { return Ok(None); }
-    let Some(view) = pod.production else { return Ok(None) };
-    let initializer = view.source_header().declarations().find(|declaration|
-        declaration.module() == "<builtin>" && declaration.name() == "newIO")
-        .ok_or("actual checked evidence initializer declaration is absent")?;
-    if initializer.is_constructor() || initializer.primitive().is_some() {
-        return Err("checked evidence initializer is not its ordinary builtin declaration".into());
-    }
-    let declaration = initializer.scheme();
-    let Ty::Fun(input, _, _, returned) = &declaration.ty else {
-        return Err("checked evidence initializer has no ordinary Source arrow".into());
-    };
-    let Ty::Adt(constructor, parameters) = returned.as_ref() else {
-        return Err("checked evidence initializer has no nominal evidence result".into());
-    };
-    if candidate != constructor { return Ok(None); }
-    let [Ty::Region(region)] = parameters.as_slice() else {
-        return Err("checked evidence initializer has no region-indexed result".into());
-    };
-    if input.as_ref() != &Ty::Unit || declaration.region_params.len() != 1
-        || declaration.region_params[0].as_str() != region.as_str() {
-        return Err("checked evidence initializer differs from its quantified region contract".into());
-    }
+    if candidate != "Runtime" || !matches!(arguments.as_slice(), [Ty::Region(_)]) { return Ok(None); }
+    let Some(_view) = pod.production else { return Ok(None) };
     use std::fmt::Write as _;
     let mut identity = AuthorityHash(Sha256::new());
-    write!(identity, "checked-source-evidence-word-transport@1\0{:?}\0{:?}\0{:?}\0{:?}\0",
-        initializer.module(), initializer.name(), declaration, source_ty)
+    write!(identity, "checked-source-evidence-word-transport@1\0<builtin>\0Runtime\0{:?}\0",
+        source_ty)
         .expect("infallible evidence-domain hash writer");
     registry.ordinary_call_bindings.insert(identity.0.finalize().into());
     Ok(Some(g.bool_const(true)))
@@ -1298,6 +1303,7 @@ fn source_scalar_domain(
     }
 }
 
+#[crate::grows_stack]
 fn flatten_pod_layout(layout: &ValueLayout, base_off: u64, out: &mut Vec<(u64, u16)>) -> bool {
     match &layout.kind {
         ValueLayoutKind::Scalar { is_float: true, .. } => false,
@@ -1336,6 +1342,89 @@ fn flatten_pod_layout_id(layouts: &[ValueLayout], layout_id: u32) -> Option<(u64
     }
 }
 
+#[crate::grows_stack]
+fn flatten_checked_pod_layout(
+    pod: PodContext<'_>,
+    layout: &ValueLayout,
+    ty: &Ty,
+    base_off: u64,
+    word_bits: u16,
+    out: &mut Vec<(u64, u16, Ty)>,
+) -> Result<(), String> {
+    let resolved = pod_resolved_type(pod, ty)?;
+    match &layout.kind {
+        ValueLayoutKind::Scalar { is_float: false, is_ptr: false, .. } => {
+            let bits = match layout.size {
+                0 => 64,
+                1 => 8,
+                2 => 16,
+                4 => 32,
+                8 => 64,
+                16 => 128,
+                s => return Err(format!("unsupported checked POD scalar size {s}")),
+            };
+            match resolved.as_ref() {
+                Ty::Unit if layout.size == 0 => {}
+                Ty::Bool if layout.size == 1 => {}
+                Ty::Prim(scalar)
+                    if !scalar.is_float()
+                        && layout.size > 0
+                        && (scalar.width_for(u32::from(word_bits)) as u16) == bits => {}
+                _ => {
+                    return Err(format!(
+                        "checked POD scalar field type `{resolved:?}` does not match {}-byte layout",
+                        layout.size
+                    ));
+                }
+            }
+            out.push((base_off, bits, resolved.into_owned()));
+            Ok(())
+        }
+        ValueLayoutKind::Struct { fields } => {
+            let Ty::Adt(sub_id, args) = resolved.as_ref() else {
+                return Err(format!(
+                    "checked POD struct field `{resolved:?}` is not a value record datatype"
+                ));
+            };
+            if !args.is_empty() {
+                return Err(format!(
+                    "checked POD struct field `{sub_id}` must be monomorphic"
+                ));
+            }
+            let (sub_lid, sub_field_tys) = pod_checked_value_record(pod, sub_id)?;
+            let sub_layout = pod
+                .layouts
+                .get(sub_lid as usize)
+                .ok_or_else(|| format!("unknown checked POD layout #{sub_lid}"))?;
+            if sub_layout.size != layout.size || sub_layout.align != layout.align {
+                return Err(format!(
+                    "checked POD nested struct `{sub_id}` layout mismatch"
+                ));
+            }
+            if fields.len() != sub_field_tys.len() {
+                return Err(format!(
+                    "checked POD nested struct `{sub_id}` field count mismatch ({} vs {})",
+                    fields.len(),
+                    sub_field_tys.len()
+                ));
+            }
+            for (field, field_ty) in fields.iter().zip(sub_field_tys.iter()) {
+                flatten_checked_pod_layout(
+                    pod,
+                    &field.layout,
+                    field_ty.as_ref(),
+                    base_off + field.offset,
+                    word_bits,
+                    out,
+                )?;
+            }
+            Ok(())
+        }
+        _ => Err(format!("unsupported checked POD layout kind `{:?}`", layout.kind)),
+    }
+}
+
+#[crate::grows_stack]
 fn scan_val_param_layouts(expr: &Core, out: &mut HashMap<usize, u32>) {
     match expr {
         Core::App(head, args) => {
@@ -1390,7 +1479,7 @@ fn format_pod_llvm_struct_ty(fields: &[(u64, u16)], total_bytes: u64) -> String 
 /// Lower a pure scalar/branching `Core::FnDef` into a `SemProgram`.
 pub fn lower_core_fn(
     f: &FnDef,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
 ) -> Result<SemProgram, String> {
     lower_core_fn_for_word_bits(f, prim_bodies, 64)
 }
@@ -1556,7 +1645,7 @@ fn extract_inlinable_llvm_callees(ir: &str) -> HashSet<String> {
 /// Lower a pure scalar/branching `Core::FnDef` using `word_bits` (32 or 64) for `Usize`/`Isize`.
 pub fn lower_core_fn_for_word_bits(
     f: &FnDef,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     word_bits: u16,
 ) -> Result<SemProgram, String> {
     let mut uf = UfRegistry::new(f.params.len());
@@ -1597,7 +1686,7 @@ struct CoreTvResult {
 #[allow(clippy::too_many_arguments)]
 fn lower_core_fn_rich(
     f: &FnDef,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &FnDef>,
     llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable_callees: &HashSet<String>,
@@ -1623,7 +1712,7 @@ fn lower_core_fn_rich(
         let cls = match f.repr.params.get(idx) {
             Some(class) => class.clone(),
             None if !pod.has_checked_program() => Class::Raw,
-            None => return Err(format!("checked source parameter {idx} of `{}` has no ABI slot class", f.id.0)),
+            None => return Err(format!("checked source parameter {idx} of `{}` has no ABI slot class", f.id.symbol())),
         };
         if let Some(ty) = class_to_sem_ty(&cls) {
             let node = g.param(flat_idx, pname.clone(), ty);
@@ -1664,38 +1753,94 @@ fn lower_core_fn_rich(
             param_specs.push(CoreParamSpec::SourceNatural);
             flat_idx += 2;
         } else if let Class::Val { size, align } = cls {
-            if pod.has_checked_program() {
-                return Err("checked POD source input requires retained field-carrier metadata".to_owned());
-            }
-            let layout_id = inferred_layouts.get(&idx).copied().or_else(|| {
-                let matches: Vec<usize> = pod
-                    .layouts
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, l)| {
-                        l.size == u64::from(size)
-                            && l.align == u64::from(align)
-                            && matches!(l.kind, ValueLayoutKind::Struct { .. })
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                if matches.len() == 1 {
-                    Some(matches[0] as u32)
-                } else {
-                    None
+            let (lid, total_bytes, flat_fields, leaf_tys) = if pod.has_checked_program() {
+                let Some(source_ty) = &source_ty else {
+                    return Err(format!(
+                        "checked POD parameter {idx} of `{}` has no source type",
+                        f.id.symbol()
+                    ));
+                };
+                let Ty::Adt(adt_id, args) = source_ty.as_ref() else {
+                    return Err(format!(
+                        "checked POD parameter {idx} of `{}` (`{:?}`) is not a monomorphic value record",
+                        f.id.symbol(),
+                        source_ty.as_ref()
+                    ));
+                };
+                if !args.is_empty() {
+                    return Err(format!(
+                        "checked POD parameter {idx} of `{}` (`{adt_id}`) must be monomorphic",
+                        f.id.symbol()
+                    ));
                 }
-            });
-            let Some(lid) = layout_id else {
-                return Err(format!(
-                    "non-scalar parameter class `Val {{ size: {size}, align: {align} }}` with unresolved layout on `{}`",
-                    f.id.0
-                ));
-            };
-            let Some((total_bytes, flat_fields)) = flatten_pod_layout_id(pod.layouts, lid) else {
-                return Err(format!(
-                    "unsupported non-POD layout #{lid} on `{}`",
-                    f.id.0
-                ));
+                let (lid, _) = pod_checked_value_record(pod, adt_id)?;
+                if let Some(&inferred_lid) = inferred_layouts.get(&idx) {
+                    if inferred_lid != lid {
+                        return Err(format!(
+                            "checked POD parameter {idx} of `{}` inferred layout #{inferred_lid} disagrees with retained layout #{lid}",
+                            f.id.symbol()
+                        ));
+                    }
+                }
+                let layout = pod.layouts.get(lid as usize).ok_or_else(|| {
+                    format!(
+                        "checked POD parameter {idx} of `{}` references unknown layout #{lid}",
+                        f.id.symbol()
+                    )
+                })?;
+                if layout.size != u64::from(size) || layout.align != u64::from(align) {
+                    return Err(format!(
+                        "checked POD parameter {idx} of `{}` layout #{lid} ({}, {}) disagrees with ABI class Val {{ size: {size}, align: {align} }}",
+                        f.id.symbol(), layout.size, layout.align
+                    ));
+                }
+                let mut typed_fields = Vec::new();
+                flatten_checked_pod_layout(pod, layout, source_ty.as_ref(), 0, word_bits, &mut typed_fields)?;
+                if typed_fields.is_empty() {
+                    return Err(format!(
+                        "unsupported empty checked POD layout #{lid} on `{}`",
+                        f.id.symbol()
+                    ));
+                }
+                let mut flat_fields = Vec::with_capacity(typed_fields.len());
+                let mut leaf_tys = Vec::with_capacity(typed_fields.len());
+                for (off, bits, leaf_ty) in typed_fields {
+                    flat_fields.push((off, bits));
+                    leaf_tys.push(leaf_ty);
+                }
+                (lid, layout.size, flat_fields, Some(leaf_tys))
+            } else {
+                let layout_id = inferred_layouts.get(&idx).copied().or_else(|| {
+                    let matches: Vec<usize> = pod
+                        .layouts
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, l)| {
+                            l.size == u64::from(size)
+                                && l.align == u64::from(align)
+                                && matches!(l.kind, ValueLayoutKind::Struct { .. })
+                        })
+                        .map(|(i, _)| i)
+                        .collect();
+                    if matches.len() == 1 {
+                        Some(matches[0] as u32)
+                    } else {
+                        None
+                    }
+                });
+                let Some(lid) = layout_id else {
+                    return Err(format!(
+                        "non-scalar parameter class `Val {{ size: {size}, align: {align} }}` with unresolved layout on `{}`",
+                        f.id.symbol()
+                    ));
+                };
+                let Some((total_bytes, flat_fields)) = flatten_pod_layout_id(pod.layouts, lid) else {
+                    return Err(format!(
+                        "unsupported non-POD layout #{lid} on `{}`",
+                        f.id.symbol()
+                    ));
+                };
+                (lid, total_bytes, flat_fields, None)
             };
             let mut field_nodes = Vec::with_capacity(flat_fields.len());
             let mut spec_fields = Vec::with_capacity(flat_fields.len());
@@ -1703,12 +1848,19 @@ fn lower_core_fn_rich(
                 let fty = SemTy::Bv(bits);
                 let fname = format!("{pname}_f{fi}");
                 let node = g.param(flat_idx, fname.clone(), fty);
+                let leaf_ty = leaf_tys.as_ref().map(|tys| &tys[fi]);
+                if let Some(leaf_ty) = leaf_ty {
+                    let domain = source_scalar_domain(&mut g, node, leaf_ty, word_bits)?;
+                    input_domain = g.and(input_domain, domain);
+                }
                 params.push((
                     SemParam {
                         index: flat_idx,
                         name: fname,
                         ty: fty,
-                        signed: true,
+                        signed: leaf_ty.map_or(true, |ty| {
+                            matches!(ty, Ty::Prim(scalar) if scalar.is_signed())
+                        }),
                     },
                     node,
                 ));
@@ -1760,7 +1912,7 @@ fn lower_core_fn_rich(
         } else {
             return Err(format!(
                 "non-scalar parameter class `{cls:?}` on `{}`",
-                f.id.0
+                f.id.symbol()
             ));
         }
     }
@@ -1820,7 +1972,7 @@ fn lower_core_fn_rich(
     } else { Vec::new() };
     let root_frame = enter_physical_frame(&mut g, uf, &f.id, true_cond, &root_arguments)?;
     let mut visiting = HashSet::new();
-    visiting.insert(f.id.0.clone());
+    visiting.insert(f.id.to_string());
     let source_entry_domain = core_proof_entry_domain(
         &mut g, &env, true_cond, &mut dma, prim_bodies, all_fns, llvm_sigs,
         inlinable_callees, pod, &mut visiting, word_bits, uf)?;
@@ -1892,7 +2044,7 @@ fn lower_core_fn_rich(
             let layout = pod
                 .layouts
                 .get(layout_id as usize)
-                .ok_or_else(|| format!("unknown return layout #{layout_id} on `{}`", f.id.0))?;
+                .ok_or_else(|| format!("unknown return layout #{layout_id} on `{}`", f.id.symbol()))?;
             let ret_meta: Vec<(u64, u16)> = fields.iter().map(|&(off, bits, _)| (off, bits)).collect();
             let tup_elems: Vec<SemVal> = fields
                 .into_iter()
@@ -1921,6 +2073,7 @@ fn lower_core_fn_rich(
     }
 }
 
+#[crate::grows_stack]
 fn ite_core_val(
     g: &mut SemGraph,
     cond: NodeId,
@@ -2008,7 +2161,7 @@ fn ite_core_val(
 #[allow(clippy::too_many_arguments)]
 fn lower_core_fn_with_env(
     f: &FnDef,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &FnDef>,
     llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable_callees: &HashSet<String>,
@@ -2067,12 +2220,47 @@ fn coerce_bv(g: &mut SemGraph, node: NodeId, target: SemTy) -> Result<NodeId, St
     }
 }
 
+/// The canonical 64-bit slot word of `node`: a signed integer narrower than
+/// the slot sign-extends and any other narrower scalar zero-extends, exactly
+/// as codegen's `prim_res_bridge` and `Cross::widen` emit. Word and wide
+/// values are their own slot.
+fn slot_word(g: &mut SemGraph, node: NodeId, signed: bool) -> NodeId {
+    match g.ty(node) {
+        SemTy::Bv(bits) if bits < 64 => if signed { g.bv_sext(node, 64) } else { g.bv_zext(node, 64) },
+        _ => node,
+    }
+}
+
+/// Apply an inline prim body to slot words as codegen's prim wrapper does:
+/// truncate each argument to its declared width, run the fragment, and widen
+/// its result back into a slot. Returns that slot word and the fragment's
+/// undefined-behaviour or poison condition. The application is recorded so a
+/// countermodel can be replayed through the compile-time evaluator.
+fn apply_prim_body(g: &mut SemGraph, body: &std::sync::Arc<PrimBody>, arguments: &[NodeId],
+    reach: NodeId) -> Result<(NodeId, NodeId), String> {
+    if body.params.len() != arguments.len() {
+        return Err(format!("primitive `{}` argument arity mismatch", body.unit));
+    }
+    let sub = lower_llvm_fragment(&body.fragment, &body.params, body.result)
+        .map_err(|error| format!("lowering callee `{}`: {error}", body.unit))?;
+    let coerced = arguments.iter().zip(&body.params)
+        .map(|(argument, parameter)| coerce_bv(g, *argument, parameter.ty))
+        .collect::<Result<Vec<_>, _>>()?;
+    let map = g.import_graph(&sub.graph, &coerced);
+    let (value, poison) = sub.result.as_scalar()
+        .ok_or_else(|| format!("non-scalar callee `{}`", body.unit))?;
+    let fault = g.or(map[sub.ub_cond.0 as usize], map[poison.0 as usize]);
+    let result = slot_word(g, map[value.0 as usize], body.result_signed());
+    g.record_primitive_witness(body.clone(), arguments.to_vec(), result, fault, reach);
+    Ok((result, fault))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn lower_core_expr_ext(
     g: &mut SemGraph,
     expr: &Core,
     env: &HashMap<LocalId, NodeId>,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &FnDef>,
     llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable_callees: &HashSet<String>,
@@ -2128,7 +2316,7 @@ fn lower_core_val_ext_impl(
     env: &HashMap<LocalId, CoreVal>,
     cond: NodeId,
     dma: &mut DmaMem,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &FnDef>,
     llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable_callees: &HashSet<String>,
@@ -2145,7 +2333,7 @@ fn lower_core_val_ext_impl(
     uf.core_steps = uf.core_steps.checked_sub(1).ok_or("actual Core observation exceeded its reduction budget")?;
     match expr {
         Core::Int(n) => Ok(CoreVal::Scalar(g.bv_const(64, *n as u64 as u128))),
-        Core::Wide(n) => Ok(CoreVal::Scalar(g.bv_const(128, *n))),
+        Core::Wide(n) => Ok(CoreVal::Scalar(g.bv_const(128, **n))),
         Core::ConstBytes(_) => {
             let pod = pod_for_actual_call(pod, expr, all_fns, false)?;
             lower_actual_const_bytes(g, expr, cond, dma, pod, uf)
@@ -2175,16 +2363,16 @@ fn lower_core_val_ext_impl(
                 let definition = constructor.definition();
                 return if definition.arity() == 0 {
                     lower_physical_constructor(g, uf, definition, &[], cond, dma, pod)
-                } else { Ok(CoreVal::Function(gid.0.clone())) };
+                } else { Ok(CoreVal::Function(gid.to_string())) };
             }
-            if let Some(&tag) = pod.ctor_tags.get(&gid.0) {
+            if let Some(&tag) = pod.ctor_tags.get(gid.as_str()) {
                 Ok(CoreVal::Scalar(g.bv_const(64, tag as u128)))
             } else {
-                Err(format!("unsupported constructor `{}` in Core TV", gid.0))
+                Err(format!("unsupported constructor `{}` in Core TV", gid.symbol()))
             }
         }
         Core::Lam { fn_id, env: captures, .. } => {
-            let definition = *all_fns.get(&fn_id.0)
+            let definition = *all_fns.get(fn_id.as_str())
                 .ok_or("actual lambda worker is absent from the borrowed Program")?;
             if pod.has_checked_program() && !std::ptr::eq(pod_checked_definition(pod, fn_id)?, definition) {
                 return Err("lambda worker is not its actual checked/counting definition".into());
@@ -2197,7 +2385,7 @@ fn lower_core_val_ext_impl(
             }
             let cond = active_core_reach(g, uf, cond);
             let block = register_physical_closure(g, uf, definition, &captured, cond, pod.production, dma)?;
-            Ok(CoreVal::BoundFunction { name: fn_id.0.clone(), captured, block })
+            Ok(CoreVal::BoundFunction { name: fn_id.to_string(), captured, block })
         }
         Core::Dup(local, class, body) | Core::Drop(local, class, body) => {
             let value = env.get(local).ok_or("actual RC instruction has an unbound value")?;
@@ -2208,7 +2396,8 @@ fn lower_core_val_ext_impl(
             lower_core_val_ext(g, body, env, cond, dma, prim_bodies, all_fns, llvm_sigs,
                 inlinable_callees, pod, visiting, word_bits, uf, allow_uf)
         }
-        Core::Release { block, moved, rest, token, body } => {
+        Core::Release(rel) => {
+            let crate::core::CoreRelease { block, moved, rest, token, body  } = &**rel;
             if token.is_some() { return Err("actual reuse token requires its allocation/forwarded-address proof".into()); }
             if uf.physical.enabled {
                 let view = pod.production.ok_or("actual Release requires post-count provenance")?;
@@ -2248,16 +2437,16 @@ fn lower_core_val_ext_impl(
             project_actual_core_field(g, uf, &value, field, reach, dma, pod)
         }
         Core::Global(gid, _) => {
-            let thunk = is_core_thunk(&gid.0, prim_bodies, all_fns, llvm_sigs);
+            let thunk = is_core_thunk(&gid.symbol(), prim_bodies, all_fns, llvm_sigs);
             if thunk {
                 let pod = pod_for_actual_call(pod, expr, all_fns, false)?;
-                lower_core_global_call(g, &gid.0, &[], cond, dma, prim_bodies, all_fns,
+                lower_core_global_call(g, &gid.symbol(), &[], cond, dma, prim_bodies, all_fns,
                     llvm_sigs, inlinable_callees, pod, visiting, word_bits, uf, allow_uf)
-            } else if all_fns.contains_key(&gid.0) || prim_bodies.contains_key(&gid.0)
-                || llvm_sigs.contains_key(&gid.0) {
-                Ok(CoreVal::Function(gid.0.clone()))
+            } else if all_fns.contains_key(gid.as_str()) || prim_bodies.contains_key(gid.as_str())
+                || llvm_sigs.contains_key(gid.as_str()) {
+                Ok(CoreVal::Function(gid.to_string()))
             } else {
-                Err(format!("unresolved global value `{}` in Core TV", gid.0))
+                Err(format!("unresolved global value `{}` in Core TV", gid.symbol()))
             }
         }
         Core::Join { id, params, body, rest } => {
@@ -2354,7 +2543,7 @@ fn lower_core_val_ext_impl(
         Core::InstDict(identity, arguments, _) => {
             let program = pod_actual_program(pod)?;
             let instance = program.instances.iter().find(|instance| instance.id == *identity)
-                .ok_or_else(|| format!("unknown checked dictionary `{}`", identity.0))?;
+                .ok_or_else(|| format!("unknown checked dictionary `{}`", identity.symbol()))?;
             if arguments.len() != instance.subdict_count || instance.method_count != instance.methods.len() {
                 return Err("checked dictionary runtime telescope differs from its declaration".into());
             }
@@ -2385,7 +2574,7 @@ fn lower_core_val_ext_impl(
             let instance = program.instances.iter().find(|declaration| declaration.id == instance)
                 .ok_or("method projection lost its actual checked dictionary")?;
             let method = instance.methods.get(*slot).ok_or("checked dictionary method slot is out of range")?;
-            Ok(CoreVal::BoundFunction { name: method.0.clone(), captured: arguments, block: None })
+            Ok(CoreVal::BoundFunction { name: method.to_string(), captured: arguments, block: None })
         }
         Core::App(head, args) => {
             let dynamic_head = if !matches!(head.as_ref(),
@@ -2421,7 +2610,7 @@ fn lower_core_val_ext_impl(
                     let constructor = pod_checked_constructor(pod, identity)?
                         .ok_or("constructor observation requires actual checked declaration authority")?;
                     if constructor.definition().arity() != arg_vals.len() {
-                        return lower_core_closure_call(g, &CoreVal::Function(identity.0.clone()), &arg_vals,
+                        return lower_core_closure_call(g, &CoreVal::Function(identity.to_string()), &arg_vals,
                             cond, dma, prim_bodies, all_fns, llvm_sigs, inlinable_callees, pod,
                             visiting, word_bits, uf, allow_uf);
                     }
@@ -2449,7 +2638,7 @@ fn lower_core_val_ext_impl(
                 }
                 Core::Global(gid, _) => lower_core_global_call(
                     g,
-                    &gid.0,
+                    &gid.symbol(),
                     &arg_vals,
                     cond,
                     dma,
@@ -2568,17 +2757,12 @@ fn lower_core_valop(
                 .ok_or_else(|| format!("unknown field ValueLayout #{field_layout} in Core TV"))?;
             match &flay.kind {
                 ValueLayoutKind::Scalar { signed, is_float: false, .. } => {
-                    let Some(&(_, bits, node)) = fields.iter().find(|&&(off, _, _)| off == offset) else {
+                    let Some(&(_, _, node)) = fields.iter().find(|&&(off, _, _)| off == offset) else {
                         return Err(format!(
                             "ValOp::Proj offset {offset} not found in layout #{layout}"
                         ));
                     };
-                    let widened = if bits < 64 {
-                        if *signed { g.bv_sext(node, 64) } else { g.bv_zext(node, 64) }
-                    } else {
-                        node
-                    };
-                    Ok(CoreVal::Scalar(widened))
+                    Ok(CoreVal::Scalar(slot_word(g, node, *signed)))
                 }
                 ValueLayoutKind::Struct { .. } => {
                     let end = offset + flay.size;
@@ -2632,6 +2816,7 @@ fn actual_core_primitive<'a>(pod: PodContext<'a>, operation: PrimOp) -> Result<&
     Ok(definition)
 }
 
+#[crate::grows_stack]
 fn project_actual_core_field(g: &mut SemGraph, uf: &mut UfRegistry, value: &CoreVal,
     field: &crate::core::ProjField, reach: NodeId, memory: &DmaMem, pod: PodContext<'_>)
     -> Result<CoreVal, String> {
@@ -2673,12 +2858,12 @@ fn project_actual_core_field(g: &mut SemGraph, uf: &mut UfRegistry, value: &Core
 
 fn is_core_thunk(
     name: &str,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &FnDef>,
     llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
 ) -> bool {
     all_fns.get(name).is_some_and(|definition| definition.params.is_empty())
-        || prim_bodies.get(name).is_some_and(|(params, _, _)| params.is_empty())
+        || prim_bodies.get(name).is_some_and(|body| body.params.is_empty())
         || llvm_sigs.get(name).is_some_and(|(params, _)| params.is_empty())
 }
 
@@ -2689,7 +2874,7 @@ fn lower_core_global_call(
     arg_vals: &[CoreVal],
     cond: NodeId,
     dma: &mut DmaMem,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &FnDef>,
     llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable_callees: &HashSet<String>,
@@ -2709,7 +2894,7 @@ fn lower_core_callable_call(
     arg_vals: &[CoreVal],
     cond: NodeId,
     dma: &mut DmaMem,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &FnDef>,
     llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable_callees: &HashSet<String>,
@@ -2727,7 +2912,7 @@ fn lower_core_callable_call(
     let identity;
     let definition = if let Some(definition) = all_fns.get(gid_name) { Some(*definition) }
         else if uf.physical.enabled || closure.is_some() {
-            identity = crate::core::GlobalId(gid_name.to_owned());
+            identity = crate::core::GlobalId::from_interned(gid_name.to_owned().into());
             Some(pod_checked_definition(pod, &identity)?)
         } else { None };
     if let Some(definition) = definition {
@@ -2849,9 +3034,10 @@ fn lower_core_callable_call(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[crate::grows_stack]
 fn lower_core_closure_call(g: &mut SemGraph, closure: &CoreVal, arguments: &[CoreVal],
     reach: NodeId, memory: &mut DmaMem,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>, signatures: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'_>, visiting: &mut HashSet<String>,
     word_bits: u16, registry: &mut UfRegistry, allow_uf: bool) -> Result<CoreVal, String> {
@@ -2892,7 +3078,7 @@ fn lower_core_global_call_impl(
     arg_vals: &[CoreVal],
     cond: NodeId,
     dma: &mut DmaMem,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &FnDef>,
     llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable_callees: &HashSet<String>,
@@ -2952,7 +3138,7 @@ fn lower_core_global_call_impl(
         return Ok(CoreVal::Scalar(result));
     }
     // 1. Symbolic byte-addressed DMA loads & stores (`Prim.Atomic.raw-load-*` / `raw-store-*`).
-    if let Some(bits) = dma_load_width(gid_name) {
+    if let Some((bits, signed)) = dma_load_width(gid_name) {
         if arg_vals.len() != 1 {
             return Err(format!("DMA load `{gid_name}` expects 1 argument"));
         }
@@ -2963,8 +3149,7 @@ fn lower_core_global_call_impl(
         }
         let loaded = dma.load(g, uf, addr, bits)?;
         observe_physical_pointer_load(g, uf, dma, cond, addr, loaded, bits)?;
-        let out = if bits < 64 { g.bv_zext(loaded, 64) } else { loaded };
-        return Ok(CoreVal::Scalar(out));
+        return Ok(CoreVal::Scalar(slot_word(g, loaded, signed)));
     }
     if let Some(bits) = dma_store_width(gid_name) {
         if arg_vals.len() != 2 {
@@ -2990,32 +3175,13 @@ fn lower_core_global_call_impl(
     if arg_vals.iter().all(|v| matches!(v, CoreVal::Scalar(_))) {
         let arg_nodes: Vec<NodeId> = arg_vals.iter().map(|v| v.as_scalar().unwrap()).collect();
         if can_inline_in_llvm {
-            if let Some((p_params, p_ret, frag)) = prim_bodies.get(gid_name) {
-                if p_params.len() != arg_nodes.len() {
-                    return Err(format!("primitive `{gid_name}` argument arity mismatch"));
-                }
-                let sub = lower_llvm_fragment(frag, p_params, *p_ret)
-                    .map_err(|e| format!("lowering callee `{gid_name}`: {e}"))?;
-                let mut coerced_args = Vec::with_capacity(arg_nodes.len());
-                for (an, pp) in arg_nodes.iter().zip(p_params.iter()) {
-                    coerced_args.push(coerce_bv(g, *an, pp.ty)?);
-                }
-                let map = g.import_graph(&sub.graph, &coerced_args);
-                let (rv, poison) = sub
-                    .result
-                    .as_scalar()
-                    .ok_or_else(|| format!("non-scalar callee `{gid_name}`"))?;
-                let out = map[rv.0 as usize];
-                let fault = g.or(map[sub.ub_cond.0 as usize], map[poison.0 as usize]);
+            if let Some(body) = prim_bodies.get(gid_name) {
+                let (out, fault) = apply_prim_body(g, body, &arg_nodes, cond)?;
                 let reached = g.and(cond, fault);
                 if !matches!(g.op(reached), super::sem::SemOp::BoolConst(false)) {
                     uf.faults.push(reached);
                 }
-                return Ok(CoreVal::Scalar(match g.ty(out) {
-                    SemTy::Bv(128) => out,
-                    SemTy::Bv(w) if w < 64 => g.bv_zext(out, 64),
-                    _ => out,
-                }));
+                return Ok(CoreVal::Scalar(out));
             }
             if gid_name.starts_with("<builtin>.") && !all_fns.contains_key(gid_name) {
                 if let Ok(named) = lower_named_scalar_global(g, gid_name, &arg_nodes, word_bits) {
@@ -3208,11 +3374,11 @@ fn lower_core_global_call_impl(
 
     if allow_uf && arg_vals.iter().all(|v| matches!(v, CoreVal::Scalar(_))) {
         let arg_nodes: Vec<NodeId> = arg_vals.iter().map(|v| v.as_scalar().unwrap()).collect();
-        if gid_name.starts_with("Prim.Atomic.")
-            || gid_name.starts_with("Prim.Memory.")
-            || gid_name.starts_with("Prim.Os.")
-            || gid_name.starts_with("Prim.Io.")
-            || gid_name.starts_with("Prim.Time.")
+        if gid_name.starts_with("prim/atomic.")
+            || gid_name.starts_with("prim/memory.")
+            || gid_name.starts_with("prim/os.")
+            || gid_name.starts_with("prim/io.")
+            || gid_name.starts_with("prim/time.")
         {
             Err(format!("impure primitive `{gid_name}` is outside pure scalar Core TV"))
         } else {
@@ -3302,9 +3468,7 @@ fn lower_core_primop(g: &mut SemGraph, op: PrimOp, args: &[NodeId], word_bits: u
                 if from.is_signed() { g.bv_sext(source, target_width) }
                 else { g.bv_zext(source, target_width) }
             } else { source };
-            Ok(if target_width < 64 {
-                if to.is_signed() { g.bv_sext(result, 64) } else { g.bv_zext(result, 64) }
-            } else { result })
+            Ok(slot_word(g, result, to.is_signed()))
         }
         PrimOp::Rotate { ty, right } => {
             if ty.is_float() || args.len() != 2
@@ -3325,9 +3489,7 @@ fn lower_core_primop(g: &mut SemGraph, op: PrimOp, args: &[NodeId], word_bits: u
                 (g.bv_shl(value, count), g.bv_lshr(value, complement))
             };
             let result = g.bv_or(primary, secondary);
-            Ok(if width < 64 {
-                if ty.is_signed() { g.bv_sext(result, 64) } else { g.bv_zext(result, 64) }
-            } else { result })
+            Ok(slot_word(g, result, ty.is_signed()))
         }
         PrimOp::Arith { ty, op: aop, mode: crate::core::ArithMode::Wrapping } => {
             if ty.is_float() {
@@ -3341,11 +3503,7 @@ fn lower_core_primop(g: &mut SemGraph, op: PrimOp, args: &[NodeId], word_bits: u
                 crate::core::ArithOp::Sub => g.bv_sub(a, b),
                 crate::core::ArithOp::Mul => g.bv_mul(a, b),
             };
-            if w < 64 {
-                Ok(if ty.is_signed() { g.bv_sext(r, 64) } else { g.bv_zext(r, 64) })
-            } else {
-                Ok(r)
-            }
+            Ok(slot_word(g, r, ty.is_signed()))
         }
         PrimOp::Bit { ty, op: bop } => {
             if ty.is_float() {
@@ -3359,11 +3517,7 @@ fn lower_core_primop(g: &mut SemGraph, op: PrimOp, args: &[NodeId], word_bits: u
                 BitOp::Or => g.bv_or(a, b),
                 BitOp::Xor => g.bv_xor(a, b),
             };
-            if w < 64 {
-                Ok(if ty.is_signed() { g.bv_sext(r, 64) } else { g.bv_zext(r, 64) })
-            } else {
-                Ok(r)
-            }
+            Ok(slot_word(g, r, ty.is_signed()))
         }
         PrimOp::Cmp { ty, op: cop } => {
             if ty.is_float() {
@@ -3458,8 +3612,8 @@ fn lower_named_scalar_global(
                         _ => unreachable!(),
                     };
                     return match g.ty(r) {
-                        SemTy::Bv(128) => Ok(r),
-                        _ => coerce_bv(g, r, SemTy::Bv(64)),
+                        SemTy::Bool => coerce_bv(g, r, SemTy::Bv(64)),
+                        _ => Ok(slot_word(g, r, signed)),
                     };
                 }
             }
@@ -3473,7 +3627,7 @@ fn lower_named_scalar_global(
 pub fn build_core_transform_obligation(
     before: &FnDef,
     after: &FnDef,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     stage: &str,
 ) -> Result<Obligation, String> {
     build_core_transform_obligation_for_word_bits(before, after, prim_bodies, stage, 64)
@@ -3483,7 +3637,7 @@ pub fn build_core_transform_obligation(
 pub fn build_core_transform_obligation_for_word_bits(
     before: &FnDef,
     after: &FnDef,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     stage: &str,
     word_bits: u16,
 ) -> Result<Obligation, String> {
@@ -3499,10 +3653,10 @@ pub fn build_core_transform_obligation_for_word_bits(
     let goal = g.bv_eq(va, vb_m);
     let sem_params: Vec<SemParam> = pa.params.into_iter().map(|(p, _)| p).collect();
     Ok(Obligation::new(
-        format!("{}::tv({stage})", before.id.0),
+        format!("{}::tv({stage})", before.id.symbol()),
         CORE_TV_SEMANTICS_ID,
         ObligationKind::TranslationVal {
-            fn_name: before.id.0.clone(),
+            fn_name: before.id.to_string(),
             stage: stage.to_string(),
         },
         sem_params,
@@ -3624,6 +3778,7 @@ fn rename_llvm_locals(text: &str, names: &HashMap<String, String>) -> String {
 
 /// Inline straight-line (or trivial linear-chain) direct calls `%dst = call <ty> @"<callee>"(<args...>)`
 /// whose definition is present in the same emitted LLVM IR module.
+#[crate::grows_stack]
 fn inline_direct_calls(
     ir: &str,
     lines: Vec<String>,
@@ -4549,7 +4704,7 @@ fn replace_llvm_reg(line: &str, from: &str, to: &str) -> String {
 pub fn build_core_vs_llvm_obligation(
     f: &FnDef,
     ir: &str,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
 ) -> Result<Obligation, String> {
     build_core_vs_llvm_obligation_for_word_bits(f, ir, prim_bodies, 64)
 }
@@ -4558,7 +4713,7 @@ pub fn build_core_vs_llvm_obligation(
 pub fn build_core_vs_llvm_obligation_for_word_bits(
     f: &FnDef,
     ir: &str,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     word_bits: u16,
 ) -> Result<Obligation, String> {
     build_core_vs_llvm_obligation_with_fns(f, ir, prim_bodies, &HashMap::new(), word_bits)
@@ -4613,7 +4768,7 @@ fn rewrite_indirect_pod_accesses(
                     if offset.checked_add(bytes).is_none_or(|end| end > *size) {
                         return Err("indirect POD load outside argument".to_string());
                     }
-                    out.push(format!("{dst} = call {ty} @\"Prim.Atomic.raw-load-u{}\"(i64 {address})", bytes * 8));
+                    out.push(format!("{dst} = call {ty} @\"prim/atomic.raw-load-u{}\"(i64 {address})", bytes * 8));
                     continue;
                 }
             }
@@ -5029,7 +5184,7 @@ pub fn build_core_physical_assertion_obligation_with_production(
 ) -> Result<Obligation, String> {
     let word_bits = u16::try_from(view.profile().word_size)
         .map_err(|_| "physical production target word size exceeds u16".to_owned())?;
-    build_core_assertion_obligation_impl(view.program(), &identity.0, word_bits,
+    build_core_assertion_obligation_impl(view.program(), &identity.symbol(), word_bits,
         None, Some(view), true, &[], None, request, activation_contract)
 }
 
@@ -5057,7 +5212,7 @@ fn build_core_assertion_obligation_impl(
         }
     }
     let all_fns: HashMap<String, &FnDef> = program.fns.iter()
-        .filter(|f| f.ctor.is_none()).map(|f| (f.id.0.clone(), f)).collect();
+        .filter(|f| f.ctor.is_none()).map(|f| (f.id.to_string(), f)).collect();
     let f = all_fns.get(function_name)
         .ok_or_else(|| format!("Core assertion function `{function_name}` is absent"))?;
     if f.prim.is_some() {
@@ -5076,7 +5231,7 @@ fn build_core_assertion_obligation_impl(
     }
     let prim_bodies = collect_program_prim_bodies(program);
     let ctor_tags: HashMap<String, u64> = program.fns.iter().filter_map(|f| match f.ctor {
-        Some((tag, 0)) => Some((f.id.0.clone(), tag as u64)),
+        Some((tag, 0)) => Some((f.id.to_string(), tag as u64)),
         _ => None,
     }).collect();
     let pod = PodContext { layouts: &program.value_layouts, ctor_tags: &ctor_tags, source,
@@ -5267,14 +5422,14 @@ fn build_core_assertion_obligation_impl(
                         let selected = primitive.bodies.get(primitive.selected)
                             .ok_or("reached inline primitive selected body is absent")?;
                         if selected.family == "llvm" {
-                            let (parameters, returned, fragment) = prim_bodies.get(name)
+                            let body = prim_bodies.get(name)
                                 .ok_or("reached selected LLVM primitive has no checked scalar payload")?;
-                            if fragment != &selected.fragment
-                                || parameters.len() != primitive.arity
-                                || parameters.iter().zip(&primitive.args).enumerate().any(|(slot, (parameter, abi))|
+                            if body.fragment != selected.fragment
+                                || body.params.len() != primitive.arity
+                                || body.params.iter().zip(&primitive.args).enumerate().any(|(slot, (parameter, abi))|
                                     parameter.index != slot
                                         || prim_abi_to_sem_ty(abi) != Some((parameter.ty, parameter.signed)))
-                                || prim_abi_to_sem_ty(&primitive.res).map(|(ty, _)| ty) != Some(*returned) {
+                                || prim_abi_to_sem_ty(&primitive.res) != Some((body.result, body.result_signed())) {
                                 return Err("reached selected LLVM primitive differs from its actual checked signature or body".into());
                             }
                         }
@@ -5361,7 +5516,7 @@ fn build_core_assertion_obligation_impl(
 pub fn build_core_vs_llvm_obligation_with_fns(
     f: &FnDef,
     ir: &str,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &FnDef>,
     word_bits: u16,
 ) -> Result<Obligation, String> {
@@ -5386,14 +5541,14 @@ pub fn build_core_vs_llvm_obligation_with_fns(
 fn build_core_vs_llvm_obligation_with_sigs(
     f: &FnDef,
     ir: &str,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &FnDef>,
     llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable_callees: &HashSet<String>,
     pod: PodContext<'_>,
     word_bits: u16,
 ) -> Result<Obligation, String> {
-    if core_has_self_tail_call(&f.body, &f.id.0) {
+    if core_has_self_tail_call(&f.body, &f.id.symbol()) {
         return build_tail_loop_bisimulation_obligation(f, ir, prim_bodies, all_fns, word_bits);
     }
 
@@ -5410,13 +5565,13 @@ fn build_core_vs_llvm_obligation_with_sigs(
         false,
     )?;
     let (llvm_params, llvm_ret, llvm_frag) =
-        extract_emitted_llvm_fn_for_core(ir, &f.id.0, &core_res)?;
+        extract_emitted_llvm_fn_for_core(ir, &f.id.symbol(), &core_res)?;
     if llvm_params.len() != core_res.prog.params.len() {
         return Err(format!(
             "arity mismatch between Core ({}) and LLVM ({}) for `{}`",
             core_res.prog.params.len(),
             llvm_params.len(),
-            f.id.0
+            f.id.symbol()
         ));
     }
 
@@ -5429,14 +5584,15 @@ fn build_core_vs_llvm_obligation_with_sigs(
                       rty: SemTy,
                       reach: NodeId|
          -> Result<NodeId, SemError> {
-            if let Some(bits) = dma_load_width(callee) {
+            if let Some((bits, signed)) = dma_load_width(callee) {
                 if args.len() != 1 {
                     return Err(SemError::Unsupported(format!("DMA load `{callee}` expects 1 arg")));
                 }
                 let loaded = llvm_dma
                     .load(g, &mut uf_llvm, args[0], bits)
                     .map_err(SemError::Unsupported)?;
-                return coerce_bv(g, loaded, rty).map_err(SemError::Unsupported);
+                let slot = slot_word(g, loaded, signed);
+                return coerce_bv(g, slot, rty).map_err(SemError::Unsupported);
             }
             if let Some(bits) = dma_store_width(callee) {
                 if args.len() != 2 {
@@ -5453,7 +5609,7 @@ fn build_core_vs_llvm_obligation_with_sigs(
         };
         let mut hook: Option<UfCallHookReach<'_>> = Some(&mut cb);
         lower_llvm_fragment_with_uf_reach(&llvm_frag, &llvm_params, llvm_ret, &mut hook)
-            .map_err(|e| format!("lowering emitted LLVM for `{}`: {e}", f.id.0))?
+            .map_err(|e| format!("lowering emitted LLVM for `{}`: {e}", f.id.symbol()))?
     };
 
     let mut g = core_res.prog.graph.clone();
@@ -5503,7 +5659,7 @@ fn build_core_vs_llvm_obligation_with_sigs(
         _ => {
             return Err(format!(
                 "return shape mismatch between Core and LLVM for `{}`",
-                f.id.0
+                f.id.symbol()
             ));
         }
     };
@@ -5559,10 +5715,10 @@ fn build_core_vs_llvm_obligation_with_sigs(
     sem_params.extend(merged_uf.collect_sem_params(&g));
     sem_params.extend(memory_params);
     Ok(Obligation::new(
-        format!("{}::tv(core->llvm)", f.id.0),
+        format!("{}::tv(core->llvm)", f.id.symbol()),
         format!("{CORE_TV_SEMANTICS_ID}+{LLVM_SEMANTICS_ID}"),
         ObligationKind::TranslationVal {
-            fn_name: f.id.0.clone(),
+            fn_name: f.id.to_string(),
             stage: "core->llvm".to_string(),
         },
         sem_params,
@@ -5664,13 +5820,14 @@ fn import_graph_preserving_extra_params(
 // Tail-Recursive Loop-Step Bisimulation (Inductive Loop Translation Validation)
 // =========================================================================
 
+#[crate::grows_stack]
 fn core_has_self_tail_call(expr: &Core, self_id: &str) -> bool {
     match expr {
         Core::Let(_, _, _, body) => core_has_self_tail_call(body, self_id),
         Core::If(_, th, el) => {
             core_has_self_tail_call(&th.body, self_id) || core_has_self_tail_call(&el.body, self_id)
         }
-        Core::App(head, _) => matches!(head.as_ref(), Core::Global(gid, _) if gid.0 == self_id),
+        Core::App(head, _) => matches!(head.as_ref(), Core::Global(gid, _) if gid.symbol() == self_id),
         _ => false,
     }
 }
@@ -5682,6 +5839,7 @@ struct CoreStep {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[crate::grows_stack]
 fn lower_core_tail_step(
     g: &mut SemGraph,
     expr: &Core,
@@ -5689,7 +5847,7 @@ fn lower_core_tail_step(
     self_id: &str,
     ret_ty: SemTy,
     param_tys: &[SemTy],
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &FnDef>,
     llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable_callees: &HashSet<String>,
@@ -5729,7 +5887,7 @@ fn lower_core_tail_step(
             Ok(CoreStep { done, ret_val, next_args })
         }
         Core::App(head, args)
-            if matches!(head.as_ref(), Core::Global(gid, _) if gid.0 == self_id) =>
+            if matches!(head.as_ref(), Core::Global(gid, _) if gid.symbol() == self_id) =>
         {
             if args.len() != param_tys.len() {
                 return Err(format!("self-tail-call arity mismatch on `{self_id}`"));
@@ -6001,7 +6159,7 @@ fn extract_llvm_tail_loop_step(
 pub fn build_tail_loop_bisimulation_obligation(
     f: &FnDef,
     ir: &str,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &FnDef>,
     word_bits: u16,
 ) -> Result<Obligation, String> {
@@ -6012,7 +6170,7 @@ pub fn build_tail_loop_bisimulation_obligation(
     for (idx, pname) in f.params.iter().enumerate() {
         let cls = f.repr.params.get(idx).cloned().unwrap_or(Class::Raw);
         let ty = class_to_sem_ty(&cls)
-            .ok_or_else(|| format!("non-scalar parameter class `{cls:?}` on `{}`", f.id.0))?;
+            .ok_or_else(|| format!("non-scalar parameter class `{cls:?}` on `{}`", f.id.symbol()))?;
         let node = g.param(idx, pname.clone(), ty);
         params.push((
             SemParam { index: idx, name: pname.clone(), ty, signed: true },
@@ -6035,7 +6193,7 @@ pub fn build_tail_loop_bisimulation_obligation(
         &mut g,
         &f.body,
         &env,
-        &f.id.0,
+        &f.id.symbol(),
         ret_ty,
         &param_tys,
         prim_bodies,
@@ -6046,17 +6204,17 @@ pub fn build_tail_loop_bisimulation_obligation(
         &mut uf,
     )?;
 
-    let (llvm_params, llvm_ret, step_frag) = extract_llvm_tail_loop_step(ir, &f.id.0)?;
+    let (llvm_params, llvm_ret, step_frag) = extract_llvm_tail_loop_step(ir, &f.id.symbol())?;
     if llvm_params.len() != params.len() {
-        return Err(format!("tail-loop arity mismatch on `{}`", f.id.0));
+        return Err(format!("tail-loop arity mismatch on `{}`", f.id.symbol()));
     }
     let llvm_prog = lower_llvm_fragment(&step_frag, &llvm_params, llvm_ret)
-        .map_err(|e| format!("lowering tail-loop step LLVM for `{}`: {e}", f.id.0))?;
+        .map_err(|e| format!("lowering tail-loop step LLVM for `{}`: {e}", f.id.symbol()))?;
     let SemVal::Tuple(ref fields) = llvm_prog.result else {
-        return Err(format!("tail-loop step did not produce tuple on `{}`", f.id.0));
+        return Err(format!("tail-loop step did not produce tuple on `{}`", f.id.symbol()));
     };
     if fields.len() != 2 + params.len() {
-        return Err(format!("tail-loop step tuple arity mismatch on `{}`", f.id.0));
+        return Err(format!("tail-loop step tuple arity mismatch on `{}`", f.id.symbol()));
     }
 
     let mut pnodes: Vec<NodeId> = Vec::with_capacity(params.len());
@@ -6100,10 +6258,10 @@ pub fn build_tail_loop_bisimulation_obligation(
 
     let sem_params: Vec<SemParam> = params.into_iter().map(|(p, _)| p).collect();
     Ok(Obligation::new(
-        format!("{}::tv(core->llvm:loop-step)", f.id.0),
+        format!("{}::tv(core->llvm:loop-step)", f.id.symbol()),
         format!("{CORE_TV_SEMANTICS_ID}+{LLVM_SEMANTICS_ID}"),
         ObligationKind::TranslationVal {
-            fn_name: f.id.0.clone(),
+            fn_name: f.id.to_string(),
             stage: "core->llvm(loop-step)".to_string(),
         },
         sem_params,
@@ -6585,38 +6743,51 @@ pub fn validate_module_rc_safety(ir: &str, user_module_prefix: &str) -> Vec<TvFu
     reports
 }
 
-/// Extract selected `llvm` prim bodies from a checked `Program` for inlining during Core TV.
-pub fn collect_program_prim_bodies(
-    program: &Program,
-) -> HashMap<String, (Vec<SemParam>, SemTy, String)> {
-    let mut map = HashMap::new();
-    for p in &program.prims {
-        if let Some(body) = p.bodies.get(p.selected) {
-            if body.family == "llvm" && !body.trusted {
-                let mut params = Vec::new();
-                let mut ok = true;
-                for (i, a) in p.args.iter().enumerate() {
-                    if let Some((st, signed)) = prim_abi_to_sem_ty(a) {
-                        params.push(SemParam {
-                            index: i,
-                            name: format!("p{i}"),
-                            ty: st,
-                            signed,
-                        });
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                if ok {
-                    if let Some((rt, _)) = prim_abi_to_sem_ty(&p.res) {
-                        map.insert(p.unit.clone(), (params, rt, body.fragment.clone()));
-                    }
-                }
-            }
-        }
+/// One selected inline `llvm` prim body and the checked ABI that carries it
+/// between canonical slots. These are the `PrimPlan` fields codegen's
+/// `prim_arg_bridge`/`prim_res_bridge` and the compile-time evaluator read.
+#[derive(Debug)]
+pub struct PrimBody {
+    pub unit: String,
+    /// The fragment's parameters at their declared widths and signedness.
+    pub params: Vec<SemParam>,
+    /// The fragment's declared result width.
+    pub result: SemTy,
+    pub abi_args: Vec<crate::core::PrimAbiTy>,
+    pub abi_result: crate::core::PrimAbiTy,
+    pub result_bool: bool,
+    pub fragment: String,
+}
+
+impl PrimBody {
+    /// `fragment` run under `plan`'s ABI, or `None` unless every argument and
+    /// the result is an integer scalar.
+    pub fn from_plan(plan: &crate::core::PrimPlan, fragment: &str) -> Option<Self> {
+        let params = plan.args.iter().enumerate()
+            .map(|(index, abi)| prim_abi_to_sem_ty(abi)
+                .map(|(ty, signed)| SemParam { index, name: format!("p{index}"), ty, signed }))
+            .collect::<Option<Vec<_>>>()?;
+        let (result, _) = prim_abi_to_sem_ty(&plan.res)?;
+        Some(Self { unit: plan.unit.clone(), params, result, abi_args: plan.args.clone(),
+            abi_result: plan.res.clone(), result_bool: plan.res_bool, fragment: fragment.to_owned() })
     }
-    map
+
+    /// Whether a result narrower than the slot sign-extends into it.
+    pub fn result_signed(&self) -> bool {
+        matches!(self.abi_result, crate::core::PrimAbiTy::Int { signed: true, .. })
+    }
+}
+
+/// Selected inline `llvm` prim bodies by unit name.
+pub type PrimBodies = HashMap<String, std::sync::Arc<PrimBody>>;
+
+/// Extract selected `llvm` prim bodies from a checked `Program` for inlining during Core TV.
+pub fn collect_program_prim_bodies(program: &Program) -> PrimBodies {
+    program.prims.iter().filter_map(|plan| {
+        let body = plan.bodies.get(plan.selected).filter(|body| body.family == "llvm" && !body.trusted)?;
+        let body = PrimBody::from_plan(plan, &body.fragment)?;
+        Some((plan.unit.clone(), std::sync::Arc::new(body)))
+    }).collect()
 }
 
 fn prim_abi_to_sem_ty(ty: &crate::core::PrimAbiTy) -> Option<(SemTy, bool)> {
@@ -6651,13 +6822,13 @@ pub fn validate_program_codegen_for_word_bits(
         .fns
         .iter()
         .filter(|f| f.ctor.is_none())
-        .map(|f| (f.id.0.clone(), f))
+        .map(|f| (f.id.to_string(), f))
         .collect();
     let ctor_tags: HashMap<String, u64> = program
         .fns
         .iter()
         .filter_map(|f| match f.ctor {
-            Some((tag, 0)) => Some((f.id.0.clone(), tag as u64)),
+            Some((tag, 0)) => Some((f.id.to_string(), tag as u64)),
             _ => None,
         })
         .collect();
@@ -6675,10 +6846,10 @@ pub fn validate_program_codegen_for_word_bits(
     let mut engine = VerifierEngine::default_engine(Policy::jpl_strict());
     let mut reports = Vec::new();
     for f in &program.fns {
-        if !f.id.0.starts_with(user_module_prefix) || f.prim.is_some() || f.ctor.is_some() {
+        if !f.id.as_str().starts_with(user_module_prefix) || f.prim.is_some() || f.ctor.is_some() {
             continue;
         }
-        let stage_name = if core_has_self_tail_call(&f.body, &f.id.0) {
+        let stage_name = if core_has_self_tail_call(&f.body, &f.id.symbol()) {
             "core->llvm(loop-step)"
         } else {
             "core->llvm"
@@ -6701,7 +6872,7 @@ pub fn validate_program_codegen_for_word_bits(
                     }
                 };
                 reports.push(TvFunctionReport {
-                    fn_name: f.id.0.clone(),
+                    fn_name: f.id.to_string(),
                     stage: stage_name.to_string(),
                     status,
                     details,
@@ -6709,7 +6880,7 @@ pub fn validate_program_codegen_for_word_bits(
             }
             Err(reason) => {
                 reports.push(TvFunctionReport {
-                    fn_name: f.id.0.clone(),
+                    fn_name: f.id.to_string(),
                     stage: stage_name.to_string(),
                     status: "skipped".to_string(),
                     details: reason,
@@ -6920,17 +7091,7 @@ mod source_context_tests {
                 &HashMap::new(), &crate::check::StagingCx::default(), &[],
                 &crate::core::TargetProfile::native()).unwrap().0
         };
-        let checked = check(concat!(
-            "module Main where\n",
-            "  one :: Bool -> U32\n  one flag = 1\n",
-            "  forward :: Bool -> U32\n  forward flag = one flag\n",
-            "  wrong :: Bool -> U32\n  wrong flag = 0\n",
-            "  wrongResult :: Bool -> U64\n  wrongResult flag = 1\n",
-            "  bytesClaim :: Bytes -> U32\n  bytesClaim buffer = 1\n",
-            "  data Impostor where\n    IZero :: Impostor\n    ISucc :: Impostor -> Impostor\n",
-            "  impostorClaim :: Impostor -> U32\n  impostorClaim buffer = 1\n",
-            "  mixed :: I64 -> I64 %0 -> U32 -> U32\n  mixed first _ last = last\n",
-        ));
+        let checked = check(crate::cinch_corpus::source("src_prim_verify_translate_val", "assert_source_context"));
         let context = checked.context();
         let mut engine = VerifierEngine::default_engine(Policy::jpl_strict());
         let original = build_core_assertion_obligation_with_context(&context, "Main.one").unwrap();
@@ -6945,7 +7106,7 @@ mod source_context_tests {
         for name in ["Main.wrongResult", "Main.bytesClaim", "Main.impostorClaim", "Main.mixed"] {
             assert!(build_core_assertion_obligation_with_context(&context, name).is_err(), "{name}");
         }
-        let different_carrier = check("module Main where\n  one :: U8 -> U32\n  one flag = 1\n");
+        let different_carrier = check(crate::cinch_corpus::source("src_prim_verify_translate_val", "assert_source_context_2"));
         let changed = build_core_assertion_obligation_with_context(&different_carrier.context(), "Main.one").unwrap();
         assert_ne!(original.semantics_id, changed.semantics_id,
             "unused source parameters still bind the actual carrier authority");
@@ -6953,8 +7114,8 @@ mod source_context_tests {
         // Execute the real checked caller body without introducing a new root
         // premise. The current actor state must discharge the callee contract.
         let definitions: HashMap<_, _> = context.program().fns.iter()
-            .map(|definition| (definition.id.0.clone(), definition)).collect();
-        let caller = context.definition(&crate::core::GlobalId("Main.forward".into())).unwrap();
+            .map(|definition| (definition.id.to_string(), definition)).collect();
+        let caller = context.definition(&crate::core::GlobalId::new("Main.forward")).unwrap();
         let primitives = collect_program_prim_bodies(context.program());
         let tags = HashMap::new();
         let pod = PodContext { layouts: &context.program().value_layouts, ctor_tags: &tags,
@@ -6966,7 +7127,7 @@ mod source_context_tests {
         let copied_owner: FnDef = caller.clone();
         assert!(output.for_owner(&copied_owner).is_err(),
             "an equal-looking copied body is not this output activation");
-        let other_owner = context.definition(&crate::core::GlobalId("Main.one".into())).unwrap();
+        let other_owner = context.definition(&crate::core::GlobalId::new("Main.one")).unwrap();
         assert!(output.for_owner(other_owner).is_err());
         let transported = CoreOutputContext::checked(caller, output_type, caller,
             Some(&caller.body), Some(LocalId(0)), Some(output));
@@ -7018,10 +7179,11 @@ mod source_context_tests {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[crate::grows_stack]
 fn lower_core_case_value(
     g: &mut SemGraph, value: CoreVal, scrutinee: &Core, alts: &[crate::core::CAlt<Core>],
     env: &HashMap<LocalId, CoreVal>, cond: NodeId, dma: &mut DmaMem,
-    prim_bodies: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    prim_bodies: &PrimBodies,
     all_fns: &HashMap<String, &FnDef>, llvm_sigs: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable_callees: &HashSet<String>, pod: PodContext<'_>,
     visiting: &mut HashSet<String>, word_bits: u16, uf: &mut UfRegistry, allow_uf: bool,
@@ -7114,7 +7276,7 @@ fn lower_core_case_value(
                     super::sem::SemOp::Not(node) => Some(g.op(*node)),
                     _ => None,
                 };
-                let owner_body = pod.proof_owner.and_then(|owner| all_fns.get(&owner.0))
+                let owner_body = pod.proof_owner.and_then(|owner| all_fns.get(owner.as_str()))
                     .map(|definition| &definition.body);
                 return Err(format!("unsupported case pattern `{other:?}` for actual scalar {:?} under reach {:?} (inner {:?}); actual scrutinee {scrutinee:?}; owner {:?}; frame {:?}; invocation {:?}; effect {:?}; actual owner body {owner_body:?} in Core TV",
                     g.op(value), g.op(remaining), reach_inner, pod.proof_owner,
@@ -7132,6 +7294,7 @@ fn lower_core_case_value(
     Ok(result)
 }
 
+#[crate::grows_stack]
 fn checked_raw_aggregate_carrier(pod: PodContext<'_>, value: &CoreVal, expected: &Ty) -> Result<bool, String> {
     match value {
         CoreVal::Conditional { yes, no, .. } =>
@@ -7146,5 +7309,138 @@ fn checked_raw_aggregate_carrier(pod: PodContext<'_>, value: &CoreVal, expected:
             Ok(pod_resolved_type(pod, result)?.as_ref() == expected)
         }
         _ => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod primitive_slot_tests {
+    use super::*;
+    use crate::core::{PrimAbiTy, Value};
+    use crate::prim_verify::sem::eval_node;
+
+    /// Canonical slot words for one integer argument: edge values of its
+    /// declared width, sign-extended into the slot when it is signed.
+    fn slot_samples(abi: &PrimAbiTy) -> Vec<u64> {
+        let PrimAbiTy::Int { bits, signed } = *abi else { return Vec::new() };
+        let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+        let mut samples: Vec<u64> = [0, 1, 2, 7, 31, 0x80, mask >> 1, (mask >> 1) + 1, mask - 1, mask,
+            0x5555_5555_5555_5555, 0xaaaa_aaaa_aaaa_aaaa]
+            .iter()
+            .map(|&raw| {
+                let value = raw & mask;
+                if signed && bits < 64 && (value >> (bits - 1)) & 1 == 1 { value | !mask } else { value }
+            })
+            .collect();
+        samples.sort_unstable();
+        samples.dedup();
+        samples
+    }
+
+    #[test]
+    fn every_inline_machine_primitive_model_matches_the_compile_time_evaluator() {
+        let program = crate::driver::check_sources(crate::cinch_corpus::source("src_prim_verify_translate_val", "every_inline_machine_primitive_model_matches_the_compile_time_evaluator"), "<primitive-slot-audit>")
+            .expect("check the prelude");
+        let bodies = collect_program_prim_bodies(&program);
+        let mut audited = BTreeSet::new();
+        let mut compared = BTreeSet::new();
+        let mut mismatches = Vec::new();
+        for plan in program.prims.iter().filter(|plan| plan.pure && plan.unit.starts_with("prim/machine.")) {
+            let Some(body) = bodies.get(&plan.unit) else { continue };
+            if body.abi_args.iter().chain(std::iter::once(&body.abi_result))
+                .any(|abi| !matches!(abi, PrimAbiTy::Int { bits, .. } if *bits <= 64)) {
+                continue;
+            }
+            audited.insert(body.unit.clone());
+            let mut inputs: Vec<Vec<u64>> = vec![Vec::new()];
+            for abi in &body.abi_args {
+                inputs = inputs.into_iter().flat_map(|prefix| slot_samples(abi).into_iter().map(move |word| {
+                    let mut next = prefix.clone();
+                    next.push(word);
+                    next
+                })).collect();
+            }
+            for words in inputs {
+                let values: Vec<_> = words.iter().map(|&word| Value::Word(word as i64)).collect();
+                let expected = match crate::check::eval_llvm_prim_fragment(&body.unit, &body.abi_args,
+                    &body.abi_result, body.result_bool, &body.fragment, &values) {
+                    Ok(Value::Word(word)) => word as u64,
+                    Ok(Value::Bool(truth)) => u64::from(truth),
+                    _ => continue,
+                };
+                let mut graph = SemGraph::new();
+                let arguments: Vec<_> = words.iter().map(|&word| graph.bv_const(64, u128::from(word))).collect();
+                let reach = graph.bool_const(true);
+                let (result, fault) = apply_prim_body(&mut graph, body, &arguments, reach)
+                    .unwrap_or_else(|error| panic!("the kernel cannot apply `{}`: {error}", body.unit));
+                if eval_node(&graph, fault, &[]).as_bool() {
+                    continue;
+                }
+                compared.insert(body.unit.clone());
+                let (_, modeled) = eval_node(&graph, result, &[]).as_bv();
+                if modeled as u64 != expected {
+                    mismatches.push(format!("{} {words:x?}: kernel {modeled:#x}, evaluator {expected:#x}", body.unit));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "kernel primitive slots disagree with the compile-time evaluator:\n{}",
+            mismatches.join("\n"));
+        let uncompared: Vec<_> = audited.difference(&compared).collect();
+        assert!(uncompared.is_empty(), "no sample reached these integer primitives: {uncompared:?}");
+        assert!(compared.contains("prim/machine.wrapping-u32-to-i32"), "the audit reaches the machine primitives");
+    }
+
+    #[test]
+    fn a_countermodel_the_compile_time_evaluator_contradicts_is_not_validated() {
+        let signed32 = PrimAbiTy::Int { bits: 32, signed: true };
+        let body = std::sync::Arc::new(PrimBody {
+            unit: "probe.wrapping-add-i32".into(),
+            params: (0..2).map(|index| SemParam { index, name: format!("p{index}"), ty: SemTy::Bv(32), signed: true }).collect(),
+            result: SemTy::Bv(32),
+            abi_args: vec![signed32.clone(), signed32.clone()],
+            abi_result: signed32,
+            result_bool: false,
+            fragment: "%r = add i32 %0, %1\nret i32 %r".into(),
+        });
+        // `add x 0 == x` over a sign-extended I32 slot, once with the sum's
+        // slot modeled by sign extension and once by zero extension.
+        let verify = |zero_extended: bool| {
+            let mut graph = SemGraph::new();
+            let x = graph.param(0, "x", SemTy::Bv(64));
+            let zero = graph.bv_const(64, 0);
+            let sum = graph.bv_trunc(x, 32);
+            let slot = if zero_extended { graph.bv_zext(sum, 64) } else { graph.bv_sext(sum, 64) };
+            let reach = graph.bool_const(true);
+            let fault = graph.bool_const(false);
+            graph.record_primitive_witness(body.clone(), vec![x, zero], slot, fault, reach);
+            let domain = source_scalar_domain(&mut graph, x, &Ty::Prim(Scalar::I32), 64).unwrap();
+            let equal = graph.bv_eq(slot, x);
+            let goal = graph.implies(domain, equal);
+            let obligation = Obligation::new("primitive-witness-replay", CORE_TV_SEMANTICS_ID,
+                ObligationKind::Refinement { description: "add x 0 == x".into() },
+                vec![SemParam { index: 0, name: "x".into(), ty: SemTy::Bv(64), signed: true }], graph, goal);
+            VerifierEngine::default_engine(Policy::jpl_strict()).verify(&obligation).status
+        };
+        assert!(matches!(verify(false), VerificationStatus::Verified { .. }), "the evaluator's own model proves the identity");
+        match verify(true) {
+            VerificationStatus::Disproved { counterexample, .. } => {
+                assert!(!counterexample.validated, "a zero-extended signed slot is no counterexample: {counterexample:?}");
+                assert!(counterexample.summary.contains("disagrees with the compile-time evaluator"),
+                    "the summary names the model defect: {counterexample:?}");
+            }
+            other => panic!("the misread slot must yield a refused countermodel: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn checked_pod_record_input_proof_constrains_scalar_field_domains() {
+        let ok_src = crate::cinch_corpus::source("src_prim_verify_translate_val", "checked_pod_record_input_proof_constrains_scalar_field_domains");
+        crate::driver::check_sources(ok_src, "<pod-domain-ok>")
+            .expect("checked POD input with Bool/U8/I16/U32 fields must verify via bv_decide");
+
+        let bad_src = crate::cinch_corpus::source("src_prim_verify_translate_val", "checked_pod_record_input_proof_constrains_scalar_field_domains_2");
+        assert!(
+            crate::driver::check_sources(bad_src, "<pod-domain-bad>").is_err(),
+            "negative I16 value in POD record must disprove non-negative claim"
+        );
     }
 }

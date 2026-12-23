@@ -1,0 +1,308 @@
+-- | cinch/meta/cli: self-hosted `cinch meta` CLI.
+--
+-- Subcommands:
+--   schema [--json] <file.cinch>
+--   query '<expr>' [--format table|json|csv] <file.cinch>
+--   inspect <scope/Table> [--filter key=val] <file.cinch>
+--   explain <Table> <key-or-row> <file.cinch>
+--   stats [--explain-plan <rule>] <file.cinch>
+--   graph [--dot|--json|--strata] <file.cinch>
+--   diff <old.cpk> <new.cpk> | <rev1>..<rev2> <file.cinch> | <rev1> <rev2> <file.cinch>
+--   test <file.cinch>
+
+import algebra/semigroup ((<>))
+import cinch/ast (Module, Program)
+import cinch/meta/explain (run-meta-diff-cpk, run-meta-diff-git, run-meta-explain-render)
+import cinch/meta/graph (
+  GraphDot, GraphJson, GraphStrata, GraphText, MetaGraphFormat, render-meta-graph
+)
+import cinch/meta/query (run-meta-inspect-render, run-meta-query-eval)
+import cinch/meta/schema (
+  MetaInspection, render-rule-plan, render-schema-json, render-schema-text, render-stats-text,
+  run-meta-engine
+)
+import cinch/meta/types (MetaVal, meta-val-render, table-rows)
+import cinch/parse (parse-program-with-index)
+import cinch/soa/index (nat-to-u64-clamped)
+import data/bool (not)
+import data/bytes (bytes-data, len-i64)
+import data/hash-map (empty)
+import data/list (List, lookup, map, reverse)
+import data/option (None, Option, Some)
+import data/path (basename, dirname, from-string)
+import data/path as path
+import data/string (from-bytes, length, to-bytes)
+import effect/fs (read)
+import text/parse (Failed, Parsed, render-bundle)
+import text/scan (
+  string-contains, string-drop, string-ends-with, string-split-on, string-starts-with
+)
+import text/show (nat-to-string)
+
+export run-meta-cli
+
+foreign import ccall "write" c-write-fd: I32 -> I64 -> I64 -> [IO] I64
+
+meta-usage: String
+meta-usage =
+  "usage: cinch meta <schema|query|inspect|explain|stats|graph|diff|test> ...\n"
+  <> "  schema [--json] <file.cinch>\n"
+  <> "  query '<expr>' [--format table|json|csv] <file.cinch>\n"
+  <> "  inspect <scope/Table> [--filter key=val] <file.cinch>\n"
+  <> "  explain <Table> <key-or-row> <file.cinch>\n"
+  <> "  stats [--explain-plan <rule>] <file.cinch>\n"
+  <> "  graph [--dot|--json|--strata] <file.cinch>\n"
+  <> "  diff <old.cpk> <new.cpk> | <rev1>..<rev2> <file.cinch>\n"
+  <> "  test <file.cinch>\n"
+
+write-str: String -> [IO] Unit
+write-str s = case ioWrite (to-bytes s) of _ -> ()
+
+write-err: String -> [IO] Int
+write-err msg = do
+  let bs = to-bytes (msg <> "\n")
+  _ <- c-write-fd 2 (bytes-data bs) (len-i64 bs)
+  1
+
+pkg-module-name-for: String -> [IO] Option String
+pkg-module-name-for file =
+  let base = basename (from-string file)
+      dir = from-string (dirname (from-string file))
+      pkg-p = path/join dir (from-string "package.toml")
+  in case read pkg-p of
+    Err _ -> None
+    Ok bs -> case from-bytes bs of
+      None -> None
+      Some txt ->
+        if string-contains ("path = \"" <> base <> "\"") txt && string-contains "name = \"Main\"" txt then
+          Some "Main"
+        else None
+
+apply-mod-override: Option String -> Program -> Program
+apply-mod-override opt prog = case opt of
+  None -> prog
+  Some nm -> Program (prog: Program).span (map (\m -> Module (m: Module).span nm (m: Module).decls) (prog: Program).modules)
+
+load-inspection: String -> [IO] Result String MetaInspection
+load-inspection file = case read (from-string file) of
+  Err _ -> Err ("cannot read `" <> file <> "`")
+  Ok bs -> case from-bytes bs of
+    None -> Err ("invalid UTF-8 in `" <> file <> "`")
+    Some txt -> case parse-program-with-index file bs empty of
+      Failed bundle -> Err (render-bundle bundle)
+      Parsed _ (_ : _) -> Err ("parse errors in `" <> file <> "`")
+      Parsed prog [] -> do
+        mod-opt <- pkg-module-name-for file
+        Ok (run-meta-engine (apply-mod-override mod-opt prog) txt)
+
+has-flag: String -> List String -> Bool
+has-flag flag args = case args of
+  [] -> False
+  w : rest -> w == flag || has-flag flag rest
+
+find-flag-value: String -> List String -> Option String
+find-flag-value flag args = case args of
+  [] -> None
+  w : rest ->
+    if w == flag then (case rest of v : _ -> Some v; [] -> None)
+    else if string-starts-with (flag <> "=") w then Some (string-drop (nat-to-u64-clamped (length flag + 1)) w)
+    else find-flag-value flag rest
+
+find-unknown-flag: List String -> List String -> Option String
+find-unknown-flag allowed args = case args of
+  [] -> None
+  w : rest ->
+    if string-starts-with "--" w then
+      let base = case string-split-on "=" w of b : _ -> b; _ -> w
+      in if is-member base allowed then find-unknown-flag allowed rest
+         else Some w
+    else find-unknown-flag allowed rest
+
+positionals: List String -> List String -> List String
+positionals valued args = collect-pos valued args []
+
+collect-pos: List String -> List String -> List String -> List String
+collect-pos valued args acc = case args of
+  [] -> reverse acc
+  w : rest ->
+    if is-member w valued then (case rest of _ : more -> collect-pos valued more acc; [] -> reverse acc)
+    else if string-starts-with "--" w then collect-pos valued rest acc
+    else collect-pos valued rest (w : acc)
+
+is-member: String -> List String -> Bool
+is-member x xs = case xs of
+  [] -> False
+  y : rest -> x == y || is-member x rest
+
+run-schema: List String -> [IO] Int
+run-schema args = case positionals [] args of
+  file : _ -> case load-inspection file of
+    Err msg -> write-err ("cinch meta schema: " <> msg)
+    Ok insp -> do
+      _ <- write-str ((if has-flag "--json" args then render-schema-json insp else render-schema-text insp) <> "\n")
+      0
+  [] -> do
+    _ <- write-str "usage: cinch meta schema [--json] <file.cinch>\n"
+    2
+
+run-inspect: List String -> [IO] Int
+run-inspect args =
+  let flt = find-flag-value "--filter" args
+  in case positionals ["--filter"] args of
+    table : file : _ -> case load-inspection file of
+      Err msg -> write-err ("cinch meta inspect: " <> msg)
+      Ok insp -> case run-meta-inspect-render insp table flt of
+        Err msg -> write-err ("cinch meta inspect: " <> msg)
+        Ok out -> do
+          _ <- write-str (out <> "\n")
+          0
+    _ -> do
+      _ <- write-str "usage: cinch meta inspect <scope/Table> [--filter key=val] <file.cinch>\n"
+      2
+
+run-query: List String -> [IO] Int
+run-query args =
+  let fmt = case find-flag-value "--format" args of Some f -> f; None -> "table"
+  in case positionals ["--format"] args of
+    q : file : _ -> case load-inspection file of
+      Err msg -> write-err ("cinch meta query: " <> msg)
+      Ok insp -> case run-meta-query-eval insp fmt q of
+        Err msg -> write-err msg
+        Ok out -> do
+          _ <- write-str (out <> "\n")
+          0
+    _ -> do
+      _ <- write-str "usage: cinch meta query '<expr>' [--format table|json|csv] <file.cinch>\n"
+      2
+
+run-explain: List String -> [IO] Int
+run-explain args = case positionals [] args of
+  a : b : c : _ ->
+    -- Accept both `<Table> <key> <file>` and `<file> <Table> <key>`!
+    let (table, key, file) =
+          if string-ends-with ".cinch" a then (b, c, a)
+          else (a, b, c)
+    in case load-inspection file of
+      Err msg -> write-err ("cinch meta explain: " <> msg)
+      Ok insp -> case run-meta-explain-render insp table key of
+        Err msg -> write-err ("cinch meta explain: " <> msg)
+        Ok out -> do
+          _ <- write-str (out <> "\n")
+          0
+  _ -> do
+    _ <- write-str "usage: cinch meta explain <Table> <key-or-row> <file.cinch>\n"
+    2
+
+run-stats: List String -> [IO] Int
+run-stats args =
+  let plan-opt = find-flag-value "--explain-plan" args
+  in case positionals ["--explain-plan"] args of
+    file : _ -> case load-inspection file of
+      Err msg -> write-err ("cinch meta stats: " <> msg)
+      Ok insp -> case plan-opt of
+        Some rname -> case render-rule-plan insp rname of
+          Err msg -> write-err ("cinch meta stats: " <> msg)
+          Ok out -> do
+            _ <- write-str (out <> "\n")
+            0
+        None -> do
+          _ <- write-str (render-stats-text insp <> "\n")
+          0
+    [] -> do
+      _ <- write-str "usage: cinch meta stats [--explain-plan <rule>] <file.cinch>\n"
+      2
+
+run-graph: List String -> [IO] Int
+run-graph args = case find-unknown-flag ["--dot", "--json", "--strata"] args of
+  Some bad -> write-err ("cinch meta graph: unknown option `" <> bad <> "`")
+  None ->
+    let fmt =
+          if has-flag "--dot" args then GraphDot
+          else if has-flag "--json" args then GraphJson
+          else if has-flag "--strata" args then GraphStrata
+          else GraphText
+    in case positionals [] args of
+      file : _ -> case load-inspection file of
+        Err msg -> write-err ("cinch meta graph: " <> msg)
+        Ok insp -> do
+          _ <- write-str (render-meta-graph fmt insp.mi-program insp.mi-store <> "\n")
+          0
+      [] -> do
+        _ <- write-str "usage: cinch meta graph [--dot|--json|--strata] <file.cinch>\n"
+        2
+
+run-diff: List String -> [IO] Int
+run-diff args = case positionals [] args of
+  old-p : new-p : [] ->
+    if string-ends-with ".cpk" old-p && string-ends-with ".cpk" new-p then do
+      res <- run-meta-diff-cpk old-p new-p
+      case res of
+        Err msg -> write-err ("cinch meta diff: " <> msg)
+        Ok out -> do
+          _ <- write-str (out <> "\n")
+          0
+    else case string-split-on ".." old-p of
+      b : h : [] ->
+        if b /= "" && h /= "" then run-diff-git-cmd b h new-p
+        else write-err ("cinch meta diff: `" <> old-p <> "` is not a revision range (expected <rev1>..<rev2>)")
+      _ -> write-err ("cinch meta diff: `" <> old-p <> "` is not a revision range (expected <rev1>..<rev2>)")
+  b : h : file : [] -> run-diff-git-cmd b h file
+  _ -> do
+    _ <- write-str "usage: cinch meta diff <old.cpk> <new.cpk> | <rev1>..<rev2> <file.cinch>\n"
+    2
+
+run-diff-git-cmd: String -> String -> String -> [IO] Int
+run-diff-git-cmd b h file = do
+  res <- run-meta-diff-git b h file
+  case res of
+    Err msg -> write-err ("cinch meta diff: " <> msg)
+    Ok out -> do
+      _ <- write-str (out <> "\n")
+      0
+
+run-meta-test: List String -> [IO] Int
+run-meta-test args = case positionals [] args of
+  file : _ -> case load-inspection file of
+    Err msg -> write-err ("cinch meta test: " <> msg)
+    Ok insp ->
+      let diags = table-rows "compiler/Diagnostic" insp.mi-store
+          failed = filter-errors diags 0
+      in do
+        _ <- write-str ("meta test: " <> file <> " (" <> nat-to-string failed <> " error diagnostic(s))\n")
+        if failed > 0 then 1 else 0
+  [] -> do
+    _ <- write-str "usage: cinch meta test <file.cinch>\n"
+    2
+
+filter-errors: List (List (String, MetaVal)) -> Nat -> Nat
+filter-errors rows acc = case rows of
+  [] -> acc
+  r : rest ->
+    let is-err = case lookup "severity" r of Some mv -> meta-val-render mv == "Error"; None -> False
+    in filter-errors rest (if is-err then acc + 1 else acc)
+
+run-meta-cli: List String -> [IO] Int
+run-meta-cli args = case args of
+  [] -> do
+    _ <- write-str meta-usage
+    0
+  "--help" : _ -> do
+    _ <- write-str meta-usage
+    0
+  "-h" : _ -> do
+    _ <- write-str meta-usage
+    0
+  "help" : _ -> do
+    _ <- write-str meta-usage
+    0
+  "schema" : rest -> run-schema rest
+  "query" : rest -> run-query rest
+  "inspect" : rest -> run-inspect rest
+  "explain" : rest -> run-explain rest
+  "stats" : rest -> run-stats rest
+  "graph" : rest -> run-graph rest
+  "diff" : rest -> run-diff rest
+  "test" : rest -> run-meta-test rest
+  other : _ -> do
+    _ <- write-str ("cinch meta: unknown subcommand `" <> other <> "`\n" <> meta-usage)
+    2

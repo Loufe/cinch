@@ -53,11 +53,11 @@ def main() -> None:
     """Prepare isolated source proposals, historical header evidence, and the unchanged IEEE64 consumer."""
     OUTPUT.mkdir(parents=True, exist_ok=True)
     specifications = [
-        (ROOT / "build/maps-entry-candidate/sources/Data.Mutable.Map.cinch", ("MapEntry", "MutableMap"), "candidate/Data.Mutable.Map.cinch"),
-        (ROOT / "seed/prelude/Data/Mutable/HashTable.cinch", ("HashTable",), "common/Data.Mutable.HashTable.cinch"),
-        (ROOT / "seed/prelude/Data/Mutable/Var.cinch", ("Var",), "common/Data.Mutable.Var.cinch"),
-        (ROOT / "seed/prelude/Data/Mutable/Map.cinch", ("MutableMap",), "baseline/Data.Mutable.Map.cinch"),
-        (ROOT / "seed/prelude/Data/Mutable/LinkedList.cinch", ("LinkedList", "ListElement"), "baseline/Data.Mutable.LinkedList.cinch"),
+        (ROOT / "build/maps-entry-candidate/sources/Data.Mutable.Map.cinch", ("MapEntry", "Map"), "candidate/Data.Mutable.Map.cinch"),
+        (ROOT / "packages/stdlib/data/mutable/hash-table.cinch", ("HashTable",), "common/Data.Mutable.HashTable.cinch"),
+        (ROOT / "packages/stdlib/data/mutable/var.cinch", ("Var",), "common/Data.Mutable.Var.cinch"),
+        (ROOT / "packages/stdlib/data/mutable/map.cinch", ("Map",), "baseline/Data.Mutable.Map.cinch"),
+        (ROOT / "packages/stdlib/data/mutable/linked-list.cinch", ("LinkedList", "Element"), "baseline/Data.Mutable.LinkedList.cinch"),
     ]
     proposals = [annotate(path, names, OUTPUT / target) for path, names, target in specifications]
     assert proposals[0]["original_sha256"] == "c839d9b0868aaddfc9914fe515eeb613ba23bd934cc07dc4fa58e44463c00078"
@@ -65,7 +65,7 @@ def main() -> None:
     patches = {"candidate": proposals[:3], "baseline": proposals[1:]}
     patch_paths = {}
     for name, rows in patches.items():
-        path = ROOT / f"tooling/map-{name}-nominal-region-proposal.patch"
+        path = OUTPUT / f"map-{name}-nominal-region-proposal.patch"
         path.write_text("".join(row["patch"] for row in rows))
         patch_paths[name] = {"path": str(path.relative_to(ROOT)), "sha256": digest(path)}
     for proposal in proposals:

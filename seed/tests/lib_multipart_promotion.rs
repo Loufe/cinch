@@ -1,4 +1,6 @@
 //! SDK-free gates for the isolated Region-carrier and both-effect candidate.
+mod common;
+
 #[path = "common/corpus_frontend.rs"]
 mod corpus_frontend;
 #[path = "common/corpus_runner.rs"]
@@ -131,11 +133,9 @@ fn promo_observation_source(source: &str, changes: &[serde_json::Value]) -> Stri
         } else {
             format!("{name} r {parameters}")
         };
-        observed.push_str(&format!(
-            "\n  export {witness}\n\n\
-             \x20 -- | Observe the defining private carrier kind without adding an operation.\n\
-             \x20 {witness} :: forall (r :: Region) {parameters}. {target} -> {target}\n\
-             \x20 {witness} value = value\n"
+        observed.push_str(&common::cinch_corpus::fill(
+            common::cinch_corpus::source("lib_multipart_promotion", "private_carrier_witness_template"),
+            &[("witness", &witness), ("parameters", parameters), ("target", &target)],
         ));
     }
     observed
@@ -153,10 +153,10 @@ fn promo_build_fixture_objects(
             std::fs::copy(&p, probe.join(p.file_name().unwrap())).unwrap();
         }
     }
-    let mp_path = probe.join("Text.Multipart.cinch");
+    let mp_path = probe.join("text/multipart.cinch");
     let mp_src = std::fs::read_to_string(&mp_path).unwrap();
     let export_re = regex::Regex::new(r"(?m)^(\s*export\s+)").unwrap();
-    let uses_wide = mp_src.contains("equal-sixteen-mask ::");
+    let uses_wide = mp_src.contains("equal-sixteen-mask:");
     if uses_wide {
         let mp_src = export_re
             .replace(&mp_src, "${1}equal-sixteen-mask, ")
@@ -164,22 +164,7 @@ fn promo_build_fixture_objects(
         std::fs::write(&mp_path, mp_src).unwrap();
         std::fs::write(
             probe.join("Main.cinch"),
-            r#"-- | Root pure-Cinch Text.Multipart SIMD kernel for foreign-object oracle verification.
-module Main where
-  import Data.Bytes
-  import Data.Machine
-  import Data.Wide
-  import Text.Multipart
-  -- | Non-inlinable wrapper around Text.Multipart.equal-sixteen-mask.
-  #[noinline]
-  probe-equal :: U128 -> U8 -> I64 -> U32
-  probe-equal v m k = if lt-i64 k 0 then probe-equal v m (wrapping-add-i64 k 1) else equal-sixteen-mask v m
-  -- | Keep pure-Cinch equal-sixteen-mask reachable in emitted LLVM IR.
-  main :: Int
-  main =
-    let b = bytes-new 16 in
-    int-from-i64 (u32-to-i64 (probe-equal (bytes-load-u128-at b 0) (bytes-get-u8-at b 0) 0))
-"#,
+            common::cinch_corpus::source("lib_multipart_promotion", "promo_build_fixture_objects"),
         )
         .unwrap();
     } else {
@@ -190,22 +175,7 @@ module Main where
         std::fs::write(&mp_path, mp_src).unwrap();
         std::fs::write(
             probe.join("Main.cinch"),
-            r#"-- | Root Text.Multipart equal-sixteen kernel for foreign-object oracle verification.
-module Main where
-  import Data.Bytes
-  import Data.Bytes.Word
-  import Data.Machine
-  import Text.Multipart
-  -- | Non-inlinable wrapper around Text.Multipart.equal-sixteen.
-  #[noinline]
-  probe-equal :: U64 -> U64 -> U8 -> I64 -> U32
-  probe-equal lo hi m k = if lt-i64 k 0 then probe-equal lo hi m (wrapping-add-i64 k 1) else equal-sixteen lo hi m
-  -- | Keep equal-sixteen reachable in emitted LLVM IR.
-  main :: Int
-  main =
-    let b = bytes-new 16 in
-    int-from-i64 (u32-to-i64 (probe-equal (bytes-read-le64 b 0) (bytes-read-le64 b 8) (bytes-get-u8-at b 0) 0))
-"#,
+            common::cinch_corpus::source("lib_multipart_promotion", "promo_build_fixture_objects_2"),
         )
         .unwrap();
     }
@@ -332,12 +302,12 @@ fn isolated_multipart_candidate_has_canonical_documentation() {
         ),
     ] {
         let parsed =
-            cinch::cinchdoc::parse_source(source, Some(module), module, None, false).unwrap();
+            common::stage3_cli::doc_extract(source, Some(module), module).unwrap();
         assert!(parsed.doc.is_some(), "{module}");
         assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
         assert!(parsed.orphans.is_empty(), "{:?}", parsed.orphans);
         let mut declarations = Vec::new();
-        cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+        common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
         for declaration in declarations {
             let doc = declaration
                 .doc
@@ -370,11 +340,11 @@ fn selected_compiler_executes_isolated_multipart_factories_with_region_metadata(
     let text_path = candidate.join("sources/Text.Multipart.cinch");
     assert_eq!(
         corpus_runner::digest_file(&effect_path),
-        manifest["sources"]["Effect.Multipart.cinch"].as_str().unwrap()
+        manifest["sources"]["effect/multipart.cinch"].as_str().unwrap()
     );
     assert_eq!(
         corpus_runner::digest_file(&text_path),
-        manifest["sources"]["Text.Multipart.cinch"].as_str().unwrap()
+        manifest["sources"]["text/multipart.cinch"].as_str().unwrap()
     );
 
     let project = work.path().join("source");
@@ -385,12 +355,12 @@ fn selected_compiler_executes_isolated_multipart_factories_with_region_metadata(
     let mut consumer = std::fs::read_to_string(repository.join("tooling/data/multipart-consumer.cinchpart"))
         .unwrap()
         .replacen(
-            "  import Data.Bytes\n",
-            "  import Data.Bytes\n  import Data.Mutable.Var\n",
+            common::cinch_corpus::source("lib_multipart_promotion", "selected_compiler_executes_isolated_multipart_factories_with_region_metadata"),
+            common::cinch_corpus::source("lib_multipart_promotion", "selected_compiler_executes_isolated_multipart_factories_with_region_metadata_2"),
             1,
         );
     for part in [
-        "multipart-storage",
+        "storage",
         "multipart-managed-storage",
         "multipart-live-effects",
     ] {
@@ -400,15 +370,9 @@ fn selected_compiler_executes_isolated_multipart_factories_with_region_metadata(
         );
     }
     let (trace, output_hash, size) = promo_expected_sink();
-    consumer.push_str(&format!(
-        "\n  -- | Execute all three live factories and real independent kernel/resource observations.\n\
-         \x20 main :: Unit ->{{IO r, Mut r}} Int\n\
-         \x20 main unit = with (io = newIO ()) in\n\
-         \x20   let kernels = raw-kernels 0 in\n\
-         \x20   let part = live-part-control () in\n\
-         \x20   let sink = live-sink-control {trace} {output_hash} {size} in\n\
-         \x20   let file = live-file-control () in\n\
-         \x20   if eq-i32 kernels 0 then (if part then (if sink then (if file then 0 else 3) else 2) else 1) else 250\n"
+    consumer.push_str(&common::cinch_corpus::fill(
+        common::cinch_corpus::source("lib_multipart_promotion", "live_factories_main_template"),
+        &[("trace", &trace.to_string()), ("output_hash", &output_hash.to_string()), ("size", &size.to_string())],
     ));
 
     let mut overrides = BTreeMap::new();
@@ -473,11 +437,10 @@ fn selected_compiler_executes_isolated_multipart_factories_with_region_metadata(
                 )
                 .unwrap();
             }
-            std::fs::write(observation.join("Effect.Multipart.cinch"), &observed_effect).unwrap();
+            std::fs::write(observation.join("effect/multipart.cinch"), &observed_effect).unwrap();
             std::fs::write(
                 observation.join("Main.cinch"),
-                "-- | Inspect a source-checked carrier observation copy without execution.\n\
-                 module Main where\n  import Effect.Multipart\n  main :: Int\n  main = 0\n",
+                common::cinch_corpus::source("lib_multipart_promotion", "selected_compiler_executes_isolated_multipart_factories_with_region_metadata_3"),
             )
             .unwrap();
             corpus_runner::run_cmd(
@@ -533,10 +496,7 @@ fn selected_compiler_executes_isolated_multipart_factories_with_region_metadata(
             let check_path = observation.join("Main.cinch");
             std::fs::write(
                 &check_path,
-                format!(
-                    "{}\nmodule Main where\n  import Effect.Multipart\n  main :: Int\n  main = 0\n",
-                    obs_modules.join("\n")
-                ),
+                common::cinch_corpus::fill(&common::cinch_corpus::source("lib_multipart_promotion", "selected_compiler_executes_isolated_multipart_factories_with_region_metadata_4"), &[("_p0", &(obs_modules.join("\n")).to_string())]),
             )
             .unwrap();
             let checked_out = observation.join("checked");

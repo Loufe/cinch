@@ -1,0 +1,310 @@
+-- | cinch/doc/cli: self-hosted `cinch doc` CLI.
+--
+-- Subcommands:
+--   extract <file.cinch> [--module <name>] [--out <json>]
+--   render <file.cinch> [--out <markdown>]
+--   html <root> [--out-dir <dir>] [--title <text>]
+--   search <query> [--dir <root>] [--json]
+--   lookup <symbol> [--dir <root>] [--json]
+--   index <root> [--out <json>]
+--   test <root...>
+--   markdown [<file.md>] [--out <html>]
+--   highlight <file.cinch> [--out <html>]
+
+import algebra/semigroup ((<>))
+import cinch/doc/extract (
+  DocDecl, ModuleDoc, extract-doctests, extract-module-doc, module-doc-to-json, render-html-index,
+  render-module-html, render-module-markdown
+)
+import cinch/doc/highlight (highlight-cinch-html, highlight-markdown-html)
+import cinch/document (JArr, JArrEnd, JObj, JObjEnd, JStr, Json, ordered-json-bytes)
+import data/list (List, map, reverse)
+import data/option (None, Option, Some)
+import data/path (from-string, stem, to-string)
+import data/path as path
+import data/string (from-bytes, to-bytes)
+import effect/fs (IsDirectory, IsFile, file-meta-kind, list, read, write)
+import effect/fs as fs
+import text/scan (join, string-contains, string-ends-with, string-starts-with)
+
+import text/show (nat-to-string)
+
+export run-doc-cli, run-doc-cli-with-runner
+
+foreign import ccall "cinch.runtime.fsMkdir" raw-mkdir: Bytes -> Bool -> I64
+
+write-str: String -> [IO] Unit
+write-str s = case ioWrite (to-bytes s) of _ -> ()
+
+emit-output: Option String -> String -> [IO] Int
+emit-output out-opt text = case out-opt of
+  None -> do
+    _ <- write-str text
+    0
+  Some path -> case write (from-string path) (to-bytes text) of
+    Ok () -> 0
+    Err _ -> do
+      _ <- write-str ("cinch doc: cannot write `" <> path <> "`\n")
+      1
+
+flag-val: String -> List String -> Option String
+flag-val fl args = case args of
+  [] -> None
+  w : rest ->
+    if w == fl then (case rest of v : _ -> Some v; [] -> None)
+    else flag-val fl rest
+
+first-pos: List String -> List String -> Option String
+first-pos valued args = case args of
+  [] -> None
+  w : rest ->
+    if is-in w valued then (case rest of _ : more -> first-pos valued more; [] -> None)
+    else if string-starts-with "--" w then first-pos valued rest
+    else Some w
+
+is-in: String -> List String -> Bool
+is-in x xs = case xs of
+  [] -> False
+  y : rest -> x == y || is-in x rest
+
+#[diverges]
+collect-cinch-files: String -> List String -> [IO] List String
+collect-cinch-files root acc = case fs/metadata (from-string root) of
+  Err _ -> acc
+  Ok metadata -> (case file-meta-kind metadata of
+    IsFile -> if string-ends-with ".cinch" root then root : acc else acc
+    IsDirectory -> (case list (from-string root) of
+      Err _ -> acc
+      Ok names -> fold-dir-entries root names acc)
+    _ -> acc)
+
+#[diverges]
+fold-dir-entries: String -> List String -> List String -> [IO] List String
+fold-dir-entries dir names acc = case names of
+  [] -> acc
+  nm : rest ->
+    if nm == ".git" || nm == ".jj" || nm == "target" || nm == "build" then
+      fold-dir-entries dir rest acc
+    else
+      let child = to-string (path/join (from-string dir) (from-string nm)) in
+      do
+        next <- collect-cinch-files child acc
+        fold-dir-entries dir rest next
+
+load-doc: String -> Option String -> [IO] Result String ModuleDoc
+load-doc file mod-override = case read (from-string file) of
+  Err _ -> Err ("cannot read `" <> file <> "`")
+  Ok bs -> case from-bytes bs of
+    None -> Err ("invalid UTF-8 in `" <> file <> "`")
+    Some src ->
+      let mod-name = case mod-override of
+            Some m -> m
+            None -> stem (from-string file)
+      in Ok (extract-module-doc mod-name file src)
+
+run-extract: List String -> [IO] Int
+run-extract args =
+  let valued = ["--iface", "--out", "--module"]
+      out-opt = flag-val "--out" args
+      mod-opt = flag-val "--module" args
+  in case first-pos valued args of
+    None -> do
+      _ <- write-str "cinch doc: extract requires a file path\n"
+      1
+    Some file -> case load-doc file mod-opt of
+      Err msg -> do
+        _ <- write-str ("cinch doc: " <> msg <> "\n")
+        1
+      Ok mdoc -> emit-output out-opt (module-doc-to-json mdoc <> "\n")
+
+run-render: List String -> [IO] Int
+run-render args =
+  let valued = ["--iface", "--out", "--module"]
+      out-opt = flag-val "--out" args
+      mod-opt = flag-val "--module" args
+  in case first-pos valued args of
+    None -> do
+      _ <- write-str "cinch doc: render requires a file path\n"
+      1
+    Some file -> case load-doc file mod-opt of
+      Err msg -> do
+        _ <- write-str ("cinch doc: " <> msg <> "\n")
+        1
+      Ok mdoc -> emit-output out-opt (render-module-markdown mdoc)
+
+run-html: List String -> [IO] Int
+run-html args =
+  let valued = ["--out-dir", "--iface-dir", "--title"]
+      out-dir = case flag-val "--out-dir" args of Some d -> d; None -> "build/doc"
+      title = case flag-val "--title" args of Some t -> t; None -> "Cinch API Documentation"
+  in case first-pos valued args of
+    None -> do
+      _ <- write-str "cinch doc: html requires a root path\n"
+      1
+    Some root -> do
+      let _ = raw-mkdir (to-bytes out-dir) True
+      files <- collect-cinch-files root []
+      docs <- load-all-docs files []
+      _ <- case write (from-string (to-string (path/join (from-string out-dir) (from-string "index.html")))) (to-bytes (render-html-index title docs)) of
+        _ -> ()
+      write-html-docs out-dir docs
+
+write-html-docs: String -> List ModuleDoc -> [IO] Int
+write-html-docs out-dir docs = case docs of
+  [] -> 0
+  mdoc : rest ->
+    let out-file = to-string (path/join (from-string out-dir) (from-string (mdoc.md-module <> ".html")))
+    in case write (from-string out-file) (to-bytes (render-module-html mdoc)) of
+      Ok () -> write-html-docs out-dir rest
+      Err _ -> 1
+
+run-search-or-lookup: String -> List String -> [IO] Int
+run-search-or-lookup mode args =
+  let valued = ["--dir", "--index", "--limit"]
+      root = case flag-val "--dir" args of Some d -> d; None -> "."
+  in case first-pos valued args of
+    None -> do
+      _ <- write-str ("cinch doc: " <> mode <> " requires a query\n")
+      1
+    Some needle -> do
+      files <- collect-cinch-files root []
+      matches <- search-files needle files []
+      let text = join "\n" (reverse matches)
+      _ <- write-str (if text == "" then "" else text <> "\n")
+      0
+
+search-files: String -> List String -> List String -> [IO] List String
+search-files needle files acc = case files of
+  [] -> acc
+  f : rest -> case load-doc f None of
+    Err _ -> search-files needle rest acc
+    Ok mdoc ->
+      let hits = collect-hits needle mdoc.md-declarations acc
+      in search-files needle rest hits
+
+collect-hits: String -> List DocDecl -> List String -> List String
+collect-hits needle decls acc = case decls of
+  [] -> acc
+  d : rest ->
+    if string-contains needle d.dd-name || string-contains needle d.dd-signature then
+      collect-hits needle rest ((d.dd-id <> ": " <> d.dd-signature) : acc)
+    else collect-hits needle rest acc
+
+run-index: List String -> [IO] Int
+run-index args =
+  let out-opt = flag-val "--out" args
+  in case first-pos ["--out"] args of
+    None -> do
+      _ <- write-str "cinch doc: index requires a root path\n"
+      1
+    Some root -> do
+      files <- collect-cinch-files root []
+      docs <- load-all-docs files []
+      let arr = jarr-of (map (\m ->
+            let sym-arr = jarr-of (map (\d ->
+                  JObj "id" (JStr d.dd-id)
+                    (JObj "name" (JStr d.dd-name)
+                      (JObj "kind" (JStr d.dd-kind)
+                        (JObj "signature" (JStr d.dd-signature) JObjEnd)))) m.md-declarations)
+            in JObj "module" (JStr m.md-module)
+                 (JObj "file" (JStr m.md-file)
+                   (JObj "symbols" sym-arr JObjEnd))) docs)
+          json = case from-bytes (ordered-json-bytes (JObj "modules" arr JObjEnd)) of Some s -> s; None -> "{}"
+      emit-output out-opt (json <> "\n")
+
+jarr-of: List Json -> Json
+jarr-of xs = case xs of
+  [] -> JArrEnd
+  x : rest -> JArr x (jarr-of rest)
+
+load-all-docs: List String -> List ModuleDoc -> [IO] List ModuleDoc
+load-all-docs files acc = case files of
+  [] -> reverse acc
+  f : rest -> case load-doc f None of
+    Err _ -> load-all-docs rest acc
+    Ok d -> load-all-docs rest (d : acc)
+
+run-highlight: Bool -> List String -> [IO] Int
+run-highlight is-md args =
+  let out-opt = flag-val "--out" args
+  in case first-pos ["--out"] args of
+    None -> do
+      _ <- write-str "cinch doc: requires an input file\n"
+      1
+    Some file -> case read (from-string file) of
+      Err _ -> do
+        _ <- write-str ("cinch doc: cannot read `" <> file <> "`\n")
+        1
+      Ok bs -> case from-bytes bs of
+        None -> 1
+        Some src ->
+          let html = if is-md then highlight-markdown-html src else highlight-cinch-html src
+          in emit-output out-opt html
+
+run-one-doctest: (String -> [IO] Int) -> String -> Nat -> String -> [IO] Bool
+run-one-doctest check-fn file line-no code =
+  let tmp = "/tmp/cinch-doctest-" <> stem (from-string file) <> "-" <> nat-to-string line-no <> ".cinch"
+      wrapped = if string-contains "main" code then code else code <> "\nmain: Int\nmain = 0\n"
+  in case write (from-string tmp) (to-bytes wrapped) of
+    Err _ -> do
+      _ <- write-str ("  [FAIL] " <> file <> ":" <> nat-to-string line-no <> " (cannot write temp doctest)\n")
+      False
+    Ok () -> do
+      rc <- check-fn tmp
+      case rc of
+        0 -> True
+        _ -> do
+          _ <- write-str ("  [FAIL] " <> file <> ":" <> nat-to-string line-no <> " (failed)\n")
+          False
+
+run-doctest-blocks: (String -> [IO] Int) -> String -> List (Nat, String) -> Nat -> Nat -> [IO] (Nat, Nat)
+run-doctest-blocks check-fn file blocks passed failed = case blocks of
+  [] -> (passed, failed)
+  (line-no, code) : rest -> do
+    ok <- run-one-doctest check-fn file line-no code
+    case ok of
+      True -> run-doctest-blocks check-fn file rest (passed + 1) failed
+      False -> run-doctest-blocks check-fn file rest passed (failed + 1)
+
+run-doctest-files: (String -> [IO] Int) -> List String -> Nat -> Nat -> [IO] (Nat, Nat)
+run-doctest-files check-fn files passed failed = case files of
+  [] -> (passed, failed)
+  f : rest -> case read (from-string f) of
+    Err _ -> run-doctest-files check-fn rest passed failed
+    Ok bs -> case from-bytes bs of
+      None -> run-doctest-files check-fn rest passed failed
+      Some src -> do
+        (p, fl) <- run-doctest-blocks check-fn f (extract-doctests src) passed failed
+        run-doctest-files check-fn rest p fl
+
+run-doc-test: (String -> [IO] Int) -> List String -> [IO] Int
+run-doc-test check-fn args =
+  let root = case first-pos [] args of Some r -> r; None -> "."
+  in do
+    files <- collect-cinch-files root []
+    (passed, failed) <- run-doctest-files check-fn files 0 0
+    _ <- write-str ("cinch doc test: " <> nat-to-string passed <> " passed, " <> nat-to-string failed <> " doctest failures\n")
+    if failed > 0 then 1 else 0
+
+-- | Entry point for `cinch doc <subcommand> ...` with optional doctest runner.
+run-doc-cli-with-runner: (String -> [IO] Int) -> List String -> [IO] Int
+run-doc-cli-with-runner check-fn args = case args of
+  [] -> do
+    _ <- write-str "cinch doc: expected extract, render, html, search, lookup, index, test, highlight, or markdown\n"
+    2
+  "extract" : rest -> run-extract rest
+  "render" : rest -> run-render rest
+  "html" : rest -> run-html rest
+  "search" : rest -> run-search-or-lookup "search" rest
+  "lookup" : rest -> run-search-or-lookup "lookup" rest
+  "index" : rest -> run-index rest
+  "test" : rest -> run-doc-test check-fn rest
+  "markdown" : rest -> run-highlight True rest
+  "highlight" : rest -> run-highlight False rest
+  other : _ -> do
+    _ <- write-str ("cinch doc: unknown doc command " <> other <> "\n")
+    1
+
+-- | Entry point for `cinch doc <subcommand> ...`.
+run-doc-cli: List String -> [IO] Int
+run-doc-cli args = run-doc-cli-with-runner (\_ -> 0) args

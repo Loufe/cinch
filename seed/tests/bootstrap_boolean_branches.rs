@@ -10,19 +10,19 @@ fn quote(text: &str) -> String {
 #[test]
 fn compiled_cinch_retains_only_valid_one_way_boolean_facts() {
     let dir = common::project("boolean_branch_consumer", &[
-        ("Cinch.Ast.cinch", include_str!("../../compiler/Cinch.Ast.cinch")),
-        ("Cinch.Report.cinch", include_str!("../../compiler/Cinch.Report.cinch")),
-        ("Cinch.Check.cinch", include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.Resolve.cinch", include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Builtin.cinch", include_str!("../../compiler/Cinch.Builtin.cinch")),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
+        ("cinch/ast.cinch", include_str!("../../compiler/cinch/ast.cinch")),
+        ("cinch/report.cinch", include_str!("../../compiler/cinch/report.cinch")),
+        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/resolve.cinch", include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/builtin.cinch", include_str!("../../compiler/cinch/builtin.cinch")),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.GuardedCalls.cinch")),
     ]);
 
-    let (_, interfaces) = cinch::driver::check_sources_ifaces("module Main where\n  main :: Int\n  main = 0\n", "guarded-call-base.cinch").unwrap();
+    let (_, interfaces) = cinch::driver::check_sources_ifaces(common::cinch_corpus::source("bootstrap_boolean_branches", "compiled_cinch_retains_only_valid_one_way_boolean_facts"), "guarded-call-base.cinch").unwrap();
     let mut rows = Vec::new();
     let folder = dir.join("interfaces"); std::fs::create_dir_all(&folder).unwrap();
     for iface in interfaces.iter().filter(|i| i.module != "Main") {
@@ -33,12 +33,12 @@ fn compiled_cinch_retains_only_valid_one_way_boolean_facts() {
     rows.sort();
     std::fs::write(dir.join("interfaces.json"), format!("{{\"schema\":1,\"interfaces\":[{}]}}", rows.join(","))).unwrap();
     let mut cases = vec![
-        ("guarded JSON slot conversion", "import Data.Nat\n  probe :: Nat -> Int -> Option Nat\n  probe count slot = if slot >= 0 && nat-from-int slot < count then Some (nat-from-int slot) else None", true),
-        ("true conjunction keeps left guard", "import Data.Nat\n  probe :: (Int -> Bool) -> Int -> Nat\n  probe test slot = if slot >= 0 && test slot then nat-from-int slot else 0", true),
-        ("false disjunction keeps negative left guard", "import Data.Nat\n  probe :: (Int -> Bool) -> Int -> Nat\n  probe test slot = if slot < 0 || test slot then 0 else nat-from-int slot", true),
-        ("false conjunction cannot negate left guard", "import Data.Nat\n  probe :: (Int -> Bool) -> Int -> Nat\n  probe test slot = if slot < 0 && test slot then 0 else nat-from-int slot", false),
-        ("true disjunction cannot assert left guard", "import Data.Nat\n  probe :: (Int -> Bool) -> Int -> Nat\n  probe test slot = if slot >= 0 || test slot then nat-from-int slot else 0", false),
-        ("nested conjunction keeps outer guard", "import Data.Nat\n  probe :: (Int -> Bool) -> (Int -> Bool) -> Int -> Nat\n  probe first second slot = if slot >= 0 && first slot && second slot then nat-from-int slot else 0", true),
+        ("guarded JSON slot conversion", common::cinch_corpus::source("bootstrap_boolean_branches", "compiled_cinch_retains_only_valid_one_way_boolean_facts_2"), true),
+        ("true conjunction keeps left guard", common::cinch_corpus::source("bootstrap_boolean_branches", "compiled_cinch_retains_only_valid_one_way_boolean_facts_3"), true),
+        ("false disjunction keeps negative left guard", common::cinch_corpus::source("bootstrap_boolean_branches", "compiled_cinch_retains_only_valid_one_way_boolean_facts_4"), true),
+        ("false conjunction cannot negate left guard", common::cinch_corpus::source("bootstrap_boolean_branches", "compiled_cinch_retains_only_valid_one_way_boolean_facts_5"), false),
+        ("true disjunction cannot assert left guard", common::cinch_corpus::source("bootstrap_boolean_branches", "compiled_cinch_retains_only_valid_one_way_boolean_facts_6"), false),
+        ("nested conjunction keeps outer guard", common::cinch_corpus::source("bootstrap_boolean_branches", "compiled_cinch_retains_only_valid_one_way_boolean_facts_7"), true),
     ].into_iter().map(|(name, body, accepted)| (name, body.to_string(), accepted)).collect::<Vec<_>>();
     for (name, expression, accepted) in [
         ("case false comparison keeps nonzero", "case d == 0 of\n    True -> 0\n    False -> keep d d", true),
@@ -55,13 +55,13 @@ fn compiled_cinch_retains_only_valid_one_way_boolean_facts() {
         ("case true inequality keeps nonzero", "case d /= 0 of\n    True -> keep d d\n    False -> 0", true),
         ("case false inequality cannot prove nonzero", "case d /= 0 of\n    True -> 0\n    False -> keep d d", false),
         ("case successive literals keep ordered refutations", "case d of\n    0 -> 0\n    1 -> keep d d\n    _ -> keep d d", true),
-        ("case facts do not escape to another local", "case d of\n    0 -> 0\n    _ -> let other = (0 :: I64) in keep other other", false),
+        ("case facts do not escape to another local", "case d of\\n    0 -> 0\\n    _ -> let other = (0: I64) in keep other other", false),
     ] {
-        cases.push((name, format!("type NZ = refine (n :: I64) with NonZero n\n  keep :: I64 -> NZ -> I64\n  keep n d = n\n  probe :: Bool -> I64 -> I64\n  probe guard d = {expression}"), accepted));
+        cases.push((name, common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_boolean_branches", "compiled_cinch_retains_only_valid_one_way_boolean_facts_8"), &[("_n_expression", &(expression).to_string())]), accepted));
     }
     let mut requests = Vec::new();
     for (name, body, accepted) in cases {
-        let source = format!("module Main where\n  {body}\n  main :: Int\n  main = 0\n");
+        let source = common::cinch_corpus::fill(&common::cinch_corpus::source("bootstrap_boolean_branches", "compiled_cinch_retains_only_valid_one_way_boolean_facts_9"), &[("_n_body", &(body).to_string())]);
         let actual = cinch::driver::check_sources(&source, "native-boolean-branch-oracle.cinch");
         assert_eq!(actual.is_ok(), accepted, "Native reference {name}: {actual:?}");
         requests.push(format!("{{\"name\":{},\"source\":{},\"element\":\"\",\"wanted\":{}}}", quote(name), quote(&source), if accepted { 0 } else { 4 }));

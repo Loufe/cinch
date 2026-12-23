@@ -17,13 +17,13 @@ def source(path: Path) -> str:
         start = text.index(f"  prim {name} ::")
         end = text.find("\n  -- |", start)
         result += "\n  -- | Actual retained UTF-8 primitive.\n" + text[start:end if end != -1 else None]
-    return result + '\n  -- | Read exactly one caller-proved source word for an unknown live kernel input.\n  prim load-probe :: I64 -> U32 where\n    unsafe llvm {\n      %p = inttoptr i64 %0 to ptr\n      %word = load i32, ptr %p, align 1\n      ret i32 %word\n    }\n  -- | Keep the source owner live across its exact private input load.\n  keep :: forall a. Bytes -> a -> a\n  keep bytes value = case bytes-len bytes of _ -> value\n  -- | Make every predicate result independently observable.\n  flag :: Bool -> U32 -> U32\n  flag value mask = if value then mask else 0\n  -- | Retain the actual scalar kernels on an unknown input, without foreign execution.\n  main :: Int\n  main = let bytes = bytes-new 4 in let base = bytes-data bytes in let value = keep bytes (load-probe base) in\n    let a = table-add value 7 in let b = table-sub a 19 in let c = table-shr b value in\n    let d = table-and c value in let less = table-lt d a in let equal = table-le a b in\n    let x = flag less 1 in let y = flag equal 2 in let bits = table-add x y in\n    let score = table-add d bits in if eq-u32 score value then 0 else 1\n'
+    return result + '\n  -- | Read exactly one caller-proved source word for an unknown live kernel input.\n  prim load-probe :: I64 -> U32 where\n    unsafe llvm {\n      %p = inttoptr i64 %0 to ptr\n      %word = load i32, ptr %p, align 1\n      ret i32 %word\n    }\n  -- | Keep the source owner live across its exact private input load.\n  keep :: forall a. Bytes -> a -> a\n  keep bytes value = case bytes/len bytes of _ -> value\n  -- | Make every predicate result independently observable.\n  flag :: Bool -> U32 -> U32\n  flag value mask = if value then mask else 0\n  -- | Retain the actual scalar kernels on an unknown input, without foreign execution.\n  main :: Int\n  main = let bytes = bytes/new 4 in let base = bytes-data bytes in let value = keep bytes (load-probe base) in\n    let a = table-add value 7 in let b = table-sub a 19 in let c = table-shr b value in\n    let d = table-and c value in let less = table-lt d a in let equal = table-le a b in\n    let x = flag less 1 in let y = flag equal 2 in let bits = table-add x y in\n    let score = table-add d bits in if eq-u32 score value then 0 else 1\n'
 
 
 def main() -> None:
     """Use the frozen Rust emitter for supported foreign profiles and preserve exact object identities."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, default=ROOT / "seed/prelude/Data/Unicode/Tables.cinch")
+    parser.add_argument("--source", type=Path, default=ROOT / "packages/stdlib/data/unicode/tables.cinch")
     parser.add_argument("--cpu", type=int, default=2)
     parser.add_argument("--artifacts", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)

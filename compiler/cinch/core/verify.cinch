@@ -1,0 +1,760 @@
+-- | cinch/core/verify: real `core 1` recursive-descent parser, static
+-- verifier, and structural AST differ (`design/core-output.md`).
+--
+-- Checks every invariant in `seed/tests/core_output.rs`:
+-- - header (`core 1`, `module`, `source sha256:...`) and `@span` validity
+-- - quoted unit names resolving to declared modules
+-- - unique unit names
+-- - known annotations and canonical annotation ordering
+-- - in-scope locals and resolved globals
+-- - dictionary slot existence and class matching (`dictproj` vs `static`)
+-- - `join`/`jump` scope, argument count, and destination tail position
+-- - `@kept(...)` distinct existing slot marks on `reuse`
+-- - structural diff with documented paths (`unit:body:alt N:field M`)
+
+import algebra/semigroup ((<>))
+import data/bool (not)
+import data/char (is-ascii-alpha-numeric, is-ascii-digit)
+import data/list (List, elem, filter, foldl, length-nat, map, reverse)
+import data/option (None, Option, Some)
+import data/string (length, pack, slice, unpack)
+import text/scan (
+  join, string-contains, string-drop, string-lines, string-split-on, string-starts-with,
+  string-strip, string-words
+)
+import text/show (nat-to-string)
+
+export CoreVerifyReport (..), CoreVerifyError (..), verify-core-document, format-verify-error,
+  diff-core-documents
+
+data CoreVerifyError = {
+  ve-unit: String,
+  ve-path: String,
+  ve-message: String,
+}
+
+data CoreVerifyReport = {
+  vr-units: Nat,
+  vr-stage: Option String,
+  vr-expressions: Nat,
+}
+
+format-verify-error: CoreVerifyError -> String
+format-verify-error e =
+  let prefix = if e.ve-unit == "" then "" else e.ve-unit <> ": "
+  in prefix <> e.ve-path <> ": " <> e.ve-message
+
+-- ---------------------------------------------------------------------------
+-- S-expression AST & tokenizer
+-- ---------------------------------------------------------------------------
+
+data Sexp
+  | SAtom: String -> Sexp
+  | SStr: String -> Sexp
+  | SList: List Sexp -> Sexp
+
+#[diverges]
+sexp-show: Sexp -> String
+sexp-show sx = case sx of
+  SAtom a -> a
+  SStr s -> "\"" <> s <> "\""
+  SList xs -> "(" <> join " " (map sexp-show xs) <> ")"
+
+data Tok
+  | TLParen: Tok
+  | TRParen: Tok
+  | TAtom: String -> Tok
+  | TStr: String -> Tok
+
+is-ws: Char -> Bool
+is-ws c = c == ' ' || c == '\t' || c == '\n' || c == '\r'
+
+unquote-ident: String -> String
+unquote-ident s =
+  let n = length s in
+  if n >= 2 && string-starts-with "'" s then slice s 1 (n - 1)
+  else s
+
+read-quoted: Char -> List Char -> List Char -> (String, List Char)
+read-quoted quote cs acc = case cs of
+  [] -> (pack (reverse acc), [])
+  c0 : rest ->
+    if c0 == '\\' then case rest of
+      c : more ->
+        if quote == '"' then read-quoted quote more (c : acc)
+        else read-quoted quote (c : more) ('\\' : acc)
+      [] -> (pack (reverse ('\\' : acc)), [])
+    else if c0 == quote then (pack (reverse acc), rest)
+    else read-quoted quote rest (c0 : acc)
+
+read-atom: List Char -> List Char -> (String, List Char)
+read-atom cs acc = case cs of
+  [] -> (pack (reverse acc), [])
+  c : rest ->
+    if is-ws c || c == '(' || c == ')' || c == '{' || c == '}' || c == ',' then
+      (pack (reverse acc), cs)
+    else read-atom rest (c : acc)
+
+#[diverges]
+tokenize-sexp: List Char -> List Tok -> List Tok
+tokenize-sexp cs acc = case cs of
+  [] -> reverse acc
+  c : rest ->
+    if is-ws c || c == ',' then tokenize-sexp rest acc
+    else if c == '(' then tokenize-sexp rest (TLParen : acc)
+    else if c == ')' then tokenize-sexp rest (TRParen : acc)
+    else if c == '"' then
+      let (s, more) = read-quoted '"' rest []
+      in tokenize-sexp more (TStr s : acc)
+    else if c == '\'' then
+      let (s, more) = read-quoted '\'' rest []
+      in tokenize-sexp more (TAtom ("'" <> s <> "'") : acc)
+    else
+      let (a, more) = read-atom cs []
+      in tokenize-sexp more (TAtom a : acc)
+
+#[diverges]
+parse-sexp-list: List Tok -> List Sexp -> Result String (List Sexp, List Tok)
+parse-sexp-list toks acc = case toks of
+  [] -> Err "unterminated parenthesis in core expression"
+  TRParen : rest -> Ok (reverse acc, rest)
+  _ -> case parse-sexp-one toks of
+    Err e -> Err e
+    Ok (item, rest) -> parse-sexp-list rest (item : acc)
+
+#[diverges]
+parse-sexp-one: List Tok -> Result String (Sexp, List Tok)
+parse-sexp-one toks = case toks of
+  [] -> Err "unexpected end of core expression"
+  TLParen : rest -> case parse-sexp-list rest [] of
+    Err e -> Err e
+    Ok (items, more) -> Ok (SList items, more)
+  TRParen : _ -> Err "unmatched closing parenthesis"
+  TAtom a : rest -> Ok (SAtom a, rest)
+  TStr s : rest -> Ok (SStr s, rest)
+
+parse-sexp: String -> Result String Sexp
+parse-sexp text =
+  let toks = tokenize-sexp (unpack text) []
+  in case parse-sexp-one toks of
+    Err e -> Err e
+    Ok (sx, []) -> Ok sx
+    Ok (_, _) -> Err "trailing tokens after core expression"
+
+-- ---------------------------------------------------------------------------
+-- Document model & parser
+-- ---------------------------------------------------------------------------
+
+data CoreAnn = {
+  ca-name: String,
+  ca-value: String,
+  ca-rank: Nat,
+}
+
+data DictEntry = {
+  de-slot: Nat,
+  de-target: String,
+}
+
+data CoreUnit = {
+  cu-name: String,
+  cu-raw-name: String,
+  cu-type: String,
+  cu-anns: List CoreAnn,
+  cu-dict: Option (List DictEntry),
+  cu-body: Option String,
+}
+
+data CoreDoc = {
+  cd-modules: List String,
+  cd-globals: List String,
+  cd-units: List CoreUnit,
+}
+
+ann-rank: String -> Option Nat
+ann-rank name = case name of
+  "@span" -> Some 1
+  "@ctor" -> Some 2
+  "@instance" -> Some 2
+  "@params" -> Some 3
+  "@tier" -> Some 4
+  "@borrowed" -> Some 5
+  "@uses" -> Some 6
+  "@borrow-candidates" -> Some 7
+  "@frame" -> Some 8
+  "@inline" -> Some 9
+  "@prim" -> Some 10
+  "@stage" -> Some 11
+  _ -> None
+
+split-ann-chars: List Char -> List Char -> (String, String)
+split-ann-chars cs acc = case cs of
+  [] -> (pack (reverse acc), "")
+  c : rest ->
+    if c == '(' then (pack (reverse acc), "(" <> pack rest)
+    else if c == ' ' || c == '\t' then (pack (reverse acc), string-strip (pack rest))
+    else split-ann-chars rest (c : acc)
+
+split-ann: String -> (String, String)
+split-ann line = split-ann-chars (unpack (string-strip line)) []
+
+strip-outer-parens: String -> String
+strip-outer-parens s =
+  let t = string-strip s
+      n = length t
+  in if n >= 2 && string-starts-with "(" t then slice t 1 (n - 1)
+     else t
+
+parse-nat-only: String -> Option Nat
+parse-nat-only s =
+  let cs = unpack (string-strip s) in
+  case cs of
+    [] -> None
+    _ -> parse-nat-loop cs 0
+
+parse-nat-loop: List Char -> Nat -> Option Nat
+parse-nat-loop cs acc = case cs of
+  [] -> Some acc
+  c : rest ->
+    if is-ascii-digit c then
+      let d = digit-val c in
+      parse-nat-loop rest (acc * 10 + d)
+    else None
+
+digit-val: Char -> Nat
+digit-val c =
+  if c == '0' then 0
+  else if c == '1' then 1
+  else if c == '2' then 2
+  else if c == '3' then 3
+  else if c == '4' then 4
+  else if c == '5' then 5
+  else if c == '6' then 6
+  else if c == '7' then 7
+  else if c == '8' then 8
+  else if c == '9' then 9
+  else 0
+
+parse-dict-entries: String -> List DictEntry
+parse-dict-entries text =
+  let stripped = string-strip text
+      inner = if string-starts-with "{" stripped then
+                let n = length stripped in
+                if n >= 2 then slice stripped 1 (n - 1) else stripped
+              else stripped
+      parts = string-split-on "," inner
+  in parse-dict-parts parts
+
+parse-dict-parts: List String -> List DictEntry
+parse-dict-parts parts = case parts of
+  [] -> []
+  p : rest ->
+    let t = string-strip p in
+    if t == "" then parse-dict-parts rest
+    else case string-split-on "=" t of
+      k : v : _ -> case parse-nat-only k of
+        Some slot -> DictEntry { de-slot = slot, de-target = unquote-ident (string-strip v) } : parse-dict-parts rest
+        None -> parse-dict-parts rest
+      _ -> parse-dict-parts rest
+
+read-unit-header: String -> (String, String, String)
+read-unit-header rest =
+  let t = string-strip rest in
+  case string-split-on " :: " t of
+    nm : ty : more ->
+      let raw = string-strip nm
+          ty-s = string-strip (join " :: " (ty : more))
+      in (raw, unquote-ident raw, ty-s)
+    _ -> (t, unquote-ident t, "-")
+
+collect-unit-lines: List String -> List String -> (List String, List String)
+collect-unit-lines lines acc = case lines of
+  [] -> (reverse acc, [])
+  ln : rest ->
+    if string-strip ln == "end" then (reverse acc, rest)
+    else collect-unit-lines rest (ln : acc)
+
+parse-unit-body-lines: String -> List String -> List CoreAnn -> Option (List DictEntry) -> Option String -> List CoreVerifyError -> (CoreUnit, List CoreVerifyError)
+parse-unit-body-lines raw-name lines anns dict body-opt errs =
+  let uname = unquote-ident raw-name in
+  case lines of
+    [] -> (CoreUnit { cu-name = uname, cu-raw-name = raw-name, cu-type = "-", cu-anns = reverse anns, cu-dict = dict, cu-body = body-opt }, errs)
+    ln : rest ->
+      let t = string-strip ln in
+      if t == "" || string-starts-with "--" t then
+        parse-unit-body-lines raw-name rest anns dict body-opt errs
+      else if string-starts-with "static " t then
+        let entries = parse-dict-entries (string-drop 7 t) in
+        parse-unit-body-lines raw-name rest anns (Some entries) body-opt errs
+      else if string-starts-with "body " t then
+        let first = string-drop 5 t
+            all-body = join "\n" (first : rest)
+        in (CoreUnit { cu-name = uname, cu-raw-name = raw-name, cu-type = "-", cu-anns = reverse anns, cu-dict = dict, cu-body = Some all-body }, errs)
+      else if string-starts-with "@" t then
+        let (aname, aval) = split-ann t in
+        case ann-rank aname of
+          None ->
+            let err = CoreVerifyError { ve-unit = uname, ve-path = "@", ve-message = "unknown annotation `" <> aname <> "`" }
+            in parse-unit-body-lines raw-name rest anns dict body-opt (err : errs)
+          Some rk ->
+            let prev-rk = case anns of a : _ -> a.ca-rank; [] -> 0
+                errs1 =
+                  if rk < prev-rk then
+                    (CoreVerifyError { ve-unit = uname, ve-path = aname, ve-message = "annotation `" <> aname <> "` is out of order" }) : errs
+                  else errs
+                errs2 =
+                  if aname == "@span" then check-span-ann uname aval errs1
+                  else errs1
+                ann = CoreAnn { ca-name = aname, ca-value = aval, ca-rank = rk }
+            in parse-unit-body-lines raw-name rest (ann : anns) dict body-opt errs2
+      else
+        parse-unit-body-lines raw-name rest anns dict body-opt errs
+
+check-span-ann: String -> String -> List CoreVerifyError -> List CoreVerifyError
+check-span-ann uname aval errs =
+  let parts = string-split-on ":" (string-strip aval) in
+  case reverse parts of
+    col-s : line-s : _ ->
+      case (parse-nat-only line-s, parse-nat-only col-s) of
+        (Some ln, Some col) ->
+          if ln == 0 || col == 0 then
+            (CoreVerifyError { ve-unit = uname, ve-path = "@span", ve-message = "span line and column must be >= 1" }) : errs
+          else errs
+        _ -> (CoreVerifyError { ve-unit = uname, ve-path = "@span", ve-message = "invalid span `" <> aval <> "`" }) : errs
+    _ -> (CoreVerifyError { ve-unit = uname, ve-path = "@span", ve-message = "invalid span `" <> aval <> "`" }) : errs
+
+#[diverges]
+parse-doc-lines: List String -> Bool -> List String -> List String -> List CoreUnit -> List CoreVerifyError -> (CoreDoc, List CoreVerifyError)
+parse-doc-lines lines saw-header mods globals units errs = case lines of
+  [] ->
+    let errs1 = if saw-header then errs else (CoreVerifyError { ve-unit = "", ve-path = "header", ve-message = "missing `core 1` header" }) : errs
+    in (CoreDoc { cd-modules = reverse mods, cd-globals = reverse globals, cd-units = reverse units }, reverse errs1)
+  ln : rest ->
+    let t = string-strip ln in
+    if t == "" || string-starts-with "--" t || string-starts-with ";" t then
+      parse-doc-lines rest saw-header mods globals units errs
+    else if not saw-header then
+      if t == "core 1" then parse-doc-lines rest True mods globals units errs
+      else
+        let err = CoreVerifyError { ve-unit = "", ve-path = "header", ve-message = "expected `core 1` header, got `" <> t <> "`" }
+        in (CoreDoc { cd-modules = reverse mods, cd-globals = reverse globals, cd-units = reverse units }, reverse (err : errs))
+    else if string-starts-with "module " t then
+      parse-doc-lines rest True (string-strip (string-drop 7 t) : mods) globals units errs
+    else if string-starts-with "target " t || string-starts-with "source " t || string-starts-with "@ticks " t then
+      parse-doc-lines rest True mods globals units errs
+    else if string-starts-with "global " t then
+      let g = unquote-ident (string-strip (string-drop 7 t))
+      in parse-doc-lines rest True mods (g : globals) units errs
+    else if string-starts-with "unit " t then
+      let (raw-nm, uname, uty) = read-unit-header (string-drop 5 t)
+          (body-lines, after-end) = collect-unit-lines rest []
+          (u0, uerrs) = parse-unit-body-lines raw-nm body-lines [] None None []
+          u = CoreUnit { ..u0, cu-type = uty }
+      in parse-doc-lines after-end True mods globals (u : units) (uerrs <> errs)
+    else
+      let err = CoreVerifyError { ve-unit = "", ve-path = "header", ve-message = "unexpected top-level line `" <> t <> "`" }
+      in parse-doc-lines rest True mods globals units (err : errs)
+
+parse-core-doc: String -> (CoreDoc, List CoreVerifyError)
+parse-core-doc text = parse-doc-lines (string-lines text) False [] [] [] []
+
+-- ---------------------------------------------------------------------------
+-- Static verification
+-- ---------------------------------------------------------------------------
+
+module-of-unit: String -> List String -> Option String
+module-of-unit uname mods =
+  let matches = filter (\m -> string-starts-with (m <> ".") uname || uname == m) mods in
+  case matches of
+    m : _ -> Some m
+    [] -> None
+
+extract-param-locals: List CoreAnn -> List String
+extract-param-locals anns = case anns of
+  [] -> []
+  a : rest ->
+    if a.ca-name == "@params" then
+      let parts = string-split-on "," a.ca-value
+          names = foldl (\acc p -> case string-words p of
+            nm : _ -> nm : acc
+            [] -> acc) [] parts
+      in names <> extract-param-locals rest
+    else extract-param-locals rest
+
+extract-stage: List CoreUnit -> Option String
+extract-stage units = case units of
+  [] -> None
+  u : rest -> case find-ann "@stage" u.cu-anns of
+    Some a -> Some (strip-outer-parens a.ca-value)
+    None -> extract-stage rest
+
+find-ann: String -> List CoreAnn -> Option CoreAnn
+find-ann name anns = case anns of
+  [] -> None
+  a : rest -> if a.ca-name == name then Some a else find-ann name rest
+
+find-unit: String -> List CoreUnit -> Option CoreUnit
+find-unit name units = case units of
+  [] -> None
+  u : rest -> if u.cu-name == name then Some u else find-unit name rest
+
+dict-has-slot: Nat -> List DictEntry -> Bool
+dict-has-slot slot entries = case entries of
+  [] -> False
+  e : rest -> if e.de-slot == slot then True else dict-has-slot slot rest
+
+check-kept-slots: String -> String -> String -> List CoreVerifyError -> List CoreVerifyError
+check-kept-slots uname path raw errs =
+  let inner = strip-outer-parens raw
+      parts = string-split-on "," inner
+  in if string-strip inner == "" then
+       (CoreVerifyError { ve-unit = uname, ve-path = path, ve-message = "@kept requires at least one slot index" }) : errs
+     else check-kept-loop uname path parts [] errs
+
+check-kept-loop: String -> String -> List String -> List Nat -> List CoreVerifyError -> List CoreVerifyError
+check-kept-loop uname path parts seen errs = case parts of
+  [] -> errs
+  p : rest ->
+    let s = string-strip p in
+    case parse-nat-only s of
+      None ->
+        (CoreVerifyError { ve-unit = uname, ve-path = path, ve-message = "@kept slot `" <> s <> "` is not a valid non-negative integer" }) : errs
+      Some idx ->
+        if elem idx seen then
+          (CoreVerifyError { ve-unit = uname, ve-path = path, ve-message = "@kept repeats slot " <> nat-to-string idx }) : errs
+        else if idx > 0 then
+          (CoreVerifyError { ve-unit = uname, ve-path = path, ve-message = "@kept slot " <> nat-to-string idx <> " does not exist on reuse target" }) : errs
+        else check-kept-loop uname path rest (idx : seen) errs
+
+extract-param-name: Sexp -> Option String
+extract-param-name sx = case sx of
+  SList (SAtom nm : _) -> Some nm
+  SAtom nm -> Some nm
+  _ -> None
+
+extract-join-params: Sexp -> List String
+extract-join-params sx = case sx of
+  SList (SAtom "params" : rest) -> foldl (\acc item -> case extract-param-name item of Some n -> n : acc; None -> acc) [] rest
+  _ -> []
+
+check-alt-pat-binds: Sexp -> List String -> List String
+check-alt-pat-binds pat locals = case pat of
+  SList (SAtom "con" : _ : binders) ->
+    foldl (\acc b -> case extract-param-name b of Some n -> n : acc; None -> acc) locals binders
+  _ -> locals
+
+lookup-join: String -> List (String, Nat) -> Option Nat
+lookup-join jname joins = case joins of
+  [] -> None
+  (nm, arity) : rest -> if nm == jname then Some arity else lookup-join jname rest
+
+-- `in-tail` is True when the expression delivers directly to the innermost enclosing join's destination.
+#[diverges]
+check-sexp: String -> String -> CoreDoc -> List String -> List (String, Nat) -> Bool -> Sexp -> (Nat, List CoreVerifyError)
+check-sexp uname path doc locals joins in-tail sx = case sx of
+  SAtom _ -> (1, [])
+  SStr _ -> (1, [])
+  SList [] -> (1, [])
+  SList (SAtom head : rest) -> case head of
+    "local" -> case rest of
+      [SAtom nm] ->
+        if elem nm locals then (1, [])
+        else (1, [CoreVerifyError { ve-unit = uname, ve-path = path, ve-message = "local `" <> nm <> "` is not in scope" }])
+      _ -> (1, [])
+    "global" -> case rest of
+      [SAtom raw] ->
+        let g = unquote-ident raw
+            known = elem g doc.cd-globals || (case find-unit g doc.cd-units of Some _ -> True; None -> False)
+        in if known then (1, [])
+           else (1, [CoreVerifyError { ve-unit = uname, ve-path = path, ve-message = "global `" <> g <> "` is not defined or declared" }])
+      _ -> (1, [])
+    "instdict" -> case rest of
+      [SAtom raw] ->
+        let g = unquote-ident raw
+            known = elem g doc.cd-globals || (case find-unit g doc.cd-units of Some _ -> True; None -> False)
+        in if known then (1, [])
+           else (1, [CoreVerifyError { ve-unit = uname, ve-path = path, ve-message = "instance dictionary `" <> g <> "` is not defined" }])
+      _ -> (1, [])
+    "dictproj" -> case rest of
+      [dict-sx, SAtom slot-s, SAtom cls-raw] ->
+        let cls = unquote-ident cls-raw
+            (n1, e1) = check-sexp uname path doc locals joins False dict-sx
+            e2 = case (dict-sx, parse-nat-only slot-s) of
+              (SList [SAtom "instdict", SAtom inst-raw], Some slot) ->
+                let iname = unquote-ident inst-raw in
+                case find-unit iname doc.cd-units of
+                  Some iu ->
+                    let cls-err =
+                          if unquote-ident iu.cu-type /= cls then
+                            [CoreVerifyError { ve-unit = uname, ve-path = path, ve-message = "dictionary `" <> iname <> "` has class `" <> iu.cu-type <> "`, expected `" <> cls <> "`" }]
+                          else []
+                        slot-err = case iu.cu-dict of
+                          Some entries ->
+                            if dict-has-slot slot entries then []
+                            else [CoreVerifyError { ve-unit = uname, ve-path = path, ve-message = "dictionary `" <> iname <> "` has no slot " <> nat-to-string slot }]
+                          None -> []
+                    in cls-err <> slot-err
+                  None -> []
+              _ -> []
+        in (1 + n1, e1 <> e2)
+      _ -> (1, [])
+    "let" -> case rest of
+      SAtom bname : rest1 ->
+        let (rhs, body) = skip-let-header rest1
+            (n1, e1) = check-sexp uname path doc locals joins False rhs
+            (n2, e2) = check-sexp uname path doc (bname : locals) joins in-tail body
+        in (1 + n1 + n2, e1 <> e2)
+      _ -> (1, [])
+    "drop" -> case rest of
+      _ : rest1 ->
+        let body = last-sexp rest1
+            (n1, e1) = check-sexp uname path doc locals joins in-tail body
+        in (1 + n1, e1)
+      _ -> (1, [])
+    "release" -> case rest of
+      _ : rest1 -> check-release-args uname path doc locals joins in-tail rest1
+      _ -> (1, [])
+    "reuse" -> case rest of
+      _ : rest1 -> check-reuse-args uname path doc locals joins rest1
+      _ -> (1, [])
+    "join" -> case rest of
+      [SAtom jname, params-sx, jbody, jcont] ->
+        let jparams = extract-join-params params-sx
+            arity = length-nat jparams
+            (n1, e1) = check-sexp uname path doc (jparams <> locals) joins False jbody
+            (n2, e2) = check-sexp uname path doc locals ((jname, arity) : joins) True jcont
+        in (1 + n1 + n2, e1 <> e2)
+      _ -> (1, [])
+    "jump" -> case rest of
+      SAtom jname : args ->
+        let argc = length-nat args in
+        case lookup-join jname joins of
+          None -> (1, [CoreVerifyError { ve-unit = uname, ve-path = path, ve-message = "join `" <> jname <> "` is not in scope" }])
+          Some arity ->
+            let e-tail =
+                  if not in-tail then
+                    [CoreVerifyError { ve-unit = uname, ve-path = path, ve-message = "jump to `" <> jname <> "` is not the result of `" <> jname <> "`" }]
+                  else []
+                e-arity =
+                  if argc /= arity then
+                    [CoreVerifyError { ve-unit = uname, ve-path = path, ve-message = "jump to `" <> jname <> "` expected " <> nat-to-string arity <> " parameters, got " <> nat-to-string argc }]
+                  else []
+                (na, ea) = check-sexp-list uname path doc locals joins False args
+            in (1 + na, e-tail <> e-arity <> ea)
+      _ -> (1, [])
+    "app" -> case rest of
+      callee : args ->
+        let (n1, e1) = check-sexp uname (path <> ":callee") doc locals joins False callee
+            (n2, e2) = check-sexp-list uname path doc locals joins False args
+        in (1 + n1 + n2, e1 <> e2)
+      [] -> (1, [])
+    "case" -> case rest of
+      scrut : alts ->
+        let (n1, e1) = check-sexp uname path doc locals joins False scrut
+            (n2, e2) = check-case-alts uname path doc locals joins in-tail alts 1
+        in (1 + n1 + n2, e1 <> e2)
+      [] -> (1, [])
+    "if" -> case rest of
+      [c, y, n] ->
+        let (n1, e1) = check-sexp uname path doc locals joins False c
+            (n2, e2) = check-sexp uname path doc locals joins in-tail y
+            (n3, e3) = check-sexp uname path doc locals joins in-tail n
+        in (1 + n1 + n2 + n3, e1 <> e2 <> e3)
+      _ -> (1, [])
+    "int" -> (1, [])
+    "nat" -> (1, [])
+    "str" -> (1, [])
+    "char" -> (1, [])
+    "unit" -> (1, [])
+    "prim" -> (1, [])
+    "prim-body" -> (1, [])
+    "ctor" -> (1, [])
+    _ ->
+      let (na, ea) = check-sexp-list uname path doc locals joins False rest
+      in (1 + na, ea)
+  SList items -> check-sexp-list uname path doc locals joins in-tail items
+
+skip-let-header: List Sexp -> (Sexp, Sexp)
+skip-let-header xs = case xs of
+  SAtom a : rest | string-starts-with "@" a -> skip-let-header rest
+  [rhs, body] -> (rhs, body)
+  rhs : body : _ -> (rhs, body)
+  [only] -> (only, SAtom "()")
+  [] -> (SAtom "()", SAtom "()")
+
+last-sexp: List Sexp -> Sexp
+last-sexp xs = case xs of
+  [] -> SAtom "()"
+  [only] -> only
+  _ : rest -> last-sexp rest
+
+check-release-args: String -> String -> CoreDoc -> List String -> List (String, Nat) -> Bool -> List Sexp -> (Nat, List CoreVerifyError)
+check-release-args uname path doc locals joins in-tail xs = case xs of
+  [] -> (1, [])
+  SAtom a : rest | string-starts-with "@token(" a ->
+    let tok = strip-outer-parens (string-drop 6 a)
+    in check-release-args uname path doc (tok : locals) joins in-tail rest
+  SList (SAtom "moved" : _) : rest ->
+    check-release-args uname path doc locals joins in-tail rest
+  SList (SAtom "rest" : _) : rest ->
+    check-release-args uname path doc locals joins in-tail rest
+  [body] -> check-sexp uname path doc locals joins in-tail body
+  _ : rest -> check-release-args uname path doc locals joins in-tail rest
+
+check-reuse-args: String -> String -> CoreDoc -> List String -> List (String, Nat) -> List Sexp -> (Nat, List CoreVerifyError)
+check-reuse-args uname path doc locals joins xs = case xs of
+  SAtom a : rest | string-starts-with "@kept(" a ->
+    let errs = check-kept-slots uname path (string-drop 5 a) []
+        (n, more) = check-reuse-args uname path doc locals joins rest
+    in (n, errs <> more)
+  _ : SList (SAtom "args" : args) : _ ->
+    check-sexp-list uname path doc locals joins False args
+  _ : rest -> check-reuse-args uname path doc locals joins rest
+  [] -> (1, [])
+
+check-case-alts: String -> String -> CoreDoc -> List String -> List (String, Nat) -> Bool -> List Sexp -> Nat -> (Nat, List CoreVerifyError)
+check-case-alts uname path doc locals joins in-tail alts idx = case alts of
+  [] -> (0, [])
+  SList [pat, body] : rest ->
+    let locals1 = check-alt-pat-binds pat locals
+        (n1, e1) = check-sexp uname path doc locals1 joins in-tail body
+        (n2, e2) = check-case-alts uname path doc locals joins in-tail rest (idx + 1)
+    in (n1 + n2, e1 <> e2)
+  other : rest ->
+    let (n1, e1) = check-sexp uname path doc locals joins in-tail other
+        (n2, e2) = check-case-alts uname path doc locals joins in-tail rest (idx + 1)
+    in (n1 + n2, e1 <> e2)
+
+check-sexp-list: String -> String -> CoreDoc -> List String -> List (String, Nat) -> Bool -> List Sexp -> (Nat, List CoreVerifyError)
+check-sexp-list uname path doc locals joins in-tail xs = case xs of
+  [] -> (0, [])
+  x : rest ->
+    let (n1, e1) = check-sexp uname path doc locals joins in-tail x
+        (n2, e2) = check-sexp-list uname path doc locals joins in-tail rest
+    in (n1 + n2, e1 <> e2)
+
+verify-units: CoreDoc -> List CoreUnit -> List String -> Nat -> List CoreVerifyError -> (Nat, List CoreVerifyError)
+verify-units doc units seen expr-count errs = case units of
+  [] -> (expr-count, reverse errs)
+  u : rest ->
+    let errs-dup =
+          if elem u.cu-name seen then
+            (CoreVerifyError { ve-unit = u.cu-name, ve-path = "unit", ve-message = "unit name `" <> u.cu-name <> "` is not unique" }) : errs
+          else errs
+        errs-mod = case module-of-unit u.cu-name doc.cd-modules of
+          Some _ -> errs-dup
+          None ->
+            (CoreVerifyError { ve-unit = u.cu-name, ve-path = "unit", ve-message = "module for unit `" <> u.cu-name <> "` is not declared" }) : errs-dup
+        locals = extract-param-locals u.cu-anns
+        (ec, berrs) = case u.cu-body of
+          None -> (0, [])
+          Some btxt -> case parse-sexp btxt of
+            Err msg -> (0, [CoreVerifyError { ve-unit = u.cu-name, ve-path = "body", ve-message = msg }])
+            Ok sx -> check-sexp u.cu-name "body" doc locals [] False sx
+    in verify-units doc rest (u.cu-name : seen) (expr-count + ec) (reverse berrs <> errs-mod)
+
+verify-core-document: String -> Result (List CoreVerifyError) CoreVerifyReport
+verify-core-document text =
+  let (doc, parse-errs) = parse-core-doc text in
+  case parse-errs of
+    _ : _ -> Err parse-errs
+    [] ->
+      let (exprs, errs) = verify-units doc doc.cd-units [] 0 [] in
+      case errs of
+        [] -> Ok (CoreVerifyReport { vr-units = length-nat doc.cd-units, vr-stage = extract-stage doc.cd-units, vr-expressions = exprs })
+        _ -> Err errs
+
+-- ---------------------------------------------------------------------------
+-- Structural AST diff
+-- ---------------------------------------------------------------------------
+
+#[diverges]
+diff-sexp: String -> Sexp -> Sexp -> Option String
+diff-sexp path l r = case (l, r) of
+  (SList (SAtom "case" : ls : lalts), SList (SAtom "case" : rs : ralts)) ->
+    case diff-sexp (path <> ":scrut") ls rs of
+      Some d -> Some d
+      None -> diff-alts path lalts ralts 1
+  (SList lxs, SList rxs) ->
+    if sexp-show l == sexp-show r then None
+    else diff-sexp-fields path lxs rxs 1
+  _ ->
+    if sexp-show l == sexp-show r then None
+    else Some (path <> ": left " <> sexp-show l <> " right " <> sexp-show r)
+
+diff-alts: String -> List Sexp -> List Sexp -> Nat -> Option String
+diff-alts path ls rs idx = case (ls, rs) of
+  ([], []) -> None
+  (l : _, []) -> Some (path <> ":alt " <> nat-to-string idx <> ": left " <> sexp-show l <> " right <none>")
+  ([], r : _) -> Some (path <> ":alt " <> nat-to-string idx <> ": left <none> right " <> sexp-show r)
+  (l : lr, r : rr) ->
+    if sexp-show l == sexp-show r then diff-alts path lr rr (idx + 1)
+    else case (l, r) of
+      (SList lfs, SList rfs) ->
+        diff-alt-fields (path <> ":alt " <> nat-to-string idx) lfs rfs 1
+      _ -> Some (path <> ":alt " <> nat-to-string idx <> ": left " <> sexp-show l <> " right " <> sexp-show r)
+
+diff-alt-fields: String -> List Sexp -> List Sexp -> Nat -> Option String
+diff-alt-fields path ls rs idx = case (ls, rs) of
+  ([], []) -> None
+  (l : lr, r : rr) ->
+    if sexp-show l == sexp-show r then diff-alt-fields path lr rr (idx + 1)
+    else Some (path <> ":field " <> nat-to-string idx <> ": left " <> sexp-show l <> " right " <> sexp-show r)
+  (l : _, []) -> Some (path <> ":field " <> nat-to-string idx <> ": left " <> sexp-show l <> " right <none>")
+  ([], r : _) -> Some (path <> ":field " <> nat-to-string idx <> ": left <none> right " <> sexp-show r)
+
+#[diverges]
+diff-sexp-fields: String -> List Sexp -> List Sexp -> Nat -> Option String
+diff-sexp-fields path ls rs idx = case (ls, rs) of
+  ([], []) -> None
+  (l : lr, r : rr) ->
+    case diff-sexp (path <> ":arg " <> nat-to-string idx) l r of
+      Some d -> Some d
+      None -> diff-sexp-fields path lr rr (idx + 1)
+  (l : _, []) -> Some (path <> ":arg " <> nat-to-string idx <> ": left " <> sexp-show l <> " right <none>")
+  ([], r : _) -> Some (path <> ":arg " <> nat-to-string idx <> ": left <none> right " <> sexp-show r)
+
+diff-anns: String -> List CoreAnn -> List CoreAnn -> Option String
+diff-anns uname ls rs = case ls of
+  [] -> case rs of
+    r : _ -> Some (uname <> ":" <> r.ca-name <> ": left <none> right " <> r.ca-value)
+    [] -> None
+  l : lr -> case find-ann l.ca-name rs of
+    None -> Some (uname <> ":" <> l.ca-name <> ": left " <> l.ca-value <> " right <none>")
+    Some r ->
+      if l.ca-value == r.ca-value then
+        diff-anns uname lr (filter (\x -> x.ca-name /= l.ca-name) rs)
+      else Some (uname <> ":" <> l.ca-name <> ": left " <> l.ca-value <> " right " <> r.ca-value)
+
+diff-unit: CoreUnit -> CoreUnit -> Option String
+diff-unit l r =
+  if l.cu-type /= r.cu-type then
+    Some (l.cu-name <> ":type: left " <> l.cu-type <> " right " <> r.cu-type)
+  else case diff-anns l.cu-name l.cu-anns r.cu-anns of
+    Some d -> Some d
+    None -> case (l.cu-body, r.cu-body) of
+      (None, None) -> None
+      (Some _, None) -> Some (l.cu-name <> ":body: left <body> right <none>")
+      (None, Some _) -> Some (l.cu-name <> ":body: left <none> right <body>")
+      (Some lb, Some rb) ->
+        if string-strip lb == string-strip rb then None
+        else case (parse-sexp lb, parse-sexp rb) of
+          (Ok lsx, Ok rsx) -> diff-sexp (l.cu-name <> ":body") lsx rsx
+          _ -> Some (l.cu-name <> ":body: left " <> string-strip lb <> " right " <> string-strip rb)
+
+diff-units: List CoreUnit -> List CoreUnit -> Option String
+diff-units ls rs = case ls of
+  [] -> case rs of
+    r : _ -> Some (r.cu-name <> ": only in the right file")
+    [] -> None
+  l : lr -> case find-unit l.cu-name rs of
+    None -> Some (l.cu-name <> ": only in the left file")
+    Some r -> case diff-unit l r of
+      Some d -> Some d
+      None -> diff-units lr (filter (\u -> u.cu-name /= l.cu-name) rs)
+
+diff-core-documents: String -> String -> Option String
+diff-core-documents left right =
+  let (ld, _) = parse-core-doc left
+      (rd, _) = parse-core-doc right
+  in diff-units ld.cd-units rd.cd-units

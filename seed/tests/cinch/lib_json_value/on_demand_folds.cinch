@@ -1,0 +1,65 @@
+-- expect: run 0
+import text/json/value as value
+import data/bool as bool
+import text/json/value (
+  syntactic-pointer, error-syntactic, scan-document, scan-value, scan-error, Value, document,
+  document-value, value-string, array-length, array-get, object-fold, array-fold, Member, member-value,
+  object-lookup)
+import data/string
+import data/nat hiding (from-int, from-i64)
+import data/option
+import data/result hiding (from, map)
+
+count-item: Nat -> Value -> Nat
+count-item count item = count + 1
+
+count-members: (Nat, Nat) -> Member -> (Nat, Nat)
+count-members (names, items) member =
+  case array-fold count-item 0 (member-value member) of
+    Some n -> (names + 1, items + n)
+    None -> (names + 1, items)
+
+check-root: Value -> Bool
+check-root root = case object-fold count-members (0, 0) root of
+  Some (3, 5) -> case object-lookup root "name" of
+    Some found -> case value-string found of
+      Some "last" -> True
+      other -> False
+    None -> False
+  other -> False
+
+partial: Bool
+partial =
+  let scan = scan-document (to-bytes "{\"a\":[1,{\"b\":") in
+  case scan-error scan of
+    None -> False
+    Some error -> case error-syntactic error of
+      Some info -> syntactic-pointer info == "/a/1/b"
+      None -> False
+
+partial-array: Bool
+partial-array =
+  let root = scan-value (scan-document (to-bytes "[1,[2],")) in
+  case (array-length root, array-get root 1, array-get root 2, array-get root 3) of
+    (Some 3, Some nested, Some missing, None) -> case array-length nested of
+      Some 1 -> value/complete nested && bool/not (value/complete missing)
+      other -> False
+    other -> False
+
+partial-object: String -> Bool -> Bool
+partial-object input complete =
+  let root = scan-value (scan-document (to-bytes input)) in
+  case (object-fold count-members (0, 0) root, object-lookup root "a") of
+    (Some (1, 0), Some item) -> if complete then value/complete item else bool/not (value/complete item)
+    other -> False
+
+main: Int
+main = case document (to-bytes "{\"name\":\"first\",\"payload\":[[],true,{\"nested\":[1,2]},null,5],\"n\\u0061me\":\"last\"}") of
+  Err error -> 1
+  Ok doc ->
+    if bool/not (check-root (document-value doc) && partial) then 2
+    else if bool/not partial-array then 3
+    else if bool/not (partial-object "{\"a\"" False) then 4
+    else if bool/not (partial-object "{\"a\":" False) then 5
+    else if bool/not (partial-object "{\"a\":1," True) then 6
+    else 0

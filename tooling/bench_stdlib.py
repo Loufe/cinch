@@ -13,9 +13,10 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
-PRELUDE = ROOT / "seed/prelude"
+PRELUDE = ROOT / "packages/stdlib"
 WORKLOADS = (
     "hex-encode", "hex-decode", "base32-encode", "base32-decode",
     "base64-encode", "base64-decode", "adler32", "crc32", "crc32c",
@@ -57,7 +58,7 @@ SOURCE = SOURCE.replace("  -- | Time only the repeated workload", "\n".join(reso
 def source_closure(entry: str, overrides: dict[str, Path] | None = None) -> dict[str, Path]:
     """Resolve source-distributed imports without duplicating embedded modules."""
     overrides = overrides or {}
-    embedded = {m["name"] for m in json.loads((PRELUDE / "cinch-base.cinchpkg").read_text())["modules"]}
+    embedded = {m.get("name") or m["path"].removesuffix(".cinch") for m in tomllib.loads((PRELUDE / "package.toml").read_text())["modules"]}
     found: dict[str, Path] = {}
 
     def visit(text: str) -> None:

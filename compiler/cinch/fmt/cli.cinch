@@ -1,0 +1,270 @@
+-- | cinch/fmt/cli: self-hosted `cinch fmt` CLI driver (`design/formatter.md`).
+--
+-- Modes:
+--   cinch fmt [PATHS...]
+--   cinch fmt --check [PATHS...]
+--   cinch fmt --diff [<rev>]
+--   cinch fmt --stdin [--assume-filename <path.cinch>]
+
+import algebra/semigroup ((<>))
+import cinch/fmt/printer (format-source-checked, is-negative-refuse-source?)
+import data/bool as bool
+import data/bytes (len-i64)
+import data/bytes as bytes
+import data/list (List, reverse)
+import data/list as list
+import data/machine (wrapping-add-i64, wrapping-sub-i64)
+import data/option (None, Option, Some)
+import data/path (from-string, to-string)
+import data/path as path
+import data/result (Err, Ok, Result)
+import data/string (from-bytes, to-bytes)
+import effect/fs (IsDirectory, IsFile, file-meta-kind, metadata, read, rename, write)
+import effect/fs as fs
+import effect/process (command, run)
+import prim/sys as sys
+import text/scan (string-drop, string-ends-with, string-lines, string-starts-with, string-strip)
+import text/show (nat-to-string)
+
+export run-fmt-cli, fmt-help-text, format-source-checked
+
+fmt-help-text: String
+fmt-help-text =
+  "cinch fmt — zero-config conventional Draft 0.3 source formatter\n\n"
+  <> "Usage:\n"
+  <> "  cinch fmt [PATHS...] [--check] [--diff [<rev>]] [--stdin]\n\n"
+  <> "Options:\n"
+  <> "  --check                   Verify files are formatted without modifying disk (exit 1 on drift)\n"
+  <> "  --diff [<rev>]            Format only files changed relative to <rev>\n"
+  <> "  --stdin                   Read source from stdin and write formatted source to stdout\n"
+  <> "  --assume-filename <path>  Diagnostic filename for --stdin (default: <stdin>.cinch)\n"
+  <> "  -h, --help                Show this help message\n"
+
+#[diverges]
+write-fd-loop: I64 -> Bytes -> I64 -> [IO] Unit
+write-fd-loop fd buf i =
+  let len = len-i64 buf in
+  if i >= len then ()
+  else case sys/write fd buf i (wrapping-sub-i64 len i) of
+    Err _ -> ()
+    Ok 0 -> ()
+    Ok n -> write-fd-loop fd buf (wrapping-add-i64 i n)
+
+write-out: String -> [IO] Unit
+write-out s = case ioWrite (to-bytes s) of _ -> ()
+
+write-err: String -> [IO] Unit
+write-err msg = write-fd-loop 2 (to-bytes (msg <> "\n")) 0
+
+data FmtOpts = {
+  fo-check: Bool,
+  fo-stdin: Bool,
+  fo-diff: Option (Option String),
+  fo-assume: String,
+  fo-paths: List String,
+}
+
+default-fmt-opts: FmtOpts
+default-fmt-opts = FmtOpts False False None "<stdin>.cinch" []
+
+path-exists?: String -> [IO] Bool
+path-exists? p = case metadata (from-string p) of
+  Ok _ -> True
+  Err _ -> False
+
+#[diverges]
+parse-fmt-args: List String -> FmtOpts -> [IO] Result String FmtOpts
+parse-fmt-args args acc = case args of
+  [] -> Ok (FmtOpts acc.fo-check acc.fo-stdin acc.fo-diff acc.fo-assume (reverse acc.fo-paths))
+  "--check" : rest -> parse-fmt-args rest (FmtOpts True acc.fo-stdin acc.fo-diff acc.fo-assume acc.fo-paths)
+  "--stdin" : rest -> parse-fmt-args rest (FmtOpts acc.fo-check True acc.fo-diff acc.fo-assume acc.fo-paths)
+  "--assume-filename" : p : rest -> parse-fmt-args rest (FmtOpts acc.fo-check acc.fo-stdin acc.fo-diff p acc.fo-paths)
+  "--assume-filename" : [] -> Err "cinch fmt: --assume-filename requires a path"
+  "--diff" : rest -> (case rest of
+    next : more | bool/not (string-starts-with "-" next) -> do
+      ex <- path-exists? next
+      case ex of
+        True -> parse-fmt-args rest (FmtOpts acc.fo-check acc.fo-stdin (Some None) acc.fo-assume acc.fo-paths)
+        False -> parse-fmt-args more (FmtOpts acc.fo-check acc.fo-stdin (Some (Some next)) acc.fo-assume acc.fo-paths)
+    _ -> parse-fmt-args rest (FmtOpts acc.fo-check acc.fo-stdin (Some None) acc.fo-assume acc.fo-paths))
+  w : rest ->
+    if string-starts-with "--diff=" w then
+      parse-fmt-args rest (FmtOpts acc.fo-check acc.fo-stdin (Some (Some (string-drop 7 w))) acc.fo-assume acc.fo-paths)
+    else if string-starts-with "--assume-filename=" w then
+      parse-fmt-args rest (FmtOpts acc.fo-check acc.fo-stdin acc.fo-diff (string-drop 18 w) acc.fo-paths)
+    else if string-starts-with "-" w then
+      Err ("cinch fmt: unknown option `" <> w <> "`")
+    else
+      parse-fmt-args rest (FmtOpts acc.fo-check acc.fo-stdin acc.fo-diff acc.fo-assume (w : acc.fo-paths))
+
+is-bootstrap-generated-file?: String -> Bool
+is-bootstrap-generated-file? p =
+  string-ends-with "cinch/runtime-abi.cinch" p
+    || string-ends-with "cinch/runtime-artifact.cinch" p
+    || string-ends-with "cinch/host.cinch" p
+    || string-ends-with "cinch/epoch.cinch" p
+
+#[diverges]
+collect-cinch-files: String -> List String -> [IO] List String
+collect-cinch-files root acc = case metadata (from-string root) of
+  Err _ -> acc
+  Ok m -> case file-meta-kind m of
+    IsFile ->
+      if string-ends-with ".cinch" root && bool/not (is-bootstrap-generated-file? root)
+      then root : acc
+      else acc
+    IsDirectory -> (case fs/list (from-string root) of
+      Err _ -> acc
+      Ok names -> fold-dir-entries root names acc)
+    _ -> acc
+
+#[diverges]
+fold-dir-entries: String -> List String -> List String -> [IO] List String
+fold-dir-entries dir names acc = case names of
+  [] -> acc
+  nm : rest ->
+    if list/elem nm [".git", ".jj", "target", "build", "node_modules", "dist", ".astro"] then
+      fold-dir-entries dir rest acc
+    else do
+      let child = if dir == "." then nm else to-string (path/join (from-string dir) (from-string nm))
+      acc1 <- collect-cinch-files child acc
+      fold-dir-entries dir rest acc1
+
+collect-roots: List String -> List String -> [IO] List String
+collect-roots roots acc = case roots of
+  [] -> reverse acc
+  r : rest -> do
+    acc1 <- collect-cinch-files r acc
+    collect-roots rest acc1
+
+discover-diff-files: Option String -> [IO] Result String (List String)
+discover-diff-files rev-opt =
+  let git-args = case rev-opt of
+        Some r -> ["diff", "--name-only", "--diff-filter=ACMR", r]
+        None -> ["diff", "--name-only", "--diff-filter=ACMR"]
+  in case run (command (from-string "git") git-args) "" of
+    Ok (0, bs) -> case from-bytes bs of
+      Some txt ->
+        let candidates = list/filter (\l -> string-ends-with ".cinch" l && bool/not (is-bootstrap-generated-file? l)) (list/map string-strip (string-lines txt))
+        in filter-existing candidates []
+      None -> Ok []
+    _ -> Err "git diff failed"
+
+filter-existing: List String -> List String -> [IO] Result String (List String)
+filter-existing paths acc = case paths of
+  [] -> Ok (reverse acc)
+  p : rest -> do
+    ex <- path-exists? p
+    filter-existing rest (if ex then p : acc else acc)
+
+#[diverges]
+read-stdin-u8s: List U8 -> [IO] List U8
+read-stdin-u8s acc = case ioRead 1 of
+  None -> reverse acc
+  Some b ->
+    if 0 < bytes/len b then read-stdin-u8s (bytes/get-u8 b 0 : acc)
+    else reverse acc
+
+read-stdin-all: [IO] Result String String
+read-stdin-all = do
+  u8s <- read-stdin-u8s []
+  case from-bytes (bytes/from-u8s u8s) of
+    Some s -> Ok s
+    None -> Err "invalid UTF-8 on stdin"
+
+atomic-write-file: String -> String -> [IO] Result String Unit
+atomic-write-file target content =
+  let tmp = from-string (target <> ".fmt.tmp")
+      dst = from-string target
+  in case write tmp (to-bytes content) of
+    Err _ -> Err ("cannot write `" <> target <> "`")
+    Ok () -> case rename tmp dst of
+      Err _ -> Err ("cannot rename temp file onto `" <> target <> "`")
+      Ok () -> Ok ()
+
+#[diverges]
+format-files-loop: Bool -> List String -> Nat -> Nat -> [IO] (Nat, Nat)
+format-files-loop check-only files unformatted errs = case files of
+  [] -> (unformatted, errs)
+  f : rest -> case read (from-string f) of
+    Err _ -> do
+      _ <- write-err ("cinch fmt: cannot read `" <> f <> "`")
+      format-files-loop check-only rest unformatted (errs + 1)
+    Ok bs -> case from-bytes bs of
+      None -> do
+        _ <- write-err ("cinch fmt: invalid UTF-8 in `" <> f <> "`")
+        format-files-loop check-only rest unformatted (errs + 1)
+      Some raw -> case format-source-checked f raw of
+        Ok formatted ->
+          if formatted == raw then
+            format-files-loop check-only rest unformatted errs
+          else if check-only then do
+            _ <- write-err ("cinch fmt --check: " <> f <> " needs formatting")
+            format-files-loop check-only rest (unformatted + 1) errs
+          else do
+            wr <- atomic-write-file f formatted
+            case wr of
+              Ok () -> format-files-loop check-only rest (unformatted + 1) errs
+              Err msg -> do
+                _ <- write-err ("cinch fmt: " <> msg)
+                format-files-loop check-only rest unformatted (errs + 1)
+        Err err-msg ->
+          if is-negative-refuse-source? raw && string-starts-with "parse error" err-msg then
+            format-files-loop check-only rest unformatted errs
+          else do
+            _ <- write-err ("cinch fmt: " <> f <> ": " <> err-msg)
+            format-files-loop check-only rest unformatted (errs + 1)
+
+has-help?: List String -> Bool
+has-help? args = list/any (\a -> a == "--help" || a == "-h") args
+
+run-fmt-cli: List String -> [IO] Int
+run-fmt-cli args =
+  if has-help? args then do
+    _ <- write-out fmt-help-text
+    0
+  else do
+    parsed <- parse-fmt-args args default-fmt-opts
+    case parsed of
+      Err msg -> do
+        _ <- write-err msg
+        2
+      Ok opts ->
+        if opts.fo-stdin then do
+          in-res <- read-stdin-all
+          case in-res of
+            Err msg -> do
+              _ <- write-err ("cinch fmt: " <> msg)
+              1
+            Ok raw -> case format-source-checked opts.fo-assume raw of
+              Err msg -> do
+                _ <- write-err ("cinch fmt: " <> opts.fo-assume <> ": " <> msg)
+                1
+              Ok formatted ->
+                if opts.fo-check then
+                  if formatted /= raw then do
+                    _ <- write-err ("cinch fmt: " <> opts.fo-assume <> " would be reformatted")
+                    1
+                  else 0
+                else do
+                  _ <- write-out formatted
+                  0
+        else do
+          files-res <- case opts.fo-diff of
+            Some rev-opt -> discover-diff-files rev-opt
+            None -> do
+              let roots = case opts.fo-paths of [] -> ["."]; xs -> xs
+              found <- collect-roots roots []
+              Ok found
+          case files-res of
+            Err msg -> do
+              _ <- write-err ("cinch fmt: " <> msg)
+              1
+            Ok files -> do
+              (unformatted, errs) <- format-files-loop opts.fo-check files 0 0
+              case (errs > 0, opts.fo-check && unformatted > 0) of
+                (True, _) -> 1
+                (False, True) -> do
+                  _ <- write-err ("cinch fmt --check: " <> nat-to-string unformatted <> " file(s) would be reformatted")
+                  1
+                (False, False) -> 0

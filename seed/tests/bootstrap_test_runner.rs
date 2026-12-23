@@ -18,9 +18,9 @@
 
 mod common;
 
-const AST_SRC: &str = include_str!("../../compiler/Cinch.Ast.cinch");
-const REPORT_SRC: &str = include_str!("../../compiler/Cinch.Report.cinch");
-const TEST_SRC: &str = include_str!("../../compiler/Cinch.Test.cinch");
+const AST_SRC: &str = include_str!("../../compiler/cinch/ast.cinch");
+const REPORT_SRC: &str = include_str!("../../compiler/cinch/report.cinch");
+const TEST_SRC: &str = include_str!("../../compiler/cinch/test.cinch");
 const RUN_TEST: &str = include_str!("../../compiler/programs/Run.Test.cinch");
 const RUN_TEST_PASS: &str = include_str!("../../compiler/programs/Run.TestPass.cinch");
 
@@ -38,9 +38,9 @@ fn run_program(tag: &str, src: &str) -> (i32, String) {
     let dir = common::project(
         tag,
         &[
-            ("Cinch.Ast.cinch", AST_SRC),
-            ("Cinch.Report.cinch", REPORT_SRC),
-            ("Cinch.Test.cinch", TEST_SRC),
+            ("cinch/ast.cinch", AST_SRC),
+            ("cinch/report.cinch", REPORT_SRC),
+            ("cinch/test.cinch", TEST_SRC),
             ("Main.cinch", src),
         ],
     );

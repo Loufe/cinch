@@ -1,15 +1,15 @@
+#![allow(dead_code)]
+
 //! The harness the bootstrap ladder's tests share: the project a rung is
-//! exercised in, and the toolkit sources every project ships.
+//! exercised in.
 //!
-//! The compiler does not embed the P30/P31 toolkit: `Text.Lex`,
-//! `Text.Scan`, `Text.Parse`, `Text.Json` and `Text.Builder` are on disk and absent from
-//! `seed/prelude/cinch-base.cinchpkg`, so a project ships them as
-//! sources beside its entry. That is the rule
-//! `design/stdlib-and-bootstrap.md` states and the pattern
-//! `seed/tests/parsers.rs` and `json.rs` already use. Everything else
-//! the bootstrap modules import (`Data.*`, `Text.Show`, `Text.Codec`,
-//! `Effect.Io`/`Process`/`Fs`/`Clock`) is in the embedded family and
-//! resolves on its own.
+//! The parsing toolkit (`text/lex`, `text/scan`, `text/parse`, `text/json`,
+//! `text/builder`) is part of the base library (`packages/stdlib/package.toml`),
+//! so a project never ships copies of it: a copy beside the entry would be a
+//! project module named like a base module, and its own imports (`text/lex`
+//! imports `text/lex/token`) would have to be found in the project too. The
+//! compiler modules a rung exercises (`cinch/*`) are not base modules; the
+//! project supplies their transitive imports from `compiler/`.
 
 use cinch::check::StageMode;
 use cinch::core::TargetProfile;
@@ -17,11 +17,27 @@ use cinch::driver::{driver, DriverOptions, Mode};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod cinch_corpus;
 pub mod cpk;
 pub mod external_frontend;
 pub mod source_frontend;
+pub mod stage3_cli;
 pub mod kafka_broker;
 mod release_seed;
+
+/// CLI-only tests must invoke the selected compiler too. Resolve the path
+/// before changing the child process's working directory to its fixture.
+pub fn compiler_executable() -> PathBuf {
+    if let Some(path) = release_seed::configured().expect("release seed selection") {
+        return path;
+    }
+    if let Some(frontend) = external_frontend::configured().expect("test compiler selection") {
+        return frontend.compiler.canonicalize().expect("selected compiler executable");
+    }
+    option_env!("CARGO_BIN_EXE_cinch")
+        .map(PathBuf::from)
+        .expect("CARGO_BIN_EXE_cinch not set; set CINCH_TEST_COMPILER or run via Cargo test")
+}
 
 /// Read the ABI recorded by the selected test frontend.
 pub fn object_metadata(path: &Path) -> String {
@@ -62,10 +78,6 @@ fn inspect_package(path: &Path, projection: &str, argument: Option<&std::ffi::Os
         "editable" => {
             let contracts = Path::new(argument.expect("contracts dir"));
             std::fs::create_dir_all(contracts).expect("create contracts dir");
-            for (name, _, doc) in package.documents().expect("decode packed documents") {
-                std::fs::write(contracts.join(format!("{name}.cinchif")), cpk::canonical(&doc))
-                    .unwrap_or_else(|e| panic!("write {name}.cinchif: {e}"));
-            }
             package.full_metadata().expect("decode full metadata")
         }
         _ => package.full_metadata().expect("decode full metadata"),
@@ -73,42 +85,18 @@ fn inspect_package(path: &Path, projection: &str, argument: Option<&std::ffi::Os
     cpk::canonical(&document)
 }
 
-/// The toolkit a bootstrap project ships. Order follows the modules'
-/// own imports: `Text.Parse` imports `Text.Lex` and `Text.Scan`; the
-/// renderers emit through `Text.Builder`, because a right-nested
-/// `string-concat` over a long sequence recopies its suffix at every step.
-pub const TOOLKIT: &[(&str, &str)] = &[
-    (
-        "Text.Lex.cinch",
-        include_str!("../../prelude/Text/Lex.cinch"),
-    ),
-    (
-        "Text.Scan.cinch",
-        include_str!("../../prelude/Text/Scan.cinch"),
-    ),
-    (
-        "Text.Parse.cinch",
-        include_str!("../../prelude/Text/Parse.cinch"),
-    ),
-    (
-        "Text.Json.cinch",
-        include_str!("../../prelude/Text/Json.cinch"),
-    ),
-    (
-        "Text.Builder.cinch",
-        include_str!("../../prelude/Text/Builder.cinch"),
-    ),
-    (
-        "Data.Bytes.Word.cinch",
-        include_str!("../../prelude/Data/Bytes/Word.cinch"),
-    ),
-    (
-        "Text.Fnv.cinch",
-        include_str!("../../prelude/Text/Fnv.cinch"),
-    ),
-];
+/// Write one project source, creating the directories a path-derived module
+/// name needs (`data/mutable/var.cinch` lives under `data/mutable`).
+fn write_source(dir: &Path, name: &str, src: &str) {
+    let path = dir.join(name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .unwrap_or_else(|e| panic!("create directory for {name}: {e}"));
+    }
+    std::fs::write(&path, src).unwrap_or_else(|e| panic!("write {name}: {e}"));
+}
 
-/// A fresh project directory holding the toolkit and `files`. The caller
+/// A fresh project directory holding `files`. The caller
 /// owns the directory's lifetime (`cleanup`), because a rung's evidence is
 /// usually a file its program wrote there.
 pub fn assert_source_root(compiled: &Path, active: &Path) {
@@ -175,13 +163,13 @@ fn host_module(directory: &Path) -> String {
     let host = TargetProfile::native();
     // Each fixture compiler owns a separate project and output directory.
     let epoch = cinch::interface::content_hash_bytes(directory.as_os_str().as_encoded_bytes());
-    let mut source = String::from("module Cinch.Host where\n");
+    let mut source = String::new();
     for (name, value) in [
         ("host-triple", host.triple), ("host-os", host.os),
         ("host-arch", host.arch), ("host-libc", host.libc),
         ("compiler-epoch", epoch),
     ] {
-        source.push_str(&format!("  {name} :: String\n  {name} = {value:?}\n"));
+        source.push_str(&format!("{name}: String\n{name} = {value:?}\n"));
     }
     source
 }
@@ -189,35 +177,46 @@ fn host_module(directory: &Path) -> String {
 pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
     use std::collections::HashSet;
     let dir = project_directory(tag);
-    for (name, src) in TOOLKIT.iter().chain(files.iter()) {
-        std::fs::write(dir.join(name), src).unwrap_or_else(|e| panic!("write {name}: {e}"));
+    for (name, src) in files {
+        write_source(&dir, name, src);
     }
 
-    // Compiler fixtures select the source modules they exercise. Supply the
-    // transitive imports of those modules (both compiler modules and any
-    // non-base stdlib modules from `seed/prelude/`) from this checkout,
-    // preserving every explicitly supplied source (including custom fixture versions).
-    let base_modules: HashSet<String> = cinch::driver::base_package()
-        .modules
-        .iter()
-        .map(|m| m.name.clone())
-        .chain(std::iter::once("Prelude.Generated".to_string()))
-        .collect();
+    // Only compiler projects need automatic source dependencies.
+    let compiler_fixture = |name: &str, source: &str| name.starts_with("cinch/") || source.contains("cinch/");
+    if !files.iter().any(|(name, source)| compiler_fixture(name, source)) {
+        return dir;
+    }
+    // Use the selected provider's inventory for implicit dependencies.
+    // Explicit project files above, including overrides, always stay put.
+    let mut base_modules: HashSet<String> = match external_frontend::configured()
+        .expect("selected fixture frontend")
+    {
+        Some(frontend) => external_frontend::validate_interfaces(&frontend.interfaces)
+            .expect("selected fixture interfaces")
+            .into_iter()
+            .collect(),
+        None => cinch::driver::base_package()
+            .modules
+            .iter()
+            .map(|m| m.name.clone())
+            .chain(std::iter::once("prelude/generated".to_string()))
+            .collect(),
+    };
     let mut provided = HashSet::new();
     let mut pending = Vec::new();
     for (name, source) in files {
-        let is_compiler_fixture = name.starts_with("Cinch.") || source.contains("Cinch.");
+        let is_compiler_fixture = compiler_fixture(name, source);
         if let Ok(header) = cinch::driver::scan_file(source, name) {
             for (module, imports) in header.modules {
                 pending.extend(imports.into_iter().map(|(dependency, _)| dependency).filter(|dep| {
                     if !is_compiler_fixture {
                         return false;
                     }
-                    if module.starts_with("Cinch.") {
+                    if module.starts_with("cinch/") {
                         return true;
                     }
                     if matches!(dep.as_str(),
-                        "Cinch.RuntimeAbi" | "Cinch.Index" | "Cinch.CoreBody" | "Cinch.Total")
+                        "cinch/runtime-abi" | "cinch/runtime-artifact" | "cinch/index" | "cinch/core-body" | "cinch/total")
                     {
                         return true;
                     }
@@ -227,8 +226,18 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
             }
         }
     }
+    // Only compiler fixtures enqueue transitive imports. Their staged
+    // provider may include more modules than the seed's minimal base.
+    if !pending.is_empty() {
+        if let Ok(Some(frontend)) = external_frontend::configured() {
+            base_modules.extend(
+                external_frontend::validate_interfaces(&frontend.interfaces)
+                    .expect("read selected compiler's interface directory"),
+            );
+        }
+    }
     let bootstrap_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../compiler");
-    let prelude_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude");
+    let prelude_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib");
     while let Some(module) = pending.pop() {
         if base_modules.contains(&module) || !provided.insert(module.clone()) {
             continue;
@@ -237,9 +246,9 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
         if dir.join(&name).exists() {
             continue;
         }
-        let source = if module == "Cinch.Host" {
+        let source = if module == "cinch/host" {
             host_module(&dir)
-        } else if module == "Cinch.RuntimeAbi" {
+        } else if matches!(module.as_str(), "cinch/runtime-abi" | "cinch/runtime-artifact") {
             let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
             let lock_text = std::fs::read_to_string(repo_root.join("compiler/pins/library-provider.lock.json"))
                 .expect("read library-provider.lock.json");
@@ -247,22 +256,20 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
             let runtime_abi = lock["runtime_abi"]
                 .as_i64()
                 .expect("runtime_abi integer in library-provider.lock.json");
-            let mut src = String::from_utf8(
-                cinch_bootstrap::bootstrap::runtime_abi_source_for_root(&repo_root, runtime_abi)
-                    .expect("generate Cinch.RuntimeAbi from actual runtime source"),
-            )
-            .expect("RuntimeABI UTF-8");
-            src.push_str(&cinch_bootstrap::bootstrap::runtime_abi_manifest::cinch_selected_runtime_declarations(None, None));
-            src
-        } else if module.starts_with("Cinch.") {
+            let source = if module == "cinch/runtime-abi" {
+                cinch_bootstrap::bootstrap::runtime_abi_source(runtime_abi)
+            } else {
+                cinch_bootstrap::bootstrap::runtime_artifact_source(&repo_root, runtime_abi)
+            };
+            String::from_utf8(source.expect("generate runtime module")).expect("runtime source UTF-8")
+        } else if module.starts_with("cinch/") {
             match std::fs::read_to_string(bootstrap_dir.join(&name)) {
                 Ok(source) => source,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => panic!("read compiler fixture dependency {name}: {err}"),
             }
         } else {
-            let rel = format!("{}.cinch", module.replace('.', "/"));
-            match std::fs::read_to_string(prelude_dir.join(&rel)) {
+            match std::fs::read_to_string(prelude_dir.join(&name)) {
                 Ok(source) => source,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(err) => panic!("read stdlib dependency {name}: {err}"),
@@ -273,7 +280,7 @@ pub fn project(tag: &str, files: &[(&str, &str)]) -> PathBuf {
         for (_, imports) in header.modules {
             pending.extend(imports.into_iter().map(|(dependency, _)| dependency));
         }
-        std::fs::write(dir.join(&name), source).unwrap_or_else(|err| panic!("write {name}: {err}"));
+        write_source(&dir, &name, &source);
     }
     dir
 }
@@ -347,6 +354,19 @@ pub fn drive_opts(mode: Mode, dir: &Path, entry: &str, out: Option<PathBuf>, opt
     drive_native_opts(mode, dir, entry, out, opts)
 }
 
+/// The IR of `main` for `profile`, with `modules` compiled from source beside it.
+/// Library modules normally link as objects; listing one here puts its kernels in the text.
+pub fn project_ir(tag: &str, modules: &[(&str, &str)], main: &str, profile: &TargetProfile) -> Result<String, String> {
+    let dir = project(tag, &[modules, &[("Main.cinch", main)]].concat());
+    let (entry, out, profile) = (dir.join("Main.cinch"), dir.join("program.ll"), profile.clone());
+    let path = out.clone();
+    on_driver_thread(move || cinch::driver::driver_with_profile_opts(
+        Mode::EmitIr, StageMode::Refresh, &entry, Some(&path), &profile, &DriverOptions::default()))?;
+    let ir = read_output(&dir, "program.ll");
+    cleanup(&dir);
+    Ok(ir)
+}
+
 /// Exercise the Rust driver's target ABI and linker, independently of the selected frontend.
 pub fn drive_native_opts(mode: Mode, dir: &Path, entry: &str, out: Option<PathBuf>, opts: &DriverOptions) -> Result<i32, String> {
     let (path, opts) = (dir.join(entry), opts.clone());
@@ -394,6 +414,52 @@ pub fn run_executable(dir: &Path, entry: &str) -> Result<i32, String> {
 /// Type-check `entry` only.
 pub fn check(dir: &Path, entry: &str) -> Result<(), String> {
     drive(Mode::Check, dir, entry, None).map(|_| ())
+}
+
+/// Type-check `entry` and return combined stdout/stderr diagnostics.
+pub fn check_output(dir: &Path, entry: &str) -> Result<String, String> {
+    if let Some(frontend) = external_frontend::configured()? {
+        return external_frontend::check_output(&frontend, dir, entry);
+    }
+    let out = std::process::Command::new(compiler_executable())
+        .current_dir(dir)
+        .args(["check", entry])
+        .output()
+        .map_err(|e| format!("run cinch check: {e}"))?;
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    if !out.status.success() {
+        return Err(text);
+    }
+    Ok(text)
+}
+
+/// Elaborate `entry` at `stage` and return its emitted core summary.
+pub fn emit_core(dir: &Path, entry: &str, stage: &str) -> Result<String, String> {
+    if let Some(frontend) = external_frontend::configured()? {
+        return external_frontend::emit_core(&frontend, dir, entry);
+    }
+    let out_path = dir.join("emitted.core");
+    let out_str = out_path.to_str().ok_or("non-utf8 core output path")?;
+    let out = std::process::Command::new(compiler_executable())
+        .current_dir(dir)
+        .args(["core", "emit", entry, &format!("--stage={stage}"), "-o", out_str])
+        .output()
+        .map_err(|e| format!("run cinch core emit: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        ));
+    }
+    let core = std::fs::read_to_string(&out_path)
+        .map_err(|e| format!("read emitted core {}: {e}", out_path.display()))?;
+    let _ = std::fs::remove_file(&out_path);
+    Ok(core)
 }
 
 /// Check a project whose caller consumes only success or diagnostics.
@@ -445,6 +511,12 @@ pub fn project_interfaces(dir: &Path, entry: &str) -> Result<Vec<cinch::interfac
     let name = Path::new(entry).file_stem().expect("fixture entry name");
     let mut path = dir.join("build").join(name);
     path.as_mut_os_string().push(".cpk");
+    // A selected compiler that only checked wrote no package: ask it for one.
+    if !path.is_file() {
+        if let Some(frontend) = external_frontend::configured()? {
+            external_frontend::publish_interfaces(&frontend, dir, entry)?;
+        }
+    }
     cinch::interface::read_package(&path)
         .map(|rows| rows.into_iter().map(|(iface, _)| iface).collect())
         .map_err(|error| error.to_string())
@@ -456,8 +528,7 @@ pub fn project_interface(dir: &Path, entry: &str, module: &str) -> cinch::interf
         .unwrap_or_else(|| panic!("missing checked interface for {module}"))
 }
 
-/// Produce editable Native contracts for tests that author manifests or
-/// intentionally corrupt individual documents.
+/// Check a Native fixture and validate its packed interfaces (without writing loose `.cinchif` files).
 pub fn check_library_fixture_native(dir: &Path, entry: &str) -> Result<(), String> {
     drive_native(Mode::Check, dir, entry, None)?;
     let interfaces = project_interfaces(dir, entry)?;
@@ -467,8 +538,6 @@ pub fn check_library_fixture_native(dir: &Path, entry: &str) -> Result<(), Strin
         if module == "Cinch" || module.starts_with("Cinch.") {
             return Err(format!("Native library fixture contains compiler implementation module {module}"));
         }
-        std::fs::write(dir.join("build").join(format!("{module}.cinchif")), iface.to_json())
-            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -568,16 +637,49 @@ pub fn cleanup(dir: &Path) {
 /// another language's standard library.
 #[allow(dead_code)]
 pub fn assert_documented(name: &str, source: &str) {
-    let parsed = cinch::cinchdoc::parse_source(source, Some(name), name, None, false).unwrap();
+    let parsed = stage3_cli::doc_extract(source, Some(name), name).unwrap();
     assert!(parsed.doc.is_some(), "{name}: missing module documentation");
     assert!(parsed.diagnostics.is_empty(), "{name}: {:?}", parsed.diagnostics);
     assert!(parsed.orphans.is_empty(), "{name}: orphaned documentation");
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration.doc.as_ref().unwrap_or_else(|| panic!("{name}: {} has no documentation", declaration.id));
         assert!(!doc.legacy, "{name}: {} uses legacy documentation", declaration.id);
         let text = doc.markdown.to_lowercase();
         assert!(!text.contains("golang") && !text.contains("go's") && !text.contains(" go "), "{name}: {} names another standard library", declaration.id);
     }
+}
+
+/// Check source consumption with every frontend. Where the driver supports
+/// emit_modules and package_objects, require the client to run with only the
+/// producer's compiled package available.
+pub fn run_package_client(module: &str, library: &str, app: &str) -> i32 {
+    let file = format!("{module}.cinch");
+    if external_frontend::configured().expect("frontend").is_some()
+        || release_seed::configured().expect("release seed").is_some()
+    {
+        let dir = project(module, &[(&file, library), ("Main.cinch", app)]);
+        return drive_opts(Mode::Run, &dir, "Main.cinch", None, &DriverOptions::default())
+            .expect("run multi-module client");
+    }
+    let producer = project(module, &[(&file, library)]);
+    let object = producer.join(format!("{module}.o"));
+    let emit = DriverOptions {
+        emit_modules: vec![module.into()],
+        ..Default::default()
+    };
+    drive_opts(Mode::EmitObject, &producer, &file, Some(object.clone()), &emit)
+        .expect("emit provider object");
+    std::fs::rename(producer.join(&file), producer.join("source.hidden")).unwrap();
+    let consumer = project("package-client", &[("Main.cinch", app)]);
+    let opts = DriverOptions {
+        package_objects: vec![object],
+        ..Default::default()
+    };
+    let code = drive_opts(Mode::Run, &consumer, "Main.cinch", None, &opts)
+        .expect("load the provider from its package");
+    cleanup(&consumer);
+    cleanup(&producer);
+    code
 }

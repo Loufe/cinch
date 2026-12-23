@@ -34,7 +34,7 @@ def closure(project: Path, main: Path, embedded: set[str], source_overrides: Pat
     while pending:
         name=pending.pop()
         if name in embedded or name in found:continue
-        found.add(name);source=overrides.get(name,ROOT/'seed/prelude'/(name.replace('.','/')+'.cinch'))
+        found.add(name);source=overrides.get(name,ROOT/'packages/stdlib'/(name.replace('.','/')+'.cinch'))
         target=project/(name+'.cinch');target.write_bytes(source.read_bytes());paths.append(target)
         pending.extend(re.findall(r'^\s*import\s+([\w.]+)',target.read_text(),re.M))
     if any((project/(name+'.cinch')).exists() for name in embedded):raise ValueError('embedded source shadow')

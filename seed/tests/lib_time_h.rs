@@ -53,16 +53,16 @@ mod common;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const DURATION: &str = include_str!("../prelude/Data/Time/Duration.cinch");
-const TIMESTAMP: &str = include_str!("../prelude/Data/Time/Timestamp.cinch");
-const WEEKDAY: &str = include_str!("../prelude/Data/Time/Weekday.cinch");
-const DATE: &str = include_str!("../prelude/Data/Time/Date.cinch");
-const TIME_OF_DAY: &str = include_str!("../prelude/Data/Time/TimeOfDay.cinch");
-const DATE_TIME: &str = include_str!("../prelude/Data/Time/DateTime.cinch");
-const UNIT: &str = include_str!("../prelude/Data/Time/Unit.cinch");
-const SPAN: &str = include_str!("../prelude/Data/Time/Span.cinch");
-const SCAN: &str = include_str!("../prelude/Text/Time/Scan.cinch");
-const DURATION_TEXT: &str = include_str!("../prelude/Text/Time/Duration.cinch");
+const DURATION: &str = include_str!("../../packages/stdlib/data/time/duration.cinch");
+const TIMESTAMP: &str = include_str!("../../packages/stdlib/data/time/timestamp.cinch");
+const WEEKDAY: &str = include_str!("../../packages/stdlib/data/time/weekday.cinch");
+const DATE: &str = include_str!("../../packages/stdlib/data/time/date.cinch");
+const TIME_OF_DAY: &str = include_str!("../../packages/stdlib/data/time/time-of-day.cinch");
+const DATE_TIME: &str = include_str!("../../packages/stdlib/data/time/date-time.cinch");
+const UNIT: &str = include_str!("../../packages/stdlib/data/time/unit.cinch");
+const SPAN: &str = include_str!("../../packages/stdlib/data/time/span.cinch");
+const SCAN: &str = include_str!("../../packages/stdlib/text/time/scan.cinch");
+const DURATION_TEXT: &str = include_str!("../../packages/stdlib/text/time/duration.cinch");
 
 const FIX_ISO_PARSE: &str = include_str!("fixtures/time/h/iso_parse.cinch");
 const FIX_ISO_REFUSALS: &str = include_str!("fixtures/time/h/iso_refusals.cinch");
@@ -87,16 +87,16 @@ fn run_main(name: &str, main_src: &str) -> i32 {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("temp project dir");
     for (file, src) in [
-        ("Data.Time.Duration.cinch", DURATION),
-        ("Data.Time.Timestamp.cinch", TIMESTAMP),
-        ("Data.Time.Weekday.cinch", WEEKDAY),
-        ("Data.Time.Date.cinch", DATE),
-        ("Data.Time.TimeOfDay.cinch", TIME_OF_DAY),
-        ("Data.Time.DateTime.cinch", DATE_TIME),
-        ("Data.Time.Unit.cinch", UNIT),
-        ("Data.Time.Span.cinch", SPAN),
-        ("Text.Time.Scan.cinch", SCAN),
-        ("Text.Time.Duration.cinch", DURATION_TEXT),
+        ("data/time/duration.cinch", DURATION),
+        ("data/time/timestamp.cinch", TIMESTAMP),
+        ("data/time/weekday.cinch", WEEKDAY),
+        ("data/time/date.cinch", DATE),
+        ("data/time/time-of-day.cinch", TIME_OF_DAY),
+        ("data/time/date-time.cinch", DATE_TIME),
+        ("data/time/unit.cinch", UNIT),
+        ("data/time/span.cinch", SPAN),
+        ("text/time/scan.cinch", SCAN),
+        ("text/time/duration.cinch", DURATION_TEXT),
         ("Main.cinch", main_src),
     ] {
         std::fs::write(dir.join(file), src).expect("write module");

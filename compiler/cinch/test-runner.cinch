@@ -1,0 +1,1419 @@
+-- cinch/test-runner: nextest-style built-in test runner for the
+-- self-hosted Cinch compiler.
+--
+-- Architecture:
+--   1. Discovers all #[test] functions across all modules from the checked
+--      program (including private tests, without requiring Main.main).
+--   2. Evaluates nextest filterset expressions (-E / --filter-expr),
+--      positional substring/exact filters, --run-ignored policy, and
+--      --partition count/hash sharding.
+--   3. Compiles and links ONE test harness binary containing all tests.
+--   4. Executes each test in its own isolated OS child process in parallel
+--      waves of up to -j N concurrent processes (with #[test(serial)] tests
+--      running exclusively), capturing stdout and stderr separately,
+--      enforcing per-test and global timeouts (ITIMER_REAL / SIGALRM),
+--      retrying flaky tests, checking #[should_fail] expectations, and
+--      supporting --leak-check (CINCH_RC_DEBUG=1 CINCH_LEAK_CHECK=1).
+--   5. Streams aligned nextest-style status output and optionally writes
+--      JUnit XML (--junit) and JSON (--json-report / --format json) reports.
+
+import algebra/semigroup
+import cinch/ast (TestSpec)
+import cinch/document (
+  JArr, JArrEnd, JBool, JNull, JNum, JObj, JObjEnd, JStr, Json, canonical-bytes
+)
+import cinch/parallel (parse-nat-word)
+import cinch/runtime-ir/discovery (
+  DiscoveredTest, TRBool, TRCheck, TRCheckList, TRInt, TRResult, TRUnit, TestReturnKind
+)
+import cinch/soa/index (nat-to-u64-clamped)
+import data/bool
+import data/bytes (len)
+import data/char (code, from-code)
+import data/int (from-i64)
+import data/list (any, concat-map, length-nat, map, reverse, split-at)
+import data/list as list
+import data/machine (
+  checked-u64-to-i64, div-u64, eq-u64, gt-u64, saturating-sub-u64, u32-to-nat, wrapping-add-u64,
+  wrapping-shr-u64, wrapping-u64-to-i64, wrapping-u64-to-u32
+)
+import data/nat (add, checked-from-i64, mul, to-int)
+import data/path (Path, from-string, is-absolute, to-string)
+import data/string (concat, concat-all, from-bytes, from-u64, length, pack, to-bytes, unpack)
+import effect/clock (monotonic-ns)
+import effect/fs (write)
+import effect/process (
+  Child, Command, Stderr, Stdout, Stream, child-close, child-close-stdin, child-read, child-wait,
+  command, command-with-env
+)
+import effect/process as process
+import text/scan (
+  join, string-contains, string-drop, string-ends-with, string-index-of, string-pad-left,
+  string-starts-with, string-strip, string-take
+)
+import text/show (int-to-string, nat-to-string)
+
+export RunIgnoredMode, IgnoredDefault, IgnoredAll, IgnoredOnly
+export OutputPolicy, OutNever, OutImmediate, OutFinal, OutImmediateFinal
+export StatusLevel, StatusNone, StatusFail, StatusRetry, StatusSlow, StatusPass, StatusSkip,
+  StatusAll
+export OutputFormat, FormatHuman, FormatJson
+export PartitionSpec, PartCount, PartHash
+export TestCliConfig (..), default-test-config
+export parse-test-cli-args, run-test-suite, list-tests-output
+export run-mutation-suite
+
+-- ------------------------------------------------------------------
+-- Configuration types
+-- ------------------------------------------------------------------
+
+data RunIgnoredMode
+  | IgnoredDefault: RunIgnoredMode
+  | IgnoredAll: RunIgnoredMode
+  | IgnoredOnly: RunIgnoredMode
+
+data OutputPolicy
+  | OutNever: OutputPolicy
+  | OutImmediate: OutputPolicy
+  | OutFinal: OutputPolicy
+  | OutImmediateFinal: OutputPolicy
+
+data StatusLevel
+  | StatusNone: StatusLevel
+  | StatusFail: StatusLevel
+  | StatusRetry: StatusLevel
+  | StatusSlow: StatusLevel
+  | StatusPass: StatusLevel
+  | StatusSkip: StatusLevel
+  | StatusAll: StatusLevel
+
+data OutputFormat
+  | FormatHuman: OutputFormat
+  | FormatJson: OutputFormat
+
+data PartitionSpec
+  | PartCount: Nat -> Nat -> PartitionSpec
+  | PartHash: Nat -> Nat -> PartitionSpec
+
+data TestCliConfig = {
+  jobs: Nat, -- jobs (-j / --test-threads)
+  exact: Bool, -- exact match for positional filters
+  list-only: Bool, -- --list
+  list-json: Bool, -- --list-json
+  no-run: Bool, -- --no-run
+  leak-check: Bool, -- --leak-check
+  clang: String, -- --clang
+  filter-exprs: list/List String, -- -E / --filter-expr
+  pos-filters: list/List String, -- positional filter words
+  run-ignored: RunIgnoredMode, -- --run-ignored
+  timeout-ms: Option Nat, -- --timeout (global default ms)
+  slow-timeout-ms: Nat, -- --slow-timeout (ms)
+  retries: Nat, -- --retries (global default)
+  max-fail: Option Nat, -- --max-fail (Some 1 for --fail-fast)
+  success-output: OutputPolicy, -- --success-output
+  failure-output: OutputPolicy, -- --failure-output
+  status-level: StatusLevel, -- --status-level
+  color: Bool, -- color enabled
+  format: OutputFormat, -- --format
+  junit-path: Option String, -- --junit
+  json-path: Option String, -- --json-report
+  partition: Option PartitionSpec, -- --partition
+}
+
+default-test-config: TestCliConfig
+default-test-config = TestCliConfig {
+  jobs = 4,
+  exact = False,
+  list-only = False,
+  list-json = False,
+  no-run = False,
+  leak-check = False,
+  clang = "clang",
+  filter-exprs = list/Nil,
+  pos-filters = list/Nil,
+  run-ignored = IgnoredDefault,
+  timeout-ms = None,
+  slow-timeout-ms = 10000,
+  retries = 0,
+  max-fail = None,
+  success-output = OutNever,
+  failure-output = OutImmediateFinal,
+  status-level = StatusPass,
+  color = False,
+  format = FormatHuman,
+  junit-path = None,
+  json-path = None,
+  partition = None,
+}
+
+-- ------------------------------------------------------------------
+-- CLI option parsing for `cinch test [OPTIONS...] RUNTIME PREFIX SOURCE [FILTER...]`
+-- ------------------------------------------------------------------
+
+parse-output-policy: String -> Option OutputPolicy
+parse-output-policy s = case s of
+  "never" -> Some OutNever
+  "immediate" -> Some OutImmediate
+  "final" -> Some OutFinal
+  "immediate-final" -> Some OutImmediateFinal
+  other -> None
+
+parse-status-level: String -> Option StatusLevel
+parse-status-level s = case s of
+  "none" -> Some StatusNone
+  "fail" -> Some StatusFail
+  "retry" -> Some StatusRetry
+  "slow" -> Some StatusSlow
+  "pass" -> Some StatusPass
+  "skip" -> Some StatusSkip
+  "all" -> Some StatusAll
+  other -> None
+
+parse-run-ignored: String -> Option RunIgnoredMode
+parse-run-ignored s = case s of
+  "default" -> Some IgnoredDefault
+  "all" -> Some IgnoredAll
+  "only" -> Some IgnoredOnly
+  other -> None
+
+parse-partition: String -> Option PartitionSpec
+parse-partition s =
+  case string-index-of ":" s of
+    None -> None
+    Some colon ->
+      let kind = string-take colon s
+          rhs = string-drop (wrapping-add-u64 colon 1) s
+      in case string-index-of "/" rhs of
+        None -> None
+        Some slash ->
+          case (parse-nat-word (string-take slash rhs), parse-nat-word (string-drop (wrapping-add-u64 slash 1) rhs)) of
+            (Some idx, Some total) | idx >= 1 && idx <= total -> case kind of
+              "count" -> Some (PartCount idx total)
+              "hash" -> Some (PartHash idx total)
+              other -> None
+            other -> None
+
+-- Parse test CLI options; returns `(TestCliConfig, runtime, prefix, source)`.
+#[decreases(fuel)]
+parse-test-cli-loop-f: Nat -> TestCliConfig -> list/List String -> list/List String -> Result String (TestCliConfig, String, String, String)
+parse-test-cli-loop-f fuel cfg pos ws =
+  if fuel == 0 then Err "too many CLI arguments"
+  else case ws of
+    list/Nil -> case reverse pos of
+      list/Cons runtime (list/Cons prefix (list/Cons source filters)) ->
+        Ok (TestCliConfig { ..cfg, filter-exprs = reverse cfg.filter-exprs, pos-filters = cfg.pos-filters <> filters }, runtime, prefix, source)
+      other -> Err "usage: cinch test [OPTIONS...] RUNTIME PREFIX SOURCE [FILTER...]"
+    list/Cons flag rest -> case flag of
+      "--" ->
+        parse-test-cli-loop-f (fuel - 1) cfg (reverse rest <> pos) list/Nil
+      "-j" ->
+        (case rest of
+          list/Cons n more -> case parse-nat-word n of
+            Some k | k > 0 -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, jobs = k }) pos more
+            other -> Err ("invalid worker count for " <> flag <> ": " <> n)
+          list/Nil -> Err (flag <> " requires a positive integer"))
+      "--jobs" ->
+        (case rest of
+          list/Cons n more -> case parse-nat-word n of
+            Some k | k > 0 -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, jobs = k }) pos more
+            other -> Err ("invalid worker count for " <> flag <> ": " <> n)
+          list/Nil -> Err (flag <> " requires a positive integer"))
+      "--test-threads" ->
+        (case rest of
+          list/Cons n more -> case parse-nat-word n of
+            Some k | k > 0 -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, jobs = k }) pos more
+            other -> Err ("invalid worker count for " <> flag <> ": " <> n)
+          list/Nil -> Err (flag <> " requires a positive integer"))
+      "--serial" ->
+        parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, jobs = 1 }) pos rest
+      "--exact" ->
+        parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, exact = True }) pos rest
+      "--list" ->
+        parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, list-only = True }) pos rest
+      "--list-json" ->
+        parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, list-only = True, list-json = True }) pos rest
+      "--no-run" ->
+        parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, no-run = True }) pos rest
+      "--leak-check" ->
+        parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, leak-check = True }) pos rest
+      "--clang" ->
+        (case rest of
+          list/Cons p more | length p > 0 -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, clang = p }) pos more
+          other -> Err "--clang requires a path")
+      "-E" ->
+        (case rest of
+          list/Cons expr more -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, filter-exprs = list/Cons expr cfg.filter-exprs }) pos more
+          list/Nil -> Err (flag <> " requires a filter expression"))
+      "--filter-expr" ->
+        (case rest of
+          list/Cons expr more -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, filter-exprs = list/Cons expr cfg.filter-exprs }) pos more
+          list/Nil -> Err (flag <> " requires a filter expression"))
+      "--run-ignored" ->
+        (case rest of
+          list/Cons mode more -> case parse-run-ignored mode of
+            Some m -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, run-ignored = m }) pos more
+            None -> Err ("--run-ignored expects default, all, or only (got `" <> mode <> "`)")
+          list/Nil -> Err "--run-ignored requires default, all, or only")
+      "--ignored" ->
+        parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, run-ignored = IgnoredOnly }) pos rest
+      "--include-ignored" ->
+        parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, run-ignored = IgnoredAll }) pos rest
+      "--timeout" ->
+        (case rest of
+          list/Cons n more -> case parse-nat-word n of
+            Some ms | ms > 0 -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, timeout-ms = Some ms }) pos more
+            other -> Err ("--timeout expects a positive millisecond count (got `" <> n <> "`)")
+          list/Nil -> Err "--timeout requires a millisecond count")
+      "--slow-timeout" ->
+        (case rest of
+          list/Cons n more -> case parse-nat-word n of
+            Some ms | ms > 0 -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, slow-timeout-ms = ms }) pos more
+            other -> Err ("--slow-timeout expects a positive millisecond count (got `" <> n <> "`)")
+          list/Nil -> Err "--slow-timeout requires a millisecond count")
+      "--retries" ->
+        (case rest of
+          list/Cons n more -> case parse-nat-word n of
+            Some k -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, retries = k }) pos more
+            None -> Err ("--retries expects a natural number (got `" <> n <> "`)")
+          list/Nil -> Err "--retries requires a count")
+      "--fail-fast" ->
+        parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, max-fail = Some 1 }) pos rest
+      "--no-fail-fast" ->
+        parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, max-fail = None }) pos rest
+      "--max-fail" ->
+        (case rest of
+          list/Cons n more -> case parse-nat-word n of
+            Some k | k > 0 -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, max-fail = Some k }) pos more
+            other -> Err ("--max-fail expects a positive integer (got `" <> n <> "`)")
+          list/Nil -> Err "--max-fail requires a positive integer")
+      "--nocapture" ->
+        parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, success-output = OutImmediate, failure-output = OutImmediate }) pos rest
+      "--no-capture" ->
+        parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, success-output = OutImmediate, failure-output = OutImmediate }) pos rest
+      "--success-output" ->
+        (case rest of
+          list/Cons v more -> case parse-output-policy v of
+            Some p -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, success-output = p }) pos more
+            None -> Err ("--success-output expects never, immediate, final, or immediate-final (got `" <> v <> "`)")
+          list/Nil -> Err "--success-output requires a value")
+      "--failure-output" ->
+        (case rest of
+          list/Cons v more -> case parse-output-policy v of
+            Some p -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, failure-output = p }) pos more
+            None -> Err ("--failure-output expects never, immediate, final, or immediate-final (got `" <> v <> "`)")
+          list/Nil -> Err "--failure-output requires a value")
+      "--status-level" ->
+        (case rest of
+          list/Cons v more -> case parse-status-level v of
+            Some lv -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, status-level = lv }) pos more
+            None -> Err ("--status-level expects none, fail, retry, slow, pass, skip, or all (got `" <> v <> "`)")
+          list/Nil -> Err "--status-level requires a value")
+      "--color" ->
+        (case rest of
+          list/Cons v more -> case v of
+            "always" -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, color = True }) pos more
+            "auto" -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, color = True }) pos more
+            "never" -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, color = False }) pos more
+            other -> Err ("--color expects auto, always, or never (got `" <> v <> "`)")
+          list/Nil -> Err "--color requires auto, always, or never")
+      "--format" ->
+        (case rest of
+          list/Cons v more -> case v of
+            "human" -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, format = FormatHuman }) pos more
+            "json" -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, format = FormatJson }) pos more
+            other -> Err ("--format expects human or json (got `" <> v <> "`)")
+          list/Nil -> Err "--format requires human or json")
+      "--junit" ->
+        (case rest of
+          list/Cons p more | length p > 0 -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, junit-path = Some p }) pos more
+          other -> Err "--junit requires an output path")
+      "--json-report" ->
+        (case rest of
+          list/Cons p more | length p > 0 -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, json-path = Some p }) pos more
+          other -> Err "--json-report requires an output path")
+      "--partition" ->
+        (case rest of
+          list/Cons v more -> case parse-partition v of
+            Some part -> parse-test-cli-loop-f (fuel - 1) (TestCliConfig { ..cfg, partition = Some part }) pos more
+            None -> Err ("--partition expects count:i/n or hash:i/n with 1 <= i <= n (got `" <> v <> "`)")
+          list/Nil -> Err "--partition requires count:i/n or hash:i/n")
+      other ->
+        if string-starts-with "-" flag then
+          Err ("unknown test option: " <> flag)
+        else
+          parse-test-cli-loop-f (fuel - 1) cfg (list/Cons flag pos) rest
+
+parse-test-cli-loop: TestCliConfig -> list/List String -> list/List String -> Result String (TestCliConfig, String, String, String)
+parse-test-cli-loop cfg pos ws = parse-test-cli-loop-f (length-nat ws + 1) cfg pos ws
+
+parse-test-cli-args: Nat -> list/List String -> Result String (TestCliConfig, String, String, String)
+parse-test-cli-args default-jobs words =
+  let base = TestCliConfig {
+        ..default-test-config,
+        jobs = if default-jobs > 0 then default-jobs else default-test-config.jobs,
+      } in
+  parse-test-cli-loop base list/Nil words
+
+-- ------------------------------------------------------------------
+-- Nextest filterset expression parser & evaluator
+-- Supports: test(pat), module(pat), tag(pat), ignored(), should_fail(),
+-- serial(), all(), none(), not / !, and / &, or / |, - (difference), ( )
+-- ------------------------------------------------------------------
+
+data FilterTok
+  | FTLParen: FilterTok
+  | FTRParen: FilterTok
+  | FTNot: FilterTok
+  | FTAnd: FilterTok
+  | FTOr: FilterTok
+  | FTMinus: FilterTok
+  | FTPred: String -> String -> FilterTok
+
+data FilterExpr
+  | FEAll: FilterExpr
+  | FENone: FilterExpr
+  | FETest: String -> FilterExpr
+  | FEModule: String -> FilterExpr
+  | FETag: String -> FilterExpr
+  | FEIgnored: FilterExpr
+  | FEShouldFail: FilterExpr
+  | FESerial: FilterExpr
+  | FENot: FilterExpr -> FilterExpr
+  | FEAnd: FilterExpr -> FilterExpr -> FilterExpr
+  | FEOr: FilterExpr -> FilterExpr -> FilterExpr
+
+is-space-code: Nat -> Bool
+is-space-code c = c == 32 || c == 9 || c == 10 || c == 13
+
+is-ident-code: Nat -> Bool
+is-ident-code c =
+  (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95 || c == 45
+
+read-ident-chars: list/List Char -> list/List Char -> (String, list/List Char)
+read-ident-chars cs acc = case cs of
+  list/Nil -> (pack (reverse acc), list/Nil)
+  list/Cons ch rest ->
+    if is-ident-code (code ch) then read-ident-chars rest (list/Cons ch acc)
+    else (pack (reverse acc), cs)
+
+skip-spaces: list/List Char -> list/List Char
+skip-spaces cs = case cs of
+  list/Nil -> list/Nil
+  list/Cons ch rest -> if is-space-code (code ch) then skip-spaces rest else cs
+
+read-pred-arg: list/List Char -> Nat -> list/List Char -> Result String (String, list/List Char)
+read-pred-arg cs depth acc = case cs of
+  list/Nil -> Err "unclosed `(` in filter expression"
+  list/Cons ch rest ->
+    let ch-code = code ch in
+    if ch-code == 41 && depth == 0 then Ok (string-strip (pack (reverse acc)), rest)
+    else if ch-code == 40 then read-pred-arg rest (depth + 1) (list/Cons ch acc)
+    else if ch-code == 41 && depth > 0 then read-pred-arg rest (depth - 1) (list/Cons ch acc)
+    else read-pred-arg rest depth (list/Cons ch acc)
+
+strip-quotes: String -> String
+strip-quotes s =
+  let t = string-strip s
+      n = length t
+  in if n >= 2 && string-starts-with "\"" t && string-ends-with "\"" t then
+    string-take (nat-to-u64-clamped (n - 2)) (string-drop 1 t)
+  else if n >= 2 && string-starts-with "'" t && string-ends-with "'" t then
+    string-take (nat-to-u64-clamped (n - 2)) (string-drop 1 t)
+  else t
+
+#[decreases(fuel)]
+lex-filter-loop-f: Nat -> list/List Char -> list/List FilterTok -> Result String (list/List FilterTok)
+lex-filter-loop-f fuel cs acc =
+  if fuel == 0 then Err "filter expression too long"
+  else case skip-spaces cs of
+  list/Nil -> Ok (reverse acc)
+  list/Cons ch rest ->
+    let ch-code = code ch in
+    if ch-code == 40 then lex-filter-loop-f (fuel - 1) rest (list/Cons FTLParen acc)
+    else if ch-code == 41 then lex-filter-loop-f (fuel - 1) rest (list/Cons FTRParen acc)
+    else if ch-code == 33 then lex-filter-loop-f (fuel - 1) rest (list/Cons FTNot acc)
+    else if ch-code == 38 then lex-filter-loop-f (fuel - 1) rest (list/Cons FTAnd acc)
+    else if ch-code == 124 then lex-filter-loop-f (fuel - 1) rest (list/Cons FTOr acc)
+    else if ch-code == 45 then lex-filter-loop-f (fuel - 1) rest (list/Cons FTMinus acc)
+    else if is-ident-code ch-code then
+      case read-ident-chars (list/Cons ch rest) list/Nil of
+        (word, after-word) ->
+          let next = skip-spaces after-word in
+          case next of
+            list/Cons p more | code p == 40 ->
+              (case read-pred-arg more 0 list/Nil of
+                Err msg -> Err msg
+                Ok (arg, tail) -> lex-filter-loop-f (fuel - 1) tail (list/Cons (FTPred word (strip-quotes arg)) acc))
+            other ->
+              case word of
+                "and" -> lex-filter-loop-f (fuel - 1) after-word (list/Cons FTAnd acc)
+                "or" -> lex-filter-loop-f (fuel - 1) after-word (list/Cons FTOr acc)
+                "not" -> lex-filter-loop-f (fuel - 1) after-word (list/Cons FTNot acc)
+                "all" -> lex-filter-loop-f (fuel - 1) after-word (list/Cons (FTPred "all" "") acc)
+                "none" -> lex-filter-loop-f (fuel - 1) after-word (list/Cons (FTPred "none" "") acc)
+                "ignored" -> lex-filter-loop-f (fuel - 1) after-word (list/Cons (FTPred "ignored" "") acc)
+                "should_fail" -> lex-filter-loop-f (fuel - 1) after-word (list/Cons (FTPred "should_fail" "") acc)
+                "serial" -> lex-filter-loop-f (fuel - 1) after-word (list/Cons (FTPred "serial" "") acc)
+                other -> Err ("unexpected identifier `" <> word <> "` in filter expression (expected predicate like test(...), module(...), tag(...))")
+    else Err "unexpected character in filter expression"
+
+lex-filter-loop: list/List Char -> list/List FilterTok -> Result String (list/List FilterTok)
+lex-filter-loop cs acc = lex-filter-loop-f (length-nat cs + 1) cs acc
+
+#[decreases(fuel)]
+parse-filter-atom-f: Nat -> list/List FilterTok -> Result String (FilterExpr, list/List FilterTok)
+parse-filter-atom-f fuel ts =
+  if fuel == 0 then Err "filter expression too deeply nested"
+  else case ts of
+    list/Cons FTLParen rest -> case parse-filter-or-f (fuel - 1) rest of
+      Err msg -> Err msg
+      Ok (e, list/Cons FTRParen tail) -> Ok (e, tail)
+      Ok (e, other) -> Err "expected `)` in filter expression"
+    list/Cons (FTPred name arg) rest -> case name of
+      "all" -> Ok (FEAll, rest)
+      "none" -> Ok (FENone, rest)
+      "ignored" -> Ok (FEIgnored, rest)
+      "should_fail" -> Ok (FEShouldFail, rest)
+      "serial" -> Ok (FESerial, rest)
+      "test" -> Ok (FETest arg, rest)
+      "module" -> Ok (FEModule arg, rest)
+      "package" -> Ok (FEModule arg, rest)
+      "tag" -> Ok (FETag arg, rest)
+      "group" -> Ok (FETag arg, rest)
+      other -> Err ("unknown filter predicate `" <> name <> "(...)`")
+    other -> Err "expected predicate or `(` in filter expression"
+
+#[decreases(fuel)]
+parse-filter-unary-f: Nat -> list/List FilterTok -> Result String (FilterExpr, list/List FilterTok)
+parse-filter-unary-f fuel ts =
+  if fuel == 0 then Err "filter expression too deeply nested"
+  else case ts of
+    list/Cons FTNot rest -> case parse-filter-unary-f (fuel - 1) rest of
+      Err msg -> Err msg
+      Ok (e, tail) -> Ok (FENot e, tail)
+    other -> parse-filter-atom-f (fuel - 1) ts
+
+#[decreases(fuel)]
+parse-filter-diff-tail-f: Nat -> FilterExpr -> list/List FilterTok -> Result String (FilterExpr, list/List FilterTok)
+parse-filter-diff-tail-f fuel lhs ts =
+  if fuel == 0 then Err "filter expression too deeply nested"
+  else case ts of
+    list/Cons FTMinus rest -> case parse-filter-unary-f (fuel - 1) rest of
+      Err msg -> Err msg
+      Ok (rhs, tail) -> parse-filter-diff-tail-f (fuel - 1) (FEAnd lhs (FENot rhs)) tail
+    other -> Ok (lhs, ts)
+
+#[decreases(fuel)]
+parse-filter-diff-f: Nat -> list/List FilterTok -> Result String (FilterExpr, list/List FilterTok)
+parse-filter-diff-f fuel ts =
+  if fuel == 0 then Err "filter expression too deeply nested"
+  else case parse-filter-unary-f (fuel - 1) ts of
+    Err msg -> Err msg
+    Ok (lhs, rest) -> parse-filter-diff-tail-f (fuel - 1) lhs rest
+
+#[decreases(fuel)]
+parse-filter-and-tail-f: Nat -> FilterExpr -> list/List FilterTok -> Result String (FilterExpr, list/List FilterTok)
+parse-filter-and-tail-f fuel lhs ts =
+  if fuel == 0 then Err "filter expression too deeply nested"
+  else case ts of
+    list/Cons FTAnd rest -> case parse-filter-diff-f (fuel - 1) rest of
+      Err msg -> Err msg
+      Ok (rhs, tail) -> parse-filter-and-tail-f (fuel - 1) (FEAnd lhs rhs) tail
+    other -> Ok (lhs, ts)
+
+#[decreases(fuel)]
+parse-filter-and-f: Nat -> list/List FilterTok -> Result String (FilterExpr, list/List FilterTok)
+parse-filter-and-f fuel ts =
+  if fuel == 0 then Err "filter expression too deeply nested"
+  else case parse-filter-diff-f (fuel - 1) ts of
+    Err msg -> Err msg
+    Ok (lhs, rest) -> parse-filter-and-tail-f (fuel - 1) lhs rest
+
+#[decreases(fuel)]
+parse-filter-or-tail-f: Nat -> FilterExpr -> list/List FilterTok -> Result String (FilterExpr, list/List FilterTok)
+parse-filter-or-tail-f fuel lhs ts =
+  if fuel == 0 then Err "filter expression too deeply nested"
+  else case ts of
+    list/Cons FTOr rest -> case parse-filter-and-f (fuel - 1) rest of
+      Err msg -> Err msg
+      Ok (rhs, tail) -> parse-filter-or-tail-f (fuel - 1) (FEOr lhs rhs) tail
+    other -> Ok (lhs, ts)
+
+#[decreases(fuel)]
+parse-filter-or-f: Nat -> list/List FilterTok -> Result String (FilterExpr, list/List FilterTok)
+parse-filter-or-f fuel ts =
+  if fuel == 0 then Err "filter expression too deeply nested"
+  else case parse-filter-and-f (fuel - 1) ts of
+    Err msg -> Err msg
+    Ok (lhs, rest) -> parse-filter-or-tail-f (fuel - 1) lhs rest
+
+parse-filter-or: list/List FilterTok -> Result String (FilterExpr, list/List FilterTok)
+parse-filter-or ts = parse-filter-or-f (length-nat ts * 8 + 8) ts
+
+parse-filter-expr: String -> Result String FilterExpr
+parse-filter-expr raw = case lex-filter-loop (unpack raw) list/Nil of
+  Err msg -> Err msg
+  Ok list/Nil -> Ok FEAll
+  Ok toks -> case parse-filter-or toks of
+    Err msg -> Err msg
+    Ok (e, list/Nil) -> Ok e
+    Ok (e, list/Cons _ _) -> Err ("trailing tokens in filter expression: " <> raw)
+
+parse-all-filter-exprs: list/List String -> list/List FilterExpr -> Result String (list/List FilterExpr)
+parse-all-filter-exprs raws acc = case raws of
+  list/Nil -> Ok (reverse acc)
+  list/Cons raw rest -> case parse-filter-expr raw of
+    Err msg -> Err msg
+    Ok e -> parse-all-filter-exprs rest (list/Cons e acc)
+
+pattern-matches: String -> String -> Bool
+pattern-matches pat haystack =
+  let n = length pat in
+  if n == 0 then True
+  else if string-starts-with "=" pat then (string-drop 1 pat) == haystack
+  else if string-starts-with "^" pat then string-starts-with (string-drop 1 pat) haystack
+  else if n >= 1 && string-ends-with "$" pat then string-ends-with (string-take (nat-to-u64-clamped (n - 1)) pat) haystack
+  else string-contains pat haystack
+
+any-tag-matches: String -> list/List String -> Bool
+any-tag-matches pat tags = any (pattern-matches pat) tags
+
+xor-bool: Bool -> Bool -> Bool
+xor-bool a b = if a then not b else b
+
+eval-filter-expr: FilterExpr -> DiscoveredTest -> Bool
+eval-filter-expr expr t = eval-filter-expr-pol False expr t
+
+-- Explicit `neg` polarity keeps `FENot` directly tail-recursive and avoids
+-- LLVM 21's accumulator-recursion TRE bug (which inserts a post-call `xor`
+-- after sibling `musttail` calls in the same function).
+eval-filter-expr-pol: Bool -> FilterExpr -> DiscoveredTest -> Bool
+eval-filter-expr-pol neg expr t = case expr of
+  FENot inner -> eval-filter-expr-pol (not neg) inner t
+  FEAll -> not neg
+  FENone -> neg
+  FETest pat -> xor-bool neg (pattern-matches pat t.display-name)
+  FEModule pat -> xor-bool neg (pattern-matches pat t.module-name)
+  FETag pat -> xor-bool neg (any-tag-matches pat t.spec.tags)
+  FEIgnored -> xor-bool neg t.spec.ignored
+  FEShouldFail -> xor-bool neg t.spec.should-fail
+  FESerial -> xor-bool neg t.spec.serial
+  FEAnd a b ->
+    let v = if eval-filter-expr-pol False a t then eval-filter-expr-pol False b t else False in
+    xor-bool neg v
+  FEOr a b ->
+    let v = if eval-filter-expr-pol False a t then True else eval-filter-expr-pol False b t in
+    xor-bool neg v
+
+any-filter-expr-matches: list/List FilterExpr -> DiscoveredTest -> Bool
+any-filter-expr-matches exprs t = case exprs of
+  list/Nil -> True
+  list/Cons e rest -> eval-filter-expr e t || any-filter-expr-matches-nonempty rest t
+
+any-filter-expr-matches-nonempty: list/List FilterExpr -> DiscoveredTest -> Bool
+any-filter-expr-matches-nonempty exprs t = any (\e -> eval-filter-expr e t) exprs
+
+any-pos-filter-matches: Bool -> list/List String -> DiscoveredTest -> Bool
+any-pos-filter-matches exact filters t = case filters of
+  list/Nil -> True
+  list/Cons f rest -> pos-filter-matches exact f t || any-pos-filter-matches-nonempty exact rest t
+
+any-pos-filter-matches-nonempty: Bool -> list/List String -> DiscoveredTest -> Bool
+any-pos-filter-matches-nonempty exact filters t = any (\f -> pos-filter-matches exact f t) filters
+
+pos-filter-matches: Bool -> String -> DiscoveredTest -> Bool
+pos-filter-matches exact f t =
+  if exact then f == t.display-name
+  else string-contains f t.display-name
+
+-- Deterministic hash for `--partition hash:i/n` (FNV-1a 32-bit in pure Nat).
+fnv-nat-chars: list/List Char -> Nat -> Nat
+fnv-nat-chars cs h = case cs of
+  list/Nil -> h
+  list/Cons ch rest -> fnv-nat-chars rest (((h * 33) + code ch) % 2147483647)
+
+partition-includes: Option PartitionSpec -> Nat -> DiscoveredTest -> Bool
+partition-includes part ordinal t = case part of
+  None -> True
+  Some (PartCount idx total) -> if total == 0 then True else (ordinal % total) + 1 == idx
+  Some (PartHash idx total) -> if total == 0 then True else (fnv-nat-chars (unpack t.display-name) 5381 % total) + 1 == idx
+
+filter-discovered-tests: TestCliConfig -> list/List FilterExpr -> list/List DiscoveredTest -> Nat -> list/List DiscoveredTest
+filter-discovered-tests cfg exprs ts ordinal = case ts of
+  list/Nil -> list/Nil
+  list/Cons t rest ->
+    let matches-expr = any-filter-expr-matches exprs t in
+    let matches-pos = any-pos-filter-matches cfg.exact cfg.pos-filters t in
+    let matches-ign = case cfg.run-ignored of
+          IgnoredOnly -> t.spec.ignored
+          other -> True in
+    if matches-expr && matches-pos && matches-ign then
+      if partition-includes cfg.partition ordinal t then
+        list/Cons t (filter-discovered-tests cfg exprs rest (ordinal + 1))
+      else filter-discovered-tests cfg exprs rest (ordinal + 1)
+    else filter-discovered-tests cfg exprs rest ordinal
+
+-- ------------------------------------------------------------------
+-- Formatting helpers (nextest style: aligned columns, durations, ANSI)
+-- ------------------------------------------------------------------
+
+esc-char: String
+esc-char = case from-code 27 of
+  Some c -> pack [c]
+  None -> ""
+
+ansi-wrap: Bool -> String -> String -> String
+ansi-wrap enabled code text =
+  if not enabled then text
+  else concat-all [esc-char, "[", code, "m", text, esc-char, "[0m"]
+
+pad-three: Nat -> String
+pad-three n =
+  if n < 10 then "00" <> nat-to-string n
+  else if n < 100 then "0" <> nat-to-string n
+  else nat-to-string n
+
+format-duration-s: Nat -> String
+format-duration-s ms =
+  let secs = ms / 1000
+      rem = ms % 1000
+  in string-pad-left 8 (nat-to-string secs <> "." <> pad-three rem <> "s")
+
+format-duration-plain: Nat -> String
+format-duration-plain ms =
+  let secs = ms / 1000
+      rem = ms % 1000
+  in nat-to-string secs <> "." <> pad-three rem
+
+return-kind-label: TestReturnKind -> String
+return-kind-label rk = case rk of
+  TRInt -> "Int"
+  TRBool -> "Bool"
+  TRUnit -> "Unit"
+  TRResult _ -> "Result"
+  TRCheck -> "Check"
+  TRCheckList -> "List Check"
+
+signal-name: U64 -> String
+signal-name sig =
+  if eq-u64 sig 4 then "SIGILL"
+  else if eq-u64 sig 6 then "SIGABRT"
+  else if eq-u64 sig 8 then "SIGFPE"
+  else if eq-u64 sig 9 then "SIGKILL"
+  else if eq-u64 sig 10 then "SIGBUS"
+  else if eq-u64 sig 11 then "SIGSEGV"
+  else if eq-u64 sig 14 then "SIGALRM"
+  else if eq-u64 sig 15 then "SIGTERM"
+  else "SIG" <> from-u64 sig
+
+describe-exit: U64 -> String
+describe-exit code =
+  if gt-u64 code 128 then "signal " <> signal-name (saturating-sub-u64 code 128) <> " (exit " <> from-u64 code <> ")"
+  else "exit " <> from-u64 code
+
+-- ------------------------------------------------------------------
+-- Listing (--list and --list-json)
+-- ------------------------------------------------------------------
+
+test-badges: TestSpec -> String
+test-badges tspec =
+  let b1 = if tspec.ignored then
+             [case tspec.ignore-reason of Some r -> "ignored: " <> r; None -> "ignored"]
+           else list/Nil in
+  let b2 = if tspec.should-fail then
+             [case tspec.fail-expected of Some m -> "should_fail=\"" <> m <> "\""; None -> "should_fail"]
+           else list/Nil in
+  let b3 = if tspec.serial then ["serial"] else list/Nil in
+  let b4 = case tspec.timeout-ms of Some ms -> ["timeout=" <> nat-to-string ms <> "ms"]; None -> list/Nil in
+  let b5 = case tspec.retries of Some r -> ["retries=" <> nat-to-string r]; None -> list/Nil in
+  let b6 = case tspec.tags of list/Nil -> list/Nil; ts -> ["tags=" <> join "," ts] in
+  let all-b = b1 <> b2 <> b3 <> b4 <> b5 <> b6 in
+  case all-b of
+    list/Nil -> ""
+    other -> " [" <> join ", " all-b <> "]"
+
+render-list-lines: list/List DiscoveredTest -> String
+render-list-lines ts = case ts of
+  list/Nil -> ""
+  list/Cons t rest ->
+    t.display-name <> test-badges t.spec <> "\n" <> render-list-lines rest
+
+json-str-list: list/List String -> Json
+json-str-list xs = case xs of
+  list/Nil -> JArrEnd
+  list/Cons x rest -> JArr (JStr x) (json-str-list rest)
+
+json-opt-str: Option String -> Json
+json-opt-str o = case o of
+  None -> JNull
+  Some s -> JStr s
+
+json-opt-nat: Option Nat -> Json
+json-opt-nat o = case o of
+  None -> JNull
+  Some n -> JNum (to-int n)
+
+test-meta-json: DiscoveredTest -> Json
+test-meta-json t =
+  let sp = t.spec in
+  JObj "index" (JNum (to-int t.index))
+  (JObj "module" (JStr t.module-name)
+  (JObj "name" (JStr t.display-name)
+  (JObj "return_kind" (JStr (return-kind-label t.return-kind))
+  (JObj "ignored" (JBool sp.ignored)
+  (JObj "ignore_reason" (json-opt-str sp.ignore-reason)
+  (JObj "should_fail" (JBool sp.should-fail)
+  (JObj "expected_failure" (json-opt-str sp.fail-expected)
+  (JObj "serial" (JBool sp.serial)
+  (JObj "timeout_ms" (json-opt-nat sp.timeout-ms)
+  (JObj "retries" (json-opt-nat sp.retries)
+  (JObj "tags" (json-str-list sp.tags) JObjEnd)))))))))))
+
+test-list-json: list/List DiscoveredTest -> Json
+test-list-json ts = case ts of
+  list/Nil -> JArrEnd
+  list/Cons t rest -> JArr (test-meta-json t) (test-list-json rest)
+
+list-tests-output: TestCliConfig -> list/List DiscoveredTest -> Result String String
+list-tests-output cfg all-tests =
+  case parse-all-filter-exprs cfg.filter-exprs list/Nil of
+    Err msg -> Err msg
+    Ok exprs ->
+      let selected = filter-discovered-tests cfg exprs all-tests 0 in
+      if cfg.list-json then
+        case from-bytes (canonical-bytes (JObj "tests" (test-list-json selected) (JObj "count" (JNum (to-int (length-nat selected))) JObjEnd))) of
+          Some s -> Ok (s <> "\n")
+          None -> Ok "{}\n"
+      else
+        Ok (render-list-lines selected <> nat-to-string (length-nat selected) <> " tests\n")
+
+-- ------------------------------------------------------------------
+-- Isolated process-per-test execution & wave-parallel scheduler
+-- ------------------------------------------------------------------
+
+data TestOutcomeKind
+  | OutcomePass: TestOutcomeKind
+  | OutcomeFlaky: TestOutcomeKind
+  | OutcomeFail: String -> TestOutcomeKind
+  | OutcomeTimeout: Nat -> TestOutcomeKind
+  | OutcomeSkip: Option String -> TestOutcomeKind
+
+data TestResult = {
+  test: DiscoveredTest,
+  outcome: TestOutcomeKind,
+  ms: Nat, -- duration ms
+  attempts: Nat, -- attempts used (0 for skipped)
+  max-attempts: Nat, -- max attempts
+  slow: Bool, -- slow
+  exit: U64, -- exit code
+  stdout: String, -- captured stdout
+  stderr: String, -- captured stderr
+}
+
+outcome-is-failure: TestOutcomeKind -> Bool
+outcome-is-failure k = case k of
+  OutcomeFail _ -> True
+  OutcomeTimeout _ -> True
+  other -> False
+
+outcome-is-pass: TestOutcomeKind -> Bool
+outcome-is-pass k = case k of
+  OutcomePass -> True
+  OutcomeFlaky -> True
+  other -> False
+
+data SpawnedTest
+  | MkSpawnedTest: DiscoveredTest -> Option Child -> U64 -> Nat -> Nat -> Nat -> SpawnedTest
+  -- test, spawned child handle (None if spawn failed), start_ns, timeout_ms, attempt_num, max_attempts
+
+bytes-to-lossy-string: Bytes -> String
+bytes-to-lossy-string b = case from-bytes b of
+  Some s -> s
+  None -> "<non-utf8 output: " <> nat-to-string (len b) <> " bytes>"
+
+#[diverges]
+drain-stream: Child -> Stream -> list/List String -> [IO] String
+drain-stream c s acc = case child-read c s 8192 of
+  Err _ -> concat-all (reverse acc)
+  Ok chunk ->
+    if len chunk == 0 then concat-all (reverse acc)
+    else drain-stream c s (list/Cons (bytes-to-lossy-string chunk) acc)
+
+effective-timeout-ms: TestCliConfig -> DiscoveredTest -> Nat
+effective-timeout-ms cfg t = case t.spec.timeout-ms of
+  Some ms -> ms
+  None -> case cfg.timeout-ms of
+    Some ms -> ms
+    None -> 0
+
+effective-retries: TestCliConfig -> DiscoveredTest -> Nat
+effective-retries cfg t = case t.spec.retries of
+  Some n -> n
+  None -> cfg.retries
+
+build-test-command: Path -> TestCliConfig -> DiscoveredTest -> Nat -> Command
+build-test-command exe-path cfg t timeout-ms = build-test-command-env exe-path cfg t timeout-ms []
+
+build-test-command-env: Path -> TestCliConfig -> DiscoveredTest -> Nat -> list/List (String, String) -> Command
+build-test-command-env exe-path cfg t timeout-ms additions =
+  let args = if timeout-ms > 0
+             then [nat-to-string t.index, nat-to-string timeout-ms]
+             else [nat-to-string t.index] in
+  let env = if cfg.leak-check
+            then [("CINCH_RC_DEBUG", "1"), ("CINCH_LEAK_CHECK", "1")]
+            else list/Nil in
+  command-with-env exe-path args (additions <> env)
+
+spawn-one-test: Path -> TestCliConfig -> DiscoveredTest -> Nat -> Nat -> [IO] SpawnedTest
+spawn-one-test exe-path cfg t attempt max-att = spawn-one-test-env exe-path cfg t attempt max-att []
+
+spawn-one-test-env: Path -> TestCliConfig -> DiscoveredTest -> Nat -> Nat -> list/List (String, String) -> [IO] SpawnedTest
+spawn-one-test-env exe-path cfg t attempt max-att additions =
+  let to-ms = effective-timeout-ms cfg t
+      cmd = build-test-command-env exe-path cfg t to-ms additions
+  in case monotonic-ns of
+    t0 -> case process/spawn None cmd of
+      Err _ -> MkSpawnedTest t None t0 to-ms attempt max-att
+      Ok child -> case child-close-stdin child of
+        _ -> MkSpawnedTest t (Some child) t0 to-ms attempt max-att
+
+spawn-wave: Path -> TestCliConfig -> list/List DiscoveredTest -> [IO] list/List SpawnedTest
+spawn-wave exe-path cfg ts = case ts of
+  list/Nil -> list/Nil
+  list/Cons t rest ->
+    let max-att = 1 + effective-retries cfg t in
+    case spawn-one-test exe-path cfg t 1 max-att of
+      sp -> case spawn-wave exe-path cfg rest of
+        more -> list/Cons sp more
+
+classify-attempt: TestCliConfig -> DiscoveredTest -> U64 -> Nat -> Nat -> Nat -> Nat -> String -> String -> TestResult
+classify-attempt cfg t exit-code elapsed-ms to-ms attempt max-att out-s err-s =
+  let sp = t.spec in
+  let slow = elapsed-ms >= cfg.slow-timeout-ms in
+  let is-timeout = to-ms > 0 && eq-u64 exit-code 142 in
+  let outcome = (if is-timeout then OutcomeTimeout to-ms
+    else if sp.should-fail then
+      if eq-u64 exit-code 0 then OutcomeFail "expected failure, but test exited 0"
+      else case sp.fail-expected of
+        None -> if attempt > 1 then OutcomeFlaky else OutcomePass
+        Some needle ->
+          if string-contains needle err-s || string-contains needle out-s then
+            if attempt > 1 then OutcomeFlaky else OutcomePass
+          else OutcomeFail ("failure output did not contain expected substring `" <> needle <> "` (" <> describe-exit exit-code <> ")")
+    else if eq-u64 exit-code 0 then
+      if attempt > 1 then OutcomeFlaky else OutcomePass
+    else OutcomeFail (describe-exit exit-code)) in
+  TestResult {
+    test = t,
+    outcome = outcome,
+    ms = elapsed-ms,
+    attempts = attempt,
+    max-attempts = max-att,
+    slow = slow,
+    exit = exit-code,
+    stdout = out-s,
+    stderr = err-s,
+  }
+
+reap-spawned: TestCliConfig -> SpawnedTest -> [IO] TestResult
+reap-spawned cfg s = case s of
+  MkSpawnedTest t None t0 to-ms att max-att ->
+    TestResult {
+      test = t,
+      outcome = OutcomeFail "failed to spawn isolated test process",
+      ms = 0,
+      attempts = att,
+      max-attempts = max-att,
+      slow = False,
+      exit = 127,
+      stdout = "",
+      stderr = "",
+    }
+  MkSpawnedTest t (Some child) t0 to-ms att max-att ->
+    case drain-stream child Stdout list/Nil of
+      out-s -> case drain-stream child Stderr list/Nil of
+        err-s -> case child-wait child of
+          wait-res -> case child-close child of
+            _ -> case monotonic-ns of
+              t1 ->
+                let elapsed-ms = case checked-from-i64 (wrapping-u64-to-i64 (div-u64 (saturating-sub-u64 t1 t0) 1000000)) of Some n -> n; None -> 0 in
+                case wait-res of
+                  Err _ -> TestResult {
+                    test = t,
+                    outcome = OutcomeFail "failed to reap test process",
+                    ms = elapsed-ms,
+                    attempts = att,
+                    max-attempts = max-att,
+                    slow = False,
+                    exit = 127,
+                    stdout = out-s,
+                    stderr = err-s,
+                  }
+                  Ok code ->
+                    classify-attempt cfg t code elapsed-ms to-ms att max-att out-s err-s
+
+#[decreases(rem)]
+retry-loop-f: Nat -> Path -> TestCliConfig -> TestResult -> [IO] TestResult
+retry-loop-f rem exe-path cfg res =
+  if rem == 0 then res
+  else if outcome-is-failure res.outcome && res.attempts < res.max-attempts then
+    let t = res.test
+        next-att = res.attempts + 1
+        max-att = res.max-attempts
+    in case report-retry-line cfg res of
+      _ -> case spawn-one-test exe-path cfg t next-att max-att of
+        sp -> case reap-spawned cfg sp of
+          next-res -> retry-loop-f (rem - 1) exe-path cfg next-res
+  else res
+
+retry-loop: Path -> TestCliConfig -> TestResult -> [IO] TestResult
+retry-loop exe-path cfg res = retry-loop-f (res.max-attempts + 1) exe-path cfg res
+
+-- ------------------------------------------------------------------
+-- Streaming human output (cargo-nextest style)
+-- ------------------------------------------------------------------
+
+status-rank: StatusLevel -> Nat
+status-rank lv = case lv of
+  StatusNone -> 0
+  StatusFail -> 1
+  StatusRetry -> 2
+  StatusSlow -> 3
+  StatusPass -> 4
+  StatusSkip -> 5
+  StatusAll -> 6
+
+should-show-status: TestCliConfig -> Nat -> Bool
+should-show-status cfg required-rank =
+  case cfg.format of
+    FormatJson -> False
+    FormatHuman -> status-rank cfg.status-level >= required-rank
+
+should-print-immediate: OutputPolicy -> Bool
+should-print-immediate p = case p of
+  OutImmediate -> True
+  OutImmediateFinal -> True
+  other -> False
+
+should-print-final: OutputPolicy -> Bool
+should-print-final p = case p of
+  OutFinal -> True
+  OutImmediateFinal -> True
+  other -> False
+
+render-captured-block: String -> String -> String -> String
+render-captured-block name out-s err-s =
+  let s1 = if length out-s > 0 then "  --- STDOUT: " <> name <> " ---\n" <> out-s <> (if string-ends-with "\n" out-s then "" else "\n") else ""
+      s2 = if length err-s > 0 then "  --- STDERR: " <> name <> " ---\n" <> err-s <> (if string-ends-with "\n" err-s then "" else "\n") else ""
+  in s1 <> s2
+
+report-retry-line: TestCliConfig -> TestResult -> [IO] Unit
+report-retry-line cfg res =
+  if not (should-show-status cfg 2) then ()
+  else
+    let col = cfg.color
+        tag = ansi-wrap col "1;33" "       RETRY"
+        line = concat-all [tag, " [", format-duration-s res.ms, "] (try ", nat-to-string res.attempts, "/", nat-to-string res.max-attempts, ") ", res.test.display-name, "\n"]
+    in case ioWrite (to-bytes line) of _ -> ()
+
+report-result-line: TestCliConfig -> TestResult -> [IO] Unit
+report-result-line cfg res =
+  let col = cfg.color
+      name = res.test.display-name
+      dur = format-duration-s res.ms
+  in case res.outcome of
+    OutcomePass ->
+      let rank = if res.slow then (3: Nat) else (4: Nat) in
+      if not (should-show-status cfg rank) then ()
+      else
+        let badge = if res.slow then ansi-wrap col "1;33" "        SLOW" else ansi-wrap col "1;32" "        PASS"
+            line = concat-all [badge, " [", dur, "] ", name, "\n"]
+            extra = if should-print-immediate cfg.success-output then render-captured-block name res.stdout res.stderr else ""
+        in case ioWrite (to-bytes (line <> extra)) of _ -> ()
+    OutcomeFlaky ->
+      if not (should-show-status cfg 2) then ()
+      else
+        let badge = ansi-wrap col "1;33" "       FLAKY"
+            line = concat-all [badge, " [", dur, "] (try ", nat-to-string res.attempts, "/", nat-to-string res.max-attempts, ") ", name, "\n"]
+            extra = if should-print-immediate cfg.success-output then render-captured-block name res.stdout res.stderr else ""
+        in case ioWrite (to-bytes (line <> extra)) of _ -> ()
+    OutcomeSkip reason ->
+      if not (should-show-status cfg 5) then ()
+      else
+        let badge = ansi-wrap col "1;36" "        SKIP" in
+        let why = case reason of Some r -> " (" <> r <> ")"; None -> "" in
+        let line = concat-all [badge, " [        ] ", name, why, "\n"] in
+        case ioWrite (to-bytes line) of _ -> ()
+    OutcomeFail detail ->
+      if not (should-show-status cfg 1) then ()
+      else
+        let badge = ansi-wrap col "1;31" "        FAIL"
+            line = concat-all [badge, " [", dur, "] ", name, " (", detail, ")\n"]
+            extra = if should-print-immediate cfg.failure-output then render-captured-block name res.stdout res.stderr else ""
+        in case ioWrite (to-bytes (line <> extra)) of _ -> ()
+    OutcomeTimeout ms ->
+      if not (should-show-status cfg 1) then ()
+      else
+        let badge = ansi-wrap col "1;31" "     TIMEOUT"
+            line = concat-all [badge, " [", dur, "] ", name, " (timeout ", nat-to-string ms, "ms)\n"]
+            extra = if should-print-immediate cfg.failure-output then render-captured-block name res.stdout res.stderr else ""
+        in case ioWrite (to-bytes (line <> extra)) of _ -> ()
+
+reap-wave: Path -> TestCliConfig -> list/List SpawnedTest -> Nat -> list/List TestResult -> [IO] (list/List TestResult, Nat)
+reap-wave exe-path cfg spawned fails acc = case spawned of
+  list/Nil -> (reverse acc, fails)
+  list/Cons sp rest ->
+    case reap-spawned cfg sp of
+      first-res -> case retry-loop exe-path cfg first-res of
+        final-res -> case report-result-line cfg final-res of
+          _ ->
+            let next-fails = fails + (if outcome-is-failure final-res.outcome then 1 else 0) in
+            reap-wave exe-path cfg rest next-fails (list/Cons final-res acc)
+
+max-fail-reached: TestCliConfig -> Nat -> Bool
+max-fail-reached cfg fails = case cfg.max-fail of
+  None -> False
+  Some limit -> fails >= limit
+
+#[decreases(fuel)]
+run-waves-f: Nat -> Path -> TestCliConfig -> Nat -> list/List DiscoveredTest -> Nat -> list/List TestResult -> [IO] (list/List TestResult, Nat)
+run-waves-f fuel exe-path cfg wave-size remaining fails acc =
+  if fuel == 0 || max-fail-reached cfg fails then (acc, fails)
+  else case remaining of
+    list/Nil -> (acc, fails)
+    list/Cons _ _ ->
+      case split-at wave-size remaining of
+        (batch, rest) ->
+          case spawn-wave exe-path cfg batch of
+            spawned -> case reap-wave exe-path cfg spawned fails list/Nil of
+              (wave-results, next-fails) ->
+                run-waves-f (fuel - 1) exe-path cfg wave-size rest next-fails (acc <> wave-results)
+
+run-waves: Path -> TestCliConfig -> Nat -> list/List DiscoveredTest -> Nat -> list/List TestResult -> [IO] (list/List TestResult, Nat)
+run-waves exe-path cfg wave-size remaining fails acc =
+  run-waves-f (length-nat remaining + 1) exe-path cfg wave-size remaining fails acc
+
+partition-runnable: RunIgnoredMode -> list/List DiscoveredTest -> (list/List DiscoveredTest, list/List DiscoveredTest, list/List TestResult)
+partition-runnable mode ts = case ts of
+  list/Nil -> (list/Nil, list/Nil, list/Nil)
+  list/Cons t rest -> case partition-runnable mode rest of
+    (pars, sers, skips) ->
+      let sp = t.spec in
+      let is-skip = case mode of
+            IgnoredDefault -> sp.ignored
+            other -> False in
+      if is-skip then
+        (pars, sers, list/Cons (TestResult {
+          test = t,
+          outcome = OutcomeSkip sp.ignore-reason,
+          ms = 0,
+          attempts = 0,
+          max-attempts = 0,
+          slow = False,
+          exit = 0,
+          stdout = "",
+          stderr = "",
+        }) skips)
+      else if sp.serial then
+        (pars, list/Cons t sers, skips)
+      else
+        (list/Cons t pars, sers, skips)
+
+report-skips: TestCliConfig -> list/List TestResult -> [IO] Unit
+report-skips cfg skips = case skips of
+  list/Nil -> ()
+  list/Cons r rest -> case report-result-line cfg r of _ -> report-skips cfg rest
+
+-- ------------------------------------------------------------------
+-- Summary, JUnit XML, and JSON report generation
+-- ------------------------------------------------------------------
+
+data RunSummary
+  | MkRunSummary: Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> Nat -> RunSummary
+  -- total_run, passed, flaky, slow, failed, timed_out, skipped
+
+tally-results: list/List TestResult -> RunSummary -> RunSummary
+tally-results rs acc = case rs of
+  list/Nil -> acc
+  list/Cons r rest -> case acc of
+    MkRunSummary run pass flaky slow fail tmo skip ->
+      let slow-inc = if r.slow then (1: Nat) else (0: Nat) in
+      let next = case r.outcome of
+            OutcomePass -> MkRunSummary (run + 1) (pass + 1) flaky (slow + slow-inc) fail tmo skip
+            OutcomeFlaky -> MkRunSummary (run + 1) (pass + 1) (flaky + 1) (slow + slow-inc) fail tmo skip
+            OutcomeFail _ -> MkRunSummary (run + 1) pass flaky (slow + slow-inc) (fail + 1) tmo skip
+            OutcomeTimeout _ -> MkRunSummary (run + 1) pass flaky (slow + slow-inc) (fail + 1) (tmo + 1) skip
+            OutcomeSkip _ -> MkRunSummary run pass flaky slow fail tmo (skip + 1) in
+      tally-results rest next
+
+render-final-failures: TestCliConfig -> list/List TestResult -> String
+render-final-failures cfg rs =
+  if not (should-print-final cfg.failure-output) then ""
+  else render-final-failures-loop rs ""
+
+render-final-failures-loop: list/List TestResult -> String -> String
+render-final-failures-loop rs acc = case rs of
+  list/Nil -> acc
+  list/Cons r rest ->
+    let name = r.test.display-name in
+    let block = case r.outcome of
+          OutcomeFail detail ->
+            "  FAIL " <> name <> " (" <> detail <> ")\n" <> render-captured-block name r.stdout r.stderr
+          OutcomeTimeout ms ->
+            "  TIMEOUT " <> name <> " (exceeded " <> nat-to-string ms <> "ms)\n" <> render-captured-block name r.stdout r.stderr
+          other -> "" in
+    render-final-failures-loop rest (acc <> block)
+
+render-human-summary: TestCliConfig -> RunSummary -> Nat -> list/List TestResult -> String
+render-human-summary cfg sm total-ms results = case sm of
+  MkRunSummary run pass flaky slow fail tmo skip ->
+    let col = cfg.color in
+    let label = if fail == 0 then ansi-wrap col "1;32" "     Summary" else ansi-wrap col "1;31" "     Summary" in
+    let pass-notes = (if flaky > 0 then [nat-to-string flaky <> " flaky"] else list/Nil) <> (if slow > 0 then [nat-to-string slow <> " slow"] else list/Nil) in
+    let pass-extra = case pass-notes of list/Nil -> ""; other -> " (" <> join ", " pass-notes <> ")" in
+    let fail-extra = if tmo > 0 then " (" <> nat-to-string tmo <> " timed out)" else ""
+        skip-extra = if skip > 0 then ", " <> nat-to-string skip <> " skipped" else ""
+        final-fails = render-final-failures cfg results
+        header-fails = if length final-fails > 0 then "------------\n" <> final-fails else ""
+    in concat-all [
+      header-fails,
+      "------------\n",
+      label, " [", format-duration-s total-ms, "] ",
+      nat-to-string run, " tests run: ",
+      nat-to-string pass, " passed", pass-extra, ", ",
+      nat-to-string fail, " failed", fail-extra, skip-extra, "\n"
+    ]
+
+xml-escape-chars: list/List Char -> list/List String -> String
+xml-escape-chars cs acc = case cs of
+  list/Nil -> concat-all (reverse acc)
+  list/Cons ch rest ->
+    let code = code ch in
+    let piece = if code == 38 then "&amp;"
+                else if code == 60 then "&lt;"
+                else if code == 62 then "&gt;"
+                else if code == 34 then "&quot;"
+                else if code == 39 then "&apos;"
+                else pack [ch] in
+    xml-escape-chars rest (list/Cons piece acc)
+
+xml-escape: String -> String
+xml-escape s = xml-escape-chars (unpack s) list/Nil
+
+render-junit-case: TestResult -> String
+render-junit-case r =
+  let t = r.test in
+  let cls = xml-escape t.module-name in
+  let nm = xml-escape t.display-name in
+  let tm = format-duration-plain r.ms in
+  let body = case r.outcome of
+        OutcomePass -> ""
+        OutcomeFlaky -> ""
+        OutcomeSkip reason -> case reason of
+          Some msg -> "      <skipped message=\"" <> xml-escape msg <> "\"/>\n"
+          None -> "      <skipped/>\n"
+        OutcomeFail detail -> "      <failure message=\"" <> xml-escape detail <> "\">" <> xml-escape (r.stderr <> r.stdout) <> "</failure>\n"
+        OutcomeTimeout ms -> "      <failure type=\"timeout\" message=\"timed out after " <> nat-to-string ms <> "ms\"/>\n" in
+  let so = if length r.stdout > 0 then "      <system-out>" <> xml-escape r.stdout <> "</system-out>\n" else ""
+      se = if length r.stderr > 0 then "      <system-err>" <> xml-escape r.stderr <> "</system-err>\n" else ""
+      inner = body <> so <> se
+  in if length inner == 0 then
+    "    <testcase classname=\"" <> cls <> "\" name=\"" <> nm <> "\" time=\"" <> tm <> "\"/>\n"
+  else
+    "    <testcase classname=\"" <> cls <> "\" name=\"" <> nm <> "\" time=\"" <> tm <> "\">\n" <> inner <> "    </testcase>\n"
+
+render-junit-cases: list/List TestResult -> String
+render-junit-cases rs = case rs of
+  list/Nil -> ""
+  list/Cons r rest -> render-junit-case r <> render-junit-cases rest
+
+render-junit-xml: RunSummary -> Nat -> list/List TestResult -> String
+render-junit-xml sm total-ms results = case sm of
+  MkRunSummary run pass flaky slow fail tmo skip ->
+    let total = run + skip in
+    concat-all [
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+      "<testsuites name=\"cinch-test\" tests=\"", nat-to-string total,
+      "\" failures=\"", nat-to-string fail,
+      "\" skipped=\"", nat-to-string skip,
+      "\" time=\"", format-duration-plain total-ms, "\">\n",
+      "  <testsuite name=\"cinch\" tests=\"", nat-to-string total,
+      "\" failures=\"", nat-to-string fail,
+      "\" skipped=\"", nat-to-string skip,
+      "\" time=\"", format-duration-plain total-ms, "\">\n",
+      render-junit-cases results,
+      "  </testsuite>\n",
+      "</testsuites>\n"
+    ]
+
+outcome-status-string: TestOutcomeKind -> String
+outcome-status-string k = case k of
+  OutcomePass -> "pass"
+  OutcomeFlaky -> "flaky"
+  OutcomeFail _ -> "fail"
+  OutcomeTimeout _ -> "timeout"
+  OutcomeSkip _ -> "skip"
+
+outcome-detail-json: TestOutcomeKind -> Json
+outcome-detail-json k = case k of
+  OutcomeFail d -> JStr d
+  OutcomeTimeout ms -> JStr ("timeout after " <> nat-to-string ms <> "ms")
+  OutcomeSkip (Some r) -> JStr r
+  other -> JNull
+
+test-u64-to-int: U64 -> Int
+test-u64-to-int w = case checked-u64-to-i64 w of
+  Some i -> from-i64 i
+  None ->
+    let hi = mul (u32-to-nat (wrapping-u64-to-u32 (wrapping-shr-u64 w 32))) 4294967296
+        lo = u32-to-nat (wrapping-u64-to-u32 w)
+    in to-int (add hi lo)
+
+result-to-json: TestResult -> Json
+result-to-json r =
+  let t = r.test in
+  JObj "module" (JStr t.module-name)
+  (JObj "name" (JStr t.display-name)
+  (JObj "status" (JStr (outcome-status-string r.outcome))
+  (JObj "detail" (outcome-detail-json r.outcome)
+  (JObj "duration_ms" (JNum (to-int r.ms))
+  (JObj "attempts" (JNum (to-int r.attempts))
+  (JObj "slow" (JBool r.slow)
+  (JObj "exit_code" (JNum (test-u64-to-int r.exit))
+  (JObj "tags" (json-str-list t.spec.tags)
+  (JObj "stdout" (JStr r.stdout)
+  (JObj "stderr" (JStr r.stderr) JObjEnd))))))))))
+
+results-to-json: list/List TestResult -> Json
+results-to-json rs = case rs of
+  list/Nil -> JArrEnd
+  list/Cons r rest -> JArr (result-to-json r) (results-to-json rest)
+
+render-json-report: RunSummary -> Nat -> Nat -> list/List TestResult -> Bytes
+render-json-report sm compile-ms total-ms results = case sm of
+  MkRunSummary run pass flaky slow fail tmo skip ->
+    let doc = (JObj "compile_ms" (JNum (to-int compile-ms))
+          (JObj "duration_ms" (JNum (to-int total-ms))
+          (JObj "summary" (
+            JObj "run" (JNum (to-int run))
+            (JObj "passed" (JNum (to-int pass))
+            (JObj "flaky" (JNum (to-int flaky))
+            (JObj "slow" (JNum (to-int slow))
+            (JObj "failed" (JNum (to-int fail))
+            (JObj "timed_out" (JNum (to-int tmo))
+            (JObj "skipped" (JNum (to-int skip)) JObjEnd)))))))
+          (JObj "tests" (results-to-json results) JObjEnd)))) in
+    case from-bytes (canonical-bytes doc) of
+      Some s -> to-bytes (s <> "\n")
+      None -> canonical-bytes doc
+
+write-optional-reports: TestCliConfig -> RunSummary -> Nat -> Nat -> list/List TestResult -> [IO] Unit
+write-optional-reports cfg sm compile-ms total-ms results =
+  case (case cfg.junit-path of
+    None -> ()
+    Some p -> case write (from-string p) (to-bytes (render-junit-xml sm total-ms results)) of _ -> ()) of
+    _ -> case cfg.json-path of
+      None -> ()
+      Some p -> case write (from-string p) (render-json-report sm compile-ms total-ms results) of _ -> ()
+
+-- ------------------------------------------------------------------
+-- Top-level suite execution entry point
+-- ------------------------------------------------------------------
+
+run-test-suite: TestCliConfig -> String -> Nat -> list/List DiscoveredTest -> [IO] Int
+run-test-suite cfg executable compile-ms all-tests =
+  case parse-all-filter-exprs cfg.filter-exprs list/Nil of
+    Err msg -> case ioWrite (to-bytes ("cinch test: filter error: " <> msg <> "\n")) of _ -> 2
+    Ok exprs ->
+      let selected = filter-discovered-tests cfg exprs all-tests 0 in
+      let (pars, sers, skips) = partition-runnable cfg.run-ignored selected in
+      let total-selected = length-nat selected in
+      let header = case cfg.format of
+            FormatJson -> ""
+            FormatHuman ->
+              let col = cfg.color
+                  badge = ansi-wrap col "1;34" "    Starting"
+              in concat-all [badge, " ", nat-to-string total-selected, " tests across ", nat-to-string cfg.jobs, " worker(s) (compiled in ", format-duration-plain compile-ms, "s)\n"] in
+      case ioWrite (to-bytes header) of
+        _ ->
+          let prog = from-string executable
+              exe-path = if is-absolute prog then prog else from-string ("./" <> executable)
+          in case monotonic-ns of
+            t0 ->
+              case run-waves exe-path cfg cfg.jobs pars 0 list/Nil of
+                (par-res, fails1) ->
+                  case run-waves exe-path cfg 1 sers fails1 par-res of
+                    (all-ran, fails2) ->
+                      case report-skips cfg skips of
+                        _ -> case monotonic-ns of
+                          t1 ->
+                            let total-ms = case checked-from-i64 (wrapping-u64-to-i64 (div-u64 (saturating-sub-u64 t1 t0) 1000000)) of Some n -> n; None -> 0 in
+                            let all-results = all-ran <> skips
+                                sm = tally-results all-results (MkRunSummary 0 0 0 0 0 0 0)
+                            in case write-optional-reports cfg sm compile-ms total-ms all-results of
+                              _ ->
+                                let final-out = case cfg.format of
+                                      FormatJson -> render-json-report sm compile-ms total-ms all-results
+                                      FormatHuman -> to-bytes (render-human-summary cfg sm total-ms all-results) in
+                                case ioWrite final-out of
+                                  _ -> if fails2 == 0 then 0 else 1
+
+-- Mutant/test cross products use the same isolated-process pool, timeout
+-- classification, ignored/serial handling and should-fail semantics as test.
+mutation-cases: list/List Nat -> list/List DiscoveredTest -> list/List (Nat, DiscoveredTest)
+mutation-cases ids tests = concat-map (\ident -> map (\test -> (ident, test)) tests) ids
+
+spawn-mutation-wave: Path -> TestCliConfig -> list/List (Nat, DiscoveredTest) -> [IO] list/List (Nat, SpawnedTest)
+spawn-mutation-wave executable cfg cases = case cases of
+  [] -> []
+  (ident, test) : rest ->
+    case spawn-one-test-env executable cfg test 1 1 [("CINCH_MUTANT_ID", nat-to-string ident)] of
+      child -> (ident, child) : spawn-mutation-wave executable cfg rest
+
+reap-mutation-wave: TestCliConfig -> list/List (Nat, SpawnedTest) -> [IO] list/List (Nat, TestResult)
+reap-mutation-wave cfg children = case children of
+  [] -> []
+  (ident, child) : rest -> case reap-spawned cfg child of
+    result -> (ident, result) : reap-mutation-wave cfg rest
+
+#[decreases(fuel)]
+mutation-waves-f: Nat -> Path -> TestCliConfig -> Nat -> list/List (Nat, DiscoveredTest) -> [IO] list/List (Nat, TestResult)
+mutation-waves-f fuel executable cfg width cases =
+  if fuel == 0 then []
+  else case cases of
+    [] -> []
+    _ -> case split-at (if width == 0 then 1 else width) cases of
+      (batch, remaining) -> case spawn-mutation-wave executable cfg batch of
+        children -> case reap-mutation-wave cfg children of
+          results -> results <> mutation-waves-f (fuel - 1) executable cfg width remaining
+
+mutation-waves: Path -> TestCliConfig -> Nat -> list/List (Nat, DiscoveredTest) -> [IO] list/List (Nat, TestResult)
+mutation-waves executable cfg width cases =
+  mutation-waves-f (length-nat cases + 1) executable cfg width cases
+
+mutation-status: Nat -> list/List (Nat, TestResult) -> String -> String
+mutation-status ident results prior = case results of
+  [] -> prior
+  (actual, result) : rest ->
+    if actual /= ident then mutation-status ident rest prior
+    else
+      let status = case result.outcome of
+            OutcomeTimeout _ -> "timed_out"
+            OutcomeFail detail -> if string-starts-with "failed to " detail then "error" else "killed"
+            _ -> "survived" in
+      let next = if prior == "error" || status == "error" then "error"
+                 else if prior == "timed_out" || status == "timed_out" then "timed_out"
+                 else if prior == "killed" || status == "killed" then "killed"
+                 else "survived" in
+      mutation-status ident rest next
+
+mutation-statuses: list/List Nat -> list/List (Nat, TestResult) -> list/List (Nat, String)
+mutation-statuses ids results = map (\ident -> (ident, mutation-status ident results "survived")) ids
+
+run-mutation-suite: TestCliConfig -> Path -> list/List Nat -> list/List DiscoveredTest -> [IO] list/List (Nat, String)
+run-mutation-suite cfg executable ids tests =
+  let (parallel, serial, skipped) = partition-runnable cfg.run-ignored tests in
+  if length-nat parallel + length-nat serial == 0 then map (\ident -> (ident, "error")) ids
+  else case mutation-waves executable cfg cfg.jobs (mutation-cases ids parallel) of
+    parallel-results -> case mutation-waves executable cfg 1 (mutation-cases ids serial) of
+      serial-results -> mutation-statuses ids (parallel-results <> serial-results)

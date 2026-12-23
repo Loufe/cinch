@@ -18,19 +18,10 @@
 //! `CINCH_HEAP_LIMIT`, or the stack overflowing) name the source that was
 //! too big instead of failing the sweep.
 //!
-//! The default corpus is BOUNDED: the `prim` acceptance fixtures (which
-//! carry the attribute, `prim` body and tick lexemes this rung adds), the
-//! smallest prelude modules that exercise layout, and the synthetic
-//! sources. The whole-prelude sweep the ladder's contract asks for is
-//! `the_whole_prelude_lexes_and_agrees_with_the_compiler` below, marked
-//! `#[ignore]` because it is not green yet: it runs the same assertions
-//! over every prelude module, both example trees, the toolkit and the
-//! synthetics, one bounded run per source, and the sweep stops at
-//! `prelude/Data/BigDecimal.cinch`, where the compiled program dies on
-//! SIGSEGV with no diagnostic (a runtime crash, not a `LexedFail`). Run it
-//! with:
-//!
-//!   cargo test --test bootstrap_lexer -- --ignored --nocapture
+//! The bounded corpus covers primitive declarations, layout, attributes,
+//! tick names and multibyte lookahead under each supported line ending.
+//! The full sweep also checks the standard library and both example trees.
+//! Run both with `cargo test --test bootstrap_lexer`.
 //!
 //! The program is a real artifact, built through `cinch::driver` and run
 //! with its project directory as the working directory (it reads and writes
@@ -47,26 +38,22 @@ const RUN: &str = include_str!("../../compiler/programs/Run.Lex.cinch");
 
 /// A synthetic source exercising every attribute form whose raw inner
 /// text the compiler's own `Attr` token reconstructs exactly.
-const ATTRS: &str = "module M where\n  #[inline]\n  f :: Nat -> Nat\n  #[weight(3)]\n  g :: Nat -> Nat\n  #[repr(C)]\n  h :: Nat -> Nat\n  #[flag=true]\n  i :: Nat -> Nat\n  #[trim=on ]\n  j :: Nat -> Nat\n  f = 1\n  g = 2\n  h = 3\n  i = 4\n  j = 5\n";
+fn attrs_src() -> &'static str { common::cinch_corpus::source("bootstrap_lexer", "attrs") }
 
 /// Quoted delimiters cannot terminate the outer attribute or swallow the declaration.
-const QUOTED_ATTRS: &str = r#"module M where
-  #[tag="déjà ] vu"]
-  #[ignore="quote: \" then ] and slash: \\" ]
-  #[test(tag="still inside ) ]")]
-  sample :: Unit -> Int
-  sample _ = 0
-"#;
+fn quoted_attrs_src() -> &'static str {
+    common::cinch_corpus::source("bootstrap_lexer", "quoted_attrs")
+}
 
 /// A synthetic source exercising the tick lexeme's name forms beside the
 /// `Char` literal form.
-const TICKS: &str = "module M where\n  f :: Nat -> Nat\n  f n = n\n  'a'\n  'name\n  ''Nat\n  'b\n  g :: Nat -> Nat\n  g n = n\n";
+fn ticks_src() -> &'static str { common::cinch_corpus::source("bootstrap_lexer", "ticks") }
 
 /// A synthetic source exercising the sigil identifier rule (amendment
 /// section 8): `!` and `?` continue a name in any position and in any run,
 /// never start one, end the minus context like a letter, and a `!` tight
 /// before a token tree stays the macro invocation's bang.
-const SIGILS: &str = "module M where\n  print! :: Int -> Int\n  print! x = x\n  empty? :: List Int -> Bool\n  empty? xs = case xs of Nil -> True; Cons _ _ -> False\n  read!? :: Int -> Int\n  read!? x = x\n  if? :: Int -> Bool\n  if? n = n == 0\n  bang :: Int\n  bang = x!\n  probe! :: Int\n  probe!=3\n  spaced :: Bool\n  spaced = 1 != 2\n  macro-call :: Int\n  macro-call = id!(1)\n  named-bang :: Int\n  named-bang = id! 2 + (!)\n  sigil-dash :: Int\n  sigil-dash = x!-y\n";
+fn sigils_src() -> &'static str { common::cinch_corpus::source("bootstrap_lexer", "sigils") }
 
 /// Escape a spelling's `\` and newline characters as `\\` and `\n`,
 /// matching `Text.Lex.render-token` (one token per rendered line).
@@ -109,23 +96,23 @@ fn canon(tok: &cinch::lexer::Token) -> String {
         Tok::SymLit(s) => ("sym", s.clone()),
         Tok::TypeNameLit(s) => ("typename", s.clone()),
         Tok::Attr { name, args } => ("attr", attr_spelling(name, args)),
+        Tok::InnerAttr { name, args } => ("inner-attr", attr_spelling(name, args)),
         Tok::Fragment(s) => ("frag", s.clone()),
+        // A raw syntax island: its verbatim parts, with each `${...}` hole elided.
+        Tok::Island(island) => ("island", island.parts.iter().map(|(part, _)| part.as_str()).collect::<Vec<_>>().join("${}")),
         Tok::Module => ("kw", "module".into()),
         Tok::Where => ("kw", "where".into()),
         Tok::Data => ("kw", "data".into()),
-        Tok::Record => ("kw", "record".into()),
         Tok::Codata => ("kw", "codata".into()),
         Tok::Effect => ("kw", "effect".into()),
         Tok::Signature => ("kw", "signature".into()),
         Tok::Instance => ("kw", "instance".into()),
-        Tok::Implicit => ("kw", "implicit".into()),
         Tok::Import => ("kw", "import".into()),
         Tok::As => ("kw", "as".into()),
         Tok::TypeKw => ("kw", "type".into()),
         Tok::Opaque => ("kw", "opaque".into()),
         Tok::Forall => ("kw", "forall".into()),
         Tok::Sigma => ("kw", "Sigma".into()),
-        Tok::Using => ("kw", "using".into()),
         Tok::In => ("kw", "in".into()),
         Tok::Let => ("kw", "let".into()),
         Tok::Letrec => ("kw", "letrec".into()),
@@ -134,31 +121,20 @@ fn canon(tok: &cinch::lexer::Token) -> String {
         Tok::Else => ("kw", "else".into()),
         Tok::Case => ("kw", "case".into()),
         Tok::Of => ("kw", "of".into()),
+        Tok::Try => ("kw", "try".into()),
+        Tok::Catch => ("kw", "catch".into()),
         Tok::Do => ("kw", "do".into()),
         Tok::Handle => ("kw", "handle".into()),
         Tok::With => ("kw", "with".into()),
-        Tok::Rewrite => ("kw", "rewrite".into()),
-        Tok::Target => ("kw", "target".into()),
-        Tok::Justify => ("kw", "justify".into()),
-        Tok::MatchKw => ("kw", "match".into()),
-        Tok::Replace => ("kw", "replace".into()),
-        Tok::Require => ("kw", "require".into()),
-        Tok::Upgrade => ("kw", "upgrade".into()),
         Tok::Prim => ("kw", "prim".into()),
         Tok::Law => ("kw", "law".into()),
-        Tok::Contract => ("kw", "contract".into()),
-        Tok::To => ("kw", "to".into()),
-        Tok::Generate => ("kw", "generate".into()),
-        Tok::QuoteDecls => ("kw", "quoteDecls".into()),
         Tok::Foreign => ("kw", "foreign".into()),
         Tok::Export => ("kw", "export".into()),
         Tok::Ccall => ("kw", "ccall".into()),
         Tok::Component => ("kw", "component".into()),
         Tok::Proof => ("kw", "proof".into()),
         Tok::Spec => ("kw", "spec".into()),
-        Tok::Stage => ("kw", "stage".into()),
         Tok::Corec => ("kw", "corec".into()),
-        Tok::Macro => ("kw", "macro".into()),
         Tok::Infix => ("kw", "infix".into()),
         Tok::Infixl => ("kw", "infixl".into()),
         Tok::Infixr => ("kw", "infixr".into()),
@@ -166,13 +142,18 @@ fn canon(tok: &cinch::lexer::Token) -> String {
         Tok::Own => ("kw", "own".into()),
         Tok::Return => ("kw", "return".into()),
         Tok::Resume => ("kw", "resume".into()),
-        Tok::ColonColon => ("punct", "::".into()),
+        Tok::Meta => ("kw", "meta".into()),
+        Tok::Fact => ("kw", "fact".into()),
+        Tok::Colon => ("colon", ":".into()),
+        Tok::QualSlash => ("qualslash", "/".into()),
+        Tok::ProjDot => ("projdot", ".".into()),
+        Tok::OpticDot => ("opticdot", ".".into()),
         Tok::Arrow => ("punct", "->".into()),
         Tok::LArrow => ("punct", "<-".into()),
+        Tok::LArrowOpt => ("larrowopt", "<-?".into()),
         Tok::Darrow => ("punct", "=>".into()),
         Tok::LQuote => ("punct", "[|".into()),
         Tok::RQuote => ("punct", "|]".into()),
-        Tok::DollarParen => ("punct", "$(".into()),
         Tok::MultZero => ("punct", "%0".into()),
         Tok::MultOne => ("punct", "%1".into()),
         Tok::MultAff => ("punct", "%aff".into()),
@@ -245,32 +226,33 @@ fn bounded_corpus(root: &Path) -> Vec<(String, String)> {
     for rel in [
         "tests/fixtures/prim/bodies.cinch",
         "tests/fixtures/prim/laws.cinch",
-        "prelude/Relation/Eq.cinch",
-        "prelude/Data/Compose.cinch",
-        "prelude/Data/Ordering.cinch",
+        "../packages/stdlib/relation/eq.cinch",
+        "../packages/stdlib/data/compose.cinch",
+        "../packages/stdlib/data/ordering.cinch",
     ] {
         corpus.push(real(root, rel));
     }
-    corpus.push(("synthetic-attrs.cinch".into(), ATTRS.to_string()));
-    corpus.push(("synthetic-ticks.cinch".into(), TICKS.to_string()));
-    corpus.push(("synthetic-sigils.cinch".into(), SIGILS.to_string()));
+    corpus.push(("synthetic-attrs.cinch".into(), attrs_src().to_string()));
+    corpus.push(("synthetic-ticks.cinch".into(), ticks_src().to_string()));
+    corpus.push(("synthetic-sigils.cinch".into(), sigils_src().to_string()));
+    let scalars = common::cinch_corpus::source("bootstrap_lexer", "scalar_lookahead");
+    for (name, ending) in [("lf", "\n"), ("crlf", "\r\n"), ("cr", "\r")] {
+        corpus.push((format!("scalars-{name}.cinch"), scalars.replace('\n', ending)));
+    }
     corpus
 }
 
 /// The whole corpus: every prelude module, both example trees, the `prim`
-/// fixtures, the toolkit the program ships, and the synthetics.
+/// fixtures, and the synthetics.
 fn whole_corpus(root: &Path) -> Vec<(String, String)> {
     let mut corpus = Vec::new();
-    collect(&root.join("prelude"), &mut corpus);
+    collect(&root.join("../packages/stdlib"), &mut corpus);
     collect(&root.join("../examples/compiler"), &mut corpus);
     collect(&root.join("../examples/source"), &mut corpus);
     collect(&root.join("tests/fixtures/prim"), &mut corpus);
-    for (name, src) in common::TOOLKIT.iter() {
-        corpus.push((format!("toolkit/{name}"), (*src).to_string()));
-    }
-    corpus.push(("synthetic-attrs.cinch".into(), ATTRS.to_string()));
-    corpus.push(("synthetic-ticks.cinch".into(), TICKS.to_string()));
-    corpus.push(("synthetic-sigils.cinch".into(), SIGILS.to_string()));
+    corpus.push(("synthetic-attrs.cinch".into(), attrs_src().to_string()));
+    corpus.push(("synthetic-ticks.cinch".into(), ticks_src().to_string()));
+    corpus.push(("synthetic-sigils.cinch".into(), sigils_src().to_string()));
     corpus.sort_by(|a, b| a.0.cmp(&b.0));
     corpus
 }
@@ -300,14 +282,12 @@ fn run_program(exe: &Path, dir: &Path, label: &str) -> i32 {
 /// how many sources the two agreed on. `min_compared` is the floor this test
 /// insists on, so a corpus that silently shrank fails rather than passes.
 fn lex_and_compare(tag: &str, corpus: &[(String, String)], min_compared: usize) -> usize {
-    // The project: the toolkit (the program imports `Text.Lex` and
-    // `Text.Builder` from it) and the driver program itself. Each source
+    // The project: the driver program itself (it imports `text/lex` and
+    // `text/builder` from the base library). Each source
     // goes in a `corpus/` subdirectory and is named by `corpus.txt`: the
     // compiler indexes only the entry directory, so a corpus source is data
     // for the lexer, never a module it compiles.
-    let mut proj: Vec<(&str, &str)> = common::TOOLKIT.iter().map(|(n, s)| (*n, *s)).collect();
-    proj.push(("Main.cinch", RUN));
-    let dir = common::project(tag, &proj);
+    let dir = common::project(tag, &[("Main.cinch", RUN)]);
     std::fs::create_dir_all(dir.join("corpus")).unwrap();
     let exe = common::build_executable(&dir, "Main.cinch", "program")
         .unwrap_or_else(|e| panic!("build Run.Lex: {e}"));
@@ -355,7 +335,7 @@ fn lexer_reads_the_corpus_and_agrees_with_the_compiler() {
 
 #[test]
 fn quoted_attribute_delimiters_agree_with_the_seed() {
-    let source = [("quoted-attributes.cinch".to_string(), QUOTED_ATTRS.to_string())];
+    let source = [("quoted-attributes.cinch".to_string(), quoted_attrs_src().to_string())];
     assert_eq!(lex_and_compare("lexer-quoted-attrs", &source, 1), 1);
 }
 
@@ -368,9 +348,9 @@ fn unterminated_assignment_attributes_return_a_lexical_error() {
     let exe = common::build_executable(&dir, "Main.cinch", "program")
         .unwrap_or_else(|e| panic!("build Run.Lex: {e}"));
     let cases = [
-        ("open-string.cinch", r#"#[tag="foo]"#),
-        ("closed-string.cinch", r#"#[tag="foo]""#),
-        ("unquoted.cinch", "#[timeout=100"),
+        ("open-string.cinch", common::cinch_corpus::source("bootstrap_lexer", "unterminated_assignment_attributes_return_a_lexical_error")),
+        ("closed-string.cinch", common::cinch_corpus::source("bootstrap_lexer", "unterminated_assignment_attributes_return_a_lexical_error_2")),
+        ("unquoted.cinch", common::cinch_corpus::source("bootstrap_lexer", "unterminated_assignment_attributes_return_a_lexical_error_3")),
     ];
     let mut listing = String::new();
     for (name, source) in cases {
@@ -408,7 +388,7 @@ fn unterminated_assignment_attributes_return_a_lexical_error() {
 }
 
 /// The whole-prelude sweep the ladder's contract asks for: every prelude
-/// module (55 and up), both example trees, the `prim` fixtures, the toolkit
+/// module (55 and up), both example trees, the `prim` fixtures
 /// and the synthetics, one bounded program run per source.
 #[test]
 fn the_whole_prelude_lexes_and_agrees_with_the_compiler() {
@@ -425,11 +405,9 @@ fn the_whole_prelude_lexes_and_agrees_with_the_compiler() {
 /// compiler's own reading of the same sources.
 #[test]
 fn the_self_hosting_forms_lex_to_carrying_tokens() {
-    let mut proj: Vec<(&str, &str)> = common::TOOLKIT.iter().map(|(n, s)| (*n, *s)).collect();
-    proj.push(("Main.cinch", RUN));
-    let dir = common::project("lexer-forms", &proj);
-    std::fs::write(dir.join("attrs.cinch"), ATTRS).unwrap();
-    std::fs::write(dir.join("ticks.cinch"), TICKS).unwrap();
+    let dir = common::project("lexer-forms", &[("Main.cinch", RUN)]);
+    std::fs::write(dir.join("attrs.cinch"), attrs_src()).unwrap();
+    std::fs::write(dir.join("ticks.cinch"), ticks_src()).unwrap();
     std::fs::write(dir.join("corpus.txt"), "attrs.cinch\nticks.cinch\nMain.cinch\n").unwrap();
     let exe = common::build_executable(&dir, "Main.cinch", "program")
         .unwrap_or_else(|e| panic!("build Run.Lex: {e}"));
@@ -442,13 +420,13 @@ fn the_self_hosting_forms_lex_to_carrying_tokens() {
     for want in ["attr:inline@", "attr:weight(3)@", "attr:repr(C)@", "attr:flag=true@", "attr:trim=on@"] {
         assert!(attrs.contains(want), "attrs.cinch must render `{want}`:\n{attrs}");
     }
-    for want in ["char:a@", "sym:name@", "typename:Nat@", "sym:b@"] {
+    for want in ["char:a@", "sym:name@", common::cinch_corpus::source("bootstrap_lexer", "the_self_hosting_forms_lex_to_carrying_tokens"), "sym:b@"] {
         assert!(ticks.contains(want), "ticks.cinch must render `{want}`:\n{ticks}");
     }
 
     // The carried text is the compiler's own (`Attr`'s inner text, the tick
     // names), not merely present: both streams agree token for token.
-    for (name, src) in [("attrs.cinch", ATTRS), ("ticks.cinch", TICKS)] {
+    for (name, src) in [("attrs.cinch", attrs_src()), ("ticks.cinch", ticks_src())] {
         if let Some(exp) = expected_stream(src) {
             let got = std::fs::read_to_string(dir.join(format!("{name}.lex"))).unwrap();
             assert_eq!(got.strip_suffix('\n').unwrap_or(&got), exp, "{name}: drifts from the compiler's");

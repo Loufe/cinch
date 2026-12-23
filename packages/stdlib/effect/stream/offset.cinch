@@ -1,0 +1,87 @@
+import data/bytes
+import data/machine
+import data/option hiding (from-list)
+import data/result hiding (from, map)
+import effect/stream (ByteWriter, InvalidCount, StreamError)
+-- | Positional writers and sequential views beginning at an arbitrary byte offset.
+-- A positional callback returns its advanced sink even when a write fails.
+import effect/stream as stream
+
+export ByteWriterAt, writer-at, stream-write-at
+export Writer, writer, position, outer
+export seek-start, seek-current, write-at, write, stream-writer
+
+-- | A sink addressed by absolute offset, with explicit continuation state.
+data ByteWriterAt
+  | WriteAt: (U64 -> Bytes -> [IO] (Result StreamError U64, ByteWriterAt)) -> ByteWriterAt
+
+-- | Wrap a positional callback reporting the count accepted and the next sink.
+writer-at: (U64 -> Bytes -> [IO] (Result StreamError U64, ByteWriterAt)) -> ByteWriterAt
+writer-at step = WriteAt step
+
+-- | Submit bytes at an absolute offset. Empty writes preserve the sink, and
+-- an invalid reported count returns an error together with the advanced sink.
+stream-write-at: ByteWriterAt -> U64 -> Bytes -> [IO] (Result StreamError U64, ByteWriterAt)
+stream-write-at sink at bytes =
+  let blen = wrapping-i64-to-u64 (len-i64 bytes) in
+  if eq-u64 blen 0 then (Ok 0, sink) else case sink of
+    WriteAt step -> case step at bytes of
+      (Err error, next) -> (Err error, next)
+      (Ok n, next) -> if le-u64 n blen then (Ok n, next)
+        else (Err (InvalidCount blen n), next)
+
+-- | A base offset and relative sequential cursor over a positional sink.
+data Writer
+  | Offset: ByteWriterAt -> U64 -> U64 -> Writer
+
+-- | Start a sequential writer at relative position zero.
+writer: ByteWriterAt -> U64 -> Writer
+writer sink base = Offset sink base 0
+
+-- | Current position relative to the base.
+position: Writer -> U64
+position writer = case writer of Offset sink base pos -> pos
+
+-- | Recover the latest sink continuation and its original base offset.
+outer: Writer -> (ByteWriterAt, U64)
+outer writer = case writer of Offset sink base pos -> (sink, base)
+
+-- | Set an absolute position within the view.
+seek-start: Writer -> U64 -> Writer
+seek-start writer pos = case writer of Offset sink base previous -> Offset sink base pos
+
+-- | Checked addition of a signed 64-bit delta to an unsigned 64-bit position.
+checked-add-u64-i64: U64 -> I64 -> Option U64
+checked-add-u64-i64 pos delta =
+  if ge-i64 delta 0 then checked-add-u64 pos (wrapping-i64-to-u64 delta)
+  else checked-sub-u64 pos (wrapping-neg-u64 (wrapping-i64-to-u64 delta))
+
+-- | Move the cursor by a signed distance. Underflow or overflow returns None.
+seek-current: Writer -> I64 -> Option Writer
+seek-current writer delta = case checked-add-u64-i64 (position writer) delta of
+  Some next -> Some (seek-start writer next)
+  None -> None
+
+-- | Write at a relative offset, preserving the cursor and retaining the advanced sink.
+write-at: Writer -> U64 -> Bytes -> [IO] (Result StreamError U64, Writer)
+write-at writer at bytes = case writer of
+  Offset sink base pos -> case checked-add-u64 base at of
+    None -> (Err (InvalidCount base at), writer)
+    Some abs -> case stream-write-at sink abs bytes of
+      (result, next) -> (result, Offset next base pos)
+
+-- | Advance the cursor by the accepted count. On an error the cursor stays at
+-- the last confirmed position while the sink continues from its returned state.
+write: Writer -> Bytes -> [IO] (Result StreamError U64, Writer)
+write writer bytes =
+  let pos = position writer in case write-at writer pos bytes of
+    (Err error, next) -> (Err error, next)
+    (Ok n, next) -> case checked-add-u64 pos n of
+      None -> (Err (InvalidCount pos n), next)
+      Some next-pos -> (Ok n, seek-start next next-pos)
+
+-- | Adapt an offset writer to generic streaming and full-write retry operations.
+#[diverges]
+stream-writer: Writer -> ByteWriter
+stream-writer writer = stream/writer (\bytes -> case write writer bytes of
+  (result, next) -> (result, stream-writer next))

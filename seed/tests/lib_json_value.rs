@@ -9,24 +9,24 @@ fn run(source: &str) {
     for (name, contents) in [
         (
             "Text.Json.Binary32",
-            include_str!("../prelude/Text/Json/Binary32.cinch"),
+            include_str!("../../packages/stdlib/text/json/binary32.cinch"),
         ),
         (
             "Text.Json.Value",
-            include_str!("../prelude/Text/Json/Value.cinch"),
+            include_str!("../../packages/stdlib/text/json/value.cinch"),
         ),
-        ("Data.Array", include_str!("../prelude/Data/Array.cinch")),
+        ("Data.Array", include_str!("../../packages/stdlib/data/array.cinch")),
         (
             "Data.Bytes.Word",
-            include_str!("../prelude/Data/Bytes/Word.cinch"),
+            include_str!("../../packages/stdlib/data/bytes/word.cinch"),
         ),
         (
             "Data.Unicode.Kernel",
-            include_str!("../prelude/Data/Unicode/Kernel.cinch"),
+            include_str!("../../packages/stdlib/data/unicode/kernel.cinch"),
         ),
         (
             "Data.Unicode.Tables",
-            include_str!("../prelude/Data/Unicode/Tables.cinch"),
+            include_str!("../../packages/stdlib/data/unicode/tables.cinch"),
         ),
     ] {
         std::fs::write(directory.path().join(format!("{name}.cinch")), contents).unwrap();
@@ -100,19 +100,13 @@ fn json_value_buffers_positions_and_chunk_boundaries_are_independent() {
 /// Every public/private declaration and constructor owns canonical standard-library documentation.
 #[test]
 fn json_value_declarations_have_canonical_documentation() {
-    let source = include_str!("../prelude/Text/Json/Value.cinch");
-    let parsed = cinch::cinchdoc::parse_source(
-        source,
-        Some("Text.Json.Value"),
-        "Text.Json.Value",
-        None,
-        false,
-    )
+    let source = include_str!("../../packages/stdlib/text/json/value.cinch");
+    let parsed = common::stage3_cli::doc_extract(source, Some("Text.Json.Value"), "Text.Json.Value")
     .unwrap();
     assert!(parsed.doc.is_some());
     assert!(parsed.diagnostics.is_empty() && parsed.orphans.is_empty());
     let mut declarations = Vec::new();
-    cinch::cinchdoc::flatten(&parsed.declarations, &mut declarations);
+    common::stage3_cli::doc_flatten(&parsed.declarations, &mut declarations);
     for declaration in declarations {
         let doc = declaration
             .doc
@@ -150,31 +144,31 @@ fn rust_json_kernels_compile_for_wasm_arm_and_big_endian_targets() {
         for (name, contents) in [
             (
                 "Text.Json.Binary32",
-                include_str!("../prelude/Text/Json/Binary32.cinch"),
+                include_str!("../../packages/stdlib/text/json/binary32.cinch"),
             ),
             (
                 "Text.Json.Value",
-                include_str!("../prelude/Text/Json/Value.cinch"),
+                include_str!("../../packages/stdlib/text/json/value.cinch"),
             ),
-            ("Data.Array", include_str!("../prelude/Data/Array.cinch")),
+            ("Data.Array", include_str!("../../packages/stdlib/data/array.cinch")),
             (
                 "Data.Bytes.Word",
-                include_str!("../prelude/Data/Bytes/Word.cinch"),
+                include_str!("../../packages/stdlib/data/bytes/word.cinch"),
             ),
             (
                 "Data.Unicode.Kernel",
-                include_str!("../prelude/Data/Unicode/Kernel.cinch"),
+                include_str!("../../packages/stdlib/data/unicode/kernel.cinch"),
             ),
             (
                 "Data.Unicode.Tables",
-                include_str!("../prelude/Data/Unicode/Tables.cinch"),
+                include_str!("../../packages/stdlib/data/unicode/tables.cinch"),
             ),
         ] {
             std::fs::write(project.join(format!("{name}.cinch")), contents).unwrap();
         }
         std::fs::write(
             project.join("Main.cinch"),
-            "-- | Reachable public JSON value scanning and float conversion paths for foreign targets.\nmodule Main where\n  import Text.Json.Value\n  import Data.Bytes\n  import Data.Machine\n  import Data.Nat\n  import Data.Result\n\n  -- | Exercise public 16-byte SIMD classification and hex-float rounding paths across targets.\n  main :: Int\n  main =\n    let input = bytes-new 32 in\n    let quoted = json-quote-bytes input True in\n    let parsed = json-number-float64-result (json-number-from-bytes input) in\n    case json-compact quoted of\n      Ok out -> if bytes-len out > 0 && is-finite-f64 (json-numeric-value parsed) then 0 else 1\n      Err err -> 1\n",
+            common::cinch_corpus::source("lib_json_value", "rust_json_kernels_compile_for_wasm_arm_and_big_endian_targets"),
         )
         .unwrap();
         let entry = project.join("Main.cinch");
@@ -219,4 +213,19 @@ fn rust_json_kernels_compile_for_wasm_arm_and_big_endian_targets() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn json_on_demand_folds() {
+    run(common::cinch_corpus::source("lib_json_value", "on_demand_folds"));
+}
+
+#[test]
+fn json_wide_tape() {
+    run(common::cinch_corpus::source("lib_json_value", "wide_tape"));
+}
+
+#[test]
+fn json_projects_exact_keys_across_nested_values() {
+    run(common::cinch_corpus::source("lib_json_value", "project_keys"));
 }

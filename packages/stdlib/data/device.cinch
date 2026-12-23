@@ -1,0 +1,263 @@
+import data/array as array
+import data/array/compute (EdgePolicy, FloatMode, edge-policy-code, float-mode-code)
+import data/bool
+import data/bytes
+-- Data.Device: host/device boundary for resident buffers, Metal GPU and
+-- multicore CPU execution, synchronization, and failure reporting.
+import data/core
+import data/int
+import data/machine (checked-u64-to-i64)
+import data/nat (checked-from-i64)
+import data/result
+
+export Device, Buffer, Error, Backend
+export Cpu, Seq, Ispc, Metal, MetalRequired
+export OpenCl, OpenClRequired, Cuda, CudaRequired
+export Hip, HipRequired, WebGpu, WebGpuRequired, Auto
+export NoHardware, InvalidHandle, OutOfMemory, CompileFailed, ExecutionFailed, InvalidShape
+export open, open-seq, open-cpu, open-ispc
+export open-metal, open-metal-required
+export open-opencl, open-opencl-required
+export open-cuda, open-cuda-required
+export open-hip, open-hip-required
+export open-webgpu, open-webgpu-required, open-auto
+export close, reset-telemetry
+export upload, download-u8, download-u32, download-i32, download-f32
+export buffer-free, buffer-bytes
+export dot-f32, scan-i32, filter-i32-gt, row-reduce-f32
+export stencil-histogram-u8, stencil2d-f32, spmv-csr-f32
+export report-bytes
+
+foreign import ccall "cinch.runtime.deviceOpen" rt-device-open: I64 -> I64
+foreign import ccall "cinch.runtime.deviceClose" rt-device-close: I64 -> I64
+foreign import ccall "cinch.runtime.deviceResetTelemetry" rt-device-reset: I64 -> I64
+foreign import ccall "cinch.runtime.deviceUploadArray" rt-device-upload: forall a. I64 -> Array a -> I64
+foreign import ccall "cinch.runtime.deviceDownloadU8" rt-device-download-u8: I64 -> I64 -> Option (Array U8)
+foreign import ccall "cinch.runtime.deviceDownloadU32" rt-device-download-u32: I64 -> I64 -> Option (Array U32)
+foreign import ccall "cinch.runtime.deviceDownloadI32" rt-device-download-i32: I64 -> I64 -> Option (Array I32)
+foreign import ccall "cinch.runtime.deviceDownloadF32" rt-device-download-f32: I64 -> I64 -> Option (Array F32)
+foreign import ccall "cinch.runtime.deviceBufferFree" rt-device-buffer-free: I64 -> I64
+foreign import ccall "cinch.runtime.deviceBufferBytes" rt-device-buffer-bytes: I64 -> I64
+foreign import ccall "cinch.runtime.deviceDotF32" rt-device-dot-f32: I64 -> I64 -> I64 -> Nat -> I64 -> Option F32
+foreign import ccall "cinch.runtime.deviceScanI32" rt-device-scan-i32: I64 -> I64 -> Nat -> Bool -> I64
+foreign import ccall "cinch.runtime.deviceFilterI32Gt" rt-device-filter-i32-gt: I64 -> I64 -> Nat -> I32 -> I64
+foreign import ccall "cinch.runtime.deviceRowReduceF32" rt-device-row-reduce-f32: I64 -> I64 -> Nat -> Nat -> I64
+foreign import ccall "cinch.runtime.deviceStencilHistogramU8" rt-device-stencil-hist-u8: I64 -> I64 -> Nat -> Nat -> Nat -> Array I32 -> I32 -> I64 -> Nat -> Nat -> I64
+foreign import ccall "cinch.runtime.deviceStencil2DF32" rt-device-stencil2d-f32: I64 -> I64 -> Nat -> Nat -> Nat -> Array F32 -> I64 -> Nat -> I64
+foreign import ccall "cinch.runtime.deviceSpmvCsrF32" rt-device-spmv-csr-f32: I64 -> I64 -> I64 -> I64 -> I64 -> Nat -> Nat -> I64 -> I64
+foreign import ccall "cinch.runtime.deviceReportBytes" rt-device-report-bytes: I64 -> Bytes
+
+data Device
+  | MkDevice: I64 -> Device
+
+data Buffer a
+  | MkDeviceBuffer: I64 -> Buffer a
+
+data Error
+  | NoHardware: Error
+  | InvalidHandle: Error
+  | OutOfMemory: Error
+  | CompileFailed: Error
+  | ExecutionFailed: Error
+  | InvalidShape: Error
+
+decode-error: I64 -> Error
+decode-error code =
+  if code == (-1) then NoHardware
+  else if code == (-2) then InvalidHandle
+  else if code == (-3) then OutOfMemory
+  else if code == (-4) then CompileFailed
+  else if code == (-5) then ExecutionFailed
+  else InvalidShape
+
+device-handle: Device -> I64
+device-handle d = case d of MkDevice h -> h
+
+buffer-handle: forall a. Buffer a -> I64
+buffer-handle b = case b of MkDeviceBuffer h -> h
+
+data Backend
+  | Cpu: Backend
+  | Metal: Backend
+  | MetalRequired: Backend
+  | OpenClRequired: Backend
+  | CudaRequired: Backend
+  | HipRequired: Backend
+  | Seq: Backend
+  | Ispc: Backend
+  | Auto: Backend
+  | OpenCl: Backend
+  | Cuda: Backend
+  | Hip: Backend
+  | WebGpu: Backend
+  | WebGpuRequired: Backend
+
+backend-code: Backend -> I64
+backend-code b = case b of
+  Cpu -> 0
+  Metal -> 1
+  MetalRequired -> 2
+  OpenClRequired -> 3
+  CudaRequired -> 4
+  HipRequired -> 5
+  Seq -> 6
+  Ispc -> 7
+  Auto -> 8
+  OpenCl -> 9
+  Cuda -> 10
+  Hip -> 11
+  WebGpu -> 12
+  WebGpuRequired -> 13
+
+open: Backend -> Result Error Device
+open b =
+  let h = rt-device-open (backend-code b)
+  in if h > 0 then Ok (MkDevice h) else Err (decode-error h)
+
+open-cpu: Unit -> Result Error Device
+open-cpu unit = open Cpu
+
+open-seq: Unit -> Result Error Device
+open-seq unit = open Seq
+
+open-ispc: Unit -> Result Error Device
+open-ispc unit = open Ispc
+
+open-metal: Unit -> Result Error Device
+open-metal unit = open Metal
+
+open-metal-required: Unit -> Result Error Device
+open-metal-required unit = open MetalRequired
+
+open-opencl: Unit -> Result Error Device
+open-opencl unit = open OpenCl
+
+open-opencl-required: Unit -> Result Error Device
+open-opencl-required unit = open OpenClRequired
+
+open-cuda: Unit -> Result Error Device
+open-cuda unit = open Cuda
+
+open-cuda-required: Unit -> Result Error Device
+open-cuda-required unit = open CudaRequired
+
+open-hip: Unit -> Result Error Device
+open-hip unit = open Hip
+
+open-hip-required: Unit -> Result Error Device
+open-hip-required unit = open HipRequired
+
+open-webgpu: Unit -> Result Error Device
+open-webgpu unit = open WebGpu
+
+open-webgpu-required: Unit -> Result Error Device
+open-webgpu-required unit = open WebGpuRequired
+
+open-auto: Unit -> Result Error Device
+open-auto unit = open Auto
+
+close: Device -> Result Error Unit
+close d =
+  let r = rt-device-close (device-handle d)
+  in if r == 0 then Ok () else Err (decode-error r)
+
+reset-telemetry: Device -> Result Error Unit
+reset-telemetry d =
+  let r = rt-device-reset (device-handle d)
+  in if r == 0 then Ok () else Err (decode-error r)
+
+upload: forall a. Device -> Array a -> Result Error (Buffer a)
+upload d arr =
+  let h = rt-device-upload (device-handle d) arr
+  in if h > 0 then Ok (MkDeviceBuffer h) else Err (decode-error h)
+
+download-u8: Device -> Buffer U8 -> Result Error (Array U8)
+download-u8 d b = case rt-device-download-u8 (device-handle d) (buffer-handle b) of
+  None -> Err InvalidHandle
+  Some arr -> Ok arr
+
+download-u32: Device -> Buffer U32 -> Result Error (Array U32)
+download-u32 d b = case rt-device-download-u32 (device-handle d) (buffer-handle b) of
+  None -> Err InvalidHandle
+  Some arr -> Ok arr
+
+download-i32: Device -> Buffer I32 -> Result Error (Array I32)
+download-i32 d b = case rt-device-download-i32 (device-handle d) (buffer-handle b) of
+  None -> Err InvalidHandle
+  Some arr -> Ok arr
+
+download-f32: Device -> Buffer F32 -> Result Error (Array F32)
+download-f32 d b = case rt-device-download-f32 (device-handle d) (buffer-handle b) of
+  None -> Err InvalidHandle
+  Some arr -> Ok arr
+
+buffer-free: forall a. Buffer a -> Result Error Unit
+buffer-free b =
+  let r = rt-device-buffer-free (buffer-handle b)
+  in if r == 0 then Ok () else Err (decode-error r)
+
+buffer-bytes: forall a. Buffer a -> Result Error I64
+buffer-bytes b =
+  let n = rt-device-buffer-bytes (buffer-handle b)
+  in if n >= 0 then Ok n else Err (decode-error n)
+
+u64-to-nat-checked: U64 -> Option Nat
+u64-to-nat-checked x = case checked-u64-to-i64 x of
+  Some n -> checked-from-i64 n
+  None -> None
+
+dot-f32: Device -> Buffer F32 -> Buffer F32 -> U64 -> FloatMode -> Result Error F32
+dot-f32 d a b n mode = case u64-to-nat-checked n of
+  None -> Err InvalidShape
+  Some n-nat -> case rt-device-dot-f32 (device-handle d) (buffer-handle a) (buffer-handle b) n-nat (float-mode-code mode) of
+    None -> Err ExecutionFailed
+    Some v -> Ok v
+
+scan-i32: Device -> Buffer I32 -> U64 -> Bool -> Result Error (Buffer I32)
+scan-i32 d b n inclusive = case u64-to-nat-checked n of
+  None -> Err InvalidShape
+  Some n-nat ->
+    let h = rt-device-scan-i32 (device-handle d) (buffer-handle b) n-nat inclusive
+    in if h > 0 then Ok (MkDeviceBuffer h) else Err (decode-error h)
+
+filter-i32-gt: Device -> Buffer I32 -> U64 -> I32 -> Result Error (Buffer I32)
+filter-i32-gt d b n thr = case u64-to-nat-checked n of
+  None -> Err InvalidShape
+  Some n-nat ->
+    let h = rt-device-filter-i32-gt (device-handle d) (buffer-handle b) n-nat thr
+    in if h > 0 then Ok (MkDeviceBuffer h) else Err (decode-error h)
+
+row-reduce-f32: Device -> Buffer F32 -> U64 -> U64 -> Result Error (Buffer F32)
+row-reduce-f32 d b rows cols = case (u64-to-nat-checked rows, u64-to-nat-checked cols) of
+  (Some rows-nat, Some cols-nat) ->
+    let h = rt-device-row-reduce-f32 (device-handle d) (buffer-handle b) rows-nat cols-nat
+    in if h > 0 then Ok (MkDeviceBuffer h) else Err (decode-error h)
+  _ -> Err InvalidShape
+
+-- Complete resident Metal GPU pipeline: `steps` ping-pong 2D stencil
+-- iterations followed directly by batched histogram in ONE command buffer!
+stencil-histogram-u8: Device -> Buffer U8 -> U64 -> U64 -> U64 -> Array I32 -> I32 -> EdgePolicy -> U64 -> U64 -> Result Error (Buffer U32)
+stencil-histogram-u8 d img frames height width weights divisor edge steps bins =
+  case (u64-to-nat-checked frames, u64-to-nat-checked height, u64-to-nat-checked width, u64-to-nat-checked steps, u64-to-nat-checked bins) of
+    (Some frames-nat, Some height-nat, Some width-nat, Some steps-nat, Some bins-nat) ->
+      let h = rt-device-stencil-hist-u8 (device-handle d) (buffer-handle img) frames-nat height-nat width-nat weights divisor (edge-policy-code edge) steps-nat bins-nat
+      in if h > 0 then Ok (MkDeviceBuffer h) else Err (decode-error h)
+    _ -> Err InvalidShape
+
+stencil2d-f32: Device -> Buffer F32 -> U64 -> U64 -> U64 -> Array F32 -> EdgePolicy -> U64 -> Result Error (Buffer F32)
+stencil2d-f32 d img frames height width weights edge steps =
+  case (u64-to-nat-checked frames, u64-to-nat-checked height, u64-to-nat-checked width, u64-to-nat-checked steps) of
+    (Some frames-nat, Some height-nat, Some width-nat, Some steps-nat) ->
+      let h = rt-device-stencil2d-f32 (device-handle d) (buffer-handle img) frames-nat height-nat width-nat weights (edge-policy-code edge) steps-nat
+      in if h > 0 then Ok (MkDeviceBuffer h) else Err (decode-error h)
+    _ -> Err InvalidShape
+
+spmv-csr-f32: Device -> Buffer F32 -> Buffer U32 -> Buffer U32 -> Buffer F32 -> U64 -> U64 -> FloatMode -> Result Error (Buffer F32)
+spmv-csr-f32 d vals cols row-ptr x rows nnz mode = case (u64-to-nat-checked rows, u64-to-nat-checked nnz) of
+  (Some rows-nat, Some nnz-nat) ->
+    let h = rt-device-spmv-csr-f32 (device-handle d) (buffer-handle vals) (buffer-handle cols) (buffer-handle row-ptr) (buffer-handle x) rows-nat nnz-nat (float-mode-code mode)
+    in if h > 0 then Ok (MkDeviceBuffer h) else Err (decode-error h)
+  _ -> Err InvalidShape
+
+report-bytes: Device -> Bytes
+report-bytes d = rt-device-report-bytes (device-handle d)

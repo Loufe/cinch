@@ -82,13 +82,14 @@ pub(super) fn drive(compiler: &Path, mode: Mode, stage: StageMode, dir: &Path,
         shared, object_roots, interface_package_only, interface_package_private,
         emit_modules, package_objects, lent_objects, native_words, print_link_plan,
         allow_raw_link, target_version, dump_core, core_out, core_only,
-        max_simplifier_iterations, no_direct_dict_calls, known_ctor_computed,
+        max_simplifier_iterations, no_direct_dict_calls, known_ctor_computed, no_late_known_ctor,
         no_projection, no_saturate_partial, no_inline, no_contify, no_specialise_arguments,
-        inline_model, interface_optimisations, emit_interface_optimisations, case_of_case,
+        inline_model, case_of_case,
         no_stack_alloc, stack_frame_limit, escape_report, array_report, array_report_json,
         array_target, array_report_out, array_kernels_out, no_reclaim, prim_verify,
         proof_cache, replay_only, model_fail_on_capped, target_cpu_native,
-        no_runtime_dispatch, per_module, program_args, jpl, deny_todo, no_stdlib_discovery,
+        no_runtime_dispatch, per_module, no_query_cache, format, program_args, jpl, deny_todo, no_stdlib_discovery,
+        dependency_checking, lowering_scope,
     } = opts;
     for (field, requested) in [
         ("runtime_archive outside executable build", !linking && runtime_archive.is_some()),
@@ -104,11 +105,11 @@ pub(super) fn drive(compiler: &Path, mode: Mode, stage: StageMode, dir: &Path,
         ("core_out", core_out.is_some()), ("core_only", *core_only),
         ("max_simplifier_iterations", max_simplifier_iterations.is_some()),
         ("no_direct_dict_calls", *no_direct_dict_calls), ("known_ctor_computed", *known_ctor_computed),
+        ("no_late_known_ctor", *no_late_known_ctor),
         ("no_projection", *no_projection), ("no_saturate_partial", *no_saturate_partial),
         ("no_inline", *no_inline), ("no_contify", *no_contify),
         ("no_specialise_arguments", *no_specialise_arguments), ("inline_model", inline_model.is_some()),
-        ("interface_optimisations", interface_optimisations.is_some()),
-        ("emit_interface_optimisations", *emit_interface_optimisations), ("case_of_case", *case_of_case),
+        ("case_of_case", *case_of_case),
         ("no_stack_alloc", *no_stack_alloc), ("stack_frame_limit", stack_frame_limit.is_some()),
         ("escape_report", *escape_report), ("array_report", *array_report),
         ("array_report_json", *array_report_json), ("array_target", array_target.is_some()),
@@ -117,8 +118,11 @@ pub(super) fn drive(compiler: &Path, mode: Mode, stage: StageMode, dir: &Path,
         ("proof_cache", proof_cache.is_some()), ("replay_only", *replay_only),
         ("model_fail_on_capped", *model_fail_on_capped), ("target_cpu_native", *target_cpu_native),
         ("no_runtime_dispatch", *no_runtime_dispatch), ("per_module", *per_module),
+        ("no_query_cache", *no_query_cache),
+        ("format", *format != cinch::driver::OutputFormat::Text),
         ("program_args outside run", mode != Mode::Run && !program_args.is_empty()),
         ("jpl", *jpl), ("deny_todo", *deny_todo), ("no_stdlib_discovery", *no_stdlib_discovery),
+        ("lowering_scope", lowering_scope.is_some()),
     ] {
         if requested { lacking.push(field); }
     }
@@ -130,10 +134,13 @@ pub(super) fn drive(compiler: &Path, mode: Mode, stage: StageMode, dir: &Path,
     if !entry.starts_with(&dir) { return Err("release seed entry leaves its project".into()); }
     let mut process = Command::new(compiler);
     process.current_dir(&dir).arg(command).arg(&entry);
+    if *dependency_checking != cinch::driver::DependencyChecking::default() {
+        process.args(["--dependency-checking", "source"]);
+    }
     process.env("CINCH_BASE", env::var_os("CINCH_BASE")
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude").into_os_string()));
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib").into_os_string()));
     process.env("CINCH_STDLIB", env::var_os("CINCH_STDLIB")
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("prelude").into_os_string()));
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/stdlib").into_os_string()));
     if !native_default { process.args(["--target", triple]); }
     if opts.rebuild_store { process.arg("--rebuild"); }
     let executable = match out {

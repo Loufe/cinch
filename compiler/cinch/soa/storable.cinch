@@ -1,0 +1,466 @@
+-- | Byte-level `Storable`, compile-time `ArenaIndex`, and zero-copy
+-- copy-on-write SoA columns (`PackedCol`, `DenseCol`).
+--
+-- Design goals:
+--   * `ArenaIndex idx` pairs `#[repr(unboxed)]` typed handles (`SymId`,
+--     `NodeId`, `TokenId`, `CellId`) with `PackedCol idx a` / `DenseCol idx a`
+--     so mismatched arena indices are rejected at compile time while erasing
+--     to raw `i64` words at runtime.
+--   * `Storable a` defines exact little-endian flat byte layout (`size`,
+--     `align`, `peek`, `poke`) — 1 byte for `U8`/`Bool`, 2 bytes for `U16`,
+--     4 bytes for `U32`, 8 bytes for `U64`/`ExtraRange`/`OptIdx`/`NodeHeader`,
+--     16 bytes for `CompactSpan`, 32 bytes for `Span` — compatible with
+--     zero-copy `Bytes`, C FFI, `.cpk` slabs, and future GPU `MTLBuffer`s.
+--   * `PackedCol idx a` stores contiguous `Storable a` elements in one flat
+--     `Bytes` buffer with `bytesEnsureUnique` in-place COW mutation when
+--     `rc == 1`, O(1) indexing, O(1) zero-copy slicing, and zero per-element
+--     reference counting.
+--   * `DenseCol idx a` wraps `ArrayList a` with compile-time `ArenaIndex idx`
+--     safety for GC/RC-managed columns (`String`, `UType`, `Option UType`).
+
+import algebra/arithmetic
+import cinch/soa/index (
+  CellId, ExtraRange, HStep, HeaderStep, MkNodeHeader, NoIdx, NodeHeader, NodeId, OptIdx,
+  OptIdxStep, OptStepNone, OptStepSome, SomeIdx, SymId, TokenId, cell-id-raw, node-id-raw,
+  pack-node-header, pack-opt-idx, sym-id-raw, token-id-raw, unpack-node-header, unpack-opt-idx
+)
+import data/array-list (
+  ArrayList, arraylist-empty, arraylist-foldl, arraylist-get, arraylist-is-empty, arraylist-length,
+  arraylist-push, arraylist-set, arraylist-with-capacity
+)
+import data/bool
+import data/bytes (
+  copy-range, get-u8-at, len, len-i64, load-le32, load-le64, new, set-u8-at, store-le32, store-le64
+)
+import data/bytes as bytes
+import data/machine (
+  bit-or-u16, checked-u64-to-i64, eq-u32, eq-u64, eq-u8, gt-u64, le-u64, lt-u64, ne-u64, u32-to-u64,
+  u8-to-u16, wrapping-add-i64, wrapping-add-u64, wrapping-i64-to-u64, wrapping-mul-i64,
+  wrapping-mul-u64, wrapping-shl-u16, wrapping-shr-u16, wrapping-sub-u64, wrapping-u16-to-u8,
+  wrapping-u64-to-i64, wrapping-u64-to-u32
+)
+import data/nat (from-i64, to-i64)
+import data/option (None, Option, Some)
+import text/lex (span-col, span-end, span-start)
+import text/lex as lex
+import text/lex/token (Span)
+
+export Proxy (..)
+export ArenaIndex, idx-to-u64, u64-to-idx, idx-next, idx-lt, idx-eq
+export Storable, storable-size, storable-align, storable-peek, storable-poke
+export CompactSpan (..), compact-span-from, compact-span-to
+export PackedCol, pcol-empty, pcol-with-capacity, pcol-length, pcol-is-empty
+export pcol-byte-length, pcol-get, pcol-get-or, pcol-push, pcol-set, pcol-slice, pcol-raw-bytes
+export DenseCol, dcol-empty, dcol-with-capacity, dcol-length, dcol-is-empty
+export dcol-get, dcol-get-or, dcol-push, dcol-set, dcol-foldl
+
+-- | Private runtime COW primitive (zero-copy when `rc == 1`, clones once when shared).
+foreign import ccall "cinch.runtime.bytesEnsureUnique" bytes-ensure-unique: Bytes -> Bytes
+
+-- | Zero-cost phantom type carrier for `Storable` layout queries.
+data Proxy a
+  | Proxy: Proxy a
+
+-- ------------------------------------------------------------------
+-- ArenaIndex: compile-time typed handle <-> dense U64 slot index
+-- ------------------------------------------------------------------
+
+signature ArenaIndex idx
+  idx-to-u64: idx -> U64
+  u64-to-idx: U64 -> idx
+
+instance ArenaIndex_U64: ArenaIndex U64
+  idx-to-u64 x = x
+  u64-to-idx x = x
+
+instance ArenaIndex_SymId: ArenaIndex SymId
+  idx-to-u64 x = sym-id-raw x
+  u64-to-idx w = SymId w
+
+instance ArenaIndex_NodeId: ArenaIndex NodeId
+  idx-to-u64 x = node-id-raw x
+  u64-to-idx w = NodeId w
+
+instance ArenaIndex_TokenId: ArenaIndex TokenId
+  idx-to-u64 x = token-id-raw x
+  u64-to-idx w = TokenId w
+
+instance ArenaIndex_CellId: ArenaIndex CellId
+  idx-to-u64 x = cell-id-raw x
+  u64-to-idx w = CellId w
+
+idx-next: forall idx. ArenaIndex idx => idx -> idx
+idx-next i = u64-to-idx (wrapping-add-u64 (idx-to-u64 i) 1)
+
+idx-lt: forall idx. ArenaIndex idx => idx -> idx -> Bool
+idx-lt a b = lt-u64 (idx-to-u64 a) (idx-to-u64 b)
+
+idx-eq: forall idx. ArenaIndex idx => idx -> idx -> Bool
+idx-eq a b = eq-u64 (idx-to-u64 a) (idx-to-u64 b)
+
+-- ------------------------------------------------------------------
+-- Storable: exact little-endian flat byte representation
+-- ------------------------------------------------------------------
+
+signature Storable a
+  storable-size: Proxy a -> U64
+  storable-align: Proxy a -> U64
+  storable-peek: Bytes -> I64 -> a
+  storable-poke: Bytes -> I64 -> a -> Unit
+
+-- Safe guarded low-level byte accessors (total even if called directly).
+safe-load-u8: Bytes -> I64 -> U8
+safe-load-u8 buf off =
+  if 0 <= off && off < len-i64 buf then get-u8-at buf off else 0
+
+safe-store-u8: Bytes -> I64 -> U8 -> Unit
+safe-store-u8 buf off v =
+  if 0 <= off && off < len-i64 buf then set-u8-at buf off v else ()
+
+safe-load-u16-le: Bytes -> I64 -> U16
+safe-load-u16-le buf off =
+  let
+    b0 = u8-to-u16 (safe-load-u8 buf off)
+    b1 = u8-to-u16 (safe-load-u8 buf (wrapping-add-i64 off 1))
+  in bit-or-u16 b0 (wrapping-shl-u16 b1 8)
+
+safe-store-u16-le: Bytes -> I64 -> U16 -> Unit
+safe-store-u16-le buf off v =
+  let
+    u0 = safe-store-u8 buf off (wrapping-u16-to-u8 v)
+    u1 = safe-store-u8 buf (wrapping-add-i64 off 1) (wrapping-u16-to-u8 (wrapping-shr-u16 v 8))
+  in u1
+
+safe-load-u32-le: Bytes -> I64 -> U32
+safe-load-u32-le buf off =
+  if 0 <= off then
+    let off-n = from-i64 off
+    in if off-n + 4 <= bytes/len buf then load-le32 buf off-n else 0
+  else 0
+
+safe-store-u32-le: Bytes -> I64 -> U32 -> Unit
+safe-store-u32-le buf off v =
+  if 0 <= off then
+    let off-n = from-i64 off
+    in if off-n + 4 <= bytes/len buf then store-le32 buf off-n v else ()
+  else ()
+
+safe-load-u64-le: Bytes -> I64 -> U64
+safe-load-u64-le buf off =
+  if 0 <= off then
+    let off-n = from-i64 off
+    in if off-n + 8 <= bytes/len buf then load-le64 buf off-n else 0
+  else 0
+
+safe-store-u64-le: Bytes -> I64 -> U64 -> Unit
+safe-store-u64-le buf off v =
+  if 0 <= off then
+    let off-n = from-i64 off
+    in if off-n + 8 <= bytes/len buf then store-le64 buf off-n v else ()
+  else ()
+
+instance Storable_U8: Storable U8
+  storable-size _ = 1
+  storable-align _ = 1
+  storable-peek buf off = safe-load-u8 buf off
+  storable-poke buf off v = safe-store-u8 buf off v
+
+instance Storable_Bool: Storable Bool
+  storable-size _ = 1
+  storable-align _ = 1
+  storable-peek buf off = not (eq-u8 (safe-load-u8 buf off) 0)
+  storable-poke buf off b = safe-store-u8 buf off (if b then 1 else 0)
+
+instance Storable_U16: Storable U16
+  storable-size _ = 2
+  storable-align _ = 2
+  storable-peek buf off = safe-load-u16-le buf off
+  storable-poke buf off v = safe-store-u16-le buf off v
+
+instance Storable_U32: Storable U32
+  storable-size _ = 4
+  storable-align _ = 4
+  storable-peek buf off = safe-load-u32-le buf off
+  storable-poke buf off v = safe-store-u32-le buf off v
+
+instance Storable_U64: Storable U64
+  storable-size _ = 8
+  storable-align _ = 8
+  storable-peek buf off = safe-load-u64-le buf off
+  storable-poke buf off v = safe-store-u64-le buf off v
+
+instance Storable_SymId: Storable SymId
+  storable-size _ = 8
+  storable-align _ = 8
+  storable-peek buf off = SymId (safe-load-u64-le buf off)
+  storable-poke buf off s = safe-store-u64-le buf off (sym-id-raw s)
+
+instance Storable_NodeId: Storable NodeId
+  storable-size _ = 8
+  storable-align _ = 8
+  storable-peek buf off = NodeId (safe-load-u64-le buf off)
+  storable-poke buf off n = safe-store-u64-le buf off (node-id-raw n)
+
+instance Storable_TokenId: Storable TokenId
+  storable-size _ = 8
+  storable-align _ = 8
+  storable-peek buf off = TokenId (safe-load-u64-le buf off)
+  storable-poke buf off t = safe-store-u64-le buf off (token-id-raw t)
+
+instance Storable_CellId: Storable CellId
+  storable-size _ = 8
+  storable-align _ = 8
+  storable-peek buf off = CellId (safe-load-u64-le buf off)
+  storable-poke buf off c = safe-store-u64-le buf off (cell-id-raw c)
+
+instance Storable_ExtraRange: Storable ExtraRange
+  storable-size _ = 8
+  storable-align _ = 4
+  storable-peek buf off = ExtraRange (safe-load-u32-le buf off) (safe-load-u32-le buf (wrapping-add-i64 off 4))
+  storable-poke buf off r =
+    let
+      u0 = safe-store-u32-le buf off r.start
+      u1 = safe-store-u32-le buf (wrapping-add-i64 off 4) r.len
+    in u1
+
+instance Storable_OptIdx: Storable OptIdx
+  storable-size _ = 8
+  storable-align _ = 8
+  storable-peek buf off = case unpack-opt-idx (safe-load-u64-le buf off) of
+    OptStepNone -> NoIdx
+    OptStepSome w -> SomeIdx w
+  storable-poke buf off o = safe-store-u64-le buf off (pack-opt-idx o)
+
+instance Storable_NodeHeader: Storable NodeHeader
+  storable-size _ = 8
+  storable-align _ = 8
+  storable-peek buf off = case unpack-node-header (safe-load-u64-le buf off) of
+    HStep tag flg arity aux -> MkNodeHeader tag flg arity aux
+  storable-poke buf off h = case h of
+    MkNodeHeader tag flg arity aux -> safe-store-u64-le buf off (pack-node-header tag flg arity aux)
+
+-- | 16-byte GPU/ABI-friendly compact span (`4 x U32`).
+data CompactSpan = {
+  cspan-start: U32,
+  cspan-end: U32,
+  cspan-line: U32,
+  cspan-col: U32,
+}
+
+compact-span-from: Span -> CompactSpan
+compact-span-from sp = CompactSpan {
+  cspan-start = wrapping-u64-to-u32 (span-start sp),
+  cspan-end = wrapping-u64-to-u32 (span-end sp),
+  cspan-line = wrapping-u64-to-u32 (lex/span-line sp),
+  cspan-col = wrapping-u64-to-u32 (span-col sp),
+}
+
+compact-span-to: CompactSpan -> Span
+compact-span-to cs = Span (u32-to-u64 cs.cspan-start) (u32-to-u64 cs.cspan-end) (u32-to-u64 cs.cspan-line) (u32-to-u64 cs.cspan-col)
+
+instance Storable_CompactSpan: Storable CompactSpan
+  storable-size _ = 16
+  storable-align _ = 4
+  storable-peek buf off = CompactSpan {
+    cspan-start = safe-load-u32-le buf off,
+    cspan-end = safe-load-u32-le buf (wrapping-add-i64 off 4),
+    cspan-line = safe-load-u32-le buf (wrapping-add-i64 off 8),
+    cspan-col = safe-load-u32-le buf (wrapping-add-i64 off 12),
+  }
+  storable-poke buf off cs =
+    let
+      u0 = safe-store-u32-le buf off cs.cspan-start
+      u1 = safe-store-u32-le buf (wrapping-add-i64 off 4) cs.cspan-end
+      u2 = safe-store-u32-le buf (wrapping-add-i64 off 8) cs.cspan-line
+      u3 = safe-store-u32-le buf (wrapping-add-i64 off 12) cs.cspan-col
+    in u3
+
+instance Storable_Span: Storable Span
+  storable-size _ = 32
+  storable-align _ = 8
+  storable-peek buf off =
+    Span
+      (safe-load-u64-le buf off)
+      (safe-load-u64-le buf (wrapping-add-i64 off 8))
+      (safe-load-u64-le buf (wrapping-add-i64 off 16))
+      (safe-load-u64-le buf (wrapping-add-i64 off 24))
+  storable-poke buf off sp =
+    let
+      u0 = safe-store-u64-le buf off (span-start sp)
+      u1 = safe-store-u64-le buf (wrapping-add-i64 off 8) (span-end sp)
+      u2 = safe-store-u64-le buf (wrapping-add-i64 off 16) (lex/span-line sp)
+      u3 = safe-store-u64-le buf (wrapping-add-i64 off 24) (span-col sp)
+    in u3
+
+-- ------------------------------------------------------------------
+-- PackedCol idx a: byte-packed COW SoA column over flat `Bytes`
+-- ------------------------------------------------------------------
+
+-- | Flat contiguous byte-packed column indexed by `idx` with `Storable a` stride.
+-- Invariant: `cap == 0` for empty or zero-copy slices; when `cap > 0`, `offset == 0`
+-- and `cap * storable-size Proxy <= bytes-len buf`.
+data PackedCol idx a
+  | MkPackedCol: Bytes -> U64 -> U64 -> U64 -> PackedCol idx a
+
+alloc-bytes-u64: U64 -> Bytes
+alloc-bytes-u64 n = case checked-u64-to-i64 n of
+  Some ni -> if 0 <= ni then new (from-i64 ni) else new 0
+  None -> new 0
+
+copy-bytes-u64: Bytes -> Bytes -> U64 -> U64 -> U64 -> Unit
+copy-bytes-u64 dst src di si n =
+  if eq-u64 n 0 then ()
+  else case (checked-u64-to-i64 di, checked-u64-to-i64 si, checked-u64-to-i64 n) of
+    (Some di-i, Some si-i, Some n-i) ->
+      if 0 <= di-i && 0 <= si-i && 0 < n-i then
+        let
+          ndi = from-i64 di-i
+          nsi = from-i64 si-i
+          nn = from-i64 n-i
+        in if ndi + nn <= bytes/len dst && nsi + nn <= bytes/len src then
+          copy-range dst src ndi nsi nn
+        else ()
+      else ()
+    _ -> ()
+
+grow-pcol-cap: U64 -> U64 -> U64
+grow-pcol-cap cap need =
+  let doubled = if lt-u64 cap 8 then (8: U64) else wrapping-mul-u64 cap 2
+  in if lt-u64 doubled need then need else doubled
+
+pcol-empty: forall idx a. PackedCol idx a
+pcol-empty = MkPackedCol (new 0) 0 0 0
+
+pcol-with-capacity: forall idx a. Storable a => U64 -> PackedCol idx a
+pcol-with-capacity cap =
+  let
+    stride = storable-size (Proxy: Proxy a)
+    buf = alloc-bytes-u64 (wrapping-mul-u64 cap stride)
+  in MkPackedCol buf 0 0 cap
+
+pcol-length: forall idx a. PackedCol idx a -> U64
+pcol-length col = case col of
+  MkPackedCol _ _ len _ -> len
+
+pcol-is-empty: forall idx a. PackedCol idx a -> Bool
+pcol-is-empty col = eq-u64 (pcol-length col) 0
+
+pcol-byte-length: forall idx a. Storable a => PackedCol idx a -> U64
+pcol-byte-length col = wrapping-mul-u64 (pcol-length col) (storable-size (Proxy: Proxy a))
+
+pcol-get: forall idx a. (ArenaIndex idx, Storable a) => PackedCol idx a -> idx -> Option a
+pcol-get col k = case col of
+  MkPackedCol buf off len _ ->
+    let i = idx-to-u64 k
+    in if lt-u64 i len then
+      let
+        stride = storable-size (Proxy: Proxy a)
+        byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 (wrapping-add-u64 off i) stride)
+      in Some (storable-peek buf byte-off)
+    else None
+
+pcol-get-or: forall idx a. (ArenaIndex idx, Storable a) => a -> PackedCol idx a -> idx -> a
+pcol-get-or fallback col k = case pcol-get col k of
+  Some v -> v
+  None -> fallback
+
+pcol-push: forall idx a. (ArenaIndex idx, Storable a) => PackedCol idx a -> a -> (PackedCol idx a, idx)
+pcol-push col val = case col of
+  MkPackedCol buf off len cap ->
+    let
+      stride = storable-size (Proxy: Proxy a)
+      next-len = wrapping-add-u64 len 1
+    in if ne-u64 cap 0 && lt-u64 len cap then
+      let
+        u = bytes-ensure-unique buf
+        byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 len stride)
+        done = storable-poke u byte-off val
+      in (MkPackedCol u 0 next-len cap, u64-to-idx len)
+    else
+      let
+        new-cap = grow-pcol-cap cap next-len
+        new-buf = alloc-bytes-u64 (wrapping-mul-u64 new-cap stride)
+        copied = copy-bytes-u64 new-buf buf 0 (wrapping-mul-u64 off stride) (wrapping-mul-u64 len stride)
+        byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 len stride)
+        done = storable-poke new-buf byte-off val
+      in (MkPackedCol new-buf 0 next-len new-cap, u64-to-idx len)
+
+pcol-set: forall idx a. (ArenaIndex idx, Storable a) => PackedCol idx a -> idx -> a -> Option (PackedCol idx a)
+pcol-set col k val = case col of
+  MkPackedCol buf off len cap ->
+    let i = idx-to-u64 k
+    in if lt-u64 i len then
+      let stride = storable-size (Proxy: Proxy a)
+      in if ne-u64 cap 0 then
+        let
+          u = bytes-ensure-unique buf
+          byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 i stride)
+          done = storable-poke u byte-off val
+        in Some (MkPackedCol u 0 len cap)
+      else
+        let
+          new-buf = alloc-bytes-u64 (wrapping-mul-u64 len stride)
+          copied = copy-bytes-u64 new-buf buf 0 (wrapping-mul-u64 off stride) (wrapping-mul-u64 len stride)
+          byte-off = wrapping-u64-to-i64 (wrapping-mul-u64 i stride)
+          done = storable-poke new-buf byte-off val
+        in Some (MkPackedCol new-buf 0 len len)
+    else None
+
+-- | O(1) zero-copy slice over element range `[start, finish)`.
+pcol-slice: forall idx a. PackedCol idx a -> U64 -> U64 -> Option (PackedCol idx a)
+pcol-slice col start finish = case col of
+  MkPackedCol buf off len _ ->
+    if le-u64 start finish && le-u64 finish len then
+      Some (MkPackedCol buf (wrapping-add-u64 off start) (wrapping-sub-u64 finish start) 0)
+    else None
+
+-- | Raw contiguous `Bytes` buffer backing the column (for FFI / slabs / GPU).
+pcol-raw-bytes: forall idx a. PackedCol idx a -> Bytes
+pcol-raw-bytes col = case col of
+  MkPackedCol buf _ _ _ -> buf
+
+-- ------------------------------------------------------------------
+-- DenseCol idx a: index-safe ArrayList column for RC/GC-managed payloads
+-- ------------------------------------------------------------------
+
+data DenseCol idx a
+  | MkDenseCol: ArrayList a -> DenseCol idx a
+
+dcol-empty: forall idx a. DenseCol idx a
+dcol-empty = MkDenseCol arraylist-empty
+
+dcol-with-capacity: forall idx a. U64 -> DenseCol idx a
+dcol-with-capacity cap = MkDenseCol (arraylist-with-capacity cap)
+
+dcol-length: forall idx a. DenseCol idx a -> U64
+dcol-length col = case col of
+  MkDenseCol xs -> arraylist-length xs
+
+dcol-is-empty: forall idx a. DenseCol idx a -> Bool
+dcol-is-empty col = case col of
+  MkDenseCol xs -> arraylist-is-empty xs
+
+dcol-get: forall idx a. ArenaIndex idx => DenseCol idx a -> idx -> Option a
+dcol-get col k = case col of
+  MkDenseCol xs -> arraylist-get xs (idx-to-u64 k)
+
+dcol-get-or: forall idx a. ArenaIndex idx => a -> DenseCol idx a -> idx -> a
+dcol-get-or fallback col k = case dcol-get col k of
+  Some v -> v
+  None -> fallback
+
+dcol-push: forall idx a. ArenaIndex idx => DenseCol idx a -> a -> (DenseCol idx a, idx)
+dcol-push col val = case col of
+  MkDenseCol xs ->
+    let next-idx = arraylist-length xs
+    in (MkDenseCol (arraylist-push xs val), u64-to-idx next-idx)
+
+dcol-set: forall idx a. ArenaIndex idx => DenseCol idx a -> idx -> a -> Option (DenseCol idx a)
+dcol-set col k val = case col of
+  MkDenseCol xs -> case arraylist-set xs (idx-to-u64 k) val of
+    Some updated -> Some (MkDenseCol updated)
+    None -> None
+
+dcol-foldl: forall idx a b. (b -> a -> b) -> b -> DenseCol idx a -> b
+dcol-foldl f init col = case col of
+  MkDenseCol xs -> arraylist-foldl f init xs

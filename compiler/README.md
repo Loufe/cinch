@@ -1,13 +1,13 @@
 # Self-hosted Cinch compiler (`compiler/`)
 
-`compiler/` contains the Cinch compiler written in Cinch: 73 `Cinch.*.cinch` modules implementing lexing, layout, parsing, macro expansion, module and interface loading, type/effect/refinement/proof/tactic/ownership/temporal checking, formal primitive verification, Core verification, interactive LSP proof goals, and typed LLVM IR + native object emission (including multi-tier CPU ISA multiversioning).
+`compiler/` contains the Cinch compiler written in Cinch: 232 `cinch/**/*.cinch` modules implementing lexing, layout, parsing, macro expansion, module and interface loading, type/effect/refinement/proof/tactic/ownership/temporal checking, formal primitive verification, Core verification, interactive LSP proof goals, and typed LLVM IR + native object emission (including multi-tier CPU ISA multiversioning).
 
-Both `compiler/` and the Rust seed (`seed/`) speak **interface schema 10** and **runtime ABI 10** (`Cinch.RuntimeAbi.cinch`), including memory-mapped packed interfaces (`.cpk`).
+Both `compiler/` and the Rust seed (`seed/`) speak **interface schema 10** and **runtime ABI 10** (`cinch/runtime-abi.cinch`), including memory-mapped packed interfaces (`.cpk`).
 
 ## Two compiler trees
 
-- **`compiler/` (this directory)** is the self-hosted Cinch compiler. All 73 compiler modules use the `Cinch.` namespace and can import any module from `seed/prelude/` via automatic stdlib closure bundling.
-- **`seed/` (beside this directory)** is the Rust bootstrap seed: it builds Stage 1 from scratch, owns the `cinchruntime` archive, and holds the `seed/prelude/` standard library sources.
+- **`compiler/` (this directory)** is the self-hosted Cinch compiler. All compiler modules live under the `cinch/` namespace and can import any module from `packages/stdlib/` via automatic stdlib closure bundling.
+- **`seed/` (beside this directory)** is the Rust bootstrap seed: it builds Stage 1 from scratch, owns the `cinchruntime` archive, and holds the `packages/stdlib/` standard library sources.
 
 ## Directory layout
 
@@ -15,28 +15,48 @@ Both `compiler/` and the Rust seed (`seed/`) speak **interface schema 10** and *
 
 | Path | Contents |
 | --- | --- |
-| `Cinch.*.cinch` | The 73 compiler implementation modules (one module per file matching its dotted name) |
-| `programs/` | Standalone rung drivers (`Run.<Rung>.cinch`) and counterexample fixtures |
+| `cinch/` | The compiler implementation modules (one module per file matching its kebab-case slash path) |
+| `programs/` | Standalone rung drivers (`Run.<Rung>.cinch`) |
 | `pins/` | Lockfiles (`stage0.lock.json`, `library-provider.lock.json`) and `--object-roots` tables |
-| `evidence/` | Recorded verification receipts grouped by subject (`current/`, `stdlib/`, `native/`, `runtime/`, `other/`) |
+| `evidence/` | Live gate inputs and telemetry baselines (`current/current-frontend-acceptance-scope.json`, `other/bootstrap-telemetry-*.json*`) |
 | `notes/` | Detailed working notes and implementation reviews |
-| `patches/`, `proposals/`, `repros/` | Review patches, proposals, and minimized reproducers |
-| `seed/`, `status-ui/` | Stage 0 seed patch (`seed/stage0.patch`) and bootstrap status dashboard |
 | `CHECKPOINT.md`, `CONFORMANCE.md` | Latest bootstrap checkpoint log and specification conformance matrix |
+
+### Regression tests
+
+Keep standalone regressions in [the Cinch corpus](../seed/tests/cinch/), grouped by the Rust suite that owns them. Add an `-- expect:` directive for cases the corpus runner can check independently. Keep multi-file projects and replay inputs together in [fixtures](../seed/tests/fixtures/). Reserve `programs/` for the bootstrap drivers.
+
+Frozen investigations, logs, obsolete probes and source snapshots are in Git at `3a498ab51`. For example, run `git show 3a498ab51:compiler/repros/pcg-wide-reuse-v1/review.md` from the repository root. To recover the full investigation tree, use `git archive 3a498ab51 compiler/repros | tar -x -C /path/to/scratch`.
+
+### Stage 0 calling convention
+
+Stage 0 builds the unmodified revision in [the seed lock](pins/stage0.lock.json).
+The bootstrap checks the source hash before using the compiler. If the seed
+and library provider pin identical sources, they can use the same executable.
+
+The [Darwin investigation](CHECKPOINT.md) records a Stage 1 crash after LLVM
+`tailcc` was introduced. Revision `22825184d` added a targeted AArch64 guard
+in [the Rust emitter](../seed/src/codegen.rs). Functions whose arguments spill
+past the eight integer registers use the C convention with widened tail workers.
+An `i128` counts as a pair of aligned registers. Register-only functions remain
+eligible for `tailcc`. Test both paths when updating the seed, including Stage 1
+compiling Stage 2, since checking alone missed the original crash.
+
+Historical compiler patches are available in the [proposal archive](https://github.com/iand675/cinch/tree/3d319606838d2e326362a4da76b2067b303bf1c1/compiler/proposals) and [reproducer archive](https://github.com/iand675/cinch/tree/3d319606838d2e326362a4da76b2067b303bf1c1/compiler/repros). Use the same relative paths at revision `3d3196068` to recover patches named in old receipts.
 
 ### Module architecture
 
 | Pipeline stage | Modules |
 | --- | --- |
-| **Syntax & AST** | `Cinch.Ast`, `Cinch.Parse`, `Cinch.Layout`, `Cinch.Report`, `Cinch.Document`, `Cinch.Target`, `Cinch.TargetLiterals`, `Cinch.Expand` |
-| **Resolution & interfaces** | `Cinch.Resolve`, `Cinch.Nominal`, `Cinch.Load`, `Cinch.Interface`, `Cinch.Manifest`, `Cinch.Package`, `Cinch.PackageHash`, `Cinch.PackageWrite`, `Cinch.PackedBody`, `Cinch.Export`, `Cinch.ExportNominal`, `Cinch.ExportType`, `Cinch.Inputs`, `Cinch.Index` |
-| **Static checking & Core** | `Cinch.Builtin`, `Cinch.Contracts`, `Cinch.BodyContract`, `Cinch.BodyScope`, `Cinch.Type`, `Cinch.Promote`, `Cinch.Infer`, `Cinch.Instance`, `Cinch.Dictionary`, `Cinch.Check`, `Cinch.Core`, `Cinch.CoreBody`, `Cinch.Global`, `Cinch.Kinds`, `Cinch.Typing`, `Cinch.Foreign`, `Cinch.Logical`, `Cinch.Proof`, `Cinch.ProofGoals`, `Cinch.Simp`, `Cinch.PrimVerify`, `Cinch.Eval`, `Cinch.PartialEval`, `Cinch.Total`, `Cinch.TotalRules`, `Cinch.TotalSemantics`, `Cinch.Guarded`, `Cinch.Eager`, `Cinch.Usage`, `Cinch.Borrow`, `Cinch.Ownership`, `Cinch.Temporal`, `Cinch.TemporalCheck`, `Cinch.TemporalMc`, `Cinch.Unpack`, `Cinch.UnpackMatch`, `Cinch.Stage`, `Cinch.StageEval`, `Cinch.Ad` |
-| **Parallel, tooling & codegen** | `Cinch.Parallel`, `Cinch.Incremental`, `Cinch.Lsp`, `Cinch.RuntimeAbi`, `Cinch.Ir`, `Cinch.RuntimeIr`, `Cinch.Object`, `Cinch.Driver`, `Cinch.Pipeline`, `Cinch.Test`, `Cinch.TestRunner`, `Cinch.BenchRunner` |
+| **Syntax & AST** | `cinch/ast`, `cinch/parse`, `cinch/layout`, `cinch/report`, `cinch/document`, `cinch/target`, `cinch/target-literals`, `cinch/expand` |
+| **Resolution & interfaces** | `cinch/resolve`, `cinch/nominal`, `cinch/load`, `cinch/interface`, `cinch/manifest`, `cinch/package`, `cinch/package-hash`, `cinch/package-write`, `cinch/packed-body`, `cinch/export`, `cinch/export-nominal`, `cinch/export-type`, `cinch/inputs`, `cinch/index` |
+| **Static checking & Core** | `cinch/builtin`, `cinch/contracts`, `cinch/body-contract`, `cinch/body-scope`, `cinch/type`, `cinch/promote`, `cinch/infer`, `cinch/instance`, `cinch/dictionary`, `cinch/check`, `cinch/core`, `cinch/core-body`, `cinch/global`, `cinch/kinds`, `cinch/typing`, `cinch/foreign`, `cinch/logical`, `cinch/proof`, `cinch/proof-goals`, `cinch/simp`, `cinch/prim-verify`, `cinch/eval`, `cinch/partial-eval`, `cinch/total`, `cinch/total-rules`, `cinch/total-semantics`, `cinch/guarded`, `cinch/eager`, `cinch/usage`, `cinch/borrow`, `cinch/ownership`, `cinch/temporal`, `cinch/temporal-check`, `cinch/temporal-mc`, `cinch/unpack`, `cinch/unpack-match`, `cinch/stage`, `cinch/stage-eval`, `cinch/ad` |
+| **Parallel, tooling & codegen** | `cinch/parallel`, `cinch/incremental`, `cinch/lsp`, `cinch/runtime-abi`, `cinch/ir`, `cinch/runtime-ir`, `cinch/object`, `cinch/driver`, `cinch/pipeline`, `cinch/test`, `cinch/test-runner`, `cinch/bench-runner` |
 
-`Cinch.Ast` and `Cinch.Report` form the shared frontend/backend contract. Explicit `*Unmodeled` AST nodes ensure any parsed grammar form not yet modeled is counted (`program-unmodeled-count`) and refused by name rather than silently dropped.
+`cinch/ast` and `cinch/report` form the shared frontend/backend contract. Explicit `*Unmodeled` AST nodes ensure any parsed grammar form not yet modeled is counted (`program-unmodeled-count`) and refused by name rather than silently dropped.
 
 Arithmetic inference checks both operands before defaulting an unresolved integer
-literal to `Int`: `1 + finite-count values` retains the checked `Nat` carrier.
+literal to `Int`: `1 + finite/count values` retains the checked `Nat` carrier.
 Subtraction and division still require ordering and nonzero evidence in the
 final unified context; this does not add implicit floating-point conversions.
 
@@ -44,9 +64,9 @@ final unified context; this does not add implicit floating-point conversions.
 
 Self-hosting builds progress through four isolated stages under `build/bootstrap/stageN/`:
 
-1. **Stage 0 (pinned Rust seed):** built from the revision, patch, and hashes pinned in `pins/stage0.lock.json`, loading `seed/prelude/cinch-base.cinchpkg` from disk at runtime (`CINCH_BASE` / sysroot / repo tree). Local edits to `seed/` do not silently alter Stage 0.
-2. **Stage 1 (Cinch built by Stage 0):** compiles the frozen `Cinch.*.cinch` snapshot into per-module LLVM IR (`emit-ir --per-module`) and parallel `.o` files, links against the pinned `--release` `cinchruntime`, and keys its cache on `base_prelude_sha256` as well as compiler sources.
-3. **Stage 2 (Cinch built by Stage 1):** compiles each `Cinch.*.cinch` module in parallel via `--emit-object` (`cinch_bootstrap::module_build`) with decoupled frontend/backend caching, linking with the prebuilt base library object from `pins/library-provider.lock.json` (which provides base library units only, never `Cinch.*`).
+1. **Stage 0 (pinned Rust seed):** built from the revision, patch, and hashes pinned in `pins/stage0.lock.json`, loading `packages/stdlib/package.toml` from disk at runtime (`CINCH_BASE` / sysroot / repo tree). Local edits to `seed/` do not silently alter Stage 0.
+2. **Stage 1 (Cinch built by Stage 0):** compiles the frozen `cinch/**/*.cinch` snapshot into per-module LLVM IR (`emit-ir --per-module`) and parallel `.o` files, links against the pinned `--release` `cinchruntime`, and keys its cache on `base_prelude_sha256` as well as compiler sources.
+3. **Stage 2 (Cinch built by Stage 1):** compiles each `cinch/**/*.cinch` module in parallel via `--emit-object` (`cinch_bootstrap::module_build`) with decoupled frontend/backend caching, linking with the prebuilt base library object from `pins/library-provider.lock.json` (which provides base library units only, never `cinch/*`).
 4. **Stage 3 (fixed-point verification):** compiles the frozen snapshot again with Stage 2, asserts byte-identical per-module LLVM IR (`modules.json`), compiled interfaces (`compiler.ll.cpk`), and linked executables between Stage 2 and Stage 3 (failing fast before Clang link on any module divergence), followed by a changed-source diagnostic probe.
 
 Run the ladder via `tooling/bootstrap.sh` (or iterate with `tooling/module-build.sh`):
@@ -141,6 +161,11 @@ their owned local identities. Byte-proof closures check those observations
 after strict argument evaluation, before each stage's own may-writes.
 Conditional byte carriers conservatively retain the oldest global byte epoch;
 this is not a way to combine independent mutable-region proofs.
+A call's result that can carry byte evidence is no fresher than the oldest
+evidence passed into the call, erased proofs and arguments at type variables
+included, and a field or projection that can carry it keeps its value's epoch.
+A saturated call of a checked unit whose body observes no byte content advances
+no byte epoch.
 A computed prefix without an established returned-capture identity remains
 conservatively byte-dependent, even when its erased proof is not a runtime
 free variable; this is not a complete closure call-stage parity receipt.
@@ -178,18 +203,18 @@ it does not synthesize native implementations from public names.
 
 Failures report directly without falling back to the Rust frontend, and test artifacts land in `.cinch-self-tests/`.
 
-## Coding discipline for `Cinch.*.cinch`
+## Coding discipline for `cinch/**/*.cinch`
 
 Modules in `compiler/` follow the bootstrap subset rules:
 
 - **Full equation arity:** bind the exact number of parameters matching the signature's arrow count (eta-expand partial applications).
 - **Top-level polymorphism only:** lift polymorphic or `using`-constrained helpers to top-level declarations.
-- **Flat acyclic modules:** one module per file (`Cinch.Foo.cinch` declares `module Cinch.Foo where`) with no import cycles.
+- **Acyclic modules:** one module per file, named by its relative path (`cinch/foo.cinch` is `cinch/foo`) with no import cycles.
 - **Declaring-module fixity:** declare operator fixities only in the defining module.
-- **Case patterns:** match constructors, tuples, lists, and integer literals; compare strings/chars with `string-compare`, `eq-char`/`char-code`, or intern to `Sym`.
+- **Case patterns:** match constructors, tuples, lists, and integer literals; compare strings/chars with `string/compare`, `char/eq`/`char/code`, or intern to `Symbol`.
 - **Escaped string literals:** standard escapes only (`\n`, `\r`, `\t`, `\\`, `\"`, `\'`, `\u{HEX}`).
 - **Reserved keywords:** never use keywords (`as`, `implicit`, `target`, `data`, `type`, `to`, `stage`, `spec`, `macro`, `law`, `prim`, `using`, `forall`, `import`, `module`, `if`, `then`, `else`, `where`, `in`, `of`, `let`, `case`) as binders.
-- **Recursive ADT spines:** represent recursive sequences inside mutually recursive groups with explicit spine constructors (see `*-spine` types in `Cinch.Ast`).
+- **Recursive ADT spines:** represent recursive sequences inside mutually recursive groups with explicit spine constructors (see `*-spine` types in `cinch/ast`).
 - **Guarded recursion:** recurse through top-level functions, lambdas, or `letrec`; eager cyclic value bindings are rejected.
 - **ASCII dashes only:** avoid em dashes and en dashes in Cinch source and comments.
 
@@ -198,4 +223,3 @@ Modules in `compiler/` follow the bootstrap subset rules:
 - **Latest checkpoint and Stage 3 grid results:** [`CHECKPOINT.md`](CHECKPOINT.md)
 - **Specification conformance matrix:** [`CONFORMANCE.md`](CONFORMANCE.md)
 - **Self-hosting architecture and acceptance criteria:** [`design/self-hosting.md`](../design/self-hosting.md)
-- **Machine-readable verification receipts:** `compiler/evidence/current/`

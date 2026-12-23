@@ -48,17 +48,17 @@ fn case_words_roundtrip_all_signed_deltas_and_fold_edges() {
     for ((&b,&d),row) in db.words("turkic-bounds").iter().zip(db.words("turkic-deltas")).zip(a(f(f(data,"special_cases"),"Turkish"))) {assert_eq!([(b&2097151) as i64,((b>>21)&2097151) as i64,(d&4194303) as i64-1114112,((d>>22)&4194303) as i64-1114112,(b>>42) as i64-1114112],a(row).iter().map(|v|v.as_i64().unwrap()).collect::<Vec<_>>().as_slice());}
 }
 fn bounded_pages(source:&str) {
-    assert!(!source.contains("extractelement"));for page in source.split("index = case index of").skip(1) {let body=page.split("\n  -- |").next().unwrap();let count=body.lines().filter(|line|line.split_whitespace().next().is_some_and(|s|!s.is_empty() && s.bytes().all(|b|b.is_ascii_digit()))).count();assert!(count<=64,"deep generated page: {count}");}
+    assert!(!source.contains("extractelement"));for page in source.split("index = case index of").skip(1) {let body=page.split("\n-- |").next().unwrap();let count=body.lines().filter(|line|line.split_whitespace().next().is_some_and(|s|!s.is_empty() && s.bytes().all(|b|b.is_ascii_digit()))).count();assert!(count<=64,"deep generated page: {count}");}
 }
 #[test]
 fn generated_sources_are_fresh_and_every_case_page_is_shallow() {
-    let (_,db)=facts();let source=render::generated_tables(db,true).unwrap();assert_eq!(source,std::fs::read_to_string(root().join("seed/prelude/Data/Unicode/Tables.cinch")).unwrap());
+    let (_,db)=facts();let source=render::generated_tables(db,true).unwrap();assert_eq!(source,std::fs::read_to_string(root().join("packages/stdlib/data/unicode/tables.cinch")).unwrap());
     assert!(!source.lines().any(|line|line.trim_start().starts_with("data ")));bounded_pages(&source);
     assert_eq!(db.manifest.to_pretty()+"\n",std::fs::read_to_string(root().join("tooling/data/unicode17-layout.json")).unwrap());
 }
 #[test]
 fn generated_catalog_is_fresh() {
-    let (data,db)=facts();assert_eq!(render::generated_names(data,&db.manifest).unwrap(),std::fs::read_to_string(root().join("seed/prelude/Data/Unicode/Names.cinch")).unwrap());
+    let (data,db)=facts();assert_eq!(render::generated_names(data,&db.manifest).unwrap(),std::fs::read_to_string(root().join("packages/stdlib/data/unicode/names.cinch")).unwrap());
 }
 #[test]
 fn complete_scalar_and_pair_chunks() {
@@ -91,6 +91,6 @@ fn importer_bounds_and_alias_literals_are_not_executed() {
 }
 #[test]
 fn scalar_word_formatter_boundary_routing() {
-    let source=render::render_words("test",32,&(0..65).collect::<Vec<_>>()).unwrap();assert!(source.contains("if lt-u32 page 1 then"));assert!(source.contains("let local = wrapping-sub-u32 index 64 in\n      unicode-data-test-page-b local"));bounded_pages(&source);
+    let source=render::render_words("test",32,&(0..65).collect::<Vec<_>>()).unwrap();assert!(source.contains("if lt-u32 page 1 then"));assert!(source.contains("let local = wrapping-sub-u32 index 64 in\n    unicode-data-test-page-b local"));bounded_pages(&source);
     assert!(render::render_words("empty",64,&[]).is_err());assert_eq!(render::suffix(0),"a");assert_eq!(render::suffix(25),"z");assert_eq!(render::suffix(26),"aa");assert_eq!(render::suffix(701),"zz");assert_eq!(render::suffix(702),"aaa");
 }

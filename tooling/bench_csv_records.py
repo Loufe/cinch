@@ -19,6 +19,12 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKLOADS = ["read-plain", "read-quoted", "write-plain", "write-quoted", "stream-read", "stream-write", "copy", "sha256-runtime"]
 SOURCE = r'''-- | Public CSV pipeline driver; output is elapsed nanoseconds and an observable checksum.
 module Main where
+  import data/bytes as bytes
+  import data/nat as nat
+  import data/string as string
+  import effect/csv as csv
+  import effect/process as process
+  import text/csv/record as record
   import Text.Csv.Record
   import Effect.Csv
   import Effect.Stream
@@ -39,74 +45,74 @@ module Main where
   mode-code name = __RESOLVER__
   -- | Initialize a mutable ordinary ASCII payload before timing.
   fill :: Bytes -> Nat -> Unit
-  fill out at = if at < bytes-len out then let written = bytes-set out at 97 in fill out (at + 1) else ()
+  fill out at = if at < bytes/len out then let written = bytes/set out at 97 in fill out (at + 1) else ()
   -- | Observe one output byte only after checking its complete interval.
   sample :: Bytes -> Nat -> Nat
-  sample out at = if at < bytes-len out then bytes-get out at else 0
+  sample out at = if at < bytes/len out then bytes/get out at else 0
   -- | Retain length, prefix, middle and final bytes as observable output.
   fingerprint :: Bytes -> Nat
-  fingerprint out = let n = bytes-len out in n + sample out 0 + sample out 1 + sample out 2 + sample out 3 + sample out (saturating-sub n 1) + sample out (nat-div n 2)
+  fingerprint out = let n = bytes/len out in n + sample out 0 + sample out 1 + sample out 2 + sample out 3 + sample out (saturating-sub n 1) + sample out (nat/div n 2)
   -- | Observe every returned field without imposing an unrelated byte-wise hash pipeline.
   fields-code :: List Bytes -> Nat -> Nat
   fields-code fields total = case fields of Nil -> total; Cons first rest -> fields-code rest (total + 1 + fingerprint first)
   -- | Copy a prepared literal tail only after checking its complete source and destination range.
   copy-tail :: Bytes -> Nat -> Bytes -> Unit
-  copy-tail out start tail = if start + bytes-len tail <= bytes-len out then bytes-copy-range out tail start 0 (bytes-len tail) else ()
+  copy-tail out start tail = if start + bytes/len tail <= bytes/len out then bytes/copy-range out tail start 0 (bytes/len tail) else ()
   -- | Construct prepared quoted/unquoted input or a mutable writer field outside the timer.
   prepare :: U32 -> Nat -> Bytes
   prepare mode size =
-    let body = bytes-new size in let initialized = fill body 0 in
+    let body = bytes/new size in let initialized = fill body 0 in
     let quoted = eq-u32 mode 1 || eq-u32 mode 3 || eq-u32 mode 4 || eq-u32 mode 5 in
-    let leading = if quoted && size > 0 then bytes-set body 0 32 else () in
+    let leading = if quoted && size > 0 then bytes/set body 0 32 else () in
     if eq-u32 mode 0 then
-      let out = bytes-new (size + 6) in let a = bytes-copy-range out body 0 0 size in
-      let tail = string-to-bytes ",tail\n" in let b = copy-tail out size tail in out
+      let out = bytes/new (size + 6) in let a = bytes/copy-range out body 0 0 size in
+      let tail = string/to-bytes ",tail\n" in let b = copy-tail out size tail in out
     else if eq-u32 mode 1 || eq-u32 mode 4 then
-      let out = bytes-new (size + 8) in let a = bytes-set out 0 34 in
-      let b = bytes-copy-range out body 1 0 size in let tail = string-to-bytes "\",tail\n" in
+      let out = bytes/new (size + 8) in let a = bytes/set out 0 34 in
+      let b = bytes/copy-range out body 1 0 size in let tail = string/to-bytes "\",tail\n" in
       let c = copy-tail out (size + 1) tail in out
     else body
   -- | Consume exactly one public parse/render/stream/control pipeline.
   operation :: forall r. using (io :: Io r) => U32 -> Bytes -> Bytes ->{IO r} Nat
   operation mode input tail =
-    if eq-u32 mode 0 || eq-u32 mode 1 then case csv-byte-reader-read (csv-byte-reader csv-default-options input) of
-      (CsvReadByteRecord row None, next) -> fields-code (csv-byte-record-fields row) 0
+    if eq-u32 mode 0 || eq-u32 mode 1 then case record/byte-reader-read (record/byte-reader record/default-options input) of
+      (record/ReadByteRecord row None, next) -> fields-code (record/byte-record-fields row) 0
       other -> 1000000000
-    else if eq-u32 mode 2 || eq-u32 mode 3 then fingerprint (csv-render-byte-record csv-default-options False [input, tail])
-    else if eq-u32 mode 4 then case csv-byte-stream-read (csv-byte-stream-reader csv-default-options (reader-from-bytes input)) of
-      (Ok (CsvReadByteRecord row None), next) -> fields-code (csv-byte-record-fields row) 0
+    else if eq-u32 mode 2 || eq-u32 mode 3 then fingerprint (record/render-byte-record record/default-options False [input, tail])
+    else if eq-u32 mode 4 then case csv/byte-stream-read (csv/byte-stream-reader record/default-options (reader-from-bytes input)) of
+      (Ok (record/ReadByteRecord row None), next) -> fields-code (record/byte-record-fields row) 0
       other -> 1000000000
-    else if eq-u32 mode 5 then case csv-byte-stream-write (csv-stream-writer csv-default-options False writer-buffer) [input, tail] of
-      (Ok unit, next) -> case writer-bytes (csv-stream-writer-sink next) of Some out -> fingerprint out; None -> 1000000000
+    else if eq-u32 mode 5 then case csv/byte-stream-write (csv/stream-writer record/default-options False writer-buffer) [input, tail] of
+      (Ok unit, next) -> case writer-bytes (csv/stream-writer-sink next) of Some out -> fingerprint out; None -> 1000000000
       other -> 1000000000
     else if eq-u32 mode 6 then
-      let out = bytes-new (bytes-len input) in let copied = bytes-copy-range out input 0 0 (bytes-len input) in fingerprint out
+      let out = bytes/new (bytes/len input) in let copied = bytes/copy-range out input 0 0 (bytes/len input) in fingerprint out
     else fingerprint (sha256-bytes input)
   -- | Mutate a bounded payload byte between samples so its observed output remains live.
   repeat :: forall r. using (io :: Io r) => U32 -> Bytes -> Bytes -> Nat -> Nat -> Nat -> Nat ->{IO r} Nat
   repeat mode input tail change count at checksum =
     if at < count then
-      let changed = if change < bytes-len input then bytes-set input change (65 + nat-rem at 26) else () in
-      repeat mode input tail change count (at + 1) (nat-rem (checksum + operation mode input tail) 1000000007)
+      let changed = if change < bytes/len input then bytes/set input change (65 + nat/rem at 26) else () in
+      repeat mode input tail change count (at + 1) (nat/rem (checksum + operation mode input tail) 1000000007)
     else checksum
   -- | Choose a changing field byte while preserving quoted-mode leading whitespace when possible.
   change-index :: U32 -> Nat -> Bytes -> Nat
   change-index mode size input =
-    if size == 0 then bytes-len input else
+    if size == 0 then bytes/len input else
       let offset = if eq-u32 mode 1 || eq-u32 mode 4 then (1 :: Nat) else 0 in
       let quoted = eq-u32 mode 1 || eq-u32 mode 3 || eq-u32 mode 4 || eq-u32 mode 5 in
       let extra = if quoted && size > 1 then (1 :: Nat) else 0 in offset + extra
   -- | Time repeated operations after all input preparation and workload resolution.
   measure :: forall r. using (io :: Io r) => String -> Nat -> Nat ->{IO r} Int
   measure name size count =
-    let mode = mode-code name in let input = prepare mode size in let tail = string-to-bytes "tail" in
+    let mode = mode-code name in let input = prepare mode size in let tail = string/to-bytes "tail" in
     let change = change-index mode size input in
     let start = clock-monotonic-ns () in let checksum = repeat mode input tail change count 0 0 in
-    let elapsed = saturating-sub (clock-monotonic-ns ()) start in
-    let printed = ioWrite (string-to-bytes (string-concat (nat-to-string elapsed) (string-concat " " (string-concat (nat-to-string checksum) "\n")))) in 0
+    let elapsed = saturating-sub-u64 (clock-monotonic-ns ()) start in
+    let printed = ioWrite (string/to-bytes (string/concat (string/from-u64 elapsed) (string/concat " " (string/concat (nat-to-string checksum) "\n")))) in 0
   -- | Accept exactly the validated mode, size and iteration arguments from the host harness.
   main :: Unit ->{IO r} Int
-  main unit = with (io = newIO ()) in case process-args () of
+  main unit = with (io = newIO ()) in case process/args () of
     Err error -> 2
     Ok args -> case args of Cons mode (Cons size (Cons count Nil)) -> measure mode (decimal size) (decimal count); other -> 2
 '''

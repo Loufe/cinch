@@ -1,0 +1,979 @@
+-- | TerminalUi.Style: Charm Lipgloss declarative terminal styling + Ratatui
+-- rich text (`Span`, `Line`, `RichText`) + block layout combinators
+-- (`join-horizontal`, `join-vertical`, `place`).
+--
+-- Designed to compose fluently with Prelude's left-associative pipeline
+-- operator `(|>)` for declarative style, layout, and widget construction:
+--
+--   card = style-new
+--     |> style-fg (color-hex-or "#FAFAFA")
+--     |> style-bg (color-hex-or "#7D56F4")
+--     |> style-bold True
+--     |> style-padding-xy 2 1
+--     |> style-border border-rounded
+
+import algebra/arithmetic
+import data/bool
+import data/list
+import data/nat
+import data/option hiding (map)
+import data/string hiding (Builder, concat, from-i64, from-int, length, sb-is-empty)
+import data/string as string
+import relation/eq
+import relation/ord
+import terminal-ui/ansi
+import terminal-ui/border (Sides, none, sides-all, sides-none)
+import terminal-ui/border as border
+import terminal-ui/color (
+  Ascii, Color, NoColor, Profile, Theme, TrueColor, sgr-bg, sgr-fg, sgr-underline, theme-dark-bg
+)
+import terminal-ui/color as color
+import terminal-ui/layout (
+  AlignCenter, AlignEnd, AlignStart, Alignment, Margin, margin-all, margin-trbl, margin-xy,
+  margin-zero
+)
+import text/builder as builder
+
+export Style (..), new, default, eq
+export fg, bg, bold, faint, dim, italic
+export underline, underline-style, underline-color, hyperlink, blink, reverse, strikethrough
+export width, height, max-width, max-height, inline
+export padding, padding-all, padding-xy, padding-trbl
+export margin, margin-all, margin-xy, margin-trbl
+export align-h, align-v
+export border, border-sides, border-fg, border-bg
+export border-title, border-bottom-title
+export inherit, is-plain
+export sgr-open, sgr-open-default, apply-inline, apply-inline-with
+export render, render-with
+export join-horizontal, join-vertical, place, place-horizontal, place-vertical
+export Span (..), span-raw, span-styled, span-width, span-render, span-render-with
+export Line (..), line-raw, line-from-spans, line-styled, line-align, line-width, line-render,
+  line-render-with
+export RichText (..), rich-text-raw, rich-text-from-lines, rich-text-styled, rich-text-width,
+  rich-text-height, rich-text-render, rich-text-render-with
+
+-- ------------------------------------------------------------------
+-- Style record (Lipgloss + Ratatui unified)
+-- ------------------------------------------------------------------
+
+data Style = {
+  fg: Color,
+  bg: Color,
+  bold: Bool,
+  faint: Bool,
+  italic: Bool,
+  underline: Bool,
+  blink: Bool,
+  reverse: Bool,
+  strikethrough: Bool,
+  width: Option Nat,
+  height: Option Nat,
+  max-width: Option Nat,
+  max-height: Option Nat,
+  inline: Bool,
+  padding: Margin,
+  margin: Margin,
+  align-h: Alignment,
+  align-v: Alignment,
+  border: border/Style,
+  border-sides: Sides,
+  border-fg: Color,
+  border-bg: Color,
+  title-top: String,
+  title-bottom: String,
+  underline-style: UnderlineStyle,
+  underline-color: Color,
+  hyperlink: String,
+}
+new: Style
+new = Style
+  { fg = NoColor
+  , bg = NoColor
+  , bold = False
+  , faint = False
+  , italic = False
+  , underline = False
+  , blink = False
+  , reverse = False
+  , strikethrough = False
+  , width = None
+  , height = None
+  , max-width = None
+  , max-height = None
+  , inline = False
+  , padding = margin-zero
+  , margin = margin-zero
+  , align-h = AlignStart
+  , align-v = AlignStart
+  , border = none
+  , border-sides = sides-none
+  , border-fg = NoColor
+  , border-bg = NoColor
+  , title-top = ""
+  , title-bottom = ""
+  , underline-style = UnderlineNone
+  , underline-color = NoColor
+  , hyperlink = ""
+  }
+
+default: Style
+default = new
+
+-- | Equality of visual cell attributes (colors and SGR modifiers), used by
+-- the cell-buffer diff engine to avoid redundant SGR transitions.
+eq: Style -> Style -> Bool
+eq a b =
+  color/eq a.fg b.fg
+  && color/eq a.bg b.bg
+  && a.bold == b.bold
+  && a.faint == b.faint
+  && a.italic == b.italic
+  && a.underline == b.underline
+  && a.blink == b.blink
+  && a.reverse == b.reverse
+  && a.strikethrough == b.strikethrough
+  && underline-style-eq a.underline-style b.underline-style
+  && color/eq a.underline-color b.underline-color
+  && a.hyperlink == b.hyperlink
+
+is-plain: Style -> Bool
+is-plain s = eq s new
+
+-- ------------------------------------------------------------------
+-- Fluent setters
+-- ------------------------------------------------------------------
+
+fg: Color -> Style -> Style
+fg c s = Style
+  { fg = c, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+bg: Color -> Style -> Style
+bg c s = Style
+  { fg = s.fg, bg = c, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+bold: Bool -> Style -> Style
+bold v s = Style
+  { fg = s.fg, bg = s.bg, bold = v, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+faint: Bool -> Style -> Style
+faint v s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = v
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+dim: Bool -> Style -> Style
+dim v s = faint v s
+
+italic: Bool -> Style -> Style
+italic v s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = v, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+underline: Bool -> Style -> Style
+underline v s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = v, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+blink: Bool -> Style -> Style
+blink v s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = v
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+reverse: Bool -> Style -> Style
+reverse v s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = v, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+strikethrough: Bool -> Style -> Style
+strikethrough v s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = v
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+width: Nat -> Style -> Style
+width w s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = Some w, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+height: Nat -> Style -> Style
+height h s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = Some h, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+max-width: Nat -> Style -> Style
+max-width w s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = Some w
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+max-height: Nat -> Style -> Style
+max-height h s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = Some h, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+inline: Bool -> Style -> Style
+inline v s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = v
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+padding: Margin -> Style -> Style
+padding p s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = p, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+padding-all: Nat -> Style -> Style
+padding-all n s = padding (layout/margin-all n) s
+
+padding-xy: Nat -> Nat -> Style -> Style
+padding-xy h v s = padding (layout/margin-xy h v) s
+
+padding-trbl: Nat -> Nat -> Nat -> Nat -> Style -> Style
+padding-trbl t r b l s = padding (layout/margin-trbl t r b l) s
+
+margin: Margin -> Style -> Style
+margin m s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = m
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+margin-all: Nat -> Style -> Style
+margin-all n s = margin (layout/margin-all n) s
+
+margin-xy: Nat -> Nat -> Style -> Style
+margin-xy h v s = margin (layout/margin-xy h v) s
+
+margin-trbl: Nat -> Nat -> Nat -> Nat -> Style -> Style
+margin-trbl t r b l s = margin (layout/margin-trbl t r b l) s
+
+align-h: Alignment -> Style -> Style
+align-h a s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = a, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+align-v: Alignment -> Style -> Style
+align-v a s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = a
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+border: border/Style -> Style -> Style
+border b s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = b
+  , border-sides = if border/is-none b then sides-none else sides-all
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+border-sides: Sides -> Style -> Style
+border-sides bs s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = bs
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+border-fg: Color -> Style -> Style
+border-fg c s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = c, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+border-bg: Color -> Style -> Style
+border-bg c s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = c
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+border-title: String -> Style -> Style
+border-title t s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = t, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+border-bottom-title: String -> Style -> Style
+border-bottom-title t s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline, blink = s.blink
+  , reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = t
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+-- | Fill unset visual properties in `child` from `parent` (Lipgloss `Inherit`).
+underline-style: UnderlineStyle -> Style -> Style
+underline-style u s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = case u of UnderlineNone -> False; _ -> True
+  , blink = s.blink, reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = u, underline-color = s.underline-color, hyperlink = s.hyperlink
+  }
+
+underline-color: Color -> Style -> Style
+underline-color c s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline
+  , blink = s.blink, reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = c, hyperlink = s.hyperlink
+  }
+
+hyperlink: String -> Style -> Style
+hyperlink url s = Style
+  { fg = s.fg, bg = s.bg, bold = s.bold, faint = s.faint
+  , italic = s.italic, underline = s.underline
+  , blink = s.blink, reverse = s.reverse, strikethrough = s.strikethrough
+  , width = s.width, height = s.height, max-width = s.max-width
+  , max-height = s.max-height, inline = s.inline
+  , padding = s.padding, margin = s.margin
+  , align-h = s.align-h, align-v = s.align-v
+  , border = s.border, border-sides = s.border-sides
+  , border-fg = s.border-fg, border-bg = s.border-bg
+  , title-top = s.title-top, title-bottom = s.title-bottom
+  , underline-style = s.underline-style, underline-color = s.underline-color, hyperlink = url
+  }
+
+inherit: Style -> Style -> Style
+inherit parent child = Style
+  { fg = if color/is-none child.fg then parent.fg else child.fg
+  , bg = if color/is-none child.bg then parent.bg else child.bg
+  , bold = child.bold || parent.bold
+  , faint = child.faint || parent.faint
+  , italic = child.italic || parent.italic
+  , underline = child.underline || parent.underline
+  , blink = child.blink || parent.blink
+  , reverse = child.reverse || parent.reverse
+  , strikethrough = child.strikethrough || parent.strikethrough
+  , width = case child.width of Some w -> Some w; None -> parent.width
+  , height = case child.height of Some h -> Some h; None -> parent.height
+  , max-width = case child.max-width of Some w -> Some w; None -> parent.max-width
+  , max-height = case child.max-height of Some h -> Some h; None -> parent.max-height
+  , inline = child.inline
+  , padding = child.padding
+  , margin = child.margin
+  , align-h = child.align-h
+  , align-v = child.align-v
+  , border = child.border
+  , border-sides = child.border-sides
+  , border-fg = if color/is-none child.border-fg then parent.border-fg else child.border-fg
+  , border-bg = if color/is-none child.border-bg then parent.border-bg else child.border-bg
+  , title-top = child.title-top
+  , title-bottom = child.title-bottom
+  , underline-style = case child.underline-style of UnderlineNone -> parent.underline-style; u -> u
+  , underline-color = if color/is-none child.underline-color then parent.underline-color else child.underline-color
+  , hyperlink = if byte-length child.hyperlink == 0 then parent.hyperlink else child.hyperlink
+  }
+
+-- ------------------------------------------------------------------
+-- SGR generation
+-- ------------------------------------------------------------------
+
+add-if: Bool -> String -> List String -> List String
+add-if cond code xs = if cond then Cons code xs else xs
+
+add-nonempty: String -> List String -> List String
+add-nonempty s xs = if byte-length s > 0 then Cons s xs else xs
+
+-- | Build the opening SGR escape sequence for `s` under `(prof, theme)` (or `""` if plain or ProfileAscii).
+sgr-open: Profile -> Theme -> Style -> String
+sgr-open prof theme s = case prof of
+  Ascii -> ""
+  _ ->
+    let fg-part = sgr-fg prof theme s.fg in
+    let bg-part = sgr-bg prof theme s.bg in
+    let ul-col = sgr-underline prof theme s.underline-color in
+    let ul-code = case s.underline-style of
+          UnderlineNone -> if s.underline then "4" else ""
+          u -> underline-style-sgr u
+    in
+    let parts =
+          Nil
+          |> add-nonempty ul-col
+          |> add-nonempty bg-part
+          |> add-nonempty fg-part
+          |> add-if s.strikethrough "9"
+          |> add-if s.reverse "7"
+          |> add-if s.blink "5"
+          |> add-nonempty ul-code
+          |> add-if s.italic "3"
+          |> add-if s.faint "2"
+          |> add-if s.bold "1"
+    in
+    case parts of
+      Nil -> ""
+      _ -> sgr (join parts ";")
+
+sgr-open-default: Style -> String
+sgr-open-default s = sgr-open TrueColor theme-dark-bg s
+
+apply-inline-with: Profile -> Theme -> Style -> String -> String
+apply-inline-with prof theme s txt =
+  let open = sgr-open prof theme s in
+  let styled = if byte-length open == 0 then txt else concat-all [open, txt, sgr-reset] in
+  if byte-length s.hyperlink == 0 then styled
+  else ansi/hyperlink s.hyperlink styled
+
+apply-inline: Style -> String -> String
+apply-inline s txt = apply-inline-with TrueColor theme-dark-bg s txt
+
+-- ------------------------------------------------------------------
+-- Lipgloss box rendering pipeline
+-- ------------------------------------------------------------------
+
+align-line: Alignment -> Nat -> String -> String
+align-line al target-w line = case al of
+  AlignStart -> pad-right target-w line
+  AlignCenter -> pad-center target-w line
+  AlignEnd -> pad-left target-w line
+
+pad-vertical-lines: Alignment -> Nat -> Nat -> List String -> List String
+pad-vertical-lines al target-h line-w lines =
+  let cur-h = length-nat lines in
+  if cur-h >= target-h then lines
+  else
+    let diff = target-h - cur-h in
+    let blank = repeat line-w " " in
+    case al of
+      AlignStart -> append-strs lines (replicate diff blank)
+      AlignEnd -> append-strs (replicate diff blank) lines
+      AlignCenter ->
+        let top = diff / 2 in
+        let bot = saturating-sub diff top in
+        append-strs (replicate top blank) (append-strs lines (replicate bot blank))
+
+append-strs: List String -> List String -> List String
+append-strs a b = case a of
+  Nil -> b
+  Cons x xs -> Cons x (append-strs xs b)
+
+max-width-of: List String -> Nat -> Nat
+max-width-of xs best = case xs of
+  Nil -> best
+  Cons l rest ->
+    let w = visible-width l in
+    max-width-of rest (if w > best then w else best)
+
+build-h-border-line: String -> String -> String -> String -> Nat -> String -> String
+build-h-border-line left-c fill-c right-c title inner-w border-open =
+  let has-fill = byte-length fill-c > 0 in
+  let fill-unit = if has-fill then fill-c else " " in
+  let title-len = visible-width title in
+  let middle =
+        if title-len > 0 && inner-w >= title-len + 2 then
+          let rem-w = inner-w - (title-len + 2) in
+          concat-all [fill-unit, " ", title, " ", repeat (saturating-sub rem-w 1) fill-unit]
+        else
+          repeat inner-w fill-unit
+  in
+  let raw = concat-all [left-c, middle, right-c] in
+  if byte-length border-open == 0 then raw
+  else concat-all [border-open, raw, sgr-reset]
+
+-- | Render `content` using Lipgloss box model (wrapping, padding, alignment,
+-- SGR colors/attrs, borders, titles, margins, max-width/max-height).
+render-with: Profile -> Theme -> Style -> String -> String
+render-with prof theme s content =
+  if s.inline then
+    let flat = join (split-lines content) " " in
+    let capped = case s.max-width of
+          Some mw -> truncate mw "" flat
+          None -> flat
+    in
+    apply-inline-with prof theme s capped
+  else
+    let pad = s.padding in
+    let pad-h = pad.left + pad.right in
+    let pad-v = pad.top + pad.bottom in
+    let wrapped = case s.width of
+          Some w ->
+            let inner-wrap = saturating-sub w pad-h in
+            if inner-wrap > 0 then word-wrap inner-wrap content else content
+          None -> content
+    in
+    let raw-lines = split-lines wrapped in
+    let content-w = case s.width of
+          Some w -> saturating-sub w pad-h
+          None -> max-width-of raw-lines 0
+    in
+    let aligned-lines = map (\l -> align-line s.align-h content-w l) raw-lines in
+    let left-pad = repeat pad.left " " in
+    let right-pad = repeat pad.right " " in
+    let padded-h-lines = map (\l -> concat-all [left-pad, l, right-pad]) aligned-lines in
+    let box-w = content-w + pad-h in
+    let blank-row = repeat box-w " " in
+    let padded-v-lines = append-strs (replicate pad.top blank-row) (append-strs padded-h-lines (replicate pad.bottom blank-row)) in
+    let sized-lines = case s.height of
+          Some h -> pad-vertical-lines s.align-v h box-w padded-v-lines
+          None -> padded-v-lines
+    in
+    let styled-lines = map (\l -> apply-inline-with prof theme s l) sized-lines in
+    let bs = s.border-sides in
+    let b = s.border in
+    let has-any-border = not (border/is-none b) && (bs.top || bs.bottom || bs.left || bs.right) in
+    let bordered-lines =
+          if not has-any-border then styled-lines
+          else
+            let bstyle = new |> fg s.border-fg |> bg s.border-bg in
+            let bopen = sgr-open prof theme bstyle in
+            let wrap-b = \t -> if byte-length bopen == 0 then t else concat-all [bopen, t, sgr-reset] in
+            let l-edge = if bs.left then wrap-b b.left else "" in
+            let r-edge = if bs.right then wrap-b b.right else "" in
+            let body = map (\l -> concat-all [l-edge, l, r-edge]) styled-lines in
+            let top-l = if bs.left then b.top-left else "" in
+            let top-r = if bs.right then b.top-right else "" in
+            let bot-l = if bs.left then b.bottom-left else "" in
+            let bot-r = if bs.right then b.bottom-right else "" in
+            let with-top =
+                  if bs.top then
+                    Cons (build-h-border-line top-l b.top top-r s.title-top box-w bopen) body
+                  else body
+            in
+            if bs.bottom then
+              append-strs with-top [build-h-border-line bot-l b.bottom bot-r s.title-bottom box-w bopen]
+            else with-top
+    in
+    let m = s.margin in
+    let m-left = repeat m.left " " in
+    let m-right = repeat m.right " " in
+    let margined-h =
+          if m.left == 0 && m.right == 0 then bordered-lines
+          else map (\l -> concat-all [m-left, l, m-right]) bordered-lines
+    in
+    let margined =
+          if m.top == 0 && m.bottom == 0 then margined-h
+          else append-strs (replicate m.top "") (append-strs margined-h (replicate m.bottom ""))
+    in
+    let capped-h = case s.max-height of
+          Some mh -> take mh margined
+          None -> margined
+    in
+    let capped-w = case s.max-width of
+          Some mw -> map (truncate mw "") capped-h
+          None -> capped-h
+    in
+    join-lines capped-w
+
+-- | Render `content` with TrueColor + dark theme defaults.
+render: Style -> String -> String
+render s content = render-with TrueColor theme-dark-bg s content
+
+-- ------------------------------------------------------------------
+-- Lipgloss layout combinators: join-horizontal, join-vertical, place
+-- ------------------------------------------------------------------
+
+normalize-block: Alignment -> Nat -> List String -> List String
+normalize-block v-align target-h lines =
+  let w = max-width-of lines 0 in
+  let padded = map (pad-right w) lines in
+  pad-vertical-lines v-align target-h w padded
+
+max-height-of: List (List String) -> Nat -> Nat
+max-height-of blocks best = case blocks of
+  Nil -> best
+  Cons b rest ->
+    let h = length-nat b in
+    max-height-of rest (if h > best then h else best)
+
+concat-rows-horiz: List (List String) -> List String
+concat-rows-horiz cols = case cols of
+  Nil -> Nil
+  Cons first rest -> zip-blocks first rest
+
+zip-blocks: List String -> List (List String) -> List String
+zip-blocks acc rest = case rest of
+  Nil -> acc
+  Cons next more -> zip-blocks (zip-with string/concat acc next) more
+
+-- | Join styled multi-line blocks side by side, aligned vertically (`align-top`, `align-middle`, `align-bottom`).
+join-horizontal: Alignment -> List String -> String
+join-horizontal v-align blocks = case blocks of
+  Nil -> ""
+  _ ->
+    let split-blocks = map split-lines blocks in
+    let max-h = max-height-of split-blocks 0 in
+    let norm = map (normalize-block v-align max-h) split-blocks in
+    join-lines (concat-rows-horiz norm)
+
+-- | Stack styled multi-line blocks vertically, aligned horizontally (`align-left`, `align-center`, `align-right`).
+join-vertical: Alignment -> List String -> String
+join-vertical h-align blocks = case blocks of
+  Nil -> ""
+  _ ->
+    let split-blocks = map split-lines blocks in
+    let all-widths = map (\ls -> max-width-of ls 0) split-blocks in
+    let max-w = max-nat-list all-widths 0 in
+    let aligned = map (\ls -> map (align-line h-align max-w) ls) split-blocks in
+    join-lines (flatten-strs aligned)
+
+max-nat-list: List Nat -> Nat -> Nat
+max-nat-list xs best = case xs of
+  Nil -> best
+  Cons n rest -> max-nat-list rest (if n > best then n else best)
+
+flatten-strs: List (List String) -> List String
+flatten-strs xss = case xss of
+  Nil -> Nil
+  Cons xs rest -> append-strs xs (flatten-strs rest)
+
+-- | Place a block inside a `w x h` canvas at horizontal/vertical alignment.
+place: Nat -> Nat -> Alignment -> Alignment -> String -> String
+place w h h-align v-align content =
+  let lines = split-lines content in
+  let block-w = max-width-of lines 0 in
+  let block-h = length-nat lines in
+  let pad-l =
+        if block-w >= w then 0
+        else case h-align of
+          AlignStart -> 0
+          AlignCenter -> (w - block-w) / 2
+          AlignEnd -> w - block-w
+  in
+  let pad-r = saturating-sub w (pad-l + block-w) in
+  let l-str = repeat pad-l " " in
+  let r-str = repeat pad-r " " in
+  let h-placed = map (\l -> concat-all [l-str, pad-right block-w l, r-str]) lines in
+  let pad-t =
+        if block-h >= h then 0
+        else case v-align of
+          AlignStart -> 0
+          AlignCenter -> (h - block-h) / 2
+          AlignEnd -> h - block-h
+  in
+  let pad-b = saturating-sub h (pad-t + block-h) in
+  let blank = repeat w " " in
+  join-lines (append-strs (replicate pad-t blank) (append-strs h-placed (replicate pad-b blank)))
+
+place-horizontal: Nat -> Alignment -> String -> String
+place-horizontal w h-align content =
+  let lines = split-lines content in
+  place w (length-nat lines) h-align AlignStart content
+
+place-vertical: Nat -> Alignment -> String -> String
+place-vertical h v-align content =
+  let lines = split-lines content in
+  place (max-width-of lines 0) h AlignStart v-align content
+
+-- ------------------------------------------------------------------
+-- Ratatui-style Rich Text: Span, Line, RichText
+-- ------------------------------------------------------------------
+
+data Span = {
+  span-text: String,
+  span-style: Style,
+}
+span-raw: String -> Span
+span-raw t = Span { span-text = t, span-style = new }
+
+span-styled: String -> Style -> Span
+span-styled t st = Span { span-text = t, span-style = st }
+
+span-width: Span -> Nat
+span-width sp = visible-width sp.span-text
+
+span-render-with: Profile -> Theme -> Span -> String
+span-render-with prof theme sp = apply-inline-with prof theme sp.span-style sp.span-text
+
+span-render: Span -> String
+span-render sp = span-render-with TrueColor theme-dark-bg sp
+
+data Line = {
+  line-spans: List Span,
+  line-alignment: Alignment,
+}
+line-raw: String -> Line
+line-raw t = Line { line-spans = [span-raw t], line-alignment = AlignStart }
+
+line-from-spans: List Span -> Line
+line-from-spans sps = Line { line-spans = sps, line-alignment = AlignStart }
+
+line-styled: String -> Style -> Line
+line-styled t st = Line { line-spans = [span-styled t st], line-alignment = AlignStart }
+
+line-align: Alignment -> Line -> Line
+line-align al ln = Line { line-spans = ln.line-spans, line-alignment = al }
+
+line-width-loop: List Span -> Nat -> Nat
+line-width-loop sps acc = case sps of
+  Nil -> acc
+  Cons sp rest -> line-width-loop rest (acc + span-width sp)
+
+line-width: Line -> Nat
+line-width ln = line-width-loop ln.line-spans 0
+
+line-render-with: Profile -> Theme -> Line -> String
+line-render-with prof theme ln =
+  concat-all (map (span-render-with prof theme) ln.line-spans)
+
+line-render: Line -> String
+line-render ln = line-render-with TrueColor theme-dark-bg ln
+
+data RichText = {
+  lines: List Line,
+}
+rich-text-raw: String -> RichText
+rich-text-raw s = RichText { lines = map line-raw (split-lines s) }
+
+rich-text-from-lines: List Line -> RichText
+rich-text-from-lines ls = RichText { lines = ls }
+
+rich-text-styled: String -> Style -> RichText
+rich-text-styled s st = RichText { lines = map (\l -> line-styled l st) (split-lines s) }
+
+rt-max-width-loop: List Line -> Nat -> Nat
+rt-max-width-loop ls best = case ls of
+  Nil -> best
+  Cons l rest ->
+    let w = line-width l in
+    rt-max-width-loop rest (if w > best then w else best)
+
+rich-text-width: RichText -> Nat
+rich-text-width rt = rt-max-width-loop rt.lines 0
+
+rich-text-height: RichText -> Nat
+rich-text-height rt = length-nat rt.lines
+
+rich-text-render-with: Profile -> Theme -> RichText -> String
+rich-text-render-with prof theme rt =
+  join-lines (map (line-render-with prof theme) rt.lines)
+
+rich-text-render: RichText -> String
+rich-text-render rt = rich-text-render-with TrueColor theme-dark-bg rt

@@ -1,7 +1,7 @@
 // Lexical, source-ordered pattern fallthroughs. These are decision-graph
 // continuations, not runtime closures or a cache across checker contexts.
 
-#[derive(Clone)]
+#[derive(crate::StackClone)]
 enum RowBody<'a> {
     Source(std::borrow::Cow<'a, ast::Term>),
     Fallthrough {
@@ -9,9 +9,27 @@ enum RowBody<'a> {
         facts: Vec<MatrixFallbackFact>,
         effects_dirty: bool,
     },
+    DoRest {
+        mode: DoMode,
+        stmts: Vec<ast::DoStmt>,
+        ret_ty: Ty,
+        kv: Option<Cont>,
+        span: ast::Span,
+    },
+    EarlyReturn {
+        ctor_gid: crate::core::GlobalId,
+        type_args: Vec<Ty>,
+        payload_var: Option<ast::Name>,
+        ret_ty: Ty,
+        kv: Option<Cont>,
+        span: ast::Span,
+    },
+    /// Synthetic fallback row used only when elaborating an unreachable arm
+    /// in isolation so non-matching branches short-circuit without checking.
+    Skip,
 }
 
-#[derive(Clone)]
+#[derive(crate::StackClone)]
 enum MatrixFallbackFact {
     Column { column: ECore, key: BranchKey, span: ast::Span },
     Guard { facts: Vec<Fact>, end: usize, span: ast::Span },
@@ -50,6 +68,7 @@ impl Checker {
                 _ => false,
             }
         }
+        #[crate::grows_stack]
         fn owned_argument(ty: &Ty, uni: &Unifier, owned: &[std::ops::Range<usize>]) -> bool {
             match ty {
                 Ty::Meta(id) => uni.type_meta_is_owned(*id, owned),
@@ -57,11 +76,12 @@ impl Checker {
                 _ => closed(ty),
             }
         }
+        #[crate::grows_stack]
         fn selected_closed(selected: &DictExpr, uni: &ResolverUni<'_>) -> bool {
             match selected {
                 DictExpr::Instance(_, dictionaries, types) => types.iter().all(|ty| closed(&uni.zonk(ty)))
                     && dictionaries.iter().all(|dictionary| selected_closed(dictionary, uni)),
-                DictExpr::Binder(_) | DictExpr::Marker => false,
+                DictExpr::Binder(_) | DictExpr::Marker | DictExpr::Field(..) | DictExpr::Getter(_) => false,
             }
         }
         if self.collecting_declarations || self.provisional_declarations
@@ -93,8 +113,8 @@ impl Checker {
         let mut uni = self.uni.take();
         let checkpoint = uni.snapshot();
         let want = &self.wants[position];
-        let mut resolver = DictionaryResolver { checker: self, uni: ResolverUni::Owned(uni), transfers: Vec::new() };
-        let result = resolver.solve::<LocalId>(&want.class, &want.scope, 0, want.span);
+        let mut resolver = DictionaryResolver::new(self, ResolverUni::Owned(uni));
+        let result = resolver.solve(&want.class, &want.scope, 0, want.span);
         let eligible = resolver.transfers.iter().all(|transfer| {
             let instance = &self.resolution_instances()[transfer.instance];
             !instance.base && instance.closed_declaration_header()
@@ -134,6 +154,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn compile_rows<'a>(
         &mut self, mut rows: Vec<Row<'a>>, cols: Vec<ECore>, types: Vec<Ty>,
         expected: &Ty, span: ast::Span, uncovered: &CoveragePath<'_>,
@@ -214,8 +235,7 @@ impl Checker {
     }
 
     fn matrix_fallback_scope_matches(&self, frame: &MatrixFallback, expected: &Ty) -> bool {
-        self.ev_writes.len() == frame.writes
-            && self.uni.zonk(expected) == frame.type_key[0]
+        self.uni.zonk(expected) == frame.type_key[0]
             && self.matrix_fallback_types(&frame.rows, &frame.types, &frame.expected)
                 .zip(&frame.type_key).all(|(now, previous)| self.uni.zonk(now) == *previous)
     }
@@ -231,6 +251,7 @@ impl Checker {
         }
     }
 
+    #[crate::grows_stack]
     fn compile_matrix_fallback(
         &mut self, frame: &std::rc::Rc<RefCell<MatrixFallback<'_>>>,
         facts: &[MatrixFallbackFact], effects_dirty: bool,
@@ -238,7 +259,7 @@ impl Checker {
     ) -> Result<ECore> {
         {
             let frame = frame.borrow();
-            if !effects_dirty && self.matrix_fallback_scope_matches(&frame, expected) {
+            if !effects_dirty && self.ev_writes.len() == frame.writes && self.matrix_fallback_scope_matches(&frame, expected) {
                 if let Some(target) = &frame.target {
                     // A stored target was checked without reading ambient
                     // evidence. New path facts cannot change its proof or
@@ -253,7 +274,7 @@ impl Checker {
         let (mut rows, cols, types, target_expected, candidate) = {
             let frame = frame.borrow();
             (frame.rows.clone(), frame.cols.clone(), frame.types.clone(), frame.expected.clone(),
-                !effects_dirty && frame.target.is_none() && self.matrix_fallback_scope_matches(&frame, expected))
+                !effects_dirty && frame.target.is_none() && self.ev_writes.len() == frame.writes && self.matrix_fallback_scope_matches(&frame, expected))
         };
         // Replay the actual branch operations over every original row, with
         // their own aliases and the original evidence epochs. The generated
@@ -276,13 +297,12 @@ impl Checker {
         let mut free = Vec::new();
         free_locals(&body, &mut Vec::new(), &mut free);
         let mut frame = frame.borrow_mut();
-        if candidate && !scope_read && writes == self.ev_writes.len()
-            && self.matrix_fallback_scope_matches(&frame, expected)
-            && free.iter().all(|local| frame.outer.contains(local))
-            && matrix_body_is_settled(&body)
-        {
+        let scope_matches = self.matrix_fallback_scope_matches(&frame, expected);
+        let free_ok = free.iter().all(|local| frame.outer.contains(local));
+        let settled = self.matrix_body_is_settled(&body, &frame.outer, frame.usage_boundary);
+        if candidate && !scope_read && scope_matches && free_ok && settled && self.ev_writes.len() == writes {
             let (outer_uses, inner_uses): (HashMap<_, _>, HashMap<_, _>) = uses.into_iter()
-                .partition(|(local, _)| local.0 < frame.usage_boundary);
+                .partition(|(local, _)| *local == LOAN_SENTINEL || local.0 < frame.usage_boundary);
             for (local, usage) in &outer_uses {
                 self.uses.entry(*local).or_default().seq_add(usage);
             }
@@ -293,10 +313,64 @@ impl Checker {
             Ok(body)
         }
     }
+
+    // Deferred proof dictionaries and quotation authority must not be decided
+    // after the observation scope has closed. Ordinary dictionary holes whose
+    // scope is confined to outer or fallback-local binders (with no evidence
+    // index) resolve identically from every branch and can share one Join.
+    #[crate::grows_stack]
+    fn matrix_body_is_settled(&self, body: &ECore, outer: &HashSet<LocalId>, usage_boundary: usize) -> bool {
+        match body {
+            ECore::Int(_) | ECore::Wide(_) | ECore::ConstBig { .. } | ECore::ConstBytes(_)
+            | ECore::ConstString { .. } | ECore::ConstSym(_) | ECore::Lit(_) | ECore::Bool(_)
+            | ECore::Unit | ECore::Var(_) | ECore::Global(..) | ECore::Ctor(..) | ECore::Prim(_)
+            | ECore::Fault | ECore::LazyAlloc | ECore::BoxAlloc => true,
+            ECore::Hole(id) => self.wants.iter().find(|w| w.id == *id).is_some_and(|w| {
+                w.evidence_index.is_none()
+                    && w.scope.iter().all(|(local, _)| outer.contains(local) || local.0 >= usage_boundary)
+            }),
+            ECore::Lam { body, .. } => self.matrix_body_is_settled(body, outer, usage_boundary),
+            ECore::Let(_, value, rest) => {
+                self.matrix_body_is_settled(value, outer, usage_boundary)
+                    && self.matrix_body_is_settled(rest, outer, usage_boundary)
+            }
+            ECore::LitFold { body, .. } => self.matrix_body_is_settled(body, outer, usage_boundary),
+            ECore::App(head, args) => {
+                self.matrix_body_is_settled(head, outer, usage_boundary)
+                    && args.iter().all(|a| self.matrix_body_is_settled(a, outer, usage_boundary))
+            }
+            ECore::InstDict(_, args, _, _) => {
+                args.iter().all(|a| self.matrix_body_is_settled(a, outer, usage_boundary))
+            }
+            ECore::DictProj(value, ..) | ECore::Proj(value, ..)
+            | ECore::Demand(value, _) | ECore::LazyInit(_, value) | ECore::BoxInit(_, value, _)
+            | ECore::BoxGet(value, _) | ECore::BoxClear(value, _) | ECore::RefSet(_, value, _) => {
+                self.matrix_body_is_settled(value, outer, usage_boundary)
+            }
+            ECore::If(test, yes, no) => {
+                self.matrix_body_is_settled(test, outer, usage_boundary)
+                    && self.matrix_body_is_settled(&yes.body, outer, usage_boundary)
+                    && self.matrix_body_is_settled(&no.body, outer, usage_boundary)
+            }
+            ECore::Case { scrut, alts } => {
+                self.matrix_body_is_settled(scrut, outer, usage_boundary)
+                    && alts.iter().all(|alt| self.matrix_body_is_settled(&alt.body, outer, usage_boundary))
+            }
+            ECore::Join { body, rest, .. } => {
+                self.matrix_body_is_settled(body, outer, usage_boundary)
+                    && self.matrix_body_is_settled(rest, outer, usage_boundary)
+            }
+            ECore::Jump { args, .. } => {
+                args.iter().all(|a| self.matrix_body_is_settled(a, outer, usage_boundary))
+            }
+            _ => false,
+        }
+    }
 }
 
 // Unknown calls in guards can observe or mutate state even when their result
 // supplies no proposition. Never carry a clean continuation across one.
+#[crate::grows_stack]
 fn matrix_guard_may_observe_write(body: &ECore) -> bool {
     match body {
         ECore::Var(_) | ECore::Bool(_) | ECore::Unit | ECore::Int(_) | ECore::Wide(_)
@@ -308,29 +382,6 @@ fn matrix_guard_may_observe_write(body: &ECore) -> bool {
         ECore::Case { scrut, alts } => matrix_guard_may_observe_write(scrut)
             || alts.iter().any(|alt| matrix_guard_may_observe_write(&alt.body)),
         _ => true,
-    }
-}
-
-// Deferred proof dictionaries and quotation authority must not be decided
-// after the observation scope has closed. Keep those genuine source checks
-// local rather than assuming an unresolved hole is context-independent.
-fn matrix_body_is_settled(body: &ECore) -> bool {
-    match body {
-        ECore::Int(_) | ECore::Wide(_) | ECore::ConstBig { .. } | ECore::ConstBytes(_)
-        | ECore::ConstString { .. } | ECore::ConstSym(_) | ECore::Lit(_) | ECore::Bool(_)
-        | ECore::Unit | ECore::Var(_) | ECore::Global(..) | ECore::Ctor(..) | ECore::Prim(_) => true,
-        ECore::Let(_, value, rest) => matrix_body_is_settled(value) && matrix_body_is_settled(rest),
-        ECore::LitFold { body, .. } => matrix_body_is_settled(body),
-        ECore::App(head, args) => matrix_body_is_settled(head) && args.iter().all(matrix_body_is_settled),
-        ECore::InstDict(_, args, _, _) => args.iter().all(matrix_body_is_settled),
-        ECore::DictProj(value, ..) | ECore::Proj(value, ..) => matrix_body_is_settled(value),
-        ECore::If(test, yes, no) => matrix_body_is_settled(test)
-            && matrix_body_is_settled(&yes.body) && matrix_body_is_settled(&no.body),
-        ECore::Case { scrut, alts } => matrix_body_is_settled(scrut)
-            && alts.iter().all(|alt| matrix_body_is_settled(&alt.body)),
-        ECore::Join { body, rest, .. } => matrix_body_is_settled(body) && matrix_body_is_settled(rest),
-        ECore::Jump { args, .. } => args.iter().all(matrix_body_is_settled),
-        _ => false,
     }
 }
 

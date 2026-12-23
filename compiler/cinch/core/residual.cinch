@@ -1,0 +1,47 @@
+import algebra/semigroup
+import cinch/core/contract-ops (opaque-call-kind)
+import cinch/core/grind/simplex (CoreReductionYes, core-reduction-patterns, opaque-call-signature)
+import cinch/core/obligations (
+  contains-required, core-definition-result-types, core-reduction-native, structural-core-opening
+)
+import cinch/core/ops (CoreClause, CoreDefinition, TotalCoreSources)
+import cinch/core/syntax (CAlternative, CCase, CLocal, CPConstructor)
+import cinch/export-type (export-global)
+import cinch/index (IRigid)
+import cinch/type (scheme-body, scheme-params, scheme-requirements)
+import cinch/type/pretty (apply-app-spine)
+import cinch/type/subst (typed-index-admissible)
+import cinch/type/syntax (UApp, UCon, UIndex, UType)
+import data/bool as bool
+import data/list as list
+
+export residual-call
+
+-- Reify a saturated first-order call from checked Core when its next
+-- pattern cannot be decided. Keep the defining identity and result
+-- carrier. The outer normalizer can retry it after case refinement.
+-- Only residualize a blocked constructor decision. Reaching the fuel
+-- limit, a failed guard or an unsupported body grants no new equation.
+blocked-constructor-case: list/List CoreClause -> list/List UType -> Bool
+blocked-constructor-case clauses values = case clauses of
+  [CoreClause _ pats (CCase _ _ (CLocal _ _ id _ []) (CAlternative _ (CPConstructor _ _ _ _ _ _) _ _))] ->
+    (case core-reduction-patterns pats values of
+      CoreReductionYes bindings -> (case structural-core-opening id bindings of
+        Some (UIndex _ (IRigid _ _ _)) -> True
+        Some (UApp _ _) -> True
+        _ -> False)
+      _ -> False)
+  _ -> False
+
+residual-call: (CoreDefinition -> Bool) -> TotalCoreSources -> CoreDefinition -> list/List UType -> UType -> Option UType
+residual-call closed sources definition values result =
+  case (scheme-params (definition.scheme), scheme-requirements (definition.scheme), export-global (definition.name)) of
+    ([], [], Ok native) -> case core-reduction-native sources native of
+      Some actual | actual.name == definition.name && bool/not (contains-required (scheme-body (definition.scheme)))
+          && closed definition && core-definition-result-types definition
+          && opaque-call-signature (scheme-body (definition.scheme)) values result
+          && blocked-constructor-case (definition.clauses) values ->
+        let index = apply-app-spine (UCon ("fn:" <> native) (opaque-call-kind values result)) values in
+        if typed-index-admissible index then Some index else None
+      _ -> None
+    _ -> None

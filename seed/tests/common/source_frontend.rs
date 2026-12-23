@@ -84,6 +84,60 @@ pub fn check_source_interfaces(source: &str, name: &str) -> Result<Vec<Iface>, S
     }
 }
 
+/// Inspect the specialized program, including on the seed where emit_ir
+/// normally emits directly from checked Core.
+pub fn emit_optimized_ir(source: &str) -> Result<String, String> {
+    if external_frontend::configured()?.is_some() {
+        return emit_ir(source);
+    }
+    let program = driver::check_sources(source, "Main.cinch").map_err(|e| e.to_string())?;
+    let (optimized, _) = cinch::specialize::optimize(&program, &TargetProfile::native())
+        .map_err(|e| e.to_string())?;
+    cinch::codegen::emit(&optimized).map_err(|e| e.to_string())
+}
+
+/// Check a separate client using only a serialized module and the base
+/// library. The producer's Main must never be visible to the client.
+pub fn check_package_client(producer: &str, module: &str, client: &str) -> Result<Iface, String> {
+    use cinch_bootstrap::pack_interfaces::{pack, PackedInterfaces};
+    let missing = || format!("missing interface for {module}");
+    let Some(frontend) = external_frontend::configured()? else {
+        let api = check_source_interfaces(producer, "Main.cinch")?.into_iter()
+            .find(|i| i.module == module).ok_or_else(missing)?;
+        let restored = Iface::from_json(&api.to_json()).map_err(|e| e.to_string())?;
+        if restored.iface_hash() != api.iface_hash() {
+            return Err(format!("interface changed on round trip for {module}"));
+        }
+        let mut scx = cinch::check::StagingCx::default();
+        scx.imported.insert(module.into(), restored);
+        driver::check_sources_with(client, "Main.cinch", &mut scx).map_err(|e| e.to_string())?;
+        return Ok(api);
+    };
+    let (api, package) = source_project("Main.cinch", producer, |dir, entry| {
+        let api = super::check_interfaces(dir, entry)?.into_iter()
+            .find(|i| i.module == module).ok_or_else(missing)?;
+        let bytes = std::fs::read(dir.join("build/Main.cpk")).map_err(|e| e.to_string())?;
+        let mut rows = PackedInterfaces::parse(&bytes)?.documents()?;
+        rows.retain(|(name, _, _)| name == module);
+        let base = std::fs::read(&frontend.interfaces).map_err(|e| e.to_string())?;
+        rows.extend(PackedInterfaces::parse(&base)?.documents()?);
+        Ok((api, pack(&rows, None)?))
+    })?;
+    source_project("Main.cinch", client, |dir, entry| {
+        // The normal external fixture driver accepts only base interfaces.
+        std::fs::write(dir.join("api.cpk"), package).map_err(|e| e.to_string())?;
+        let check = Command::new(frontend.compiler.canonicalize().map_err(|e| e.to_string())?)
+            .current_dir(dir)
+            .args(["--check-types", "--interfaces", "api.cpk", entry, "client.ll"])
+            .output().map_err(|e| e.to_string())?;
+        if !check.status.success() {
+            let diagnostics = std::fs::read_to_string(dir.join("client.ll.diagnostics")).unwrap_or_default();
+            return Err(format!("{} {diagnostics}", String::from_utf8_lossy(&check.stderr)));
+        }
+        Ok(api)
+    })
+}
+
 /// Return the IR produced by the same frontend used to check and run fixtures.
 pub fn emit_ir(source: &str) -> Result<String, String> {
     match external_frontend::configured()? {
@@ -177,7 +231,14 @@ fn importing_project_source<T>(
     source: &str,
     run: impl FnOnce(&Path, &str) -> Result<T, String>,
 ) -> Result<T, String> {
-    let dir = super::project("importing-source", &[("Main.cinch", source)]);
+    importing_project(&[("Main.cinch", source)], run)
+}
+
+fn importing_project<T>(
+    files: &[(&str, &str)],
+    run: impl FnOnce(&Path, &str) -> Result<T, String>,
+) -> Result<T, String> {
+    let dir = super::project("importing-source", files);
     let result = run(&dir, "Main.cinch");
     if result.is_ok() {
         cleanup(&dir);
@@ -207,14 +268,51 @@ pub fn emit_project_source_ir_profile(source: &str, profile: &TargetProfile) -> 
 /// Build an import-resolving project and run its actual executable with bounded teardown.
 /// Explicit frontend selection is honored by the shared project builder, never bypassed.
 pub fn run_project_source_io(source: &str, input: &[u8], environment: &[(&str, &str)]) -> Result<(i32, String), String> {
-    importing_project_source(source, |dir, entry| {
+    run_project_build(&[("Main.cinch", source)], input, environment, false, |_| Ok(()))
+        .map(|(exit, out, ())| (exit, out))
+}
+
+/// Inspect the exact entry IR retained by the native build that we execute.
+/// An independent EmitIr request can see different module boundaries.
+pub fn run_project_with_ir(source: &str) -> Result<(i32, String, String), String> {
+    run_project_files_with_ir(&[("Main.cinch", source)])
+}
+
+pub fn run_project_files_with_ir(files: &[(&str, &str)]) -> Result<(i32, String, String), String> {
+    run_project_ir_at_scope(files, false)
+}
+
+pub fn run_project_ir_at_scope(files: &[(&str, &str)], whole: bool) -> Result<(i32, String, String), String> {
+    run_project_build(files, b"", &[], whole, |exe| {
+        let ir = exe.with_extension("ll");
+        std::fs::read_to_string(&ir).map_err(|error| format!("{}: {error}", ir.display()))
+    })
+}
+
+pub(crate) fn run_project_build<T>(
+    files: &[(&str, &str)],
+    input: &[u8],
+    environment: &[(&str, &str)],
+    whole: bool,
+    inspect: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<(i32, String, T), String> {
+    importing_project(files, |dir, entry| {
         let executable = dir.join("program");
-        let code = super::build_executable_with_profile(
-            dir, entry, &executable, &TargetProfile::native(),
-        )?;
+        // Staged modular builds already pass --release at opt level 2.
+        let code = if whole && external_frontend::configured()?.is_none() {
+            let opts = driver::DriverOptions {
+                lowering_scope: Some(cinch::interface::LoweringScope::Whole),
+                ..Default::default()
+            };
+            super::drive_with_profile_opts(Mode::Build, StageMode::Refresh, dir, entry,
+                Some(executable.clone()), &TargetProfile::native(), &opts)?
+        } else {
+            super::build_executable_with_profile(dir, entry, &executable, &TargetProfile::native())?
+        };
         if code != 0 {
             return Err(format!("building source project returned {code}"));
         }
+        let artifact = inspect(&executable)?;
         let mut command = Command::new(&executable);
         command.env("CINCH_HEAP_LIMIT", "32M")
             .env("CINCH_RC_DEBUG", "1").env("CINCH_LEAK_CHECK", "1");
@@ -227,7 +325,7 @@ pub fn run_project_source_io(source: &str, input: &[u8], environment: &[(&str, &
             .map_err(|error| error.to_string())?;
         let code = output.status.code().ok_or("source project terminated without an exit code")?;
         let stdout = String::from_utf8(output.stdout).map_err(|error| error.to_string())?;
-        Ok((code, stdout))
+        Ok((code, stdout, artifact))
     })
 }
 

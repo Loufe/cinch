@@ -1,0 +1,384 @@
+-- | Dense typed indices, bit-packed node headers (`Represent`), and flat
+-- extra-data pools for Zig-style Structure-of-Arrays (SoA) compiler IRs.
+--
+-- Layer: L0 (Foundation). Zero dependencies on parsers, ASTs, types, or Core.
+--
+-- Design notes:
+--   * Every handle (`SymId`, `NodeId`, `TokenId`, `CellId`) is a single-field
+--     wrapper over an unboxed `U64` with lawful `Eq`, `Ord`, `Hash`, and `Show`
+--     instances.
+--   * `OptIdx` (`NoIdx | SomeIdx U64`) carries a `Represent OptIdx U64`
+--     instance using the `0xffffffffffffffff` sentinel, eliminating heap
+--     allocation for optional child indices inside SoA columns.
+--   * `NodeHeader` packs `(tag: U8, flags: U8, arity: U16, aux: U32)` into a
+--     single raw `U64` word via `Represent NodeHeader U64`, letting callers
+--     pattern-match cleanly while storing one unboxed word per node.
+--   * `ExtraPool` mirrors Zig's `extra_data` flat contiguous array, encoding
+--     variable-arity child lists as `ExtraRange { start, len }` with O(1)
+--     indexing and zero cons-cell allocation.
+
+import algebra/semigroup
+import category/foldable (Foldable, foldl, foldr)
+import data/array-list (
+  ArrayList, arraylist-empty, arraylist-foldl, arraylist-foldr, arraylist-get, arraylist-length,
+  arraylist-push, arraylist-slice, arraylist-with-capacity
+)
+import data/bool as bool
+import data/hash (Hash, hash)
+import data/list (Cons, List, Nil, reverse)
+import data/machine (
+  bit-and-u64, bit-or-u64, eq-u64, ge-u64, gt-u64, le-u64, lt-u64, max-bound-u64, ne-u64,
+  u16-to-u64, u32-to-u64, u8-to-u64, wrapping-add-u64, wrapping-i64-to-u64, wrapping-shl-u64,
+  wrapping-shr-u64, wrapping-sub-u64, wrapping-u64-to-i64, wrapping-u64-to-u16, wrapping-u64-to-u32,
+  wrapping-u64-to-u8
+)
+import data/nat (from-i64, to-i64)
+import data/option (None, Option, Some)
+import data/string (from-u64)
+import function/combinators (($))
+import relation/eq (Eq)
+import relation/ord (Ord)
+import text/show (Show, show)
+
+export SymId (..), sym-id-raw, sym-id-from-nat, sym-id-to-nat
+export NodeId (..), node-id-raw, node-id-from-nat, node-id-to-nat
+export TokenId (..), token-id-raw, token-id-from-nat, token-id-to-nat
+export CellId (..), cell-id-raw, cell-id-from-nat, cell-id-to-nat
+export ExtraRange (..), extra-range-empty, extra-range-end, extra-range-is-empty
+export OptIdx, NoIdx, SomeIdx, opt-idx-none-sentinel, opt-idx-to-option, opt-idx-from-option
+export NodeHeader, MkNodeHeader, node-header-tag, node-header-flags, node-header-arity,
+  node-header-aux
+export pack-node-header, unpack-node-header, pack-opt-idx, unpack-opt-idx
+export OptIdxStep, OptStepNone, OptStepSome, HeaderStep, HStep
+export ExtraPool (..), extra-empty, extra-with-capacity, extra-len, extra-get
+export extra-push, extra-push-pair, extra-push-triple, extra-push-all
+export extra-foldl-range, extra-foldr-range, extra-range-to-list, extra-range-slice
+export nat-to-u64-clamped, u64-to-nat-clamped
+
+-- ------------------------------------------------------------------
+-- Machine-word conversion helpers (shared across all SoA modules)
+-- ------------------------------------------------------------------
+
+-- Indices pass through signed machine integers. Keep the overflow results
+-- asymmetric and check the range directly to avoid boxing every valid index.
+nat-to-u64-clamped: Nat -> U64
+nat-to-u64-clamped n =
+  if n <= 9223372036854775807 then wrapping-i64-to-u64 (to-i64 n) else max-bound-u64
+
+u64-to-nat-clamped: U64 -> Nat
+u64-to-nat-clamped w =
+  let i = wrapping-u64-to-i64 w in if 0 <= i then from-i64 i else 0
+
+-- ------------------------------------------------------------------
+-- Typed dense indices
+-- ------------------------------------------------------------------
+
+#[repr(unboxed)]
+data SymId
+  | SymId: U64 -> SymId
+
+sym-id-raw: SymId -> U64
+sym-id-raw sid = case sid of SymId w -> w
+
+sym-id-from-nat: Nat -> SymId
+sym-id-from-nat n = SymId (nat-to-u64-clamped n)
+
+sym-id-to-nat: SymId -> Nat
+sym-id-to-nat sid = u64-to-nat-clamped (sym-id-raw sid)
+
+instance Eq_SymId: Eq SymId
+  (==) a b = eq-u64 (sym-id-raw a) (sym-id-raw b)
+  (/=) a b = ne-u64 (sym-id-raw a) (sym-id-raw b)
+
+instance Ord_SymId: Ord SymId
+  (<) a b = lt-u64 (sym-id-raw a) (sym-id-raw b)
+  (<=) a b = le-u64 (sym-id-raw a) (sym-id-raw b)
+  (>) a b = gt-u64 (sym-id-raw a) (sym-id-raw b)
+  (>=) a b = ge-u64 (sym-id-raw a) (sym-id-raw b)
+
+instance Hash_SymId: Hash SymId
+  hash a = hash (u64-to-nat-clamped (sym-id-raw a))
+
+instance Show_SymId: Show SymId
+  show a = "sym#" <> from-u64 (sym-id-raw a)
+
+#[repr(unboxed)]
+data NodeId
+  | NodeId: U64 -> NodeId
+
+node-id-raw: NodeId -> U64
+node-id-raw nid = case nid of NodeId w -> w
+
+node-id-from-nat: Nat -> NodeId
+node-id-from-nat n = NodeId (nat-to-u64-clamped n)
+
+node-id-to-nat: NodeId -> Nat
+node-id-to-nat nid = u64-to-nat-clamped (node-id-raw nid)
+
+instance Eq_NodeId: Eq NodeId
+  (==) a b = eq-u64 (node-id-raw a) (node-id-raw b)
+  (/=) a b = ne-u64 (node-id-raw a) (node-id-raw b)
+
+instance Ord_NodeId: Ord NodeId
+  (<) a b = lt-u64 (node-id-raw a) (node-id-raw b)
+  (<=) a b = le-u64 (node-id-raw a) (node-id-raw b)
+  (>) a b = gt-u64 (node-id-raw a) (node-id-raw b)
+  (>=) a b = ge-u64 (node-id-raw a) (node-id-raw b)
+
+instance Hash_NodeId: Hash NodeId
+  hash a = hash (u64-to-nat-clamped (node-id-raw a))
+
+instance Show_NodeId: Show NodeId
+  show a = "node#" <> from-u64 (node-id-raw a)
+
+#[repr(unboxed)]
+data TokenId
+  | TokenId: U64 -> TokenId
+
+token-id-raw: TokenId -> U64
+token-id-raw tid = case tid of TokenId w -> w
+
+token-id-from-nat: Nat -> TokenId
+token-id-from-nat n = TokenId (nat-to-u64-clamped n)
+
+token-id-to-nat: TokenId -> Nat
+token-id-to-nat tid = u64-to-nat-clamped (token-id-raw tid)
+
+instance Eq_TokenId: Eq TokenId
+  (==) a b = eq-u64 (token-id-raw a) (token-id-raw b)
+  (/=) a b = ne-u64 (token-id-raw a) (token-id-raw b)
+
+instance Ord_TokenId: Ord TokenId
+  (<) a b = lt-u64 (token-id-raw a) (token-id-raw b)
+  (<=) a b = le-u64 (token-id-raw a) (token-id-raw b)
+  (>) a b = gt-u64 (token-id-raw a) (token-id-raw b)
+  (>=) a b = ge-u64 (token-id-raw a) (token-id-raw b)
+
+instance Hash_TokenId: Hash TokenId
+  hash a = hash (u64-to-nat-clamped (token-id-raw a))
+
+instance Show_TokenId: Show TokenId
+  show a = "tok#" <> from-u64 (token-id-raw a)
+
+#[repr(unboxed)]
+data CellId
+  | CellId: U64 -> CellId
+
+cell-id-raw: CellId -> U64
+cell-id-raw cid = case cid of CellId w -> w
+
+cell-id-from-nat: Nat -> CellId
+cell-id-from-nat n = CellId (nat-to-u64-clamped n)
+
+cell-id-to-nat: CellId -> Nat
+cell-id-to-nat cid = u64-to-nat-clamped (cell-id-raw cid)
+
+instance Eq_CellId: Eq CellId
+  (==) a b = eq-u64 (cell-id-raw a) (cell-id-raw b)
+  (/=) a b = ne-u64 (cell-id-raw a) (cell-id-raw b)
+
+instance Ord_CellId: Ord CellId
+  (<) a b = lt-u64 (cell-id-raw a) (cell-id-raw b)
+  (<=) a b = le-u64 (cell-id-raw a) (cell-id-raw b)
+  (>) a b = gt-u64 (cell-id-raw a) (cell-id-raw b)
+  (>=) a b = ge-u64 (cell-id-raw a) (cell-id-raw b)
+
+instance Hash_CellId: Hash CellId
+  hash a = hash (u64-to-nat-clamped (cell-id-raw a))
+
+instance Show_CellId: Show CellId
+  show a = "cell#" <> from-u64 (cell-id-raw a)
+
+-- ------------------------------------------------------------------
+-- ExtraRange: contiguous slice descriptor into an ExtraPool
+-- ------------------------------------------------------------------
+
+-- | Contiguous slice descriptor into an `ExtraPool`.
+-- Two `U32` fields auto-pack into a single unboxed 64-bit `R` word (zero heap
+-- allocation per slice!).
+data ExtraRange = {
+  start: U32,
+  len: U32,
+}
+
+extra-range-empty: ExtraRange
+extra-range-empty = ExtraRange { start = 0, len = 0 }
+
+extra-range-end: ExtraRange -> U64
+extra-range-end r = wrapping-add-u64 (u32-to-u64 r.start) (u32-to-u64 r.len)
+
+extra-range-is-empty: ExtraRange -> Bool
+extra-range-is-empty r = eq-u64 (u32-to-u64 r.len) 0
+
+instance Eq_ExtraRange: Eq ExtraRange
+  (==) a b = eq-u64 (u32-to-u64 a.start) (u32-to-u64 b.start) && eq-u64 (u32-to-u64 a.len) (u32-to-u64 b.len)
+  (/=) a b = bool/not (a == b)
+
+instance Show_ExtraRange: Show ExtraRange
+  show r = "extra[" <> from-u64 (u32-to-u64 r.start) <> ".." <> from-u64 (extra-range-end r) <> "]"
+
+-- ------------------------------------------------------------------
+-- Sentinel-packed OptIdx via Represent OptIdx U64
+-- ------------------------------------------------------------------
+
+opt-idx-none-sentinel: U64
+opt-idx-none-sentinel = 0xffffffffffffffff
+
+data OptIdx
+  | NoIdx: OptIdx
+  | SomeIdx: U64 -> OptIdx
+
+data OptIdxStep
+  | OptStepNone: OptIdxStep
+  | OptStepSome: U64 -> OptIdxStep
+
+pack-opt-idx: OptIdx -> U64
+pack-opt-idx o = case o of
+  NoIdx -> opt-idx-none-sentinel
+  SomeIdx w -> w
+
+unpack-opt-idx: U64 -> OptIdxStep
+unpack-opt-idx w =
+  if eq-u64 w opt-idx-none-sentinel then OptStepNone
+  else OptStepSome w
+
+repack-opt-idx: U64 -> U64
+repack-opt-idx w = case unpack-opt-idx w of
+  OptStepNone -> opt-idx-none-sentinel
+  OptStepSome x -> x
+
+opt-idx-to-option: OptIdx -> Option U64
+opt-idx-to-option o = case o of
+  NoIdx -> None
+  SomeIdx w -> Some w
+
+opt-idx-from-option: Option U64 -> OptIdx
+opt-idx-from-option o = case o of
+  None -> NoIdx
+  Some w -> SomeIdx w
+
+instance Eq_OptIdx: Eq OptIdx
+  (==) a b = case a of
+    NoIdx -> case b of NoIdx -> True; SomeIdx _ -> False
+    SomeIdx x -> case b of NoIdx -> False; SomeIdx y -> eq-u64 x y
+  (/=) a b = bool/not (a == b)
+
+instance Show_OptIdx: Show OptIdx
+  show o = case o of
+    NoIdx -> "NoIdx"
+    SomeIdx w -> "SomeIdx(" <> from-u64 w <> ")"
+
+-- ------------------------------------------------------------------
+-- Bit-packed 64-bit NodeHeader via Represent NodeHeader U64
+-- Layout: [ tag:8 | flags:8 | arity:16 | aux:32 ]
+-- ------------------------------------------------------------------
+
+data NodeHeader
+  | MkNodeHeader: U8 -> U8 -> U16 -> U32 -> NodeHeader
+
+data HeaderStep
+  | HStep: U8 -> U8 -> U16 -> U32 -> HeaderStep
+
+pack-node-header: U8 -> U8 -> U16 -> U32 -> U64
+pack-node-header tag flags arity aux =
+  let
+    t = wrapping-shl-u64 (u8-to-u64 tag) 56
+    f = wrapping-shl-u64 (u8-to-u64 flags) 48
+    a = wrapping-shl-u64 (u16-to-u64 arity) 32
+    x = u32-to-u64 aux
+  in bit-or-u64 (bit-or-u64 t f) (bit-or-u64 a x)
+
+unpack-node-header: U64 -> HeaderStep
+unpack-node-header w =
+  let
+    tag = wrapping-u64-to-u8 (wrapping-shr-u64 w 56)
+    flags = wrapping-u64-to-u8 (bit-and-u64 (wrapping-shr-u64 w 48) 0xff)
+    arity = wrapping-u64-to-u16 (bit-and-u64 (wrapping-shr-u64 w 32) 0xffff)
+    aux = wrapping-u64-to-u32 (bit-and-u64 w 0xffffffff)
+  in HStep tag flags arity aux
+
+repack-node-header: U64 -> U64
+repack-node-header w = case unpack-node-header w of
+  HStep tag flags arity aux -> pack-node-header tag flags arity aux
+
+node-header-tag: NodeHeader -> U8
+node-header-tag h = case h of MkNodeHeader tag _ _ _ -> tag
+
+node-header-flags: NodeHeader -> U8
+node-header-flags h = case h of MkNodeHeader _ flags _ _ -> flags
+
+node-header-arity: NodeHeader -> U16
+node-header-arity h = case h of MkNodeHeader _ _ arity _ -> arity
+
+node-header-aux: NodeHeader -> U32
+node-header-aux h = case h of MkNodeHeader _ _ _ aux -> aux
+
+-- ------------------------------------------------------------------
+-- ExtraPool: flat contiguous U64 pool for variable-arity children
+-- ------------------------------------------------------------------
+
+data ExtraPool = {
+  words: ArrayList U64,
+}
+
+extra-empty: ExtraPool
+extra-empty = ExtraPool { words = arraylist-empty }
+
+extra-with-capacity: U64 -> ExtraPool
+extra-with-capacity cap = ExtraPool { words = arraylist-with-capacity cap }
+
+extra-len: ExtraPool -> U64
+extra-len pool = arraylist-length pool.words
+
+extra-get: ExtraPool -> U64 -> Option U64
+extra-get pool idx = arraylist-get pool.words idx
+
+extra-push: ExtraPool %1 -> U64 -> (ExtraPool, U64)
+extra-push pool word = case pool of
+  ExtraPool ws ->
+    let
+      idx = arraylist-length ws
+      next = ExtraPool { words = arraylist-push ws word }
+    in (next, idx)
+
+extra-push-pair: ExtraPool %1 -> U64 -> U64 -> (ExtraPool, ExtraRange)
+extra-push-pair pool a b = case pool of
+  ExtraPool ws ->
+    let
+      start = arraylist-length ws
+      w1 = arraylist-push ws a
+      w2 = arraylist-push w1 b
+    in (ExtraPool { words = w2 }, ExtraRange { start = wrapping-u64-to-u32 start, len = 2 })
+
+extra-push-triple: ExtraPool %1 -> U64 -> U64 -> U64 -> (ExtraPool, ExtraRange)
+extra-push-triple pool a b c = case pool of
+  ExtraPool ws ->
+    let
+      start = arraylist-length ws
+      w1 = arraylist-push ws a
+      w2 = arraylist-push w1 b
+      w3 = arraylist-push w2 c
+    in (ExtraPool { words = w3 }, ExtraRange { start = wrapping-u64-to-u32 start, len = 3 })
+
+extra-push-all: ExtraPool %1 -> List U64 -> (ExtraPool, ExtraRange)
+extra-push-all pool items = case pool of
+  ExtraPool ws ->
+    let
+      start = arraylist-length ws
+      updated = foldl arraylist-push ws items
+      count = wrapping-sub-u64 (arraylist-length updated) start
+    in (ExtraPool { words = updated }, ExtraRange { start = wrapping-u64-to-u32 start, len = wrapping-u64-to-u32 count })
+
+extra-range-slice: ExtraPool -> ExtraRange -> ArrayList U64
+extra-range-slice pool range = case arraylist-slice pool.words (u32-to-u64 range.start) (u32-to-u64 range.len) of
+  Some s -> s
+  None -> arraylist-empty
+
+extra-foldl-range: forall a. (a -> U64 -> a) -> a -> ExtraPool -> ExtraRange -> a
+extra-foldl-range f init pool range = arraylist-foldl f init $ extra-range-slice pool range
+
+extra-foldr-range: forall a. (U64 -> a -> a) -> a -> ExtraPool -> ExtraRange -> a
+extra-foldr-range f init pool range = arraylist-foldr f init $ extra-range-slice pool range
+
+extra-range-to-list: ExtraPool -> ExtraRange -> List U64
+extra-range-to-list pool range = reverse $ extra-foldl-range (\acc x -> Cons x acc) Nil pool range

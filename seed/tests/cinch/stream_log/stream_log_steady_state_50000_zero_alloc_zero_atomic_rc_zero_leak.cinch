@@ -1,0 +1,120 @@
+
+import stream/log/partition as partition
+import stream/log/broker as broker
+import data/bool
+import data/machine
+import data/option
+import engine/ring/spsc (core-mesh-new, core-mesh-destroy)
+import engine/types
+import prim/atomic
+import stream/log/partition (
+  offset-invalid, SparseIndex, sparse-index-append, sparse-index-lookup, Partition, index, stage-reset,
+  produce-stage)
+import stream/log/broker (
+  flag-auto-commit, status-ok, partition-for-key, owner-core, xcore-pool-new, xcore-pool-destroy,
+  StreamBroker, commit-offset, consumer-offset, wire-encode-produce, wire-decode-produce,
+  wire-encode-fetch, wire-decode-fetch, wire-encode-commit, wire-decode-commit)
+
+-- Pre-populate `SparseIndex` with 256 deterministic 4 KiB-strided entries.
+seed-index: SparseIndex -> U32 -> U32 -> [MVar] Unit
+seed-index idx i limit =
+  if ge-u32 i limit then ()
+  else do
+    let boff = wrapping-mul-u64 (u32-to-u64 i) 32
+    let bpos = wrapping-add-u32 4096 (wrapping-shl-u32 i 12)
+    _ <- sparse-index-append idx boff bpos 0
+    seed-index idx (wrapping-add-u32 i 1) limit
+
+-- 50,000 steady-state cycles
+#[no-alloc]
+hot-loop50k: Partition -> StreamBroker -> I64 -> I64 -> I64 -> U32 -> U64 -> [MVar] U64
+hot-loop50k part broker kbuf vbuf wire-buf rem acc =
+  if eq-u32 rem 0 then acc
+  else do
+    let target-off = wrapping-mul-u64 (u32-to-u64 (bit-and-u32 rem 255)) 32
+    pidx <- index part
+    lk <- sparse-index-lookup pidx target-off
+    _w <- raw-store-u64 kbuf (u32-to-u64 rem)
+    _v <- raw-store-u64 vbuf target-off
+    -- Produce stage (reset when 16 KiB batch fills)
+    off0 <- produce-stage part (time-ns-of target-off) kbuf 8 vbuf 32
+    off <- if eq-u64 off0 offset-invalid then do
+        _rst <- stage-reset part
+        produce-stage part (time-ns-of target-off) kbuf 8 vbuf 32
+      else off0
+    -- Partition routing + consumer offset table
+    pid <- partition-for-key kbuf 8 4
+    let _own = owner-core pid 2
+    _cm <- commit-offset broker 0 pid off
+    co <- consumer-offset broker 0 pid
+    -- Binary wire frame encode + CRC32C validate + decode (PRODUCE + FETCH + COMMIT_OFFSET)
+    n1 <- wire-encode-produce wire-buf 512 rem pid flag-auto-commit (time-ns-of target-off) kbuf 8 vbuf 32
+    pr <- wire-decode-produce wire-buf n1
+    n2 <- wire-encode-fetch wire-buf 512 rem pid co.offset 4096 16
+    fr <- wire-decode-fetch wire-buf n2
+    n3 <- wire-encode-commit wire-buf 512 rem pid 0 off
+    cr <- wire-decode-commit wire-buf n3
+    let ok = (
+      if eq-u8 lk.found 1 then
+        if ne-u64 off offset-invalid then
+          if eq-u16 pr.status status-ok then
+            if eq-u16 fr.status status-ok then
+              eq-u16 cr.status status-ok
+            else eq-u32 0 1
+          else eq-u32 0 1
+        else eq-u32 0 1
+      else eq-u32 0 1)
+    let next-acc = if ok then wrapping-add-u64 acc 1 else acc
+    hot-loop50k part broker kbuf vbuf wire-buf (wrapping-sub-u32 rem 1) next-acc
+
+main: [IO, MVar] Int
+main = do
+  dma <- engine-dma-alloc 8192 4096
+  if eq-u64 dma 0 then 90
+    else do
+      let base = wrapping-u64-to-i64 dma
+      let kbuf = base
+      let vbuf = wrapping-add-i64 base 128
+      let wire-buf = wrapping-add-i64 base 4096
+      case partition/new 0 (fd-of 0) 262144 16384 512 4096 1 of
+        None -> do
+          _f <- engine-dma-free dma 8192
+          1
+        Some part -> do
+          pidx <- index part
+          _si <- seed-index pidx 0 256
+          case core-mesh-new 2 64 of
+            None -> do
+              _dp <- partition/destroy part
+              _f <- engine-dma-free dma 8192
+              2
+            Some mesh ->
+              case xcore-pool-new 2 8 of
+                None -> do
+                  _dm <- core-mesh-destroy mesh
+                  _dp <- partition/destroy part
+                  _f <- engine-dma-free dma 8192
+                  3
+                Some bxpool ->
+                  case broker/new (core-id 0) 2 4 16 mesh bxpool of
+                    None -> do
+                      _dx <- xcore-pool-destroy bxpool
+                      _dm <- core-mesh-destroy mesh
+                      _dp <- partition/destroy part
+                      _f <- engine-dma-free dma 8192
+                      4
+                    Some broker -> do
+                      -- Reset counters immediately before 50,000-cycle hot loop!
+                      _rst <- engine-thread-counters-reset
+                      done <- hot-loop50k part broker kbuf vbuf wire-buf 50000 0
+                      allocs <- engine-thread-alloc-count
+                      atomic-rcs <- engine-thread-atomic-rc-count
+                      _db <- broker/destroy broker
+                      _dx <- xcore-pool-destroy bxpool
+                      _dm <- core-mesh-destroy mesh
+                      _dp <- partition/destroy part
+                      _f <- engine-dma-free dma 8192
+                      if ne-u64 done 50000 then 10
+                        else if ne-u64 allocs 0 then 11
+                        else if ne-u64 atomic-rcs 0 then 12
+                        else 0

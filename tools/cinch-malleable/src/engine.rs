@@ -960,9 +960,9 @@ impl Engine {
                 }
                 if let Some(rest) = line.strip_prefix("import ") {
                     let rest = rest.strip_prefix("stage ").unwrap_or(rest);
-                    if rest.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                    if rest.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
                         let name: String =
-                            rest.chars().take_while(|c| word(*c) || *c == '.').collect();
+                            rest.chars().take_while(|c| word(*c) || matches!(*c, '.' | '-' | '/')).collect();
                         e.runtime_imports.push(name);
                         p = q + line.chars().count() - rest.chars().count()
                             + rest.chars().take_while(|c| word(*c) || *c == '.').count();

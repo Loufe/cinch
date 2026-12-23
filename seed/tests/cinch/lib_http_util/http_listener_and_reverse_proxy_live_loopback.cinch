@@ -1,0 +1,177 @@
+-- | Live TCP listener and ReverseProxy verification.
+import effect/http as effect-http
+import data/string as string
+import data/bool
+import data/bytes
+import data/list
+import data/machine
+import data/nat
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (sb-is-empty, sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, length, get-u8-at, from-i64, concat, compare)
+import effect/concurrent
+import effect/http (NoTls, MkHttpRequest, status, header, body, request)
+import effect/http/server (server-config-default, handler-pure, serve-listener-n)
+import effect/http/util
+import effect/net (Listener, listen, listener-addr, listener-close)
+import text/http (
+  status-ok, status-service-unavailable, method-get, new-request, req-path, req-with-header,
+  req-query-param, response-text, resp-status, resp-body, resp-with-header)
+import text/show (nat-to-string)
+
+-- | Decode bytes to UTF-8 text.
+text: Bytes -> String
+text b = case from-bytes b of Some s -> s; None -> ""
+
+-- | Check whether `hay` contains `needle`.
+contains-sub: String -> String -> Bool
+contains-sub hay needle =
+  let hb = to-bytes hay in
+  let nb = to-bytes needle in
+  let nn = len nb in
+  if nn == 0 then True
+  else if nn > len hb then False
+  else scan-sub hb nb 0 nn
+
+-- | Scan `hb` for `nb` from `i`.
+scan-sub: Bytes -> Bytes -> Nat -> Nat -> Bool
+scan-sub hb nb i nn =
+  if i + nn > len hb then False
+  else
+    let out = new nn in
+    let u = copy-range out hb 0 i nn in
+    if eq-i64 (compare out nb) 0 then True
+    else scan-sub hb nb (i + 1) nn
+
+-- | Parse the port number from "<host>:<port>".
+parse-addr-port: String -> Nat
+parse-addr-port s =
+  let b = to-bytes s in
+  let n = len b in
+  parse-port-after-colon b n n
+
+-- | Locate last colon and parse trailing decimal digits.
+parse-port-after-colon: Bytes -> Nat -> Nat -> Nat
+parse-port-after-colon b idx n =
+  if idx == 0 then 0
+  else
+    let prev = idx - 1 in
+    if prev < len b && get b prev == 58 then parse-dec-from b idx n 0
+    else parse-port-after-colon b prev n
+
+-- | Parse decimal digits in [i, n).
+parse-dec-from: Bytes -> Nat -> Nat -> Nat -> Nat
+parse-dec-from b i n acc =
+  if i >= n || i >= len b then acc
+  else
+    let c = get b i in
+    if c >= 48 && c <= 57 then parse-dec-from b (i + 1) n (acc * 10 + (if 48 <= c then c - 48 else 0))
+    else acc
+
+-- | Serve 2 requests over `http-serve-listener-n` and fetch them with `http-get`.
+#[diverges]
+run-listener-scope: forall r. Listener -> Nat -> [Async r, IO r, Cancel r] Result Int (Int, Int)
+run-listener-scope listener port = withScope (\sc -> do
+  srv <- spawn sc (\() -> do
+    let h = handler-pure (\req ->
+      let p = req-path req in
+      let q = case req-query-param req "n" of Some v -> v; None -> "" in
+      response-text status-ok (concat-all ["tcp:", p, ":", q]))
+    sres <- serve-listener-n server-config-default listener 2 h
+    _ <- listener-close listener
+    case sres of
+      Ok 2 -> Ok 1
+      _ -> Err 13)
+  cli <- spawn sc (\() ->
+    let u1 = concat-all ["http://127.0.0.1:", nat-to-string port, "/alpha?n=1"] in
+    let u2 = concat-all ["http://127.0.0.1:", nat-to-string port, "/beta?n=2"] in
+    case effect-http/get u1 of
+      Err _ -> Err 14
+      Ok r1 ->
+        if not (status r1 == 200 && text (body r1) == "tcp:/alpha:1") then Err 15
+        else case effect-http/get u2 of
+          Err _ -> Err 16
+          Ok r2 ->
+            if status r2 == 200 && text (body r2) == "tcp:/beta:2" then Ok 1
+            else Err 17)
+  joinAllOrCancel sc srv cli)
+
+-- | Run a real Cinch ReverseProxy TCP listener forwarding to the Rust loopback backend.
+#[diverges]
+run-proxy-scope: forall r. Listener -> Nat -> [Async r, IO r, Cancel r] Result Int (Int, Int)
+run-proxy-scope proxy-ln proxy-port = withScope (\sc -> do
+  t-proxy <- spawn sc (\() -> do
+    let p0 = reverse-proxy-single-host "http" "127.0.0.1" {{_n_back_port}} "/v1"
+    let p1 = reverse-proxy-with-client-ip p0 "203.0.113.9"
+    let p2 = reverse-proxy-with-rewrite p1 (\q -> req-with-header q "X-Rewritten" "true")
+    let p3 = reverse-proxy-with-modify-response p2 (\resp -> resp-with-header resp "X-Proxied" "cinch")
+    let h = reverse-proxy-handler p3
+    sres <- serve-listener-n server-config-default proxy-ln 1 h
+    _ <- listener-close proxy-ln
+    case sres of
+      Ok 1 -> Ok 1
+      _ -> Err 22)
+  t-cli <- spawn sc (\() ->
+    let req = MkHttpRequest "POST" "127.0.0.1" proxy-port "/items/7?q=ok" [
+      ("Host", "public.example"),
+      ("X-Forwarded-For", "198.51.100.1"),
+      ("Connection", "X-Drop-Req"),
+      ("X-Drop-Req", "must-strip"),
+      ("Keep-Alive", "timeout=5")
+    ] (Some (to-bytes "ping-body")) in
+    case request req of
+      Err _ -> Err 23
+      Ok r ->
+        let bt = text (body r) in
+        let ok-body = (contains-sub bt "/v1/items/7?q=ok"
+          && contains-sub bt "|host=127.0.0.1:{{_n_back_port}}"
+          && contains-sub bt "|xff=198.51.100.1, 203.0.113.9"
+          && contains-sub bt "|xfh=public.example"
+          && contains-sub bt "|xfp=http"
+          && contains-sub bt "|xrw=true"
+          && contains-sub bt "|hop=gone"
+          && contains-sub bt "|body=ping-body") in
+        let ok-hdrs = (
+          (case header r "X-Proxied" of Some v -> v == "cinch"; _ -> False)
+          && (case header r "X-Backend" of Some v -> v == "alive"; _ -> False)
+          && (case header r "X-Drop-Resp" of None -> True; _ -> False)
+          && (case header r "Keep-Alive" of None -> True; _ -> False)) in
+        if status r == 200 && ok-body && ok-hdrs then Ok 1
+        else Err 24)
+  joinAllOrCancel sc t-proxy t-cli)
+
+-- | Run TCP listener, ReverseProxy, and 502 error handling checks.
+#[diverges]
+main: [Async r, IO r, Cancel r] Int
+main = do
+  ok-no-tls <- case effect-http/get "https://example.com/" of
+    Err NoTls -> True
+    _ -> False
+  case ok-no-tls of
+    False -> 10
+    True -> case listen "127.0.0.1" 0 of
+      Err _ -> 11
+      Ok ln1 -> case listener-addr ln1 of
+        Err _ -> do
+          _ <- listener-close ln1
+          12
+        Ok a1 -> case run-listener-scope ln1 (parse-addr-port a1) of
+          Err e -> e
+          Ok (1, 1) -> case listen "127.0.0.1" 0 of
+            Err _ -> 20
+            Ok ln2 -> case listener-addr ln2 of
+              Err _ -> do
+                _ <- listener-close ln2
+                21
+              Ok a2 -> case run-proxy-scope ln2 (parse-addr-port a2) of
+                Err e -> e
+                Ok (1, 1) -> do
+                  let bad-proxy = reverse-proxy-single-host "http" "127.0.0.1" 1 ""
+                  bad-resp <- reverse-proxy-forward bad-proxy (new-request method-get "/fail" (new 0))
+                  let custom-proxy = reverse-proxy-with-error-handler bad-proxy (\msg -> response-text status-service-unavailable (string/concat "custom:" msg))
+                  custom-resp <- reverse-proxy-forward custom-proxy (new-request method-get "/fail" (new 0))
+                  if not (resp-status bad-resp == 502) then 26
+                    else if not (resp-status custom-resp == 503 && contains-sub (text (resp-body custom-resp)) "custom:") then 27
+                    else 200
+                _ -> 25
+          _ -> 18

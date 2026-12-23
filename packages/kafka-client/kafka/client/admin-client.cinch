@@ -1,0 +1,331 @@
+-- | Kafka AdminClient: topic creation/deletion, cluster description,
+-- consumer group listing/description/deletion, and metadata inspection.
+
+import data/bool
+import data/bytes hiding (get-u8)
+import data/core
+import data/list hiding (Cons, List, Nil)
+import data/list as list
+import data/machine
+import data/option hiding (from-list, map)
+import data/result hiding (from, map)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, get-u8-at, length, load-le64-at,
+  load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import data/string as string
+import kafka/client/config
+import kafka/common
+import kafka/errors (NetworkError, code-is-retriable, mk-kafka-error)
+import kafka/errors as errors
+import kafka/network/cluster
+import kafka/network/connection (BrokerConnection, conn-api-versions, conn-connect)
+import kafka/protocol/generated/create-topics-request as CtReq
+import kafka/protocol/generated/create-topics-response as CtResp
+import kafka/protocol/generated/delete-groups-request as DelGReq
+import kafka/protocol/generated/delete-groups-response as DelGResp
+import kafka/protocol/generated/delete-topics-request as DtReq
+import kafka/protocol/generated/delete-topics-response as DtResp
+import kafka/protocol/generated/describe-cluster-request as DcReq
+import kafka/protocol/generated/describe-cluster-response as DcResp
+import kafka/protocol/generated/describe-groups-request as DgReq
+import kafka/protocol/generated/describe-groups-response as DgResp
+import kafka/protocol/generated/list-groups-request as LgReq
+import kafka/protocol/generated/list-groups-response as LgResp
+import kafka/protocol/primitives
+import kafka/protocol/version-negotiation
+import kafka/protocol/wire (error-message)
+
+export AdminClient, NewTopic (..), TopicOpResult (..), GroupListing (..), GroupDescription (..),
+  ClusterDescription (..)
+export new, from-connection, close
+export create-topics, delete-topics, describe-cluster
+export list-groups, describe-groups, delete-groups
+export from-pool
+
+data AdminClient (r: Region)
+  | MkAdminClient: AdminConfig -> BrokerPool r -> Bool -> AdminClient r
+
+data NewTopic = {
+  name: String,
+  num-partitions: I32,
+  replication-factor: I16,
+  configs: list/List (String, Option String),
+}
+data TopicOpResult = {
+  name: String,
+  error-code: I16,
+}
+data GroupListing = {
+  group-id: String,
+  protocol-type: String,
+  state: String,
+}
+data GroupDescription = {
+  group-id: String,
+  state: String,
+  protocol-type: String,
+  protocol-data: String,
+  error-code: I16,
+}
+data ClusterDescription = {
+  cluster-id: String,
+  controller-id: I32,
+  brokers: list/List BrokerNode,
+}
+from-connection: forall (r: Region). AdminConfig -> BrokerConnection r -> [Mut r] AdminClient r
+from-connection cfg conn = MkAdminClient cfg (pool-from-connection cfg.connection conn) True
+
+from-pool: forall (r: Region). AdminConfig -> BrokerPool r -> AdminClient r
+from-pool cfg pool = MkAdminClient cfg pool False
+
+new: forall (r: Region). BrokerAddress -> AdminConfig -> [IO, Mut r, Cancel r] Result errors/Error (AdminClient r)
+new addr cfg =
+  case conn-connect addr cfg.connection of
+    Err e -> Err e
+    Ok conn -> Ok (from-connection cfg conn)
+
+close: forall (r: Region). AdminClient r -> [IO, Mut r, Cancel r] Unit
+close adm = case adm of
+  MkAdminClient _ pool owns-pool -> if owns-pool then pool-close pool else ()
+
+map-topic-configs: list/List (String, Option String) -> list/List CtReq/CreatableTopicConfig
+map-topic-configs configs = case configs of
+  list/Nil -> list/Nil
+  list/Cons (name, value) rest -> list/Cons (CtReq/CreatableTopicConfig {
+    name = mk-kafka-string name,
+    value = (case value of None -> null-kafka-string; Some v -> mk-kafka-string v)
+  }) (map-topic-configs rest)
+
+check-controller-results: list/List TopicOpResult -> Result errors/Error (list/List TopicOpResult)
+check-controller-results results =
+  case controller-error results of
+    Some code -> Err (errors/from-code code "Kafka controller operation")
+    None -> Ok results
+
+controller-error: list/List TopicOpResult -> Option I16
+controller-error results = case results of
+  list/Nil -> None
+  list/Cons result rest ->
+    if eq-i16 result.error-code 41 then Some result.error-code
+    else controller-error rest
+
+map-new-topics: list/List NewTopic -> list/List CtReq/CreatableTopic
+map-new-topics xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons nt rest ->
+    let ct = CtReq/CreatableTopic {
+      name = mk-kafka-string nt.name,
+      num-partitions = nt.num-partitions,
+      replication-factor = nt.replication-factor,
+      assignments = empty-kafka-array,
+      configs = mk-kafka-array (map-topic-configs nt.configs)
+    } in
+    list/Cons ct (map-new-topics rest)
+
+map-ct-results: list/List CtResp/CreatableTopicResult -> list/List TopicOpResult
+map-ct-results xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons r rest ->
+    list/Cons (TopicOpResult { name = string-or "" r.name, error-code = r.error-code }) (map-ct-results rest)
+
+create-topics: forall (r: Region). AdminClient r -> list/List NewTopic -> [IO, Mut r, Cancel r] Result errors/Error (list/List TopicOpResult)
+create-topics adm topics = case adm of
+  MkAdminClient cfg pool _ -> do
+    bav <- conn-api-versions (pool-bootstrap pool)
+    let ver = (case negotiate-for-meta bav CtReq/create-topics-request-meta 7 of
+          Ok v -> if gt-i16 v 7 then 7 else v
+          Err _ -> 7)
+    let req = CtReq/CreateTopicsRequest {
+          topics = mk-kafka-array (map-new-topics topics),
+          timeout-ms = cfg.default-timeout-ms,
+          validate-only = False
+        }
+    case CtReq/encode ver req of
+      Err we -> Err (mk-kafka-error NetworkError (error-message we))
+      Ok body ->
+        pool-rpc-controller pool CtReq/create-topics-request-meta ver body (\raw ->
+          case CtResp/decode ver raw of
+            Err we -> Err (mk-kafka-error NetworkError (error-message we))
+            Ok resp -> check-controller-results (map-ct-results (array-items resp.topics))) 3 100
+
+map-dt-states: list/List String -> list/List DtReq/DeleteTopicState
+map-dt-states xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons s rest ->
+    list/Cons (DtReq/DeleteTopicState { name = mk-kafka-string s, topic-id = null-uuid }) (map-dt-states rest)
+
+map-dt-kstrs: list/List String -> list/List KafkaString
+map-dt-kstrs xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons s rest -> list/Cons (mk-kafka-string s) (map-dt-kstrs rest)
+
+map-dt-results: list/List DtResp/DeletableTopicResult -> list/List TopicOpResult
+map-dt-results xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons r rest ->
+    list/Cons (TopicOpResult { name = string-or "" r.name, error-code = r.error-code }) (map-dt-results rest)
+
+delete-topics: forall (r: Region). AdminClient r -> list/List String -> [IO, Mut r, Cancel r] Result errors/Error (list/List TopicOpResult)
+delete-topics adm names = case adm of
+  MkAdminClient cfg pool _ -> do
+    bav <- conn-api-versions (pool-bootstrap pool)
+    let ver = (case negotiate-for-meta bav DtReq/delete-topics-request-meta 6 of
+          Ok v -> if gt-i16 v 6 then 6 else v
+          Err _ -> 6)
+    let req = DtReq/DeleteTopicsRequest {
+          topics = mk-kafka-array (map-dt-states names),
+          topic-names = mk-kafka-array (map-dt-kstrs names),
+          timeout-ms = cfg.default-timeout-ms
+        }
+    case DtReq/encode ver req of
+      Err we -> Err (mk-kafka-error NetworkError (error-message we))
+      Ok body ->
+        pool-rpc-controller pool DtReq/delete-topics-request-meta ver body (\raw ->
+          case DtResp/decode ver raw of
+            Err we -> Err (mk-kafka-error NetworkError (error-message we))
+            Ok resp -> check-controller-results (map-dt-results (array-items resp.responses))) 3 100
+
+map-dc-brokers: list/List DcResp/DescribeClusterBroker -> list/List BrokerNode
+map-dc-brokers xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons b rest ->
+    list/Cons (BrokerNode {
+      node-id = b.broker-id,
+      host = string-or "" b.host,
+      port = b.port,
+      rack = from-nullable (un-kafka-string b.rack)
+    }) (map-dc-brokers rest)
+
+describe-cluster: forall (r: Region). AdminClient r -> [IO, Mut r, Cancel r] Result errors/Error ClusterDescription
+describe-cluster adm = case adm of
+  MkAdminClient _ pool _ -> do
+    bav <- conn-api-versions (pool-bootstrap pool)
+    let ver = (case negotiate-for-meta bav DcReq/describe-cluster-request-meta 1 of
+          Ok v -> if gt-i16 v 1 then 1 else v
+          Err _ -> 1)
+    let req = DcReq/DescribeClusterRequest {
+          include-cluster-authorized-operations = False,
+          endpoint-type = 1,
+          include-fenced-brokers = False
+        }
+    case DcReq/encode ver req of
+      Err we -> Err (mk-kafka-error NetworkError (error-message we))
+      Ok body ->
+        pool-rpc-any pool DcReq/describe-cluster-request-meta ver body (\raw ->
+          case DcResp/decode ver raw of
+            Err we -> Err (mk-kafka-error NetworkError (error-message we))
+            Ok resp ->
+              if ne-i16 resp.error-code 0 then Err (errors/from-code resp.error-code "DescribeCluster")
+              else Ok (ClusterDescription {
+                cluster-id = string-or "" resp.cluster-id,
+                controller-id = resp.controller-id,
+                brokers = map-dc-brokers (array-items resp.brokers)
+              })) 3 100
+
+map-listed-groups: list/List LgResp/ListedGroup -> list/List GroupListing
+map-listed-groups xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons g rest ->
+    list/Cons (GroupListing {
+      group-id = string-or "" g.group-id,
+      protocol-type = string-or "" g.protocol-type,
+      state = string-or "" g.group-state
+    }) (map-listed-groups rest)
+
+list-groups: forall (r: Region). AdminClient r -> [IO, Mut r, Cancel r] Result errors/Error (list/List GroupListing)
+list-groups adm = case adm of
+  MkAdminClient _ pool _ ->
+    case pool-refresh-metadata pool list/Nil of
+      Err e -> Err e
+      Ok msg-meta -> do
+        bav <- conn-api-versions (pool-bootstrap pool)
+        let ver = (case negotiate-for-meta bav LgReq/list-groups-request-meta 4 of Ok v -> if gt-i16 v 4 then 4 else v; Err _ -> 4)
+        let req = LgReq/ListGroupsRequest { states-filter = empty-kafka-array, types-filter = empty-kafka-array }
+        case LgReq/encode ver req of
+          Err we -> Err (mk-kafka-error NetworkError (error-message we))
+          Ok body -> list-broker-groups pool msg-meta.brokers ver body
+
+list-broker-groups: forall (r: Region). BrokerPool r -> list/List BrokerNode -> I16 -> Bytes -> [IO, Mut r, Cancel r] Result errors/Error (list/List GroupListing)
+list-broker-groups pool brokers ver body = case brokers of
+  list/Nil -> Ok list/Nil
+  list/Cons broker rest ->
+    let addr = BrokerAddress { host = broker.host, port = broker.port } in
+    case pool-rpc-at pool addr LgReq/list-groups-request-meta ver body (\raw ->
+      case LgResp/decode ver raw of
+        Err we -> Err (mk-kafka-error NetworkError (error-message we))
+        Ok resp ->
+          if ne-i16 resp.error-code 0 then Err (errors/from-code resp.error-code "ListGroups")
+          else Ok (map-listed-groups (array-items resp.groups))) 3 100 of
+      Err e -> Err e
+      Ok groups -> case list-broker-groups pool rest ver body of
+        Err e -> Err e
+        Ok more -> Ok (list-append groups more)
+
+map-described-groups: list/List DgResp/DescribeGroupsResponseDescribedGroup -> list/List GroupDescription
+map-described-groups xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons g rest ->
+    list/Cons (GroupDescription {
+      group-id = string-or "" g.group-id,
+      state = string-or "" g.group-state,
+      protocol-type = string-or "" g.protocol-type,
+      protocol-data = string-or "" g.protocol-data,
+      error-code = g.error-code
+    }) (map-described-groups rest)
+
+describe-groups: forall (r: Region). AdminClient r -> list/List String -> [IO, Mut r, Cancel r] Result errors/Error (list/List GroupDescription)
+describe-groups adm gids = case gids of
+  list/Nil -> Ok list/Nil
+  list/Cons gid rest -> case adm of
+    MkAdminClient _ pool _ -> do
+      bav <- conn-api-versions (pool-bootstrap pool)
+      let ver = (case negotiate-for-meta bav DgReq/describe-groups-request-meta 5 of Ok v -> if gt-i16 v 5 then 5 else v; Err _ -> 5)
+      let req = DgReq/DescribeGroupsRequest { groups = mk-kafka-array [mk-kafka-string gid], include-authorized-operations = False }
+      case DgReq/encode ver req of
+        Err we -> Err (mk-kafka-error NetworkError (error-message we))
+        Ok body ->
+          case pool-rpc-coordinator pool gid 0 DgReq/describe-groups-request-meta ver body (\raw ->
+            case DgResp/decode ver raw of
+              Err we -> Err (mk-kafka-error NetworkError (error-message we))
+              Ok resp -> case array-items resp.groups of
+                list/Nil -> Err (mk-kafka-error NetworkError "DescribeGroups omitted requested group")
+                list/Cons group _ ->
+                  if ne-i64 (string/compare gid (string-or "" group.group-id)) 0 then Err (mk-kafka-error NetworkError "DescribeGroups returned a different group")
+                  else if code-is-retriable group.error-code then Err (errors/from-code group.error-code "DescribeGroups")
+                  else Ok (map-described-groups [group])) 3 100 of
+            Err e -> Err e
+            Ok groups -> case describe-groups adm rest of
+              Err e -> Err e
+              Ok more -> Ok (list-append groups more)
+
+map-del-group-res: list/List DelGResp/DeletableGroupResult -> list/List TopicOpResult
+map-del-group-res xs = case xs of
+  list/Nil -> list/Nil
+  list/Cons g rest ->
+    list/Cons (TopicOpResult { name = string-or "" g.group-id, error-code = g.error-code }) (map-del-group-res rest)
+
+delete-groups: forall (r: Region). AdminClient r -> list/List String -> [IO, Mut r, Cancel r] Result errors/Error (list/List TopicOpResult)
+delete-groups adm gids = case gids of
+  list/Nil -> Ok list/Nil
+  list/Cons gid rest -> case adm of
+    MkAdminClient _ pool _ -> do
+      bav <- conn-api-versions (pool-bootstrap pool)
+      let ver = (case negotiate-for-meta bav DelGReq/delete-groups-request-meta 2 of Ok v -> if gt-i16 v 2 then 2 else v; Err _ -> 2)
+      let req = DelGReq/DeleteGroupsRequest { groups-names = mk-kafka-array [mk-kafka-string gid] }
+      case DelGReq/encode ver req of
+        Err we -> Err (mk-kafka-error NetworkError (error-message we))
+        Ok body ->
+          case pool-rpc-coordinator pool gid 0 DelGReq/delete-groups-request-meta ver body (\raw ->
+            case DelGResp/decode ver raw of
+              Err we -> Err (mk-kafka-error NetworkError (error-message we))
+              Ok resp -> case array-items resp.results of
+                list/Nil -> Err (mk-kafka-error NetworkError "DeleteGroups omitted requested group")
+                list/Cons group _ ->
+                  if ne-i64 (string/compare gid (string-or "" group.group-id)) 0 then Err (mk-kafka-error NetworkError "DeleteGroups returned a different group")
+                  else if code-is-retriable group.error-code then Err (errors/from-code group.error-code "DeleteGroups")
+                  else Ok (map-del-group-res [group])) 3 100 of
+            Err e -> Err e
+            Ok groups -> case delete-groups adm rest of
+              Err e -> Err e
+              Ok more -> Ok (list-append groups more)

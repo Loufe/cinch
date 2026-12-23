@@ -5,15 +5,15 @@ use cinch::interface::Iface;
 /// Source obligations distinguish a scalar's mathematical reading from its runtime carrier.
 fn character_cases() -> Vec<(&'static str, &'static str, i32)> {
     vec![
-        ("character conversion keeps actual identity", "safe :: (c :: Char) -> refined (out == c) U32\n  safe c = codepoint c", 0),
-        ("character type supplies scalar bounds", "safe :: Char -> Char\n  safe c = scalar-bound c", 0),
-        ("character identity belongs to the actual input", "bad :: (c :: Char) -> (d :: Char) -> refined (out == c) U32\n  bad c d = codepoint d", 4),
-        ("scalar bounds cannot strengthen", "need :: using (c < 1114111) => (c :: Char) -> Char\n  need c = c\n  bad :: Char -> Char\n  bad c = need c", 4),
-        ("converted scalar cannot exceed its bound", "bad :: Char -> refined (out > 1114111) U32\n  bad c = codepoint c", 4),
-        ("character remains a distinct runtime carrier", "bad :: Char -> U32\n  bad c = c", 4),
-        ("character has no numeric literal constructor", "bad :: Char\n  bad = 955", 4),
-        ("character arithmetic is not a runtime integer operation", "bad :: Char -> Char\n  bad c = c + c", 4),
-        ("floating proofs remain opaque", "bad :: (x :: F64) -> refined (out == x) U32\n  bad x = 0", 4),
+        ("character conversion keeps actual identity", common::cinch_corpus::source("interface_machine_contracts", "character_cases"), 0),
+        ("character type supplies scalar bounds", common::cinch_corpus::source("interface_machine_contracts", "character_cases_2"), 0),
+        ("character identity belongs to the actual input", common::cinch_corpus::source("interface_machine_contracts", "character_cases_8"), 4),
+        ("scalar bounds cannot strengthen", common::cinch_corpus::source("interface_machine_contracts", "character_cases_3"), 4),
+        ("converted scalar cannot exceed its bound", common::cinch_corpus::source("interface_machine_contracts", "character_cases_4"), 4),
+        ("character remains a distinct runtime carrier", common::cinch_corpus::source("interface_machine_contracts", "character_cases_5"), 4),
+        ("character has no numeric literal constructor", "bad: Char\n  bad = 955", 4),
+        ("character arithmetic is not a runtime integer operation", common::cinch_corpus::source("interface_machine_contracts", "character_cases_6"), 4),
+        ("floating proofs remain opaque", common::cinch_corpus::source("interface_machine_contracts", "character_cases_7"), 4),
     ]
 }
 
@@ -64,47 +64,9 @@ fn quote(text: &str) -> String {
 }
 fn producer_project() -> std::path::PathBuf {
     common::project("machine_contract_producer", &[
-        ("A.cinch", r#"module A where
-  import Data.Nat (nat-to-i64, nat-from-i64)
-  import Data.Int (int-to-i64)
-  import Algebra.Arithmetic (InRange)
-  import Data.Char (char-to-u32)
-  import Prim.Machine (wrapping-add-i64)
-  export small, widen, small-int, fixed, fixed-unsigned, mathematical-machine-predicate
-  export codepoint, scalar-bound, mathematical-character-predicate, wrapping-increment
-  export masked-value
-  prim masked-value :: I64 -> (mask :: InRange 0 9223372036854775807 I64) -> refined (0 <= out && out <= mask) I64 where
-    llvm {
-      %r = and i64 %0, %1
-      ret i64 %r
-    } justify verify
-  -- | Keep the exact source character identity and its scalar bounds on the converted value.
-  codepoint :: (c :: Char) -> refined (0 <= out && out <= 1114111 && out == c) U32
-  codepoint c = char-to-u32 c
-  -- | Require only bounds already guaranteed by every Unicode scalar value.
-  scalar-bound :: using (0 <= c, c <= 1114111) => (c :: Char) -> Char
-  scalar-bound c = c
-  -- | Keep mathematical predicate arithmetic separate from runtime character operations.
-  mathematical-character-predicate :: using (c + 1 > c) => (c :: Char) -> Char
-  mathematical-character-predicate c = c
-  small :: using (n <= 9223372036854775807) => (n :: Nat) -> refined (out == n) I64
-  small n = nat-to-i64 n
-  widen :: using (n >= 0) => (n :: I64) -> refined (out == n) Nat
-  widen n = nat-from-i64 n
-  small-int :: using (-9223372036854775808 <= n, n <= 9223372036854775807) => (n :: Int) -> refined (out == n) I64
-  small-int n = int-to-i64 n
-  fixed :: refined (n >= 0) I64
-  fixed = (1 :: I64)
-  fixed-unsigned :: refined (n >= 0) U64
-  fixed-unsigned = (0 :: U64)
-  mathematical-machine-predicate :: using (n + 1 > n) => (n :: I64) -> I64
-  mathematical-machine-predicate n = n
-  -- | Perform actual signed machine addition, including its wrapping boundary.
-  wrapping-increment :: I64 -> I64
-  wrapping-increment n = wrapping-add-i64 n 1
-"#),
-        ("Facade.cinch", "module Facade where\n  import A (small as narrow, widen, small-int as narrow-int, fixed, fixed-unsigned, codepoint, scalar-bound, masked-value, mathematical-machine-predicate, wrapping-increment)\n  export narrow, widen, narrow-int, fixed, fixed-unsigned, codepoint, scalar-bound, masked-value, mathematical-machine-predicate, wrapping-increment\n"),
-        ("Main.cinch", "module Main where\n  import Facade\n  main :: Int\n  main = 0\n"),
+        ("A.cinch", common::cinch_corpus::source("interface_machine_contracts", "producer_project")),
+        ("Facade.cinch", common::cinch_corpus::source("interface_machine_contracts", "producer_project_3")),
+        ("Main.cinch", common::cinch_corpus::source("interface_machine_contracts", "producer_project_2")),
     ])
 }
 #[test]
@@ -121,22 +83,22 @@ fn checked_machine_comparisons_export_but_machine_arithmetic_stays_opaque() {
     let masked = a.exports.values.iter().find(|value| value.name == "masked-value").unwrap()
         .resolved.as_ref().expect("inline primitive must retain its checked defining contract");
     if masked.scheme.contains("InRange") {
-        assert!(masked.nominals.iter().any(|nominal| nominal.identity == "Algebra.Arithmetic.InRange"),
+        assert!(masked.nominals.iter().any(|nominal| nominal.identity == "algebra/arithmetic.InRange" && nominal.refinement.is_some()),
             "a named primitive refinement needs its defining nominal identity");
     } else {
         assert!(masked.scheme.contains("9223372036854775807") && masked.scheme.contains("0 <="),
             "an expanded primitive refinement must retain its checked input bounds: {}", masked.scheme);
     }
-    assert!(masked.scheme.contains("refined") && masked.scheme.contains("I64"), "{}", masked.scheme);
+    assert!(masked.scheme.contains("cinch-result: I64") && masked.scheme.contains("cinch-result <= mask"), "{}", masked.scheme);
     // Type-position arithmetic reads the checked scalar mathematically; these
     // two bodies are identities, not runtime additions. Real wrapping runtime
     // addition is checked independently by the consumer and execution below.
     assert!(a.exports.values.iter().find(|v| v.name == "mathematical-machine-predicate").unwrap().resolved.is_some());
     assert!(a.exports.values.iter().find(|v| v.name == "mathematical-character-predicate").unwrap().resolved.is_some());
-    for (module, name) in [("Data.Nat", "nat-to-i64"), ("Data.Nat", "nat-from-i64"), ("Data.Int", "int-to-i64")] {
+    for (module, name) in [("data/nat", "to-i64"), ("data/nat", "from-i64"), ("data/int", "to-i64")] {
         let iface = read(module);
         let value = iface.exports.values.iter().find(|v| v.name == name).unwrap().resolved.as_ref().expect(name);
-        assert!(value.scheme.contains("using") && value.scheme.contains("refined") && value.scheme.contains("I64"), "{module}.{name}: {}", value.scheme);
+        assert!(value.scheme.contains(" => ") && value.scheme.contains("cinch-result ==") && value.scheme.contains("I64"), "{module}.{name}: {}", value.scheme);
         assert_eq!(Iface::from_json(&iface.to_json()).unwrap(), iface);
     }
     let character = a.exports.values.iter().find(|v| v.name == "codepoint").unwrap().resolved.as_ref().unwrap();
@@ -150,12 +112,12 @@ fn compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers() {
     common::check_library_fixture_native(&source, "Main.cinch")
         .expect("emit Native machine contracts for the Cinch consumer");
     let dir = common::project("machine_contract_consumer", &[
-        ("Cinch.Check.cinch", include_str!("../../compiler/Cinch.Check.cinch")),
-        ("Cinch.Resolve.cinch", include_str!("../../compiler/Cinch.Resolve.cinch")),
-        ("Cinch.Contracts.cinch", include_str!("../../compiler/Cinch.Contracts.cinch")),
-        ("Cinch.Load.cinch", include_str!("../../compiler/Cinch.Load.cinch")),
-        ("Cinch.Interface.cinch", include_str!("../../compiler/Cinch.Interface.cinch")),
-        ("Cinch.Inputs.cinch", include_str!("../../compiler/Cinch.Inputs.cinch")),
+        ("cinch/check.cinch", include_str!("../../compiler/cinch/check.cinch")),
+        ("cinch/resolve.cinch", include_str!("../../compiler/cinch/resolve.cinch")),
+        ("cinch/contracts.cinch", include_str!("../../compiler/cinch/contracts.cinch")),
+        ("cinch/load.cinch", include_str!("../../compiler/cinch/load.cinch")),
+        ("cinch/interface.cinch", include_str!("../../compiler/cinch/interface.cinch")),
+        ("cinch/inputs.cinch", include_str!("../../compiler/cinch/inputs.cinch")),
         ("Main.cinch", include_str!("../../compiler/programs/Run.ImportedPreconditions.cinch")),
     ]);
     let mut rows = Vec::new();
@@ -171,27 +133,27 @@ fn compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers() {
     rows.sort(); std::fs::write(dir.join("interfaces.json"), format!("{{\"schema\":1,\"interfaces\":[{}]}}", rows.join(","))).unwrap();
     let exe = common::build(&dir, "Main.cinch", "machine-contracts").expect("build actual Cinch interface consumer");
     for (name, body, status) in [
-        ("checked Nat narrowing", "safe :: Nat -> I64\n  safe n = if n <= 9223372036854775807 then narrow n else 0", 0),
-        ("narrowing needs upper bound", "bad :: Nat -> I64\n  bad n = narrow n", 4),
-        ("bound belongs to actual argument", "bad :: Nat -> Nat -> I64\n  bad n m = if n <= 9223372036854775807 then narrow m else 0", 4),
-        ("checked result keeps actual Nat", "safe :: using (n <= 9223372036854775807) => (n :: Nat) -> refined (out == n) I64\n  safe n = narrow n", 0),
-        ("checked conversion round trip", "safe :: using (n <= 9223372036854775807) => (n :: Nat) -> Nat\n  safe n = let small = narrow n in widen small", 0),
-        ("signed narrowing checks both bounds", "safe :: Int -> I64\n  safe n = if -9223372036854775808 <= n && n <= 9223372036854775807 then narrow-int n else 0", 0),
-        ("signed narrowing needs lower bound", "bad :: Int -> I64\n  bad n = if n <= 9223372036854775807 then narrow-int n else 0", 4),
-        ("declared signed result", "safe :: refined (out >= 0) I64\n  safe = fixed", 0),
-        ("declared unsigned result", "safe :: refined (out >= 0) U64\n  safe = fixed-unsigned", 0),
-        ("scoped machine comparison", "safe :: I64 -> Nat\n  safe n = if n >= 0 then widen n else 0", 0),
-        ("wrong machine identity", "bad :: I64 -> I64 -> Nat\n  bad n m = if n >= 0 then widen m else 0", 4),
-        ("local ordering is opaque", "bad :: using (ordering :: Ord I64) => I64 -> Nat\n  bad n = if n >= 0 then widen n else 0", 4),
-        ("result cannot change carrier", "bad :: refined (out >= 0) Nat\n  bad = fixed", 4),
-        ("primitive named refinement result", "safe :: using (0 <= mask) => (value :: I64) -> (mask :: I64) -> refined (0 <= out && out <= mask) I64\n  safe value mask = masked-value value mask", 0),
-        ("primitive input refinement required", "bad :: I64 -> I64 -> I64\n  bad value mask = masked-value value mask", 4),
-        ("mathematical machine predicate is portable", "safe :: I64 -> I64\n  safe n = mathematical-machine-predicate n", 0),
-        ("bounded mathematical increment narrows exactly", "safe :: using (n < 9223372036854775807) => (n :: Nat) -> refined (out == n + 1) I64\n  safe n = narrow (nat-add n 1)", 0),
-        ("wrapping increment has no exact mathematical result", "bad :: (n :: I64) -> refined (out == n + 1) I64\n  bad n = wrapping-increment n", 4),
-        ("wrapping boundary cannot acquire an impossible exact result", "bad :: refined (out == 9223372036854775808) I64\n  bad = wrapping-increment 9223372036854775807", 4),
+        ("checked Nat narrowing", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers"), 0),
+        ("narrowing needs upper bound", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_2"), 4),
+        ("bound belongs to actual argument", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_11"), 4),
+        ("checked result keeps actual Nat", "safe: (n <= 9223372036854775807) => (n: Nat) -> { out: I64 | out == n }\n  safe n = narrow n", 0),
+        ("checked conversion round trip", "safe: (n <= 9223372036854775807) => (n: Nat) -> Nat\n  safe n = let small = narrow n in widen small", 0),
+        ("signed narrowing checks both bounds", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_3"), 0),
+        ("signed narrowing needs lower bound", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_4"), 4),
+        ("declared signed result", "safe: { out: I64 | out >= 0 }\n  safe = fixed", 0),
+        ("declared unsigned result", "safe: { out: U64 | out >= 0 }\n  safe = fixed-unsigned", 0),
+        ("scoped machine comparison", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_5"), 0),
+        ("wrong machine identity", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_12"), 4),
+        ("local ordering is opaque", "bad: (ordering: Ord I64) => I64 -> Nat\n  bad n = if n >= 0 then widen n else 0", 4),
+        ("result cannot change carrier", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_13"), 4),
+        ("primitive named refinement result", "safe: (0 <= mask) => (value: I64) -> (mask: I64) -> { out: I64 | 0 <= out && out <= mask }\n  safe value mask = masked-value value mask", 0),
+        ("primitive input refinement required", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_14"), 4),
+        ("mathematical machine predicate is portable", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_6"), 0),
+        ("bounded mathematical increment narrows exactly", "safe: (n < 9223372036854775807) => (n: Nat) -> { out: I64 | out == n + 1 }\n  safe n = narrow (nat/add n 1)", 0),
+        ("wrapping increment has no exact mathematical result", common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_7"), 4),
+        ("wrapping boundary cannot acquire an impossible exact result", "bad: { out: I64 | out == 9223372036854775808 }\n  bad = wrapping-increment 9223372036854775807", 4),
     ] {
-        let input = format!("module Main where\n  import Data.Nat (nat-add)\n  import Facade (narrow, widen, narrow-int, fixed, fixed-unsigned, masked-value, mathematical-machine-predicate, wrapping-increment)\n  {body}\n  main :: Int\n  main = 0\n");
+        let input = common::cinch_corpus::fill(&common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_8"), &[("_n_body", &(body).to_string())]);
         std::fs::write(dir.join("source.cinch"), &input).unwrap();
         let result = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
         let report = common::read_output(&dir, "imported-report.txt");
@@ -202,12 +164,12 @@ fn compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers() {
     // telescope or the arithmetic facts used by a later bounded call.
     // This isolates the call shape used by the unrolled ChaCha stages.
     let mut forwarding = String::from(
-        "module Main where\n  need :: using (n + 16 <= cap, 0 <= offset, offset <= limit) => (cap :: Nat) -> (n :: Nat) -> (limit :: refined (value == n) I64) -> (offset :: I64) -> U128 -> Unit\n  need cap n limit offset word = ()\n  forward :: using (n + 16 <= cap, 0 <= offset, offset <= limit) => (cap :: Nat) -> (n :: Nat) -> (limit :: refined (value == n) I64) -> (offset :: I64) -> U128 -> Unit\n  forward cap n limit offset word =\n",
+        "need: (n + 16 <= cap, 0 <= offset, offset <= limit) => (cap: Nat) -> (n: Nat) -> (limit: { value: I64 | value == n }) -> (offset: I64) -> U128 -> Unit\nneed cap n limit offset word = ()\nforward: (n + 16 <= cap, 0 <= offset, offset <= limit) => (cap: Nat) -> (n: Nat) -> (limit: { value: I64 | value == n }) -> (offset: I64) -> U128 -> Unit\nforward cap n limit offset word =\n",
     );
     for _ in 0..128 {
         forwarding.push_str("    let word = word in\n");
     }
-    forwarding.push_str("    need cap n limit offset word\n  main :: Int\n  main = 0\n");
+    forwarding.push_str(common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_9"));
     std::fs::write(dir.join("source.cinch"), &forwarding).unwrap();
     let forwarded = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
     let report = common::read_output(&dir, "imported-report.txt");
@@ -224,7 +186,7 @@ fn compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers() {
                     format!("{indentation}-- | Check this character proof obligation without changing runtime carriers.\n{line}")
                 } else { line.to_string() }
             }).collect::<Vec<_>>().join("\n");
-            let input = format!("-- | Recheck a character contract through a coherent defining interface set.\nmodule Main where\n  import Facade (codepoint, scalar-bound)\n{documented}\n  -- | Observe that the complete source and its retained Core evidence check.\n  main :: Int\n  main = 0\n");
+            let input = common::cinch_corpus::fill(&common::cinch_corpus::source("interface_machine_contracts", "compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers_10"), &[("_n_documented", &(documented).to_string())]);
             std::fs::write(dir.join("source.cinch"), &input).unwrap();
             let result = std::process::Command::new(&exe).current_dir(&dir).output().unwrap();
             let report = common::read_output(&dir, "imported-report.txt");
@@ -240,7 +202,7 @@ fn compiled_cinch_consumer_rechecks_conversion_bounds_and_result_carriers() {
 #[test]
 fn imported_machine_increment_wraps_at_signed_boundary() {
     let dir = producer_project();
-    std::fs::write(dir.join("Main.cinch"), "module Main where\n  import Prim.Machine (eq-i64)\n  import Facade (wrapping-increment)\n  main :: Int\n  main = if eq-i64 (wrapping-increment 9223372036854775807) (-9223372036854775808) then 0 else 1\n").unwrap();
+    std::fs::write(dir.join("Main.cinch"), common::cinch_corpus::source("interface_machine_contracts", "imported_machine_increment_wraps_at_signed_boundary")).unwrap();
     assert_eq!(common::run(&dir, "Main.cinch"), 0, "actual I64 addition must wrap at its signed boundary");
     common::cleanup(&dir);
 }

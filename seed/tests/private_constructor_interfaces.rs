@@ -1,0 +1,190 @@
+//! Private (non-exported) constructors remain in module interfaces marked `"private": true`
+//! so downstream compiler analyses (such as `Share`, layout, and exhaustiveness) can reason
+//! about opaque types across interface boundaries while keeping surface privacy intact.
+
+mod common;
+
+use std::process::Command;
+
+fn opaque_mod_src() -> &'static str {
+    common::cinch_corpus::source("private_constructor_interfaces", "opaque_mod")
+}
+
+#[test]
+fn private_constructors_emitted_in_interface_and_hidden_from_surface() {
+    let dir = common::project("private_ctor_iface", &[("OpaqueMod.cinch", opaque_mod_src())]);
+    common::check(&dir, "OpaqueMod.cinch").expect("check OpaqueMod");
+    let iface = common::project_interface(&dir, "OpaqueMod.cinch", "OpaqueMod");
+
+    // Unexported local helper types must not appear as public exported types.
+    assert!(
+        iface.exports.types.iter().all(|t| t.name != "Leaf" && t.name != "Branch"),
+        "local helper types must not be exported in exports.types"
+    );
+
+    // Vault has one constructor, marked private: true, with transitive helper nominals.
+    let vault = iface
+        .exports
+        .types
+        .iter()
+        .find(|t| t.name == "Vault")
+        .expect("Vault type export");
+    assert_eq!(vault.ctors.len(), 1, "Vault ctors: {:?}", vault.ctors);
+    let mk_vault = &vault.ctors[0];
+    assert_eq!(mk_vault.name, "MkVault");
+    assert_eq!(mk_vault.symbol, "OpaqueMod.MkVault");
+    assert!(mk_vault.private, "MkVault must be marked private: true");
+    let resolved = mk_vault
+        .resolved
+        .as_ref()
+        .expect("MkVault must carry a resolved scheme");
+    let branch_nom = resolved
+        .nominals
+        .iter()
+        .find(|n| n.identity == "OpaqueMod.Branch")
+        .expect("MkVault resolved.nominals must include unexported helper OpaqueMod.Branch");
+    assert!(
+        branch_nom.usage.is_some(),
+        "unexported helper OpaqueMod.Branch must carry usage metadata"
+    );
+    let leaf_nom = resolved
+        .nominals
+        .iter()
+        .find(|n| n.identity == "OpaqueMod.Leaf")
+        .expect("MkVault resolved.nominals must transitively include OpaqueMod.Leaf");
+    assert!(
+        leaf_nom.usage.is_some(),
+        "transitively referenced helper OpaqueMod.Leaf must carry usage metadata"
+    );
+
+    // Mixed exports PublicCtor (private: false) and retains SecretCtor (private: true).
+    let mixed = iface
+        .exports
+        .types
+        .iter()
+        .find(|t| t.name == "Mixed")
+        .expect("Mixed type export");
+    assert_eq!(mixed.ctors.len(), 2, "Mixed ctors: {:?}", mixed.ctors);
+    let pub_ctor = mixed
+        .ctors
+        .iter()
+        .find(|c| c.name == "PublicCtor")
+        .expect("PublicCtor");
+    assert!(!pub_ctor.private, "PublicCtor must be public");
+    let sec_ctor = mixed
+        .ctors
+        .iter()
+        .find(|c| c.name == "SecretCtor")
+        .expect("SecretCtor");
+    assert!(sec_ctor.private, "SecretCtor must be private");
+
+    // JSON round-trip preserves private flags and omits "private" on public constructors.
+    let json = iface.to_json();
+    assert!(json.contains("\"private\":true"), "JSON should serialize private:true");
+    let parsed = cinch::interface::Iface::from_json(&json).expect("round-trip Iface");
+    assert_eq!(parsed, iface);
+
+    common::cleanup(&dir);
+
+    // Surface privacy enforcement: consumers cannot construct, pattern-match, or import private ctors.
+    for (tag, main_src) in [
+        (
+            "call_private_ctor",
+            common::cinch_corpus::source("private_constructor_interfaces", "private_constructors_emitted_in_interface_and_hidden_from_surface"),
+        ),
+        (
+            "pattern_private_ctor",
+            common::cinch_corpus::source("private_constructor_interfaces", "private_constructors_emitted_in_interface_and_hidden_from_surface_2"),
+        ),
+        (
+            "explicit_import_private_ctor",
+            common::cinch_corpus::source("private_constructor_interfaces", "private_constructors_emitted_in_interface_and_hidden_from_surface_3"),
+        ),
+    ] {
+        let cdir = common::project(
+            tag,
+            &[("OpaqueMod.cinch", opaque_mod_src()), ("Main.cinch", main_src)],
+        );
+        let outcome = common::check(&cdir, "Main.cinch");
+        assert!(
+            outcome.is_err(),
+            "surface privacy check {tag} must reject private constructor access"
+        );
+        common::cleanup(&cdir);
+    }
+}
+
+#[test]
+fn private_constructor_and_nested_helpers_drive_structural_share() {
+    // Positive case: Vault has a private constructor referencing nested unexported
+    // helpers (Branch -> Leaf -> Int), so the compiler proves `Share Vault` for `parMap`.
+    let pos_main = common::cinch_corpus::source("private_constructor_interfaces", "private_constructor_and_nested_helpers_drive_structural_share");
+    let pos_dir = common::project(
+        "private_ctor_share_ok",
+        &[("OpaqueMod.cinch", opaque_mod_src()), ("Main.cinch", pos_main)],
+    );
+    let exe = common::build(&pos_dir, "Main.cinch", "vault_par")
+        .expect(common::cinch_corpus::source("private_constructor_interfaces", "private_constructor_and_nested_helpers_drive_structural_share_3"));
+    let out = Command::new(&exe)
+        .env("CINCH_HEAP_LIMIT", "256M")
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_THREADS", "2")
+        .output()
+        .expect("run vault_par");
+    assert!(
+        out.status.success(),
+        "vault_par failed: status={:?}\nstdout={}\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    common::cleanup(&pos_dir);
+
+    // Negative case: NonShare hides a Bytes field inside its private constructor,
+    // so `parMap` must reject passing `NonShare` across threads.
+    let neg_main = common::cinch_corpus::source("private_constructor_interfaces", "private_constructor_and_nested_helpers_drive_structural_share_2");
+    let neg_dir = common::project(
+        "private_ctor_nonshare_err",
+        &[("OpaqueMod.cinch", opaque_mod_src()), ("Main.cinch", neg_main)],
+    );
+    let neg_outcome = common::check(&neg_dir, "Main.cinch");
+    assert!(
+        neg_outcome.is_err(),
+        "opaque type hiding non-Share Bytes in a private constructor must be rejected by parMap"
+    );
+    common::cleanup(&neg_dir);
+}
+
+#[test]
+fn runtime_tables_follow_transitive_constructor_fields() {
+    // Main sees Envelope constructors. Branch and Leaf occur only in
+    // constructor fields and still need their defining runtime layouts.
+    let fixture = |name| common::cinch_corpus::source("private_constructor_interfaces", name);
+    let dir = common::project("runtime_carriers", &[
+        ("leaf.cinch", fixture("runtime_leaf")),
+        ("branch.cinch", fixture("runtime_branch")),
+        ("envelope.cinch", fixture("runtime_envelope")),
+        ("Main.cinch", fixture("runtime_main")),
+    ]);
+    let exe = dir.join("prog");
+    let profile = cinch::core::TargetProfile {
+        reclaim: true,
+        rc_debug: true,
+        ..cinch::core::TargetProfile::native()
+    };
+    let code = common::drive_with_profile_opts(
+        cinch::driver::Mode::Build, cinch::check::StageMode::Refresh, &dir,
+        "Main.cinch", Some(exe.clone()), &profile,
+        &cinch::driver::DriverOptions { opt_level: Some(2), ..Default::default() },
+    ).unwrap();
+    assert_eq!(code, 0);
+    let out = Command::new(exe)
+        .env("CINCH_LEAK_CHECK", "1")
+        .env("CINCH_RC_DEBUG", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(42), "{stderr}");
+    assert!(stderr.contains("leaked=0"), "{stderr}");
+    common::cleanup(&dir);
+}

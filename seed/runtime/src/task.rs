@@ -89,7 +89,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::park::Parker;
 
 /// The prelude `Result` constructor tag of `Ok` (declaration order in
-/// `seed/prelude/Prelude.cinch`).
+/// `packages/stdlib/Prelude.cinch`).
 pub const TASK_OK_TAG: i64 = 1;
 
 /// The prelude `Result` constructor tag of `Err`.
@@ -119,6 +119,14 @@ pub unsafe fn apply_closure(closure: i64, arg: i64) -> i64 {
     unsafe { stub(closure, 1, argv.as_mut_ptr()) }
 }
 
+type CancelHook = Box<dyn FnOnce() + Send>;
+
+#[derive(Default)]
+struct CancelHooks {
+    next_id: u64,
+    hooks: Vec<(u64, CancelHook)>,
+}
+
 /// One spawned task's shared state.
 pub struct TaskState {
     /// The cooperative cancellation request (section 4).
@@ -131,15 +139,18 @@ pub struct TaskState {
     /// cancellation request resumes it, so a body suspended at a
     /// cancellable wait observes the request ([`crate::park`]).
     parker: std::sync::OnceLock<Parker>,
+    /// One-shot cancellation callbacks used by `run-blocking-with-cancel`.
+    cancel_hooks: Mutex<CancelHooks>,
 }
 
 impl TaskState {
-    fn new() -> TaskState {
+    pub(crate) fn new() -> TaskState {
         TaskState {
             cancel: AtomicBool::new(false),
             done: AtomicBool::new(false),
             result: AtomicI64::new(0),
             parker: std::sync::OnceLock::new(),
+            cancel_hooks: Mutex::new(CancelHooks::default()),
         }
     }
 
@@ -156,12 +167,40 @@ impl TaskState {
     /// body before it first parks is kept as its token. Only the first
     /// request wakes: after it the flag is set for good, and every
     /// cancellable wait reads the flag before it suspends.
-    fn request_cancel(&self) {
+    pub(crate) fn request_cancel(&self) {
         if !self.cancel.swap(true, Ordering::SeqCst) {
             if let Some(p) = self.parker.get() {
                 p.unpark();
             }
+            let hooks = {
+                let mut guard = self.cancel_hooks.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::take(&mut guard.hooks)
+            };
+            for (_, hook) in hooks {
+                hook();
+            }
         }
+    }
+
+    /// Register a one-shot cancellation callback. Returns `Err(hook)` if
+    /// cancellation has already been requested.
+    pub(crate) fn register_cancel_hook(&self, hook: CancelHook) -> Result<u64, CancelHook> {
+        let mut guard = self.cancel_hooks.lock().unwrap_or_else(|e| e.into_inner());
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err(hook);
+        }
+        let id = guard.next_id;
+        guard.next_id += 1;
+        guard.hooks.push((id, hook));
+        Ok(id)
+    }
+
+    /// Unregister a previously registered cancellation callback if it has
+    /// not yet been triggered.
+    pub(crate) fn unregister_cancel_hook(&self, id: u64) -> Option<CancelHook> {
+        let mut guard = self.cancel_hooks.lock().unwrap_or_else(|e| e.into_inner());
+        let pos = guard.hooks.iter().position(|(hid, _)| *hid == id)?;
+        Some(guard.hooks.remove(pos).1)
     }
 
     /// Whether cancellation has been requested for this task.
@@ -213,12 +252,26 @@ impl Scope {
     /// The closure's reference moves to the task, whose apply stub
     /// consumes it.
     pub fn spawn(self: &Arc<Scope>, closure: i64) -> i64 {
+        self.spawn_with_mark(closure, true)
+    }
+
+    /// Spawn `closure` when every counted capture of `closure` is statically
+    /// `DeepUnique` (`%1`/`%aff` with zero `%many` heap descendants): skips
+    /// `cinch_mark_mt(closure)` so the transferred subgraph keeps single-owner
+    /// non-atomic reference counts on the receiving fiber.
+    pub fn spawn_unique(self: &Arc<Scope>, closure: i64) -> i64 {
+        self.spawn_with_mark(closure, false)
+    }
+
+    fn spawn_with_mark(self: &Arc<Scope>, closure: i64, mark_closure: bool) -> i64 {
         // Everything the body reaches may now be counted from two threads
-        // at once: make it atomic while only this context can reach it.
-        // Queueing the task below publishes the marks to the body.
+        // at once unless all captures are `DeepUnique` move transfers.
+        // Queueing the task below publishes any marks to the body.
         if crate::rc::reclaiming() {
             unsafe {
-                crate::rc::cinch_mark_mt(closure);
+                if mark_closure {
+                    crate::rc::cinch_mark_mt(closure);
+                }
                 crate::arena::mark_mt_all_active();
             }
         }
@@ -525,5 +578,17 @@ pub fn current_task_canceled() -> bool {
         };
         c.set(cur);
         canceled
+    })
+}
+
+/// Clone the running task's shared state without replacing it, or `None`
+/// on the root thread.
+#[inline(never)]
+pub(crate) fn current_task() -> Option<Arc<TaskState>> {
+    CURRENT_TASK.with(|c| {
+        let cur = c.take();
+        let cloned = cur.as_ref().map(Arc::clone);
+        c.set(cur);
+        cloned
     })
 }

@@ -9,7 +9,7 @@
 //! law statements over the shipped class surface (it CHECKS),
 //! `lib_category_check.cinch` is the shipped family end to end (it
 //! RUNS). Since the D127 collapse both fixtures reference the SHIPPED
-//! modules (seed/prelude/**, assembled below) instead of carrying
+//! modules (packages/stdlib/**, assembled below) instead of carrying
 //! inline class copies, so what they check is the surface users get.
 //! Probe1-probe17 map each gap to its checker site. Probe
 //! expectations: 1/2/5/6 flipped from rejection to acceptance at this
@@ -40,22 +40,25 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// registered yet when its signatures are collected. An early home
 /// (`Relation.Eq`, `Data.Ordering`, `Function.Combinators`) is
 /// registered before the shadow point and needs no copy.
-const SHIPPED: &str = concat!(
-    include_str!("../prelude/Algebra/Semigroup.cinch"),
-    include_str!("../prelude/Algebra/Group.cinch"),
-    include_str!("../prelude/Algebra/Semiring.cinch"),
-    include_str!("../prelude/Algebra/Monoid.cinch"),
-    include_str!("../prelude/Category/Functor.cinch"),
-    include_str!("../prelude/Category/Applicative.cinch"),
-    include_str!("../prelude/Category/Monad.cinch"),
-    include_str!("../prelude/Category/Alternative.cinch"),
-    include_str!("../prelude/Category/Foldable.cinch"),
-    include_str!("../prelude/Category/Traversable.cinch"),
-    include_str!("../prelude/Data/Identity.cinch"),
-    include_str!("../prelude/Data/Const.cinch"),
-    include_str!("../prelude/Data/Compose.cinch"),
-    include_str!("../prelude/Data/NonEmpty.cinch"),
-);
+///
+/// Each file stays its own module: several of them define the same name
+/// (`map`), which one module could not.
+const SHIPPED: &[(&str, &str)] = &[
+    ("algebra/semigroup", include_str!("../../packages/stdlib/algebra/semigroup.cinch")),
+    ("algebra/group", include_str!("../../packages/stdlib/algebra/group.cinch")),
+    ("algebra/semiring", include_str!("../../packages/stdlib/algebra/semiring.cinch")),
+    ("algebra/monoid", include_str!("../../packages/stdlib/algebra/monoid.cinch")),
+    ("category/functor", include_str!("../../packages/stdlib/category/functor.cinch")),
+    ("category/applicative", include_str!("../../packages/stdlib/category/applicative.cinch")),
+    ("category/monad", include_str!("../../packages/stdlib/category/monad.cinch")),
+    ("category/alternative", include_str!("../../packages/stdlib/category/alternative.cinch")),
+    ("category/foldable", include_str!("../../packages/stdlib/category/foldable.cinch")),
+    ("category/traversable", include_str!("../../packages/stdlib/category/traversable.cinch")),
+    ("data/identity", include_str!("../../packages/stdlib/data/identity.cinch")),
+    ("data/const", include_str!("../../packages/stdlib/data/const.cinch")),
+    ("data/compose", include_str!("../../packages/stdlib/data/compose.cinch")),
+    ("data/non-empty", include_str!("../../packages/stdlib/data/non-empty.cinch")),
+];
 const HK_SURFACE: &str = include_str!("fixtures/hk/hk_surface_fixture.cinch");
 const LIB_CATEGORY_CHECK: &str = include_str!("fixtures/hk/lib_category_check.cinch");
 const PROBE1: &str = include_str!("fixtures/hk/probe1.cinch");
@@ -76,6 +79,25 @@ const PROBE16: &str = include_str!("fixtures/hk/probe16.cinch");
 const PROBE17: &str = include_str!("fixtures/hk/probe17.cinch");
 const MULTI_FUNCTOR: &str = include_str!("fixtures/hk/multi/Functor.cinch");
 const MULTI_MAIN: &str = include_str!("fixtures/hk/multi/Main.cinch");
+
+/// `src` as the body of a `module` block, which is indented under its header.
+fn module_block(name: &str, src: &str) -> String {
+    let mut block = format!("module {name}\n");
+    for line in src.lines() {
+        if !line.is_empty() {
+            block.push_str("  ");
+            block.push_str(line);
+        }
+        block.push('\n');
+    }
+    block
+}
+
+/// `main` in one source with the shipped modules it is checked against.
+fn with_shipped(main: &str) -> String {
+    let shipped: String = SHIPPED.iter().map(|(name, src)| module_block(name, src)).collect();
+    shipped + &module_block("main", main)
+}
 
 fn expect_ok(name: &str, src: &str) {
     if let Err(e) = check_sources(src, name) {
@@ -98,12 +120,12 @@ fn expect_reject(name: &str, needle: &str, src: &str) {
 
 #[test]
 fn hk_surface_fixture_checks() {
-    expect_ok("hk_surface_fixture.cinch", &format!("{SHIPPED}\n{HK_SURFACE}"));
+    expect_ok("hk_surface_fixture.cinch", &with_shipped(HK_SURFACE));
 }
 
 #[test]
 fn lib_category_check_runs() {
-    let code = run_source(&format!("{SHIPPED}\n{LIB_CATEGORY_CHECK}"))
+    let code = run_source(&with_shipped(LIB_CATEGORY_CHECK))
         .expect("lib_category_check compiles");
     assert_eq!(code, 0, "lib_category_check exit code");
 }
@@ -123,21 +145,15 @@ fn shipped_category_functor_imports_across_files() {
     std::fs::create_dir_all(&dir).expect("temp project dir");
     std::fs::write(
         dir.join("Functor.cinch"),
-        include_str!("../prelude/Category/Functor.cinch"),
+        include_str!("../../packages/stdlib/category/functor.cinch"),
     )
     .expect("write Functor");
     std::fs::write(
         dir.join("Applicative.cinch"),
-        include_str!("../prelude/Category/Applicative.cinch"),
+        include_str!("../../packages/stdlib/category/applicative.cinch"),
     )
     .expect("write Applicative");
-    let main = "module Main where\n\
-         \x20 import Category.Functor\n\
-         \x20 import Category.Applicative\n\
-         \x20 main :: Int\n\
-         \x20 main = case map (\\x -> x + 1) (Some (1 :: Int)) of\n\
-         \x20   None -> 1\n\
-         \x20   Some n -> if n == 2 then 0 else 2\n";
+    let main = common::cinch_corpus::source("hk", "shipped_category_functor_imports_across_files");
     std::fs::write(dir.join("Main.cinch"), main).expect("write Main");
     let code = match common::drive(Mode::Run, &dir, "Main.cinch", None) {
         Ok(code) => code,
@@ -209,7 +225,7 @@ fn probe16_char_nat_literals_control() {
 fn probe10_do_parses_probe_type_error_stays() {
     // The probe's documented form: `do` parses (the block reached the
     // type checker); the probe author's own type error remains.
-    expect_reject("probe10.cinch", "type mismatch", PROBE10);
+    expect_reject("probe10.cinch", common::cinch_corpus::source("hk", "probe10_do_parses_probe_type_error_stays"), PROBE10);
 }
 
 // Documented rejection forms.
@@ -257,40 +273,18 @@ fn probe12_dotted_import_multi_file() {
 
 // The slice's semantic acceptance items.
 
+/// `tm :: forall a. f (f a) -> f a` at `f := Option` substitutes to
+/// `Option (Option a) -> Option a` (the head's image collects its
+/// arguments), and the instance body checks against the reduced type.
+fn var_headed_beta_reduction_src() -> &'static str {
+    common::cinch_corpus::source("hk", "var_headed_beta_reduction")
+}
+
 #[test]
 fn var_headed_beta_reduction() {
-    // `tm :: forall a. f (f a) -> f a` at `f := Option` substitutes to
-    // `Option (Option a) -> Option a` (the head's image collects its
-    // arguments), and the instance body checks against the reduced
-    // type.
-    expect_ok(
-        "hk-beta.cinch",
-        "module Main where\n\
-         \x20 signature Twice (f :: Type -> Type) where\n\
-         \x20   tm :: forall a. f (f a) -> f a\n\
-         \x20 implicit instance Twice_Option :: Twice Option where\n\
-         \x20   tm oo = case oo of\n\
-         \x20     None -> None\n\
-         \x20     Some o -> o\n\
-         \x20 main :: Int\n\
-         \x20 main = case tm (Some (Some (1 :: Int))) of\n\
-         \x20   None -> 1\n\
-         \x20   Some n -> if n == 1 then 0 else 2\n",
-    );
-    let code = run_source(
-        "module Main where\n\
-         \x20 signature Twice (f :: Type -> Type) where\n\
-         \x20   tm :: forall a. f (f a) -> f a\n\
-         \x20 implicit instance Twice_Option :: Twice Option where\n\
-         \x20   tm oo = case oo of\n\
-         \x20     None -> None\n\
-         \x20     Some o -> o\n\
-         \x20 main :: Int\n\
-         \x20 main = case tm (Some (Some (1 :: Int))) of\n\
-         \x20   None -> 1\n\
-         \x20   Some n -> if n == 1 then 0 else 2\n",
-    )
-    .expect("beta program compiles");
+    expect_ok("hk-beta.cinch", var_headed_beta_reduction_src());
+    let code = run_source(var_headed_beta_reduction_src())
+        .expect("beta program compiles");
     assert_eq!(code, 0, "beta program exit code");
 }
 
@@ -300,19 +294,7 @@ fn kind_inference_matches_annotation() {
     // same kind from the same method shape.
     expect_ok(
         "hk-kinds.cinch",
-        "module Main where\n\
-         \x20 signature K1 (f :: Type -> Type) where\n\
-         \x20   m1 :: forall a. f a -> Int\n\
-         \x20 signature K2 f where\n\
-         \x20   m2 :: forall a. f a -> Int\n\
-         \x20 data Id2 a where\n\
-         \x20   Id2 :: a -> Id2 a\n\
-         \x20 implicit instance K1_Id2 :: K1 Id2 where\n\
-         \x20   m1 x = 0\n\
-         \x20 implicit instance K2_Id2 :: K2 Id2 where\n\
-         \x20   m2 x = 0\n\
-         \x20 main :: Int\n\
-         \x20 main = 0\n",
+        common::cinch_corpus::source("hk", "kind_inference_matches_annotation"),
     );
 }
 
@@ -323,20 +305,7 @@ fn capture_avoiding_instance_context() {
     // must stay `sa :: Semi a`, so the body's `comb q p` at `a`
     // resolves through `sa` while the equation head is the instance
     // itself.
-    let src = "module Main where\n\
-         \x20 data Dual a where\n\
-         \x20   Dual :: a -> Dual a\n\
-         \x20 signature Semi a where\n\
-         \x20   comb :: a -> a -> a\n\
-         \x20 implicit instance Semi_Int :: Semi Int where\n\
-         \x20   comb x y = x + y\n\
-         \x20 implicit instance Semi_Dual a :: using (sa :: Semi a) => Semi (Dual a) where\n\
-         \x20   comb x y = case x of\n\
-         \x20     Dual p -> case y of\n\
-         \x20       Dual q -> Dual (comb q p)\n\
-         \x20 main :: Int\n\
-         \x20 main = case comb (Dual (1 :: Int)) (Dual 2) of\n\
-         \x20   Dual n -> if n == 3 then 0 else 1\n";
+    let src = common::cinch_corpus::source("hk", "capture_avoiding_instance_context");
     expect_ok("hk-capture.cinch", src);
     let code = run_source(src).expect("capture program compiles");
     assert_eq!(code, 0, "capture program exit code");
@@ -346,13 +315,7 @@ fn capture_avoiding_instance_context() {
 fn nullary_method_round_trip() {
     // A class method with no parameters (`mempty :: a`'s shape): the
     // dictionary carries the value itself.
-    let src = "module Main where\n\
-         \x20 signature Pick a where\n\
-         \x20   pick :: a\n\
-         \x20 implicit instance Pick_Int :: Pick Int where\n\
-         \x20   pick = 7\n\
-         \x20 main :: Int\n\
-         \x20 main = if pick == (7 :: Int) then 0 else 1\n";
+    let src = common::cinch_corpus::source("hk", "nullary_method_round_trip");
     expect_ok("hk-nullary.cinch", src);
     let code = run_source(src).expect("nullary program compiles");
     assert_eq!(code, 0, "nullary program exit code");

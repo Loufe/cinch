@@ -1,0 +1,222 @@
+-- | Flat Structure-of-Arrays (SoA) data contracts for the Stage 4 native
+-- AArch64 / Mach-O / MAP_JIT backend.
+--
+-- Layer: L0/L1 data contract (zero engine or pipeline dependencies).
+--
+-- Uses `ArenaIndex` + `PackedCol` from `cinch/soa/storable` so every IR
+-- instruction column and emitted ARM64 machine-code word slab lives in
+-- flat, copy-on-write, zero-RC byte buffers compatible with C FFI and
+-- Apple Silicon `MTLStorageModeShared` slabs.
+
+import cinch/soa/storable (
+  ArenaIndex, PackedCol, idx-to-u64, pcol-empty, pcol-get, pcol-get-or, pcol-length, pcol-push,
+  pcol-raw-bytes, pcol-set, pcol-with-capacity, u64-to-idx
+)
+import data/machine (eq-u64, ne-u64, wrapping-add-u64)
+import data/option (None, Option, Some)
+import data/string (from-u64)
+import relation/eq (Eq)
+import text/show (Show, show)
+
+export IrInstId (..), ir-inst-id-raw, CodeWordId (..), code-word-id-raw, FnId (..), fn-id-raw
+export ir-op-nop, ir-op-const-i64, ir-op-param, ir-op-mov, ir-op-add, ir-op-sub
+export ir-op-mul, ir-op-sdiv, ir-op-mod, ir-op-neg, ir-op-cmp-eq, ir-op-cmp-lt
+export ir-op-call-direct, ir-op-br, ir-op-br-if-zero, ir-op-label, ir-op-ret
+export IrSlab (..), ir-slab-empty, ir-slab-len, ir-slab-emit
+export ir-slab-op, ir-slab-rep, ir-slab-dst, ir-slab-src-a, ir-slab-src-b
+export CodeSlab (..), code-slab-empty, code-slab-word-count, code-slab-push-word
+export code-slab-word-at, code-slab-set-word, code-slab-bytes
+
+-- ------------------------------------------------------------------
+-- Typed zero-cost arena handles (`#[repr(unboxed)]` -> raw U64 word)
+-- ------------------------------------------------------------------
+
+#[repr(unboxed)]
+data IrInstId
+  | IrInstId: U64 -> IrInstId
+
+ir-inst-id-raw: IrInstId -> U64
+ir-inst-id-raw (IrInstId w) = w
+
+instance Eq_IrInstId: Eq IrInstId
+  (==) (IrInstId a) (IrInstId b) = eq-u64 a b
+  (/=) (IrInstId a) (IrInstId b) = ne-u64 a b
+
+instance Show_IrInstId: Show IrInstId
+  show (IrInstId w) = from-u64 w
+
+instance ArenaIndex_IrInstId: ArenaIndex IrInstId
+  idx-to-u64 (IrInstId w) = w
+  u64-to-idx w = IrInstId w
+
+#[repr(unboxed)]
+data CodeWordId
+  | CodeWordId: U64 -> CodeWordId
+
+code-word-id-raw: CodeWordId -> U64
+code-word-id-raw (CodeWordId w) = w
+
+instance Eq_CodeWordId: Eq CodeWordId
+  (==) (CodeWordId a) (CodeWordId b) = eq-u64 a b
+  (/=) (CodeWordId a) (CodeWordId b) = ne-u64 a b
+
+instance Show_CodeWordId: Show CodeWordId
+  show (CodeWordId w) = from-u64 w
+
+instance ArenaIndex_CodeWordId: ArenaIndex CodeWordId
+  idx-to-u64 (CodeWordId w) = w
+  u64-to-idx w = CodeWordId w
+
+#[repr(unboxed)]
+data FnId
+  | FnId: U64 -> FnId
+
+fn-id-raw: FnId -> U64
+fn-id-raw (FnId w) = w
+
+instance Eq_FnId: Eq FnId
+  (==) (FnId a) (FnId b) = eq-u64 a b
+  (/=) (FnId a) (FnId b) = ne-u64 a b
+
+instance ArenaIndex_FnId: ArenaIndex FnId
+  idx-to-u64 (FnId w) = w
+  u64-to-idx w = FnId w
+
+-- ------------------------------------------------------------------
+-- Flat 1-byte IR opcodes (exact parity with `tools/cinch-stage4/src/ir_slab.rs`)
+-- ------------------------------------------------------------------
+
+ir-op-nop: U8
+ir-op-nop = 0
+
+ir-op-const-i64: U8
+ir-op-const-i64 = 1
+
+ir-op-param: U8
+ir-op-param = 4
+
+ir-op-mov: U8
+ir-op-mov = 5
+
+ir-op-add: U8
+ir-op-add = 6
+
+ir-op-sub: U8
+ir-op-sub = 7
+
+ir-op-mul: U8
+ir-op-mul = 8
+
+ir-op-sdiv: U8
+ir-op-sdiv = 9
+
+ir-op-mod: U8
+ir-op-mod = 10
+
+ir-op-neg: U8
+ir-op-neg = 11
+
+ir-op-cmp-eq: U8
+ir-op-cmp-eq = 12
+
+ir-op-cmp-lt: U8
+ir-op-cmp-lt = 14
+
+ir-op-call-direct: U8
+ir-op-call-direct = 20
+
+ir-op-br: U8
+ir-op-br = 27
+
+ir-op-br-if-zero: U8
+ir-op-br-if-zero = 28
+
+ir-op-label: U8
+ir-op-label = 29
+
+ir-op-ret: U8
+ir-op-ret = 30
+
+-- ------------------------------------------------------------------
+-- Flat SoA `IrSlab`: 6 contiguous COW byte-packed columns
+-- ------------------------------------------------------------------
+
+data IrSlab = {
+  op: PackedCol IrInstId U8,
+  rep: PackedCol IrInstId U8,
+  dst: PackedCol IrInstId U32,
+  src-a: PackedCol IrInstId U32,
+  src-b: PackedCol IrInstId U32,
+  live-after: PackedCol IrInstId U64,
+}
+
+ir-slab-empty: U64 -> IrSlab
+ir-slab-empty cap =
+  IrSlab
+    (pcol-with-capacity cap)
+    (pcol-with-capacity cap)
+    (pcol-with-capacity cap)
+    (pcol-with-capacity cap)
+    (pcol-with-capacity cap)
+    (pcol-with-capacity cap)
+
+ir-slab-len: IrSlab -> U64
+ir-slab-len slab = pcol-length slab.op
+
+ir-slab-emit: IrSlab -> U8 -> U8 -> U32 -> U32 -> U32 -> IrSlab
+ir-slab-emit slab op-tag rep-tag d a b =
+  let
+    (op1, _) = pcol-push slab.op op-tag
+    (rep1, _) = pcol-push slab.rep rep-tag
+    (dst1, _) = pcol-push slab.dst d
+    (sa1, _) = pcol-push slab.src-a a
+    (sb1, _) = pcol-push slab.src-b b
+    (la1, _) = pcol-push slab.live-after 0
+  in IrSlab op1 rep1 dst1 sa1 sb1 la1
+
+ir-slab-op: IrSlab -> IrInstId -> U8
+ir-slab-op slab i = pcol-get-or 0 slab.op i
+
+ir-slab-rep: IrSlab -> IrInstId -> U8
+ir-slab-rep slab i = pcol-get-or 0 slab.rep i
+
+ir-slab-dst: IrSlab -> IrInstId -> U32
+ir-slab-dst slab i = pcol-get-or 0 slab.dst i
+
+ir-slab-src-a: IrSlab -> IrInstId -> U32
+ir-slab-src-a slab i = pcol-get-or 0 slab.src-a i
+
+ir-slab-src-b: IrSlab -> IrInstId -> U32
+ir-slab-src-b slab i = pcol-get-or 0 slab.src-b i
+
+-- ------------------------------------------------------------------
+-- Flat SoA `CodeSlab`: contiguous 32-bit AArch64 instruction words
+-- ------------------------------------------------------------------
+
+data CodeSlab = {
+  words: PackedCol CodeWordId U32,
+  fn-offsets: PackedCol FnId U32,
+}
+
+code-slab-empty: U64 -> CodeSlab
+code-slab-empty cap =
+  CodeSlab (pcol-with-capacity cap) (pcol-with-capacity 16)
+
+code-slab-word-count: CodeSlab -> U64
+code-slab-word-count slab = pcol-length slab.words
+
+code-slab-push-word: CodeSlab -> U32 -> CodeSlab
+code-slab-push-word slab w =
+  let (ws, _) = pcol-push slab.words w in
+  CodeSlab ws slab.fn-offsets
+
+code-slab-word-at: CodeSlab -> CodeWordId -> U32
+code-slab-word-at slab i = pcol-get-or 0 slab.words i
+
+code-slab-set-word: CodeSlab -> CodeWordId -> U32 -> CodeSlab
+code-slab-set-word slab i w = case pcol-set slab.words i w of
+  Some ws -> CodeSlab ws slab.fn-offsets
+  None -> slab
+
+code-slab-bytes: CodeSlab -> Bytes
+code-slab-bytes slab = pcol-raw-bytes slab.words

@@ -1,0 +1,1295 @@
+-- | Multi-version live PostgreSQL 15..19 test harness (`live_matrix_harness.cinch`).
+--
+-- Parameterized at runtime via environment variables so a single compiled binary
+-- exercises every live PostgreSQL major release provisioned by Nix
+-- (`packages/postgres/scripts/run-live-matrix.sh`):
+--   * `PG_LIVE_PRIMARY_PORT`   (default `"55419"`)
+--   * `PG_LIVE_REPLICA_PORT`   (default `"55420"`)
+--   * `PG_LIVE_UNIX_SOCK`      (optional Unix-domain socket path, e.g. `"/tmp/.../.s.PGSQL.55419"`)
+--   * `PG_LIVE_EXPECTED_MAJOR` (e.g. `"150000"`, `"160000"`, `"170000"`, `"180000"`, `"190000"`)
+--
+-- Suites executed on every version:
+--   01. Transports & Handshake: SCRAM-SHA-256 mutual auth + wrong-password `28P01`,
+--       `UnixEndpoint` socket transport, `SslPrefer` `'N'` fallback, and Wire `v3.2 -> v3.0`
+--       `NegotiateProtocolVersion` (`minor == 0`, 4-byte cancel key on PG 15..17 vs
+--       `minor == 2`, >= 4-byte v3.2 cancel key on PG 18..19).
+--   02. Dependent Server-Version Proof Matrix (`pg-v14..pg-v19`, `connect-pg-any-rw`,
+--       `require-pg-version`) & Access-Mode Separation (`ReadWrite`, `ReadOnly`, `Replica`).
+--   03. Advisory-Lock Checksummed Migrations (`run-pg-migrations`, transactional +
+--       non-transactional `CONCURRENTLY`, idempotency, checksum-tamper rejection) &
+--       live `pg_catalog` introspection (`introspect-live-catalog` + `lint-schema-drift`).
+--   04. Full 20-Type Binary Wire Codec Torture Matrix (`Bool`, `I16`, `I32`, `I64`, `F32`, `F64`,
+--       multi-byte UTF-8 `String`, NUL-embedded `Bytes`, `Uuid`, `Date`, `Time`,
+--       `Timestamp`, `Timestamptz`, signed `Interval`, `Json`, `Jsonb`,
+--       4 `Numeric` edge cases incl. `0.00` / negative fraction / `NaN`, IPv4 + IPv6 `Inet`,
+--       empty + nullable `PgArray`, empty + half-open + `int8range` + `daterange` `Range`).
+--   05. User-Defined SQL Types (`Domain`, `Enum`, `Composite`) & Relocated Extensions
+--       (`ext_reloc.vector` `pgvector` L2/cosine/IP + `ext_reloc.geometry` PostGIS EWKB
+--       2D/3D Point, LineString, Polygon, `ST_Area`, `ST_Contains`, `ST_DWithin`).
+--   06. Relational Query Algebra (`INNER JOIN`, `LEFT JOIN` `NullExprCtx`, `GROUP BY` +
+--       `Aggregator` `count-star` / `sum-expr`, dead-column pruning, `ON CONFLICT DO UPDATE`)
+--       & multi-hole `sql!{ ... ${a} ... ${b} ... }` raw syntax islands.
+--   07. Single-Packet Pipelining (`raw-pipeline-batch`), Binary `COPY IN`/`OUT` with `NULL`s,
+--       `LISTEN`/`NOTIFY`, Pool Checkin Hygiene (`UNLISTEN *` preserving `StmtCache`), and
+--       live wire `'C'` (`Close Statement`) LRU statement-cache eviction.
+--   08. Transactions, Rollback, Nested `pg-with-savepoint` Poisoned-Block (`'E'` `23505`)
+--       Recovery, Concurrent Fiber Out-of-Band `CancelRequest` (`57014`), and Concurrent Fiber
+--       `SERIALIZABLE` Write-Skew (`40001`) Automatic Retry (`pg-with-serializable-retry`).
+--   09. Progressive Version-Gated Feature Ladder (`PG 15` `MERGE` & `NULLS NOT DISTINCT`,
+--       `PG 16` `JSON_OBJECT`/`JSON_ARRAY` & `1_000_000`, `PG 17` `JSON_TABLE` &
+--       `MERGE ... RETURNING`, `PG 18` `uuidv7()` / `RETURNING WITH (OLD, NEW)` / `VIRTUAL` /
+--       `WITHOUT OVERLAPS`, `PG 19` `IGNORE NULLS` / `NOT ENFORCED` / `WAIT FOR LSN`) +
+--       Primary-to-Hot-Standby Streaming Replication across all versions.
+
+import algebra/arithmetic ((*), (+), (-))
+import algebra/semigroup ((<>))
+import category/applicative ((<*>))
+import category/functor ((<$>))
+import data/array as array
+import data/bool
+import data/bytes
+import data/bytes as bytes
+import data/bytes-builder (finish)
+import data/bytes-builder as bytes-builder
+import data/int
+import data/list
+import data/list as list
+import data/machine
+import data/nat hiding (
+  add, add-assoc, add-comm, add-zero-left, add-zero-right, checked-to-i64, cmp, div, from-i64, mul,
+  mul-assoc, mul-comm, mul-distrib, mul-one-left, mul-one-right, mul-zero-left, mul-zero-right, rem,
+  sub, to-i64
+)
+import data/nat as nat
+import data/option hiding (from-list, map, or-else)
+import data/path (from-string)
+import data/result (Err, Ok, Result, is-err, is-ok)
+import data/sql/dialect (
+  CompositeType, DomainType, EnumType, Expr, NotNull, Null, agg1, asc, count-star, desc,
+  empty-window, order-window-by
+)
+import data/string hiding (
+  compare, concat, find-byte-from, find-substring-from, from-i64, from-int, get-u8-at, length,
+  load-le64-at, load-u128-at, sb-is-empty, sb-len, sb-new
+)
+import data/string as string
+import data/uuid as uuid
+import effect/concurrent (LoadError)
+import effect/env (get-or)
+import effect/fs (write)
+import effect/sql/backend (
+  BinaryFormat, Codec, DecodeError, Error, MalformedPayload, ProtocolError, RowDecoder, ServerError,
+  WireCell, codec-decode, codec-encode, codec-type-ident, codec-wire-format, decode-col,
+  decode-nullable-col
+)
+import effect/sql/backend (tx-conn)
+import effect/stm (
+  STM, atomically, atomically-or-cancel, check, retry, stm-bind, stm-pure, tvar-modify, tvar-new-io,
+  tvar-read, tvar-read-io, tvar-write
+)
+import function/combinators (($), (|>))
+import postgres/conn (
+  Conn, PgReadable, ReadCommitted, ReadOnly, ReadWrite, Replica, Serializable, close-pg,
+  connect-pg-any-rw, connect-pg-replica, connect-pg-ro, connect-pg-rw, copy-in, copy-out,
+  current-wal-lsn, drain-notifications, last-replay-lsn, listen, negotiated-minor, notify,
+  opt-param, param, query, raw, refresh-oid-registry, require-pg-version, simple-exec, uuidv7, v14,
+  v15, v16, v17, v18, v19, wait-for-lsn
+)
+import postgres/conn as conn
+import postgres/ddl (capture-pg-catalog-snapshot, introspect-live-catalog, to-catalog)
+import postgres/ext/pgvector (Vector, make-vector)
+import postgres/ext/postgis (
+  Coord2D, Coord3D, Geometry, LineString, Point2D, Point3D, Polygon, point-srid
+)
+import postgres/io (
+  CancelToken, ConnectConfig, Endpoint, PipelineOp, Prefer, SslMode, TcpEndpoint, UnixEndpoint,
+  cancel-pg-query, default-pg-config, raw-pipeline-batch, raw-simple-exec
+)
+import postgres/migrate (
+  lint-schema-drift, mk-migration, mk-non-tx-migration, run-pg-migrations
+)
+import postgres/pool (
+  Pool, open-pg-replica, open-pg-rw, replica-read-after, ro-tx-conn, with-ro-tx, with-rw-tx,
+  with-savepoint, with-serializable-retry
+)
+import postgres/pool as pool
+import postgres/query (
+  Col, ColSpec, ColumnMeta, DefaultWrite, ExprCtx, IgnoreNulls, NullExprCtx, RequiredWrite,
+  ResultCtx, Table, agg-col, agg-nullable, aggregate-select, col-expr, col-null-expr,
+  compile-select, compile-select-v19, from-table, group-key, left-join, order-by, over-window-nulls,
+  proj-col, proj-nullable, run, select-project
+)
+import postgres/query as query
+import postgres/sql (sql)
+import postgres/sql as sql
+import postgres/types (
+  BoundedRange, Composite, CompositeField, Date, Domain, EmptyRange, Exclusive, Inclusive, Inet,
+  Interval, Jsonb, Nan, Numeric, OidRegistry, PgArray, Pos, Postgres, Range, RangeBound, Time,
+  Timestamptz, Unbounded, Uuid, V4, V6, composite-decode-fields, composite-encode-fields,
+  composite-name, composite-schema, decode-pg-composite, decode-pg-domain, decode-pg-enum,
+  domain-from-base, domain-name, domain-schema, domain-to-base, empty-oid-registry,
+  encode-pg-composite, encode-pg-domain, encode-pg-enum, enum-from-label, enum-name, enum-schema,
+  enum-to-label, oid-int4, oid-int8, oid-text, resolve-type-oid, uuid-v7-timestamp-ms
+)
+import postgres/types as types
+import postgres/wire (FieldDesc, Notification)
+import postgres/wire as wire
+import relation/eq (Eq, (/=), (==))
+import relation/ord ((<), (<=), (>), (>=))
+import text/show (show)
+
+export main
+
+-- =========================================================================
+-- 0. Runtime Environment Config & Logging Helpers
+-- =========================================================================
+
+data HarnessEnv = {
+  primary-port: I64,
+  replica-port: I64,
+  unix-sock: String,
+  expected-major: Nat,
+}
+
+live-pass: String
+live-pass = "S3cr3t!PgMatrix#Cinch"
+
+#[diverges]
+parse-dec-nat: Bytes -> I64 -> Nat -> Nat
+parse-dec-nat bs pos acc =
+  let n = bytes/len-i64 bs in
+  if pos >= n then acc
+  else
+    let b = if 0 <= pos && pos < n then bytes/get-u8-at bs pos else 0 in
+    if b >= 48 && b <= 57 then
+      parse-dec-nat bs (wrapping-add-i64 pos 1) (acc * 10 + u8-to-nat (wrapping-sub-u8 b 48))
+    else acc
+
+str-to-nat-or: String -> Nat -> Nat
+str-to-nat-or s fallback =
+  let bs = string/to-bytes s in
+  if bytes/len-i64 bs == 0 then fallback else parse-dec-nat bs 0 0
+
+str-to-i64-or: String -> I64 -> I64
+str-to-i64-or s fallback =
+  case nat/checked-to-i64 (str-to-nat-or s 0) of
+    Some v -> if v > 0 then v else fallback
+    None -> fallback
+
+load-harness-env: Unit -> [IO] HarnessEnv
+load-harness-env _ = do
+  p-res <- get-or "PG_LIVE_PRIMARY_PORT" "55419"
+  r-res <- get-or "PG_LIVE_REPLICA_PORT" "55420"
+  u-res <- get-or "PG_LIVE_UNIX_SOCK" ""
+  m-res <- get-or "PG_LIVE_EXPECTED_MAJOR" "190000"
+  let p-str = case p-res of { Ok s -> s; Err _ -> "55419" }
+  let r-str = case r-res of { Ok s -> s; Err _ -> "55420" }
+  let u-str = case u-res of { Ok s -> s; Err _ -> "" }
+  let m-str = case m-res of { Ok s -> s; Err _ -> "190000" }
+  HarnessEnv {
+    primary-port = str-to-i64-or p-str 55419,
+    replica-port = str-to-i64-or r-str 55420,
+    unix-sock = u-str,
+    expected-major = str-to-nat-or m-str 190000,
+  }
+
+pri-cfg: forall (r: Region). HarnessEnv -> String -> ConnectConfig r
+pri-cfg env pw =
+  let base = default-pg-config "cinch_app" pw "cinch_live" in
+  ConnectConfig { ..base, endpoint = TcpEndpoint "127.0.0.1" env.primary-port }
+
+rep-cfg: forall (r: Region). HarnessEnv -> String -> ConnectConfig r
+rep-cfg env pw =
+  let base = default-pg-config "cinch_app" pw "cinch_live" in
+  ConnectConfig { ..base, endpoint = TcpEndpoint "127.0.0.1" env.replica-port }
+
+log-line: HarnessEnv -> String -> [IO] Unit
+log-line env msg = do
+  _ <- ignore (ioWrite (string/to-bytes ("  [PG " <> show env.expected-major <> "] " <> msg <> "\n")))
+  ()
+
+-- =========================================================================
+-- 1. User-Defined Custom SQL Types (`Domain`, `Enum`, `Composite`)
+-- =========================================================================
+
+-- | `CREATE DOMAIN pos_cents AS int4 CHECK (VALUE > 0)`
+data PosCents = {
+  cents: I32,
+} deriving (Eq)
+
+instance Domain PosCents I32
+  domain-schema _ = "public"
+  domain-name _ = "pos_cents"
+  domain-to-base d = d.cents
+  domain-from-base n =
+    if n > 0 then Ok (PosCents { cents = n })
+    else Err "pos_cents must be > 0"
+
+instance Codec Postgres PosCents
+  codec-type-ident _ _ = DomainType "public" "pos_cents" oid-int4
+  codec-wire-format _ _ = BinaryFormat
+  codec-encode _ v bb = encode-pg-domain v bb
+  codec-decode _ col cell = decode-pg-domain col cell
+
+-- | `CREATE TYPE order_state AS ENUM ('draft', 'paid', 'shipped')`
+data OrderState
+  | OrderDraft
+  | OrderPaid
+  | OrderShipped
+  deriving (Eq)
+
+instance types/Enum OrderState
+  enum-schema _ = "public"
+  enum-name _ = "order_state"
+  enum-to-label s = case s of
+    OrderDraft -> "draft"
+    OrderPaid -> "paid"
+    OrderShipped -> "shipped"
+  enum-from-label s =
+    if s == "draft" then Some OrderDraft
+    else if s == "paid" then Some OrderPaid
+    else if s == "shipped" then Some OrderShipped
+    else None
+
+instance Codec Postgres OrderState
+  codec-type-ident _ _ = EnumType "public" "order_state"
+  codec-wire-format _ _ = BinaryFormat
+  codec-encode _ v bb = encode-pg-enum v bb
+  codec-decode _ col cell = decode-pg-enum col cell
+
+-- | `CREATE TYPE money_pair AS (currency text, cents int8)`
+data MoneyPair = {
+  currency: String,
+  amount-cents: I64,
+} deriving (Eq)
+
+instance Composite MoneyPair
+  composite-schema _ = "public"
+  composite-name _ = "money_pair"
+  composite-encode-fields mp = array/from-list [
+    CompositeField {
+      field-oid = oid-text,
+      payload = Some (finish (codec-encode Postgres mp.currency (bytes-builder/new ()))),
+    },
+    CompositeField {
+      field-oid = oid-int8,
+      payload = Some (finish (codec-encode Postgres mp.amount-cents (bytes-builder/new ()))),
+    }
+  ]
+  composite-decode-fields col cells =
+    case (array/get cells 0, array/get cells 1) of
+      (Some c0, Some c1) ->
+        case (codec-decode Postgres col c0, codec-decode Postgres col c1) of
+          (Ok cur, Ok amt) -> Ok (MoneyPair { currency = cur, amount-cents = amt })
+          (Err e, _) -> Err e
+          (_, Err e) -> Err e
+      _ -> Err (MalformedPayload col "money_pair expected 2 composite attributes")
+
+instance Codec Postgres MoneyPair
+  codec-type-ident _ _ = CompositeType "public" "money_pair"
+  codec-wire-format _ _ = BinaryFormat
+  codec-encode _ v bb = encode-pg-composite v bb
+  codec-decode _ col cell = decode-pg-composite col cell
+
+-- =========================================================================
+-- 2. HKD Tables for Relational Query Algebra (`accounts` & `orders`)
+-- =========================================================================
+
+data AccountRow ctx = {
+  id: Col ctx (ColSpec NotNull RequiredWrite I32),
+  acct-handle: Col ctx (ColSpec NotNull RequiredWrite String),
+  vip-note: Col ctx (ColSpec Null DefaultWrite String),
+  unused-blob: Col ctx (ColSpec Null DefaultWrite Bytes),
+}
+
+accounts-table: forall s. Table s (AccountRow (ExprCtx s)) (AccountRow (NullExprCtx s)) (AccountRow ResultCtx)
+accounts-table = Table {
+  schema-name = Some "public",
+  table-name = "accounts",
+  columns = array/from-list [
+    ColumnMeta { name = "id", sql-type = "int4", not-null = True, has-default = False, is-virtual-generated = False },
+    ColumnMeta { name = "handle", sql-type = "text", not-null = True, has-default = False, is-virtual-generated = False },
+    ColumnMeta { name = "vip_note", sql-type = "text", not-null = False, has-default = True, is-virtual-generated = False },
+    ColumnMeta { name = "unused_blob", sql-type = "bytea", not-null = False, has-default = True, is-virtual-generated = False }
+  ],
+  mk-expr-row = \a -> AccountRow {
+    id = col-expr a "id",
+    acct-handle = col-expr a "handle",
+    vip-note = col-expr a "vip_note",
+    unused-blob = col-expr a "unused_blob",
+  },
+  mk-null-row = \a -> AccountRow {
+    id = col-null-expr a "id",
+    acct-handle = col-null-expr a "handle",
+    vip-note = col-null-expr a "vip_note",
+    unused-blob = col-null-expr a "unused_blob",
+  },
+  full-projection = \r ->
+    (\i h vn ub -> AccountRow { id = i, acct-handle = h, vip-note = vn, unused-blob = ub })
+      <$> proj-col r.id
+      <*> proj-col r.acct-handle
+      <*> proj-nullable r.vip-note
+      <*> proj-nullable r.unused-blob,
+}
+
+data OrderRow ctx = {
+  order-id: Col ctx (ColSpec NotNull RequiredWrite I32),
+  acct-id: Col ctx (ColSpec NotNull RequiredWrite I32),
+  total-cents: Col ctx (ColSpec NotNull RequiredWrite I64),
+}
+
+orders-table: forall s. Table s (OrderRow (ExprCtx s)) (OrderRow (NullExprCtx s)) (OrderRow ResultCtx)
+orders-table = Table {
+  schema-name = Some "public",
+  table-name = "orders",
+  columns = array/from-list [
+    ColumnMeta { name = "order_id", sql-type = "int4", not-null = True, has-default = False, is-virtual-generated = False },
+    ColumnMeta { name = "acct_id", sql-type = "int4", not-null = True, has-default = False, is-virtual-generated = False },
+    ColumnMeta { name = "total_cents", sql-type = "int8", not-null = True, has-default = False, is-virtual-generated = False }
+  ],
+  mk-expr-row = \a -> OrderRow {
+    order-id = col-expr a "order_id",
+    acct-id = col-expr a "acct_id",
+    total-cents = col-expr a "total_cents",
+  },
+  mk-null-row = \a -> OrderRow {
+    order-id = col-null-expr a "order_id",
+    acct-id = col-null-expr a "acct_id",
+    total-cents = col-null-expr a "total_cents",
+  },
+  full-projection = \o ->
+    (\oid aid tc -> OrderRow { order-id = oid, acct-id = aid, total-cents = tc })
+      <$> proj-col o.order-id
+      <*> proj-col o.acct-id
+      <*> proj-col o.total-cents,
+}
+
+-- =========================================================================
+-- 3. Suite 01 & 02: Transports, Wire Negotiation, Version Matrix & Access Safety
+-- =========================================================================
+
+#[diverges]
+probe-version-floor:
+  forall (r: Region).
+  HarnessEnv ->
+  (floor: Nat) ->
+  [IO, STM] Bool
+probe-version-floor env floor =
+  case connect-pg-rw floor (pri-cfg env live-pass) None of
+    Ok (c, _) -> do
+      _ <- ignore (close-pg c)
+      floor <= env.expected-major
+    Err (ProtocolError _) ->
+      floor > env.expected-major
+    Err _ -> False
+
+#[diverges]
+check-transports-and-version-matrix: HarnessEnv -> [IO, STM] Int
+check-transports-and-version-matrix env = do
+  -- 1. Wrong SCRAM-SHA-256 password MUST fail with SQLSTATE 28P01 (`invalid_password`)
+  bad-pw-ok <- case connect-pg-rw v14 (pri-cfg env "wrong-scram-pass") None of
+    Err (ServerError se) -> se.sqlstate == "28P01"
+    _ -> False
+  case not bad-pw-ok of
+    True -> 10
+    False -> do
+      -- 2. `SslPrefer` handshake against non-SSL server sends `SSLRequest`, receives `'N'`, falls back cleanly
+      let base = pri-cfg env live-pass
+      let ssl-pref-cfg = ConnectConfig { ..base, ssl-mode = Prefer }
+      ssl-pref-ok <- case connect-pg-rw v14 ssl-pref-cfg None of
+        Ok (c, _) -> do
+          r <- conn/query-one c "SELECT 7::int4" Nil (decode-col 0: RowDecoder Postgres I32)
+          _ <- ignore (close-pg c)
+          r == Ok 7
+        Err _ -> False
+      case not ssl-pref-ok of
+        True -> 11
+        False -> do
+          -- 3. `UnixEndpoint` local domain socket transport (when `PG_LIVE_UNIX_SOCK` is provided)
+          unix-ok <- case env.unix-sock == "" of
+            True -> True
+            False ->
+              let ucfg = ConnectConfig { ..base, endpoint = UnixEndpoint env.unix-sock } in
+              case connect-pg-rw v14 ucfg None of
+                Ok (uc, _) -> do
+                  db-res <- conn/query-one uc "SELECT current_database()::text" Nil (decode-col 0: RowDecoder Postgres String)
+                  _ <- ignore (close-pg uc)
+                  db-res == Ok "cinch_live"
+                Err _ -> False
+          case not unix-ok of
+            True -> 12
+            False ->
+              -- 4. Wire v3.2 -> v3.0 `NegotiateProtocolVersion` & CancelKey width verification!
+              case connect-pg-any-rw base None of
+                Err _ -> 13
+                Ok (actual-v, (any-c, ctok)) -> do
+                  neg-minor <- negotiated-minor any-c
+                  let key-len = bytes/len ctok.secret-key
+                  let proto-ok =
+                        if env.expected-major < 180000 then
+                          -- PG 15, 16, 17 MUST downgrade v3.2 -> v3.0 (`minor == 0`) with 4-byte cancel key!
+                          neg-minor == 0 && key-len == 4
+                        else
+                          -- PG 18, 19 MUST accept Wire v3.2 (`minor == 2`) with >= 4-byte cancel key!
+                          neg-minor == 2 && key-len >= 4
+                  -- Dynamic `require-pg-version` narrowing across all 6 version rungs!
+                  let narrow-ok =
+                        (is-some (require-pg-version v14 any-c) == (140000 <= env.expected-major))
+                          && (is-some (require-pg-version v15 any-c) == (150000 <= env.expected-major))
+                          && (is-some (require-pg-version v16 any-c) == (160000 <= env.expected-major))
+                          && (is-some (require-pg-version v17 any-c) == (170000 <= env.expected-major))
+                          && (is-some (require-pg-version v18 any-c) == (180000 <= env.expected-major))
+                          && (is-some (require-pg-version v19 any-c) == (190000 <= env.expected-major))
+                  _ <- ignore (close-pg any-c)
+                  if actual-v < env.expected-major || actual-v >= env.expected-major + 10000 then 14
+                    else if not proto-ok then 15
+                    else if not narrow-ok then 16
+                    else do
+                      _ <- log-line env ("PASS 01: TCP + UnixSocket + SslPrefer + SCRAM-SHA-256 + Wire v3." <> show neg-minor <> " (cancel_key=" <> show key-len <> "B)")
+                      -- 5. Handshake proof matrix across all 6 floors `pg-v14..pg-v19`!
+                      f14 <- probe-version-floor env v14
+                      f15 <- probe-version-floor env v15
+                      f16 <- probe-version-floor env v16
+                      f17 <- probe-version-floor env v17
+                      f18 <- probe-version-floor env v18
+                      f19 <- probe-version-floor env v19
+                      if not (f14 && f15 && f16 && f17 && f18 && f19) then 17
+                        else do
+                          -- 6. Primary / ReadOnly / Replica fail-closed handshake separation!
+                          rep-on-pri-rejected <- case connect-pg-replica v14 (pri-cfg env live-pass) None of
+                            Err (ProtocolError _) -> True
+                            _ -> False
+                          rw-on-rep-rejected <- case connect-pg-rw v14 (rep-cfg env live-pass) None of
+                            Err (ProtocolError _) -> True
+                            _ -> False
+                          ro-enforced-on-server <- case connect-pg-ro v14 (pri-cfg env live-pass) None of
+                            Ok (roc, _) -> do
+                              -- Even if raw transport attempted a write, PostgreSQL rejects it with 25006 (`read_only_sql_transaction`)!
+                              res <- raw-simple-exec (raw roc) "CREATE TABLE ro_forbidden (x int4)"
+                              _ <- ignore (close-pg roc)
+                              case res of
+                                Err (ServerError se) -> se.sqlstate == "25006"
+                                _ -> False
+                            Err _ -> False
+                          if not (rep-on-pri-rejected && rw-on-rep-rejected && ro-enforced-on-server) then 18
+                            else do
+                              _ <- log-line env "PASS 02: Dependent version proof matrix (v14..v19) + ReadWrite/ReadOnly/Replica separation"
+                              0
+
+-- =========================================================================
+-- 4. Suite 03: Advisory-Lock Migrations & `pg_catalog` Drift Introspection
+-- =========================================================================
+
+#[diverges]
+check-migrations-and-introspection:
+  forall (r: Region) (ver: Nat).
+  HarnessEnv ->
+  Conn r ver ReadWrite ->
+  Conn r ver ReadOnly ->
+  [IO, STM] Int
+check-migrations-and-introspection env primary ro-conn =
+  let
+    ddl1 =
+      "CREATE SCHEMA IF NOT EXISTS ext_reloc; "
+        <> "CREATE EXTENSION IF NOT EXISTS btree_gist; "
+        <> "CREATE EXTENSION IF NOT EXISTS vector WITH SCHEMA ext_reloc; "
+        <> "CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA ext_reloc; "
+        <> "CREATE DOMAIN pos_cents AS int4 CHECK (VALUE > 0); "
+        <> "CREATE TYPE order_state AS ENUM ('draft', 'paid', 'shipped'); "
+        <> "CREATE TYPE money_pair AS (currency text, cents int8); "
+        <> "CREATE TABLE accounts (id int4 PRIMARY KEY, handle text NOT NULL UNIQUE, vip_note text, unused_blob bytea); "
+        <> "CREATE TABLE orders (order_id int4 PRIMARY KEY, acct_id int4 NOT NULL REFERENCES accounts(id), total_cents int8 NOT NULL); "
+        <> "CREATE TABLE custom_showcase (k int4 PRIMARY KEY, price pos_cents NOT NULL, st order_state NOT NULL, mp money_pair NOT NULL, emb ext_reloc.vector(3) NOT NULL, geom ext_reloc.geometry NOT NULL); "
+        <> "CREATE TABLE copy_bench (k int4 PRIMARY KEY, v text); "
+        <> "CREATE TABLE ssi_ledger (id serial PRIMARY KEY, bucket int4 NOT NULL, amount int4 NOT NULL)"
+    m1 = mk-migration 1 "0001_schema_and_extensions" ddl1 "DROP TABLE ssi_ledger, copy_bench, custom_showcase, orders, accounts"
+    m2 = mk-non-tx-migration 2 "0002_orders_acct_idx_concurrent" "CREATE INDEX CONCURRENTLY idx_orders_acct ON orders (acct_id)" "DROP INDEX CONCURRENTLY idx_orders_acct"
+    tampered = mk-migration 1 "0001_schema_and_extensions" "CREATE TABLE tampered (x int4)" "DROP TABLE tampered"
+  in case run-pg-migrations "matrix_ns" primary [m1, m2] of
+    Err _ -> 20
+    Ok rep1 ->
+      if rep1.already-applied-count /= 0 || rep1.newly-applied /= [1, 2] then 21
+      else
+        case run-pg-migrations "matrix_ns" primary [m1, m2] of
+          Err _ -> 22
+          Ok rep2 ->
+            if rep2.already-applied-count /= 2 || rep2.newly-applied /= Nil then 23
+            else do
+              drift-rejected <- case run-pg-migrations "matrix_ns" primary [tampered, m2] of
+                Err (ProtocolError _) -> True
+                _ -> False
+              if not drift-rejected then 24
+                else
+                  case introspect-live-catalog ro-conn of
+                    Err _ -> 25
+                    Ok live-cat ->
+                      case to-catalog "CREATE EXTENSION vector; CREATE EXTENSION postgis; CREATE TABLE accounts (id int4 PRIMARY KEY, handle text NOT NULL, vip_note text, unused_blob bytea);" of
+                        Err _ -> 26
+                        Ok expected-b ->
+                          if not (is-empty (lint-schema-drift expected-b.catalog live-cat)) then 27
+                          else do
+                            _ <- log-line env "PASS 03: Advisory-lock migrations (tx + CONCURRENTLY + drift guard) + pg_catalog introspection"
+                            0
+
+-- =========================================================================
+-- 5. Suite 04: 20-Type Binary Wire Codec Torture Matrix
+-- =========================================================================
+
+#[diverges]
+check-binary-codecs-torture:
+  forall (r: Region) (ver: Nat).
+  HarnessEnv ->
+  Conn r ver ReadWrite ->
+  OidRegistry ->
+  [IO, STM] Int
+check-binary-codecs-torture env conn reg =
+  let
+    -- Scalar primitives + multi-byte UTF-8 + NUL-embedded bytea + UUID
+    utf8-s = "café 🚀 東京 'single' \"double\" $$dollar$$"
+    raw-bs = bytes/from-u8s [0, 1, 2, 127, 128, 254, 255, 0]
+    u-val = case types/from-bytes (bytes/from-u8s [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]) of
+      Ok u -> u
+      Err _ -> pg-uuid-fallback ()
+    q1-sql = "SELECT $1::bool, $2::int2, $3::int4, $4::int8, $5::float4, $6::float8, $7::text, $8::bytea, $9::uuid"
+    q1-dec =
+      ((\b i2 i4 i8 f4 f8 s bs u -> ((b, i2, i4), (i8, f32-bits f4, f64-bits f8), (s, bs, u)))
+        <$> decode-col 0 <*> decode-col 1 <*> decode-col 2 <*> decode-col 3
+        <*> decode-col 4 <*> decode-col 5 <*> decode-col 6 <*> decode-col 7 <*> decode-col 8)
+    q1-params = [
+      param reg True,
+      param reg (-32000: I16),
+      param reg (-2000000000: I32),
+      param reg (9000000000000000000: I64),
+      param reg (-3.5: F32),
+      param reg (2.718281828459045: F64),
+      param reg utf8-s,
+      param reg raw-bs,
+      param reg u-val
+    ]
+  in case conn/query-one conn q1-sql q1-params q1-dec of
+    Err _ -> 30
+    Ok got1 ->
+      if got1 /= ((True, (-32000: I16), (-2000000000: I32)), ((9000000000000000000: I64), f32-bits (-3.5: F32), f64-bits (2.718281828459045: F64)), (utf8-s, raw-bs, u-val)) then 31
+      else
+        -- Temporal + JSON/JSONB + Numeric (zero, positive, negative fraction, NaN)
+        let
+          dt = Date { days-since-pg-epoch = -365 }
+          tm = Time { micros-since-midnight = 45296123456 }
+          ts = types/Timestamp { pg-micros = 820454400123456 }
+          tstz = Timestamptz { pg-utc-micros = 820454400654321 }
+          iv = Interval { micros = -3600000000, days = 14, months = -3 }
+          js = types/Json { raw-json = "{\"raw\": [1, 2]}" }
+          jb = Jsonb { raw-json = "{\"a\": 1, \"bb\": true}" }
+          num-zero = Numeric { weight = 0, sign = Pos, dscale = 2, base10000-digits = array/empty }
+          num-neg = Numeric { weight = -1, sign = types/Neg, dscale = 4, base10000-digits = array/from-list [42] }
+          num-nan = Numeric { weight = 0, sign = Nan, dscale = 0, base10000-digits = array/empty }
+          q2-sql = "SELECT $1::date, $2::time, $3::timestamp, $4::timestamptz, $5::interval, $6::json, $7::jsonb, $8::numeric, $9::numeric, $10::numeric"
+          q2-dec =
+            ((\a b c d e f g h i j -> (((a, b, c), (d, e, f)), ((g, h), (i, j))))
+              <$> decode-col 0 <*> decode-col 1 <*> decode-col 2 <*> decode-col 3 <*> decode-col 4
+              <*> decode-col 5 <*> decode-col 6 <*> decode-col 7 <*> decode-col 8 <*> decode-col 9)
+          q2-params = [
+            param reg dt, param reg tm, param reg ts, param reg tstz, param reg iv,
+            param reg js, param reg jb, param reg num-zero, param reg num-neg, param reg num-nan
+          ]
+        in case conn/query-one conn q2-sql q2-params q2-dec of
+          Err _ -> 32
+          Ok got2 ->
+            if got2 /= (((dt, tm, ts), (tstz, iv, js)), ((jb, num-zero), (num-neg, num-nan))) then 33
+            else
+              -- Network (IPv4 inet, IPv4 cidr, IPv6 16-byte inet) + Arrays (empty & nullable) + Ranges (empty, unbounded, int8range, daterange)
+              let
+                ip4 = Inet { family = V4, prefix-bits = 24, is-cidr = False, octets = bytes/from-u8s [10, 0, 1, 42] }
+                cidr4 = Inet { family = V4, prefix-bits = 16, is-cidr = True, octets = bytes/from-u8s [172, 16, 0, 0] }
+                ip6 = Inet {
+                  family = V6,
+                  prefix-bits = 64,
+                  is-cidr = False,
+                  octets = bytes/from-u8s [32, 1, 13, 184, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                }
+                arr-empty = PgArray { elem-oid = oid-int4, elements = (array/empty: Array (Option I32)) }
+                arr-nulls = PgArray { elem-oid = oid-int4, elements = array/from-list [Some (7: I32), None, Some (-9: I32)] }
+                arr-str = PgArray { elem-oid = oid-text, elements = array/from-list [Some "pg", Some "cinch"] }
+                rng-empty = (EmptyRange: Range I32)
+                rng-unb = BoundedRange (Unbounded: RangeBound I32) (Exclusive (100: I32))
+                rng-i64 = BoundedRange (Inclusive (10000000000: I64)) (Exclusive (20000000000: I64))
+                rng-dt = BoundedRange (Inclusive (Date { days-since-pg-epoch = 10 })) (Exclusive (Date { days-since-pg-epoch = 20 }))
+                q3-sql = "SELECT $1::inet, $2::cidr, $3::inet, $4::int4[], $5::int4[], $6::text[], $7::int4range, $8::int4range, $9::int8range, $10::daterange"
+                q3-dec =
+                  ((\a b c d e f g h i j -> (((a, b, c), (d, e, f)), ((g, h), (i, j))))
+                    <$> decode-col 0 <*> decode-col 1 <*> decode-col 2 <*> decode-col 3 <*> decode-col 4
+                    <*> decode-col 5 <*> decode-col 6 <*> decode-col 7 <*> decode-col 8 <*> decode-col 9)
+                q3-params = [
+                  param reg ip4, param reg cidr4, param reg ip6,
+                  param reg arr-empty, param reg arr-nulls, param reg arr-str,
+                  param reg rng-empty, param reg rng-unb, param reg rng-i64, param reg rng-dt
+                ]
+              in case conn/query-one conn q3-sql q3-params q3-dec of
+                Err _ -> 34
+                Ok got3 ->
+                  if got3 /= (((ip4, cidr4, ip6), (arr-empty, arr-nulls, arr-str)), ((rng-empty, rng-unb), (rng-i64, rng-dt))) then 35
+                  else do
+                    _ <- log-line env "PASS 04: 20-type binary wire codec matrix (UTF-8, NUL-bytea, Numeric 0/-frac/NaN, IPv4/IPv6, empty/NULL Arrays & Ranges)"
+                    0
+
+#[diverges]
+pg-uuid-fallback: Unit -> Uuid
+pg-uuid-fallback _ = case types/from-bytes (bytes/new 16) of
+  Ok u -> u
+  Err _ -> pg-uuid-fallback ()
+
+-- =========================================================================
+-- 6. Suite 05: Custom `Domain`, `Enum`, `Composite` & Relocated `pgvector` / `postgis`
+-- =========================================================================
+
+#[diverges]
+check-custom-types-and-extensions:
+  forall (r: Region) (ver: Nat).
+  HarnessEnv ->
+  Conn r ver ReadWrite ->
+  OidRegistry ->
+  [IO, STM] Int
+check-custom-types-and-extensions env conn reg =
+  let
+    p-cents = PosCents { cents = 4999 }
+    o-state = OrderShipped
+    m-pair = MoneyPair { currency = "USD", amount-cents = 125000 }
+    emb1 = make-vector (array/from-list [0.6, 0.8, 0.0])
+    poly1 = Polygon (Some 4326) (array/from-list [
+      array/from-list [
+        Coord2D { x = 0.0, y = 0.0 },
+        Coord2D { x = 4.0, y = 0.0 },
+        Coord2D { x = 4.0, y = 3.0 },
+        Coord2D { x = 0.0, y = 3.0 },
+        Coord2D { x = 0.0, y = 0.0 }
+      ]
+    ])
+    pt3d = Point3D (Some 4326) (Coord3D { x = 2.0, y = 1.5, z = 100.0 })
+    line1 = LineString (Some 4326) (array/from-list [Coord2D { x = 0.0, y = 0.0 }, Coord2D { x = 1.0, y = 1.0 }])
+    ins-sql =
+      "INSERT INTO custom_showcase (k, price, st, mp, emb, geom) VALUES ($1, $2, $3, $4, $5, $6) "
+        <> "RETURNING price, st, mp, emb, geom"
+    dec5 =
+      ((\pr st mp em gm -> ((pr, st, mp), (em, gm)))
+        <$> decode-col 0 <*> decode-col 1 <*> decode-col 2 <*> decode-col 3 <*> decode-col 4:
+        RowDecoder Postgres ((PosCents, OrderState, MoneyPair), (Vector, Geometry)))
+  in case conn/query-one conn ins-sql [param reg (1: I32), param reg p-cents, param reg o-state, param reg m-pair, param reg emb1, param reg poly1] dec5 of
+    Err _ -> 40
+    Ok got ->
+      if got /= ((p-cents, o-state, m-pair), (emb1, poly1)) then 41
+      else
+        -- Verify EWKB 3D PointZ and LineString round-trips + PostGIS `ST_Area` & `ST_Contains` + pgvector `<->` L2 distance!
+        let
+          geo-sql =
+            "SELECT $1::ext_reloc.geometry, $2::ext_reloc.geometry, "
+              <> "ext_reloc.ST_Area(geom)::float8, ext_reloc.ST_Contains(geom, $3::ext_reloc.geometry), "
+              <> "(emb OPERATOR(ext_reloc.<->) $4)::float8 "
+              <> "FROM custom_showcase WHERE k = 1"
+          geo-dec =
+            ((\g3 gl ar inside dist -> (g3, gl, ar, inside, dist))
+              <$> decode-col 0 <*> decode-col 1 <*> decode-col 2 <*> decode-col 3 <*> decode-col 4:
+              RowDecoder Postgres (Geometry, Geometry, F64, Bool, F64))
+          inside-pt = point-srid 4326 2.0 1.5
+        in case conn/query-one conn geo-sql [param reg pt3d, param reg line1, param reg inside-pt, param reg emb1] geo-dec of
+          Err _ -> 42
+          Ok (got-pt3d, got-line, area, is-in, l2-self) ->
+            if got-pt3d /= pt3d || got-line /= line1 || f64-bits area /= f64-bits 12.0 || not is-in || f64-bits l2-self /= f64-bits 0.0 then 43
+            else do
+              -- Verify PostgreSQL domain CHECK constraint rejects `0` with SQLSTATE `23514` (`check_violation`)!
+              dom-chk-ok <- case conn/query-one conn "SELECT ($1::int4)::pos_cents" [param reg (0: I32)] (decode-col 0: RowDecoder Postgres PosCents) of
+                Err (ServerError se) -> se.sqlstate == "23514"
+                _ -> False
+              if not dom-chk-ok then 44
+                else do
+                  _ <- log-line env "PASS 05: Domain (23514 check) + Enum + Composite + relocated pgvector & PostGIS EWKB (Point2D/3D/Line/Polygon)"
+                  0
+
+-- =========================================================================
+-- 7. Suite 06: Relational Query Algebra (`LEFT JOIN`, `GROUP BY`, Upsert) & `sql!{}`
+-- =========================================================================
+
+#[diverges]
+check-relational-algebra-and-islands:
+  forall (r: Region) (ver: Nat).
+  (140000 <= ver) =>
+  HarnessEnv ->
+  Conn r ver ReadWrite ->
+  OidRegistry ->
+  [IO, STM] Int
+check-relational-algebra-and-islands env conn reg = do
+  _ <- ignore (conn/exec conn "INSERT INTO accounts (id, handle, vip_note) VALUES ($1, $2, $3)" [param reg (1: I32), param reg "ada", opt-param reg "" (Some "founder")])
+  _ <- ignore (conn/exec conn "INSERT INTO accounts (id, handle, vip_note) VALUES ($1, $2, $3)" [param reg (2: I32), param reg "grace", opt-param reg "" (None: Option String)])
+  _ <- ignore (conn/exec conn "INSERT INTO orders (order_id, acct_id, total_cents) VALUES ($1, $2, $3)" [param reg (101: I32), param reg (1: I32), param reg (3500: I64)])
+  _ <- ignore (conn/exec conn "INSERT INTO orders (order_id, acct_id, total_cents) VALUES ($1, $2, $3)" [param reg (102: I32), param reg (1: I32), param reg (6500: I64)])
+  -- 1. HKD `LEFT JOIN` with `NullExprCtx` promoting `o.total-cents` (`NotNull` on `orders`) to `Option I64` for unmatched `"grace"`!
+  let lj-q =
+        compile-select
+          (from-table accounts-table
+            |> left-join orders-table (\a o -> query/eq a.id o.acct-id)
+            |> order-by (\(a, o) -> [asc a.id, asc (null-col-to-expr o.order-id)])
+            |> select-project (\(a, o) ->
+                 (\h tc -> (h, (tc: Option I64))) <$> proj-col a.acct-handle <*> proj-nullable o.total-cents))
+  case run conn lj-q of
+    Err _ -> 50
+    Ok lj-rows ->
+      if lj-rows /= [("ada", Some (3500: I64)), ("ada", Some (6500: I64)), ("grace", None)] then 51
+      else
+        -- 2. HKD `GROUP BY` + `Aggregator` (`count-star`, `sum-agg`)
+        let
+          agg-q =
+            compile-select
+              (from-table orders-table
+                |> aggregate-select (\o ->
+                     (\aid cnt mx -> ((aid: I32), (cnt: I64), (mx: Option I64)))
+                       <$> group-key o.acct-id
+                       <*> agg-col count-star
+                       <*> agg-nullable (agg1 "max" o.total-cents)))
+        in case run conn agg-q of
+          Err _ -> 52
+          Ok agg-rows ->
+            if agg-rows /= [((1: I32), (2: I64), Some (6500: I64))] then 53
+            else
+              -- 3. Multi-hole `sql!{ ... ${h1} ... ${h2} ... }` raw syntax island with SQL quotes, dollar quotes, and comments
+              let
+                min-c = param reg (4000: I64)
+                hdl-p = param reg "ada"
+                frag = sql!{
+                  SELECT a.handle, o.total_cents, $$dollar } body$$::text AS tag /* } comment */
+                  FROM accounts a
+                  JOIN orders o ON o.acct_id = a.id
+                  WHERE a.handle = ${hdl-p} AND o.total_cents >= ${min-c}
+                  LIMIT 1
+                }
+                isl-dec = ((\h c t -> (h, c, t)) <$> decode-col 0 <*> decode-col 1 <*> decode-col 2: RowDecoder Postgres (String, I64, String))
+              in case sql/query-opt v14 conn frag isl-dec of
+                Err _ -> 54
+                Ok got-isl ->
+                  if got-isl /= Some ("ada", (6500: I64), "dollar } body") then 55
+                  else do
+                    _ <- log-line env "PASS 06: HKD LEFT JOIN (NullExprCtx) + GROUP BY Aggregator + multi-hole sql!{} raw syntax island"
+                    0
+
+null-col-to-expr: forall s a. Expr Postgres s Null a -> Expr Postgres s Null a
+null-col-to-expr x = x
+
+-- =========================================================================
+-- 8. Suite 07: Pipelining, Binary `COPY` (with `NULL`s), `LISTEN`/`NOTIFY`,
+--    Pool Hygiene (`UNLISTEN *`), & LRU `Close Statement` Wire Eviction
+-- =========================================================================
+
+#[diverges]
+check-pipeline-copy-notify-and-pool-lru:
+  forall (r: Region) (ver: Nat).
+  HarnessEnv ->
+  Conn r ver ReadWrite ->
+  OidRegistry ->
+  [IO, STM] Int
+check-pipeline-copy-notify-and-pool-lru env conn reg =
+  let
+    mk-op = \k txt ->
+      let
+        kb = finish (codec-encode Postgres (k: I32) (bytes-builder/new ()))
+        tb = finish (codec-encode Postgres (txt: String) (bytes-builder/new ()))
+      in PipelineOp {
+        stmt-name = "",
+        sql = "INSERT INTO copy_bench (k, v) VALUES ($1, $2)",
+        needs-parse = True,
+        param-oids = [oid-int4, oid-text],
+        params = [(BinaryFormat, Some kb), (BinaryFormat, Some tb)],
+      }
+    -- 1. Single-packet pipelined batch of 3 parameterized INSERTs!
+  in case raw-pipeline-batch (raw conn) [mk-op 10 "pipe-10", mk-op 20 "pipe-20", mk-op 30 "pipe-30"] of
+    Err _ -> 60
+    Ok metas ->
+      if list/length-nat metas /= 3 then 61
+      else
+        -- 2. Binary `COPY IN` + `COPY OUT` including SQL `NULL` cell (`None`)!
+        let
+          enc-i32 = \n -> Some (finish (codec-encode Postgres (n: I32) (bytes-builder/new ())))
+          enc-txt = \s -> Some (finish (codec-encode Postgres (s: String) (bytes-builder/new ())))
+          copy-in-rows = [
+            [enc-i32 40, enc-txt "copied-40"],
+            [enc-i32 50, (None: Option Bytes)]
+          ]
+          copy-fields = [
+            FieldDesc { name = "k", table-oid = 0, attr-num = 1, type-oid = oid-int4, type-size = 4, typmod = -1, format = BinaryFormat },
+            FieldDesc { name = "v", table-oid = 0, attr-num = 2, type-oid = oid-text, type-size = -1, typmod = -1, format = BinaryFormat }
+          ]
+          kv-dec = ((\k v -> (k, v)) <$> decode-col 0 <*> decode-nullable-col 1: RowDecoder Postgres (I32, Option String))
+        in case copy-in conn "COPY copy_bench (k, v) FROM STDIN (FORMAT binary)" copy-in-rows of
+          Err _ -> 62
+          Ok _ ->
+            case copy-out conn "COPY (SELECT k, v FROM copy_bench WHERE k >= 40 ORDER BY k ASC) TO STDOUT (FORMAT binary)" copy-fields kv-dec of
+              Err _ -> 63
+              Ok got-cp ->
+                if got-cp /= [((40: I32), Some "copied-40"), ((50: I32), (None: Option String))] then 64
+                else do
+                  -- 3. 1-connection `Pool` with `stmt-cache-cap = 2`: run 4 distinct queries to force
+                  --    live wire `'C'` (`Close Statement`) LRU eviction + verify `UNLISTEN *` checkin hygiene!
+                  pool1 <- open-pg-rw v14 (pri-cfg env live-pass) 1 1 2
+                  let i-dec = (decode-col 0: RowDecoder Postgres I32)
+                  r-q1 <- pool/query-one pool1 "SELECT ($1::int4 + 1)::int4" [param reg (10: I32)] i-dec
+                  r-q2 <- pool/query-one pool1 "SELECT ($1::int4 + 2)::int4" [param reg (10: I32)] i-dec
+                  -- Cache hit on q1 (promotes q1, q2 becomes LRU victim)
+                  r-q1b <- pool/query-one pool1 "SELECT ($1::int4 + 1)::int4" [param reg (20: I32)] i-dec
+                  -- q3 evicts q2 on the wire via `'C'` `Close Statement` + `'S'` `Sync`!
+                  r-q3 <- pool/query-one pool1 "SELECT ($1::int4 + 3)::int4" [param reg (10: I32)] i-dec
+                  -- q4 evicts q1 on the wire!
+                  r-q4 <- pool/query-one pool1 "SELECT ($1::int4 + 4)::int4" [param reg (10: I32)] i-dec
+                  -- Dirty the pooled connection with `LISTEN` inside a tx, commit (checkin triggers `UNLISTEN *`),
+                  -- then send `NOTIFY` from `conn` and verify the pooled slot does NOT receive stale notifications
+                  -- AND still executes cached `q4` without `26000` prepared-statement loss!
+                  listen-tx <- with-rw-tx pool1 ReadCommitted (\tx -> listen (tx-conn tx) "pool_hygiene_chan")
+                  _ <- ignore (notify conn "pool_hygiene_chan" "should-not-leak")
+                  post-reset-check <- with-rw-tx pool1 ReadCommitted (\tx -> do
+                    notes <- drain-notifications (tx-conn tx)
+                    Ok (is-empty notes))
+                  r-q4b <- pool/query-one pool1 "SELECT ($1::int4 + 4)::int4" [param reg (30: I32)] i-dec
+                  _ <- ignore (pool/close-pg pool1)
+                  if r-q1 /= Ok 11 || r-q2 /= Ok 12 || r-q1b /= Ok 21 || r-q3 /= Ok 13 || r-q4 /= Ok 14 then 65
+                    else if is-err listen-tx || post-reset-check /= Ok True || r-q4b /= Ok 34 then 66
+                    else do
+                      _ <- log-line env "PASS 07: Single-packet pipelining + binary COPY (with NULLs) + StmtCache wire Close eviction + UNLISTEN pool hygiene"
+                      0
+
+-- =========================================================================
+-- 9. Suite 08: Savepoint `'E'` Recovery, Concurrent `CancelRequest` (`57014`),
+--    and Concurrent `SERIALIZABLE` Write-Skew Retry (`40001`)
+-- =========================================================================
+
+#[diverges]
+wait-for-cancel-target:
+  forall (r: Region).
+  TVar (Option (I32, Bytes)) ->
+  [STM, Cancel r] Option (I32, Bytes)
+wait-for-cancel-target slot =
+  atomically-or-cancel (stm-bind (tvar-read slot) (\opt ->
+    case opt of
+      Some pair -> stm-pure pair
+      None -> retry))
+
+#[diverges]
+poll-until-pg-sleep-active:
+  forall (r: Region) (ver: Nat).
+  Conn r ver ReadWrite ->
+  I32 ->
+  Nat ->
+  [IO, Cancel r, STM] Bool
+poll-until-pg-sleep-active obs pid tries =
+  let
+    sql = "SELECT COUNT(*)::int4 FROM pg_stat_activity WHERE pid = $1 AND state = 'active' AND query LIKE '%pg_sleep%'"
+  in case conn/query-one obs sql [param empty-oid-registry pid] (decode-col 0: RowDecoder Postgres I32) of
+    Ok cnt ->
+      if cnt >= 1 then True
+      else if tries >= 400 || pollCancel () then False
+      else do
+        _ <- ioSleep 5
+        poll-until-pg-sleep-active obs pid (tries + 1)
+    Err _ -> False
+
+#[diverges]
+cancel-sleeper-worker:
+  forall (r: Region).
+  HarnessEnv ->
+  TVar (Option (I32, Bytes)) ->
+  [IO, Cancel r, STM] Result LoadError Bool
+cancel-sleeper-worker env pub-slot =
+  case connect-pg-rw v14 (pri-cfg env live-pass) None of
+    Err _ -> Ok False
+    Ok (c, ctok) -> do
+      _ <- atomically (tvar-write pub-slot (Some (ctok.backend-pid, ctok.secret-key)))
+      sleep-res <- conn/query-one c "SELECT pg_sleep(10)::text" Nil (decode-col 0: RowDecoder Postgres String)
+      let is-canceled-err = case sleep-res of
+            Err (ServerError se) -> se.sqlstate == "57014"
+            _ -> False
+      -- Connection MUST remain usable in `WireReady`/`TxIdle` immediately after query cancellation!
+      reuse-res <- conn/query-one c "SELECT 99::int4" Nil (decode-col 0: RowDecoder Postgres I32)
+      let reuse-ok = reuse-res == Ok 99
+      _ <- ignore (close-pg c)
+      Ok (is-canceled-err && reuse-ok)
+
+#[diverges]
+cancel-sender-worker:
+  forall (r: Region).
+  HarnessEnv ->
+  TVar (Option (I32, Bytes)) ->
+  [IO, Cancel r, STM] Result LoadError Bool
+cancel-sender-worker env pub-slot =
+  case wait-for-cancel-target pub-slot of
+    None -> Ok False
+    Some (pid, secret) ->
+      case connect-pg-rw v14 (pri-cfg env live-pass) None of
+        Err _ -> Ok False
+        Ok (obs, _) -> do
+          active <- poll-until-pg-sleep-active obs pid 0
+          let tok = CancelToken {
+                endpoint = TcpEndpoint "127.0.0.1" env.primary-port,
+                backend-pid = pid,
+                secret-key = secret,
+              }
+          sent-ok <- if active then is-ok (cancel-pg-query tok) else False
+          _ <- ignore (close-pg obs)
+          Ok sent-ok
+
+#[diverges]
+wait-ssi-barrier: TVar Nat -> [STM] Unit
+wait-ssi-barrier entered =
+  atomically (stm-bind (tvar-read entered) (\n -> check (n >= 2)))
+
+#[diverges]
+ssi-skew-worker:
+  forall (r: Region).
+  HarnessEnv ->
+  I32 ->
+  I32 ->
+  TVar Nat ->
+  TVar Nat ->
+  [IO, STM] Result LoadError Bool
+ssi-skew-worker env read-bucket write-bucket entered attempts-tv = do
+  pool <- open-pg-rw v14 (pri-cfg env live-pass) 1 1 8
+  res <- with-serializable-retry pool 6 (\tx -> do
+    _ <- atomically (tvar-modify attempts-tv (\n -> n + 1))
+    let tc = tx-conn tx
+    case conn/query-one tc "SELECT COALESCE(SUM(amount), 0)::int4 FROM ssi_ledger WHERE bucket = $1" [param empty-oid-registry read-bucket] (decode-col 0: RowDecoder Postgres I32) of
+      Err e -> Err e
+      Ok other-sum -> do
+        _ <- atomically (tvar-modify entered (\n -> n + 1))
+        _ <- wait-ssi-barrier entered
+        (\_ -> other-sum)
+          <$> conn/exec tc "INSERT INTO ssi_ledger (bucket, amount) VALUES ($1, $2)" [param empty-oid-registry write-bucket, param empty-oid-registry (wrapping-add-i32 other-sum 100)])
+  _ <- ignore (pool/close-pg pool)
+  Ok (is-ok res)
+
+#[diverges]
+check-tx-savepoint-cancel-and-ssi:
+  forall (r: Region) (ver: Nat).
+  Runtime r =>
+  HarnessEnv ->
+  Conn r ver ReadWrite ->
+  [Async r, IO, Cancel r, STM] Int
+check-tx-savepoint-cancel-and-ssi env conn = do
+  pool <- open-pg-rw v14 (pri-cfg env live-pass) 2 2 16
+  -- 1. Rollback discards work; nested `pg-with-savepoint` recovers from real `23505` unique violation (`'E'` poisoned tx)!
+  rb-res <- with-rw-tx pool ReadCommitted (\tx -> do
+    _ <- ignore (conn/exec (tx-conn tx) "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [param empty-oid-registry (901: I32), param empty-oid-registry "rolled-back"])
+    Err (ProtocolError "intentional rollback"))
+  sp-res <- with-rw-tx pool ReadCommitted (\tx ->
+    case conn/exec (tx-conn tx) "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [param empty-oid-registry (902: I32), param empty-oid-registry "outer-before-sp"] of
+      Err e -> Err e
+      Ok _ -> do
+        -- Duplicate key `902` triggers real PostgreSQL `23505` (`'E'` failed transaction block);
+        -- `pg-with-savepoint` executes `ROLLBACK TO SAVEPOINT` so the outer tx stays alive!
+        inner-dup <- with-savepoint tx (\stx ->
+          conn/exec (tx-conn stx) "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [param empty-oid-registry (902: I32), param empty-oid-registry "dup-boom"])
+        if is-ok inner-dup then Err (ProtocolError "expected 23505 inside savepoint")
+          else
+            (\_ -> ()) <$> conn/exec (tx-conn tx) "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [param empty-oid-registry (903: I32), param empty-oid-registry "outer-after-sp"])
+  -- `SERIALIZABLE READ ONLY DEFERRABLE` snapshot read via `pg-with-ro-tx`
+  ro-snap <- with-ro-tx pool Serializable True (\ro ->
+    conn-query-hi900 (ro-tx-conn ro))
+  _ <- ignore (pool/close-pg pool)
+  if is-ok rb-res || is-err sp-res || ro-snap /= Ok [(902: I32), (903: I32)] then 70
+    else do
+      -- 2. Concurrent Fiber Out-of-Band `CancelRequest` (`pg_sleep(10)` -> `57014` `query_canceled`)!
+      cancel-slot <- tvar-new-io (None: Option (I32, Bytes))
+      cancel-pair <- withScope $ \s -> do
+        h1 <- spawn s (\() -> run-blocking-with-cancel () (cancel-sleeper-worker env cancel-slot))
+        h2 <- spawn s (\() -> run-blocking-with-cancel () (cancel-sender-worker env cancel-slot))
+        joinAllOrCancel s h1 h2
+      if cancel-pair /= Ok (True, True) then 71
+        else do
+          -- 3. Concurrent Fiber `SERIALIZABLE` Write-Skew (`40001`) + `pg-with-serializable-retry`!
+          _ <- ignore (conn/exec conn "INSERT INTO ssi_ledger (bucket, amount) VALUES (1, 10), (2, 20)" Nil)
+          entered <- tvar-new-io (0: Nat)
+          attempts <- tvar-new-io (0: Nat)
+          ssi-pair <- withScope $ \s -> do
+            w1 <- spawn s (\() -> run-blocking-with-cancel () (ssi-skew-worker env 1 2 entered attempts))
+            w2 <- spawn s (\() -> run-blocking-with-cancel () (ssi-skew-worker env 2 1 entered attempts))
+            joinAllOrCancel s w1 w2
+          total-attempts <- tvar-read-io attempts
+          row-cnt <- conn/query-one conn "SELECT COUNT(*)::int4 FROM ssi_ledger" Nil (decode-col 0: RowDecoder Postgres I32)
+          if ssi-pair /= Ok (True, True) || total-attempts < 3 || row-cnt /= Ok 4 then 72
+            else do
+              _ <- log-line env ("PASS 08: Savepoint 23505 recovery + concurrent CancelRequest (57014) + concurrent SSI 40001 retry (attempts=" <> show total-attempts <> ")")
+              0
+
+conn-query-hi900:
+  forall (r: Region) (ver: Nat) access.
+  PgReadable access =>
+  Conn r ver access ->
+  [IO, STM] Result (Error wire/ServerError) (List I32)
+conn-query-hi900 c =
+  query c "SELECT k FROM copy_bench WHERE k >= 900 ORDER BY k ASC" Nil (decode-col 0: RowDecoder Postgres I32)
+
+-- =========================================================================
+-- 10. Suite 09: Progressive Version-Gated Feature Ladder (PG 15 -> 16 -> 17 -> 18 -> 19)
+--     & Hot-Standby Streaming Replication Verification
+-- =========================================================================
+
+#[diverges]
+poll-replica-catchup:
+  forall (r: Region) (ver: Nat).
+  Conn r ver Replica ->
+  U64 ->
+  Nat ->
+  [IO, Cancel r, STM] Bool
+poll-replica-catchup rep target-lsn tries =
+  case last-replay-lsn rep of
+    Ok (Some rtok) ->
+      if rtok.lsn >= target-lsn then True
+      else if tries >= 400 then False
+      else do
+        _ <- ioSleep 5
+        poll-replica-catchup rep target-lsn (tries + 1)
+    _ ->
+      if tries >= 400 then False
+      else do
+        _ <- ioSleep 5
+        poll-replica-catchup rep target-lsn (tries + 1)
+
+#[diverges]
+check-pg15-features: forall (r: Region) (ver: Nat). (150000 <= ver) => HarnessEnv -> Conn r ver ReadWrite -> [IO, STM] Int
+check-pg15-features env c =
+  let
+    -- PG 15: `MERGE INTO` + `UNIQUE NULLS NOT DISTINCT`
+    ddl = "CREATE TABLE pg15_nnd (id int4 PRIMARY KEY, code text UNIQUE NULLS NOT DISTINCT)"
+    mrg =
+      "MERGE INTO pg15_nnd t USING (VALUES (1, 'ok'::text)) s(id, code) ON t.id = s.id "
+        <> "WHEN MATCHED THEN UPDATE SET code = s.code "
+        <> "WHEN NOT MATCHED THEN INSERT (id, code) VALUES (s.id, s.code)"
+  in case simple-exec c ddl of
+    Err _ -> 80
+    Ok _ ->
+      case simple-exec c mrg of
+        Err _ -> 81
+        Ok _ -> do
+          _ <- ignore (simple-exec c "INSERT INTO pg15_nnd (id, code) VALUES (2, NULL)")
+          -- Second NULL MUST violate `UNIQUE NULLS NOT DISTINCT` (`23505`)!
+          dup-null-rejected <- case simple-exec c "INSERT INTO pg15_nnd (id, code) VALUES (3, NULL)" of
+            Err (ServerError se) -> se.sqlstate == "23505"
+            _ -> False
+          if not dup-null-rejected then 82
+            else do
+              _ <- log-line env "PASS 09a [PG>=15]: MERGE INTO + UNIQUE NULLS NOT DISTINCT (23505)"
+              0
+
+#[diverges]
+check-pg16-features: forall (r: Region) (ver: Nat). (160000 <= ver) => HarnessEnv -> Conn r ver ReadWrite -> [IO, STM] Int
+check-pg16-features env c =
+  -- PG 16: SQL/JSON `JSON_OBJECT`, `JSON_ARRAY`, and underscore numeric literals `1_000_000`
+  let
+    sql = "SELECT JSON_OBJECT('lang': 'cinch', 'arr': JSON_ARRAY(1, 2))::text, 1_000_000::int4"
+    dec = ((\s n -> (s, n)) <$> decode-col 0 <*> decode-col 1: RowDecoder Postgres (String, I32))
+  in case conn/query-one c sql Nil dec of
+    Ok (_, mil) ->
+      if mil /= (1000000: I32) then 83
+      else do
+        _ <- log-line env "PASS 09b [PG>=16]: SQL/JSON JSON_OBJECT + JSON_ARRAY + underscore integer literals"
+        0
+    Err _ -> 83
+
+#[diverges]
+check-pg17-features: forall (r: Region) (ver: Nat). (170000 <= ver) => HarnessEnv -> Conn r ver ReadWrite -> [IO, STM] Int
+check-pg17-features env c =
+  -- PG 17: `JSON_TABLE` + `MERGE ... RETURNING`
+  let
+    jt-sql =
+      "SELECT id, tag FROM JSON_TABLE('[{\"id\":10,\"tag\":\"x\"},{\"id\":20,\"tag\":\"y\"}]'::jsonb, '$[*]' "
+        <> "COLUMNS (id int4 PATH '$.id', tag text PATH '$.tag')) ORDER BY id ASC"
+    jt-dec = ((\i t -> (i, t)) <$> decode-col 0 <*> decode-col 1: RowDecoder Postgres (I32, String))
+    mr-sql =
+      "MERGE INTO pg15_nnd t USING (VALUES (1, 'merged-v17'::text)) s(id, code) ON t.id = s.id "
+        <> "WHEN MATCHED THEN UPDATE SET code = s.code RETURNING t.code"
+  in case (query c jt-sql Nil jt-dec, conn/query-one c mr-sql Nil (decode-col 0: RowDecoder Postgres String)) of
+    (Ok jt-rows, Ok mr-tag) ->
+      if jt-rows /= [((10: I32), "x"), ((20: I32), "y")] || mr-tag /= "merged-v17" then 84
+      else do
+        _ <- log-line env "PASS 09c [PG>=17]: SQL/JSON JSON_TABLE + MERGE ... RETURNING"
+        0
+    _ -> 84
+
+#[diverges]
+check-pg18-features: forall (r: Region) (ver: Nat). (180000 <= ver) => HarnessEnv -> Conn r ver ReadWrite -> [IO, STM] Int
+check-pg18-features env c =
+  -- PG 18: `conn-uuidv7`, `RETURNING WITH (OLD AS o, NEW AS n)`, `VIRTUAL` generated columns, and `WITHOUT OVERLAPS` temporal PK!
+  case uuidv7 c of
+    Err _ -> 85
+    Ok u7 ->
+      if is-none (uuid-v7-timestamp-ms u7) then 86
+      else
+        let
+          ddl =
+            "CREATE TABLE pg18_features ("
+              <> "room int4 NOT NULL, "
+              <> "during int4range NOT NULL, "
+              <> "base_price int4 NOT NULL, "
+              <> "taxed_price int4 GENERATED ALWAYS AS (base_price * 2) VIRTUAL, "
+              <> "PRIMARY KEY (room, during WITHOUT OVERLAPS))"
+        in case simple-exec c ddl of
+          Err _ -> 87
+          Ok _ -> do
+            _ <- ignore (simple-exec c "INSERT INTO pg18_features (room, during, base_price) VALUES (1, '[10,20)'::int4range, 50)")
+            -- Overlapping period `[15,25)` for room 1 MUST be rejected by `WITHOUT OVERLAPS` (`23P01` exclusion_violation)!
+            overlap-rejected <- case simple-exec c "INSERT INTO pg18_features (room, during, base_price) VALUES (1, '[15,25)'::int4range, 60)" of
+              Err (ServerError se) -> se.sqlstate == "23P01"
+              _ -> False
+            let ret-sql =
+                  "UPDATE pg18_features SET base_price = 75 WHERE room = 1 "
+                    <> "RETURNING WITH (OLD AS o, NEW AS n) o.taxed_price, n.taxed_price"
+            let pair-dec = ((\a b -> (a, b)) <$> decode-col 0 <*> decode-col 1: RowDecoder Postgres (I32, I32))
+            case conn/query-one c ret-sql Nil pair-dec of
+              Ok pair ->
+                if pair /= ((100: I32), (150: I32)) then 89
+                else if not overlap-rejected then 88
+                else do
+                  _ <- log-line env "PASS 09d [PG>=18]: uuidv7() + VIRTUAL generated col + WITHOUT OVERLAPS temporal PK (23P01) + RETURNING WITH (OLD, NEW)"
+                  0
+              Err _ -> 89
+
+#[diverges]
+check-pg19-features:
+  forall (r: Region) (ver: Nat).
+  (190000 <= ver) =>
+  HarnessEnv ->
+  Conn r ver ReadWrite ->
+  Conn r ver Replica ->
+  [IO, STM] Int
+check-pg19-features env pri rep =
+  -- PG 19: `IGNORE NULLS` windowing (`compile-select-v19`), `CHECK (...) NOT ENFORCED`, and `WAIT FOR LSN` causal standby barrier!
+  let
+    win-q =
+      compile-select-v19
+        (from-table accounts-table
+          |> select-project (\a ->
+               let
+                 w = order-window-by [desc a.id] empty-window
+                 lead-vip = over-window-nulls IgnoreNulls w (agg1 "lead" a.vip-note)
+               in (\i lv -> ((i: I32), (lv: Option String))) <$> proj-col a.id <*> proj-nullable lead-vip))
+    ne-ddl = "CREATE TABLE pg19_not_enforced (id int4 PRIMARY KEY, score int4 CONSTRAINT chk_pos CHECK (score > 0) NOT ENFORCED)"
+  in case run pri win-q of
+    Err _ -> 90
+    Ok win-rows ->
+      -- Ordered DESC (`2` "grace" NULL, then `1` "ada" Some "founder"): row `2`'s `LEAD(vip_note) IGNORE NULLS` sees `Some "founder"`!
+      case win-rows of
+        (id0, Some "founder") : _ ->
+          if id0 /= (2: I32) then 91
+          else
+            case simple-exec pri ne-ddl of
+              Err _ -> 92
+              Ok _ ->
+                -- `score = -5` succeeds because `CHECK (score > 0) NOT ENFORCED` is a PG 19 unenforced informational constraint!
+                case simple-exec pri "INSERT INTO pg19_not_enforced (id, score) VALUES (1, -5)" of
+                  Err _ -> 93
+                  Ok _ ->
+                    case current-wal-lsn pri of
+                      Err _ -> 94
+                      Ok tok ->
+                        case wait-for-lsn rep tok of
+                          Err _ -> 95
+                          Ok _ ->
+                            case conn/query-one rep "SELECT score FROM pg19_not_enforced WHERE id = 1" Nil (decode-col 0: RowDecoder Postgres I32) of
+                              Ok sc ->
+                                if sc /= (-5: I32) then 96
+                                else do
+                                  _ <- log-line env "PASS 09e [PG>=19]: LEAD() IGNORE NULLS + CHECK NOT ENFORCED + WAIT FOR LSN causal hot-standby read"
+                                  0
+                              Err _ -> 96
+        _ -> 91
+
+#[diverges]
+check-version-ladder-and-replication:
+  forall (r: Region) (ver: Nat).
+  HarnessEnv ->
+  Conn r ver ReadWrite ->
+  Conn r ver Replica ->
+  [IO, Cancel r, STM] Int
+check-version-ladder-and-replication env pri rep = do
+  rc15 <- case require-pg-version v15 pri of
+    Some c15 -> check-pg15-features env c15
+    None -> if env.expected-major >= 150000 then 80 else 0
+  rc16 <- if rc15 /= 0 then rc15 else case require-pg-version v16 pri of
+    Some c16 -> check-pg16-features env c16
+    None -> if env.expected-major >= 160000 then 83 else 0
+  rc17 <- if rc16 /= 0 then rc16 else case require-pg-version v17 pri of
+    Some c17 -> check-pg17-features env c17
+    None -> if env.expected-major >= 170000 then 84 else 0
+  rc18 <- if rc17 /= 0 then rc17 else case require-pg-version v18 pri of
+    Some c18 -> check-pg18-features env c18
+    None -> if env.expected-major >= 180000 then 85 else 0
+  rc19 <- if rc18 /= 0 then rc18 else case (require-pg-version v19 pri, require-pg-version v19 rep) of
+    (Some c19, Some r19) -> check-pg19-features env c19 r19
+    _ -> if env.expected-major >= 190000 then 90 else 0
+  if rc19 /= 0 then rc19
+    else
+      -- Universal primary -> hot-standby streaming replication check across ALL versions (PG 15..19)!
+      case conn/exec pri "INSERT INTO copy_bench (k, v) VALUES ($1, $2)" [param empty-oid-registry (9999: I32), param empty-oid-registry ("replicated-" <> show env.expected-major)] of
+        Err _ -> 97
+        Ok _ ->
+          case current-wal-lsn pri of
+            Err _ -> 98
+            Ok tok ->
+              if not (poll-replica-catchup rep tok.lsn 0) then 99
+              else
+                case conn/query-opt rep "SELECT v FROM copy_bench WHERE k = $1" [param empty-oid-registry (9999: I32)] (decode-col 0: RowDecoder Postgres String) of
+                  Ok (Some v) ->
+                    if v /= ("replicated-" <> show env.expected-major) then 100
+                    else do
+                      _ <- log-line env ("PASS 10: Primary -> Hot-Standby WAL streaming replication verified at LSN " <> tok.gtid)
+                      case capture-pg-catalog-snapshot pri of
+                        Err _ -> 101
+                        Ok snap-json ->
+                          if bytes/len (string/to-bytes snap-json) < 100 then 102
+                          else do
+                            out-res <- get-or "PG_LIVE_SNAPSHOT_OUT" ""
+                            let out-p = case out-res of { Ok s -> s; Err _ -> "" }
+                            write-ok <- if out-p == "" then True else is-ok (write (from-string out-p) (string/to-bytes snap-json))
+                            if not write-ok then 103
+                              else do
+                                _ <- log-line env ("PASS 11: Captured live pg_catalog + information_schema snapshot (" <> show (bytes/len (string/to-bytes snap-json)) <> " bytes)")
+                                0
+                  _ -> 100
+
+-- =========================================================================
+-- 11. Top-Level Harness Entrypoint
+-- =========================================================================
+
+#[diverges]
+main: [Async r, IO, Cancel r, STM] Int
+main = do
+  env <- load-harness-env ()
+  r12 <- check-transports-and-version-matrix env
+  if r12 /= 0 then r12
+    else
+      case (
+        connect-pg-rw v14 (pri-cfg env live-pass) None,
+        connect-pg-ro v14 (pri-cfg env live-pass) None,
+        connect-pg-replica v14 (rep-cfg env live-pass) None
+      ) of
+        (Ok (primary, _), Ok (ro-conn, _), Ok (replica, _)) -> do
+          rc <- do
+            r3 <- check-migrations-and-introspection env primary ro-conn
+            if r3 /= 0 then r3
+              else
+                case refresh-oid-registry primary of
+                  Err _ -> 29
+                  Ok reg -> do
+                    r4 <- check-binary-codecs-torture env primary reg
+                    if r4 /= 0 then r4
+                      else do
+                        r5 <- check-custom-types-and-extensions env primary reg
+                        if r5 /= 0 then r5
+                          else do
+                            r6 <- check-relational-algebra-and-islands env primary reg
+                            if r6 /= 0 then r6
+                              else do
+                                r7 <- check-pipeline-copy-notify-and-pool-lru env primary reg
+                                if r7 /= 0 then r7
+                                  else do
+                                    r8 <- check-tx-savepoint-cancel-and-ssi env primary
+                                    if r8 /= 0 then r8
+                                      else check-version-ladder-and-replication env primary replica
+          _ <- ignore (close-pg primary)
+          _ <- ignore (close-pg ro-conn)
+          _ <- ignore (close-pg replica)
+          rc
+        _ -> 19

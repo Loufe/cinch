@@ -42,6 +42,7 @@ struct PhysicalFrameEntry {
     callback: bool,
 }
 
+#[crate::grows_stack]
 fn physical_counted_children(g: &mut SemGraph, uf: &UfRegistry, value: &CoreVal, class: Class,
     reach: NodeId, children: &mut Vec<PhysicalCountedChild>) -> Result<(), String> {
     if class.is_param() {
@@ -287,6 +288,7 @@ fn physical_rc_step(g: &mut SemGraph, uf: &mut UfRegistry,
     physical_rc_handles(g, uf, children, increment, dma, &origin)
 }
 
+#[crate::grows_stack]
 fn physical_rc_release(g: &mut SemGraph, uf: &mut UfRegistry,
     value: &CoreVal, moved: &[(&CoreVal, Class)], rest: &[(&CoreVal, Class)],
     reuse: bool, reach: NodeId, production: &crate::driver::CountedProgramView<'_>, dma: &DmaMem)
@@ -446,6 +448,7 @@ fn exit_physical_frame(g: &mut SemGraph, uf: &mut UfRegistry,
 
 // Only an actual private owner aggregate may carry its own addresses out.
 // Merely returning an unrelated header beside a raw pointer is not a loan.
+#[crate::grows_stack]
 fn physical_contains_header(value: &CoreVal, index: usize) -> bool {
     match value {
         CoreVal::PhysicalAtomic(actual) => *actual == index,
@@ -457,6 +460,7 @@ fn physical_contains_header(value: &CoreVal, index: usize) -> bool {
     }
 }
 
+#[crate::grows_stack]
 fn physical_escaping_values(uf: &UfRegistry, value: &CoreVal,
     addresses: &mut Vec<NodeId>, headers: &mut Vec<usize>) {
     match value {
@@ -772,6 +776,7 @@ fn physical_protocol_interference(g: &mut SemGraph, uf: &mut UfRegistry,
     Ok(())
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 enum PhysicalProtocolEntryPolicy {
     Acquire,
@@ -780,6 +785,7 @@ enum PhysicalProtocolEntryPolicy {
     Bracket,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct PhysicalProtocolEntryLemma {
     definition: crate::core::GlobalId,
@@ -793,6 +799,7 @@ struct PhysicalProtocolEntryLemma {
     header_loop: Option<PhysicalHeaderLoopSchema>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct PhysicalHeaderLoopSchema {
     definition: crate::core::GlobalId,
@@ -800,6 +807,7 @@ struct PhysicalHeaderLoopSchema {
     borrowed_slots: Vec<usize>,
 }
 
+#[allow(dead_code)]
 fn physical_observed_entry_policy(events: &[PhysicalEvent], generation: u64)
     -> Result<PhysicalProtocolEntryPolicy, String> {
     use crate::sync_prim::AtomicOp;
@@ -824,6 +832,7 @@ fn physical_observed_entry_policy(events: &[PhysicalEvent], generation: u64)
     })
 }
 
+#[crate::grows_stack]
 fn physical_backedge_argument(g: &mut SemGraph, expected: &CoreVal, actual: &CoreVal)
     -> Result<NodeId, String> {
     match (expected, actual) {
@@ -908,7 +917,7 @@ fn physical_backedge_argument(g: &mut SemGraph, expected: &CoreVal, actual: &Cor
 #[allow(clippy::too_many_arguments)]
 fn prove_actual_physical_protocol_entry(g: &mut SemGraph, definition: &FnDef,
     arguments: &[CoreVal], header: usize, reach: NodeId, memory: &DmaMem,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>, signatures: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'_>, word_bits: u16,
     registry: &mut UfRegistry) -> Result<PhysicalProtocolEntryLemma, String> {
@@ -1141,6 +1150,7 @@ fn prove_actual_physical_protocol_entry(g: &mut SemGraph, definition: &FnDef,
 
 // Each record is made at the real evaluator call, with the actual expanded
 // closure arguments. It owns semantic snapshots only; no IR body is copied.
+#[allow(dead_code)]
 #[derive(Clone, Debug)]
 struct PhysicalProtocolInvocation {
     caller: crate::core::GlobalId,
@@ -1238,7 +1248,7 @@ struct PhysicalConditionalProtocolAudit {
 fn audit_actual_physical_protocol_entries(g: &mut SemGraph, registry: &mut UfRegistry,
     production: &crate::driver::CountedProgramView<'_>, pod: PodContext<'_>,
     word_bits: u16, _memory: &DmaMem,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>, signatures: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>) -> Result<PhysicalConditionalProtocolAudit, String> {
     let request = registry.physical.protocol_request.as_ref()
@@ -1264,12 +1274,12 @@ fn audit_actual_physical_protocol_entries(g: &mut SemGraph, registry: &mut UfReg
         let mut present = false;
         for origin in production.origins().entries() {
             if production.original_unit(origin.residual())? == &identity {
-                required.insert(origin.residual().0.as_str());
+                required.insert(origin.residual().as_str());
                 present = true;
             }
         }
         if !present {
-            return Err(format!("actual protocol closure is missing collected exported entry {}", identity.0));
+            return Err(format!("actual protocol closure is missing collected exported entry {}", identity.symbol()));
         }
     }
     if required.is_empty() {
@@ -1311,7 +1321,7 @@ fn audit_actual_physical_protocol_entries(g: &mut SemGraph, registry: &mut UfReg
                 let lemma = prove_actual_physical_protocol_entry(g, definition, &invocation.arguments,
                     focus, invocation.reach, &invocation.memory, primitives, definitions,
                     signatures, inlinable, pod, word_bits, registry)?;
-                covered.insert(definition.id.0.as_str());
+                covered.insert(definition.id.as_str());
                 pending.extend(lemma.invocations.iter().cloned());
                 entries.push(lemma);
             }
@@ -1352,12 +1362,12 @@ fn begin_physical_closure_call(g: &mut SemGraph, registry: &mut UfRegistry,
         || expanded.len() != worker.arity() || worker.repr.params.len() != worker.arity() {
         return Err("closure application has no actual saturated worker/parameter boundary".into());
     }
-    if matches!(program.lent_entries.get(&worker.id.0), Some(crate::core::LentEntry::Imported { .. })) {
+    if matches!(program.lent_entries.get(worker.id.as_str()), Some(crate::core::LentEntry::Imported { .. })) {
         return Err("closure application lacks the imported worker's actual body/cleanup proof".into());
     }
     take_physical_closure_saved(g, registry, closure, worker, expanded, reach, production, memory)?;
     let mut lent = Vec::new();
-    if let Some(modes) = program.borrowed.get(&worker.id.0) {
+    if let Some(modes) = program.borrowed.get(worker.id.as_str()) {
         if modes.len() != worker.arity() {
             return Err("closure worker borrowed modes differ from its actual argument ABI".into());
         }
@@ -1373,8 +1383,8 @@ fn take_physical_closure_saved(g: &mut SemGraph, registry: &mut UfRegistry,
     closure: &CoreVal, worker: &FnDef, expanded: &[CoreVal], reach: NodeId,
     production: &crate::driver::CountedProgramView<'_>, memory: &DmaMem) -> Result<(), String> {
     let (captures, block) = match closure {
-        CoreVal::Function(name) if name == &worker.id.0 => (&[][..], None),
-        CoreVal::BoundFunction { name, captured, block } if name == &worker.id.0 =>
+        CoreVal::Function(name) if name == &worker.id.symbol() => (&[][..], None),
+        CoreVal::BoundFunction { name, captured, block } if name == &worker.id.symbol() =>
             (captured.as_slice(), *block),
         _ => return Err("closure application target differs from the actual closure producer".into()),
     };
@@ -1536,7 +1546,7 @@ fn bind_physical_closure_type(registry: &mut UfRegistry, block: usize,
     };
     if !matches!(ty, Ty::Fun(..) | Ty::Pi { .. } | Ty::Forall(_) | Ty::Qual(..)) {
         return Err(format!("actual closure binder {} local {} is not a checked function: {ty:?}",
-            actual.id.0, local.0));
+            actual.id.symbol(), local.0));
     }
     if let Some(worker_type) = worker_type {
         let worker_type = production.source_header().unifier().zonk(worker_type);
@@ -1549,7 +1559,7 @@ fn bind_physical_closure_type(registry: &mut UfRegistry, block: usize,
             .zonk(production.local_type(&previous.caller, previous.local)?);
         if previous_ty != ty {
             return Err(format!("closure alias type/custody mismatch at {} local {} (previous {} local {})",
-                caller.0, local.0, previous.caller.0, previous.local.0));
+                caller.symbol(), local.0, previous.caller.symbol(), previous.local.0));
         }
     } else {
         allocation.closure_source = Some(PhysicalClosureSource { caller: caller.clone(), local });
@@ -1576,6 +1586,7 @@ fn grow_physical_closure(g: &mut SemGraph, registry: &mut UfRegistry,
     Ok(block)
 }
 
+#[crate::grows_stack]
 fn physical_protocol_type_contains(ty: &Ty, owner: &Ty) -> bool {
     if ty == owner { return true; }
     match ty {
@@ -1602,7 +1613,7 @@ fn prepare_core_physical_protocol(pod: PodContext<'_>, root: &FnDef,
 fn finish_core_physical_protocol(pod: PodContext<'_>, root: &FnDef,
     request: &CorePhysicalProtocolRequest, g: &mut SemGraph, memory: &DmaMem,
     registry: &mut UfRegistry,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>) -> Result<(), String> {
     let production = pod.production.ok_or("protocol closure has no actual counted view")?;
     if !std::ptr::eq(production.definition(&root.id)?, root)
@@ -1620,12 +1631,12 @@ fn finish_core_physical_protocol(pod: PodContext<'_>, root: &FnDef,
             let closed = matches!(argument, CoreVal::PhysicalAtomic(_)) || matches!(ty, Ty::Unit);
             if !closed {
                 return Err(format!("actual protocol domain is unclosed: caller {} -> {} at site {}, slot {} ({ty:?}); needs quantified actual ownership/capture/caller-buffer domain, not the observed argument snapshot",
-                    invocation.caller.0, definition.id.0, invocation.callsite, slot));
+                    invocation.caller.symbol(), definition.id.symbol(), invocation.callsite, slot));
             }
         }
         if invocation.callback {
             return Err(format!("actual callback domain is unclosed: caller {} -> {} at site {}; requires complete actual callback target/capture/exit inventory",
-                invocation.caller.0, definition.id.0, invocation.callsite));
+                invocation.caller.symbol(), definition.id.symbol(), invocation.callsite));
         }
     }
     let signatures = HashMap::new();
@@ -1638,20 +1649,20 @@ fn finish_core_physical_protocol(pod: PodContext<'_>, root: &FnDef,
     // neither a header safety schema nor observed snapshots close the public
     // ownership/capture/callback/mutable-memory domain.
     for entry in audit.entries {
-        if let Some(names) = &mut registry.implementation_names { names.insert(entry.definition.0.clone()); }
+        if let Some(names) = &mut registry.implementation_names { names.insert(entry.definition.to_string()); }
         physical_event(registry, memory, entry.assumptions, entry.implementation,
             PhysicalEffect::ProtocolAudit { definition: entry.definition,
                 assumptions: entry.assumptions, receipt: entry.receipt });
     }
     Err(format!("actual protocol family {} still lacks complete all-entry ownership/capture/callback/mutable-memory closure; conditional entry audits grant no normal-world authority",
-        audit.owner_constructor.0))
+        audit.owner_constructor.symbol()))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn lower_physical_protocol_recursive_call(g: &mut SemGraph, registry: &mut UfRegistry,
     production: &crate::driver::CountedProgramView<'_>, definition: &FnDef,
     arguments: &[CoreVal], reach: NodeId, memory: &mut DmaMem,
-    primitives: &HashMap<String, (Vec<SemParam>, SemTy, String)>,
+    primitives: &PrimBodies,
     definitions: &HashMap<String, &FnDef>, signatures: &HashMap<String, (Vec<SemTy>, SemTy)>,
     inlinable: &HashSet<String>, pod: PodContext<'_>, word_bits: u16)
     -> Result<Option<CoreVal>, String> {
@@ -1671,7 +1682,7 @@ fn lower_physical_protocol_recursive_call(g: &mut SemGraph, registry: &mut UfReg
     registry.physical.protocol_induction = outer;
     let lemma = lemma?;
     if !matches!(lemma.policy, PhysicalProtocolEntryPolicy::Acquire) || lemma.header_loop.is_none() {
-        return Err(format!("recursive entry {} lacks an actual same-entry conditional byte-free acquire/RC-preservation induction schema", definition.id.0));
+        return Err(format!("recursive entry {} lacks an actual same-entry conditional byte-free acquire/RC-preservation induction schema", definition.id.symbol()));
     }
     physical_protocol_interference(g, registry, header, reach, memory)?;
     let before = registry.physical.atomics[header].value;

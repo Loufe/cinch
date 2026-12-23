@@ -1,0 +1,335 @@
+
+import net/http/v2/conn as conn
+import data/bytes as bytes
+import data/bool
+import data/bytes hiding (len)
+import data/machine
+import data/nat
+import data/string hiding (sb-len, sb-new, find-substring-from, find-byte-from, load-u128-at, from-int, load-le64-at, get-u8-at, from-i64, compare)
+import engine/types
+import net/http/v2/frame
+import net/http/v2/stream
+import net/http/v2/conn (
+  open, feed-ok, feed-headers-ready, feed-data-ready, Conn, valid, destroy, state, streams,
+  decoded-hdrs-addr, decoded-text-addr, last-data-off, last-data-len, write-initial-settings, feed)
+import net/http/grpc (
+  code-ok, code-deadline-exceeded, code-unimplemented, code-internal, default-max-message-size,
+  decode-ok, FrameAssembler, assembler-init, frame-decode-incremental, message-decode-dma,
+  parse-response-headers, cf-ok, cf-data, cf-trailers-only, client-feed, mode-unary,
+  mode-server-streaming, mode-client-streaming, mode-bidi-streaming, phase-active,
+  phase-half-closed-req, phase-closed, phase-failed, CallState, call-new-server, server-accept-call,
+  server-on-req-message, server-on-req-end, server-send-headers, server-send-message, server-finish,
+  client-start-call, client-send-message, client-half-close, client-apply-feed, client-on-resp-message)
+import prim/atomic
+
+copy-str: String -> I64 -> [MVar] U32
+copy-str s dst =
+  let b = to-bytes s in
+  let n = bytes/len b in
+  let _ = copy-bytes b 0 dst n in
+  wrapping-i64-to-u32 (to-i64 n)
+
+copy-bytes: Bytes -> Nat -> I64 -> Nat -> [MVar] Unit
+copy-bytes b i dst n =
+  if i >= n then ()
+  else if i < bytes/len b then
+    let _ = raw-store-u8 (wrapping-add-i64 dst (to-i64 i)) (get-u8 b i) in
+    copy-bytes b (i + 1) dst n
+  else ()
+
+dma-eq-str: I64 -> U32 -> String -> [MVar] Bool
+dma-eq-str addr len expected =
+  let b = to-bytes expected in
+  let n = wrapping-i64-to-u32 (to-i64 (bytes/len b)) in
+  if ne-u32 len n then False
+  else dma-eq-bytes-loop addr b 0 (bytes/len b)
+
+dma-eq-bytes-loop: I64 -> Bytes -> Nat -> Nat -> [MVar] Bool
+dma-eq-bytes-loop addr b i n =
+  if i >= n then True
+  else if i < bytes/len b then
+    if ne-u8 (raw-load-u8 (wrapping-add-i64 addr (to-i64 i))) (get-u8 b i) then False
+    else dma-eq-bytes-loop addr b (i + 1) n
+  else False
+
+-- Drain all gRPC frames inside a DATA slice `[src + off, src + end)` and count + sum first byte!
+drain-client-msgs: FrameAssembler -> CallState -> I64 -> U32 -> U32 -> U32 -> [MVar] (CallState, U32)
+drain-client-msgs asm st src off end acc =
+  if ge-u32 off end then (st, acc)
+  else
+    let dr = frame-decode-incremental asm src off end in
+    if eq-u8 dr.gfd-state decode-ok then
+      let st1 = client-on-resp-message st in
+      let b0 = if gt-u32 dr.gfd-msg-len 0 then u8-to-u32 (raw-load-u8 dr.gfd-msg-addr) else 0 in
+      drain-client-msgs asm st1 src (wrapping-add-u32 off dr.gfd-consumed) end (wrapping-add-u32 acc b0)
+    else (st, acc)
+
+drain-server-msgs: FrameAssembler -> CallState -> I64 -> U32 -> U32 -> U32 -> [MVar] (CallState, U32)
+drain-server-msgs asm st src off end acc =
+  if ge-u32 off end then (st, acc)
+  else
+    let dr = frame-decode-incremental asm src off end in
+    if eq-u8 dr.gfd-state decode-ok then
+      let st1 = server-on-req-message st in
+      let b0 = if gt-u32 dr.gfd-msg-len 0 then u8-to-u32 (raw-load-u8 dr.gfd-msg-addr) else 0 in
+      drain-server-msgs asm st1 src (wrapping-add-u32 off dr.gfd-consumed) end (wrapping-add-u32 acc b0)
+    else (st, acc)
+
+-- Feed all HTTP/2 wire frames from server TX buffer `[wire, wire + wire-len)` into client `H2Conn`
+feed-client-all: Conn -> FrameAssembler -> CallState -> I64 -> U32 -> U32 -> I64 -> U32 -> [MVar] (CallState, U32)
+feed-client-all cli asm st wire off wire-len ack-tx acc =
+  if ge-u32 off wire-len then (st, acc)
+  else
+    let cf = client-feed cli wire off wire-len ack-tx 0 512 in
+    if eq-u32 cf.consumed 0 then (st, acc)
+    else
+      let next-off = wrapping-add-u32 off cf.consumed in
+      if eq-u32 cf.kind cf-data then
+        let (st1, acc1) = drain-client-msgs asm st wire cf.data-off (wrapping-add-u32 cf.data-off cf.data-len) acc in
+        feed-client-all cli asm st1 wire next-off wire-len ack-tx acc1
+      else
+        let st1 = client-apply-feed cli st cf in
+        feed-client-all cli asm st1 wire next-off wire-len ack-tx acc
+
+-- Feed all HTTP/2 wire frames from client TX buffer `[wire, wire + wire-len)` into server `H2Conn`
+feed-server-data-all: Conn -> FrameAssembler -> CallState -> I64 -> U32 -> U32 -> I64 -> U32 -> [MVar] (CallState, U32)
+feed-server-data-all srv asm st wire off wire-len ack-tx acc =
+  if ge-u32 off wire-len then (st, acc)
+  else
+    let fr = feed srv wire off wire-len ack-tx 0 512 in
+    if eq-u32 fr.fr-consumed 0 then (st, acc)
+    else
+      let next-off = wrapping-add-u32 off fr.fr-consumed in
+      if eq-u32 fr.fr-status feed-data-ready then
+        let doff = last-data-off srv in
+        let dlen = last-data-len srv in
+        let (st1, acc1) = drain-server-msgs asm st wire doff (wrapping-add-u32 doff dlen) acc in
+        let slot = stream-lookup (streams srv) st1.stream-id in
+        let st2 = (
+          if eq-u32 slot slot-none then server-on-req-end st1
+          else if eq-u8 (stream-slot-state (streams srv) slot) st-half-closed-remote then
+            server-on-req-end st1
+          else st1) in
+        feed-server-data-all srv asm st2 wire next-off wire-len ack-tx acc1
+      else
+        feed-server-data-all srv asm st wire next-off wire-len ack-tx acc
+
+test-unary: Conn -> Conn -> FrameAssembler -> FrameAssembler
+  -> I64 -> I64 -> I64 -> I64 -> U32 -> I64 -> I64
+  -> [MVar] Bool
+test-unary cli srv asm-c asm-s c2s s2c path-buf auth-buf auth-len msg-buf ack-buf =
+  let u-path-len = copy-str "/demo.Greeter/SayHello" path-buf in
+  let u-req-len = copy-str "hello-unary" msg-buf in
+  let uc0 = client-start-call cli 1 mode-unary 65536 path-buf u-path-len auth-buf auth-len 5000000000 c2s 0 16384 in
+  let uc1 = client-send-message cli uc0 0 msg-buf u-req-len 1 c2s uc0.last-tx-pos 16384 in
+  let uf0 = feed srv c2s 0 uc1.last-tx-pos ack-buf 0 512 in
+  let us0 = server-accept-call srv 1 mode-unary 65536 in
+  let (us1, u-req-sum) = feed-server-data-all srv asm-s us0 c2s uf0.fr-consumed uc1.last-tx-pos ack-buf 0 in
+  let u-res-len = copy-str "world-unary" msg-buf in
+  let us2 = server-send-headers srv us1 s2c 0 16384 in
+  let us3 = server-send-message srv us2 0 msg-buf u-res-len s2c us2.last-tx-pos 16384 in
+  let us4 = server-finish srv us3 code-ok 0 0 s2c us3.last-tx-pos 16384 in
+  let (uc2, u-res-sum) = feed-client-all cli asm-c uc1 s2c 0 us4.last-tx-pos ack-buf 0 in
+  let uc-dup = server-on-req-message (call-new-server 99 mode-unary 65536 0) in
+  let uc-dup2 = server-on-req-message uc-dup in
+  eq-u32 uf0.fr-status feed-headers-ready
+    && eq-u8 us0.phase phase-active && eq-u64 us0.deadline-ns 5000000000
+    && eq-u8 us1.phase phase-half-closed-req && eq-u32 us1.req-count 1 && eq-u32 u-req-sum 104
+    && eq-u8 us4.phase phase-closed && eq-u32 us4.resp-count 1 && eq-u8 us4.trailers-only 0
+    && eq-u8 uc2.phase phase-closed && eq-u8 uc2.status code-ok
+    && eq-u32 uc2.resp-count 1 && eq-u32 u-res-sum 119
+    && eq-u8 uc-dup2.phase phase-failed && eq-u8 uc-dup2.status code-internal
+
+test-server-stream: Conn -> Conn -> FrameAssembler -> FrameAssembler
+  -> I64 -> I64 -> I64 -> I64 -> U32 -> I64 -> I64
+  -> [MVar] Bool
+test-server-stream cli srv asm-c asm-s c2s s2c path-buf auth-buf auth-len msg-buf ack-buf =
+  let ss-path-len = copy-str "/demo.Feed/Subscribe" path-buf in
+  let ss-req-len = copy-str "topic=prices" msg-buf in
+  let sc0 = client-start-call cli 3 mode-server-streaming 65536 path-buf ss-path-len auth-buf auth-len 0 c2s 0 16384 in
+  let sc1 = client-send-message cli sc0 0 msg-buf ss-req-len 1 c2s sc0.last-tx-pos 16384 in
+  let sf0 = feed srv c2s 0 sc1.last-tx-pos ack-buf 0 512 in
+  let ss0 = server-accept-call srv 3 mode-server-streaming 65536 in
+  let (ss1, _) = feed-server-data-all srv asm-s ss0 c2s sf0.fr-consumed sc1.last-tx-pos ack-buf 0 in
+  let _ = raw-store-u8 msg-buf 65 in
+  let ss2 = server-send-message srv ss1 0 msg-buf 4 s2c 0 16384 in
+  let _ = raw-store-u8 msg-buf 66 in
+  let ss3 = server-send-message srv ss2 0 msg-buf 4 s2c ss2.last-tx-pos 16384 in
+  let _ = raw-store-u8 msg-buf 67 in
+  let ss4 = server-send-message srv ss3 0 msg-buf 4 s2c ss3.last-tx-pos 16384 in
+  let _ = raw-store-u8 msg-buf 68 in
+  let ss5 = server-send-message srv ss4 0 msg-buf 4 s2c ss4.last-tx-pos 16384 in
+  let ss6 = server-finish srv ss5 code-ok 0 0 s2c ss5.last-tx-pos 16384 in
+  let (sc2, ss-sum) = feed-client-all cli asm-c sc1 s2c 0 ss6.last-tx-pos ack-buf 0 in
+  eq-u32 ss1.req-count 1 && eq-u32 ss6.resp-count 4 && eq-u8 ss6.phase phase-closed
+    && eq-u8 sc2.phase phase-closed && eq-u8 sc2.status code-ok
+    && eq-u32 sc2.resp-count 4 && eq-u32 ss-sum 266
+
+test-client-stream: Conn -> Conn -> FrameAssembler -> FrameAssembler
+  -> I64 -> I64 -> I64 -> I64 -> U32 -> I64 -> I64
+  -> [MVar] Bool
+test-client-stream cli srv asm-c asm-s c2s s2c path-buf auth-buf auth-len msg-buf ack-buf =
+  let cs-path-len = copy-str "/demo.Upload/PushBatch" path-buf in
+  let cc0 = client-start-call cli 5 mode-client-streaming 65536 path-buf cs-path-len auth-buf auth-len 0 c2s 0 16384 in
+  let _ = raw-store-u8 msg-buf 10 in
+  let cc1 = client-send-message cli cc0 0 msg-buf 3 0 c2s cc0.last-tx-pos 16384 in
+  let _ = raw-store-u8 msg-buf 20 in
+  let cc2 = client-send-message cli cc1 0 msg-buf 3 0 c2s cc1.last-tx-pos 16384 in
+  let _ = raw-store-u8 msg-buf 30 in
+  let cc3 = client-send-message cli cc2 0 msg-buf 3 0 c2s cc2.last-tx-pos 16384 in
+  let _ = raw-store-u8 msg-buf 40 in
+  let cc4 = client-send-message cli cc3 0 msg-buf 3 0 c2s cc3.last-tx-pos 16384 in
+  let cc5 = client-half-close cli cc4 c2s cc4.last-tx-pos 16384 in
+  let cf0 = feed srv c2s 0 cc5.last-tx-pos ack-buf 0 512 in
+  let cs0 = server-accept-call srv 5 mode-client-streaming 65536 in
+  let (cs1, cs-sum) = feed-server-data-all srv asm-s cs0 c2s cf0.fr-consumed cc5.last-tx-pos ack-buf 0 in
+  let _ = raw-store-u8 msg-buf 100 in
+  let cs2 = server-send-message srv cs1 0 msg-buf 4 s2c 0 16384 in
+  let cs3 = server-finish srv cs2 code-ok 0 0 s2c cs2.last-tx-pos 16384 in
+  let (cc6, cc-res-sum) = feed-client-all cli asm-c cc5 s2c 0 cs3.last-tx-pos ack-buf 0 in
+  eq-u32 cc5.req-count 4 && eq-u8 cc5.phase phase-half-closed-req
+    && eq-u32 cs1.req-count 4 && eq-u32 cs-sum 100 && eq-u8 cs1.phase phase-half-closed-req
+    && eq-u8 cs3.phase phase-closed && eq-u32 cs3.resp-count 1
+    && eq-u8 cc6.phase phase-closed && eq-u8 cc6.status code-ok
+    && eq-u32 cc6.resp-count 1 && eq-u32 cc-res-sum 100
+
+test-bidi-stream: Conn -> Conn -> FrameAssembler -> FrameAssembler
+  -> I64 -> I64 -> I64 -> I64 -> U32 -> I64 -> I64
+  -> [MVar] Bool
+test-bidi-stream cli srv asm-c asm-s c2s s2c path-buf auth-buf auth-len msg-buf ack-buf =
+  let bd-path-len = copy-str "/demo.Chat/Converse" path-buf in
+  let bc0 = client-start-call cli 7 mode-bidi-streaming 65536 path-buf bd-path-len auth-buf auth-len 0 c2s 0 16384 in
+  let _ = raw-store-u8 msg-buf 49 in
+  let bc1 = client-send-message cli bc0 0 msg-buf 4 0 c2s bc0.last-tx-pos 16384 in
+  let bf0 = feed srv c2s 0 bc1.last-tx-pos ack-buf 0 512 in
+  let bs0 = server-accept-call srv 7 mode-bidi-streaming 65536 in
+  let (bs1, bd-r1) = feed-server-data-all srv asm-s bs0 c2s bf0.fr-consumed bc1.last-tx-pos ack-buf 0 in
+  let _ = raw-store-u8 msg-buf 97 in
+  let bs2 = server-send-message srv bs1 0 msg-buf 4 s2c 0 16384 in
+  let (bc2, bd-c1) = feed-client-all cli asm-c bc1 s2c 0 bs2.last-tx-pos ack-buf 0 in
+  let _ = raw-store-u8 msg-buf 50 in
+  let bc3 = client-send-message cli bc2 0 msg-buf 4 0 c2s 0 16384 in
+  let _ = raw-store-u8 msg-buf 51 in
+  let bc4 = client-send-message cli bc3 0 msg-buf 4 1 c2s bc3.last-tx-pos 16384 in
+  let (bs3, bd-r2) = feed-server-data-all srv asm-s bs2 c2s 0 bc4.last-tx-pos ack-buf bd-r1 in
+  let _ = raw-store-u8 msg-buf 98 in
+  let bs4 = server-send-message srv bs3 0 msg-buf 4 s2c 0 16384 in
+  let _ = raw-store-u8 msg-buf 99 in
+  let bs5 = server-send-message srv bs4 0 msg-buf 4 s2c bs4.last-tx-pos 16384 in
+  let bs6 = server-finish srv bs5 code-ok 0 0 s2c bs5.last-tx-pos 16384 in
+  let (bc5, bd-c2) = feed-client-all cli asm-c bc4 s2c 0 bs6.last-tx-pos ack-buf bd-c1 in
+  eq-u8 bc2.phase phase-active && eq-u32 bc2.resp-count 1 && eq-u32 bd-c1 97
+    && eq-u32 bs3.req-count 3 && eq-u32 bd-r2 150
+    && eq-u8 bs6.phase phase-closed && eq-u32 bs6.resp-count 3
+    && eq-u8 bc5.phase phase-closed && eq-u8 bc5.status code-ok
+    && eq-u32 bc5.resp-count 3 && eq-u32 bd-c2 294
+
+test-trailers-only-unimpl: Conn -> Conn -> FrameAssembler
+  -> I64 -> I64 -> I64 -> I64 -> U32 -> I64 -> I64 -> I64
+  -> [MVar] Bool
+test-trailers-only-unimpl cli srv asm-s c2s s2c path-buf auth-buf auth-len err-buf dec-buf ack-buf =
+  let un-path-len = copy-str "/unknown.Svc/Missing" path-buf in
+  let tc0 = client-start-call cli 9 mode-unary 65536 path-buf un-path-len auth-buf auth-len 0 c2s 0 16384 in
+  let tc1 = client-half-close cli tc0 c2s tc0.last-tx-pos 16384 in
+  let tf0 = feed srv c2s 0 tc1.last-tx-pos ack-buf 0 512 in
+  let ts0 = server-accept-call srv 9 mode-unary 65536 in
+  let (ts1, _) = feed-server-data-all srv asm-s ts0 c2s tf0.fr-consumed tc1.last-tx-pos ack-buf 0 in
+  let em1-len = copy-str "method /unknown.Svc/Missing not found" err-buf in
+  let ts2 = server-finish srv ts1 code-unimplemented err-buf em1-len s2c 0 16384 in
+  let cf-un = client-feed cli s2c 0 ts2.last-tx-pos ack-buf 0 512 in
+  let tc2 = client-apply-feed cli tc1 cf-un in
+  let meta-un = parse-response-headers (decoded-hdrs-addr cli) (decoded-text-addr cli) (u16-to-u32 cf-un.hdr-count) in
+  let dec-un = message-decode-dma (wrapping-add-i64 (decoded-text-addr cli) (u32-to-i64 meta-un.gres-msg-off)) meta-un.gres-msg-len dec-buf 0 256 in
+  eq-u8 ts2.trailers-only 1 && eq-u8 ts2.phase phase-closed
+    && eq-u32 cf-un.kind cf-trailers-only && eq-u8 cf-un.end-stream 1
+    && eq-u8 tc2.phase phase-closed && eq-u8 tc2.trailers-only 1
+    && eq-u8 tc2.status code-unimplemented
+    && eq-u16 meta-un.gres-http-status 200
+    && eq-u8 dec-un.gc-ok 1
+    && dma-eq-str dec-buf dec-un.gc-written "method /unknown.Svc/Missing not found"
+
+test-trailers-only-deadline: Conn -> Conn -> FrameAssembler
+  -> I64 -> I64 -> I64 -> I64 -> U32 -> I64 -> I64 -> I64
+  -> [MVar] Bool
+test-trailers-only-deadline cli srv asm-s c2s s2c path-buf auth-buf auth-len err-buf dec-buf ack-buf =
+  let dl-path-len = copy-str "/demo.Slow/Wait" path-buf in
+  let dc0 = client-start-call cli 11 mode-unary 65536 path-buf dl-path-len auth-buf auth-len 1000000 c2s 0 16384 in
+  let dc1 = client-half-close cli dc0 c2s dc0.last-tx-pos 16384 in
+  let df0 = feed srv c2s 0 dc1.last-tx-pos ack-buf 0 512 in
+  let ds0 = server-accept-call srv 11 mode-unary 65536 in
+  let (ds1, _) = feed-server-data-all srv asm-s ds0 c2s df0.fr-consumed dc1.last-tx-pos ack-buf 0 in
+  let em2-len = copy-str "100% deadline exceeded\n" err-buf in
+  let ds2 = server-finish srv ds1 code-deadline-exceeded err-buf em2-len s2c 0 16384 in
+  let cf-dl = client-feed cli s2c 0 ds2.last-tx-pos ack-buf 0 512 in
+  let dc2 = client-apply-feed cli dc1 cf-dl in
+  let meta-dl = parse-response-headers (decoded-hdrs-addr cli) (decoded-text-addr cli) (u16-to-u32 cf-dl.hdr-count) in
+  let dec-dl = message-decode-dma (wrapping-add-i64 (decoded-text-addr cli) (u32-to-i64 meta-dl.gres-msg-off)) meta-dl.gres-msg-len dec-buf 0 256 in
+  eq-u64 ds0.deadline-ns 1000000
+    && eq-u8 ds2.trailers-only 1
+    && eq-u32 cf-dl.kind cf-trailers-only
+    && eq-u8 dc2.phase phase-closed && eq-u8 dc2.status code-deadline-exceeded
+    && eq-u8 dec-dl.gc-ok 1
+    && dma-eq-str dec-buf dec-dl.gc-written "100% deadline exceeded\n"
+
+main: [IO, MVar] Int
+main =
+  let cli = conn/new conn/role-client 32 in
+  let srv = conn/new conn/role-server 32 in
+  let dma = engine-dma-alloc 65536 4096 in
+  if not (valid cli) || not (valid srv) || eq-u64 dma 0 then 99
+  else
+    let c2s = wrapping-u64-to-i64 dma in
+    let s2c = wrapping-add-i64 c2s 16384 in
+    let scratch-c = wrapping-add-i64 s2c 16384 in
+    let scratch-s = wrapping-add-i64 scratch-c 8192 in
+    let tmp = wrapping-add-i64 scratch-s 8192 in
+    let path-buf = tmp in
+    let auth-buf = wrapping-add-i64 tmp 256 in
+    let msg-buf = wrapping-add-i64 tmp 512 in
+    let err-buf = wrapping-add-i64 tmp 1024 in
+    let dec-buf = wrapping-add-i64 tmp 1536 in
+    let ack-buf = wrapping-add-i64 tmp 2048 in
+
+    let asm-c = assembler-init scratch-c 8192 default-max-message-size in
+    let asm-s = assembler-init scratch-s 8192 default-max-message-size in
+    let auth-len = copy-str "localhost:50051" auth-buf in
+
+    -- === 0. Real HTTP/2 Client-Server Handshake (Preface + SETTINGS + ACKs) ===
+    let p0 = preface-write-dma c2s 0 16384 in
+    let p1 = write-initial-settings cli c2s p0 16384 in
+    let hs0 = feed srv c2s 0 p1 s2c 0 16384 in
+    let hs1 = feed srv c2s hs0.fr-consumed p1 s2c 0 16384 in
+    let sp1 = write-initial-settings srv s2c hs1.fr-tx-pos 16384 in
+    let ch0 = client-feed cli s2c 0 sp1 ack-buf 0 512 in
+    let ch1 = client-feed cli s2c ch0.consumed sp1 ack-buf 0 512 in
+    let ok-handshake = (
+      eq-u32 hs0.fr-status feed-ok && eq-u8 (state srv) open
+        && eq-u32 hs1.fr-status feed-ok
+        && eq-u32 ch0.kind cf-ok
+        && eq-u32 ch1.kind cf-ok) in
+
+    let ok-unary = test-unary cli srv asm-c asm-s c2s s2c path-buf auth-buf auth-len msg-buf ack-buf in
+    let ok-server-stream = test-server-stream cli srv asm-c asm-s c2s s2c path-buf auth-buf auth-len msg-buf ack-buf in
+    let ok-client-stream = test-client-stream cli srv asm-c asm-s c2s s2c path-buf auth-buf auth-len msg-buf ack-buf in
+    let ok-bidi = test-bidi-stream cli srv asm-c asm-s c2s s2c path-buf auth-buf auth-len msg-buf ack-buf in
+    let ok-unimpl = test-trailers-only-unimpl cli srv asm-s c2s s2c path-buf auth-buf auth-len err-buf dec-buf ack-buf in
+    let ok-deadline = test-trailers-only-deadline cli srv asm-s c2s s2c path-buf auth-buf auth-len err-buf dec-buf ack-buf in
+
+    -- Both client and server H2StreamTables must have 0 leaked active streams!
+    let cli-active = table-active-count (streams cli) in
+    let srv-active = table-active-count (streams srv) in
+
+    let _ = engine-dma-free dma 65536 in
+    let _ = destroy cli in
+    let _ = destroy srv in
+
+    if not ok-handshake then 10
+    else if not ok-unary then 11
+    else if not ok-server-stream then 12
+    else if not ok-client-stream then 13
+    else if not ok-bidi then 14
+    else if not ok-unimpl then 15
+    else if not ok-deadline then 16
+    else if ne-u32 cli-active 0 then 17
+    else if ne-u32 srv-active 0 then 18
+    else 0

@@ -1,0 +1,74 @@
+import cinch/core/ops (CoreClause, CoreDefinition)
+import cinch/core/syntax (CApply, CIf, CInt, CLet, CLocal, CPVar, CUse, CoreTerm)
+import cinch/partial-eval/simulation (validate-worker)
+import cinch/type (mono)
+import cinch/type/syntax (KType, UCon, UFun, UType)
+import data/bool as bool
+import data/hash-map (empty)
+-- Exercise the translation validator directly, bypassing specialization.
+import data/hash-map as hash-map
+import text/lex/token (Span)
+
+sp: Span
+sp = Span 0 0 1 1
+
+nat: UType
+nat = UCon "Nat" KType
+
+zero: CoreTerm
+zero = CInt sp nat "0"
+
+one: CoreTerm
+one = CInt sp nat "1"
+
+argument: CoreTerm
+argument = CLocal sp nat 0 "n" []
+
+reply: CoreTerm
+reply = CLocal sp nat 1 "x" []
+
+call: String -> CoreTerm -> CoreTerm
+call name x = CApply sp nat (CUse sp (UFun nat nat) name "value" []) x
+
+loop-body: String -> String -> String -> CoreTerm -> CoreTerm -> CoreDefinition
+loop-body name first second result next =
+  let test = CApply sp (UCon "Bool" KType) (CUse sp (UFun nat (UCon "Bool" KType)) "done" "value" []) argument
+      branch = CIf sp nat test result (call name next)
+      body = CLet sp nat 1 "x" (mono nat) (call first argument)
+        (CLet sp nat 2 "y" (mono nat) (call second argument) branch)
+  in CoreDefinition sp name (mono (UFun nat nat)) [] [] [] [CoreClause sp [CPVar sp nat 0 "n"] body]
+
+-- The source carries a callback across the back edge. The source and
+-- callback deliberately reuse a local number in different scopes.
+source-loop: CoreDefinition
+source-loop =
+  let callback = UFun nat nat
+      ty = UFun callback callback
+      f = CLocal sp callback 3 "f" []
+      test = CApply sp (UCon "Bool" KType) (CUse sp (UFun nat (UCon "Bool" KType)) "done" "value" []) argument
+      recur = CApply sp callback (CUse sp ty "source" "value" []) f
+      branch = CIf sp nat test reply (CApply sp nat recur argument)
+      body = CLet sp nat 1 "x" (mono nat) (CApply sp nat f argument)
+        (CLet sp nat 2 "y" (mono nat) (call "write" argument) branch)
+  in CoreDefinition sp "source" (mono ty) [] [] []
+    [CoreClause sp [CPVar sp callback 3 "f", CPVar sp nat 0 "n"] body]
+
+accepts: CoreDefinition -> CoreTerm -> Bool
+accepts worker initial =
+  let ty = UFun nat nat
+      fixed = CUse sp ty "action" "value" []
+      action = CoreDefinition sp "action" (mono ty) [] [] []
+        [CoreClause sp [CPVar sp nat 0 "n"] (call "read" argument)]
+      defs = hash-map/insert "action" action empty
+  in validate-worker defs source-loop worker [fixed] None [fixed, zero] [initial]
+
+main: Int
+main =
+  let candidate = loop-body "worker" "read" "write"
+      valid = candidate reply argument
+  in if accepts valid zero
+    && bool/not (accepts valid one)
+    && bool/not (accepts (loop-body "worker" "write" "read" reply argument) zero)
+    && bool/not (accepts (candidate (CLocal sp nat 2 "y" []) argument) zero)
+    && bool/not (accepts (candidate reply one) zero)
+    then 0 else 1

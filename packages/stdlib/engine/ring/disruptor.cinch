@@ -1,0 +1,517 @@
+-- | Lock-free LMAX Disruptor ring buffer supporting both Single-Producer and
+-- Multi-Producer modes, linear `%1` `ClaimToken` publish obligations,
+-- `SequenceBarrier` gating cursors, and pluggable `WaitStrategy` (including
+-- SeqCst Dekker `WaitAdaptivePark`).
+--
+-- Memory layout in DMA page (strict 128-byte cache-line isolation):
+--   * Offset   0: producer claim cursor (`I64` atomic, starts at 0)
+--   * Offset 128: single-producer published cursor (`I64`, starts at -1) + mode
+--   * Offset 256: consumer gating cursor (`I64` atomic, starts at -1)
+--   * Offset 384: `AdaptivePark` consumer-parked flag (`I64` SeqCst, 0/1)
+--   * Offset 512: `AdaptivePark` wake-signal flag (`I64` SeqCst, 0/1)
+--   * Offset 640: read-only metadata (`mask`, `cap`, `avail-off`, `slots-off`)
+--   * Offset 768: per-slot `available` sequence array (`cap * 8` bytes, init -1)
+--   * Offset `slots-off` (64B-aligned): contiguous array of `cap` 64-byte `MsgEnvelope`s
+
+import data/bool
+import data/core
+import data/list hiding (Cons, List, Nil)
+import data/list as list
+import data/machine
+import data/option hiding (map)
+import engine/ring/spsc (
+  copy-msg-envelope-raw, is-power-of-two-u64, load-msg-envelope, store-msg-envelope
+)
+import engine/types
+import prim/atomic
+
+-- Core types
+export ProducerMode, Single, Multi
+export Disruptor (..), ClaimToken (..), SequenceBarrier (..)
+export WaitStrategy, BusySpin, YieldSpin, AdaptivePark
+
+-- Lifecycle & raw reconstruction for pinned workers
+export new, from-raw, destroy
+export capacity, slot-addr, consumer-cursor-addr
+export published-cursor-addr
+
+-- Linear `%1` ClaimToken API (forgetting to publish is a compile error)
+export try-claim, claim-blocking, with-claim
+export claim-token-seq, claim-token-addr, claim-write-msg
+export publish, write-and-publish
+
+-- Zero-allocation unboxed sequence API for hot multi-producer loops
+export try-claim-seq, claim-seq-blocking, publish-seq
+
+-- Availability, reading, consumer commit, and SequenceBarrier
+export is-available, highest-published
+export read-slot, read-slot-into, commit-consumer
+export barrier-new, barrier-min-gating, barrier-wait-for
+export wait-strategy-pause
+
+-- =========================================================================
+-- 1. Types & layout constants
+-- =========================================================================
+
+data ProducerMode
+  | Single: ProducerMode
+  | Multi: ProducerMode
+
+-- | Handle to a DMA-backed LMAX Disruptor.
+data Disruptor = {
+  base: I64,
+  mask: I64,
+  cap: I64,
+  slots-off: I64,
+  mode: I64,
+  bytes: U64,
+}
+-- | Linear `%1` claim obligation returned by claiming a slot.
+-- Must be consumed exactly once by `disruptor-publish` or
+-- `disruptor-write-and-publish` (optionally threaded through
+-- `claim-write-msg`).
+data ClaimToken = {
+  claim-seq: I64,
+  claim-slot-addr: I64,
+  claim-ring-base: I64,
+  claim-ring-mask: I64,
+  claim-mode: I64,
+}
+-- | Consumer wait strategy for `barrier-wait-for` and blocking claims.
+data WaitStrategy
+  | BusySpin: WaitStrategy
+  | YieldSpin: U64 -> WaitStrategy
+  | AdaptivePark: U64 -> WaitStrategy
+
+-- | Upstream gating barrier tracking the minimum sequence across one or more
+-- upstream atomic `I64` cursor addresses in addition to slot availability.
+data SequenceBarrier = {
+  barrier-disruptor: Disruptor,
+  barrier-gating-addrs: list/List I64,
+}
+-- Cache-line-isolated offsets (all multiples of 128 bytes)
+off-prod-cursor: I64
+off-prod-cursor = 0
+
+off-pub-cursor: I64
+off-pub-cursor = 128
+
+off-mode: I64
+off-mode = 136
+
+off-cons-cursor: I64
+off-cons-cursor = 256
+
+off-parked-flag: I64
+off-parked-flag = 384
+
+off-wake-flag: I64
+off-wake-flag = 512
+
+off-meta-mask: I64
+off-meta-mask = 640
+
+off-meta-cap: I64
+off-meta-cap = 648
+
+off-meta-slots: I64
+off-meta-slots = 656
+
+off-avail-array: I64
+off-avail-array = 768
+
+#[inline(always)]
+#[no-alloc]
+round-up64: U64 -> U64
+round-up64 n = bit-and-u64 (wrapping-add-u64 n 63) (bit-not-u64 63)
+
+#[inline(always)]
+#[no-alloc]
+avail-addr-of: I64 -> I64 -> I64 -> I64
+avail-addr-of base mask seq =
+  let idx = bit-and-i64 seq mask in
+  wrapping-add-i64 base (wrapping-add-i64 off-avail-array (wrapping-shl-i64 idx 3))
+
+-- | Compute the raw 64-byte slot address for `seq`.
+#[inline(always)]
+#[no-alloc]
+slot-addr: Disruptor -> I64 -> I64
+slot-addr d seq =
+  let idx = bit-and-i64 seq d.mask in
+  wrapping-add-i64 d.base (wrapping-add-i64 d.slots-off (wrapping-shl-i64 idx 6))
+
+-- | Address of the Disruptor's atomic consumer gating cursor (`I64`).
+#[inline(always)]
+#[no-alloc]
+consumer-cursor-addr: Disruptor -> I64
+consumer-cursor-addr d = wrapping-add-i64 d.base off-cons-cursor
+
+-- | Address of the Disruptor's single-producer published cursor (`I64`).
+#[inline(always)]
+#[no-alloc]
+published-cursor-addr: Disruptor -> I64
+published-cursor-addr d = wrapping-add-i64 d.base off-pub-cursor
+
+-- | Capacity in `MsgEnvelope` slots.
+#[inline(always)]
+#[no-alloc]
+capacity: Disruptor -> U64
+capacity d = wrapping-i64-to-u64 d.cap
+
+-- =========================================================================
+-- 2. Lifecycle & initialization
+-- =========================================================================
+
+init-avail-loop: I64 -> I64 -> I64 -> [MVar] Unit
+init-avail-loop arr-base i cap =
+  if ge-i64 i cap then ()
+  else do
+    let addr = wrapping-add-i64 arr-base (wrapping-shl-i64 i 3)
+    _ <- store-relaxed-i64 addr (-1)
+    init-avail-loop arr-base (wrapping-add-i64 i 1) cap
+
+mode-to-i64: ProducerMode -> I64
+mode-to-i64 m = case m of
+  Single -> 0
+  Multi -> 1
+
+-- | Allocate a new DMA-backed Disruptor with power-of-two capacity `cap >= 2`.
+new: U64 -> ProducerMode -> [IO, MVar] Option Disruptor
+new cap mode =
+  if not (is-power-of-two-u64 cap) then None
+  else if gt-u64 cap 1073741824 then None
+  else do
+    let avail-bytes = round-up64 (wrapping-mul-u64 cap 8)
+    let slots-off-u = wrapping-add-u64 768 avail-bytes
+    let total-bytes = wrapping-add-u64 slots-off-u (wrapping-mul-u64 cap 64)
+    raw <- engine-dma-alloc total-bytes 4096
+    case eq-u64 raw 0 of
+      True -> None
+      False -> do
+        let base = wrapping-u64-to-i64 raw
+        let cap-i = wrapping-u64-to-i64 cap
+        let mask-i = wrapping-sub-i64 cap-i 1
+        let slots-off = wrapping-u64-to-i64 slots-off-u
+        let mode-i = mode-to-i64 mode
+        _ <- store-relaxed-i64 (wrapping-add-i64 base off-prod-cursor) 0
+        _ <- store-relaxed-i64 (wrapping-add-i64 base off-pub-cursor) (-1)
+        _ <- raw-store-i64 (wrapping-add-i64 base off-mode) mode-i
+        _ <- store-relaxed-i64 (wrapping-add-i64 base off-cons-cursor) (-1)
+        _ <- store-relaxed-i64 (wrapping-add-i64 base off-parked-flag) 0
+        _ <- store-relaxed-i64 (wrapping-add-i64 base off-wake-flag) 0
+        _ <- raw-store-i64 (wrapping-add-i64 base off-meta-mask) mask-i
+        _ <- raw-store-i64 (wrapping-add-i64 base off-meta-cap) cap-i
+        _ <- raw-store-i64 (wrapping-add-i64 base off-meta-slots) slots-off
+        _ <- init-avail-loop (wrapping-add-i64 base off-avail-array) 0 cap-i
+        _ <- fence-release
+        Some (Disruptor base mask-i cap-i slots-off mode-i total-bytes)
+
+-- | Reconstruct an unboxed `Disruptor` handle from an initialized DMA slab
+-- address on a pinned worker thread. Zero heap allocation.
+from-raw: I64 -> [MVar] Disruptor
+from-raw base = do
+  mask-i <- raw-load-i64 (wrapping-add-i64 base off-meta-mask)
+  cap-i <- raw-load-i64 (wrapping-add-i64 base off-meta-cap)
+  slots-off <- raw-load-i64 (wrapping-add-i64 base off-meta-slots)
+  mode-i <- raw-load-i64 (wrapping-add-i64 base off-mode)
+  let total-bytes = wrapping-add-u64 (wrapping-i64-to-u64 slots-off) (wrapping-mul-u64 (wrapping-i64-to-u64 cap-i) 64)
+  Disruptor base mask-i cap-i slots-off mode-i total-bytes
+
+-- | Unmap the DMA slab owned by `d`.
+destroy: Disruptor -> [IO] IoError
+destroy d =
+  engine-dma-free (wrapping-i64-to-u64 d.base) d.bytes
+
+-- =========================================================================
+-- 3. WaitStrategy spin / SeqCst Dekker adaptive park helpers
+-- =========================================================================
+
+pause-n: U64 -> [MVar] Unit
+pause-n n =
+  if eq-u64 n 0 then ()
+  else do
+    _ <- cpu-pause
+    pause-n (wrapping-sub-u64 n 1)
+
+-- | Execute one backoff step for `strat` (used by spin loops).
+wait-strategy-pause: WaitStrategy -> [MVar] Unit
+wait-strategy-pause strat = case strat of
+  BusySpin -> ()
+  YieldSpin n -> pause-n n
+  AdaptivePark n -> pause-n n
+
+-- =========================================================================
+-- 4. Claiming slots (SP & MP) + linear `%1` `ClaimToken` publish
+-- =========================================================================
+
+-- | Zero-allocation non-blocking claim returning the claimed sequence `>= 0`,
+-- or `-1` if the ring is full (`seq - cons-cursor >= cap`).
+-- Single-producer uses relaxed cursor update; Multi-producer uses a lock-free
+-- `acq_rel` CAS loop so producers never overshoot the gating consumer.
+try-claim-seq: Disruptor -> [MVar] I64
+try-claim-seq d =
+  let prod-addr = wrapping-add-i64 d.base off-prod-cursor in
+  let cons-addr = wrapping-add-i64 d.base off-cons-cursor in
+  case eq-i64 d.mode 0 of
+    True -> do
+      seq <- load-relaxed-i64 prod-addr
+      cons <- load-acquire-i64 cons-addr
+      case gt-i64 (wrapping-sub-i64 seq cons) d.cap of
+        True -> -1
+        False -> do
+          _ <- store-relaxed-i64 prod-addr (wrapping-add-i64 seq 1)
+          seq
+    False ->
+      try-claim-mp-cas prod-addr cons-addr d.cap
+
+#[diverges]
+try-claim-mp-cas: I64 -> I64 -> I64 -> [MVar] I64
+try-claim-mp-cas prod-addr cons-addr cap = do
+  cur <- load-acquire-i64 prod-addr
+  cons <- load-acquire-i64 cons-addr
+  case gt-i64 (wrapping-sub-i64 cur cons) cap of
+    True -> -1
+    False ->
+      case cas-acqrel-i64 prod-addr cur (wrapping-add-i64 cur 1) of
+        True -> cur
+        False -> do
+          _ <- cpu-pause
+          try-claim-mp-cas prod-addr cons-addr cap
+
+#[diverges]
+wait-for-wrap-space: I64 -> I64 -> I64 -> WaitStrategy -> [MVar] Unit
+wait-for-wrap-space cons-addr seq cap strat = do
+  cons <- load-acquire-i64 cons-addr
+  case le-i64 (wrapping-sub-i64 seq cons) cap of
+    True -> ()
+    False -> do
+      _ <- wait-strategy-pause strat
+      wait-for-wrap-space cons-addr seq cap strat
+
+-- | Blocking LMAX Disruptor claim: atomically reserves the next sequence with
+-- `atomic-fetch-add-acqrel-i64` (multi-producer) or relaxed increment
+-- (single-producer), then waits with `strat` until the gating consumer frees
+-- the slot (`seq - cons <= cap`). Zero heap allocation.
+#[diverges]
+claim-seq-blocking: Disruptor -> WaitStrategy -> [MVar] I64
+claim-seq-blocking d strat = do
+  let prod-addr = wrapping-add-i64 d.base off-prod-cursor
+  let cons-addr = wrapping-add-i64 d.base off-cons-cursor
+  seq <- case eq-i64 d.mode 0 of
+    True -> do
+      s <- load-relaxed-i64 prod-addr
+      _ <- store-relaxed-i64 prod-addr (wrapping-add-i64 s 1)
+      s
+    False -> fetch-add-acqrel-i64 prod-addr 1
+  _ <- wait-for-wrap-space cons-addr seq d.cap strat
+  seq
+
+-- | Non-blocking claim returning `Option ClaimToken`.
+try-claim: Disruptor -> [MVar] Option ClaimToken
+try-claim d = do
+  seq <- try-claim-seq d
+  if lt-i64 seq 0 then None else Some (ClaimToken seq (slot-addr d seq) d.base d.mask d.mode)
+
+-- | Blocking claim returning a `ClaimToken` via `atomic-fetch-add-acqrel-i64`.
+#[diverges]
+claim-blocking: Disruptor -> WaitStrategy -> [MVar] ClaimToken
+claim-blocking d strat = do
+  seq <- claim-seq-blocking d strat
+  ClaimToken seq (slot-addr d seq) d.base d.mask d.mode
+
+-- | Scoped linear claim combinator: passes the claimed `ClaimToken %1` into
+-- `body`, so forgetting to publish (or double-publishing) inside `body` is a
+-- compile-time `%1` linearity error.
+with-claim: forall a. Disruptor -> (ClaimToken %1 -> [MVar] a) -> [MVar] Option a
+with-claim d body = case try-claim d of
+  None -> None
+  Some tok -> Some (body tok)
+
+-- | Inspect the claimed sequence number, returning the linear token untouched.
+claim-token-seq: ClaimToken %1 -> (ClaimToken, I64)
+claim-token-seq tok = case tok of
+  ClaimToken seq addr rb rm md -> (ClaimToken seq addr rb rm md, seq)
+
+-- | Inspect the claimed slot raw address, returning the linear token untouched.
+claim-token-addr: ClaimToken %1 -> (ClaimToken, I64)
+claim-token-addr tok = case tok of
+  ClaimToken seq addr rb rm md -> (ClaimToken seq addr rb rm md, addr)
+
+-- | Write a 64-byte `MsgEnvelope` into the claimed slot, threading the linear
+-- `ClaimToken %1` forward to `disruptor-publish`.
+claim-write-msg: MsgEnvelope -> ClaimToken %1 -> [MVar] ClaimToken
+claim-write-msg msg tok = case tok of
+  ClaimToken seq addr rb rm md -> do
+    _ <- store-msg-envelope addr msg
+    ClaimToken seq addr rb rm md
+
+-- | Publish a sequence number (release store into per-slot `available` buffer
+-- + SeqCst Dekker wakeup check for `WaitAdaptivePark` consumers). Zero alloc.
+publish-seq: Disruptor -> I64 -> [MVar] Unit
+publish-seq d seq = do
+  let avail-addr = avail-addr-of d.base d.mask seq
+  _ <- store-release-i64 avail-addr seq
+  _ <- if eq-i64 d.mode 0 then store-release-i64 (wrapping-add-i64 d.base off-pub-cursor) seq else ()
+  -- SeqCst Dekker wake protocol: fence after publish, then check parked flag
+  _ <- fence-seqcst
+  parked <- load-seqcst-i64 (wrapping-add-i64 d.base off-parked-flag)
+  if ne-i64 parked 0 then store-seqcst-i64 (wrapping-add-i64 d.base off-wake-flag) 1 else ()
+
+-- | Linearly consume a `ClaimToken %1` and publish its slot to consumers.
+-- Dropping a `ClaimToken %1` without calling `disruptor-publish` is rejected
+-- at compile time.
+publish: Disruptor -> ClaimToken %1 -> [MVar] Unit
+publish d tok = case tok of
+  ClaimToken seq _addr _rb _rm _md -> publish-seq d seq
+
+-- | Write `msg` into the claimed slot and linearly publish `ClaimToken %1`.
+write-and-publish: Disruptor -> MsgEnvelope -> ClaimToken %1 -> [MVar] Unit
+write-and-publish d msg tok = case tok of
+  ClaimToken seq addr _rb _rm _md -> do
+    _ <- store-msg-envelope addr msg
+    publish-seq d seq
+
+-- =========================================================================
+-- 5. Availability checks, reading, consumer commit, and `SequenceBarrier`
+-- =========================================================================
+
+-- | True iff `seq` has been published (release-acquire on per-slot
+-- `available` sequence buffer). Consumers never observe unpublished slots
+-- even under out-of-order multi-producer publishing.
+#[inline(always)]
+is-available: Disruptor -> I64 -> [MVar] Bool
+is-available d seq = do
+  avail <- load-acquire-i64 (avail-addr-of d.base d.mask seq)
+  eq-i64 avail seq
+
+-- | Scan forward from `next-seq` up to `up-to` (inclusive) and return the
+-- highest contiguous published sequence (or `next-seq - 1` if `next-seq` is
+-- not yet published).
+highest-published: Disruptor -> I64 -> I64 -> [MVar] I64
+highest-published d next-seq up-to =
+  highest-pub-loop d next-seq up-to (wrapping-sub-i64 next-seq 1)
+
+#[diverges]
+highest-pub-loop: Disruptor -> I64 -> I64 -> I64 -> [MVar] I64
+highest-pub-loop d cur up-to best =
+  if gt-i64 cur up-to then best
+  else if is-available d cur then
+    highest-pub-loop d (wrapping-add-i64 cur 1) up-to cur
+  else best
+
+-- | Read the 64-byte `MsgEnvelope` from a published slot `seq`.
+read-slot: Disruptor -> I64 -> [MVar] MsgEnvelope
+read-slot d seq = load-msg-envelope (slot-addr d seq)
+
+-- | Copy the 64-byte `MsgEnvelope` from a published slot `seq` into raw
+-- address `dst-addr`. Zero heap allocation.
+read-slot-into: Disruptor -> I64 -> I64 -> [MVar] Unit
+read-slot-into d seq dst-addr =
+  copy-msg-envelope-raw dst-addr (slot-addr d seq)
+
+-- | Advance the consumer gating cursor to `seq` with `release` ordering,
+-- freeing slots up through `seq` for producer reuse.
+commit-consumer: Disruptor -> I64 -> [MVar] Unit
+commit-consumer d seq =
+  store-release-i64 (wrapping-add-i64 d.base off-cons-cursor) seq
+
+-- | Create a `SequenceBarrier` tracking `gating-addrs` (upstream atomic
+-- `I64` cursor addresses) on `d`. Pass `Nil` for a top-level consumer that
+-- gates directly on producer slot publication.
+barrier-new: Disruptor -> list/List I64 -> SequenceBarrier
+barrier-new d gating-addrs = SequenceBarrier d gating-addrs
+
+min-gating-loop: list/List I64 -> I64 -> [MVar] I64
+min-gating-loop addrs acc = case addrs of
+  list/Nil -> acc
+  list/Cons addr rest -> do
+    v <- load-acquire-i64 addr
+    let next = if lt-i64 v acc then v else acc
+    min-gating-loop rest next
+
+-- | Compute the minimum sequence across all upstream gating cursors, bounded
+-- above by `ceiling`.
+barrier-min-gating: SequenceBarrier -> I64 -> [MVar] I64
+barrier-min-gating b ceiling = min-gating-loop b.barrier-gating-addrs ceiling
+
+-- Check if `target-seq` is ready: all upstream gating cursors >= `target-seq`
+-- AND `disruptor-is-available d target-seq`.
+barrier-ready-seq: SequenceBarrier -> I64 -> [MVar] I64
+barrier-ready-seq b target-seq = do
+  let d = b.barrier-disruptor
+  upper <- case b.barrier-gating-addrs of
+    list/Nil -> wrapping-add-i64 target-seq (wrapping-sub-i64 d.cap 1)
+    list/Cons _ _ -> barrier-min-gating b 9223372036854775807
+  if lt-i64 upper target-seq then wrapping-sub-i64 target-seq 1 else highest-published d target-seq upper
+
+#[diverges]
+dekker-wait-wake: SequenceBarrier -> I64 -> [MVar] I64
+dekker-wait-wake b target-seq = do
+  let d = b.barrier-disruptor
+  let parked-addr = wrapping-add-i64 d.base off-parked-flag
+  let wake-addr = wrapping-add-i64 d.base off-wake-flag
+  -- SeqCst Dekker phase 1: publish `consumer_parked = 1` + SeqCst fence
+  _ <- store-seqcst-i64 parked-addr 1
+  _ <- fence-seqcst
+  -- SeqCst Dekker phase 2: re-check condition before parking
+  r1 <- barrier-ready-seq b target-seq
+  case ge-i64 r1 target-seq of
+    True -> do
+      _ <- store-seqcst-i64 parked-addr 0
+      _ <- store-seqcst-i64 wake-addr 0
+      r1
+    False ->
+      -- Spin/yield until producer sets `wake-flag` (guaranteed by Dekker)
+      dekker-park-loop b target-seq parked-addr wake-addr
+
+#[diverges]
+dekker-park-loop: SequenceBarrier -> I64 -> I64 -> I64 -> [MVar] I64
+dekker-park-loop b target-seq parked-addr wake-addr = do
+  woke <- load-seqcst-i64 wake-addr
+  r <- barrier-ready-seq b target-seq
+  case ge-i64 r target-seq of
+    True -> do
+      _ <- store-seqcst-i64 parked-addr 0
+      _ <- store-seqcst-i64 wake-addr 0
+      r
+    False ->
+      case ne-i64 woke 0 of
+        True -> do
+          _ <- store-seqcst-i64 wake-addr 0
+          _ <- store-seqcst-i64 parked-addr 0
+          dekker-wait-wake b target-seq
+        False -> do
+          _ <- cpu-pause
+          dekker-park-loop b target-seq parked-addr wake-addr
+
+#[diverges]
+adaptive-spin-then-park: SequenceBarrier -> I64 -> U64 -> [MVar] I64
+adaptive-spin-then-park b target-seq rem-spins = do
+  r <- barrier-ready-seq b target-seq
+  case ge-i64 r target-seq of
+    True -> r
+    False ->
+      case eq-u64 rem-spins 0 of
+        True -> dekker-wait-wake b target-seq
+        False -> do
+          _ <- cpu-pause
+          adaptive-spin-then-park b target-seq (wrapping-sub-u64 rem-spins 1)
+
+#[diverges]
+spin-barrier-loop: SequenceBarrier -> WaitStrategy -> I64 -> [MVar] I64
+spin-barrier-loop b strat target-seq = do
+  r <- barrier-ready-seq b target-seq
+  case ge-i64 r target-seq of
+    True -> r
+    False -> do
+      _ <- wait-strategy-pause strat
+      spin-barrier-loop b strat target-seq
+
+-- | Wait according to `strat` until `target-seq` is both published in the
+-- Disruptor and cleared by all upstream gating cursors in `b`. Returns the
+-- highest contiguous available sequence `>= target-seq`.
+#[diverges]
+barrier-wait-for: SequenceBarrier -> WaitStrategy -> I64 -> [MVar] I64
+barrier-wait-for b strat target-seq = case strat of
+  AdaptivePark spins -> adaptive-spin-then-park b target-seq spins
+  _ -> spin-barrier-loop b strat target-seq

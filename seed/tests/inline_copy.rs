@@ -16,7 +16,7 @@ use cinch::core::{
 use cinch::simplify::{simplify, SimplifyOptions};
 
 fn gid(name: &str) -> GlobalId {
-    GlobalId(name.to_string())
+    GlobalId::from_interned(name.into())
 }
 
 fn unit(name: &str, params: Vec<Class>, body: Core) -> FnDef {
@@ -50,7 +50,7 @@ fn case_bearing_callee() -> FnDef {
         Core::Case {
             scrut: Box::new(Core::Var(LocalId(0))),
             alts: vec![CAlt::new(
-                CPat::Con { tag: 0, fields: vec![LocalId(1)], classes: vec![] },
+                CPat::Con { tag: 0, fields: vec![LocalId(1)].into(), classes: vec![].into() },
                 Core::Var(LocalId(1)),
             )],
         },
@@ -161,7 +161,7 @@ fn benefit_field_projector_copies_at_unknown_sites_and_preserves_ownership() {
     assert_eq!(report.inlined, 2, "both unknown product arguments take the field read");
     assert_eq!(report.benefit.refused_fold, 0);
     let body = &p.fns[2].body;
-    assert!(!format!("{body:?}").contains("path-to-string"), "a projector call survived: {body:?}");
+    assert!(!format!("{body:?}").contains("to-string"), "a projector call survived: {body:?}");
     cinch::rc::insert_closed(p, &TargetProfile::native())
         .expect("both owned field reads retain their live payload and release unused owners");
 }
@@ -177,7 +177,7 @@ fn benefit_field_projector_keeps_computed_argument_order() {
     projector.body = Core::Case {
         scrut: Box::new(Core::Var(LocalId(0))),
         alts: vec![CAlt::new(
-            CPat::Con { tag: 0, fields: vec![LocalId(2)], classes: vec![] },
+            CPat::Con { tag: 0, fields: vec![LocalId(2)].into(), classes: vec![].into() },
             Core::Var(LocalId(2)),
         )],
     };

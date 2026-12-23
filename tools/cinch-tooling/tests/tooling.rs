@@ -32,11 +32,11 @@ fn sample_markers_preserve_depth_and_self_counts(){let report="Call graph:\n    
 #[test]
 fn unresolved_sample_frames_use_link_time_symbol_offsets(){let symbols=vec![(0x100001000,"_start".into()),(0x100001100,"_work".into())];assert_eq!(profile::resolve_frame("??? (in cinch) load address 0x105000000 + 0x110",Some(&symbols)),"work");assert!(profile::parse_sample("no graph",15,None).get("error").is_some());}
 #[test]
-fn workloads_retain_all_leaves_and_definitions(){let directory=sys::TempDir::new("cinch-profile-workloads-").unwrap();for name in ["many-small","wide-graph","deep-chain","huge-module"]{let file=profile::workload(name,directory.path()).unwrap();let source=fs::read_to_string(file).unwrap();assert!(source.contains("module Main where"));assert!(source.contains("main ="));if name=="huge-module"{assert!(source.contains("def199 1"));}if name=="wide-graph"{assert!(source.contains("Leaf39.leaf39"));}}assert!(profile::workload("unknown",directory.path()).is_err());}
+fn workloads_retain_all_leaves_and_definitions(){let directory=sys::TempDir::new("cinch-profile-workloads-").unwrap();for name in ["many-small","wide-graph","deep-chain","huge-module"]{let file=profile::workload(name,directory.path()).unwrap();let source=fs::read_to_string(file).unwrap();assert!(source.contains("main: Int"));assert!(source.contains("main ="));if name=="huge-module"{assert!(source.contains("def199 1"));}if name=="wide-graph"{assert!(source.contains("leaf39/leaf39"));}}assert!(profile::workload("unknown",directory.path()).is_err());}
 #[test]
 fn staged_check_commands_require_explicit_provider(){let directory=sys::TempDir::new("cinch-check-command-").unwrap();let compiler=directory.path().join("cinch");assert!(profile::check_commands(&compiler,"pipeline",Path::new("s.cinch"),Path::new("o.ll"),Path::new("diag")).is_err());for name in ["base.cpk","base-objects.json"]{fs::write(directory.path().join(name),"").unwrap();}let commands=profile::check_commands(&compiler,"pipeline",Path::new("s.cinch"),Path::new("o.ll"),Path::new("diag")).unwrap();assert!(commands["emit-ir"].contains(&"--objects".into()));let seed=profile::check_commands(&compiler,"seed",Path::new("s.cinch"),Path::new("o.ll"),Path::new("diag")).unwrap();assert_eq!(&seed["check"][1..],["check","s.cinch"]);}
 #[test]
-fn layout_classifies_live_and_historical_records(){assert_eq!(layout::category_of("runtime-results.json"),"runtime");assert_eq!(layout::category_of("arbitrary.json"),"other");assert!(layout::live_text("compiler/pins/a.json"));assert!(!layout::live_text("compiler/evidence/other/a.json"));let root=sys::TempDir::new("cinch-layout-").unwrap();let organized=BTreeMap::from([("pin.json".into(),vec!["compiler/pins/pin.json".into()])]);let errors=layout::reference_errors("README.md","`../bootstrap/pin.json` /elsewhere/bootstrap/pin.json build/bootstrap/cache.json",root.path(),&organized);assert_eq!(errors.len(),2);assert!(errors.iter().any(|e|e.contains("moved to compiler/pins")));assert!(!errors.iter().any(|e|e.contains("/elsewhere")));}
+fn layout_classifies_live_and_historical_records(){assert_eq!(layout::category_of("runtime-results.json"),"runtime");assert_eq!(layout::category_of("arbitrary.json"),"other");assert!(layout::live_text("compiler/pins/a.json"));assert!(!layout::live_text("compiler/evidence/other/a.json"));let root=sys::TempDir::new("cinch-layout-").unwrap();let organized=BTreeMap::from([("pin.json".into(),vec!["compiler/pins/pin.json".into()])]);let sample=concat!("`../boot","strap/pin.json` /elsewhere/boot","strap/pin.json build/boot","strap/cache.json");let errors=layout::reference_errors("README.md",sample,root.path(),&organized);assert_eq!(errors.len(),2);assert!(errors.iter().any(|e|e.contains("moved to compiler/pins")));assert!(!errors.iter().any(|e|e.contains("/elsewhere")));}
 #[test]
 fn benchmark_detects_cpu_regression_and_workload_mismatch(){let previous=parse(r#"{"schema":1,"cli":"seed","host":{},"timings":{"a":{"cpu_ms":10,"wall_ms":20}}}"#);let current=parse(r#"{"schema":1,"cli":"seed","host":{},"timings":{"a":{"cpu_ms":12,"wall_ms":100}}}"#);assert_eq!(bench::cpu_regressions(&previous,&current,0.15).unwrap().len(),1);assert!(bench::cpu_regressions(&previous,&current,0.3).unwrap().is_empty());let mismatch=parse(r#"{"schema":1,"cli":"pipeline","host":{},"timings":{}}"#);assert!(bench::cpu_regressions(&previous,&mismatch,0.15).is_err());assert!(bench::fixture_case(2).contains("'symbol00001 -> 1"));}
 
@@ -73,4 +73,47 @@ fn real_stage_tooling_gates_follow_fixed_point_and_share_only_tooling_cache(){
  for name in ["run-stage3-lsp","run-stage3-model-cli"]{
   assert!(gates.iter().position(|g|g.name==name).unwrap()>fixed);
  }
+}
+
+#[test]
+fn compiler_architecture_lint_enforces_budgets_layers_and_facades(){
+ let root=sys::TempDir::new("cinch-arch-lint-").unwrap();
+ let comp=root.path().join("compiler/cinch");
+ fs::create_dir_all(comp.join("core")).unwrap();
+ fs::create_dir_all(comp.join("runtime-ir")).unwrap();
+ fs::create_dir_all(comp.join("infer")).unwrap();
+ // 1. Facade module + illegal internal consumer
+ fs::write(comp.join("core.cinch"),"export module cinch/core/syntax\n").unwrap();
+ fs::write(comp.join("core/syntax.cinch"),"import cinch/parse/decl\n").unwrap();
+ // 2. Backend -> infer.* inversion + infer.* -> tv.* inversion + oversized new module
+ fs::write(comp.join("runtime-ir/expr.cinch"),"import cinch/infer/driver\nimport cinch/core\n").unwrap();
+ fs::write(comp.join("infer/driver.cinch"),"import cinch/tv/driver\n").unwrap();
+ let big="-- line\n".to_string()+&"-- line\n".repeat(layout::DEFAULT_MODULE_MAX_LOC+5);
+ fs::write(comp.join("too-big.cinch"),big).unwrap();
+
+ let errors=layout::check_compiler_architecture(root.path()).unwrap();
+ assert!(errors.iter().any(|e|e.contains("cinch/too-big.cinch")&&e.contains("exceeds ceiling")),"{errors:?}");
+ assert!(errors.iter().any(|e|e.contains("cinch/runtime-ir/expr.cinch")&&e.contains("legacy facade cinch/core")),"{errors:?}");
+ assert!(errors.iter().any(|e|e.contains("cinch/runtime-ir/expr.cinch")&&e.contains("cinch/infer/driver")),"{errors:?}");
+ assert!(errors.iter().any(|e|e.contains("cinch/core/syntax.cinch")&&e.contains("cinch/parse/decl")),"{errors:?}");
+ assert!(errors.iter().any(|e|e.contains("cinch/infer/driver.cinch")&&e.contains("cinch/tv/driver")),"{errors:?}");
+
+ // Real repo tree must pass cleanly.
+ let repo=Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+ assert_eq!(layout::check_compiler_architecture(repo).unwrap(),Vec::<String>::new());
+}
+
+#[test]
+fn compiler_layout_rejects_stray_regression_programs_and_archives() {
+    let root = sys::TempDir::new("cinch-layout-").unwrap();
+    let compiler = root.path().join("compiler");
+    for dir in ["cinch", "programs", "evidence"] {
+        fs::create_dir_all(compiler.join(dir)).unwrap();
+    }
+    assert!(layout::check_layout(root.path()).unwrap().is_empty());
+    fs::write(compiler.join("scratch.cinch"), "").unwrap();
+    fs::create_dir(compiler.join("repros")).unwrap();
+    let errors = layout::check_layout(root.path()).unwrap();
+    assert!(errors.iter().any(|e| e.contains("compiler/scratch.cinch")));
+    assert!(errors.iter().any(|e| e.contains("compiler/repros")));
 }

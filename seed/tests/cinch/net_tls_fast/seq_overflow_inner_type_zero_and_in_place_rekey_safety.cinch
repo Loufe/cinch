@@ -1,0 +1,78 @@
+
+import crypto/tls (Aes128GcmSha256, SeqOverflow, max-record-seq, record-seal)
+import data/bool
+import data/bytes
+import data/machine
+import data/nat
+import data/result
+import engine/types
+import net/tls/fast (
+  aead-key-seq, aead-key-set-seq, fast-max-seq, record-ok, record-addr, conn-from-keys,
+  fast-conn-destroy, fast-conn-is-valid, conn-tx-key, conn-rx-key, fast-conn-seal-in-place,
+  fast-conn-open-in-place, conn-update-tx-key, conn-update-rx-key)
+import prim/atomic
+
+main: [IO, MVar] Int
+main =
+  let key1 = from-u8s [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16] in
+  let iv1 = from-u8s [0x10,0x20,0x30,0x40,0x50,0x60,0x70,0x80,0x90,0xa0,0xb0,0xc0] in
+  let key2 = from-u8s [16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1] in
+  let iv2 = from-u8s [0xc0,0xb0,0xa0,0x90,0x80,0x70,0x60,0x50,0x40,0x30,0x20,0x10] in
+  -- 1. Crypto.Tls refuses seq == 2^64 - 1 (TlsSeqOverflow) and inner-type == 0
+  let pt = from-u8s [0x41, 0x42, 0x43, 0x44] in
+  case record-seal Aes128GcmSha256 key1 iv1 max-record-seq 23 pt of
+    Ok _ -> 1
+    Err SeqOverflow ->
+      case record-seal Aes128GcmSha256 key1 iv1 0 0 pt of
+        Ok _ -> 2
+        Err _ -> do
+          -- 2. Net.Tls.Fast refuses inner-type == 0 and seq == 2^64 - 1
+          dma <- engine-dma-alloc 4096 4096
+          case eq-u64 dma 0 of
+            True -> 3
+            False -> do
+              let rec = wrapping-u64-to-i64 dma
+              conn <- conn-from-keys Aes128GcmSha256 key1 iv1 key1 iv1
+              case not (fast-conn-is-valid conn) of
+                True -> do
+                  _ <- engine-dma-free dma 4096
+                  4
+                False -> do
+                  _ <- raw-store-u32 (wrapping-add-i64 rec 5) 0x44434241
+                  bad-type <- fast-conn-seal-in-place conn rec 4 0
+                  case ne-u32 bad-type 0 of
+                    True -> do
+                      _ <- fast-conn-destroy conn
+                      _ <- engine-dma-free dma 4096
+                      5
+                    False -> do
+                      let tx = conn-tx-key conn
+                      let rx = conn-rx-key conn
+                      _ <- aead-key-set-seq tx fast-max-seq
+                      _ <- aead-key-set-seq rx fast-max-seq
+                      bad-seq-seal <- fast-conn-seal-in-place conn rec 4 23
+                      bad-seq-open <- fast-conn-open-in-place conn rec 26
+                      case ne-u32 bad-seq-seal 0 || record-ok bad-seq-open of
+                        True -> do
+                          _ <- fast-conn-destroy conn
+                          _ <- engine-dma-free dma 4096
+                          6
+                        False -> do
+                          -- 3. In-place KeyUpdate rotates keys and resets seq to 0 cleanly
+                          u1 <- conn-update-tx-key conn key2 iv2
+                          u2 <- conn-update-rx-key conn key2 iv2
+                          s-tx <- aead-key-seq tx
+                          s-rx <- aead-key-seq rx
+                          _ <- raw-store-u32 (wrapping-add-i64 rec 5) 0x55667788
+                          wlen <- fast-conn-seal-in-place conn rec 4 23
+                          opened <- fast-conn-open-in-place conn rec wlen
+                          got <- raw-load-u32 (record-addr opened)
+                          _ <- fast-conn-destroy conn
+                          _ <- engine-dma-free dma 4096
+                          if not u1 || not u2 then 7
+                            else if ne-u64 s-tx 0 || ne-u64 s-rx 0 then 8
+                            else if ne-u32 wlen 26 then 9
+                            else if not (record-ok opened) then 10
+                            else if ne-u32 got 0x55667788 then 11
+                            else 0
+    Err _ -> 12
