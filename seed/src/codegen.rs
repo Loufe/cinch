@@ -18597,6 +18597,10 @@ impl CoreEmitter<'_, '_> {
                         if !self.has_local_alloca
                             && self.trmc.is_none()
                             && !self.reg.tailcc.contains(&self.unit)
+                            // A C caller cannot musttail into a tailcc body,
+                            // even with identical word signatures. Let the
+                            // ordinary call below retain the callee's convention.
+                            && !self.reg.tailcc.contains(&unit)
                             && self.reg.elfv1_tail_groups.as_ref().is_none_or(|groups| {
                                 self.width <= 8
                                     && groups.get(&self.unit).is_some_and(|group| groups.get(&unit) == Some(group))
