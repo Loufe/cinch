@@ -10,6 +10,7 @@ import crypto/tls (config-default)
 import crypto/tls as crypto-tls
 import data/bool
 import data/bytes
+import data/bytes-builder (BytesBuilder, with-capacity, push-bytes, finish)
 import data/bytes/build as build
 import data/cookie-jar (CookieJar, cookies-url, set-cookies-url)
 import data/list
@@ -344,19 +345,18 @@ accept-loop cfg accept-fn hdl total = case accept-fn of
 -- | Serve one or more HTTP/1.1 requests directly from an in-memory wire byte buffer,
 -- returning the concatenated wire response bytes and total requests served.
 serve-bytes: Config -> Bytes -> Handler -> [IO] Result Error (Bytes, Nat)
-serve-bytes cfg input hdl = serve-bytes-loop cfg input hdl Nil 0
+serve-bytes cfg input hdl = serve-bytes-loop (len input + 1) cfg input hdl (with-capacity 256) 0
 
--- | Tail-recursive in-memory wire buffer serving loop.
-#[diverges]
-serve-bytes-loop: Config -> Bytes -> Handler -> List Bytes -> Nat -> [IO] Result Error (Bytes, Nat)
-serve-bytes-loop cfg buf hdl out-acc served =
+-- | Tail-recursive in-memory wire buffer serving loop writing responses into a `%1`-linear `BytesBuilder`.
+serve-bytes-loop: Nat -> Config -> Bytes -> Handler -> BytesBuilder %1 -> Nat -> [IO] Result Error (Bytes, Nat)
+serve-bytes-loop fuel cfg buf hdl out-bb served =
   let max-req = cfg-max-requests cfg in
-  if len buf == 0 || (max-req > 0 && served >= max-req) then
-    Ok (build/concat (reverse out-acc), served)
+  if fuel == 0 || len buf == 0 || (max-req > 0 && served >= max-req) then
+    Ok (finish out-bb, served)
   else case parse-request-limit (cfg-max-head cfg) (cfg-max-body cfg) buf of
     Err pe ->
       let err-resp = resp-with-header (proto-error-response pe) "Connection" "close" in
-      Ok (build/concat (reverse (Cons (render-response err-resp) out-acc)), served)
+      Ok (finish (push-bytes out-bb (render-response err-resp)), served)
     Ok (req, used) -> do
       resp0 <- run-handler hdl req
       let next-served = served + 1
@@ -366,9 +366,10 @@ serve-bytes-loop cfg buf hdl out-acc served =
             || (max-req > 0 && next-served >= max-req))
       let resp1 = finalize-response req resp0 closing
       let wire = render-response-for (req-method req) resp1
+      let next-bb = push-bytes out-bb wire
       let rest = slice-bytes buf used (len buf)
-      if closing then Ok (build/concat (reverse (Cons wire out-acc)), next-served)
-        else serve-bytes-loop cfg rest hdl (Cons wire out-acc) next-served
+      if closing then Ok (finish next-bb, next-served)
+        else serve-bytes-loop (fuel - 1) cfg rest hdl next-bb next-served
 
 -- ---------------------------------------------------------------------
 -- TCP Listener serving over Effect.Net.
