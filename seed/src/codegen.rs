@@ -18597,6 +18597,10 @@ impl CoreEmitter<'_, '_> {
                         if !self.has_local_alloca
                             && self.trmc.is_none()
                             && !self.reg.tailcc.contains(&self.unit)
+                            // A C caller cannot musttail into a tailcc body,
+                            // even with identical word signatures. Let the
+                            // ordinary call below retain the callee's convention.
+                            && !self.reg.tailcc.contains(&unit)
                             && self.reg.elfv1_tail_groups.as_ref().is_none_or(|groups| {
                                 self.width <= 8
                                     && groups.get(&self.unit).is_some_and(|group| groups.get(&unit) == Some(group))
@@ -21502,6 +21506,23 @@ int main(void) {{
                 && ir.contains("musttail call tailcc i64 @\"T.ping#cc\""),
             "mutual tail calls must be tail-marked:\n{ir}"
         );
+    }
+
+    #[test]
+    fn lent_worker_calls_a_tailcc_body_with_its_declared_convention() {
+        // A lending worker uses the C convention, even on targets where
+        // the cycle it calls uses tailcc. Both signatures are one word.
+        let forward = |id, dest| fndef(id, &["x"], app(g(dest), vec![v(0)]));
+        let mut prog = main_prog(
+            vec![forward("T.lend", "T.ping"), forward("T.ping", "T.pong"), forward("T.pong", "T.ping")],
+            app(g("T.lend"), vec![n(0)]),
+        );
+        prog.lent_entries.insert("T.lend".into(), crate::core::LentEntry::Local);
+        let ir = emit(&prog).expect("emit");
+        let body = ir.split("define i64 @\"T.lend#tail\"").nth(1)
+            .and_then(|r| r.split("\n}\n").next()).expect("C worker");
+        assert!(body.contains("call tailcc i64 @\"T.ping#cc\""), "{body}");
+        assert!(!body.contains("musttail"), "{body}");
     }
 
     #[test]
