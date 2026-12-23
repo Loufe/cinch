@@ -2,7 +2,7 @@ import algebra/semigroup
 import cinch/ast (DInlineHint, Decl)
 import cinch/core/ops (CoreClause, CoreDefinition)
 import cinch/core/syntax (
-  CAlternative, CApply, CApplyEff, CCase, CGuard, CIf, CLambda, CLet, CLocal, CMethod, CPAs,
+  CChar, CInt, CString, CSymbol, CUnit, CAlternative, CApply, CApplyEff, CCase, CGuard, CIf, CLambda, CLet, CLocal, CMethod, CPAs,
   CPConstructor, CPField, CPTuple, CPVar, CPrimitive, CQualifiedUse, CRecursiveFunctions,
   CRecursiveValues, CTuple, CUse, CoreData, CorePattern, CoreTerm, NicheData, PolyNicheData,
   TransparentData, UnboxedData, ValueData, core-data-constructors, core-data-layout,
@@ -22,7 +22,7 @@ import cinch/type/syntax (
 import data/bool as bool
 import data/hash-map (HashMap, empty)
 import data/hash-map as hash-map
-import data/list (any, elem, foldl, length-nat)
+import data/list (all, any, elem, foldl, length-nat)
 import data/list as list
 import data/nat (to-int)
 import text/lex/token (Span)
@@ -205,30 +205,23 @@ collect-local-uses-list terms acc = case terms of
   [] -> acc
   first : rest -> collect-local-uses-list rest (collect-local-uses first acc)
 
+-- Reuse may descend into any child. Constructing just the outer cell
+-- gives no guarantee about the tail of a list or the fields of a tuple.
+#[diverges]
 is-fresh-unique-core: CoreTerm -> Bool
 is-fresh-unique-core term =
   let (head, args) = unwrap-core-app term [] in
   case head of
-    CUse _ _ _ "constructor" _ -> True
-    CQualifiedUse _ _ _ "constructor" _ _ -> True
-    CTuple _ _ _ -> True
+    CUse _ _ _ "constructor" _ -> all is-fresh-unique-core args
+    CQualifiedUse _ _ _ "constructor" _ _ -> all is-fresh-unique-core args
     other -> case term of
-      CTuple _ _ _ -> True
-      other2 -> case args of
-        [] -> case term of
-          CLocal _ _ _ _ _ -> False
-          CApply _ _ _ _ -> False
-          CApplyEff _ _ _ _ _ -> False
-          CIf _ _ _ _ _ -> False
-          CCase _ _ _ _ -> False
-          CLet _ _ _ _ _ _ _ -> False
-          CGuard _ _ _ _ -> False
-          CMethod _ _ _ _ _ _ _ -> False
-          CPrimitive _ _ op _ -> core-allocating-prim op
-          CUse _ _ _ role _ -> role == "constructor"
-          CQualifiedUse _ _ _ role _ _ -> role == "constructor"
-          other3 -> True
-        _ -> False
+      CTuple _ _ fields -> all is-fresh-unique-core (core-args-list fields)
+      CInt _ _ _ -> True
+      CChar _ _ _ -> True
+      CString _ _ _ -> True
+      CSymbol _ _ _ -> True
+      CUnit _ _ -> True
+      _ -> False
 
 uses-in-other-args: Nat -> Nat -> list/List CoreTerm -> Nat -> Bool
 uses-in-other-args target self-idx args idx = case args of
@@ -522,9 +515,9 @@ check-bounded-reused-arg: Span -> String -> Nat -> String -> Nat -> CallArgKind 
 check-bounded-reused-arg sp def-name cap callee arg-idx kind st = case kind of
   ArgFreshUnique -> st
   ArgUniqueLocal _ -> st
-  ArgParam _ _ True -> st
-  ArgParam _ pname False ->
-    add-error sp ("`#[alloc \"bounded(" <> int-to-string (to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: argument " <> int-to-string (to-int arg-idx) <> " (`" <> pname <> "`) passed to `#[alloc(\"in-place\")]` callee `" <> callee <> "` may be shared (unrestricted parameter)") st
+  ArgParam _ pname is-linear ->
+    let reason = if is-linear then "single use does not exclude caller aliases" else "unrestricted parameter" in
+    add-error sp ("`#[alloc \"bounded(" <> int-to-string (to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: argument " <> int-to-string (to-int arg-idx) <> " (`" <> pname <> "`) passed to `#[alloc(\"in-place\")]` callee `" <> callee <> "` may be shared (" <> reason <> ")") st
   ArgAliased vname ->
     add-error sp ("`#[alloc \"bounded(" <> int-to-string (to-int cap) <> ")\"]` on " <> def-name <> " asserts bounded allocation: argument " <> int-to-string (to-int arg-idx) <> " (`" <> vname <> "`) passed to `#[alloc(\"in-place\")]` callee `" <> callee <> "` is shared/aliased") st
   ArgCallResult inner ->
