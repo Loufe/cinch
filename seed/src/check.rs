@@ -4131,8 +4131,8 @@ fn ev_bind_yielding(
     // On ordinary return the continuation is applied to precisely the
     // locals already in scope. Keep a direct self edge visible to guarded
     // tail lowering, including its original status check. Capture still
-    // uses the outlined copy. Only open a single call, never a sequence
-    // of further yielding binds (which would duplicate their suffixes).
+    // uses the outlined copy. Follow the ordinary edge of a previous
+    // bind's status check, leaving both abnormal exits intact.
     // A trace site on the abort edge still propagates immediately. Keep
     // the whole guard in lb so later tail lowering can count these calls.
     let propagates = |exit: &C| match exit {
@@ -4142,17 +4142,34 @@ fn ev_bind_yielding(
                 if matches!(head.as_ref(), C::Prim(PrimOp::Ev { op: EvOp::TraceSite, .. }))),
         _ => false,
     };
-    let call = match &lb {
-        C::Let(result, _, rhs, guard)
-            if matches!(guard.as_ref(), C::Let(_, Class::Raw, _, branch)
-                if matches!(branch.as_ref(), C::If(_, yes, no)
-                    if propagates(&yes.body)
-                        && matches!(no.body.as_ref(), C::Var(v) if v == result))) =>
+    let mut call = &lb;
+    while let C::Let(result, _, rhs, rest) = call {
+        // A result guarded by a propagation check is a tail return.
+        if matches!(rest.as_ref(), C::Let(_, Class::Raw, _, branch)
+            if matches!(branch.as_ref(), C::If(_, yes, no)
+                if propagates(&yes.body)
+                    && matches!(no.body.as_ref(), C::Var(v) if v == result)))
         {
-            rhs.as_ref()
+            call = rhs;
+            break;
         }
-        other => other,
-    };
+        // A yielding bind checks status == 0 before continuing normally.
+        // Look through just this generated test, never a user branch.
+        if matches!(rhs.as_ref(), C::App(head, _)
+            if matches!(head.as_ref(), C::Prim(PrimOp::Ev { op: EvOp::IsYielding, .. })))
+        {
+            if let C::If(test, yes, _) = rest.as_ref() {
+                if matches!(test.as_ref(), C::App(head, args)
+                    if matches!(head.as_ref(), C::Prim(PrimOp::Cmp { ty: Scalar::I64, op: CmpOp::Eq }))
+                        && matches!(args.as_slice(), [C::Var(id), C::Int(0)] if id == result))
+                {
+                    call = &yes.body;
+                    continue;
+                }
+            }
+        }
+        call = rest;
+    }
     let recursive = matches!(call, C::App(head, _)
         if matches!(head.as_ref(), C::Global(id, _) if Some(id) == cx.unit.as_ref()));
     let direct_call = if recursive {
