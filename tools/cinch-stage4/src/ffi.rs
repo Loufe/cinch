@@ -70,6 +70,7 @@ pub unsafe extern "C" fn cinch_stage4_compile_dir(
     let tok = lex_and_split_cpu(&slab);
     let ast = parse_all_decls_parallel(&tok);
     let (mut hdr, mut core) = check_and_lower_all(&slab, &tok, &ast);
+    if core.byte_literal_error.is_some() { return -7; }
     let (mut cslab, _mslab) = rayon::join(
         || build_and_check_classes(&tok, &ast, &hdr),
         || analyze_matches_and_specialize(&tok, &ast, &hdr, &core),
@@ -210,6 +211,7 @@ pub unsafe extern "C" fn cinch_stage4_jit_eval_i64(
     let tok = lex_and_split_cpu(&slab);
     let ast = parse_all_decls_parallel(&tok);
     let (hdr, core) = check_for_codegen(&slab, &tok, &ast);
+    if core.byte_literal_error.is_some() { return -7; }
     let ir = lower_and_analyze_ir_with_src(&core, slab.bytes.as_slice());
     let h = fnv1a(entry.as_bytes());
 
