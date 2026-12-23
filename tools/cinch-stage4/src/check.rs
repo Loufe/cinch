@@ -7,6 +7,8 @@
 //! - Wave 1: All ~28,496 function/value bodies checked and lowered to flat SoA `CoreSlab`
 //!   simultaneously across 18 CPU cores using reusable thread-local `LocalCellStore`s!
 
+mod byte_literals;
+
 use crate::ast_slab::*;
 use crate::core_slab::*;
 use crate::cpu_lex::CpuTokenSlab;
@@ -48,6 +50,7 @@ const H_TY_U128: u64 = fnv1a(b"U128");
 const H_TY_U64: u64 = fnv1a(b"U64");
 const H_TY_U32: u64 = fnv1a(b"U32");
 const H_TY_U16: u64 = fnv1a(b"U16");
+const H_TY_BYTES: u64 = fnv1a(b"Bytes");
 const H_TY_U8: u64 = fnv1a(b"U8");
 const H_TY_NAT: u64 = fnv1a(b"Nat");
 const H_TY_FLOAT: u64 = fnv1a(b"Float");
@@ -431,7 +434,9 @@ fn count_ast_type_arrows(ast: &AstSlab, node: u32) -> u16 {
 pub(crate) fn prim_type_from_hash(h: u64) -> Option<u32> {
     match h {
         H_TY_INT | H_TY_I64 | H_TY_I32 => Some(TID_INT),
-        H_TY_U64 | H_TY_U32 | H_TY_U16 | H_TY_U8 | H_TY_NAT => Some(TID_UINT),
+        H_TY_U64 | H_TY_U32 | H_TY_U16 | H_TY_NAT => Some(TID_UINT),
+        H_TY_U8 => Some(TID_U8),
+        H_TY_BYTES => Some(TID_BYTES),
         H_TY_I128 | H_TY_U128 => Some(TID_WIDE),
         H_TY_FLOAT | H_TY_F64 | H_TY_F32 => Some(TID_FLOAT),
         H_TY_BOOL => Some(TID_BOOL),
@@ -594,17 +599,7 @@ pub fn build_header_index(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSla
         }
         // Hash both path style (`data/list`) and PascalCase dot segments (`Data.List`)
         mod_name_map.insert(fnv1a(f.mod_name.as_bytes()), f.mod_id);
-        let mut seg_hash = 14695981039346656037u64;
-        let mut path_hash = seg_hash;
-        for part in f.mod_name.split('/') {
-            let bytes = part.as_bytes();
-            path_hash = (path_hash ^ fnv1a(bytes)).wrapping_mul(1099511628211);
-            let mut capitalized = bytes.to_vec();
-            if let Some(first) = capitalized.first_mut() {
-                first.make_ascii_uppercase();
-            }
-            seg_hash = (seg_hash ^ fnv1a(&capitalized)).wrapping_mul(1099511628211);
-        }
+        let [path_hash, seg_hash] = crate::slab::imports::module_hashes(&f.mod_name);
         mod_name_map.insert(path_hash, f.mod_id);
         mod_name_map.insert(seg_hash, f.mod_id);
     }
@@ -1282,6 +1277,7 @@ fn sequence_constructor(scope: &ModuleScope, ast: &AstSlab, tokens: &CpuTokenSla
 
 struct BodyChecker<'a> {
     sequence_success: Option<u32>,
+    checking_byte_element: bool,
     src: &'a [u8],
     tokens: &'a CpuTokenSlab,
     ast: &'a AstSlab,
@@ -1547,7 +1543,7 @@ impl<'a> BodyChecker<'a> {
             &AST_EXPR_VAR => {
                 let name = self.tokens.hash[self.ast.tok[operand] as usize];
                 let binding = self.locals.iter().rev().find(|l| l.name_hash == name)?;
-                if !matches!(self.cells.resolve(binding.ty), TID_INT | TID_UINT) { return None; }
+                if !matches!(self.cells.resolve(binding.ty), TID_INT | TID_UINT | TID_U8) { return None; }
             }
             &AST_EXPR_LIT_INT if self.integer_bits(self.ast.tok[operand]) <= u64::MAX as u128 => {}
             _ => return None,
@@ -1623,6 +1619,14 @@ impl<'a> BodyChecker<'a> {
         let mark = self.locals.len();
         let mut extracts = Vec::new();
         for (&pat, &(slot, ty, mult, _)) in patterns.iter().zip(inputs) {
+            // Constructor matching reads list tags even if no field is bound.
+            if matches!(self.ast.tag.get(pat as usize), Some(&AST_PAT_LIST | &AST_PAT_CON)) {
+                let resolved = self.cells.resolve(ty);
+                let (tag, _, origin) = self.cells.inspect(&self.hdr.global_types, resolved);
+                if tag == TY_LIST && origin != 0 {
+                    self.cells.join_literals(origin, 0);
+                }
+            }
             self.bind_pattern_extracts(pat, ty, mult, slot, &mut extracts, 0);
         }
         let (rhs, guard) = if self.ast.tag.get(rhs as usize) == Some(&AST_EXPR_GUARDED) {
@@ -1633,6 +1637,7 @@ impl<'a> BodyChecker<'a> {
         let (mut cr, tr) = self.check_value_as(rhs, depth + 1, expected_ty);
         self.exit_scope(mark);
         self.chunk.unifications += 1;
+        self.join_literal_types(res_ty, tr);
         let _ = self.cells.unify(&self.hdr.global_types, res_ty, tr, 0);
         let alt_rep = self.cells.core_rep(&self.hdr.global_types, tr);
         cr = self.wrap_extracts(&extracts, cr, alt_rep);
@@ -2003,7 +2008,13 @@ impl<'a> BodyChecker<'a> {
     }
 
     fn check_value_as(&mut self, node: u32, depth: u32, expected_ty: u32) -> (u32, u32) {
-        let (root, ty) = self.check_expr_as(node, depth, expected_ty);
+        let (root, mut ty) = self.check_expr_as(node, depth, expected_ty);
+        if expected_ty == TID_BYTES && ty != TID_BYTES && node != NO_NODE {
+            ty = self.resolve_byte_literal(node, ty);
+        }
+        if self.checking_byte_element && expected_ty == TID_U8 && node != NO_NODE && self.cells.resolve(ty) != TID_U8 {
+            self.byte_error(self.ast.tok[node as usize], "expected a U8 element in Bytes literal");
+        }
         let root = match self.chunk.tag[root as usize] {
             CORE_APP | CORE_GLOBAL | CORE_CTOR => self.close_application(root, ty),
             _ => root,
@@ -2038,7 +2049,10 @@ impl<'a> BodyChecker<'a> {
                 let lo = val as u32;
                 let hi = ((val as u64) >> 32) as u32;
                 let c = self.chunk.push(CORE_LIT_INT, CT_I64, 0, lo, hi);
-                (c, if expected_ty == TID_UINT { TID_UINT } else { TID_INT })
+                if self.checking_byte_element && expected_ty == TID_U8 {
+                    self.validate_byte_token(tok);
+                }
+                (c, if matches!(expected_ty, TID_UINT | TID_U8) { expected_ty } else { TID_INT })
             }
             AST_EXPR_LIT_FLOAT => {
                 let off = self.tokens.off[tok as usize] as usize;
@@ -2211,10 +2225,12 @@ impl<'a> BodyChecker<'a> {
                     }
                 }
                 let (cf, tf) = self.check_expr_as(a, depth + 1, TID_ANY);
-                let arg = if self.ast.tag.get(b as usize) == Some(&AST_EXPR_LIT_INT) {
-                    let head = self.cells.resolve(tf);
-                    let (tag, param, _) = self.cells.inspect(&self.hdr.global_types, head);
-                    let expected = if tag == TY_ARROW { param } else { TID_ANY };
+                let head = self.cells.resolve(tf);
+                let (tag, param, _) = self.cells.inspect(&self.hdr.global_types, head);
+                let expected = if tag == TY_ARROW { self.cells.resolve(param) } else { TID_ANY };
+                let arg = if expected == TID_BYTES {
+                    self.check_value_as(b, depth + 1, expected)
+                } else if self.ast.tag.get(b as usize) == Some(&AST_EXPR_LIT_INT) {
                     self.check_expr_as(b, depth + 1, expected)
                 } else { self.check_expr(b, depth + 1) };
                 self.apply((cf, tf), arg)
@@ -2290,7 +2306,7 @@ impl<'a> BodyChecker<'a> {
                         return (result, TID_BOOL);
                     }
                 }
-                let unsigned = self.cells.resolve(tl) == TID_UINT || self.cells.resolve(tr) == TID_UINT;
+                let unsigned = matches!(self.cells.resolve(tl), TID_UINT | TID_U8) || matches!(self.cells.resolve(tr), TID_UINT | TID_U8);
                 let numeric = if unsigned { TID_UINT } else { tl };
                 let (prim_op, out_ty) = match oh {
                     H_OP_DIV if unsigned => (PRIM_UDIV, numeric),
@@ -2338,6 +2354,9 @@ impl<'a> BodyChecker<'a> {
                 (c, out_ty)
             }
             AST_EXPR_NEG => {
+                if self.checking_byte_element && expected_ty == TID_U8 {
+                    self.byte_error(tok, "integer literal out of range for U8");
+                }
                 let (ci, ti) = self.check_expr(a, depth + 1);
                 let rep = self.cells.core_rep(&self.hdr.global_types, ti);
                 let c = self.chunk.push(CORE_NEG, rep, 0, ci, 0);
@@ -2470,6 +2489,7 @@ impl<'a> BodyChecker<'a> {
                     let (ct, tt) = self.check_value_as(then_ast, depth + 1, expected_ty);
                     let (ce, te) = self.check_value_as(else_ast, depth + 1, expected_ty);
                     self.chunk.unifications += 1;
+                    self.join_literal_types(tt, te);
                     let _ = self.cells.unify(&self.hdr.global_types, tt, te, 0);
                     let rep = self.cells.core_rep(&self.hdr.global_types, tt);
                     let (es, el) = self.chunk.push_extra(&[cc, ct, ce]);
@@ -2554,9 +2574,11 @@ impl<'a> BodyChecker<'a> {
                 }
                 (last_c, last_ty)
             }
+            AST_EXPR_LIST if expected_ty == TID_BYTES => self.byte_literal(a, b, depth),
             AST_EXPR_TUPLE | AST_EXPR_LIST | AST_EXPR_RECORD => {
                 let base = self.scratch.len();
                 let mut elem_ty = TID_ANY;
+                let mut byte_compatible = true;
                 let mut spread = None;
                 if tag == AST_EXPR_RECORD && b > 0 {
                     // Place named record fields into their declared 0-based field slots!
@@ -2583,7 +2605,8 @@ impl<'a> BodyChecker<'a> {
                             } else {
                                 k
                             };
-                            let (ce, te) = self.check_expr(self.ast.data_b[elem as usize], depth + 1);
+                            let field = self.projected_type(expected_ty, fidx).unwrap_or(TID_ANY);
+                            let (ce, te) = self.check_value_as(self.ast.data_b[elem as usize], depth + 1, field);
                             elem_ty = te;
                             if fidx >= slots.len() {
                                 slots.resize(fidx + 1, NO_CORE);
@@ -2611,6 +2634,9 @@ impl<'a> BodyChecker<'a> {
                     for k in 0..(b as usize) {
                         let elem = self.ast.extra[a as usize + k];
                         let (ce, te) = self.check_expr(elem, depth + 1);
+                        if tag == AST_EXPR_LIST && byte_compatible {
+                            byte_compatible = self.is_byte_element(elem, te);
+                        }
                         elem_ty = te;
                         self.scratch.push(ce);
                     }
@@ -2622,9 +2648,7 @@ impl<'a> BodyChecker<'a> {
                     AST_EXPR_LIST => CORE_LIST,
                     _ => CORE_RECORD,
                 };
-                let out_ty = if tag == AST_EXPR_LIST {
-                    self.cells.mk_list(elem_ty)
-                } else if tag == AST_EXPR_RECORD && expected_ty != TID_ANY {
+                let out_ty = if tag == AST_EXPR_RECORD && expected_ty != TID_ANY {
                     expected_ty
                 } else if b == 0 {
                     TID_UNIT
@@ -2633,6 +2657,9 @@ impl<'a> BodyChecker<'a> {
                 };
                 let rep = if b == 0 && tag == AST_EXPR_TUPLE { CT_UNIT } else { CT_PTR };
                 let mut c = self.chunk.push(core_tag, rep, 0, es, el);
+                let out_ty = if tag == AST_EXPR_LIST {
+                    self.cells.literal_list(elem_ty, byte_compatible.then_some(c))
+                } else { out_ty };
                 if let Some((slot, source)) = spread {
                     c = self.chunk.push(CORE_LET, rep, slot, source, c);
                 }
@@ -2674,8 +2701,8 @@ impl<'a> BodyChecker<'a> {
                 (c, self.cells.fresh_var())
             }
             AST_EXPR_ANN => {
-                if let Some(ty @ (TID_INT | TID_UINT | TID_WIDE)) = self.primitive_type(b) {
-                    let (inner, _) = self.check_expr_as(a, depth + 1, ty);
+                if let Some(ty @ (TID_INT | TID_UINT | TID_U8 | TID_WIDE | TID_BYTES)) = self.primitive_type(b) {
+                    let (inner, _) = self.check_value_as(a, depth + 1, ty);
                     return (inner, ty);
                 }
                 let (inner, inferred) = self.check_expr(a, depth + 1);
@@ -3170,6 +3197,7 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                 }
 
                 let mut checker = BodyChecker {
+                    checking_byte_element: false,
                     sequence_success: hdr.sequence_success.get(&info.def_id).copied(),
                     src: src_bytes,
                     tokens,
@@ -3281,6 +3309,9 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
                 let ret_rep = checker.cells.core_rep(&hdr.global_types, body_ty);
                 if !param_extracts.is_empty() {
                     root_core = checker.wrap_extracts(&param_extracts, root_core, ret_rep);
+                }
+                if let Err(tok) = checker.cells.finish_literals(&mut checker.chunk.tag) {
+                    checker.byte_error(tok, "expected Bytes, found a list");
                 }
                 let local_count = checker.next_slot;
                 let effect_mask = checker.effect_mask;
@@ -3461,6 +3492,7 @@ pub fn check_and_lower_all(slab: &SourceSlab, tokens: &CpuTokenSlab, ast: &AstSl
     let nominals = chunks.iter().zip(node_bases).flat_map(|((chunk, _), base)|
         chunk.nominals.iter().map(move |&(node, id)| (base + node, id))).collect();
     let core = CoreSlab {
+        byte_literal_error: chunks.iter().find_map(|(chunk, _)| chunk.byte_literal_error),
         pending_fields, nominals,
         tag,
         rep,
