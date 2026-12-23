@@ -385,28 +385,7 @@ let
         touch -t 200001010000 "$CINCH_SHARED_CACHE"/shard-cache/*.o
       ''}
       cinch-bootstrap hydrate --from ${pins}
-      cinch-bootstrap check -j ${toString jobs} || {
-        ${lib.optionalString (pkgs.stdenv.hostPlatform.system == "x86_64-linux") ''
-          # Retain the original ladder failure. Reproduce the failing frontend
-          # from the exact interface, root requests and source it just read.
-          for name in packed-body total-rules body-scope soa/index; do
-            dir="$out/stage3/modules/cinch__$(echo "$name" | sed 's@/@__@g')"
-            if test -f "$dir/provider.cpk" && test -f "$dir/cinch/$name.cinch"; then
-              (
-                cd "$dir"
-                set -- --emit-object
-                if test -f roots.json; then set -- "$@" --object-roots "$dir/roots.json"; fi
-                set -- "$@" --interfaces "$dir/provider.cpk" --objects "$dir/objects.json" "cinch/$name.cinch" unit.ll - layer.cpk
-                export CINCH_HEAP_LIMIT=2G
-                ${pkgs.gdb}/bin/gdb -nx -batch -iex 'set auto-load off' -ex run -ex 'bt 24' -ex 'x/i $pc' --args "$out/stage2/cinch" "$@" || true
-                CINCH_RC_DEBUG=1 "$out/stage2/cinch" "$@" || true
-              )
-              break
-            fi
-          done
-        ''}
-        exit 1
-      }
+      cinch-bootstrap check -j ${toString jobs}
       ${lib.optionalString (previous != null) ''
         find "$CINCH_SHARED_CACHE/shard-cache" -name '*.o' ! -newer "$TMPDIR/before" -delete
       ''}
