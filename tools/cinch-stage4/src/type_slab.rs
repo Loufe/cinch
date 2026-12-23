@@ -328,6 +328,15 @@ impl LocalCellStore {
         if ta == TY_RIGID || tb == TY_RIGID || ta == TY_ANY || tb == TY_ANY {
             return true;
         }
+        // A declared list consumer fixes the representation of every alias.
+        // List a lowers to TY_APP, while [a] lowers to TY_LIST. Do this before
+        // the permissive mismatch path, which otherwise only raises a warning.
+        if ta == TY_LIST && a2 != 0 && (tb == TY_APP || (tb == TY_LIST && b2 == 0)) {
+            self.join_literals(a2, 0);
+        }
+        if tb == TY_LIST && b2 != 0 && (ta == TY_APP || (ta == TY_LIST && a2 == 0)) {
+            self.join_literals(b2, 0);
+        }
         if ta != tb {
             // Allow polymorphic `TForall` / `TCon` instantiation tolerance during Phase 3 fast-path
             return ta == TY_FORALL || tb == TY_FORALL || ta == TY_CON || tb == TY_CON;

@@ -167,3 +167,10 @@ fn large_byte_literal() {
     std::fs::remove_file(input).unwrap();
     std::fs::remove_file(output).unwrap();
 }
+
+#[test]
+fn rejects_conflicting_literal_layouts_through_aliases_in_either_order() {
+    for case in ["mixed_bytes_first", "mixed_list_first", "mixed_pattern"] {
+        compile(case, &[], Err("expected Bytes, found a list"));
+    }
+}

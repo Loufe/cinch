@@ -1619,6 +1619,14 @@ impl<'a> BodyChecker<'a> {
         let mark = self.locals.len();
         let mut extracts = Vec::new();
         for (&pat, &(slot, ty, mult, _)) in patterns.iter().zip(inputs) {
+            // Constructor matching reads list tags even if no field is bound.
+            if matches!(self.ast.tag.get(pat as usize), Some(&AST_PAT_LIST | &AST_PAT_CON)) {
+                let resolved = self.cells.resolve(ty);
+                let (tag, _, origin) = self.cells.inspect(&self.hdr.global_types, resolved);
+                if tag == TY_LIST && origin != 0 {
+                    self.cells.join_literals(origin, 0);
+                }
+            }
             self.bind_pattern_extracts(pat, ty, mult, slot, &mut extracts, 0);
         }
         let (rhs, guard) = if self.ast.tag.get(rhs as usize) == Some(&AST_EXPR_GUARDED) {
