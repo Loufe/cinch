@@ -37,12 +37,13 @@ fn bare_invocation_and_unknown_flag_print_usage_and_exit_one() {
     let s = Suite::new();
     let bare = bare_run(&s.compiler, s.temp.path(), &[]);
     bare.code(1);
-    bare.has("Usage:");
-    bare.has("--help");
+    assert!(bare.stdout.is_empty(), "{}", bare.stdout);
+    assert!(bare.stderr.contains("Usage:") && bare.stderr.contains("--help"), "{}", bare.stderr);
 
     let bad = bare_run(&s.compiler, s.temp.path(), &["--definitely-unknown-flag"]);
     bad.code(1);
-    bad.has("--help");
+    assert!(bad.stdout.is_empty(), "{}", bad.stdout);
+    assert!(bad.stderr.contains("--help"), "{}", bad.stderr);
 }
 
 #[test]
