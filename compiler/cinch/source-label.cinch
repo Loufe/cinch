@@ -1,0 +1,72 @@
+-- Share bundle names between the grammar scanner and ordinary parser.
+import cinch/soa/index (nat-to-u64-clamped)
+import data/list
+import data/machine (wrapping-add-u64)
+import data/option (Some, None)
+import data/string as string
+import text/scan (
+  string-drop, string-ends-with, string-index-of, string-split-on, string-starts-with, string-strip,
+  string-take
+)
+
+export path-basename, source-section-module-name
+
+strip-prefix-if: String -> String -> String
+strip-prefix-if pref s =
+  if string-starts-with pref s then
+    string-drop (nat-to-u64-clamped (string/length pref)) s
+  else s
+
+strip-suffix-if: String -> String -> String
+strip-suffix-if suf s =
+  let sn = string/length s
+      tn = string/length suf
+  in if sn >= tn && string-ends-with suf s then
+    string-take (nat-to-u64-clamped (sn - tn)) s
+  else s
+
+last-path-segment: List String -> String -> String
+last-path-segment parts fallback = case parts of
+  [] -> fallback
+  [x] -> x
+  _ : rest -> last-path-segment rest fallback
+
+path-basename: String -> String
+path-basename p = last-path-segment (string-split-on "/" p) p
+
+strip-vendor-src: String -> String
+strip-vendor-src s =
+  let after-v = strip-prefix-if "vendor/" s in
+  let after-pkg = case string-index-of "/" after-v of
+        Some idx -> string-drop (wrapping-add-u64 idx 1) after-v
+        None -> after-v in
+  if string-starts-with "src/" after-pkg then strip-prefix-if "src/" after-pkg
+  else after-pkg
+
+source-section-module-name: String -> String -> String
+source-section-module-name entry-base raw =
+  let trimmed = strip-prefix-if "./" (string-strip raw) in
+  let has-lib-prefix =
+        string-starts-with "packages/stdlib/" trimmed
+          || string-starts-with "seed/prelude/" trimmed
+          || string-starts-with "prelude/" trimmed
+          || string-starts-with "src/" trimmed
+          || string-starts-with "compiler/" trimmed
+          || string-starts-with "vendor/" trimmed in
+  if not has-lib-prefix && entry-base /= "" && path-basename trimmed == entry-base then
+    let stem = strip-suffix-if ".cinch" entry-base in
+    if stem == "" then "Main" else stem
+  else
+    let no-root =
+          if string-starts-with "packages/stdlib/" trimmed then strip-prefix-if "packages/stdlib/" trimmed
+          -- Where the base library lived before it became a package; pinned
+          -- library providers built from those revisions still name it so.
+          else if string-starts-with "seed/prelude/" trimmed then strip-prefix-if "seed/prelude/" trimmed
+          else if string-starts-with "prelude/" trimmed then strip-prefix-if "prelude/" trimmed
+          else if string-starts-with "src/" trimmed then strip-prefix-if "src/" trimmed
+          else if string-starts-with "compiler/" trimmed then strip-prefix-if "compiler/" trimmed
+          else if string-starts-with "vendor/" trimmed then strip-vendor-src trimmed
+          else trimmed in
+    let base = strip-suffix-if ".cinch" no-root in
+    if base == "" || string-starts-with "<" base || string-starts-with "/" base then "Main"
+    else base

@@ -407,9 +407,8 @@ fn reachable_sources(dir: &Path, files: &[PathBuf], entry: &Path, profile: &Targ
         return files.to_vec();
     }
     let headers = files.iter().map(|path| {
-        let rel = path.strip_prefix(dir).unwrap_or(path).to_string_lossy().replace('\\', "/");
         let root = project_module_root(dir, entry, path);
-        std::fs::read_to_string(path).ok().and_then(|text| cinch::driver::scan_file_with_root(&text, &rel, &root, profile).ok())
+        std::fs::read_to_string(path).ok().and_then(|text| cinch::driver::scan_file_with_root(&text, &path.to_string_lossy(), &root, profile).ok())
     }).collect::<Vec<_>>();
     let mut providers = HashMap::<&str, Vec<usize>>::new();
     for (index, header) in headers.iter().enumerate() {

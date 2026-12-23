@@ -1,0 +1,908 @@
+import algebra/semigroup
+import cinch/source-label (source-section-module-name)
+import cinch/syntax-island/grammar (
+  SyntaxAliases, SyntaxGrammar, bind-syntax-alias, build-syntax-candidates,
+  parse-syntax-grammar-value
+)
+import cinch/syntax-island/lexical (
+  advance-one-scalar, decode-utf8-at, is-ascii-ws-byte, is-horiz-ws-byte, is-ident-cont-byte,
+  is-ident-start-byte, is-valid-alias-str, is-word-byte, scan-word-end, skip-host-token-bytes,
+  skip-line-comment-bytes, slice-to-str, starts-ascii-at, str-eq, strip-ascii, unescape-source-label
+)
+import data/bytes as w-bytes
+import data/hash-map (HashMap)
+import data/hash-map as hash-map
+import data/json (Json, JBool, JNum, JStr, JArr, JObj, JArrEnd, JObjEnd)
+import data/list (reverse)
+import data/nat (saturating-sub)
+import data/nat as nat
+import data/option (Option, Some, None)
+import data/path as path
+import data/result (Result, Ok, Err)
+import data/string as w-string
+import effect/fs as fs
+import prim/machine (lt-i64)
+
+export ImportSyntaxMatch (..), ModSyntaxTable (..), attr-has-no-macros, bind-module-import-list
+export collect-identifiers-bytes, find-line-start-back, followed-by-module-header
+export mod-syntax-lookup-exact, prescan-module-syntaxes, resolve-module-grammar
+export scan-syntax-decl-block, skip-attr-bracket, skip-horiz-ws-bytes, try-parse-import-syntax
+export try-parse-module-header-named
+
+-- ---------------------------------------------------------------------------
+-- Region & module-scoped source driver
+-- ---------------------------------------------------------------------------
+
+#[decreases(len - pos)]
+collect-identifiers-bytes: Bytes -> Nat -> Nat -> HashMap String Unit -> HashMap String Unit
+collect-identifiers-bytes bs pos len acc =
+  if pos < len && pos < w-bytes/len bs then
+    let b = w-bytes/get bs pos in
+    if is-ident-start-byte b then
+      let end = scan-word-end bs (pos + 1) len in
+      let ident = slice-to-str bs pos end in
+      if end <= pos then acc else collect-identifiers-bytes bs end len (hash-map/insert ident () acc)
+    else collect-identifiers-bytes bs (pos + 1) len acc
+  else acc
+
+skip-horiz-ws-bytes: Bytes -> Nat -> Nat -> Nat
+skip-horiz-ws-bytes bs pos end =
+  if pos < end && pos < w-bytes/len bs && is-horiz-ws-byte (w-bytes/get bs pos) then
+    skip-horiz-ws-bytes bs (pos + 1) end
+  else pos
+
+scan-quoted-path-line: Bytes -> Nat -> Nat -> Option (String, Nat)
+scan-quoted-path-line bs pos end =
+  if pos >= end || pos >= w-bytes/len bs then None
+  else
+    let b = w-bytes/get bs pos in
+    if b == 10 || b == 13 then None
+    else if b == 34 then Some ("", pos + 1)
+    else scan-quoted-path-body bs pos end Nil
+
+#[diverges]
+scan-quoted-path-utf8: Bytes -> Nat -> Nat -> List String -> Option (String, Nat)
+scan-quoted-path-utf8 bs pos end acc =
+  case decode-utf8-at bs pos end of
+    Some (_, next) -> scan-quoted-path-body bs next end (Cons (slice-to-str bs pos next) acc)
+    None -> None
+
+#[diverges]
+scan-quoted-path-body: Bytes -> Nat -> Nat -> List String -> Option (String, Nat)
+scan-quoted-path-body bs pos end acc =
+  if pos >= end || pos >= w-bytes/len bs then None
+  else
+    let b = w-bytes/get bs pos in
+    if b == 10 || b == 13 then None
+    else if b == 34 then Some (w-string/concat-all (reverse acc), pos + 1)
+    else if b == 92 then
+      let p1 = pos + 1 in
+      if p1 < end then
+        if p1 < w-bytes/len bs then
+          let esc = w-bytes/get bs p1 in
+          let rep = if esc == 34 then "\"" else if esc == 92 then "\\" else slice-to-str bs pos (pos + 2) in
+          scan-quoted-path-body bs (pos + 2) end (Cons rep acc)
+        else scan-quoted-path-utf8 bs pos end acc
+      else scan-quoted-path-utf8 bs pos end acc
+    else scan-quoted-path-utf8 bs pos end acc
+
+scan-rest-of-line-empty-or-comment: Bytes -> Nat -> Nat -> Bool
+scan-rest-of-line-empty-or-comment bs pos end =
+  let p = skip-horiz-ws-bytes bs pos end in
+  if p >= end || p >= w-bytes/len bs then True
+  else
+    let b = w-bytes/get bs p in
+    b == 10 || b == 13 || starts-ascii-at bs p end "--"
+
+-- ---------------------------------------------------------------------------
+-- Cinch-authored `syntax <name> where` declarations & module-based imports
+-- ---------------------------------------------------------------------------
+
+data ImportSyntaxMatch
+  | ImpNone: ImportSyntaxMatch
+  | ImpErr: Nat -> String -> ImportSyntaxMatch
+  | ImpOkPath: String -> String -> String -> Nat -> ImportSyntaxMatch
+  -- indent, rel-path, alias, line-end-before-nl
+  | ImpOkModAs: String -> String -> String -> Nat -> ImportSyntaxMatch
+  -- indent, module-name, alias, line-end-before-nl
+  | ImpOkModList: String -> String -> List (String, String) -> Nat -> ImportSyntaxMatch
+  -- indent, module-name, [(syntax-name, alias)], line-end-before-nl
+
+clean-line-end: Bytes -> Nat -> Nat -> Nat
+clean-line-end bs line-start line-end =
+  let last = saturating-sub line-end 1 in
+  if line-end > line-start then
+    if last < w-bytes/len bs then
+      if w-bytes/get bs last == 13 then last else line-end
+    else line-end
+  else line-end
+
+#[decreases(end - pos)]
+parse-import-mod-items: Bytes -> Nat -> Nat -> List (String, String) -> Result (Nat, String) (List (String, String), Nat)
+parse-import-mod-items bs pos end acc =
+  let p0 = skip-horiz-ws-bytes bs pos end in
+  let name-end = scan-word-end bs p0 end in
+  let name = slice-to-str bs p0 name-end in
+  if not (is-valid-alias-str name) then
+    Err (p0, "expected syntax name inside 'import syntax <Module> (...)'")
+  else
+    let p1 = skip-horiz-ws-bytes bs name-end end in
+    let has-as =
+          p1 > name-end && starts-ascii-at bs p1 end "as"
+            && (let a2 = p1 + 2 in a2 < end && a2 < w-bytes/len bs && is-horiz-ws-byte (w-bytes/get bs a2)) in
+    case (if has-as then
+            let p2 = skip-horiz-ws-bytes bs (p1 + 2) end in
+            let al-end = scan-word-end bs p2 end in
+            let al = slice-to-str bs p2 al-end in
+            if is-valid-alias-str al then Ok (al, al-end)
+            else Err (p2, "invalid syntax alias '" <> al <> "' after 'as'")
+          else Ok (name, name-end)) of
+      Err e -> Err e
+      Ok (alias, after-item) ->
+        let p3 = skip-horiz-ws-bytes bs after-item end in
+        if pos <= p3 && p3 < end && p3 < w-bytes/len bs then
+          let b = w-bytes/get bs p3 in
+          if b == 44 then
+            parse-import-mod-items bs (p3 + 1) end (Cons (name, alias) acc)
+          else if b == 41 then
+            Ok (reverse (Cons (name, alias) acc), p3 + 1)
+          else
+            Err (p3, "expected ',' or ')' in 'import syntax <Module> (...)'")
+        else
+          Err (p3, "unterminated '(' in 'import syntax <Module> (...)'")
+
+try-parse-import-syntax: Bytes -> Nat -> Nat -> ImportSyntaxMatch
+try-parse-import-syntax bs line-start end =
+  let p = skip-horiz-ws-bytes bs line-start end in
+  let indent = slice-to-str bs line-start p in
+  if not (starts-ascii-at bs p end "import") then ImpNone
+  else
+    let after-import = p + 6 in
+    if after-import >= end || after-import >= w-bytes/len bs || not (is-horiz-ws-byte (w-bytes/get bs after-import)) then ImpNone
+    else
+      let p-syn = skip-horiz-ws-bytes bs after-import end in
+      if not (starts-ascii-at bs p-syn end "syntax") then ImpNone
+      else
+        let after-syn = p-syn + 6 in
+        if after-syn >= end || after-syn >= w-bytes/len bs || not (is-horiz-ws-byte (w-bytes/get bs after-syn)) then ImpNone
+        else
+          let p-arg = skip-horiz-ws-bytes bs after-syn end in
+          if p-arg >= end || p-arg >= w-bytes/len bs then
+            ImpErr p-arg "expected module name or quoted .syntax.json path after 'import syntax'"
+          else
+            let b0 = w-bytes/get bs p-arg in
+            if b0 == 34 then
+              case scan-quoted-path-line bs (p-arg + 1) end of
+                None -> ImpErr p-arg "unterminated path string in 'import syntax'"
+                Some (rel-path, after-path) ->
+                  if after-path >= end || after-path >= w-bytes/len bs || not (is-horiz-ws-byte (w-bytes/get bs after-path)) then
+                    ImpErr after-path "expected 'as <alias>' after syntax path"
+                  else
+                    let p-as = skip-horiz-ws-bytes bs after-path end in
+                    if not (starts-ascii-at bs p-as end "as") then
+                      ImpErr p-as "expected 'as <alias>' after syntax path"
+                    else
+                      let after-as = p-as + 2 in
+                      if after-as >= end || after-as >= w-bytes/len bs || not (is-horiz-ws-byte (w-bytes/get bs after-as)) then
+                        ImpErr after-as "expected whitespace and alias after 'as'"
+                      else
+                        let p-alias = skip-horiz-ws-bytes bs after-as end in
+                        let alias-end = scan-word-end bs p-alias end in
+                        let alias = slice-to-str bs p-alias alias-end in
+                        if not (is-valid-alias-str alias) then
+                          ImpErr p-alias ("invalid syntax alias '" <> alias <> "' (must match [a-z][a-zA-Z0-9_-]*)")
+                        else if not (scan-rest-of-line-empty-or-comment bs alias-end end) then
+                          ImpErr alias-end ("unexpected trailing tokens on 'import syntax' line for alias '" <> alias <> "'")
+                        else
+                          let line-end = skip-line-comment-bytes bs alias-end end in
+                          ImpOkPath indent rel-path alias (clean-line-end bs line-start line-end)
+            else if b0 >= 97 && b0 <= 122 then
+              let mod-end = scan-module-name-end bs (p-arg + 1) end in
+              let mod-name = slice-to-str bs p-arg mod-end in
+              let p-next = skip-horiz-ws-bytes bs mod-end end in
+              if p-next < end && p-next < w-bytes/len bs && w-bytes/get bs p-next == 40 then
+                case parse-import-mod-items bs (p-next + 1) end Nil of
+                  Err (ep, msg) -> ImpErr ep msg
+                  Ok (items, after-rp) ->
+                    if not (scan-rest-of-line-empty-or-comment bs after-rp end) then
+                      ImpErr after-rp "unexpected trailing tokens on 'import syntax' line"
+                    else
+                      let line-end = skip-line-comment-bytes bs after-rp end in
+                      ImpOkModList indent mod-name items (clean-line-end bs line-start line-end)
+              else if p-next > mod-end && starts-ascii-at bs p-next end "as" then
+                let after-as = p-next + 2 in
+                if after-as >= end || after-as >= w-bytes/len bs || not (is-horiz-ws-byte (w-bytes/get bs after-as)) then
+                  ImpErr after-as "expected whitespace and alias after 'as'"
+                else
+                  let p-alias = skip-horiz-ws-bytes bs after-as end in
+                  let alias-end = scan-word-end bs p-alias end in
+                  let alias = slice-to-str bs p-alias alias-end in
+                  if not (is-valid-alias-str alias) then
+                    ImpErr p-alias ("invalid syntax alias '" <> alias <> "' (must match [a-z][a-zA-Z0-9_-]*)")
+                  else if not (scan-rest-of-line-empty-or-comment bs alias-end end) then
+                    ImpErr alias-end ("unexpected trailing tokens on 'import syntax' line for alias '" <> alias <> "'")
+                  else
+                    let line-end = skip-line-comment-bytes bs alias-end end in
+                    ImpOkModAs indent mod-name alias (clean-line-end bs line-start line-end)
+              else
+                ImpErr p-next ("expected 'as <alias>' or '(<name>)' after 'import syntax " <> mod-name <> "'")
+            else
+              ImpErr p-arg "expected module name or quoted .syntax.json path after 'import syntax'"
+
+is-module-ident-char: Nat -> Bool
+is-module-ident-char b = is-word-byte b || b == 45 || b == 47
+
+scan-module-name-end: Bytes -> Nat -> Nat -> Nat
+scan-module-name-end bs pos end =
+  if pos < end && pos < w-bytes/len bs && is-module-ident-char (w-bytes/get bs pos) then
+    scan-module-name-end bs (pos + 1) end
+  else pos
+
+try-parse-module-header-named: Bytes -> Nat -> Nat -> Option (String, Nat)
+try-parse-module-header-named bs line-start end =
+  let p = skip-horiz-ws-bytes bs line-start end in
+  if not (starts-ascii-at bs p end "module") then None
+  else
+    let after-mod = p + 6 in
+    if after-mod >= end || after-mod >= w-bytes/len bs || not (is-horiz-ws-byte (w-bytes/get bs after-mod)) then None
+    else
+      let p-name = skip-horiz-ws-bytes bs after-mod end in
+      if p-name >= end || p-name >= w-bytes/len bs then None
+      else
+        let b0 = w-bytes/get bs p-name in
+        if not (b0 >= 65 && b0 <= 90) then None
+        else
+          let name-end = scan-module-name-end bs (p-name + 1) end in
+          let mod-name = slice-to-str bs p-name name-end in
+          if name-end >= end || name-end >= w-bytes/len bs || not (is-horiz-ws-byte (w-bytes/get bs name-end)) then None
+          else
+            let p-where = skip-horiz-ws-bytes bs name-end end in
+            if not (starts-ascii-at bs p-where end "where") then None
+            else
+              let after-where = p-where + 5 in
+              if after-where >= end || after-where >= w-bytes/len bs then Some (mod-name, after-where)
+              else
+                let bw = w-bytes/get bs after-where in
+                if bw == 32 || bw == 9 || bw == 10 || bw == 13 || bw == 45 then Some (mod-name, after-where)
+                else None
+
+try-parse-module-header: Bytes -> Nat -> Nat -> Option Nat
+try-parse-module-header bs line-start end =
+  case try-parse-module-header-named bs line-start end of
+    Some (_, after) -> Some after
+    None -> None
+
+-- Detect `syntax <name> where` block at `line-start` (first non-ws at `q`).
+-- Returns Some (syn-name, body-start, block-end).
+scan-syntax-decl-block: Bytes -> Nat -> Nat -> Nat -> Option (String, Nat, Nat)
+scan-syntax-decl-block bs line-start q end =
+  if not (starts-ascii-at bs q end "syntax") then None
+  else
+    let after-kw = q + 6 in
+    if after-kw >= end || after-kw >= w-bytes/len bs || not (is-horiz-ws-byte (w-bytes/get bs after-kw)) then None
+    else
+      let r = skip-horiz-ws-bytes bs after-kw end in
+      let name-end = scan-word-end bs r end in
+      let syn-name = slice-to-str bs r name-end in
+      if not (is-valid-alias-str syn-name) then None
+      else if name-end >= end || name-end >= w-bytes/len bs || not (is-horiz-ws-byte (w-bytes/get bs name-end)) then None
+      else
+        let s = skip-horiz-ws-bytes bs name-end end in
+        if not (starts-ascii-at bs s end "where") then None
+        else
+          let after-where = s + 5 in
+          let boundary-ok =
+                if after-where >= end || after-where >= w-bytes/len bs then True
+                else not (is-ident-cont-byte (w-bytes/get bs after-where)) in
+          if not boundary-ok then None
+          else if not (scan-rest-of-line-empty-or-comment bs after-where end) then None
+          else
+            let header-indent = saturating-sub q line-start in
+            let hdr-line-end = skip-line-comment-bytes bs after-where end in
+            let body-start =
+                  if hdr-line-end < end && hdr-line-end < w-bytes/len bs && w-bytes/get bs hdr-line-end == 10 then
+                    hdr-line-end + 1
+                  else hdr-line-end in
+            let block-end = scan-syntax-decl-body-end bs body-start end header-indent (clean-line-end bs line-start hdr-line-end) in
+            Some (syn-name, body-start, block-end)
+
+#[decreases(end - pos)]
+scan-syntax-decl-body-end: Bytes -> Nat -> Nat -> Nat -> Nat -> Nat
+scan-syntax-decl-body-end bs pos end header-indent last-end =
+  if pos >= end || pos >= w-bytes/len bs then last-end
+  else
+    let cur-q = skip-horiz-ws-bytes bs pos end in
+    let line-end = skip-line-comment-bytes bs cur-q end in
+    let next-pos =
+          if line-end < end && line-end < w-bytes/len bs && w-bytes/get bs line-end == 10 then
+            line-end + 1
+          else line-end in
+    let clean-end = clean-line-end bs pos line-end in
+    let is-blank-or-comment = cur-q >= clean-end || starts-ascii-at bs cur-q clean-end "--" in
+    if next-pos <= pos then last-end else if is-blank-or-comment then
+      scan-syntax-decl-body-end bs next-pos end header-indent last-end
+    else
+      let cur-indent = saturating-sub cur-q pos in
+      if cur-indent <= header-indent then last-end
+      else scan-syntax-decl-body-end bs next-pos end header-indent clean-end
+
+-- Tokenizer and parser for Cinch-authored `syntax <name> where` bodies -> Data.Json.Json.
+data SynTok
+  | STIdent: String -> SynTok
+  | STStr: String -> SynTok
+  | STRegex: String -> SynTok
+  | STInt: Int -> SynTok
+  | STPipe: SynTok
+  | STLParen: SynTok
+  | STRParen: SynTok
+  | STColon: SynTok
+  | STFatArrow: SynTok
+
+strip-syn-line-comment: Bytes -> Nat -> Nat -> Bool -> Bool -> Nat
+strip-syn-line-comment bs pos end in-str in-re =
+  if pos >= end || pos >= w-bytes/len bs then end
+  else
+    let b = w-bytes/get bs pos in
+    if in-str then
+      if b == 92 then strip-syn-line-comment bs (pos + 2) end True False
+      else if b == 34 then strip-syn-line-comment bs (pos + 1) end False False
+      else strip-syn-line-comment bs (pos + 1) end True False
+    else if in-re then
+      if b == 92 then strip-syn-line-comment bs (pos + 2) end False True
+      else if b == 47 then strip-syn-line-comment bs (pos + 1) end False False
+      else strip-syn-line-comment bs (pos + 1) end False True
+    else if b == 34 then strip-syn-line-comment bs (pos + 1) end True False
+    else if b == 47 then strip-syn-line-comment bs (pos + 1) end False True
+    else if starts-ascii-at bs pos end "--" then pos
+    else strip-syn-line-comment bs (pos + 1) end False False
+
+trim-end-horiz: Bytes -> Nat -> Nat -> Nat
+trim-end-horiz bs start end =
+  if end <= start then start
+  else
+    let prev = saturating-sub end 1 in
+    if prev < w-bytes/len bs && (is-horiz-ws-byte (w-bytes/get bs prev) || w-bytes/get bs prev == 13) then
+      trim-end-horiz bs start prev
+    else end
+
+#[decreases(end - pos)]
+split-syn-lines: Bytes -> Nat -> Nat -> List (Nat, String) -> List (Nat, String)
+split-syn-lines bs pos end acc =
+  if pos >= end || pos >= w-bytes/len bs then reverse acc
+  else
+    let q = skip-horiz-ws-bytes bs pos end in
+    let raw-end = skip-line-comment-bytes bs q end in
+    let next-pos =
+          if raw-end < end && raw-end < w-bytes/len bs && w-bytes/get bs raw-end == 10 then
+            raw-end + 1
+          else raw-end in
+    let no-cr = clean-line-end bs pos raw-end in
+    let no-cmt = strip-syn-line-comment bs q no-cr False False in
+    let clean-end = trim-end-horiz bs q no-cmt in
+    if next-pos <= pos then reverse acc else if clean-end <= q then
+      split-syn-lines bs next-pos end acc
+    else
+      let indent = saturating-sub q pos in
+      let txt = slice-to-str bs q clean-end in
+      split-syn-lines bs next-pos end (Cons (indent, txt) acc)
+
+find-eq-byte: Bytes -> Nat -> Nat -> Option Nat
+find-eq-byte bs pos end =
+  if pos >= end || pos >= w-bytes/len bs then None
+  else if w-bytes/get bs pos == 61 then Some pos
+  else find-eq-byte bs (pos + 1) end
+
+#[decreases(end - pos)]
+scan-syn-str-tok: Bytes -> Nat -> Nat -> List String -> Result String (String, Nat)
+scan-syn-str-tok bs pos end acc =
+  if pos >= end || pos >= w-bytes/len bs then Err "unterminated string literal in syntax rule"
+  else
+    let b = w-bytes/get bs pos in
+    if b == 34 then Ok (w-string/concat-all (reverse acc), pos + 1)
+    else if b == 92 then
+      let p1 = pos + 1 in
+      if p1 >= end || p1 >= w-bytes/len bs then Err "unterminated string escape in syntax rule"
+      else
+        let esc = w-bytes/get bs p1 in
+        let rep =
+              if esc == 34 then "\""
+              else if esc == 92 then "\\"
+              else if esc == 110 then "\n"
+              else if esc == 114 then "\r"
+              else if esc == 116 then "\t"
+              else slice-to-str bs pos (pos + 2) in
+        scan-syn-str-tok bs (pos + 2) end (Cons rep acc)
+    else case decode-utf8-at bs pos end of
+      Some (_, next) -> if next <= pos then Err "invalid UTF-8 in syntax rule" else scan-syn-str-tok bs next end (Cons (slice-to-str bs pos next) acc)
+      None -> Err "invalid UTF-8 in syntax rule string"
+
+#[decreases(end - pos)]
+scan-syn-regex-tok: Bytes -> Nat -> Nat -> List String -> Result String (String, Nat)
+scan-syn-regex-tok bs pos end acc =
+  if pos >= end || pos >= w-bytes/len bs then Err "unterminated regex literal `/.../` in syntax rule"
+  else
+    let b = w-bytes/get bs pos in
+    if b == 47 then Ok (w-string/concat-all (reverse acc), pos + 1)
+    else if b == 92 then
+      let p1 = pos + 1 in
+      if p1 >= end || p1 >= w-bytes/len bs then Err "unterminated regex escape in syntax rule"
+      else
+        let esc = w-bytes/get bs p1 in
+        let rep = if esc == 47 then "/" else slice-to-str bs pos (pos + 2) in
+        scan-syn-regex-tok bs (pos + 2) end (Cons rep acc)
+    else case decode-utf8-at bs pos end of
+      Some (_, next) -> if next <= pos then Err "invalid UTF-8 in syntax rule" else scan-syn-regex-tok bs next end (Cons (slice-to-str bs pos next) acc)
+      None -> Err "invalid UTF-8 in syntax rule regex"
+
+scan-syn-int-tok: Bytes -> Nat -> Nat -> Int -> (Int, Nat)
+scan-syn-int-tok bs pos end acc =
+  if pos < end && pos < w-bytes/len bs then
+    let b = w-bytes/get bs pos in
+    if b >= 48 && b <= 57 then
+      scan-syn-int-tok bs (pos + 1) end (acc * 10 + nat/to-int (saturating-sub b 48))
+    else (acc, pos)
+  else (acc, pos)
+
+#[decreases(end - pos)]
+tokenize-syn-bytes: Bytes -> Nat -> Nat -> List SynTok -> Result String (List SynTok)
+tokenize-syn-bytes bs pos end acc =
+  if pos >= end || pos >= w-bytes/len bs then Ok (reverse acc)
+  else
+    let b = w-bytes/get bs pos in
+    if is-ascii-ws-byte b then tokenize-syn-bytes bs (pos + 1) end acc
+    else if starts-ascii-at bs pos end "--" then
+      let next = skip-line-comment-bytes bs (pos + 2) end in
+      if next <= pos then Err "invalid syntax token" else tokenize-syn-bytes bs next end acc
+    else if b == 124 then tokenize-syn-bytes bs (pos + 1) end (Cons STPipe acc)
+    else if b == 40 then tokenize-syn-bytes bs (pos + 1) end (Cons STLParen acc)
+    else if b == 41 then tokenize-syn-bytes bs (pos + 1) end (Cons STRParen acc)
+    else if b == 58 then tokenize-syn-bytes bs (pos + 1) end (Cons STColon acc)
+    else if starts-ascii-at bs pos end "=>" then tokenize-syn-bytes bs (pos + 2) end (Cons STFatArrow acc)
+    else if b == 34 then
+      case scan-syn-str-tok bs (pos + 1) end Nil of
+        Err m -> Err m
+        Ok (s, next) -> if next <= pos then Err "invalid syntax token" else tokenize-syn-bytes bs next end (Cons (STStr s) acc)
+    else if b == 47 then
+      case scan-syn-regex-tok bs (pos + 1) end Nil of
+        Err m -> Err m
+        Ok (pat, next) -> if next <= pos then Err "invalid syntax token" else tokenize-syn-bytes bs next end (Cons (STRegex pat) acc)
+    else if b >= 48 && b <= 57 then
+      let (n, next) = scan-syn-int-tok bs pos end 0 in
+      if next <= pos then Err "invalid syntax token" else tokenize-syn-bytes bs next end (Cons (STInt n) acc)
+    else if is-ident-start-byte b then
+      let wend = scan-word-end bs (pos + 1) end in
+      if wend <= pos then Err "invalid syntax token" else tokenize-syn-bytes bs wend end (Cons (STIdent (slice-to-str bs pos wend)) acc)
+    else
+      Err ("unexpected character in syntax rule: '" <> slice-to-str bs pos (pos + 1) <> "'")
+
+json-arr-of-list: List Json -> Json
+json-arr-of-list xs = case xs of
+  Nil -> JArrEnd
+  Cons h t -> JArr h (json-arr-of-list t)
+
+#[diverges]
+parse-syn-choice: List SynTok -> Result String (Json, List SynTok)
+parse-syn-choice toks =
+  case parse-syn-seq toks Nil of
+    Err m -> Err m
+    Ok (first, rest) -> parse-syn-choice-more rest (Cons first Nil)
+
+#[diverges]
+parse-syn-choice-more: List SynTok -> List Json -> Result String (Json, List SynTok)
+parse-syn-choice-more toks acc = case toks of
+  Cons STPipe rest ->
+    case parse-syn-seq rest Nil of
+      Err m -> Err m
+      Ok (branch, more) -> parse-syn-choice-more more (Cons branch acc)
+  other ->
+    case reverse acc of
+      Cons single Nil -> Ok (single, other)
+      branches -> Ok (JObj "choice" (json-arr-of-list branches) JObjEnd, other)
+
+#[diverges]
+parse-syn-seq: List SynTok -> List Json -> Result String (Json, List SynTok)
+parse-syn-seq toks acc = case toks of
+  Nil -> finish-syn-seq acc Nil
+  Cons STPipe _ -> finish-syn-seq acc toks
+  Cons STRParen _ -> finish-syn-seq acc toks
+  Cons STFatArrow _ -> finish-syn-seq acc toks
+  Cons (STIdent w) _ | str-eq w "where" -> finish-syn-seq acc toks
+  _ ->
+    case parse-syn-item toks of
+      Err m -> Err m
+      Ok (item, rest) -> parse-syn-seq rest (Cons item acc)
+
+finish-syn-seq: List Json -> List SynTok -> Result String (Json, List SynTok)
+finish-syn-seq acc rest = case reverse acc of
+  Nil -> Err "expected pattern item in syntax rule"
+  Cons single Nil -> Ok (single, rest)
+  items -> Ok (json-arr-of-list items, rest)
+
+#[diverges]
+parse-syn-item: List SynTok -> Result String (Json, List SynTok)
+parse-syn-item toks = case toks of
+  Cons (STIdent cap) (Cons STColon rest) ->
+    case parse-syn-atom rest of
+      Err m -> Err m
+      Ok (inner, more) -> Ok (JObj "capture" (JStr cap) (JObj "of" inner JObjEnd), more)
+  _ -> parse-syn-atom toks
+
+parse-syn-regex-mods: List SynTok -> Json -> Result String (Json, List SynTok)
+parse-syn-regex-mods toks obj = case toks of
+  Cons (STIdent w) rest | str-eq w "raw" ->
+    parse-syn-regex-mods rest (JObj "skip" (JBool False) obj)
+  Cons (STIdent w) (Cons (STStr lbl) rest) | str-eq w "label" ->
+    parse-syn-regex-mods rest (JObj "label" (JStr lbl) obj)
+  Cons (STIdent w) _ | str-eq w "label" ->
+    Err "expected string after 'label' in syntax rule"
+  _ -> Ok (obj, toks)
+
+parse-syn-many-mods: List SynTok -> Json -> Result String (Json, List SynTok)
+parse-syn-many-mods toks obj = case toks of
+  Cons STRParen rest -> Ok (obj, rest)
+  Cons (STIdent k) (Cons (STInt n) rest) | str-eq k "min" ->
+    parse-syn-many-mods rest (JObj "min" (JNum n) obj)
+  Cons (STIdent k) (Cons (STStr s) rest) | str-eq k "join" ->
+    parse-syn-many-mods rest (JObj "join" (JStr s) obj)
+  Cons (STIdent k) (Cons (STStr s) rest) | str-eq k "sep" ->
+    parse-syn-many-mods rest (JObj "sep" (JStr s) obj)
+  Cons (STIdent k) (Cons (STIdent mode) rest) | str-eq k "as" ->
+    parse-syn-many-mods rest (JObj "as" (JStr mode) obj)
+  _ -> Err "unexpected token inside '(many ...)' in syntax rule"
+
+parse-syn-quote-mods: List SynTok -> Json -> Result String (Json, List SynTok)
+parse-syn-quote-mods toks obj = case toks of
+  Cons STRParen rest -> Ok (obj, rest)
+  Cons (STIdent k) rest | str-eq k "strip" ->
+    parse-syn-quote-mods rest (JObj "strip" (JBool True) obj)
+  Cons (STIdent k) (Cons (STIdent mode) rest) | str-eq k "decode" ->
+    parse-syn-quote-mods rest (JObj "decode" (JStr mode) obj)
+  Cons (STIdent k) (Cons (STStr mode) rest) | str-eq k "decode" ->
+    parse-syn-quote-mods rest (JObj "decode" (JStr mode) obj)
+  _ -> Err "unexpected token inside '(quote ...)' in syntax rule"
+
+#[diverges]
+parse-syn-atom: List SynTok -> Result String (Json, List SynTok)
+parse-syn-atom toks = case toks of
+  Nil -> Err "unexpected end of syntax rule pattern"
+  Cons (STStr s) rest -> Ok (JStr s, rest)
+  Cons (STRegex pat) rest -> parse-syn-regex-mods rest (JObj "regex" (JStr pat) JObjEnd)
+  Cons (STIdent w) rest | str-eq w "host" -> Ok (JObj "host" (JBool True) JObjEnd, rest)
+  Cons STLParen rest ->
+    case rest of
+      Cons (STIdent kw) more | str-eq kw "many" ->
+        case parse-syn-atom more of
+          Err m -> Err m
+          Ok (inner, after-in) -> parse-syn-many-mods after-in (JObj "many" inner JObjEnd)
+      Cons (STIdent kw) more | str-eq kw "quote" ->
+        case parse-syn-atom more of
+          Err m -> Err m
+          Ok (inner, after-in) -> parse-syn-quote-mods after-in (JObj "quote" inner JObjEnd)
+      Cons (STIdent kw) (Cons STRParen more) | str-eq kw "host" ->
+        Ok (JObj "host" (JBool True) JObjEnd, more)
+      _ ->
+        case parse-syn-choice rest of
+          Err m -> Err m
+          Ok (inner, Cons STRParen more) -> Ok (inner, more)
+          Ok (_, _) -> Err "expected ')' in syntax rule pattern"
+  Cons (STIdent r) rest -> Ok (JObj "ref" (JStr r) JObjEnd, rest)
+  _ -> Err "unexpected token in syntax rule pattern"
+
+parse-syn-where-clause: String -> String -> (List Json, List Json, List Json) -> Result String (List Json, List Json, List Json)
+parse-syn-where-clause rname rest (eqs, dists, mems) =
+  let bs = w-string/to-bytes rest in
+  case tokenize-syn-bytes bs 0 (w-bytes/len bs) Nil of
+    Err m -> Err m
+    Ok toks -> case toks of
+      Cons (STIdent k) (Cons (STIdent a) (Cons (STIdent b) Nil)) | str-eq k "equal" ->
+        Ok (Cons (JArr (JStr a) (JArr (JStr b) JArrEnd)) eqs, dists, mems)
+      Cons (STIdent k) (Cons (STIdent a) (Cons (STIdent b) (Cons (STStr _) Nil))) | str-eq k "equal" ->
+        Ok (Cons (JArr (JStr a) (JArr (JStr b) JArrEnd)) eqs, dists, mems)
+      Cons (STIdent k) (Cons (STIdent cap) Nil) | str-eq k "distinct" ->
+        Ok (eqs, Cons (JStr cap) dists, mems)
+      Cons (STIdent k) (Cons (STIdent cap) (Cons (STStr _) Nil)) | str-eq k "distinct" ->
+        Ok (eqs, Cons (JStr cap) dists, mems)
+      Cons (STIdent k) (Cons (STIdent cap) (Cons (STIdent set) Nil)) | str-eq k "members" ->
+        Ok (eqs, dists, Cons (JArr (JStr cap) (JArr (JStr set) JArrEnd)) mems)
+      Cons (STIdent k) (Cons (STIdent cap) (Cons (STIdent set) (Cons (STStr _) Nil))) | str-eq k "members" ->
+        Ok (eqs, dists, Cons (JArr (JStr cap) (JArr (JStr set) JArrEnd)) mems)
+      _ -> Err ("invalid 'where' constraint in rule '" <> rname <> "'")
+
+collect-syn-rule-cont: String -> Nat -> List (Nat, String) -> List String -> (List Json, List Json, List Json) -> Option String -> Result String (String, (List Json, List Json, List Json), Option String, List (Nat, String))
+collect-syn-rule-cont rname rule-indent rest expr-parts checks emit-opt = case rest of
+  Nil -> Ok (w-string/concat-all (reverse expr-parts), checks, emit-opt, Nil)
+  Cons (ind, line) more ->
+    if ind <= rule-indent then
+      Ok (w-string/concat-all (reverse expr-parts), checks, emit-opt, rest)
+    else
+      let lbs = w-string/to-bytes line in
+      let llen = w-bytes/len lbs in
+      if starts-ascii-at lbs 0 llen "where " then
+        case parse-syn-where-clause rname (slice-to-str lbs 6 llen) checks of
+          Err m -> Err m
+          Ok next-checks -> collect-syn-rule-cont rname rule-indent more expr-parts next-checks emit-opt
+      else if starts-ascii-at lbs 0 llen "=>" then
+        let ebs = w-string/to-bytes (slice-to-str lbs 2 llen) in
+        case tokenize-syn-bytes ebs 0 (w-bytes/len ebs) Nil of
+          Ok (Cons (STStr s) Nil) -> collect-syn-rule-cont rname rule-indent more expr-parts checks (Some s)
+          _ -> Err ("expected string template after '=>' in rule '" <> rname <> "'")
+      else
+        collect-syn-rule-cont rname rule-indent more (Cons line (Cons " " expr-parts)) checks emit-opt
+
+collect-syn-helpers: Nat -> List (Nat, String) -> Json -> Result String (Json, List (Nat, String))
+collect-syn-helpers h-indent rest acc = case rest of
+  Nil -> Ok (acc, Nil)
+  Cons (ind, line) more ->
+    if ind <= h-indent then Ok (acc, rest)
+    else
+      let lbs = w-string/to-bytes line in
+      let llen = w-bytes/len lbs in
+      case find-eq-byte lbs 0 llen of
+        None -> Err ("expected '<alias> = <Module.fn>' in helpers, got: " <> line)
+        Some eq-pos ->
+          let k = strip-ascii (slice-to-str lbs 0 eq-pos) in
+          let v = strip-ascii (slice-to-str lbs (eq-pos + 1) llen) in
+          if w-string/byte-length k == 0 || w-string/byte-length v == 0 then
+            Err ("invalid helper binding: " <> line)
+          else
+            collect-syn-helpers h-indent more (JObj k (JStr v) acc)
+
+#[diverges]
+parse-syn-directives: String -> List (Nat, String) -> Option String -> Json -> Json -> Result String Json
+parse-syn-directives syn-name lines entry-opt helpers rules = case lines of
+  Nil ->
+    case entry-opt of
+      None -> Err ("syntax '" <> syn-name <> "' missing 'entry <rule>'")
+      Some ent ->
+        Ok (JObj "version" (JNum 1)
+              (JObj "name" (JStr syn-name)
+                (JObj "entry" (JStr ent)
+                  (JObj "helpers" helpers
+                    (JObj "rules" rules JObjEnd)))))
+  Cons (ind, line) rest ->
+    let lbs = w-string/to-bytes line in
+    let llen = w-bytes/len lbs in
+    if starts-ascii-at lbs 0 llen "entry " then
+      let ent = strip-ascii (slice-to-str lbs 6 llen) in
+      if w-string/byte-length ent == 0 then Err "'entry' requires a rule name"
+      else parse-syn-directives syn-name rest (Some ent) helpers rules
+    else if str-eq line "helpers" then
+      case collect-syn-helpers ind rest helpers of
+        Err m -> Err m
+        Ok (next-h, after-h) -> parse-syn-directives syn-name after-h entry-opt next-h rules
+    else if starts-ascii-at lbs 0 llen "rule " then
+      let after-rule = slice-to-str lbs 5 llen in
+      let rbs = w-string/to-bytes after-rule in
+      let rlen = w-bytes/len rbs in
+      case find-eq-byte rbs 0 rlen of
+        None -> Err ("expected 'rule <name> = <pattern>', got: " <> line)
+        Some eq-pos ->
+          let rname = strip-ascii (slice-to-str rbs 0 eq-pos) in
+          let rhs0 = strip-ascii (slice-to-str rbs (eq-pos + 1) rlen) in
+          case collect-syn-rule-cont rname ind rest (Cons rhs0 Nil) (Nil, Nil, Nil) None of
+            Err m -> Err m
+            Ok (expr-str, (eqs, dists, mems), emit-opt, after-rule-lines) ->
+              let ebs = w-string/to-bytes expr-str in
+              case tokenize-syn-bytes ebs 0 (w-bytes/len ebs) Nil of
+                Err m -> Err m
+                Ok toks ->
+                  case parse-syn-choice toks of
+                    Err m -> Err m
+                    Ok (pat-json, trail) ->
+                      let emit-res = case trail of
+                            Nil -> Ok emit-opt
+                            Cons STFatArrow (Cons (STStr s) Nil) -> Ok (Some s)
+                            _ -> Err ("unexpected trailing tokens in rule '" <> rname <> "'") in
+                      case emit-res of
+                        Err m -> Err m
+                        Ok final-emit ->
+                          let obj0 = JObj "pattern" pat-json JObjEnd in
+                          let obj1 = case final-emit of Some s -> JObj "emit" (JStr s) obj0; None -> obj0 in
+                          let obj2 = case reverse eqs of Nil -> obj1; xs -> JObj "equal" (json-arr-of-list xs) obj1 in
+                          let obj3 = case reverse dists of Nil -> obj2; xs -> JObj "distinct" (json-arr-of-list xs) obj2 in
+                          let obj4 = case reverse mems of Nil -> obj3; xs -> JObj "members" (json-arr-of-list xs) obj3 in
+                          parse-syn-directives syn-name after-rule-lines entry-opt helpers (JObj rname obj4 rules)
+    else
+      Err ("unexpected directive in syntax '" <> syn-name <> "': " <> line)
+
+parse-cinch-syntax-block: String -> String -> Bytes -> Nat -> Nat -> Result String SyntaxGrammar
+parse-cinch-syntax-block label syn-name bs body-start block-end =
+  let lines = split-syn-lines bs body-start block-end Nil in
+  case parse-syn-directives syn-name lines None JObjEnd JObjEnd of
+    Err m -> Err ("syntax '" <> syn-name <> "': " <> m)
+    Ok doc -> parse-syntax-grammar-value (label <> "::syntax:" <> syn-name) doc
+
+-- Registry mapping (module-name, syntax-name) -> SyntaxGrammar.
+data ModSyntaxTable
+  | MSEmpty: ModSyntaxTable
+  | MSCons: String -> String -> SyntaxGrammar -> ModSyntaxTable -> ModSyntaxTable
+
+mod-syntax-lookup-exact: String -> String -> ModSyntaxTable -> Option SyntaxGrammar
+mod-syntax-lookup-exact mod-name syn-name tbl = case tbl of
+  MSEmpty -> None
+  MSCons m s g rest ->
+    if str-eq m mod-name && str-eq s syn-name then Some g
+    else mod-syntax-lookup-exact mod-name syn-name rest
+
+mod-syntax-entries: String -> ModSyntaxTable -> List (String, SyntaxGrammar) -> List (String, SyntaxGrammar)
+mod-syntax-entries mod-name tbl acc = case tbl of
+  MSEmpty -> reverse acc
+  MSCons m s g rest ->
+    if str-eq m mod-name then mod-syntax-entries mod-name rest (Cons (s, g) acc)
+    else mod-syntax-entries mod-name rest acc
+
+#[diverges]
+prescan-module-syntaxes: String -> Bytes -> Nat -> Nat -> Option String -> Bool -> ModSyntaxTable -> Result String ModSyntaxTable
+prescan-module-syntaxes label bs len pos cur-mod at-head tbl =
+  if pos >= len || pos >= w-bytes/len bs then Ok tbl
+  else if starts-ascii-at bs pos len "--" then
+    let next = skip-line-comment-bytes bs (pos + 2) len in
+    if at-head && starts-ascii-at bs pos len "-- source: " then
+      let lbl = unescape-source-label (slice-to-str bs (pos + 11) next) in
+      let mod-name = source-section-module-name "" lbl in
+      prescan-module-syntaxes label bs len next (Some mod-name) False tbl
+    else prescan-module-syntaxes label bs len next cur-mod False tbl
+  else case skip-host-token-bytes bs pos len of
+    Err _ -> Ok tbl
+    Ok (Some next) -> prescan-module-syntaxes label bs len next cur-mod False tbl
+    Ok None ->
+      if at-head && is-horiz-ws-byte (w-bytes/get bs pos) then
+        let q = skip-horiz-ws-bytes bs pos len in
+        prescan-module-syntaxes label bs len q cur-mod True tbl
+      else if at-head then
+        case try-parse-module-header-named bs pos len of
+          Some (mname, after-mod) ->
+            prescan-module-syntaxes label bs len after-mod (Some mname) False tbl
+          None ->
+            let line-start = find-line-start-back bs pos in
+            case scan-syntax-decl-block bs line-start pos len of
+              Some (syn-name, body-start, block-end) ->
+                case parse-cinch-syntax-block label syn-name bs body-start block-end of
+                  Err m -> Err m
+                  Ok grammar ->
+                    let next-tbl = case cur-mod of
+                          Some mname -> MSCons mname syn-name grammar tbl
+                          None -> tbl in
+                    prescan-module-syntaxes label bs len block-end cur-mod False next-tbl
+              None ->
+                let b = w-bytes/get bs pos in
+                if b == 10 then prescan-module-syntaxes label bs len (pos + 1) cur-mod True tbl
+                else
+                  let (next, _, _) = advance-one-scalar bs pos len 1 1 in
+                  prescan-module-syntaxes label bs len next cur-mod False tbl
+      else
+        let b = w-bytes/get bs pos in
+        if b == 10 then prescan-module-syntaxes label bs len (pos + 1) cur-mod True tbl
+        else
+          let (next, _, _) = advance-one-scalar bs pos len 1 1 in
+          prescan-module-syntaxes label bs len next cur-mod False tbl
+
+find-line-start-back: Bytes -> Nat -> Nat
+find-line-start-back bs pos =
+  if pos == 0 then 0
+  else
+    let prev = saturating-sub pos 1 in
+    if prev < w-bytes/len bs && w-bytes/get bs prev == 10 then pos
+    else find-line-start-back bs prev
+
+replace-dots-with-slashes: Bytes -> Nat -> Nat -> List String -> String
+replace-dots-with-slashes bs pos len acc =
+  if pos >= len || pos >= w-bytes/len bs then w-string/concat-all (reverse acc)
+  else
+    let b = w-bytes/get bs pos in
+    if b == 46 then replace-dots-with-slashes bs (pos + 1) len (Cons "/" acc)
+    else replace-dots-with-slashes bs (pos + 1) len (Cons (slice-to-str bs pos (pos + 1)) acc)
+
+module-to-rel-paths: String -> List String
+module-to-rel-paths mod-name =
+  let bs = w-string/to-bytes mod-name in
+  let slashed = replace-dots-with-slashes bs 0 (w-bytes/len bs) Nil <> ".cinch" in
+  let dotted = mod-name <> ".cinch" in
+  Cons dotted (Cons slashed (Cons ("src/" <> slashed) (Cons ("packages/web/src/" <> slashed) Nil)))
+
+build-module-candidates: String -> Option String -> List String -> List String -> List String
+build-module-candidates source-file label-opt rels acc = case rels of
+  Nil -> acc
+  Cons r rest ->
+    let cands = build-syntax-candidates source-file label-opt r in
+    build-module-candidates source-file label-opt rest (acc <> cands)
+
+load-module-from-candidates: String -> List String -> ModSyntaxTable -> [IO] Result String (Bool, ModSyntaxTable)
+load-module-from-candidates mod-name candidates tbl = case candidates of
+  Nil -> Ok (False, tbl)
+  Cons cand rest -> case fs/read (path/from-string cand) of
+    Err _ -> load-module-from-candidates mod-name rest tbl
+    Ok raw ->
+      case prescan-module-syntaxes cand raw (w-bytes/len raw) 0 (Some mod-name) True tbl of
+        Err m -> Err m
+        Ok next-tbl -> Ok (True, next-tbl)
+
+resolve-module-grammar: String -> Option String -> String -> Option String -> String -> ModSyntaxTable -> [IO] Result String (SyntaxGrammar, ModSyntaxTable)
+resolve-module-grammar source-file label-opt mod-name wanted-opt alias tbl =
+  let existing = mod-syntax-entries mod-name tbl Nil in
+  case existing of
+    Nil ->
+      let cands = build-module-candidates source-file label-opt (module-to-rel-paths mod-name) Nil in
+      case load-module-from-candidates mod-name cands tbl of
+        Err m -> Err m
+        Ok (_, tbl2) ->
+          select-module-grammar mod-name wanted-opt alias (mod-syntax-entries mod-name tbl2 Nil) tbl2
+    _ -> select-module-grammar mod-name wanted-opt alias existing tbl
+
+select-module-grammar: String -> Option String -> String -> List (String, SyntaxGrammar) -> ModSyntaxTable -> Result String (SyntaxGrammar, ModSyntaxTable)
+select-module-grammar mod-name wanted-opt alias entries tbl = case entries of
+  Nil -> Err ("module '" <> mod-name <> "' does not define any syntax islands (or module file not found)")
+  _ -> case wanted-opt of
+    Some wanted ->
+      case lookup-pair-str wanted entries of
+        Some g -> Ok (g, tbl)
+        None -> Err ("module '" <> mod-name <> "' does not export syntax '" <> wanted <> "'")
+    None ->
+      case lookup-pair-str alias entries of
+        Some g -> Ok (g, tbl)
+        None -> case entries of
+          Cons (_, single) Nil -> Ok (single, tbl)
+          _ -> Err ("module '" <> mod-name <> "' defines multiple syntax islands; select one with 'import syntax " <> mod-name <> " (<name>)'")
+
+lookup-pair-str: String -> List (String, SyntaxGrammar) -> Option SyntaxGrammar
+lookup-pair-str k xs = case xs of
+  Nil -> None
+  Cons (n, g) rest -> if str-eq k n then Some g else lookup-pair-str k rest
+
+bind-module-import-list: String -> Option String -> String -> List (String, String) -> SyntaxAliases -> ModSyntaxTable -> List String -> [IO] Result String (SyntaxAliases, ModSyntaxTable, List String)
+bind-module-import-list source-file label-opt mod-name items aliases tbl names-acc = case items of
+  Nil -> Ok (aliases, tbl, reverse names-acc)
+  Cons (name, alias) rest ->
+    case resolve-module-grammar source-file label-opt mod-name (Some name) alias tbl of
+      Err m -> Err m
+      Ok (grammar, tbl2) ->
+        case bind-syntax-alias alias grammar aliases of
+          Err m -> Err m
+          Ok next-aliases ->
+            bind-module-import-list source-file label-opt mod-name rest next-aliases tbl2 (Cons alias names-acc)
+
+attr-has-no-macros: String -> Bool
+attr-has-no-macros body =
+  let bs = w-string/to-bytes body in
+  let len = w-bytes/len bs in
+  not (lt-i64 (w-bytes/find-substring-from bs 0 (w-string/to-bytes "no-macros")) 0)
+    || (not (lt-i64 (w-bytes/find-substring-from bs 0 (w-string/to-bytes "profile")) 0)
+          && not (lt-i64 (w-bytes/find-substring-from bs 0 (w-string/to-bytes "\"jpl\"")) 0)
+          && len > 0)
+
+skip-attr-bracket: Bytes -> Nat -> Nat -> Option (String, Nat)
+skip-attr-bracket bs pos end =
+  if not (starts-ascii-at bs pos end "#[") then None
+  else find-rbracket-end bs (pos + 2) end 1 (pos + 2)
+
+#[decreases(end - pos)]
+find-rbracket-end: Bytes -> Nat -> Nat -> Nat -> Nat -> Option (String, Nat)
+find-rbracket-end bs pos end depth body-start =
+  if depth == 0 then Some (slice-to-str bs body-start (saturating-sub pos 1), pos)
+  else if pos >= end || pos >= w-bytes/len bs then None
+  else case skip-host-token-bytes bs pos end of
+    Err _ -> None
+    Ok (Some next) -> if next <= pos then None else find-rbracket-end bs next end depth body-start
+    Ok None ->
+      let b = w-bytes/get bs pos in
+      if b == 91 then find-rbracket-end bs (pos + 1) end (depth + 1) body-start
+      else if b == 93 then find-rbracket-end bs (pos + 1) end (depth - 1) body-start
+      else find-rbracket-end bs (pos + 1) end depth body-start
+
+-- Look ahead across whitespace, comments, and `#[...]` attributes to check if
+-- a `#[no-macros]` annotation sits immediately on an upcoming `module` header.
+#[diverges]
+followed-by-module-header: Bytes -> Nat -> Nat -> Bool
+followed-by-module-header bs pos end =
+  if pos >= end || pos >= w-bytes/len bs then False
+  else
+    let b = w-bytes/get bs pos in
+    if is-ascii-ws-byte b then followed-by-module-header bs (pos + 1) end
+    else case skip-host-token-bytes bs pos end of
+      Err _ -> False
+      Ok (Some next) -> followed-by-module-header bs next end
+      Ok None -> case skip-attr-bracket bs pos end of
+        Some (_, next) -> followed-by-module-header bs next end
+        None -> case try-parse-module-header bs pos end of
+          Some _ -> True
+          None -> False

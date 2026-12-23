@@ -1624,6 +1624,8 @@ pub fn parse_source(
 }
 
 fn source_tokens(src: &str, file: &str) -> Result<Vec<lexer::Token>> {
+    let expanded = crate::syntax_island::expand_source(src, file)?;
+    let src = expanded.as_ref();
     let ctx = |e: Error| Error::plain(format!("{file}: {e}"));
     let tokens = lexer::lex(src).map_err(ctx)?;
     layout::layout(tokens).map_err(ctx)
